@@ -31,26 +31,154 @@ processes.
 
 ## Concepts
 
-- **Topic**: the unit of isolation, created by the operator. Every stored
-  record belongs to one topic, and a reader sees exactly one topic. (Not
+- **Topic**: the unit of isolation, created by the operator: an append-only
+  log that every entry belongs to. A reader sees exactly one topic. (Not
   "project": Claude Code already calls its per-directory transcript folders
   projects.)
 - **Identity**: a static X25519 key pair with a name, a set of capabilities
   and, if it can read or write, exactly one topic. Capabilities: `write`
-  (append records to its topic), `read` (query its topic) and `admin`
-  (manage topics and identities). A collector holds `write` and a query CLI
-  holds `read`; `admin` is for later network clients such as a web UI.
-  Capabilities are always listed explicitly when an identity is issued.
-  Clients never name the topic they read or write; the server derives it
-  from the authenticated identity. Any
-  number of identities can share a topic, so several hosts can write into
-  one topic, and which host writes where follows from the identity it is
-  given. Each collector instance needs its own identity, because ingestion
-  progress is tracked per identity and path.
-- **Source**: a file under one of a collector's configured roots. Each root
-  has a format: the kind of agent that writes it, such as `claude-code`.
-- **Record**: one complete line of a JSONL source, or the whole content of a
-  write-once file.
+  (append to its topic), `read` (query its topic) and `admin` (manage topics
+  and identities). A collector holds `write` and a query CLI holds `read`;
+  `admin` is for later network clients such as a web UI. Capabilities are
+  always listed explicitly when an identity is issued. Clients never name
+  the topic they read or write; the server derives it from the authenticated
+  identity. Any number of identities can share a topic, so several hosts can
+  write into one topic, and which host writes where follows from the
+  identity it is given. Each collector instance needs its own identity,
+  because streams are keyed by identity.
+- **Stream**: one source file as appended by one identity, identified by
+  (identity, path). Each collector root has a format, the kind of agent that
+  writes it, such as `claude-code`, and every stream under the root carries
+  it.
+- **Entry**: one line of a stream, or the whole content of a write-once
+  file, stored in the topic's log under an LSN.
+
+## Core
+
+At its core taipe is grep over logs, with ingestion, indexing, search and
+permissions kept apart. Each is a small contract with an in-memory reference
+implementation that doubles as its specification; the SQLite implementations
+must pass the same tests.
+
+### Log
+
+- A topic is an append-only log. Each entry gets an LSN, its position in the
+  topic's log: assigned at commit, strictly increasing, never reused.
+- A stream is a sequence of generations. When a source file is truncated or
+  rewritten, its offsets restart at 0 in the next generation, and earlier
+  generations stay in the log untouched. Within a generation, entries are
+  contiguous: their byte offsets follow each other, and `seq` numbers them
+  from 0.
+- Every entry has a BLAKE3 digest, chained within its generation:
+  chain(i) = H(chain(i−1) ‖ H(entry(i))). A head's chain covers every entry
+  before its end, so one value commits to the whole prefix.
+
+```rust
+pub trait LogWrite {
+    fn head(&self, stream: &StreamId) -> Option<Head>;
+    fn append(&mut self, stream: &StreamId, append: Append)
+        -> Result<Appended, Corrupt>;
+}
+
+pub trait LogRead {
+    fn read(&self, from: Lsn, limit: usize) -> Vec<Entry>;
+    fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
+        -> Vec<Entry>;
+}
+
+pub struct Head { generation: u32, end: u64, seq: u64, chain: Digest }
+
+pub struct Append {
+    generation: u32,
+    start: u64,
+    before: Digest,
+    after: Digest,
+    lines: Vec<Bytes>,
+}
+
+pub enum Appended { Committed(Head), Duplicate(Head), Conflict(Head) }
+
+pub struct Entry {
+    lsn: Lsn,
+    stream: StreamId,
+    generation: u32,
+    seq: u64,
+    offset: u64,
+    digest: Digest,
+    bytes: Bytes,
+}
+```
+
+- `LogWrite` is owned by the topic's one writer thread, and appends from
+  every connection queue up for it; that queue is where LSN order comes
+  from. `LogRead` is shared by the indexer and the query path.
+- `read` walks the topic in commit order, which is what the indexer
+  consumes. `read_stream` walks one generation of one stream; the context
+  around a hit (`grep -C`) is a lookup by LSN followed by a `read_stream`.
+
+An append is decided atomically with storing its lines:
+
+| Situation | Result |
+|---|---|
+| No stream yet; generation 0, offset 0 | `Committed`, creating the stream |
+| Current generation; `start` is the committed end and `before` is the head's chain | `Committed` |
+| Current generation; the append ends at or before the committed end, and its line digests match the stored ones | `Duplicate`: a resend after a lost acknowledgement |
+| Next generation; offset 0 | `Committed`, starting the generation |
+| Anything else | `Conflict`: the collector reads `head` again and resynchronises |
+
+- Before committing, the server recomputes the chain over the lines it
+  received. If that differs from `after`, nothing is stored and the append
+  fails as `Corrupt`. Noise protects the bytes on the wire; this catches our
+  own bugs in splitting, reassembling and compressing lines.
+- Different identities never share a stream, because `StreamId` is
+  (identity, path); their entries only interleave in commit order. Within a
+  stream, a stale collector process gets `Duplicate` or `Conflict` and cannot
+  corrupt anything.
+- The log knows nothing about formats. It keeps every generation verbatim;
+  version sniffing and deduplication across generations belong to indexing.
+
+### Indexing
+
+```rust
+pub trait Parser {
+    fn parse(&self, entry: &Entry, state: &mut StreamState) -> Vec<Doc>;
+}
+
+pub trait IndexWrite {
+    fn watermark(&self) -> Lsn;
+    fn apply(&mut self, docs: &[Doc], upto: Lsn);
+}
+```
+
+- Indexing is a fold over the log: the indexer reads from its watermark,
+  parses each entry with the parser for its format and producer version, and
+  applies the documents and the new watermark together.
+- An index's state is a function of the log up to its watermark and the
+  parser versions, so rebuilding it from LSN 0 gives the same results.
+- `Doc` holds the fields every parser must produce, whatever the agent; for
+  now the LSN, timestamp, session, kind, tool and text.
+
+### Search
+
+```rust
+pub trait Search {
+    fn search(&self, query: &Query) -> Results;
+}
+```
+
+- A query holds terms, filters, an order, a limit and the LSN it is
+  evaluated at, so paging through a growing log is stable. A hit holds an
+  LSN, a score and a snippet.
+- The reference implementation, `GrepSearch`, has no index: it scans the
+  parsed documents and matches the query directly. For generated logs and
+  queries, the FTS5 implementation must return the same set; ordering is
+  tested separately.
+
+### Permissions
+
+`authorize(principal, action) -> Result<TopicId, Denied>` is a pure
+function. The server checks every request with it before touching a log or
+an index.
 
 ## Security
 
@@ -148,8 +276,8 @@ appeared in a log, for longer than the agent keeps its own copy.
 ### Reading files
 
 - The collector is configured with a list of roots, each with a format. The
-  format decides which files are append-only streams (JSONL) and which are
-  write-once files, such as Claude Code's spilled tool outputs.
+  format decides which files are appended to line by line (JSONL) and which
+  are written once, such as Claude Code's spilled tool outputs.
 - Only complete, newline-terminated lines are sent. A long line is streamed
   from the file in chunks and committed with its last chunk, so line length
   never bounds the collector's memory; an oversized line is stored flagged,
@@ -157,62 +285,56 @@ appeared in a log, for longer than the agent keeps its own copy.
 - A line containing NUL bytes is retried, and stored flagged if they
   persist. JSON never contains raw NULs, but a filesystem can expose
   zero-filled regions after a crash or over NFS.
-- A write-once file is sent once its size, inode and change times stay the
-  same across two scans. The collector stats it again after reading it, and
-  the server stores its content hash, so a later change arrives as a new
-  version.
+- A write-once file is a stream with one entry per generation. It is sent
+  once its size, inode and change times stay the same across two scans; the
+  collector stats it again after reading it, and a later change arrives as
+  the next generation.
 - Filesystem notifications give latency and a periodic rescan gives
   correctness: the notification queue can overflow, a new directory is
   watched before it is scanned, and when watches run out the collector falls
   back to polling.
 - Deletions are never propagated; the server is the archive. Claude Code
   deletes local transcripts after `cleanupPeriodDays`, 30 by default.
-- The format is recorded once per source, and every record references its
-  source, so every record carries the kind of agent that wrote it.
+- The format is recorded once per stream, and every entry references its
+  stream, so every entry carries the kind of agent that wrote it.
 
-### Progress
+### Resuming and appending
 
-- Progress lives on the server and commits in the same transaction as the
-  records, the pattern of Kafka's exactly-once source connectors (KIP-618).
-  The usual log shippers keep progress locally and deliver at least once.
-- For each identity and path the server keeps a generation, the committed
-  offset, a head hash over the first min(N, offset) bytes, stored with its
-  length so a short file can keep growing, and a tail hash over the K bytes
-  before the offset. The hashes are cryptographic, because the content is
-  untrusted.
-- On connect the collector fetches this state and checks both hashes
-  against the file, so it keeps no state of its own.
-- Every append names its generation and start offset and carries the hash
-  of the K bytes before its start. The server commits it only if the
-  generation matches, the start equals the committed offset and the hash
-  matches its tail hash. An append ending at or below the offset is
-  acknowledged as a duplicate; anything else is rejected, and the collector
-  resynchronises.
-- A mismatch of either hash, or a file shorter than its offset, starts a new
-  generation: the file is read again from the start, and records already
-  stored are recognised by the format's record id (`uuid` for Claude Code)
-  or, failing that, by a hash of the raw line. Checking the tail catches a
-  file rewritten in place, or truncated and regrown between scans, which a
-  head check alone misses; Fluent Bit and Splunk check the same spot, and
-  rsync's `--append-verify` checks the whole prefix.
-- The newest connection of an identity fences older ones, so a stale
-  collector process cannot interleave appends with its replacement.
+- Progress lives on the server, in the stream heads, and commits in the same
+  transaction as the entries: the pattern of Kafka's exactly-once source
+  connectors (KIP-618). The usual log shippers keep progress locally and
+  deliver at least once. The collector keeps no state of its own.
+- On connect the collector reads each stream's head and recomputes the chain
+  over that much of its file, which verifies the whole prefix, as rsync's
+  `--append-verify` does. If the chains match, it resumes at the head's end;
+  if they differ, or the file is shorter than the end, it starts the next
+  generation from offset 0.
+- While reading, the collector keeps a running chain, so each append carries
+  `before` and `after` without re-reading old bytes. A file rewritten in
+  place behind the read position is therefore caught at the next full
+  verification, which an inode change, a shrink, or a change time that moves
+  without growth triggers.
+- The newest connection of an identity fences older ones. Conditional
+  appends already make a stale process harmless; fencing makes a
+  misconfiguration, two live collectors sharing one identity, fail loudly.
 
 ## Parsing
 
 - Agents' log formats are undocumented and change between releases, so the
-  parser is chosen per record by format and producer version, the version
-  of the agent that wrote the record.
-- The server sniffs the producer version when it commits a record. Claude
-  Code writes `version` on its message records but not on its metadata
-  records, which take the version of the nearest versioned record in the
-  same file. Resolving the version per record rather than per file also
-  covers a session continued under a newer release.
-- Each parser covers a range of versions. A record newer than every known
+  indexer picks a parser per entry by format and producer version, the
+  version of the agent that wrote the entry.
+- The indexer sniffs the producer version of each entry. Claude Code writes
+  `version` on its message records but not on its metadata records, which
+  take the version of the nearest versioned record in the same file.
+  Resolving the version per entry rather than per file also covers a
+  session continued under a newer release.
+- Each parser covers a range of versions. An entry newer than every known
   parser is parsed by the newest one in a lenient mode and flagged; once a
-  matching parser exists, the affected records are derived again.
-- Parsers never change raw records, so the derived layer can always be
-  rebuilt.
+  matching parser exists, the affected entries are indexed again.
+- The log keeps every generation verbatim, so the indexer skips entries it
+  has already indexed, recognised by the format's record id (`uuid` for
+  Claude Code) or, failing that, by the entry's digest.
+- Parsers never change the log, so the index can always be rebuilt.
 
 ## Storage
 
@@ -220,14 +342,13 @@ appeared in a log, for longer than the agent keeps its own copy.
   database file per topic. The topic boundary is a file boundary: each topic
   has its own writer lock, is backed up, exported or deleted on its own, and
   no query can reach another topic's data.
-- Raw layer, immutable and the source of truth: sources (identity, path,
-  format, generation, offset, head and tail hashes), records (compressed
-  bytes with their source, offset and producer version) and write-once
-  files.
-- Derived layer, rebuilt from the raw layer at any time: sessions (subagent
-  sessions linked to their parent), events (one per content block, linked by
-  parent id; a conversation is a tree, so file order is not conversation
-  order) and FTS5 indexes.
+- The log, immutable and the source of truth: streams (identity, path,
+  format), a head per generation (end offset, seq, chain) and entries (LSN,
+  stream, generation, seq, offset, digest, compressed bytes).
+- The index, rebuilt from the log at any time and stamped with its
+  watermark LSN: sessions (subagent sessions linked to their parent), events
+  (one per content block, linked by parent id; a conversation is a tree, so
+  file order is not conversation order) and FTS5 indexes.
 - FTS5, informed by Lobsters' move to SQLite in 2026:
   - Prose: `porter unicode61` on an external-content table, so `snippet()`
     works. It returns NULL on contentless tables, which is why Lobsters'
@@ -247,20 +368,23 @@ appeared in a log, for longer than the agent keeps its own copy.
   which the next search would otherwise find again. NUL bytes are stripped
   from derived text.
 - WAL with `synchronous=NORMAL`. A power loss can roll back the most recent
-  commits but cannot corrupt the database; the offsets roll back with the
-  records, so the collector sends them again. Steady readers can starve
+  commits but cannot corrupt the database; the heads roll back with the
+  entries, so the collector sends them again. Steady readers can starve
   checkpoints, so the server watches the WAL's size and truncates it past a
   limit.
-- The raw layer has no `ON DELETE CASCADE`, so no table rebuild during a
-  migration can delete archived records.
+- A scrub recomputes the chains over stored entries, which catches disk
+  corruption and bugs in compression; SQLite checksums pages only with its
+  optional checksum VFS.
+- The log tables have no `ON DELETE CASCADE`, so no table rebuild during a
+  migration can delete archived entries.
 
 ## Query
 
 - Read-only, scoped to the reader's topic:
   - `search`: ranked hits (BM25 plus recency) with snippets, stable ids and
-    provenance; filters for time, record kind, tool, session, working
-    directory and branch.
-  - `show`: an event with the context around it, following parent links.
+    provenance; filters for time, kind, tool, session, working directory
+    and branch.
+  - `show`: a hit with the context around it.
   - `session`: an outline of one session: title, prompts, tools used, files
     touched, subagents.
   - `sessions`: a listing.
@@ -317,10 +441,13 @@ their layout.
 
 ## Testing
 
+- Core: one conformance suite per contract, run against the in-memory
+  reference and the SQLite implementation alike; for search, the reference
+  is `GrepSearch`.
 - Protocol: the sans-IO state machines are tested byte for byte and fuzzed,
   without sockets.
 - Ingestion: kills, restarts, truncation and in-place rewrites, checked by
-  an oracle that compares, per generation, the multiset of records stored
+  an oracle that compares, per generation, the multiset of entries stored
   with the lines the files held (the oracle of arXiv:2608.01564, there
   applied to Docker's log API).
 - Search: queries with several terms, phrases with short words, and
@@ -329,20 +456,27 @@ their layout.
 
 ## Delivery plan
 
-1. Parser, storage and search over real transcripts, locally, without a
-   network.
+1. The core contracts with their in-memory references, then SQLite and FTS5
+   behind the same tests, over real transcripts, locally, without a network.
 2. Server, Noise transport and query CLI.
 3. Collector with server-side progress.
 4. Admin CLI and packaging.
 
 Later: semantic search (embeddings with hybrid ranking), more formats, an
 MCP server wrapping the query CLI, a `SessionStore` adapter so Agent SDK
-applications can push records directly, and a web UI as one more, mostly
+applications can push entries directly, and a web UI as one more, mostly
 stateless, client of the server.
 
 ## Open questions
 
-- Retention per topic, and redaction of secrets in the derived layer.
+- What a query means: words (`unicode61`, ranked by BM25) or substrings
+  (`trigram`, literally `grep -F`), or both as modes; and whether porter
+  stemming stays, since with it FTS5 returns a superset of the grep
+  reference and the oracle only works one way.
+- The `Doc` schema: which fields every parser must produce.
+- Context around a hit: neighbouring lines in the stream (`read_stream`) or
+  the conversation tree (parent links).
+- Retention per topic, and redaction of secrets in the index.
 - Wire schema: messages, size caps, flow control.
 
 ## References
@@ -353,13 +487,13 @@ stateless, client of the server.
 - Noise IK over a byte stream: tailscale, `control/controlbase`
 - Kafka KIP-618, exactly-once source connectors:
   https://cwiki.apache.org/confluence/display/KAFKA/KIP-618%3A+Exactly-Once+Support+for+Source+Connectors
-- Fluent Bit tail input, offset marker: fluent-bit,
-  `plugins/in_tail/tail_file.c`
 - Lobsters on SQLite:
   https://lobste.rs/s/ko1ji1/lobste_rs_is_now_running_on_sqlite
 - Exact recovery testing with a generation-aware oracle:
   https://arxiv.org/abs/2608.01564
+- BLAKE3: https://github.com/BLAKE3-team/BLAKE3
 - SQLite FTS5: https://sqlite.org/fts5.html
+- SQLite checksum VFS: https://sqlite.org/cksumvfs.html
 - SQLite `PRAGMA synchronous`: https://sqlite.org/pragma.html#pragma_synchronous
 - Claude Code data retention: https://code.claude.com/docs/en/data-usage
 - Agent SDK session storage:
