@@ -5,12 +5,14 @@
 
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use bytes::Bytes;
 
 use super::{
-    Append, Appended, Corrupt, Digest, Entry, Head, IdentityId, LogRead, LogWrite, Lsn, StreamId,
+    Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, LogRead,
+    LogWrite, Lsn, StreamId,
 };
 
 #[macro_export]
@@ -34,7 +36,10 @@ macro_rules! log_conformance {
             earlier_generation_conflicts,
             unknown_stream_conflicts_as_empty_generation_zero,
             corrupt_append_stores_nothing,
+            entries_carry_their_appends_harness,
+            resend_in_another_harness_is_duplicate,
             lsns_follow_commit_order_across_streams,
+            first_lsn_is_one,
             read_respects_from_and_limit,
             read_stream_selects_generation_and_seqs,
             identities_never_share_a_stream,
@@ -54,11 +59,18 @@ pub trait Log: LogWrite + LogRead {}
 
 impl<L: LogWrite + LogRead> Log for L {}
 
+const A: &[&str] = &["one\n", "two\n", "three\n"];
+const B: &[&str] = &["four\n", "five\n"];
+
 fn stream(identity: u64, path: &str) -> StreamId {
     StreamId {
         identity: IdentityId(identity),
         path: PathBuf::from(path),
     }
+}
+
+fn harness(name: &str) -> Harness {
+    Harness(String::from(name))
 }
 
 fn lines(lines: &[&str]) -> Vec<Bytes> {
@@ -74,8 +86,13 @@ fn chain(before: Digest, lines: &[&str]) -> Digest {
     })
 }
 
+fn len(text: &[&str]) -> u64 {
+    text.iter().map(|line| line.len() as u64).sum()
+}
+
 fn append(generation: u32, start: u64, before: Digest, text: &[&str]) -> Append {
     Append {
+        harness: harness("test"),
         generation,
         start,
         before,
@@ -88,27 +105,41 @@ fn after(head: Head, text: &[&str]) -> Append {
     append(head.generation, head.end, head.chain, text)
 }
 
-fn committed(appended: Result<Appended, Corrupt>) -> Head {
-    match appended {
-        Ok(Appended::Committed(head)) => head,
+fn head_of(log: &dyn Log, stream: &StreamId) -> Option<Head> {
+    log.head(stream).expect("head")
+}
+
+fn read(log: &dyn Log, from: Lsn, limit: usize) -> Vec<Entry> {
+    log.read(from, limit).expect("read")
+}
+
+fn all(log: &dyn Log) -> Vec<Entry> {
+    read(log, Lsn(0), usize::MAX)
+}
+
+fn entries_of(log: &dyn Log, stream: &StreamId, generation: u32, seqs: Range<u64>) -> Vec<Entry> {
+    log.read_stream(stream, generation, seqs)
+        .expect("read_stream")
+}
+
+fn apply(log: &mut dyn Log, stream: &StreamId, append: Append) -> Appended {
+    log.append(stream, append).expect("append")
+}
+
+fn commit(log: &mut dyn Log, stream: &StreamId, append: Append) -> Head {
+    match apply(log, stream, append) {
+        Appended::Committed(head) => head,
         other => panic!("expected Committed, got {other:?}"),
     }
 }
 
 fn seed(log: &mut dyn Log, stream: &StreamId, text: &[&str]) -> Head {
-    committed(log.append(stream, append(0, 0, Digest::EMPTY_CHAIN, text)))
+    commit(log, stream, append(0, 0, Digest::EMPTY_CHAIN, text))
 }
-
-fn len(text: &[&str]) -> u64 {
-    text.iter().map(|line| line.len() as u64).sum()
-}
-
-const A: &[&str] = &["one\n", "two\n", "three\n"];
-const B: &[&str] = &["four\n", "five\n"];
 
 pub fn unknown_stream_has_no_head(log: &mut dyn Log) {
-    assert_eq!(log.head(&stream(1, "a")), None);
-    assert_eq!(log.read(Lsn(0), usize::MAX), Vec::new());
+    assert_eq!(head_of(log, &stream(1, "a")), None);
+    assert_eq!(all(log), Vec::new());
 }
 
 pub fn first_append_creates_stream(log: &mut dyn Log) {
@@ -121,16 +152,17 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
         chain: chain(Digest::EMPTY_CHAIN, A),
     };
     assert_eq!(head, expected);
-    assert_eq!(log.head(&s), Some(expected));
+    assert_eq!(head_of(log, &s), Some(expected));
 
-    let entries = log.read(Lsn(0), usize::MAX);
+    let entries = all(log);
     let mut offset = 0;
     for (seq, (entry, line)) in entries.iter().zip(A).enumerate() {
         assert_eq!(
             *entry,
             Entry {
-                lsn: Lsn(entry.lsn.0),
+                lsn: entry.lsn,
                 stream: s.clone(),
+                harness: harness("test"),
                 generation: 0,
                 seq: seq as u64,
                 offset,
@@ -146,7 +178,7 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
 pub fn append_at_head_commits(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    let head = committed(log.append(&s, after(head, B)));
+    let head = commit(log, &s, after(head, B));
     assert_eq!(
         head,
         Head {
@@ -156,7 +188,7 @@ pub fn append_at_head_commits(log: &mut dyn Log) {
             chain: chain(Digest::EMPTY_CHAIN, &[A, B].concat()),
         }
     );
-    let entries = log.read_stream(&s, 0, 0..u64::MAX);
+    let entries = entries_of(log, &s, 0, 0..u64::MAX);
     let seqs: Vec<u64> = entries.iter().map(|entry| entry.seq).collect();
     assert_eq!(seqs, [0, 1, 2, 3, 4]);
     assert_eq!(entries[3].offset, len(A));
@@ -165,16 +197,16 @@ pub fn append_at_head_commits(log: &mut dyn Log) {
 pub fn empty_append_at_head_commits_nothing(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    assert_eq!(committed(log.append(&s, after(head, &[]))), head);
-    assert_eq!(log.read(Lsn(0), usize::MAX).len(), A.len());
+    assert_eq!(commit(log, &s, after(head, &[])), head);
+    assert_eq!(all(log).len(), A.len());
 }
 
 pub fn resend_is_duplicate(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let resend = append(0, 0, Digest::EMPTY_CHAIN, A);
-    assert_eq!(log.append(&s, resend), Ok(Appended::Duplicate(head)));
-    assert_eq!(log.read(Lsn(0), usize::MAX).len(), A.len());
+    assert_eq!(apply(log, &s, resend), Appended::Duplicate(head));
+    assert_eq!(all(log).len(), A.len());
 }
 
 pub fn resend_of_middle_is_duplicate(log: &mut dyn Log) {
@@ -182,29 +214,29 @@ pub fn resend_of_middle_is_duplicate(log: &mut dyn Log) {
     let head = seed(log, &s, A);
     let before = chain(Digest::EMPTY_CHAIN, &A[..1]);
     let resend = append(0, len(&A[..1]), before, &A[1..2]);
-    assert_eq!(log.append(&s, resend), Ok(Appended::Duplicate(head)));
+    assert_eq!(apply(log, &s, resend), Appended::Duplicate(head));
 }
 
 pub fn changed_resend_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let changed = append(0, 0, Digest::EMPTY_CHAIN, &["ONE\n", "TWO\n"]);
-    assert_eq!(log.append(&s, changed), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, changed), Appended::Conflict(head));
 }
 
 pub fn misaligned_resend_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, &["onetwo\n", "three\n"]);
     let misaligned = append(0, 3, Digest::EMPTY_CHAIN, &["two\n"]);
-    assert_eq!(log.append(&s, misaligned), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, misaligned), Appended::Conflict(head));
 }
 
 pub fn gap_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let gap = append(0, head.end + 1, head.chain, B);
-    assert_eq!(log.append(&s, gap), Ok(Appended::Conflict(head)));
-    assert_eq!(log.head(&s), Some(head));
+    assert_eq!(apply(log, &s, gap), Appended::Conflict(head));
+    assert_eq!(head_of(log, &s), Some(head));
 }
 
 pub fn overlap_past_end_conflicts(log: &mut dyn Log) {
@@ -212,21 +244,21 @@ pub fn overlap_past_end_conflicts(log: &mut dyn Log) {
     let head = seed(log, &s, A);
     let before = chain(Digest::EMPTY_CHAIN, &A[..2]);
     let overlap = append(0, len(&A[..2]), before, &[A[2], B[0]]);
-    assert_eq!(log.append(&s, overlap), Ok(Appended::Conflict(head)));
-    assert_eq!(log.read(Lsn(0), usize::MAX).len(), A.len());
+    assert_eq!(apply(log, &s, overlap), Appended::Conflict(head));
+    assert_eq!(all(log).len(), A.len());
 }
 
 pub fn wrong_before_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let wrong = append(0, head.end, Digest::of(b"elsewhere"), B);
-    assert_eq!(log.append(&s, wrong), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, wrong), Appended::Conflict(head));
 }
 
 pub fn next_generation_restarts_offsets(log: &mut dyn Log) {
     let s = stream(1, "a");
     seed(log, &s, A);
-    let head = committed(log.append(&s, append(1, 0, Digest::EMPTY_CHAIN, B)));
+    let head = commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B));
     assert_eq!(
         head,
         Head {
@@ -236,11 +268,10 @@ pub fn next_generation_restarts_offsets(log: &mut dyn Log) {
             chain: chain(Digest::EMPTY_CHAIN, B),
         }
     );
-    assert_eq!(log.head(&s), Some(head));
+    assert_eq!(head_of(log, &s), Some(head));
 
-    let first = log.read_stream(&s, 0, 0..u64::MAX);
-    assert_eq!(first.len(), A.len());
-    let second = log.read_stream(&s, 1, 0..u64::MAX);
+    assert_eq!(entries_of(log, &s, 0, 0..u64::MAX).len(), A.len());
+    let second = entries_of(log, &s, 1, 0..u64::MAX);
     let positions: Vec<(u64, u64)> = second.iter().map(|e| (e.seq, e.offset)).collect();
     assert_eq!(positions, [(0, 0), (1, len(&B[..1]))]);
 }
@@ -249,37 +280,31 @@ pub fn next_generation_with_nonempty_before_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let wrong = append(1, 0, head.chain, B);
-    assert_eq!(log.append(&s, wrong), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, wrong), Appended::Conflict(head));
 }
 
 pub fn skipped_generation_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let skipped = append(2, 0, Digest::EMPTY_CHAIN, B);
-    assert_eq!(log.append(&s, skipped), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, skipped), Appended::Conflict(head));
 }
 
 pub fn earlier_generation_conflicts(log: &mut dyn Log) {
     let s = stream(1, "a");
     let first = seed(log, &s, A);
-    let head = committed(log.append(&s, append(1, 0, Digest::EMPTY_CHAIN, B)));
-    assert_eq!(
-        log.append(&s, after(first, B)),
-        Ok(Appended::Conflict(head))
-    );
+    let head = commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B));
+    assert_eq!(apply(log, &s, after(first, B)), Appended::Conflict(head));
     let resend = append(0, 0, Digest::EMPTY_CHAIN, A);
-    assert_eq!(log.append(&s, resend), Ok(Appended::Conflict(head)));
+    assert_eq!(apply(log, &s, resend), Appended::Conflict(head));
 }
 
 pub fn unknown_stream_conflicts_as_empty_generation_zero(log: &mut dyn Log) {
     let s = stream(1, "a");
     let later = append(1, 0, Digest::EMPTY_CHAIN, A);
-    assert_eq!(
-        log.append(&s, later),
-        Ok(Appended::Conflict(Head::empty(0)))
-    );
-    assert_eq!(log.head(&s), None);
-    assert_eq!(log.read(Lsn(0), usize::MAX), Vec::new());
+    assert_eq!(apply(log, &s, later), Appended::Conflict(Head::empty(0)));
+    assert_eq!(head_of(log, &s), None);
+    assert_eq!(all(log), Vec::new());
 }
 
 pub fn corrupt_append_stores_nothing(log: &mut dyn Log) {
@@ -288,15 +313,40 @@ pub fn corrupt_append_stores_nothing(log: &mut dyn Log) {
     let mut corrupt = after(head, B);
     let claimed = Digest::of(b"not the chain");
     corrupt.after = claimed;
-    assert_eq!(
-        log.append(&s, corrupt),
-        Err(Corrupt {
-            claimed,
-            computed: chain(head.chain, B),
-        })
-    );
-    assert_eq!(log.head(&s), Some(head));
-    assert_eq!(log.read(Lsn(0), usize::MAX).len(), A.len());
+    match log.append(&s, corrupt) {
+        Err(AppendError::Corrupt(error)) => assert_eq!(
+            error,
+            Corrupt {
+                claimed,
+                computed: chain(head.chain, B),
+            }
+        ),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(head_of(log, &s), Some(head));
+    assert_eq!(all(log).len(), A.len());
+}
+
+pub fn entries_carry_their_appends_harness(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let mut next = after(head, B);
+    next.harness = harness("other");
+    commit(log, &s, next);
+
+    let harnesses: Vec<Harness> = all(log).into_iter().map(|e| e.harness).collect();
+    let mut expected = vec![harness("test"); A.len()];
+    expected.extend(vec![harness("other"); B.len()]);
+    assert_eq!(harnesses, expected);
+}
+
+pub fn resend_in_another_harness_is_duplicate(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let mut resend = append(0, 0, Digest::EMPTY_CHAIN, A);
+    resend.harness = harness("other");
+    assert_eq!(apply(log, &s, resend), Appended::Duplicate(head));
+    assert!(all(log).iter().all(|e| e.harness == harness("test")));
 }
 
 pub fn lsns_follow_commit_order_across_streams(log: &mut dyn Log) {
@@ -304,23 +354,29 @@ pub fn lsns_follow_commit_order_across_streams(log: &mut dyn Log) {
     let b = stream(1, "b");
     let head_a = seed(log, &a, &A[..1]);
     let head_b = seed(log, &b, &B[..1]);
-    committed(log.append(&a, after(head_a, &A[1..2])));
-    committed(log.append(&b, after(head_b, &B[1..2])));
+    commit(log, &a, after(head_a, &A[1..2]));
+    commit(log, &b, after(head_b, &B[1..2]));
 
-    let entries = log.read(Lsn(0), usize::MAX);
+    let entries = all(log);
     let order: Vec<(&StreamId, u64)> = entries.iter().map(|e| (&e.stream, e.seq)).collect();
     assert_eq!(order, [(&a, 0), (&b, 0), (&a, 1), (&b, 1)]);
     assert!(entries.windows(2).all(|pair| pair[0].lsn < pair[1].lsn));
 }
 
+pub fn first_lsn_is_one(log: &mut dyn Log) {
+    seed(log, &stream(1, "a"), A);
+    assert_eq!(all(log)[0].lsn, Lsn(1));
+    assert_eq!(read(log, Lsn(1), usize::MAX), all(log));
+}
+
 pub fn read_respects_from_and_limit(log: &mut dyn Log) {
     let s = stream(1, "a");
     seed(log, &s, A);
-    let all = log.read(Lsn(0), usize::MAX);
-    assert_eq!(log.read(all[1].lsn, 1), all[1..2]);
-    assert_eq!(log.read(all[1].lsn, usize::MAX), all[1..]);
-    assert_eq!(log.read(Lsn(0), 0), Vec::new());
-    assert_eq!(log.read(Lsn(all[2].lsn.0 + 1), usize::MAX), Vec::new());
+    let entries = all(log);
+    assert_eq!(read(log, entries[1].lsn, 1), entries[1..2]);
+    assert_eq!(read(log, entries[1].lsn, usize::MAX), entries[1..]);
+    assert_eq!(read(log, Lsn(0), 0), Vec::new());
+    assert_eq!(read(log, Lsn(entries[2].lsn.0 + 1), usize::MAX), Vec::new());
 }
 
 pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {
@@ -328,24 +384,24 @@ pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {
     let other = stream(1, "b");
     seed(log, &s, A);
     seed(log, &other, B);
-    committed(log.append(&s, append(1, 0, Digest::EMPTY_CHAIN, B)));
+    commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B));
 
     let bytes =
         |entries: Vec<Entry>| -> Vec<Bytes> { entries.into_iter().map(|e| e.bytes).collect() };
-    assert_eq!(bytes(log.read_stream(&s, 0, 1..3)), lines(&A[1..3]));
-    assert_eq!(bytes(log.read_stream(&s, 0, 2..10)), lines(&A[2..]));
-    assert_eq!(bytes(log.read_stream(&s, 1, 0..1)), lines(&B[..1]));
-    assert_eq!(log.read_stream(&s, 0, 3..5), Vec::new());
-    assert_eq!(log.read_stream(&s, 2, 0..u64::MAX), Vec::new());
-    assert_eq!(log.read_stream(&stream(2, "a"), 0, 0..u64::MAX), Vec::new());
+    assert_eq!(bytes(entries_of(log, &s, 0, 1..3)), lines(&A[1..3]));
+    assert_eq!(bytes(entries_of(log, &s, 0, 2..10)), lines(&A[2..]));
+    assert_eq!(bytes(entries_of(log, &s, 1, 0..1)), lines(&B[..1]));
+    assert_eq!(entries_of(log, &s, 0, 3..5), Vec::new());
+    assert_eq!(entries_of(log, &s, 2, 0..u64::MAX), Vec::new());
+    assert_eq!(entries_of(log, &stream(2, "a"), 0, 0..u64::MAX), Vec::new());
 }
 
 pub fn identities_never_share_a_stream(log: &mut dyn Log) {
     let mine = stream(1, "a");
     let theirs = stream(2, "a");
     let head = seed(log, &mine, A);
-    assert_eq!(log.head(&theirs), None);
+    assert_eq!(head_of(log, &theirs), None);
     assert_eq!(seed(log, &theirs, A), head);
-    assert_eq!(log.read_stream(&mine, 0, 0..u64::MAX).len(), A.len());
-    assert_eq!(log.read_stream(&theirs, 0, 0..u64::MAX).len(), A.len());
+    assert_eq!(entries_of(log, &mine, 0, 0..u64::MAX).len(), A.len());
+    assert_eq!(entries_of(log, &theirs, 0, 0..u64::MAX).len(), A.len());
 }

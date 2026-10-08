@@ -4,7 +4,7 @@ Status: draft for review.
 
 taipe archives the session logs that AI coding agents write and lets agents
 search and read them back. Claude Code is the first supported agent; others
-are added as new formats.
+are added as new harnesses.
 
 ## Parts
 
@@ -47,9 +47,10 @@ processes.
   identity it is given. Each collector instance needs its own identity,
   because streams are keyed by identity.
 - **Stream**: one source file as appended by one identity, identified by
-  (identity, path). Each collector root has a format, the kind of agent that
-  writes it, such as `claude-code`, and every stream under the root carries
-  it.
+  (identity, path).
+- **Harness**: the agent program that writes a collector root's files, such
+  as `claude-code`. The operator sets it per root, and every append names
+  it, so every entry carries the harness that wrote it.
 - **Entry**: one line of a stream, or the whole content of a write-once
   file, stored in the topic's log under an LSN.
 
@@ -63,32 +64,37 @@ must pass the same tests.
 ### Log
 
 - A topic is an append-only log. Each entry gets an LSN, its position in the
-  topic's log: assigned at commit, strictly increasing, never reused.
+  topic's log: assigned at commit, strictly increasing from 1, never reused.
+  LSN 0 precedes every entry, so it is the watermark of an empty index.
 - A stream is a sequence of generations. When a source file is truncated or
   rewritten, its offsets restart at 0 in the next generation, and earlier
   generations stay in the log untouched. Within a generation, entries are
   contiguous: their byte offsets follow each other, and `seq` numbers them
   from 0.
 - Every entry has a BLAKE3 digest, chained within its generation:
-  chain(i) = H(chain(i−1) ‖ H(entry(i))). A head's chain covers every entry
+  chain(i) = H(chain(i−1) ‖ H(entry(i))), where chain(−1), the chain of an
+  empty generation, is 32 zero bytes. A head's chain covers every entry
   before its end, so one value commits to the whole prefix.
 
 ```rust
 pub trait LogWrite {
-    fn head(&self, stream: &StreamId) -> Option<Head>;
+    fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
     fn append(&mut self, stream: &StreamId, append: Append)
-        -> Result<Appended, Corrupt>;
+        -> Result<Appended, AppendError>;
 }
 
 pub trait LogRead {
-    fn read(&self, from: Lsn, limit: usize) -> Vec<Entry>;
+    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError>;
     fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
-        -> Vec<Entry>;
+        -> Result<Vec<Entry>, StorageError>;
 }
+
+pub enum AppendError { Corrupt(Corrupt), Storage(StorageError) }
 
 pub struct Head { generation: u32, end: u64, seq: u64, chain: Digest }
 
 pub struct Append {
+    harness: Harness,
     generation: u32,
     start: u64,
     before: Digest,
@@ -101,6 +107,7 @@ pub enum Appended { Committed(Head), Duplicate(Head), Conflict(Head) }
 pub struct Entry {
     lsn: Lsn,
     stream: StreamId,
+    harness: Harness,
     generation: u32,
     seq: u64,
     offset: u64,
@@ -120,22 +127,30 @@ An append is decided atomically with storing its lines:
 
 | Situation | Result |
 |---|---|
-| No stream yet; generation 0, offset 0 | `Committed`, creating the stream |
+| No stream yet; generation 0, offset 0, `before` is the empty chain | `Committed`, creating the stream |
 | Current generation; `start` is the committed end and `before` is the head's chain | `Committed` |
-| Current generation; the append ends at or before the committed end, and its line digests match the stored ones | `Duplicate`: a resend after a lost acknowledgement |
-| Next generation; offset 0 | `Committed`, starting the generation |
+| Current generation; at least one line, starting at a stored entry, and its line digests match the stored ones | `Duplicate`: a resend after a lost acknowledgement |
+| Next generation; offset 0, `before` is the empty chain | `Committed`, starting the generation |
 | Anything else | `Conflict`: the collector reads `head` again and resynchronises |
+
+A stream that does not exist yet behaves as an empty generation 0, so a
+conflict on it reports that head.
 
 - Before committing, the server recomputes the chain over the lines it
   received. If that differs from `after`, nothing is stored and the append
   fails as `Corrupt`. Noise protects the bytes on the wire; this catches our
   own bugs in splitting, reassembling and compressing lines.
+- `StorageError` is opaque: an implementation retries what can be retried,
+  such as SQLite's busy wait, and what remains fails the request. The
+  collector's resend is the end-to-end retry, which conditional appends make
+  safe.
 - Different identities never share a stream, because `StreamId` is
   (identity, path); their entries only interleave in commit order. Within a
   stream, a stale collector process gets `Duplicate` or `Conflict` and cannot
   corrupt anything.
-- The log knows nothing about formats. It keeps every generation verbatim;
-  version sniffing and deduplication across generations belong to indexing.
+- The log treats the harness as an opaque name and knows nothing about
+  formats. It keeps every generation verbatim; version sniffing and
+  deduplication across generations belong to indexing.
 
 ### Indexing
 
@@ -162,7 +177,7 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
 ```
 
 - Indexing is a fold over the log: the indexer reads from its watermark,
-  parses each entry with the parser for its format and producer version, and
+  parses each entry with the parser for its harness and producer version, and
   applies the documents and the new watermark together.
 - An index's state is a function of the log up to its watermark and the
   parser versions, so rebuilding it from LSN 0 gives the same results.
@@ -358,8 +373,8 @@ appeared in a log, for longer than the agent keeps its own copy.
 
 ### Reading files
 
-- The collector is configured with a list of roots, each with a format. The
-  format decides which files are appended to line by line (JSONL) and which
+- The collector is configured with a list of roots, each with a harness. The
+  harness decides which files are appended to line by line (JSONL) and which
   are written once, such as Claude Code's spilled tool outputs.
 - Only complete, newline-terminated lines are sent. A long line is streamed
   from the file in chunks and committed with its last chunk, so line length
@@ -378,8 +393,8 @@ appeared in a log, for longer than the agent keeps its own copy.
   back to polling.
 - Deletions are never propagated; the server is the archive. Claude Code
   deletes local transcripts after `cleanupPeriodDays`, 30 by default.
-- The format is recorded once per stream, and every entry references its
-  stream, so every entry carries the kind of agent that wrote it.
+- Every append names its root's harness, which is stored with each entry,
+  so a root that is reconfigured changes only the entries appended after it.
 
 ### Resuming and appending
 
@@ -404,7 +419,7 @@ appeared in a log, for longer than the agent keeps its own copy.
 ## Parsing
 
 - Agents' log formats are undocumented and change between releases, so the
-  indexer picks a parser per entry by format and producer version, the
+  indexer picks a parser per entry by harness and producer version, the
   version of the agent that wrote the entry.
 - The indexer sniffs the producer version of each entry. Claude Code writes
   `version` on its message records but not on its metadata records, which
@@ -415,7 +430,7 @@ appeared in a log, for longer than the agent keeps its own copy.
   parser is parsed by the newest one in a lenient mode and flagged; once a
   matching parser exists, the affected entries are indexed again.
 - The log keeps every generation verbatim, so the indexer skips entries it
-  has already indexed, recognised by the format's record id (`uuid` for
+  has already indexed, recognised by the harness's record id (`uuid` for
   Claude Code) or, failing that, by the entry's digest.
 - Parsers never change the log, so the index can always be rebuilt.
 
@@ -425,9 +440,9 @@ appeared in a log, for longer than the agent keeps its own copy.
   database file per topic. The topic boundary is a file boundary: each topic
   has its own writer lock, is backed up, exported or deleted on its own, and
   no query can reach another topic's data.
-- The log, immutable and the source of truth: streams (identity, path,
-  format), a head per generation (end offset, seq, chain) and entries (LSN,
-  stream, generation, seq, offset, digest, compressed bytes).
+- The log, immutable and the source of truth: streams (identity, path),
+  harness names, a head per generation (end offset, seq, chain) and entries
+  (LSN, stream, harness, generation, seq, offset, digest, compressed bytes).
 - The index, rebuilt from the log at any time and stamped with its
   watermark LSN: docs (one per content block, with kind, tool, session,
   timestamp and capped text), sessions (subagent sessions linked to their
@@ -548,7 +563,7 @@ their layout.
 
 Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid
-ranking); more formats; an MCP server wrapping the query CLI; a
+ranking); more harnesses; an MCP server wrapping the query CLI; a
 `SessionStore` adapter so Agent SDK applications can push entries directly;
 and a web UI as one more, mostly stateless, client of the server.
 
