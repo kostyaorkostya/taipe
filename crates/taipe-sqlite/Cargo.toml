@@ -1,0 +1,19 @@
+[package]
+name = "taipe-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+rusqlite.workspace = true
+taipe-core.workspace = true
+
+[dev-dependencies]
+taipe-core = { workspace = true, features = ["conformance"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
