@@ -1,0 +1,17 @@
+[package]
+name = "taipe-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+conformance = []
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

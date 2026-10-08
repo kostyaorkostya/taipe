@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+blake3 = "1.8.7"
+bytes = "1.12.1"
 compio = { version = "0.19.2", features = ["macros", "polling"] }
 mimalloc = "0.1.52"
 prost = "0.14.4"
