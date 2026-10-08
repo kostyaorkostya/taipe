@@ -4,8 +4,6 @@ pub mod conformance;
 mod memory;
 mod rules;
 
-use std::error::Error;
-use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -100,20 +98,9 @@ pub struct Entry {
     pub bytes: Bytes,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("append claims chain {claimed} but its lines chain to {computed}")]
 pub struct Corrupt {
     pub claimed: Digest,
     pub computed: Digest,
 }
-
-impl fmt::Display for Corrupt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "append claims chain {} but its lines chain to {}",
-            self.claimed, self.computed
-        )
-    }
-}
-
-impl Error for Corrupt {}

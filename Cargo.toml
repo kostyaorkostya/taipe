@@ -17,6 +17,7 @@ mimalloc = "0.1.52"
 prost = "0.14.4"
 prost-build = "0.14.4"
 protox = "0.9.1"
+thiserror = "2.0.21"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
