@@ -148,6 +148,17 @@ pub trait IndexWrite {
     fn watermark(&self) -> Lsn;
     fn apply(&mut self, docs: &[Doc], upto: Lsn);
 }
+
+pub struct Doc {
+    pub id: DocId,              // (lsn, n): the n-th doc parsed from an entry
+    pub ts: Option<Timestamp>,
+    pub session: Option<SessionId>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub text: String,
+}
+
+pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
 ```
 
 - Indexing is a fold over the log: the indexer reads from its watermark,
@@ -155,24 +166,96 @@ pub trait IndexWrite {
   applies the documents and the new watermark together.
 - An index's state is a function of the log up to its watermark and the
   parser versions, so rebuilding it from LSN 0 gives the same results.
-- `Doc` holds the fields every parser must produce, whatever the agent; for
-  now the LSN, timestamp, session, kind, tool and text.
+- A doc is one part of the conversation, and its kind says which: what the
+  user typed (`Prompt`), the agent's own prose (`Response`), a tool
+  invocation with its name and input (`ToolCall`), what the tool returned
+  (`ToolOutput`), or anything else, such as attachments, titles and system
+  messages (`Other`).
+- `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
+  the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Agents
+  name their tools differently, and taipe passes the names through as they
+  are.
+- The parser caps each doc's text, so the reference and FTS5 search the same
+  text.
 
 ### Search
 
 ```rust
 pub trait Search {
-    fn search(&self, query: &Query) -> Results;
+    fn search(&self, query: &Query) -> Result<Page, SearchError>;
+}
+
+pub struct Query {
+    pub terms: Vec<String>,
+    pub exclude: Vec<String>,
+    pub filter: Filter,
+    pub order: Order,
+    pub collapse: Option<Collapse>,
+    pub limit: u16,
+    pub after: Option<Cursor>,
+}
+
+pub struct Filter {
+    pub time: Option<Range<Timestamp>>,
+    pub sessions: Vec<SessionId>,
+    pub kinds: Vec<Kind>,
+    pub tools: Vec<String>,
+}
+
+pub enum Order { Relevance, Newest, Oldest }
+
+pub enum Collapse { Session }
+
+pub struct Page { pub hits: Vec<Hit>, pub at: Lsn, pub next: Option<Cursor> }
+
+pub struct Hit {
+    pub doc: DocId,
+    pub ts: Option<Timestamp>,
+    pub session: Option<SessionId>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub score: Option<f32>,     // Relevance only
+    pub snippet: Snippet,       // an excerpt and the byte ranges that matched
 }
 ```
 
-- A query holds terms, filters, an order, a limit and the LSN it is
-  evaluated at, so paging through a growing log is stable. A hit holds an
-  LSN, a score and a snippet.
-- The reference implementation, `GrepSearch`, has no index: it scans the
-  parsed documents and matches the query directly. For generated logs and
-  queries, the FTS5 implementation must return the same set; ordering is
-  tested separately.
+- Matching is `grep -F -i` per term: every term must appear in the doc's
+  text as a case-insensitive substring, and no excluded term may appear. A
+  term under three characters can't use the index, so it only narrows what
+  longer terms found; a query whose terms are all that short is rejected
+  with an error saying so.
+- Filters narrow by time, session, kind and tool. A query without terms
+  lists every doc its filters admit.
+- `Relevance` takes the top candidates by BM25 and blends in recency on that
+  set only. `Newest` and `Oldest` sort by when the event happened, with the
+  LSN as tie-break; arrival order would be wrong after a backfill, when a
+  collector first starts on a host with weeks of transcripts and every old
+  entry arrives at once.
+- `Collapse::Session` keeps one hit per session: the best one under
+  `Relevance`, the first one under a time order.
+- The first page records the index position it was computed at, and its
+  cursor carries that position, so later pages stay consistent while the log
+  grows. `Relevance` pages through a capped candidate set; the time orders
+  page by (time, LSN).
+- Snippets come from one Rust function over the doc's text, shared by both
+  implementations, so their output is identical. FTS5's `snippet()` is not
+  used.
+- Every hit carries its kind and tool, which is how it says what produced it.
+
+The query CLI's commands are all built from `search` and the log:
+
+| Command | Built from |
+|---|---|
+| `search` | `search` |
+| `show` | the hit's LSN, then `read_stream` before and after it (`grep -C`) |
+| `session X` | `search` with no terms, sessions `[X]`, oldest first |
+| `sessions` | `search` with no terms, collapsed by session, newest first |
+
+The reference implementation, `GrepSearch`, has no index: it scans the docs
+up to the page's index position and applies the same rules with `str::contains`, after
+folding case the way the trigram tokenizer does. For generated logs and
+queries, the FTS5 implementation must return exactly the same set;
+`Relevance` ordering is tested separately.
 
 ### Permissions
 
@@ -346,19 +429,18 @@ appeared in a log, for longer than the agent keeps its own copy.
   format), a head per generation (end offset, seq, chain) and entries (LSN,
   stream, generation, seq, offset, digest, compressed bytes).
 - The index, rebuilt from the log at any time and stamped with its
-  watermark LSN: sessions (subagent sessions linked to their parent), events
-  (one per content block, linked by parent id; a conversation is a tree, so
-  file order is not conversation order) and FTS5 indexes.
+  watermark LSN: docs (one per content block, with kind, tool, session,
+  timestamp and capped text), sessions (subagent sessions linked to their
+  parent) and the FTS5 table.
 - FTS5, informed by Lobsters' move to SQLite in 2026:
-  - Prose: `porter unicode61` on an external-content table, so `snippet()`
-    works. It returns NULL on contentless tables, which is why Lobsters'
-    search shows no snippets.
-  - Tool input and output, optionally: `trigram` for substring search over
-    paths, errors and identifiers. No snippets are needed there, so a
-    contentless-delete table is enough.
-  - A size cap per event. FTS5 deletes need exactly the values that were
-    indexed, so the external `content=` object is a view applying the same
-    cap.
+  - One `trigram` table over the docs' text gives the search semantics
+    directly: partial identifiers, the middle of camelCase names and
+    case-insensitive phrases with spaces all match, every term must match,
+    and `bm25()` ranks. Terms under three characters match nothing through
+    it.
+  - The table is contentless-delete: the text lives in the docs table, where
+    snippets read it. Lobsters' search shows no snippets because `snippet()`
+    returns NULL on contentless tables; ours never calls it.
   - The index is updated in the same transaction as the rows it covers, by
     the one code path that writes them, and checked with FTS5's
     `integrity-check` after migrations. Lobsters' index sync lived in
@@ -378,27 +460,21 @@ appeared in a log, for longer than the agent keeps its own copy.
 - The log tables have no `ON DELETE CASCADE`, so no table rebuild during a
   migration can delete archived entries.
 
-## Query
+## Query CLI
 
-- Read-only, scoped to the reader's topic:
-  - `search`: ranked hits (BM25 plus recency) with snippets, stable ids and
-    provenance; filters for time, kind, tool, session, working directory
-    and branch.
-  - `show`: a hit with the context around it.
-  - `session`: an outline of one session: title, prompts, tools used, files
-    touched, subagents.
-  - `sessions`: a listing.
-- Query text never reaches FTS5 as syntax. Agents search for things like
+- Commands, all read-only and scoped to the reader's topic: `search`,
+  `show`, `session` and `sessions`, built as the Core's Search section
+  describes.
+- The CLI turns an agent's command line, such as `taipe search zigbuild
+  "connection refused" -panic --kind tool_output --since 7d`, into a
+  `Query`. The wire carries the query structured, so the server never
+  parses query syntax.
+- Terms never reach FTS5 as syntax. Agents search for things like
   `error: ENOENT`, `/etc/hosts` and `--no-verify`: unquoted, FTS5 reads the
   first as a column filter and rejects the other two as syntax errors, and
-  a lowercase `and` is matched as a word. Every token is quoted, with
-  embedded quotes doubled, and tokens are joined by spaces, FTS5's implicit
-  AND. Short tokens are kept and go to the prose index, since trigram needs
-  three characters.
-- Ranking takes the top candidates by BM25, with column weights, and blends
-  in recency on that set only, so no query sorts every match. Prose and
-  trigram hits are merged by rank fusion, since their scores are not
-  comparable. A newest-first order is offered too.
+  a lowercase `and` is matched as a word. The server quotes every term,
+  doubling embedded quotes, and joins terms with spaces, FTS5's implicit
+  AND.
 - Human-readable and JSON output.
 - The hits are the answer; the calling agent does the synthesis. No LLM runs
   on the server.
@@ -428,6 +504,13 @@ Observed on Claude Code 2.1.285.
   (`summary`, `last-prompt`, `file-history-snapshot`, `permission-mode`,
   `queue-operation`) do not. Of the 164 transcripts in claude-code-log's test
   data, only a hand-made edge case mixes versions within one file.
+- Kinds: a `user` record with text content is a `Prompt`; in an `assistant`
+  record, a `text` block is a `Response` and a `tool_use` block a
+  `ToolCall`; a `tool_result` block, like a spilled `tool-results/*.txt`
+  file, is a `ToolOutput`; everything else is `Other`. A `tool_result`
+  carries only `tool_use_id`, so its tool name comes from the matching
+  `tool_use` earlier in the stream, which is why the parser keeps per-stream
+  state.
 - Thinking blocks carry no plaintext: `thinking` is empty and `signature` is
   opaque.
 - Per-session boilerplate (prompt snapshot, instructions, skill listing)
@@ -450,9 +533,10 @@ their layout.
   an oracle that compares, per generation, the multiset of entries stored
   with the lines the files held (the oracle of arXiv:2608.01564, there
   applied to Docker's log API).
-- Search: queries with several terms, phrases with short words, and
-  punctuation; SQLite's statement counters show that searches neither scan
-  whole tables nor sort every match.
+- Search: terms with punctuation, phrases with spaces, terms under three
+  characters, exclusions and every order, compared against `GrepSearch`;
+  SQLite's statement counters show that searches never scan whole tables
+  and that relevance searches don't sort every match.
 
 ## Delivery plan
 
@@ -462,20 +546,14 @@ their layout.
 3. Collector with server-side progress.
 4. Admin CLI and packaging.
 
-Later: semantic search (embeddings with hybrid ranking), more formats, an
-MCP server wrapping the query CLI, a `SessionStore` adapter so Agent SDK
-applications can push entries directly, and a web UI as one more, mostly
-stateless, client of the server.
+Later: word search (`unicode61` with BM25) as another kind of term, if
+substring ranking proves weak; semantic search (embeddings with hybrid
+ranking); more formats; an MCP server wrapping the query CLI; a
+`SessionStore` adapter so Agent SDK applications can push entries directly;
+and a web UI as one more, mostly stateless, client of the server.
 
 ## Open questions
 
-- What a query means: words (`unicode61`, ranked by BM25) or substrings
-  (`trigram`, literally `grep -F`), or both as modes; and whether porter
-  stemming stays, since with it FTS5 returns a superset of the grep
-  reference and the oracle only works one way.
-- The `Doc` schema: which fields every parser must produce.
-- Context around a hit: neighbouring lines in the stream (`read_stream`) or
-  the conversation tree (parent links).
 - Retention per topic, and redaction of secrets in the index.
 - Wire schema: messages, size caps, flow control.
 
