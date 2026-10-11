@@ -511,7 +511,12 @@ appeared in a log, for longer than the agent keeps its own copy.
   limit.
 - A scrub recomputes the chains over stored entries, which catches disk
   corruption and bugs in compression; SQLite checksums pages only with its
-  optional checksum VFS.
+  optional checksum VFS. It decodes every entry, checks its bytes against
+  `stored_digest` and a whole line's against `digest`, relinks each
+  generation's chain against its head, and reports every problem rather
+  than stopping at the first. It reads one generation per read transaction,
+  so it sees a consistent head and entries without holding a snapshot long
+  enough to stall checkpoints.
 - The log tables have no `ON DELETE CASCADE`, so no table rebuild during a
   migration can delete archived entries.
 

@@ -3,6 +3,7 @@ mod chain;
 pub mod conformance;
 mod memory;
 mod rules;
+mod scrub;
 
 use std::error::Error;
 use std::ops::Range;
@@ -13,6 +14,7 @@ use bytes::Bytes;
 pub use chain::Digest;
 pub use memory::MemoryLog;
 pub use rules::{StoredDigests, Verdict, classify, verify};
+pub use scrub::{GenerationCheck, Problem, ProblemKind, Report, Scrub, missing_generations};
 
 pub trait LogWrite {
     /// # Errors

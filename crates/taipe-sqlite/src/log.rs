@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn,
-    StorageError, StoredDigests, StreamId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, Report,
+    Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
 use crate::codec::Encoder;
@@ -81,6 +81,12 @@ impl LogWrite for SqliteLog {
         let appended = decide_and_store(&tx, &mut self.encoder, stream, &append, &digests)?;
         tx.commit().map_err(StorageError::new)?;
         Ok(appended)
+    }
+}
+
+impl Scrub for SqliteLog {
+    fn scrub(&self) -> Result<Report, StorageError> {
+        self.reads.scrub(&self.conn)
     }
 }
 

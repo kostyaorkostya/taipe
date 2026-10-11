@@ -1,0 +1,323 @@
+use super::{Digest, Entry, Head, StorageError, StreamId};
+
+pub trait Scrub {
+    /// Checks every stored entry and head against each other and reports
+    /// what is wrong, without stopping at the first problem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store fails while being read. A stored
+    /// entry that cannot be decoded is a [`ProblemKind::Unreadable`], not an
+    /// error.
+    fn scrub(&self) -> Result<Report, StorageError>;
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Report {
+    pub streams: u64,
+    pub generations: u64,
+    pub entries: u64,
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Problem {
+    pub stream: StreamId,
+    pub generation: u32,
+    pub kind: ProblemKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ProblemKind {
+    /// The stored bytes could not be decoded.
+    Unreadable {
+        seq: u64,
+        error: String,
+    },
+    /// The stored bytes do not hash to `stored_digest`.
+    StoredDigest {
+        seq: u64,
+    },
+    /// A whole line's `stored_digest` is not its `digest`.
+    Digest {
+        seq: u64,
+    },
+    /// More bytes are stored than the line is long.
+    Length {
+        seq: u64,
+    },
+    Seq {
+        expected: u64,
+        found: u64,
+    },
+    Offset {
+        seq: u64,
+        expected: u64,
+        found: u64,
+    },
+    /// The stored head does not match the one the entries produce.
+    Head {
+        stored: Option<Head>,
+        computed: Head,
+    },
+    /// The stream has later generations but not this one.
+    MissingGeneration,
+}
+
+/// Checks one generation of one stream, fed its entries in seq order.
+pub struct GenerationCheck {
+    stream: StreamId,
+    computed: Head,
+    entries: u64,
+    problems: Vec<Problem>,
+}
+
+impl GenerationCheck {
+    #[must_use]
+    pub fn new(stream: StreamId, generation: u32) -> Self {
+        Self {
+            stream,
+            computed: Head::empty(generation),
+            entries: 0,
+            problems: Vec::new(),
+        }
+    }
+
+    pub fn entry(&mut self, entry: &Entry) {
+        let seq = entry.seq;
+        let stored = entry.bytes.len() as u64;
+        if Digest::of(&entry.bytes) != entry.stored_digest {
+            self.problem(ProblemKind::StoredDigest { seq });
+        }
+        if stored > entry.len {
+            self.problem(ProblemKind::Length { seq });
+        } else if stored == entry.len && entry.stored_digest != entry.digest {
+            self.problem(ProblemKind::Digest { seq });
+        }
+        self.advance(seq, entry.offset, entry.len, entry.digest);
+    }
+
+    /// Records an entry whose bytes could not be decoded. Its position and
+    /// digest still advance the chain, so one bad row is reported once.
+    pub fn unreadable(&mut self, seq: u64, offset: u64, len: u64, digest: Digest, error: String) {
+        self.problem(ProblemKind::Unreadable { seq, error });
+        self.advance(seq, offset, len, digest);
+    }
+
+    /// Returns the entries checked and the problems found, comparing the head
+    /// the entries produce with `stored`.
+    #[must_use]
+    pub fn finish(mut self, stored: Option<Head>) -> (u64, Vec<Problem>) {
+        if stored != Some(self.computed) {
+            self.problem(ProblemKind::Head {
+                stored,
+                computed: self.computed,
+            });
+        }
+        (self.entries, self.problems)
+    }
+
+    fn advance(&mut self, seq: u64, offset: u64, len: u64, digest: Digest) {
+        if seq != self.computed.seq {
+            self.problem(ProblemKind::Seq {
+                expected: self.computed.seq,
+                found: seq,
+            });
+            self.computed.seq = seq;
+        }
+        if offset != self.computed.end {
+            self.problem(ProblemKind::Offset {
+                seq,
+                expected: self.computed.end,
+                found: offset,
+            });
+            self.computed.end = offset;
+        }
+        self.computed.push(len, digest);
+        self.entries += 1;
+    }
+
+    fn problem(&mut self, kind: ProblemKind) {
+        self.problems.push(Problem {
+            stream: self.stream.clone(),
+            generation: self.computed.generation,
+            kind,
+        });
+    }
+}
+
+/// Reports every generation missing below the highest of `generations`,
+/// which must be sorted.
+#[must_use]
+pub fn missing_generations(stream: &StreamId, generations: &[u32]) -> Vec<Problem> {
+    let mut expected = 0;
+    let mut problems = Vec::new();
+    for &generation in generations {
+        problems.extend((expected..generation).map(|missing| Problem {
+            stream: stream.clone(),
+            generation: missing,
+            kind: ProblemKind::MissingGeneration,
+        }));
+        expected = generation.saturating_add(1);
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::log::{Harness, IdentityId, Lsn};
+
+    fn stream() -> StreamId {
+        StreamId {
+            identity: IdentityId(1),
+            path: PathBuf::from("a"),
+        }
+    }
+
+    fn entries(lines: &[&str]) -> (Vec<Entry>, Head) {
+        let mut head = Head::empty(0);
+        let entries = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let bytes = Bytes::copy_from_slice(line.as_bytes());
+                let digest = Digest::of(&bytes);
+                let entry = Entry {
+                    lsn: Lsn(i as u64 + 1),
+                    stream: stream(),
+                    harness: Harness(String::from("test")),
+                    generation: 0,
+                    seq: head.seq,
+                    offset: head.end,
+                    len: bytes.len() as u64,
+                    digest,
+                    bytes,
+                    stored_digest: digest,
+                };
+                head.push(entry.len, digest);
+                entry
+            })
+            .collect();
+        (entries, head)
+    }
+
+    fn check(entries: &[Entry], head: Option<Head>) -> Vec<ProblemKind> {
+        let mut check = GenerationCheck::new(stream(), 0);
+        for entry in entries {
+            check.entry(entry);
+        }
+        check.finish(head).1.into_iter().map(|p| p.kind).collect()
+    }
+
+    const LINES: &[&str] = &["one\n", "two\n", "three\n"];
+
+    #[test]
+    fn healthy_generation_has_no_problems() {
+        let (entries, head) = entries(LINES);
+        assert_eq!(check(&entries, Some(head)), []);
+    }
+
+    #[test]
+    fn rotted_bytes_are_reported_once() {
+        let (mut entries, head) = entries(LINES);
+        entries[1].bytes = Bytes::from_static(b"twO\n");
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::StoredDigest { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn rewritten_whole_line_contradicts_its_chain_digest() {
+        let (mut entries, head) = entries(LINES);
+        entries[1].bytes = Bytes::from_static(b"twO\n");
+        entries[1].stored_digest = Digest::of(b"twO\n");
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Digest { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn bytes_longer_than_the_line_are_reported() {
+        let (mut entries, head) = entries(LINES);
+        entries[1].bytes = Bytes::from_static(b"two, and more\n");
+        entries[1].stored_digest = Digest::of(b"two, and more\n");
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Length { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn missing_entry_is_reported_once_as_a_gap_and_a_head_mismatch() {
+        let (mut entries, head) = entries(&["one\n", "two\n", "three\n", "four\n"]);
+        entries.remove(1);
+        let problems = check(&entries, Some(head));
+        assert_eq!(
+            problems[0],
+            ProblemKind::Seq {
+                expected: 1,
+                found: 2
+            }
+        );
+        assert_eq!(
+            problems[1],
+            ProblemKind::Offset {
+                seq: 2,
+                expected: 4,
+                found: 8,
+            }
+        );
+        assert!(matches!(problems[2], ProblemKind::Head { .. }));
+        assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn wrong_head_is_reported() {
+        let (entries, mut head) = entries(LINES);
+        head.chain = Digest::of(b"forged");
+        assert!(matches!(
+            check(&entries, Some(head))[..],
+            [ProblemKind::Head { .. }]
+        ));
+        assert!(matches!(
+            check(&entries, None)[..],
+            [ProblemKind::Head { .. }]
+        ));
+    }
+
+    #[test]
+    fn unreadable_entry_keeps_the_chain() {
+        let (entries, head) = entries(LINES);
+        let mut check = GenerationCheck::new(stream(), 0);
+        check.entry(&entries[0]);
+        let e = &entries[1];
+        check.unreadable(e.seq, e.offset, e.len, e.digest, String::from("bad frame"));
+        check.entry(&entries[2]);
+        let (count, problems) = check.finish(Some(head));
+        assert_eq!(count, 3);
+        assert_eq!(
+            problems.into_iter().map(|p| p.kind).collect::<Vec<_>>(),
+            [ProblemKind::Unreadable {
+                seq: 1,
+                error: String::from("bad frame"),
+            }]
+        );
+    }
+
+    #[test]
+    fn generation_gaps_are_reported() {
+        let missing: Vec<u32> = missing_generations(&stream(), &[1, 2, 5])
+            .into_iter()
+            .map(|p| p.generation)
+            .collect();
+        assert_eq!(missing, [0, 3, 4]);
+        assert_eq!(missing_generations(&stream(), &[0, 1]), []);
+    }
+}

@@ -12,7 +12,7 @@ use bytes::Bytes;
 
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Line,
-    LogRead, LogWrite, Lsn, StreamId,
+    LogRead, LogWrite, Lsn, Report, Scrub, StreamId,
 };
 
 #[macro_export]
@@ -46,6 +46,7 @@ macro_rules! log_conformance {
             stub_covers_the_whole_line,
             stub_resent_whole_is_duplicate,
             invalid_stub_stores_nothing,
+            scrub_finds_nothing_in_a_healthy_log,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -58,9 +59,9 @@ macro_rules! log_conformance {
     };
 }
 
-pub trait Log: LogWrite + LogRead {}
+pub trait Log: LogWrite + LogRead + Scrub {}
 
-impl<L: LogWrite + LogRead> Log for L {}
+impl<L: LogWrite + LogRead + Scrub> Log for L {}
 
 const A: &[&str] = &["one\n", "two\n", "three\n"];
 const B: &[&str] = &["four\n", "five\n"];
@@ -488,4 +489,25 @@ pub fn invalid_stub_stores_nothing(log: &mut dyn Log) {
     }
     assert_eq!(head_of(log, &s), Some(head));
     assert_eq!(all(log).len(), A.len());
+}
+
+pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
+    assert_eq!(log.scrub().expect("scrub"), Report::default());
+
+    let a = stream(1, "a");
+    let b = stream(1, "b");
+    let head = seed(log, &a, A);
+    commit(log, &a, append_lines(head, vec![stub(LONG, 8)], &[LONG]));
+    commit(log, &a, append(1, 0, Digest::EMPTY_CHAIN, B));
+    seed(log, &b, B);
+
+    assert_eq!(
+        log.scrub().expect("scrub"),
+        Report {
+            streams: 2,
+            generations: 3,
+            entries: (A.len() + 1 + B.len() + B.len()) as u64,
+            problems: Vec::new(),
+        }
+    );
 }

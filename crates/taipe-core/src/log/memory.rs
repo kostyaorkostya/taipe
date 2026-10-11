@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
-    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, StorageError,
-    StoredDigests, StreamId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, LogRead, LogWrite, Lsn,
+    Report, Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
@@ -122,6 +122,28 @@ impl LogRead for MemoryLog {
             .filter(|entry| seqs.contains(&entry.seq))
             .cloned()
             .collect())
+    }
+}
+
+impl Scrub for MemoryLog {
+    fn scrub(&self) -> Result<Report, StorageError> {
+        let mut streams: Vec<(&StreamId, &Vec<Generation>)> = self.streams.iter().collect();
+        streams.sort_by_key(|(stream, _)| *stream);
+        let mut report = Report::default();
+        for (stream, generations) in streams {
+            report.streams += 1;
+            for generation in generations {
+                let mut check = GenerationCheck::new(stream.clone(), generation.head.generation);
+                for &lsn in &generation.lsns {
+                    check.entry(self.entry(lsn));
+                }
+                let (entries, problems) = check.finish(Some(generation.head));
+                report.generations += 1;
+                report.entries += entries;
+                report.problems.extend(problems);
+            }
+        }
+        Ok(report)
     }
 }
 
