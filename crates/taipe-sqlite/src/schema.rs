@@ -33,6 +33,7 @@ CREATE TABLE entries (
     offset INTEGER NOT NULL,
     harness INTEGER NOT NULL REFERENCES harnesses (id),
     digest BLOB NOT NULL,
+    codec INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     FOREIGN KEY (stream, generation) REFERENCES heads (stream, generation),
     UNIQUE (stream, generation, seq),

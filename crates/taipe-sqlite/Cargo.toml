@@ -10,6 +10,7 @@ publish.workspace = true
 bytes.workspace = true
 rusqlite.workspace = true
 taipe-core.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 taipe-core = { workspace = true, features = ["conformance"] }

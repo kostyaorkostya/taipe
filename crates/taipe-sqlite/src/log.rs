@@ -4,13 +4,14 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bytes::Bytes;
+use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, IdentityId, LogRead, LogWrite,
     Lsn, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
+use crate::codec::{Codec, Decoder, Encoder};
 use crate::schema;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +19,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
     conn: Connection,
+    encoder: Encoder,
 }
 
 impl SqliteLog {
@@ -54,7 +56,10 @@ impl SqliteLog {
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(StorageError::new)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            encoder: Encoder::new().map_err(StorageError::new)?,
+        })
     }
 }
 
@@ -72,7 +77,7 @@ impl LogWrite for SqliteLog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StorageError::new)?;
-        let appended = decide_and_store(&tx, stream, &append, &digests)?;
+        let appended = decide_and_store(&tx, &mut self.encoder, stream, &append, &digests)?;
         tx.commit().map_err(StorageError::new)?;
         Ok(appended)
     }
@@ -84,10 +89,11 @@ impl LogRead for SqliteLog {
             return Ok(Vec::new());
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut decoder = Decoder::new().map_err(StorageError::new)?;
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.bytes
+                        e.digest, e.codec, e.bytes
                  FROM entries e
                  JOIN streams s ON s.id = e.stream
                  JOIN harnesses h ON h.id = e.harness
@@ -95,7 +101,10 @@ impl LogRead for SqliteLog {
                  ORDER BY e.lsn
                  LIMIT ?2",
             )
-            .and_then(|mut stmt| stmt.query_map(params![from, limit], entry)?.collect())
+            .and_then(|mut stmt| {
+                stmt.query_map(params![from, limit], |row| entry(row, &mut decoder))?
+                    .collect()
+            })
             .map_err(StorageError::new)
     }
 
@@ -106,10 +115,11 @@ impl LogRead for SqliteLog {
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
         let clamp = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
+        let mut decoder = Decoder::new().map_err(StorageError::new)?;
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.bytes
+                        e.digest, e.codec, e.bytes
                  FROM streams s
                  JOIN entries e ON e.stream = s.id
                  JOIN harnesses h ON h.id = e.harness
@@ -126,7 +136,7 @@ impl LogRead for SqliteLog {
                         clamp(seqs.start),
                         clamp(seqs.end),
                     ],
-                    entry,
+                    |row| entry(row, &mut decoder),
                 )?
                 .collect()
             })
@@ -136,6 +146,7 @@ impl LogRead for SqliteLog {
 
 fn decide_and_store(
     conn: &Connection,
+    encoder: &mut Encoder,
     stream: &StreamId,
     append: &Append,
     digests: &[Digest],
@@ -156,7 +167,9 @@ fn decide_and_store(
                 Some(id) => id,
                 None => insert_stream(conn, stream).map_err(StorageError::new)?,
             };
-            Appended::Committed(store(conn, id, base, append, digests).map_err(StorageError::new)?)
+            Appended::Committed(
+                store(conn, encoder, id, base, append, digests).map_err(StorageError::new)?,
+            )
         }
         Verdict::Duplicate(head) => Appended::Duplicate(head),
         Verdict::Conflict(head) => Appended::Conflict(head),
@@ -165,6 +178,7 @@ fn decide_and_store(
 
 fn store(
     conn: &Connection,
+    encoder: &mut Encoder,
     stream: i64,
     base: Head,
     append: &Append,
@@ -189,11 +203,14 @@ fn store(
     ])?;
 
     let mut insert = conn.prepare_cached(
-        "INSERT INTO entries (stream, generation, seq, offset, harness, digest, bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO entries (stream, generation, seq, offset, harness, digest, codec, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut head = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
+        let (codec, stored) = encoder
+            .encode(line)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         insert.execute(params![
             stream,
             head.generation,
@@ -201,7 +218,8 @@ fn store(
             head.end,
             harness,
             digest.as_bytes(),
-            line.as_ref(),
+            codec.id(),
+            stored.as_ref(),
         ])?;
         head.push(line.len() as u64, digest);
     }
@@ -256,7 +274,14 @@ fn current_head(conn: &Connection, stream: i64) -> rusqlite::Result<Option<Head>
     .optional()
 }
 
-fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
+    let id: i64 = row.get(8)?;
+    let codec = Codec::from_id(id).ok_or(rusqlite::Error::IntegralValueOutOfRange(8, id))?;
+    let bytes = decoder
+        .decode(codec, row.get_ref(9)?.as_blob()?)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(9, Type::Blob, Box::new(error))
+        })?;
     Ok(Entry {
         lsn: Lsn(row.get(0)?),
         stream: StreamId {
@@ -268,7 +293,7 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         seq: row.get(5)?,
         offset: row.get(6)?,
         digest: Digest::from_bytes(row.get(7)?),
-        bytes: Bytes::from(row.get::<_, Vec<u8>>(8)?),
+        bytes,
     })
 }
 
@@ -329,6 +354,7 @@ mod tests {
     };
 
     use super::SqliteLog;
+    use crate::codec::Codec;
 
     fn in_memory() -> SqliteLog {
         SqliteLog::open_in_memory().expect("open in-memory log")
@@ -381,5 +407,49 @@ mod tests {
             .pragma_update(None, "user_version", 2)
             .unwrap();
         assert!(SqliteLog::open(&path).is_err());
+    }
+
+    #[test]
+    fn lines_are_stored_compressed_only_when_smaller() {
+        let mut log = in_memory();
+        let stream = StreamId {
+            identity: IdentityId(1),
+            path: PathBuf::from("a"),
+        };
+        let repetitive = Bytes::from(br#"{"type":"user","cwd":"/home/a"}"#.repeat(64));
+        let short = Bytes::from_static(b"x\n");
+        let lines = vec![repetitive.clone(), short.clone()];
+        let after = lines.iter().fold(Digest::EMPTY_CHAIN, |chain, line| {
+            chain.link(Digest::of(line))
+        });
+        let append = Append {
+            harness: Harness(String::from("claude-code")),
+            generation: 0,
+            start: 0,
+            before: Digest::EMPTY_CHAIN,
+            after,
+            lines,
+        };
+        log.append(&stream, append).unwrap();
+
+        let stored: Vec<(i64, usize)> = log
+            .conn
+            .prepare("SELECT codec, length(bytes) FROM entries ORDER BY lsn")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(stored[0].0, Codec::Zstd.id());
+        assert!(stored[0].1 < repetitive.len());
+        assert_eq!(stored[1], (Codec::Raw.id(), short.len()));
+
+        let read: Vec<Bytes> = log
+            .read(Lsn(0), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.bytes)
+            .collect();
+        assert_eq!(read, [repetitive, short]);
     }
 }
