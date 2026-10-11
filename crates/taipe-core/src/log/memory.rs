@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
-    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, LogRead, LogWrite, Lsn,
-    Report, Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, Leaf, LogRead, LogWrite,
+    Lsn, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, Verdict, classify,
+    verify,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
@@ -50,9 +51,25 @@ impl MemoryLog {
             });
         }
         let generation = generations.last_mut().expect("generation pushed above");
+        let mut topic_chain = self
+            .entries
+            .last()
+            .map_or(Digest::EMPTY_CHAIN, |last| last.topic_chain);
         for (line, digest) in append.lines.iter().zip(digests) {
             let lsn = Lsn(self.entries.len() as u64 + 1);
             let len = line.len();
+            let stored_digest = line.stored_digest(digest);
+            let leaf = Leaf {
+                stream,
+                harness: &append.harness,
+                generation: head.generation,
+                seq: head.seq,
+                offset: head.end,
+                len,
+                digest,
+                stored_digest,
+            };
+            topic_chain = topic_chain.link(leaf.digest());
             self.entries.push(Entry {
                 lsn,
                 stream: stream.clone(),
@@ -63,7 +80,8 @@ impl MemoryLog {
                 len,
                 digest,
                 bytes: line.stored().clone(),
-                stored_digest: line.stored_digest(digest),
+                stored_digest,
+                topic_chain,
             });
             generation.lsns.push(lsn);
             head.push(len, digest);
@@ -123,6 +141,16 @@ impl LogRead for MemoryLog {
             .cloned()
             .collect())
     }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        Ok(match lsn {
+            Lsn(0) => Some(Digest::EMPTY_CHAIN),
+            Lsn(n) => usize::try_from(n - 1)
+                .ok()
+                .and_then(|index| self.entries.get(index))
+                .map(|entry| entry.topic_chain),
+        })
+    }
 }
 
 impl Scrub for MemoryLog {
@@ -143,6 +171,11 @@ impl Scrub for MemoryLog {
                 report.problems.extend(problems);
             }
         }
+        let mut topic = TopicCheck::default();
+        for entry in &self.entries {
+            topic.entry(entry.lsn, entry.leaf().digest(), entry.topic_chain);
+        }
+        report.topic_problems = topic.finish();
         Ok(report)
     }
 }

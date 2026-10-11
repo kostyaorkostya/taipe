@@ -35,6 +35,7 @@ CREATE TABLE entries (
     harness INTEGER NOT NULL REFERENCES harnesses (id),
     digest BLOB NOT NULL,
     stored_digest BLOB,
+    topic_chain BLOB NOT NULL,
     codec INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     FOREIGN KEY (stream, generation) REFERENCES heads (stream, generation),

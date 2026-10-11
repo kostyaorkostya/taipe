@@ -67,11 +67,24 @@ must pass the same tests.
   topic's log: assigned at commit, strictly increasing from 1. LSN 0
   precedes every entry, so it is the watermark of an empty index.
 - A power loss or kernel crash can roll back the newest commits (see
-  Storage), and their LSNs are then assigned again. Inside the database
-  nothing notices, since the index rolls back with the log. A reference
-  held outside it, such as a search hit or a cursor, carries the entry's
-  digest along with its LSN and is checked on use; a mismatch is reported as
-  a stale reference.
+  Storage), and their LSNs are then assigned again. A reference held outside
+  the log's database, such as the index's watermark, a search hit or a
+  cursor, carries the topic chain at its LSN and is checked on use; a
+  mismatch means the log no longer agrees with what the holder saw.
+- The topic chain links every entry in LSN order:
+  topic(0) = 32 zero bytes, topic(n) = H(topic(n−1) ‖ leaf(entry(n))). The
+  leaf is BLAKE3 in key-derivation mode with the context
+  `taipe topic chain leaf v1`, over identity (u64), path (u64 length, then
+  bytes), harness (u64 length, then UTF-8), generation (u32), seq, offset
+  and len (u64 each), all little-endian, then `digest` and `stored_digest`.
+  It commits to everything a parser can observe, since two streams often
+  hold byte-identical lines; the LSN is left out because position gives it.
+  One comparison at LSN k says whether the log still holds what a consumer
+  saw up to k. A single entry's digest cannot: after a rollback, k can be
+  reassigned an identical entry while an earlier LSN changed. Agreement at
+  k implies agreement at every earlier LSN, so the last agreeing LSN can be
+  found by binary search, given the consumer's own record of the chain at
+  the LSNs it saw.
 - A stream is a sequence of generations. When a source file is truncated or
   rewritten, its offsets restart at 0 in the next generation, and earlier
   generations stay in the log untouched. Within a generation, entries are
@@ -93,6 +106,7 @@ pub trait LogRead {
     fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError>;
     fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
         -> Result<Vec<Entry>, StorageError>;
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
 }
 
 pub enum AppendError {
@@ -130,6 +144,7 @@ pub struct Entry {
     digest: Digest,
     bytes: Bytes,
     stored_digest: Digest,
+    topic_chain: Digest,
 }
 ```
 
@@ -151,6 +166,8 @@ pub struct Entry {
 - `read` walks the topic in commit order, which is what the indexer
   consumes. `read_stream` walks one generation of one stream; the context
   around a hit (`grep -C`) is a lookup by LSN followed by a `read_stream`.
+  `topic_chain` answers the agreement check without decoding entries: the
+  empty chain for LSN 0, nothing past the last entry.
 
 An append is decided atomically with storing its lines:
 
@@ -281,9 +298,9 @@ pub struct Hit {
   cursor carries that position, so later pages stay consistent while the log
   grows. `Relevance` pages through a capped candidate set; the time orders
   page by (time, LSN).
-- Hits and cursors carry the digest of the entry behind each LSN they hold,
-  and the server checks it on use, so a reference that a power loss made
-  stale is reported rather than resolved to a different entry.
+- Hits and cursors carry the topic chain at each LSN they hold, and the
+  server checks it on use, so a reference that a power loss made stale is
+  reported rather than resolved to a different entry.
 - Snippets come from one Rust function over the doc's text, shared by both
   implementations, so their output is identical. FTS5's `snippet()` is not
   used.
@@ -478,7 +495,10 @@ appeared in a log, for longer than the agent keeps its own copy.
   no query can reach another topic's data.
 - The log, immutable and the source of truth: streams (identity, path),
   harness names, a head per generation (end offset, seq, chain) and entries
-  (LSN, stream, harness, generation, seq, offset, digest, compressed bytes).
+  (LSN, stream, harness, generation, seq, offset, digest, compressed bytes,
+  topic chain). The writer assigns LSNs itself, one past the last, and reads
+  the last topic chain inside the append's transaction rather than caching
+  it, so a rolled-back append leaves nothing ahead of the database.
 - The index, rebuilt from the log at any time and stamped with its
   watermark LSN: docs (one per content block, with kind, tool, session,
   timestamp and capped text), sessions (subagent sessions linked to their
@@ -516,7 +536,9 @@ appeared in a log, for longer than the agent keeps its own copy.
   generation's chain against its head, and reports every problem rather
   than stopping at the first. It reads one generation per read transaction,
   so it sees a consistent head and entries without holding a snapshot long
-  enough to stall checkpoints.
+  enough to stall checkpoints. It then relinks the topic chain in LSN
+  order, in bounded batches without reading entry bytes, and reports gaps
+  in the LSNs and every point where the stored chain disagrees.
 - The log tables have no `ON DELETE CASCADE`, so no table rebuild during a
   migration can delete archived entries.
 

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, Report,
-    Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn,
+    Report, Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
@@ -117,6 +117,10 @@ impl LogRead for SqliteLog {
     ) -> Result<Vec<Entry>, StorageError> {
         self.reads.read_stream(&self.conn, stream, generation, seqs)
     }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        Reads::topic_chain(&self.conn, lsn)
+    }
 }
 
 fn decide_and_store(
@@ -143,7 +147,8 @@ fn decide_and_store(
                 None => insert_stream(conn, stream).map_err(StorageError::new)?,
             };
             Appended::Committed(
-                store(conn, encoder, id, base, append, digests).map_err(StorageError::new)?,
+                store(conn, encoder, (id, stream), base, append, digests)
+                    .map_err(StorageError::new)?,
             )
         }
         Verdict::Duplicate(head) => Appended::Duplicate(head),
@@ -154,12 +159,13 @@ fn decide_and_store(
 fn store(
     conn: &Connection,
     encoder: &mut Encoder,
-    stream: i64,
+    (stream, stream_id): (i64, &StreamId),
     base: Head,
     append: &Append,
     digests: &[Digest],
 ) -> rusqlite::Result<Head> {
     let harness = harness_id(conn, &append.harness)?;
+    let (mut lsn, mut topic_chain) = last_entry(conn)?;
     let mut end = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
         end.push(line.len(), digest);
@@ -180,9 +186,10 @@ fn store(
 
     let mut insert = conn.prepare_cached(
         "INSERT INTO entries
-             (stream, generation, seq, offset, harness, digest, codec, bytes, len, stored_digest)
-         VALUES (:stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes, :len,
-                 :stored_digest)",
+             (lsn, stream, generation, seq, offset, harness, digest, codec, bytes, len,
+              stored_digest, topic_chain)
+         VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes,
+                 :len, :stored_digest, :topic_chain)",
     )?;
     let mut head = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
@@ -190,7 +197,21 @@ fn store(
             .encode(line.stored())
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let stored_digest = line.stored_digest(digest);
+        let leaf = Leaf {
+            stream: stream_id,
+            harness: &append.harness,
+            generation: head.generation,
+            seq: head.seq,
+            offset: head.end,
+            len: line.len(),
+            digest,
+            stored_digest,
+        };
+        lsn += 1;
+        topic_chain = topic_chain.link(leaf.digest());
         insert.execute(named_params! {
+            ":lsn": lsn,
+            ":topic_chain": topic_chain.as_bytes(),
             ":stream": stream,
             ":generation": head.generation,
             ":seq": head.seq,
@@ -205,6 +226,17 @@ fn store(
         head.push(line.len(), digest);
     }
     Ok(end)
+}
+
+/// Returns the last LSN and its topic chain, read inside the append's write
+/// transaction rather than cached, so a rolled-back append leaves nothing
+/// ahead of the database.
+fn last_entry(conn: &Connection) -> rusqlite::Result<(i64, Digest)> {
+    Ok(conn
+        .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
+        .query_row([], |row| Ok((row.get(0)?, Digest::from_bytes(row.get(1)?))))
+        .optional()?
+        .unwrap_or((0, Digest::EMPTY_CHAIN)))
 }
 
 fn stream_id(conn: &Connection, stream: &StreamId) -> rusqlite::Result<Option<i64>> {

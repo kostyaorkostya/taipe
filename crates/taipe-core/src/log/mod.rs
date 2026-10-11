@@ -4,6 +4,7 @@ pub mod conformance;
 mod memory;
 mod rules;
 mod scrub;
+mod topic;
 
 use std::error::Error;
 use std::ops::Range;
@@ -14,7 +15,11 @@ use bytes::Bytes;
 pub use chain::Digest;
 pub use memory::MemoryLog;
 pub use rules::{StoredDigests, Verdict, classify, verify};
-pub use scrub::{GenerationCheck, Problem, ProblemKind, Report, Scrub, missing_generations};
+pub use scrub::{
+    GenerationCheck, Problem, ProblemKind, Report, Scrub, TopicCheck, TopicProblem,
+    missing_generations,
+};
+pub use topic::Leaf;
 
 pub trait LogWrite {
     /// # Errors
@@ -50,6 +55,14 @@ pub trait LogRead {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError>;
+
+    /// Returns the topic chain up to and including `lsn`: the empty chain for
+    /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store fails.
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
 }
 
 /// Position in a topic's log. The first entry gets `Lsn(1)`, so `Lsn(0)`
@@ -177,6 +190,9 @@ pub struct Entry {
     pub bytes: Bytes,
     /// Digest of `bytes`, computed by the server.
     pub stored_digest: Digest,
+    /// The topic chain up to and including this entry: every entry's
+    /// [`Leaf`] linked in LSN order from the empty chain.
+    pub topic_chain: Digest,
 }
 
 impl Entry {

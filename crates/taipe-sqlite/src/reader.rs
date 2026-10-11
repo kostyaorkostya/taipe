@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
-use taipe_core::log::{Entry, LogRead, Lsn, Report, Scrub, StorageError, StreamId};
+use taipe_core::log::{Digest, Entry, LogRead, Lsn, Report, Scrub, StorageError, StreamId};
 
 use crate::log::BUSY_TIMEOUT;
 use crate::read::Reads;
@@ -50,6 +50,10 @@ impl LogRead for SqliteReader {
     ) -> Result<Vec<Entry>, StorageError> {
         self.reads.read_stream(&self.conn, stream, generation, seqs)
     }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        Reads::topic_chain(&self.conn, lsn)
+    }
 }
 
 impl Scrub for SqliteReader {
@@ -67,9 +71,11 @@ mod tests {
     use rusqlite::Connection;
     use taipe_core::log::{
         Append, AppendError, Appended, Digest, Entry, Harness, Head, IdentityId, Line, LogRead,
-        LogWrite, Lsn, ProblemKind, Report, Scrub, StorageError, StreamId,
+        LogWrite, Lsn, ProblemKind, Report, Scrub, StorageError, StreamId, TopicProblem,
     };
     use tempfile::TempDir;
+
+    use crate::read::TOPIC_BATCH;
 
     use super::SqliteReader;
     use crate::SqliteLog;
@@ -102,6 +108,10 @@ mod tests {
             seqs: Range<u64>,
         ) -> Result<Vec<Entry>, StorageError> {
             self.reader.read_stream(stream, generation, seqs)
+        }
+
+        fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+            self.reader.topic_chain(lsn)
         }
     }
 
@@ -182,7 +192,7 @@ mod tests {
 
     /// Scrubs a topic holding generation 0 (two raw lines and one compressed
     /// line) and generation 1 (one line) after running `damage` on it.
-    fn scrub_after(damage: &str) -> Vec<ProblemKind> {
+    fn report_after(damage: &str) -> Report {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         let repetitive = br#"{"type":"user","cwd":"/home/a"}"#.repeat(64);
@@ -195,13 +205,85 @@ mod tests {
             .unwrap()
             .execute_batch(damage)
             .unwrap();
-        let report = SqliteReader::open(&path).unwrap().scrub().unwrap();
-        report.problems.into_iter().map(|p| p.kind).collect()
+        SqliteReader::open(&path).unwrap().scrub().unwrap()
+    }
+
+    fn scrub_after(damage: &str) -> Vec<ProblemKind> {
+        report_after(damage)
+            .problems
+            .into_iter()
+            .map(|p| p.kind)
+            .collect()
     }
 
     #[test]
     fn scrub_of_an_undamaged_file_is_clean() {
-        assert_eq!(scrub_after(""), []);
+        let report = report_after("");
+        assert_eq!(report.problems, []);
+        assert_eq!(report.topic_problems, []);
+    }
+
+    #[test]
+    fn scrub_finds_a_tampered_topic_chain() {
+        let report = report_after("UPDATE entries SET topic_chain = zeroblob(32) WHERE lsn = 2");
+        assert_eq!(report.problems, []);
+        assert_eq!(
+            report.topic_problems,
+            [
+                TopicProblem::Chain { lsn: Lsn(2) },
+                TopicProblem::Chain { lsn: Lsn(3) },
+            ]
+        );
+    }
+
+    #[test]
+    fn scrub_finds_a_deleted_lsn_in_the_topic_chain() {
+        let report = report_after("DELETE FROM entries WHERE lsn = 2");
+        assert_eq!(
+            report.topic_problems,
+            [
+                TopicProblem::Gap {
+                    expected: Lsn(2),
+                    found: Lsn(3)
+                },
+                TopicProblem::Chain { lsn: Lsn(3) },
+            ]
+        );
+    }
+
+    #[test]
+    fn scrub_carries_the_topic_chain_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let mut log = SqliteLog::open(&path).unwrap();
+        let count = usize::try_from(TOPIC_BATCH).unwrap() + 5;
+        let lines: Vec<Vec<u8>> = (0..count).map(|i| format!("{i}\n").into_bytes()).collect();
+        let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+        append(&mut log, 0, &lines, None);
+        drop(log);
+
+        let reader = SqliteReader::open(&path).unwrap();
+        assert_eq!(reader.scrub().unwrap().topic_problems, []);
+        drop(reader);
+
+        let beyond = u64::try_from(TOPIC_BATCH).unwrap() + 3;
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE entries SET topic_chain = zeroblob(32) WHERE lsn = ?1",
+                [beyond],
+            )
+            .unwrap();
+        let report = SqliteReader::open(&path).unwrap().scrub().unwrap();
+        assert_eq!(
+            report.topic_problems,
+            [
+                TopicProblem::Chain { lsn: Lsn(beyond) },
+                TopicProblem::Chain {
+                    lsn: Lsn(beyond + 1)
+                },
+            ]
+        );
     }
 
     #[test]

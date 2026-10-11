@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::{
-    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Lsn, Problem, Report, StorageError,
-    StreamId, missing_generations,
+    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, Report,
+    StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
 };
 
 use crate::codec::{Codec, Decoder};
@@ -17,9 +17,12 @@ use crate::codec::{Codec, Decoder};
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.bytes, e.len, coalesce(e.stored_digest, e.digest)"
+         e.digest, e.codec, e.bytes, e.len, coalesce(e.stored_digest, e.digest),
+         e.topic_chain"
     };
 }
+
+pub const TOPIC_BATCH: i64 = 10_000;
 
 /// The [`LogRead`](taipe_core::log::LogRead) and
 /// [`Scrub`](taipe_core::log::Scrub) queries, shared by every connection that
@@ -101,9 +104,26 @@ impl Reads {
         .map_err(StorageError::new)
     }
 
+    pub fn topic_chain(conn: &Connection, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        if lsn == Lsn(0) {
+            return Ok(Some(Digest::EMPTY_CHAIN));
+        }
+        let Ok(lsn) = i64::try_from(lsn.0) else {
+            return Ok(None);
+        };
+        conn.prepare_cached("SELECT topic_chain FROM entries WHERE lsn = :lsn")
+            .and_then(|mut stmt| {
+                stmt.query_row(named_params! { ":lsn": lsn }, |row| {
+                    Ok(Digest::from_bytes(row.get(0)?))
+                })
+                .optional()
+            })
+            .map_err(StorageError::new)
+    }
+
     /// Checks each generation in its own read transaction, so its head and
     /// entries come from one snapshot and no snapshot is held long enough to
-    /// stall checkpoints.
+    /// stall checkpoints, then walks the topic chain in bounded batches.
     pub fn scrub(&self, conn: &Connection) -> Result<Report, StorageError> {
         let mut decoder = self.decoder.borrow_mut();
         let mut report = Report::default();
@@ -124,7 +144,53 @@ impl Reads {
                 report.problems.extend(problems);
             }
         }
+        report.topic_problems = scrub_topic(conn).map_err(StorageError::new)?;
         Ok(report)
+    }
+}
+
+/// Walks the topic chain in batches of [`TOPIC_BATCH`] LSNs, each one
+/// statement and so one short read transaction. Entry bytes are not read.
+fn scrub_topic(conn: &Connection) -> rusqlite::Result<Vec<TopicProblem>> {
+    let mut check = TopicCheck::default();
+    let mut after = 0;
+    loop {
+        let mut statement = conn.prepare_cached(
+            "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset, e.len,
+                    e.digest, coalesce(e.stored_digest, e.digest), e.topic_chain
+             FROM entries e
+             JOIN streams s ON s.id = e.stream
+             LEFT JOIN harnesses h ON h.id = e.harness
+             WHERE e.lsn > :after
+             ORDER BY e.lsn
+             LIMIT :limit",
+        )?;
+        let mut rows = statement.query(named_params! { ":after": after, ":limit": TOPIC_BATCH })?;
+        let mut seen = 0;
+        while let Some(row) = rows.next()? {
+            let lsn: u64 = row.get(0)?;
+            let stream = StreamId {
+                identity: IdentityId(row.get(1)?),
+                path: PathBuf::from(OsString::from_vec(row.get(2)?)),
+            };
+            let harness = Harness(row.get::<_, Option<String>>(3)?.unwrap_or_default());
+            let leaf = Leaf {
+                stream: &stream,
+                harness: &harness,
+                generation: row.get(4)?,
+                seq: row.get(5)?,
+                offset: row.get(6)?,
+                len: row.get(7)?,
+                digest: Digest::from_bytes(row.get(8)?),
+                stored_digest: Digest::from_bytes(row.get(9)?),
+            };
+            check.entry(Lsn(lsn), leaf.digest(), Digest::from_bytes(row.get(10)?));
+            after = lsn;
+            seen += 1;
+        }
+        if seen < TOPIC_BATCH {
+            return Ok(check.finish());
+        }
     }
 }
 
@@ -226,5 +292,6 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         digest: Digest::from_bytes(row.get(7)?),
         bytes,
         stored_digest: Digest::from_bytes(row.get(11)?),
+        topic_chain: Digest::from_bytes(row.get(12)?),
     })
 }

@@ -4,7 +4,8 @@ use std::fmt;
 pub struct Digest([u8; 32]);
 
 impl Digest {
-    /// Chain of a generation with no entries.
+    /// Chain over no entries: of an empty generation, and the topic chain at
+    /// `Lsn(0)`.
     pub const EMPTY_CHAIN: Self = Self([0; 32]);
 
     #[must_use]

@@ -1,8 +1,9 @@
-use super::{Digest, Entry, Head, StorageError, StreamId};
+use super::{Digest, Entry, Head, Lsn, StorageError, StreamId};
 
 pub trait Scrub {
-    /// Checks every stored entry and head against each other and reports
-    /// what is wrong, without stopping at the first problem.
+    /// Checks every stored entry and head against each other, and the topic
+    /// chain across all entries, and reports what is wrong, without stopping
+    /// at the first problem.
     ///
     /// # Errors
     ///
@@ -18,6 +19,20 @@ pub struct Report {
     pub generations: u64,
     pub entries: u64,
     pub problems: Vec<Problem>,
+    pub topic_problems: Vec<TopicProblem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TopicProblem {
+    /// The stored topic chain at `lsn` is not its predecessor's linked with
+    /// the entry's leaf.
+    Chain {
+        lsn: Lsn,
+    },
+    Gap {
+        expected: Lsn,
+        found: Lsn,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -146,6 +161,47 @@ impl GenerationCheck {
     }
 }
 
+/// Checks the topic chain, fed every entry in LSN order.
+pub struct TopicCheck {
+    next: Lsn,
+    chain: Digest,
+    problems: Vec<TopicProblem>,
+}
+
+impl Default for TopicCheck {
+    fn default() -> Self {
+        Self {
+            next: Lsn(1),
+            chain: Digest::EMPTY_CHAIN,
+            problems: Vec::new(),
+        }
+    }
+}
+
+impl TopicCheck {
+    /// Feeds the entry at `lsn` by its leaf digest and stored topic chain.
+    /// After a mismatch it continues from the stored value, so one bad row is
+    /// reported where it is rather than at every later LSN.
+    pub fn entry(&mut self, lsn: Lsn, leaf: Digest, stored: Digest) {
+        if lsn != self.next {
+            self.problems.push(TopicProblem::Gap {
+                expected: self.next,
+                found: lsn,
+            });
+        }
+        if self.chain.link(leaf) != stored {
+            self.problems.push(TopicProblem::Chain { lsn });
+        }
+        self.chain = stored;
+        self.next = Lsn(lsn.0 + 1);
+    }
+
+    #[must_use]
+    pub fn finish(self) -> Vec<TopicProblem> {
+        self.problems
+    }
+}
+
 /// Reports every generation missing below the highest of `generations`,
 /// which must be sorted.
 #[must_use]
@@ -181,13 +237,14 @@ mod tests {
 
     fn entries(lines: &[&str]) -> (Vec<Entry>, Head) {
         let mut head = Head::empty(0);
+        let mut topic_chain = Digest::EMPTY_CHAIN;
         let entries = lines
             .iter()
             .enumerate()
             .map(|(i, line)| {
                 let bytes = Bytes::copy_from_slice(line.as_bytes());
                 let digest = Digest::of(&bytes);
-                let entry = Entry {
+                let mut entry = Entry {
                     lsn: Lsn(i as u64 + 1),
                     stream: stream(),
                     harness: Harness(String::from("test")),
@@ -198,12 +255,51 @@ mod tests {
                     digest,
                     bytes,
                     stored_digest: digest,
+                    topic_chain: Digest::EMPTY_CHAIN,
                 };
+                topic_chain = topic_chain.link(entry.leaf().digest());
+                entry.topic_chain = topic_chain;
                 head.push(entry.len, digest);
                 entry
             })
             .collect();
         (entries, head)
+    }
+
+    fn topic(entries: &[Entry]) -> Vec<TopicProblem> {
+        let mut check = TopicCheck::default();
+        for entry in entries {
+            check.entry(entry.lsn, entry.leaf().digest(), entry.topic_chain);
+        }
+        check.finish()
+    }
+
+    #[test]
+    fn healthy_topic_chain_has_no_problems() {
+        assert_eq!(topic(&entries(LINES).0), []);
+    }
+
+    #[test]
+    fn changed_entry_breaks_the_topic_chain_once() {
+        let (mut entries, _) = entries(LINES);
+        entries[1].offset += 1;
+        assert_eq!(topic(&entries), [TopicProblem::Chain { lsn: Lsn(2) }]);
+    }
+
+    #[test]
+    fn missing_lsn_is_a_gap_and_a_break() {
+        let (mut entries, _) = entries(LINES);
+        entries.remove(1);
+        assert_eq!(
+            topic(&entries),
+            [
+                TopicProblem::Gap {
+                    expected: Lsn(2),
+                    found: Lsn(3)
+                },
+                TopicProblem::Chain { lsn: Lsn(3) },
+            ]
+        );
     }
 
     fn check(entries: &[Entry], head: Option<Head>) -> Vec<ProblemKind> {

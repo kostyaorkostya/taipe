@@ -47,6 +47,10 @@ macro_rules! log_conformance {
             stub_resent_whole_is_duplicate,
             invalid_stub_stores_nothing,
             scrub_finds_nothing_in_a_healthy_log,
+            topic_chain_starts_empty,
+            topic_chain_links_entries_in_lsn_order,
+            identical_lines_in_two_streams_chain_differently,
+            rejected_appends_leave_the_topic_chain_alone,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -177,6 +181,7 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
                 digest: Digest::of(line.as_bytes()),
                 bytes: Bytes::copy_from_slice(line.as_bytes()),
                 stored_digest: Digest::of(line.as_bytes()),
+                topic_chain: entry.topic_chain,
             }
         );
         offset += line.len() as u64;
@@ -508,6 +513,72 @@ pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
             generations: 3,
             entries: (A.len() + 1 + B.len() + B.len()) as u64,
             problems: Vec::new(),
+            topic_problems: Vec::new(),
         }
     );
+}
+
+fn topic_chain_at(log: &dyn Log, lsn: Lsn) -> Option<Digest> {
+    log.topic_chain(lsn).expect("topic_chain")
+}
+
+pub fn topic_chain_starts_empty(log: &mut dyn Log) {
+    assert_eq!(topic_chain_at(log, Lsn(0)), Some(Digest::EMPTY_CHAIN));
+    assert_eq!(topic_chain_at(log, Lsn(1)), None);
+}
+
+pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
+    let a = stream(1, "a");
+    let b = stream(2, "b");
+    let head_a = seed(log, &a, &A[..1]);
+    let head_b = seed(log, &b, &B[..1]);
+    let head_a = commit(log, &a, after(head_a, &A[1..]));
+    commit(log, &b, after(head_b, &B[1..]));
+    commit(log, &a, append_lines(head_a, vec![stub(LONG, 8)], &[LONG]));
+
+    let entries = all(log);
+    let mut chain = Digest::EMPTY_CHAIN;
+    for entry in &entries {
+        chain = chain.link(entry.leaf().digest());
+        assert_eq!(entry.topic_chain, chain, "at {:?}", entry.lsn);
+        assert_eq!(topic_chain_at(log, entry.lsn), Some(chain));
+    }
+    let last = entries.last().expect("entries").lsn;
+    assert_eq!(topic_chain_at(log, Lsn(last.0 + 1)), None);
+}
+
+pub fn identical_lines_in_two_streams_chain_differently(log: &mut dyn Log) {
+    let a = stream(1, "a");
+    let b = stream(1, "b");
+    seed(log, &a, &A[..1]);
+    seed(log, &b, &A[..1]);
+    let entries = all(log);
+    assert_eq!(entries[0].bytes, entries[1].bytes);
+    assert_ne!(entries[0].leaf().digest(), entries[1].leaf().digest());
+}
+
+pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let last = all(log).last().expect("entries").lsn;
+    let chain = topic_chain_at(log, last);
+
+    let resend = append(0, 0, Digest::EMPTY_CHAIN, A);
+    assert_eq!(apply(log, &s, resend), Appended::Duplicate(head));
+    let gap = append(0, head.end + 1, head.chain, B);
+    assert_eq!(apply(log, &s, gap), Appended::Conflict(head));
+    let mut corrupt = after(head, B);
+    corrupt.after = Digest::of(b"not the chain");
+    assert!(matches!(
+        log.append(&s, corrupt),
+        Err(AppendError::Corrupt(_))
+    ));
+    let invalid = append_lines(head, vec![stub(LONG, LONG.len())], &[LONG]);
+    assert!(matches!(
+        log.append(&s, invalid),
+        Err(AppendError::InvalidStub { .. })
+    ));
+
+    assert_eq!(topic_chain_at(log, last), chain);
+    assert_eq!(topic_chain_at(log, Lsn(last.0 + 1)), None);
 }
