@@ -9,6 +9,7 @@ use taipe_core::log::{
     Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
+use crate::checkpoint::{self, Checkpoint, CheckpointMode};
 use crate::codec::Encoder;
 use crate::read::Reads;
 use crate::schema;
@@ -61,6 +62,19 @@ impl SqliteLog {
             encoder: Encoder::new().map_err(StorageError::new)?,
             reads: Reads::new()?,
         })
+    }
+
+    /// Copies committed pages from the WAL back into the database, returning
+    /// `None` if the database is not in WAL mode.
+    ///
+    /// A [`CheckpointMode::Truncate`] can block this connection, and so the
+    /// writer, for up to the busy timeout while readers finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if SQLite fails.
+    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<Checkpoint>, StorageError> {
+        checkpoint::checkpoint(&self.conn, mode)
     }
 }
 
