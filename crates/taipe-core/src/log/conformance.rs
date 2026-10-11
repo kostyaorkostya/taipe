@@ -47,7 +47,7 @@ macro_rules! log_conformance {
             stub_resent_whole_is_duplicate,
             invalid_stub_stores_nothing,
             scrub_finds_nothing_in_a_healthy_log,
-            topic_chain_starts_empty,
+            topic_chain_starts_at_a_fixed_seed,
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
@@ -93,7 +93,7 @@ fn lines(text: &[&str]) -> Vec<Line> {
 
 fn chain(before: Digest, lines: &[&str]) -> Digest {
     lines.iter().fold(before, |chain, line| {
-        chain.link(Digest::of(line.as_bytes()))
+        chain.link_line(Digest::of(line.as_bytes()))
     })
 }
 
@@ -522,9 +522,16 @@ fn topic_chain_at(log: &dyn Log, lsn: Lsn) -> Option<Digest> {
     log.topic_chain(lsn).expect("topic_chain")
 }
 
-pub fn topic_chain_starts_empty(log: &mut dyn Log) {
-    assert_eq!(topic_chain_at(log, Lsn(0)), Some(Digest::EMPTY_CHAIN));
+pub fn topic_chain_starts_at_a_fixed_seed(log: &mut dyn Log) {
+    let seed = topic_chain_at(log, Lsn(0)).expect("seed");
+    assert_ne!(seed, Digest::EMPTY_CHAIN);
     assert_eq!(topic_chain_at(log, Lsn(1)), None);
+    seed_stream(log);
+    assert_eq!(topic_chain_at(log, Lsn(0)), Some(seed));
+}
+
+fn seed_stream(log: &mut dyn Log) {
+    seed(log, &stream(1, "a"), A);
 }
 
 pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
@@ -537,9 +544,9 @@ pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
     commit(log, &a, append_lines(head_a, vec![stub(LONG, 8)], &[LONG]));
 
     let entries = all(log);
-    let mut chain = Digest::EMPTY_CHAIN;
+    let mut chain = topic_chain_at(log, Lsn(0)).expect("seed");
     for entry in &entries {
-        chain = chain.link(entry.leaf().digest());
+        chain = chain.link_leaf(entry.leaf().digest());
         assert_eq!(entry.topic_chain, chain, "at {:?}", entry.lsn);
         assert_eq!(topic_chain_at(log, entry.lsn), Some(chain));
     }

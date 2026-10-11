@@ -1,11 +1,16 @@
 use std::fmt;
+use std::sync::LazyLock;
+
+static LINE_LINK: LazyLock<[u8; 32]> =
+    LazyLock::new(|| blake3::derive_key("taipe generation chain link v1", b""));
+static LEAF_LINK: LazyLock<[u8; 32]> =
+    LazyLock::new(|| blake3::derive_key("taipe topic chain link v1", b""));
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest([u8; 32]);
 
 impl Digest {
-    /// Chain over no entries: of an empty generation, and the topic chain at
-    /// `Lsn(0)`.
+    /// Chain of a generation with no entries.
     pub const EMPTY_CHAIN: Self = Self([0; 32]);
 
     #[must_use]
@@ -23,12 +28,23 @@ impl Digest {
         &self.0
     }
 
-    /// Extends the chain `self` with the entry whose digest is `entry`.
+    /// Extends the generation chain `self` with the line whose digest is
+    /// `line`.
     #[must_use]
-    pub fn link(self, entry: Self) -> Self {
-        let mut hasher = blake3::Hasher::new();
+    pub fn link_line(self, line: Self) -> Self {
+        self.link(&LINE_LINK, line)
+    }
+
+    /// Extends the topic chain `self` with an entry's leaf.
+    #[must_use]
+    pub fn link_leaf(self, leaf: Self) -> Self {
+        self.link(&LEAF_LINK, leaf)
+    }
+
+    fn link(self, key: &[u8; 32], next: Self) -> Self {
+        let mut hasher = blake3::Hasher::new_keyed(key);
         hasher.update(&self.0);
-        hasher.update(&entry.0);
+        hasher.update(&next.0);
         Self(*hasher.finalize().as_bytes())
     }
 }

@@ -168,17 +168,17 @@ pub struct TopicCheck {
     problems: Vec<TopicProblem>,
 }
 
-impl Default for TopicCheck {
-    fn default() -> Self {
+impl TopicCheck {
+    /// Starts at `seed`, the topic chain at `Lsn(0)`.
+    #[must_use]
+    pub fn new(seed: Digest) -> Self {
         Self {
             next: Lsn(1),
-            chain: Digest::EMPTY_CHAIN,
+            chain: seed,
             problems: Vec::new(),
         }
     }
-}
 
-impl TopicCheck {
     /// Feeds the entry at `lsn` by its leaf digest and stored topic chain.
     /// After a mismatch it continues from the stored value, so one bad row is
     /// reported where it is rather than at every later LSN.
@@ -189,7 +189,7 @@ impl TopicCheck {
                 found: lsn,
             });
         }
-        if self.chain.link(leaf) != stored {
+        if self.chain.link_leaf(leaf) != stored {
             self.problems.push(TopicProblem::Chain { lsn });
         }
         self.chain = stored;
@@ -226,7 +226,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::log::{Harness, IdentityId, Lsn};
+    use crate::log::{Harness, IdentityId, Lsn, TopicId};
 
     fn stream() -> StreamId {
         StreamId {
@@ -237,7 +237,7 @@ mod tests {
 
     fn entries(lines: &[&str]) -> (Vec<Entry>, Head) {
         let mut head = Head::empty(0);
-        let mut topic_chain = Digest::EMPTY_CHAIN;
+        let mut topic_chain = TOPIC.seed();
         let entries = lines
             .iter()
             .enumerate()
@@ -257,7 +257,7 @@ mod tests {
                     stored_digest: digest,
                     topic_chain: Digest::EMPTY_CHAIN,
                 };
-                topic_chain = topic_chain.link(entry.leaf().digest());
+                topic_chain = topic_chain.link_leaf(entry.leaf().digest());
                 entry.topic_chain = topic_chain;
                 head.push(entry.len, digest);
                 entry
@@ -266,17 +266,32 @@ mod tests {
         (entries, head)
     }
 
-    fn topic(entries: &[Entry]) -> Vec<TopicProblem> {
-        let mut check = TopicCheck::default();
+    const TOPIC: TopicId = TopicId([3; 16]);
+
+    fn topic_from(seed: Digest, entries: &[Entry]) -> Vec<TopicProblem> {
+        let mut check = TopicCheck::new(seed);
         for entry in entries {
             check.entry(entry.lsn, entry.leaf().digest(), entry.topic_chain);
         }
         check.finish()
     }
 
+    fn topic(entries: &[Entry]) -> Vec<TopicProblem> {
+        topic_from(TOPIC.seed(), entries)
+    }
+
     #[test]
     fn healthy_topic_chain_has_no_problems() {
         assert_eq!(topic(&entries(LINES).0), []);
+    }
+
+    #[test]
+    fn entries_of_another_topic_disagree_from_the_first() {
+        let (entries, _) = entries(LINES);
+        assert_eq!(
+            topic_from(TopicId([4; 16]).seed(), &entries),
+            [TopicProblem::Chain { lsn: Lsn(1) }]
+        );
     }
 
     #[test]

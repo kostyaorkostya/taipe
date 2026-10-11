@@ -51,7 +51,7 @@ pub fn verify(append: &Append) -> Result<Vec<Digest>, AppendError> {
         .collect::<Result<Vec<Digest>, AppendError>>()?;
     let computed = digests
         .iter()
-        .fold(append.before, |chain, &digest| chain.link(digest));
+        .fold(append.before, |chain, &digest| chain.link_line(digest));
     if computed == append.after {
         Ok(digests)
     } else {

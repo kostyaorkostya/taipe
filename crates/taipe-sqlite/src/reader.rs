@@ -30,10 +30,8 @@ impl SqliteReader {
         .map_err(StorageError::new)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(StorageError::new)?;
         schema::check(&conn)?;
-        Ok(Self {
-            conn,
-            reads: Reads::new()?,
-        })
+        let reads = Reads::new(&conn)?;
+        Ok(Self { conn, reads })
     }
 }
 
@@ -52,7 +50,7 @@ impl LogRead for SqliteReader {
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        Reads::topic_chain(&self.conn, lsn)
+        self.reads.topic_chain(&self.conn, lsn)
     }
 }
 
@@ -175,7 +173,7 @@ mod tests {
         let base = before.unwrap_or(Head::empty(generation));
         let after = lines
             .iter()
-            .fold(base.chain, |chain, line| chain.link(Digest::of(line)));
+            .fold(base.chain, |chain, line| chain.link_line(Digest::of(line)));
         let append = Append {
             harness: Harness(String::from("claude-code")),
             generation,

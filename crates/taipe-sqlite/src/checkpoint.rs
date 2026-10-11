@@ -69,7 +69,7 @@ mod tests {
             .collect();
         let after = lines
             .iter()
-            .fold(base.chain, |chain, line| chain.link(Digest::of(line)));
+            .fold(base.chain, |chain, line| chain.link_line(Digest::of(line)));
         let append = Append {
             harness: Harness(String::from("claude-code")),
             generation: 0,

@@ -72,8 +72,14 @@ must pass the same tests.
   cursor, carries the topic chain at its LSN and is checked on use; a
   mismatch means the log no longer agrees with what the holder saw.
 - The topic chain links every entry in LSN order:
-  topic(0) = 32 zero bytes, topic(n) = H(topic(n−1) ‖ leaf(entry(n))). The
-  leaf is BLAKE3 in key-derivation mode with the context
+  topic(0) = seed, topic(n) = Hₗ(topic(n−1) ‖ leaf(entry(n))). The seed is
+  BLAKE3 key derivation with the context `taipe topic chain seed v1` over
+  the topic's id, 16 random bytes made when the topic is created and kept
+  through renames, so chains of different topics disagree from the start.
+  Hₗ is keyed BLAKE3 whose key is derived from the context
+  `taipe topic chain link v1`, so no value of the generation chain can pass
+  for one of the topic chain. The leaf is BLAKE3 in key-derivation mode
+  with the context
   `taipe topic chain leaf v1`, over identity (u64), path (u64 length, then
   bytes), harness (u64 length, then UTF-8), generation (u32), seq, offset
   and len (u64 each), all little-endian, then `digest` and `stored_digest`.
@@ -91,9 +97,12 @@ must pass the same tests.
   contiguous: their byte offsets follow each other, and `seq` numbers them
   from 0.
 - Every entry has a BLAKE3 digest, chained within its generation:
-  chain(i) = H(chain(i−1) ‖ H(entry(i))), where chain(−1), the chain of an
-  empty generation, is 32 zero bytes. A head's chain covers every entry
-  before its end, so one value commits to the whole prefix.
+  chain(i) = Hₘ(chain(i−1) ‖ H(entry(i))), where chain(−1), the chain of an
+  empty generation, is 32 zero bytes, and Hₘ is keyed BLAKE3 whose key is
+  derived from the context `taipe generation chain link v1`. A head's chain
+  covers every entry before its end, so one value commits to the whole
+  prefix. The collector computes this chain too and never learns its topic,
+  so its start is the same for every topic.
 
 ```rust
 pub trait LogWrite {
@@ -167,7 +176,8 @@ pub struct Entry {
   consumes. `read_stream` walks one generation of one stream; the context
   around a hit (`grep -C`) is a lookup by LSN followed by a `read_stream`.
   `topic_chain` answers the agreement check without decoding entries: the
-  empty chain for LSN 0, nothing past the last entry.
+  topic's seed for LSN 0, nothing past the last entry. An index records the
+  seed too, so it also notices being paired with another topic's log.
 
 An append is decided atomically with storing its lines:
 
@@ -493,8 +503,9 @@ appeared in a log, for longer than the agent keeps its own copy.
   database file per topic. The topic boundary is a file boundary: each topic
   has its own writer lock, is backed up, exported or deleted on its own, and
   no query can reach another topic's data.
-- The log, immutable and the source of truth: streams (identity, path),
-  harness names, a head per generation (end offset, seq, chain) and entries
+- The log, immutable and the source of truth: the topic's id, streams
+  (identity, path), harness names, a head per generation (end offset, seq,
+  chain) and entries
   (LSN, stream, harness, generation, seq, offset, digest, compressed bytes,
   topic chain). The writer assigns LSNs itself, one past the last, and reads
   the last topic chain inside the append's transaction rather than caching

@@ -12,6 +12,7 @@ use taipe_core::log::{
 };
 
 use crate::codec::{Codec, Decoder};
+use crate::schema;
 
 // The columns `entry` reads, in the order it reads them.
 macro_rules! entry_columns {
@@ -28,12 +29,15 @@ pub const TOPIC_BATCH: i64 = 10_000;
 /// [`Scrub`](taipe_core::log::Scrub) queries, shared by every connection that
 /// reads a topic's log.
 pub struct Reads {
+    seed: Digest,
     decoder: RefCell<Decoder>,
 }
 
 impl Reads {
-    pub fn new() -> Result<Self, StorageError> {
+    /// Reads the topic's id from `conn` to seed its topic chain.
+    pub fn new(conn: &Connection) -> Result<Self, StorageError> {
         Ok(Self {
+            seed: schema::topic_id(conn)?.seed(),
             decoder: RefCell::new(Decoder::new().map_err(StorageError::new)?),
         })
     }
@@ -104,9 +108,9 @@ impl Reads {
         .map_err(StorageError::new)
     }
 
-    pub fn topic_chain(conn: &Connection, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+    pub fn topic_chain(&self, conn: &Connection, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         if lsn == Lsn(0) {
-            return Ok(Some(Digest::EMPTY_CHAIN));
+            return Ok(Some(self.seed));
         }
         let Ok(lsn) = i64::try_from(lsn.0) else {
             return Ok(None);
@@ -144,15 +148,15 @@ impl Reads {
                 report.problems.extend(problems);
             }
         }
-        report.topic_problems = scrub_topic(conn).map_err(StorageError::new)?;
+        report.topic_problems = scrub_topic(conn, self.seed).map_err(StorageError::new)?;
         Ok(report)
     }
 }
 
 /// Walks the topic chain in batches of [`TOPIC_BATCH`] LSNs, each one
 /// statement and so one short read transaction. Entry bytes are not read.
-fn scrub_topic(conn: &Connection) -> rusqlite::Result<Vec<TopicProblem>> {
-    let mut check = TopicCheck::default();
+fn scrub_topic(conn: &Connection, seed: Digest) -> rusqlite::Result<Vec<TopicProblem>> {
+    let mut check = TopicCheck::new(seed);
     let mut after = 0;
     loop {
         let mut statement = conn.prepare_cached(
@@ -166,7 +170,7 @@ fn scrub_topic(conn: &Connection) -> rusqlite::Result<Vec<TopicProblem>> {
              LIMIT :limit",
         )?;
         let mut rows = statement.query(named_params! { ":after": after, ":limit": TOPIC_BATCH })?;
-        let mut seen = 0;
+        let mut rows_in_batch = 0;
         while let Some(row) = rows.next()? {
             let lsn: u64 = row.get(0)?;
             let stream = StreamId {
@@ -186,9 +190,9 @@ fn scrub_topic(conn: &Connection) -> rusqlite::Result<Vec<TopicProblem>> {
             };
             check.entry(Lsn(lsn), leaf.digest(), Digest::from_bytes(row.get(10)?));
             after = lsn;
-            seen += 1;
+            rows_in_batch += 1;
         }
-        if seen < TOPIC_BATCH {
+        if rows_in_batch < TOPIC_BATCH {
             return Ok(check.finish());
         }
     }

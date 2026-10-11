@@ -1,5 +1,5 @@
 use rusqlite::{Connection, TransactionBehavior};
-use taipe_core::log::StorageError;
+use taipe_core::log::{StorageError, TopicId};
 
 const VERSION: u32 = 1;
 
@@ -42,7 +42,19 @@ CREATE TABLE entries (
     UNIQUE (stream, generation, seq),
     UNIQUE (stream, generation, offset)
 ) STRICT;
+
+CREATE TABLE topic (
+    id BLOB NOT NULL CHECK (length(id) = 16)
+) STRICT;
+
+INSERT INTO topic (id) VALUES (randomblob(16));
 ";
+
+pub fn topic_id(conn: &Connection) -> Result<TopicId, StorageError> {
+    conn.query_row("SELECT id FROM topic", [], |row| row.get(0))
+        .map(TopicId)
+        .map_err(StorageError::new)
+}
 
 pub fn check(conn: &Connection) -> Result<(), StorageError> {
     let version: u32 = conn

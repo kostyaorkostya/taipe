@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn,
-    Report, Scrub, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
+    Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, classify, verify,
 };
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
@@ -57,10 +57,11 @@ impl SqliteLog {
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(StorageError::new)?;
         schema::migrate(&mut conn)?;
+        let reads = Reads::new(&conn)?;
         Ok(Self {
             conn,
             encoder: Encoder::new().map_err(StorageError::new)?,
-            reads: Reads::new()?,
+            reads,
         })
     }
 
@@ -119,7 +120,7 @@ impl LogRead for SqliteLog {
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        Reads::topic_chain(&self.conn, lsn)
+        self.reads.topic_chain(&self.conn, lsn)
     }
 }
 
@@ -208,7 +209,7 @@ fn store(
             stored_digest,
         };
         lsn += 1;
-        topic_chain = topic_chain.link(leaf.digest());
+        topic_chain = topic_chain.link_leaf(leaf.digest());
         insert.execute(named_params! {
             ":lsn": lsn,
             ":topic_chain": topic_chain.as_bytes(),
@@ -228,15 +229,21 @@ fn store(
     Ok(end)
 }
 
-/// Returns the last LSN and its topic chain, read inside the append's write
-/// transaction rather than cached, so a rolled-back append leaves nothing
-/// ahead of the database.
+/// Returns the last LSN and its topic chain, or `0` and the topic's seed when
+/// there are no entries. Read inside the append's write transaction rather
+/// than cached, so a rolled-back append leaves nothing ahead of the database.
 fn last_entry(conn: &Connection) -> rusqlite::Result<(i64, Digest)> {
-    Ok(conn
+    let last = conn
         .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
         .query_row([], |row| Ok((row.get(0)?, Digest::from_bytes(row.get(1)?))))
-        .optional()?
-        .unwrap_or((0, Digest::EMPTY_CHAIN)))
+        .optional()?;
+    if let Some(last) = last {
+        return Ok(last);
+    }
+    let id = conn
+        .prepare_cached("SELECT id FROM topic")?
+        .query_row([], |row| row.get(0))?;
+    Ok((0, TopicId(id).seed()))
 }
 
 fn stream_id(conn: &Connection, stream: &StreamId) -> rusqlite::Result<Option<i64>> {
@@ -353,6 +360,7 @@ mod tests {
     };
 
     use super::SqliteLog;
+    use crate::SqliteReader;
     use crate::codec::Codec;
 
     fn in_memory() -> SqliteLog {
@@ -375,7 +383,7 @@ mod tests {
             generation: 0,
             start: 0,
             before: Digest::EMPTY_CHAIN,
-            after: Digest::EMPTY_CHAIN.link(Digest::of(&line)),
+            after: Digest::EMPTY_CHAIN.link_line(Digest::of(&line)),
             lines: vec![Line::Whole(line)],
         };
 
@@ -394,6 +402,20 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn each_topic_file_keeps_its_own_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.sqlite");
+        let two = dir.path().join("two.sqlite");
+        let seed = |log: &dyn LogRead| log.topic_chain(Lsn(0)).unwrap().unwrap();
+
+        let first = seed(&SqliteLog::open(&one).unwrap());
+        assert_ne!(first, Digest::EMPTY_CHAIN);
+        assert_ne!(first, seed(&SqliteLog::open(&two).unwrap()));
+        assert_eq!(first, seed(&SqliteLog::open(&one).unwrap()));
+        assert_eq!(first, seed(&SqliteReader::open(&one).unwrap()));
     }
 
     #[test]
@@ -420,7 +442,7 @@ mod tests {
         let after = [&repetitive, &short]
             .iter()
             .fold(Digest::EMPTY_CHAIN, |chain, line| {
-                chain.link(Digest::of(line))
+                chain.link_line(Digest::of(line))
             });
         let append = Append {
             harness: Harness(String::from("claude-code")),

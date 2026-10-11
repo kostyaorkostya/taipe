@@ -19,7 +19,7 @@ pub use scrub::{
     GenerationCheck, Problem, ProblemKind, Report, Scrub, TopicCheck, TopicProblem,
     missing_generations,
 };
-pub use topic::Leaf;
+pub use topic::{Leaf, TopicId};
 
 pub trait LogWrite {
     /// # Errors
@@ -103,7 +103,7 @@ impl Head {
     pub fn push(&mut self, len: u64, digest: Digest) {
         self.end += len;
         self.seq += 1;
-        self.chain = self.chain.link(digest);
+        self.chain = self.chain.link_line(digest);
     }
 }
 

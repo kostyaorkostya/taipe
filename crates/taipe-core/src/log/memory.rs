@@ -3,13 +3,14 @@ use std::ops::Range;
 
 use super::{
     Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, Leaf, LogRead, LogWrite,
-    Lsn, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, Verdict, classify,
-    verify,
+    Lsn, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId, Verdict,
+    classify, verify,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct MemoryLog {
+    seed: Digest,
     entries: Vec<Entry>,
     streams: HashMap<StreamId, Vec<Generation>>,
 }
@@ -21,6 +22,15 @@ struct Generation {
 }
 
 impl MemoryLog {
+    #[must_use]
+    pub fn new(topic: TopicId) -> Self {
+        Self {
+            seed: topic.seed(),
+            entries: Vec::new(),
+            streams: HashMap::new(),
+        }
+    }
+
     fn entry(&self, lsn: Lsn) -> &Entry {
         entry(&self.entries, lsn)
     }
@@ -54,7 +64,7 @@ impl MemoryLog {
         let mut topic_chain = self
             .entries
             .last()
-            .map_or(Digest::EMPTY_CHAIN, |last| last.topic_chain);
+            .map_or(self.seed, |last| last.topic_chain);
         for (line, digest) in append.lines.iter().zip(digests) {
             let lsn = Lsn(self.entries.len() as u64 + 1);
             let len = line.len();
@@ -69,7 +79,7 @@ impl MemoryLog {
                 digest,
                 stored_digest,
             };
-            topic_chain = topic_chain.link(leaf.digest());
+            topic_chain = topic_chain.link_leaf(leaf.digest());
             self.entries.push(Entry {
                 lsn,
                 stream: stream.clone(),
@@ -144,7 +154,7 @@ impl LogRead for MemoryLog {
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         Ok(match lsn {
-            Lsn(0) => Some(Digest::EMPTY_CHAIN),
+            Lsn(0) => Some(self.seed),
             Lsn(n) => usize::try_from(n - 1)
                 .ok()
                 .and_then(|index| self.entries.get(index))
@@ -171,7 +181,7 @@ impl Scrub for MemoryLog {
                 report.problems.extend(problems);
             }
         }
-        let mut topic = TopicCheck::default();
+        let mut topic = TopicCheck::new(self.seed);
         for entry in &self.entries {
             topic.entry(entry.lsn, entry.leaf().digest(), entry.topic_chain);
         }
@@ -213,5 +223,22 @@ fn entry(entries: &[Entry], lsn: Lsn) -> &Entry {
 
 #[cfg(test)]
 mod tests {
-    crate::log_conformance!(super::MemoryLog::default);
+    use super::MemoryLog;
+    use crate::log::{LogRead, Lsn, TopicId};
+
+    fn memory_log() -> MemoryLog {
+        MemoryLog::new(TopicId([7; 16]))
+    }
+
+    crate::log_conformance!(memory_log);
+
+    #[test]
+    fn topics_start_their_chains_apart() {
+        let one = MemoryLog::new(TopicId([1; 16]));
+        let two = MemoryLog::new(TopicId([2; 16]));
+        assert_ne!(
+            one.topic_chain(Lsn(0)).unwrap(),
+            two.topic_chain(Lsn(0)).unwrap()
+        );
+    }
 }

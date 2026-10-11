@@ -4,6 +4,21 @@ use super::{Digest, Entry, Harness, StreamId};
 
 const CONTEXT: &str = "taipe topic chain leaf v1";
 
+/// Identifies a topic for good: random, made when the topic is created, and
+/// kept through renames.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TopicId(pub [u8; 16]);
+
+impl TopicId {
+    /// Returns the topic chain at `Lsn(0)`. Seeding the chain with the topic
+    /// binds every later value to it, so a log and an index from different
+    /// topics disagree even before the first entry.
+    #[must_use]
+    pub fn seed(&self) -> Digest {
+        Digest::from_bytes(blake3::derive_key("taipe topic chain seed v1", &self.0))
+    }
+}
+
 /// Everything a parser can observe about an entry, which the topic chain
 /// commits to. The LSN is left out: an entry's place in the chain gives it.
 #[derive(Clone, Copy, Debug)]
@@ -68,8 +83,10 @@ mod tests {
     // in docs/design.md, not with this code.
     const STUB_LEAF: &str = "04d5c31060984e1d341153231ce1bf5258a32df289fc2517142e6ff0d5179515";
     const NEXT_LEAF: &str = "f76bf1890c3b8d021b741398590b77778861c43c5a5b4cc0fba20a2402b1fc73";
-    const CHAIN_1: &str = "c3643403498c99ceed567107ab6af3ce5d711e85a3a7a066b35f933c78741e07";
-    const CHAIN_2: &str = "1da4d5145535393106e52641d57b95e157879d96a82eecb37b508f2ff36ae5c8";
+    const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";
+    const CHAIN_1: &str = "a8d50545afa6d7f26d8af616014c146485d1f523befd941a314170d842b290ed";
+    const CHAIN_2: &str = "328b300c6fe04855348f0f691fa57a6b2dc3b931db2932844301002618383417";
+    const GENERATION: &str = "a778de18eeb32aa405586a115f5372d0d683df1e71845120767bdcc97de8d7d7";
 
     #[test]
     fn leaf_and_chain_match_known_answers() {
@@ -105,8 +122,15 @@ mod tests {
 
         assert_eq!(stub.to_string(), STUB_LEAF);
         assert_eq!(whole.to_string(), NEXT_LEAF);
-        let chain = Digest::EMPTY_CHAIN.link(stub);
+        let seed = TopicId([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]).seed();
+        assert_eq!(seed.to_string(), SEED);
+        let chain = seed.link_leaf(stub);
         assert_eq!(chain.to_string(), CHAIN_1);
-        assert_eq!(chain.link(whole).to_string(), CHAIN_2);
+        assert_eq!(chain.link_leaf(whole).to_string(), CHAIN_2);
+
+        let generation = Digest::EMPTY_CHAIN
+            .link_line(Digest::of(line))
+            .link_line(Digest::of(next));
+        assert_eq!(generation.to_string(), GENERATION);
     }
 }
