@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use super::{
     Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, Leaf, LogRead, LogWrite,
-    Lsn, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId, Verdict,
+    Lsn, ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId, Verdict,
     classify, verify,
 };
 
@@ -125,10 +125,10 @@ impl LogWrite for MemoryLog {
 }
 
 impl LogRead for MemoryLog {
-    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError> {
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         let start = usize::try_from(from.0.saturating_sub(1))
             .map_or(self.entries.len(), |start| start.min(self.entries.len()));
-        Ok(self.entries[start..].iter().take(limit).cloned().collect())
+        limit.take(self.entries[start..].iter().cloned().map(Ok))
     }
 
     fn read_stream(

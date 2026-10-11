@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::{
-    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, Report,
+    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit, Report,
     StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
 };
 
@@ -46,12 +46,12 @@ impl Reads {
         &self,
         conn: &Connection,
         from: Lsn,
-        limit: usize,
+        limit: ReadLimit,
     ) -> Result<Vec<Entry>, StorageError> {
         let Ok(from) = i64::try_from(from.0) else {
             return Ok(Vec::new());
         };
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let entries = i64::try_from(limit.entries).unwrap_or(i64::MAX);
         let mut decoder = self.decoder.borrow_mut();
         conn.prepare_cached(concat!(
             "SELECT ",
@@ -64,10 +64,11 @@ impl Reads {
               LIMIT :limit",
         ))
         .and_then(|mut stmt| {
-            stmt.query_map(named_params! { ":from": from, ":limit": limit }, |row| {
-                entry(row, &mut decoder)
-            })?
-            .collect()
+            limit.take(
+                stmt.query_map(named_params! { ":from": from, ":limit": entries }, |row| {
+                    entry(row, &mut decoder)
+                })?,
+            )
         })
         .map_err(StorageError::new)
     }

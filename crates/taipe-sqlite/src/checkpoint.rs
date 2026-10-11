@@ -49,7 +49,7 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn, StreamId,
+        Append, Appended, Digest, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit, StreamId,
     };
 
     use super::CheckpointMode;
@@ -118,7 +118,7 @@ mod tests {
         let done = log.checkpoint(CheckpointMode::Truncate).unwrap().unwrap();
         assert!(done.completed);
         assert_eq!(wal_len(&path), 0);
-        assert_eq!(log.read(Lsn(0), usize::MAX).unwrap().len(), 50);
+        assert_eq!(log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 50);
     }
 
     #[test]

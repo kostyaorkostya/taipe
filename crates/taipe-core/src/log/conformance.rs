@@ -12,7 +12,7 @@ use bytes::Bytes;
 
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Line,
-    LogRead, LogWrite, Lsn, Report, Scrub, StreamId,
+    LogRead, LogWrite, Lsn, ReadLimit, Report, Scrub, StreamId,
 };
 
 #[macro_export]
@@ -41,6 +41,7 @@ macro_rules! log_conformance {
             lsns_follow_commit_order_across_streams,
             first_lsn_is_one,
             read_respects_from_and_limit,
+            read_stops_at_the_entry_that_reaches_the_byte_limit,
             read_stream_selects_generation_and_seqs,
             identities_never_share_a_stream,
             stub_covers_the_whole_line,
@@ -120,12 +121,12 @@ fn head_of(log: &dyn Log, stream: &StreamId) -> Option<Head> {
     log.head(stream).expect("head")
 }
 
-fn read(log: &dyn Log, from: Lsn, limit: usize) -> Vec<Entry> {
+fn read(log: &dyn Log, from: Lsn, limit: ReadLimit) -> Vec<Entry> {
     log.read(from, limit).expect("read")
 }
 
 fn all(log: &dyn Log) -> Vec<Entry> {
-    read(log, Lsn(0), usize::MAX)
+    read(log, Lsn(0), ReadLimit::UNLIMITED)
 }
 
 fn entries_of(log: &dyn Log, stream: &StreamId, generation: u32, seqs: Range<u64>) -> Vec<Entry> {
@@ -380,17 +381,37 @@ pub fn lsns_follow_commit_order_across_streams(log: &mut dyn Log) {
 pub fn first_lsn_is_one(log: &mut dyn Log) {
     seed(log, &stream(1, "a"), A);
     assert_eq!(all(log)[0].lsn, Lsn(1));
-    assert_eq!(read(log, Lsn(1), usize::MAX), all(log));
+    assert_eq!(read(log, Lsn(1), ReadLimit::UNLIMITED), all(log));
 }
 
 pub fn read_respects_from_and_limit(log: &mut dyn Log) {
     let s = stream(1, "a");
     seed(log, &s, A);
     let entries = all(log);
-    assert_eq!(read(log, entries[1].lsn, 1), entries[1..2]);
-    assert_eq!(read(log, entries[1].lsn, usize::MAX), entries[1..]);
-    assert_eq!(read(log, Lsn(0), 0), Vec::new());
-    assert_eq!(read(log, Lsn(entries[2].lsn.0 + 1), usize::MAX), Vec::new());
+    assert_eq!(read(log, entries[1].lsn, ReadLimit::entries(1)), entries[1..2]);
+    assert_eq!(read(log, entries[1].lsn, ReadLimit::UNLIMITED), entries[1..]);
+    assert_eq!(read(log, Lsn(0), ReadLimit::entries(0)), Vec::new());
+    assert_eq!(read(log, Lsn(entries[2].lsn.0 + 1), ReadLimit::UNLIMITED), Vec::new());
+}
+
+pub fn read_stops_at_the_entry_that_reaches_the_byte_limit(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    seed(log, &s, A);
+    let entries = all(log);
+    let limit = |entries: usize, bytes: usize| ReadLimit {
+        entries,
+        bytes: bytes as u64,
+    };
+    let one = "one\n".len();
+    let two = "two\n".len();
+    assert_eq!(read(log, Lsn(0), limit(usize::MAX, 0)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), limit(usize::MAX, 1)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), limit(usize::MAX, one)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), limit(usize::MAX, one + 1)), entries[..2]);
+    assert_eq!(read(log, Lsn(0), limit(usize::MAX, one + two)), entries[..2]);
+    assert_eq!(read(log, Lsn(0), limit(1, usize::MAX)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), limit(0, usize::MAX)), Vec::new());
+    assert_eq!(read(log, entries[1].lsn, limit(usize::MAX, 0)), entries[1..2]);
 }
 
 pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {

@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
-use taipe_core::log::{Digest, Entry, LogRead, Lsn, Report, Scrub, StorageError, StreamId};
+use taipe_core::log::{Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId};
 
 use crate::log::BUSY_TIMEOUT;
 use crate::read::Reads;
@@ -36,7 +36,7 @@ impl SqliteReader {
 }
 
 impl LogRead for SqliteReader {
-    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError> {
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         self.reads.read(&self.conn, from, limit)
     }
 
@@ -69,7 +69,7 @@ mod tests {
     use rusqlite::Connection;
     use taipe_core::log::{
         Append, AppendError, Appended, Digest, Entry, Harness, Head, IdentityId, Line, LogRead,
-        LogWrite, Lsn, ProblemKind, Report, Scrub, StorageError, StreamId, TopicProblem,
+        LogWrite, Lsn, ProblemKind, ReadLimit, Report, Scrub, StorageError, StreamId, TopicProblem,
     };
     use tempfile::TempDir;
 
@@ -95,7 +95,7 @@ mod tests {
     }
 
     impl LogRead for WriterAndReader {
-        fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError> {
+        fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
             self.reader.read(from, limit)
         }
 

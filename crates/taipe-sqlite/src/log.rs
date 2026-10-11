@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn, ReadLimit,
     Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, classify, verify,
 };
 
@@ -106,7 +106,7 @@ impl Scrub for SqliteLog {
 }
 
 impl LogRead for SqliteLog {
-    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError> {
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         self.reads.read(&self.conn, from, limit)
     }
 
@@ -356,7 +356,7 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, StreamId,
+        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit, StreamId,
     };
 
     use super::SqliteLog;
@@ -391,12 +391,12 @@ mod tests {
         let Appended::Committed(head) = log.append(&stream, append).unwrap() else {
             panic!("expected Committed");
         };
-        let entries = log.read(Lsn(0), usize::MAX).unwrap();
+        let entries = log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
         drop(log);
 
         let log = SqliteLog::open(&path).unwrap();
         assert_eq!(log.head(&stream).unwrap(), Some(head));
-        assert_eq!(log.read(Lsn(0), usize::MAX).unwrap(), entries);
+        assert_eq!(log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), entries);
         let mode: String = log
             .conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(stored[1], (Codec::Raw.id(), short.len()));
 
         let read: Vec<Bytes> = log
-            .read(Lsn(0), usize::MAX)
+            .read(Lsn(0), ReadLimit::UNLIMITED)
             .unwrap()
             .into_iter()
             .map(|entry| entry.bytes)

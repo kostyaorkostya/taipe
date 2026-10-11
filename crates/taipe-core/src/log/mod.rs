@@ -41,10 +41,13 @@ pub trait LogWrite {
 }
 
 pub trait LogRead {
+    /// Returns the entries from `from` on in LSN order, as many as `limit`
+    /// admits.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the store fails.
-    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError>;
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
 
     /// # Errors
     ///
@@ -69,6 +72,53 @@ pub trait LogRead {
 /// precedes every entry.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Lsn(pub u64);
+
+/// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the
+/// entry that brings their stored bytes to `bytes`. Unless `entries` is 0 it
+/// returns at least one entry if there is one, so one entry larger than
+/// `bytes` still gets read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReadLimit {
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+impl ReadLimit {
+    pub const UNLIMITED: Self = Self {
+        entries: usize::MAX,
+        bytes: u64::MAX,
+    };
+
+    #[must_use]
+    pub const fn entries(entries: usize) -> Self {
+        Self {
+            entries,
+            bytes: u64::MAX,
+        }
+    }
+
+    /// Collects `entries` up to the limit, pulling no more than it admits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `entries` yields.
+    pub fn take<E>(
+        self,
+        entries: impl IntoIterator<Item = Result<Entry, E>>,
+    ) -> Result<Vec<Entry>, E> {
+        let mut taken = Vec::new();
+        let mut bytes = 0u64;
+        let mut entries = entries.into_iter();
+        while taken.len() < self.entries && (taken.is_empty() || bytes < self.bytes) {
+            let Some(entry) = entries.next().transpose()? else {
+                break;
+            };
+            bytes = bytes.saturating_add(entry.bytes.len() as u64);
+            taken.push(entry);
+        }
+        Ok(taken)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct IdentityId(pub u64);

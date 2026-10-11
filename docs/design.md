@@ -112,7 +112,7 @@ pub trait LogWrite {
 }
 
 pub trait LogRead {
-    fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError>;
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
     fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
         -> Result<Vec<Entry>, StorageError>;
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
@@ -125,6 +125,8 @@ pub enum AppendError {
 }
 
 pub struct Head { generation: u32, end: u64, seq: u64, chain: Digest }
+
+pub struct ReadLimit { entries: usize, bytes: u64 }
 
 pub struct Append {
     harness: Harness,
@@ -173,7 +175,10 @@ pub struct Entry {
   every connection queue up for it; that queue is where LSN order comes
   from. `LogRead` is shared by the indexer and the query path.
 - `read` walks the topic in commit order, which is what the indexer
-  consumes. `read_stream` walks one generation of one stream; the context
+  consumes. It stops at the limit's entry count or after the entry that
+  brings the stored bytes to its byte budget, whichever comes first, and
+  returns at least one entry, so a batch is bounded in memory by the
+  budget plus one line under the length ceiling. `read_stream` walks one generation of one stream; the context
   around a hit (`grep -C`) is a lookup by LSN followed by a `read_stream`.
   `topic_chain` answers the agreement check without decoding entries: the
   topic's seed for LSN 0, nothing past the last entry. An index records the
@@ -211,32 +216,64 @@ conflict on it reports that head.
 ### Indexing
 
 ```rust
-pub trait Parser {
-    fn parse(&self, entry: &Entry, state: &mut StreamState) -> Vec<Doc>;
+pub trait Parser: Send + Sync {
+    fn parse(&self, entry: &Entry) -> Vec<Doc>;
 }
 
-pub trait IndexWrite {
-    fn watermark(&self) -> Lsn;
-    fn apply(&mut self, docs: &[Doc], upto: Lsn);
+pub trait IndexRead {
+    fn header(&self) -> Result<Option<Header>, StorageError>;
+    fn position(&self) -> Result<Checkpoint, StorageError>;
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError>;
+    fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
+        -> Result<Vec<Doc>, StorageError>;
 }
+
+pub trait IndexWrite: IndexRead {
+    fn reset(&mut self, header: Header) -> Result<(), StorageError>;
+    fn apply(&mut self, batch: Batch) -> Result<(), StorageError>;
+    fn rewind(&mut self, to: Lsn) -> Result<(), StorageError>;
+}
+
+pub struct Header { pub seed: Digest, pub parsers: u32 }
+
+pub struct Checkpoint { pub lsn: Lsn, pub topic_chain: Digest }
+
+pub struct Batch { pub docs: Vec<Doc>, pub upto: Checkpoint }
 
 pub struct Doc {
     pub id: DocId,              // (lsn, n): the n-th doc parsed from an entry
-    pub ts: Option<Timestamp>,
+    pub key: DocKey,
+    pub ts: Option<Timestamp>,  // Unix milliseconds
     pub session: Option<SessionId>,
+    pub agent: Option<String>,
     pub kind: Kind,
     pub tool: Option<String>,
+    pub call: Option<String>,
     pub text: String,
+    pub truncated: bool,
 }
+
+pub enum DocKey { Record(String), Line { stream: StreamId, digest: Digest } }
 
 pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
 ```
 
-- Indexing is a fold over the log: the indexer reads from its watermark,
-  parses each entry with the parser for its harness and producer version, and
-  applies the documents and the new watermark together.
-- An index's state is a function of the log up to its watermark and the
-  parser versions, so rebuilding it from LSN 0 gives the same results.
+- Indexing is a fold over the log: the indexer reads from its position,
+  parses each entry with the parser for its harness, and applies the docs
+  and the new checkpoint together. It relinks the topic chain over the
+  entries it reads, so an index only ever extends the chain it covers.
+- A parser sees one entry and nothing else, so an index's state is a
+  function of the log up to its position and the parsers' version, and
+  rebuilding it from LSN 0 gives the same results.
+- The index is its own database, so indexing never takes the log's writer
+  lock, and a power loss can leave it ahead of the log. Each batch records
+  a checkpoint, the topic chain at its last LSN. On open the indexer
+  compares the index's position with the log; if they disagree, it
+  binary-searches the checkpoints for the last one the log agrees with and
+  rewinds the index to it. Agreement at an LSN implies agreement before it,
+  so the search is sound. The index's header holds the topic's seed and the
+  parsers' version; a different seed means another topic's log, a
+  different version new parsers, and either empties the index.
 - A doc is one part of the conversation, and its kind says which: what the
   user typed (`Prompt`), the agent's own prose (`Response`), a tool
   invocation with its name and input (`ToolCall`), what the tool returned
@@ -245,9 +282,21 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
 - `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
   the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Agents
   name their tools differently, and taipe passes the names through as they
-  are.
-- The parser caps each doc's text, so the reference and FTS5 search the same
-  text.
+  are. A tool result names only its invocation, by `call`, so applying a
+  `ToolOutput` without a tool takes the tool of the first stored `ToolCall`
+  with the same `call`; if that has not been indexed yet, the tool stays
+  unknown.
+- Copies of a record are indexed once: the first doc with a given `key` and
+  `n` wins, and later copies are skipped. `key` is the harness's record id,
+  or for a record without one, its line within its stream. Resumed and
+  forked sessions copy earlier records into a new file, and a rewritten
+  file sends every line again as a new generation.
+- `session` is the session the doc belongs to; a subagent's docs carry its
+  parent's session and their own `agent`.
+- The parser caps each doc's text at 16 KiB, cut at a character boundary,
+  and marks it `truncated`, so the reference and FTS5 search the same text.
+- Docs are never changed after they are applied, and only a rewind removes
+  any, so the docs up to a position stay the same while the index grows.
 
 ### Search
 
