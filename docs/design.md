@@ -415,9 +415,10 @@ appeared in a log, for longer than the agent keeps its own copy.
   rest as it streams past, so line length never bounds the collector's
   memory. The ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default.
-- A line containing NUL bytes is retried, and stored flagged if they
-  persist. JSON never contains raw NULs, but a filesystem can expose
-  zero-filled regions after a crash or over NFS.
+- A line containing NUL bytes is retried, and stored as read if they
+  persist; the indexer treats a line with NULs as damaged. JSON never
+  contains raw NULs, but a filesystem can expose zero-filled regions after
+  a crash or over NFS.
 - A write-once file is a stream with one entry per generation. It is sent
   once its size, inode and change times stay the same across two scans; the
   collector stats it again after reading it, and a later change arrives as
