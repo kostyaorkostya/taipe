@@ -64,8 +64,14 @@ must pass the same tests.
 ### Log
 
 - A topic is an append-only log. Each entry gets an LSN, its position in the
-  topic's log: assigned at commit, strictly increasing from 1, never reused.
-  LSN 0 precedes every entry, so it is the watermark of an empty index.
+  topic's log: assigned at commit, strictly increasing from 1. LSN 0
+  precedes every entry, so it is the watermark of an empty index.
+- A power loss or kernel crash can roll back the newest commits (see
+  Storage), and their LSNs are then assigned again. Inside the database
+  nothing notices, since the index rolls back with the log. A reference
+  held outside it, such as a search hit or a cursor, carries the entry's
+  digest along with its LSN and is checked on use; a mismatch is reported as
+  a stale reference.
 - A stream is a sequence of generations. When a source file is truncated or
   rewritten, its offsets restart at 0 in the next generation, and earlier
   generations stay in the log untouched. Within a generation, entries are
@@ -275,6 +281,9 @@ pub struct Hit {
   cursor carries that position, so later pages stay consistent while the log
   grows. `Relevance` pages through a capped candidate set; the time orders
   page by (time, LSN).
+- Hits and cursors carry the digest of the entry behind each LSN they hold,
+  and the server checks it on use, so a reference that a power loss made
+  stale is reported rather than resolved to a different entry.
 - Snippets come from one Rust function over the doc's text, shared by both
   implementations, so their output is identical. FTS5's `snippet()` is not
   used.
@@ -490,9 +499,13 @@ appeared in a log, for longer than the agent keeps its own copy.
   agent repeats in every session, images, and the query CLI's own results,
   which the next search would otherwise find again. NUL bytes are stripped
   from derived text.
-- WAL with `synchronous=NORMAL`. A power loss can roll back the most recent
-  commits but cannot corrupt the database; the heads roll back with the
-  entries, so the collector sends them again. Steady readers can starve
+- WAL with `synchronous=NORMAL`. A power loss or kernel crash can roll back
+  the most recent commits but cannot corrupt the database; a crash of the
+  server process alone loses nothing. The heads roll back with the entries,
+  so the collector sends them again. `synchronous=FULL` would make every
+  commit durable at the cost of a WAL fsync per append (about 0.7 ms on a
+  virtio disk); checking digests on references is preferred over that write
+  load. Steady readers can starve
   checkpoints, so the server watches the WAL's size and truncates it past a
   limit.
 - A scrub recomputes the chains over stored entries, which catches disk
