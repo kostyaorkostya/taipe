@@ -26,9 +26,10 @@ pub trait LogWrite {
     /// # Errors
     ///
     /// Returns [`AppendError::Corrupt`] if the chain over `append.lines`
-    /// starting from `append.before` is not `append.after`, and
-    /// [`AppendError::Storage`] if the store fails. Either way nothing is
-    /// stored.
+    /// starting from `append.before` is not `append.after`,
+    /// [`AppendError::InvalidStub`] if a stub's prefix is not shorter than its
+    /// line, and [`AppendError::Storage`] if the store fails. In every case
+    /// nothing is stored.
     fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError>;
 }
 
@@ -102,7 +103,53 @@ pub struct Append {
     pub start: u64,
     pub before: Digest,
     pub after: Digest,
-    pub lines: Vec<Bytes>,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Line {
+    Whole(Bytes),
+    /// First bytes of a line too long to store, with the whole line's length
+    /// and digest, so offsets and the chain still cover all of it.
+    Stub {
+        prefix: Bytes,
+        len: u64,
+        digest: Digest,
+    },
+}
+
+impl Line {
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Whole(bytes) => bytes.len() as u64,
+            Self::Stub { len, .. } => *len,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the bytes to store: the whole line, or a stub's prefix.
+    #[must_use]
+    pub fn stored(&self) -> &Bytes {
+        match self {
+            Self::Whole(bytes) | Self::Stub { prefix: bytes, .. } => bytes,
+        }
+    }
+
+    /// Returns the digest of [`Line::stored`], given the line's digest as
+    /// returned by [`verify`]. A stub's prefix is hashed here rather than
+    /// trusted.
+    #[must_use]
+    pub fn stored_digest(&self, digest: Digest) -> Digest {
+        match self {
+            Self::Whole(_) => digest,
+            Self::Stub { prefix, .. } => Digest::of(prefix),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,8 +167,21 @@ pub struct Entry {
     pub generation: u32,
     pub seq: u64,
     pub offset: u64,
+    pub len: u64,
+    /// Digest of the whole line, which the chain links. For a stub it is the
+    /// collector's claim.
     pub digest: Digest,
+    /// The whole line, or only its first bytes if it was stored as a stub.
     pub bytes: Bytes,
+    /// Digest of `bytes`, computed by the server.
+    pub stored_digest: Digest,
+}
+
+impl Entry {
+    #[must_use]
+    pub fn is_stub(&self) -> bool {
+        (self.bytes.len() as u64) < self.len
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -145,6 +205,8 @@ impl StorageError {
 pub enum AppendError {
     #[error(transparent)]
     Corrupt(#[from] Corrupt),
+    #[error("stub prefix of {prefix} bytes is not shorter than its line of {len}")]
+    InvalidStub { prefix: u64, len: u64 },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

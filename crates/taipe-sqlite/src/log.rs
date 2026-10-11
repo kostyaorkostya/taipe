@@ -96,7 +96,8 @@ impl LogRead for SqliteLog {
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.codec, e.bytes
+                        e.digest, e.codec, e.bytes, e.len,
+                        coalesce(e.stored_digest, e.digest)
                  FROM entries e
                  JOIN streams s ON s.id = e.stream
                  JOIN harnesses h ON h.id = e.harness
@@ -122,7 +123,8 @@ impl LogRead for SqliteLog {
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.codec, e.bytes
+                        e.digest, e.codec, e.bytes, e.len,
+                        coalesce(e.stored_digest, e.digest)
                  FROM streams s
                  JOIN entries e ON e.stream = s.id
                  JOIN harnesses h ON h.id = e.harness
@@ -190,7 +192,7 @@ fn store(
     let harness = harness_id(conn, &append.harness)?;
     let mut end = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
-        end.push(line.len() as u64, digest);
+        end.push(line.len(), digest);
     }
     conn.prepare_cached(
         "INSERT INTO heads (stream, generation, end, seq, chain) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -206,14 +208,16 @@ fn store(
     ])?;
 
     let mut insert = conn.prepare_cached(
-        "INSERT INTO entries (stream, generation, seq, offset, harness, digest, codec, bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO entries
+             (stream, generation, seq, offset, harness, digest, codec, bytes, len, stored_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?;
     let mut head = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
         let (codec, stored) = encoder
-            .encode(line)
+            .encode(line.stored())
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let stored_digest = line.stored_digest(digest);
         insert.execute(params![
             stream,
             head.generation,
@@ -223,8 +227,10 @@ fn store(
             digest.as_bytes(),
             codec.id(),
             stored.as_ref(),
+            line.len(),
+            (stored_digest != digest).then_some(stored_digest.as_bytes()),
         ])?;
-        head.push(line.len() as u64, digest);
+        head.push(line.len(), digest);
     }
     Ok(end)
 }
@@ -295,8 +301,10 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         generation: row.get(4)?,
         seq: row.get(5)?,
         offset: row.get(6)?,
+        len: row.get(10)?,
         digest: Digest::from_bytes(row.get(7)?),
         bytes,
+        stored_digest: Digest::from_bytes(row.get(11)?),
     })
 }
 
@@ -353,7 +361,7 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, IdentityId, LogRead, LogWrite, Lsn, StreamId,
+        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, StreamId,
     };
 
     use super::SqliteLog;
@@ -380,7 +388,7 @@ mod tests {
             start: 0,
             before: Digest::EMPTY_CHAIN,
             after: Digest::EMPTY_CHAIN.link(Digest::of(&line)),
-            lines: vec![line],
+            lines: vec![Line::Whole(line)],
         };
 
         let mut log = SqliteLog::open(&path).unwrap();
@@ -421,17 +429,18 @@ mod tests {
         };
         let repetitive = Bytes::from(br#"{"type":"user","cwd":"/home/a"}"#.repeat(64));
         let short = Bytes::from_static(b"x\n");
-        let lines = vec![repetitive.clone(), short.clone()];
-        let after = lines.iter().fold(Digest::EMPTY_CHAIN, |chain, line| {
-            chain.link(Digest::of(line))
-        });
+        let after = [&repetitive, &short]
+            .iter()
+            .fold(Digest::EMPTY_CHAIN, |chain, line| {
+                chain.link(Digest::of(line))
+            });
         let append = Append {
             harness: Harness(String::from("claude-code")),
             generation: 0,
             start: 0,
             before: Digest::EMPTY_CHAIN,
             after,
-            lines,
+            lines: vec![Line::Whole(repetitive.clone()), Line::Whole(short.clone())],
         };
         log.append(&stream, append).unwrap();
 

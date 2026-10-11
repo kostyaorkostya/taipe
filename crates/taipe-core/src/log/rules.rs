@@ -1,4 +1,4 @@
-use super::{Append, Corrupt, Digest, Head, StorageError};
+use super::{Append, AppendError, Corrupt, Digest, Head, Line, StorageError};
 
 /// Entries already stored in a stream's current generation.
 pub trait StoredDigests {
@@ -21,14 +21,34 @@ pub enum Verdict {
     Conflict(Head),
 }
 
-/// Returns the digest of every line of `append`.
+/// Returns the digest of every line of `append`. A stub's digest is taken as
+/// sent, since the bytes it covers never reach the server.
 ///
 /// # Errors
 ///
-/// Returns [`Corrupt`] if the lines do not chain from `append.before` to
-/// `append.after`.
-pub fn verify(append: &Append) -> Result<Vec<Digest>, Corrupt> {
-    let digests: Vec<Digest> = append.lines.iter().map(|line| Digest::of(line)).collect();
+/// Returns [`AppendError::InvalidStub`] if a stub's prefix is not shorter than
+/// its line, and [`AppendError::Corrupt`] if the lines do not chain from
+/// `append.before` to `append.after`.
+pub fn verify(append: &Append) -> Result<Vec<Digest>, AppendError> {
+    let digests = append
+        .lines
+        .iter()
+        .map(|line| match line {
+            Line::Whole(bytes) => Ok(Digest::of(bytes)),
+            Line::Stub {
+                prefix,
+                len,
+                digest,
+            } => {
+                let prefix = prefix.len() as u64;
+                if prefix < *len {
+                    Ok(*digest)
+                } else {
+                    Err(AppendError::InvalidStub { prefix, len: *len })
+                }
+            }
+        })
+        .collect::<Result<Vec<Digest>, AppendError>>()?;
     let computed = digests
         .iter()
         .fold(append.before, |chain, &digest| chain.link(digest));
@@ -38,7 +58,8 @@ pub fn verify(append: &Append) -> Result<Vec<Digest>, Corrupt> {
         Err(Corrupt {
             claimed: append.after,
             computed,
-        })
+        }
+        .into())
     }
 }
 

@@ -89,7 +89,11 @@ pub trait LogRead {
         -> Result<Vec<Entry>, StorageError>;
 }
 
-pub enum AppendError { Corrupt(Corrupt), Storage(StorageError) }
+pub enum AppendError {
+    Corrupt(Corrupt),
+    InvalidStub { prefix: u64, len: u64 },
+    Storage(StorageError),
+}
 
 pub struct Head { generation: u32, end: u64, seq: u64, chain: Digest }
 
@@ -99,7 +103,12 @@ pub struct Append {
     start: u64,
     before: Digest,
     after: Digest,
-    lines: Vec<Bytes>,
+    lines: Vec<Line>,
+}
+
+pub enum Line {
+    Whole(Bytes),
+    Stub { prefix: Bytes, len: u64, digest: Digest },
 }
 
 pub enum Appended { Committed(Head), Duplicate(Head), Conflict(Head) }
@@ -111,10 +120,24 @@ pub struct Entry {
     generation: u32,
     seq: u64,
     offset: u64,
+    len: u64,
     digest: Digest,
     bytes: Bytes,
+    stored_digest: Digest,
 }
 ```
+
+- A stub stands for a line longer than the server's ceiling: its first
+  bytes, with the whole line's length and digest. Offsets and the chain
+  cover the whole line, so a stub is the one place where bytes are dropped
+  without breaking resume or duplicate detection. The server cannot check a
+  stub's digest, only that its prefix is shorter than its line; an entry is
+  a stub when `bytes` is shorter than `len`.
+- `digest` is what the chain links: for a stub, the collector's claim about
+  the whole line. `stored_digest` is the server's own digest of `bytes`, so
+  the archive keeps what it observed apart from what it was told, and a
+  scrub can check every stored byte. Neither stops someone who can write the
+  database from rewriting both; that would take a key held outside it.
 
 - `LogWrite` is owned by the topic's one writer thread, and appends from
   every connection queue up for it; that queue is where LSN order comes
@@ -377,9 +400,12 @@ appeared in a log, for longer than the agent keeps its own copy.
   harness decides which files are appended to line by line (JSONL) and which
   are written once, such as Claude Code's spilled tool outputs.
 - Only complete, newline-terminated lines are sent. A long line is streamed
-  from the file in chunks and committed with its last chunk, so line length
-  never bounds the collector's memory; an oversized line is stored flagged,
-  never dropped.
+  from the file in chunks and committed with its last chunk.
+- The server announces a ceiling on line length, 1 MiB by default. A longer
+  line is sent as a stub: the collector keeps its first bytes and hashes the
+  rest as it streams past, so line length never bounds the collector's
+  memory. The ceiling must stay below SQLite's limit on the size of a row,
+  1,000,000,000 bytes by default.
 - A line containing NUL bytes is retried, and stored flagged if they
   persist. JSON never contains raw NULs, but a filesystem can expose
   zero-filled regions after a crash or over NFS.

@@ -36,7 +36,7 @@ impl MemoryLog {
         &mut self,
         stream: &StreamId,
         mut head: Head,
-        append: Append,
+        append: &Append,
         digests: Vec<Digest>,
     ) -> Head {
         let generations = self.streams.entry(stream.clone()).or_default();
@@ -50,9 +50,9 @@ impl MemoryLog {
             });
         }
         let generation = generations.last_mut().expect("generation pushed above");
-        for (bytes, digest) in append.lines.into_iter().zip(digests) {
+        for (line, digest) in append.lines.iter().zip(digests) {
             let lsn = Lsn(self.entries.len() as u64 + 1);
-            let len = bytes.len() as u64;
+            let len = line.len();
             self.entries.push(Entry {
                 lsn,
                 stream: stream.clone(),
@@ -60,8 +60,10 @@ impl MemoryLog {
                 generation: head.generation,
                 seq: head.seq,
                 offset: head.end,
+                len,
                 digest,
-                bytes,
+                bytes: line.stored().clone(),
+                stored_digest: line.stored_digest(digest),
             });
             generation.lsns.push(lsn);
             head.push(len, digest);
@@ -85,7 +87,7 @@ impl LogWrite for MemoryLog {
         Ok(
             match classify(self.current_head(stream), &append, &digests, &stored)? {
                 Verdict::Commit { base } => {
-                    Appended::Committed(self.commit(stream, base, append, digests))
+                    Appended::Committed(self.commit(stream, base, &append, digests))
                 }
                 Verdict::Duplicate(head) => Appended::Duplicate(head),
                 Verdict::Conflict(head) => Appended::Conflict(head),
