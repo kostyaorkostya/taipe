@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -20,6 +21,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SqliteLog {
     conn: Connection,
     encoder: Encoder,
+    decoder: RefCell<Decoder>,
 }
 
 impl SqliteLog {
@@ -59,6 +61,7 @@ impl SqliteLog {
         Ok(Self {
             conn,
             encoder: Encoder::new().map_err(StorageError::new)?,
+            decoder: RefCell::new(Decoder::new().map_err(StorageError::new)?),
         })
     }
 }
@@ -89,7 +92,7 @@ impl LogRead for SqliteLog {
             return Ok(Vec::new());
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut decoder = Decoder::new().map_err(StorageError::new)?;
+        let mut decoder = self.decoder.borrow_mut();
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
@@ -115,7 +118,7 @@ impl LogRead for SqliteLog {
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
         let clamp = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
-        let mut decoder = Decoder::new().map_err(StorageError::new)?;
+        let mut decoder = self.decoder.borrow_mut();
         self.conn
             .prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
