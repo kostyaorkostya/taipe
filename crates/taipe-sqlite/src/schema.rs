@@ -43,6 +43,19 @@ CREATE TABLE entries (
 ) STRICT;
 ";
 
+pub fn check(conn: &Connection) -> Result<(), StorageError> {
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(StorageError::new)?;
+    if version == VERSION {
+        Ok(())
+    } else {
+        Err(StorageError::new(format!(
+            "schema version is {version}, not {VERSION}"
+        )))
+    }
+}
+
 pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

@@ -1,27 +1,25 @@
-use std::cell::RefCell;
-use std::ffi::OsString;
 use std::ops::Range;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, IdentityId, LogRead, LogWrite,
-    Lsn, StorageError, StoredDigests, StreamId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn,
+    StorageError, StoredDigests, StreamId, Verdict, classify, verify,
 };
 
-use crate::codec::{Codec, Decoder, Encoder};
+use crate::codec::Encoder;
+use crate::read::Reads;
 use crate::schema;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
     conn: Connection,
     encoder: Encoder,
-    decoder: RefCell<Decoder>,
+    reads: Reads,
 }
 
 impl SqliteLog {
@@ -61,7 +59,7 @@ impl SqliteLog {
         Ok(Self {
             conn,
             encoder: Encoder::new().map_err(StorageError::new)?,
-            decoder: RefCell::new(Decoder::new().map_err(StorageError::new)?),
+            reads: Reads::new()?,
         })
     }
 }
@@ -88,28 +86,7 @@ impl LogWrite for SqliteLog {
 
 impl LogRead for SqliteLog {
     fn read(&self, from: Lsn, limit: usize) -> Result<Vec<Entry>, StorageError> {
-        let Ok(from) = i64::try_from(from.0) else {
-            return Ok(Vec::new());
-        };
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut decoder = self.decoder.borrow_mut();
-        self.conn
-            .prepare_cached(
-                "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.codec, e.bytes, e.len,
-                        coalesce(e.stored_digest, e.digest)
-                 FROM entries e
-                 JOIN streams s ON s.id = e.stream
-                 JOIN harnesses h ON h.id = e.harness
-                 WHERE e.lsn >= ?1
-                 ORDER BY e.lsn
-                 LIMIT ?2",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(params![from, limit], |row| entry(row, &mut decoder))?
-                    .collect()
-            })
-            .map_err(StorageError::new)
+        self.reads.read(&self.conn, from, limit)
     }
 
     fn read_stream(
@@ -118,34 +95,7 @@ impl LogRead for SqliteLog {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
-        let clamp = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
-        let mut decoder = self.decoder.borrow_mut();
-        self.conn
-            .prepare_cached(
-                "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-                        e.digest, e.codec, e.bytes, e.len,
-                        coalesce(e.stored_digest, e.digest)
-                 FROM streams s
-                 JOIN entries e ON e.stream = s.id
-                 JOIN harnesses h ON h.id = e.harness
-                 WHERE s.identity = ?1 AND s.path = ?2 AND e.generation = ?3
-                   AND e.seq >= ?4 AND e.seq < ?5
-                 ORDER BY e.seq",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
-                    params![
-                        stream.identity.0,
-                        stream.path.as_os_str().as_bytes(),
-                        generation,
-                        clamp(seqs.start),
-                        clamp(seqs.end),
-                    ],
-                    |row| entry(row, &mut decoder),
-                )?
-                .collect()
-            })
-            .map_err(StorageError::new)
+        self.reads.read_stream(&self.conn, stream, generation, seqs)
     }
 }
 
@@ -281,31 +231,6 @@ fn current_head(conn: &Connection, stream: i64) -> rusqlite::Result<Option<Head>
         })
     })
     .optional()
-}
-
-fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
-    let id: i64 = row.get(8)?;
-    let codec = Codec::from_id(id).ok_or(rusqlite::Error::IntegralValueOutOfRange(8, id))?;
-    let bytes = decoder
-        .decode(codec, row.get_ref(9)?.as_blob()?)
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(9, Type::Blob, Box::new(error))
-        })?;
-    Ok(Entry {
-        lsn: Lsn(row.get(0)?),
-        stream: StreamId {
-            identity: IdentityId(row.get(1)?),
-            path: PathBuf::from(OsString::from_vec(row.get(2)?)),
-        },
-        harness: Harness(row.get(3)?),
-        generation: row.get(4)?,
-        seq: row.get(5)?,
-        offset: row.get(6)?,
-        len: row.get(10)?,
-        digest: Digest::from_bytes(row.get(7)?),
-        bytes,
-        stored_digest: Digest::from_bytes(row.get(11)?),
-    })
 }
 
 struct CurrentGeneration<'a> {
