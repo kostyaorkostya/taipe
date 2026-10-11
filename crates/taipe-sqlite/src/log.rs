@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn,
     StorageError, StoredDigests, StreamId, Verdict, classify, verify,
@@ -145,22 +145,24 @@ fn store(
         end.push(line.len(), digest);
     }
     conn.prepare_cached(
-        "INSERT INTO heads (stream, generation, end, seq, chain) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO heads (stream, generation, end, seq, chain)
+         VALUES (:stream, :generation, :end, :seq, :chain)
          ON CONFLICT (stream, generation) DO UPDATE
          SET end = excluded.end, seq = excluded.seq, chain = excluded.chain",
     )?
-    .execute(params![
-        stream,
-        end.generation,
-        end.end,
-        end.seq,
-        end.chain.as_bytes()
-    ])?;
+    .execute(named_params! {
+        ":stream": stream,
+        ":generation": end.generation,
+        ":end": end.end,
+        ":seq": end.seq,
+        ":chain": end.chain.as_bytes(),
+    })?;
 
     let mut insert = conn.prepare_cached(
         "INSERT INTO entries
              (stream, generation, seq, offset, harness, digest, codec, bytes, len, stored_digest)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (:stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes, :len,
+                 :stored_digest)",
     )?;
     let mut head = base;
     for (line, &digest) in append.lines.iter().zip(digests) {
@@ -168,61 +170,64 @@ fn store(
             .encode(line.stored())
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let stored_digest = line.stored_digest(digest);
-        insert.execute(params![
-            stream,
-            head.generation,
-            head.seq,
-            head.end,
-            harness,
-            digest.as_bytes(),
-            codec.id(),
-            stored.as_ref(),
-            line.len(),
-            (stored_digest != digest).then_some(stored_digest.as_bytes()),
-        ])?;
+        insert.execute(named_params! {
+            ":stream": stream,
+            ":generation": head.generation,
+            ":seq": head.seq,
+            ":offset": head.end,
+            ":harness": harness,
+            ":digest": digest.as_bytes(),
+            ":codec": codec.id(),
+            ":bytes": stored.as_ref(),
+            ":len": line.len(),
+            ":stored_digest": (stored_digest != digest).then_some(stored_digest.as_bytes()),
+        })?;
         head.push(line.len(), digest);
     }
     Ok(end)
 }
 
 fn stream_id(conn: &Connection, stream: &StreamId) -> rusqlite::Result<Option<i64>> {
-    conn.prepare_cached("SELECT id FROM streams WHERE identity = ?1 AND path = ?2")?
+    conn.prepare_cached("SELECT id FROM streams WHERE identity = :identity AND path = :path")?
         .query_row(
-            params![stream.identity.0, stream.path.as_os_str().as_bytes()],
+            named_params! {
+                ":identity": stream.identity.0,
+                ":path": stream.path.as_os_str().as_bytes(),
+            },
             |row| row.get(0),
         )
         .optional()
 }
 
 fn insert_stream(conn: &Connection, stream: &StreamId) -> rusqlite::Result<i64> {
-    conn.prepare_cached("INSERT INTO streams (identity, path) VALUES (?1, ?2)")?
-        .insert(params![
-            stream.identity.0,
-            stream.path.as_os_str().as_bytes()
-        ])
+    conn.prepare_cached("INSERT INTO streams (identity, path) VALUES (:identity, :path)")?
+        .insert(named_params! {
+            ":identity": stream.identity.0,
+            ":path": stream.path.as_os_str().as_bytes(),
+        })
 }
 
 fn harness_id(conn: &Connection, harness: &Harness) -> rusqlite::Result<i64> {
     let existing = conn
-        .prepare_cached("SELECT id FROM harnesses WHERE name = ?1")?
-        .query_row([&harness.0], |row| row.get(0))
+        .prepare_cached("SELECT id FROM harnesses WHERE name = :name")?
+        .query_row(named_params! { ":name": harness.0 }, |row| row.get(0))
         .optional()?;
     match existing {
         Some(id) => Ok(id),
         None => conn
-            .prepare_cached("INSERT INTO harnesses (name) VALUES (?1)")?
-            .insert([&harness.0]),
+            .prepare_cached("INSERT INTO harnesses (name) VALUES (:name)")?
+            .insert(named_params! { ":name": harness.0 }),
     }
 }
 
 fn current_head(conn: &Connection, stream: i64) -> rusqlite::Result<Option<Head>> {
     conn.prepare_cached(
         "SELECT generation, end, seq, chain FROM heads
-         WHERE stream = ?1
+         WHERE stream = :stream
          ORDER BY generation DESC
          LIMIT 1",
     )?
-    .query_row([stream], |row| {
+    .query_row(named_params! { ":stream": stream }, |row| {
         Ok(Head {
             generation: row.get(0)?,
             end: row.get(1)?,
@@ -250,13 +255,19 @@ impl CurrentGeneration<'_> {
             .conn
             .prepare_cached(
                 "SELECT offset, digest FROM entries
-                 WHERE stream = ?1 AND generation = ?2 AND offset >= ?3
+                 WHERE stream = :stream AND generation = :generation AND offset >= :offset
                  ORDER BY offset
-                 LIMIT ?4",
+                 LIMIT :count",
             )?
-            .query_map(params![stream, self.generation, offset, count], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+            .query_map(
+                named_params! {
+                    ":stream": stream,
+                    ":generation": self.generation,
+                    ":offset": offset,
+                    ":count": count,
+                },
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         if rows.len() != count || rows.first().map(|&(first, _)| first) != Some(offset) {
             return Ok(None);

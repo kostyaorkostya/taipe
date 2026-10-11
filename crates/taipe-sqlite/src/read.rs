@@ -5,7 +5,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, named_params};
 use taipe_core::log::{Digest, Entry, Harness, IdentityId, Lsn, StorageError, StreamId};
 
 use crate::codec::{Codec, Decoder};
@@ -41,13 +41,15 @@ impl Reads {
              FROM entries e
              JOIN streams s ON s.id = e.stream
              JOIN harnesses h ON h.id = e.harness
-             WHERE e.lsn >= ?1
+             WHERE e.lsn >= :from
              ORDER BY e.lsn
-             LIMIT ?2",
+             LIMIT :limit",
         )
         .and_then(|mut stmt| {
-            stmt.query_map(params![from, limit], |row| entry(row, &mut decoder))?
-                .collect()
+            stmt.query_map(named_params! { ":from": from, ":limit": limit }, |row| {
+                entry(row, &mut decoder)
+            })?
+            .collect()
         })
         .map_err(StorageError::new)
     }
@@ -68,19 +70,20 @@ impl Reads {
              FROM streams s
              JOIN entries e ON e.stream = s.id
              JOIN harnesses h ON h.id = e.harness
-             WHERE s.identity = ?1 AND s.path = ?2 AND e.generation = ?3
-               AND e.seq >= ?4 AND e.seq < ?5
+             WHERE s.identity = :identity AND s.path = :path
+               AND e.generation = :generation
+               AND e.seq >= :start AND e.seq < :end
              ORDER BY e.seq",
         )
         .and_then(|mut stmt| {
             stmt.query_map(
-                params![
-                    stream.identity.0,
-                    stream.path.as_os_str().as_bytes(),
-                    generation,
-                    clamp(seqs.start),
-                    clamp(seqs.end),
-                ],
+                named_params! {
+                    ":identity": stream.identity.0,
+                    ":path": stream.path.as_os_str().as_bytes(),
+                    ":generation": generation,
+                    ":start": clamp(seqs.start),
+                    ":end": clamp(seqs.end),
+                },
                 |row| entry(row, &mut decoder),
             )?
             .collect()
