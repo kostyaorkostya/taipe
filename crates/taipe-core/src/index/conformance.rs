@@ -1,0 +1,443 @@
+//! Conformance suite for [`IndexWrite`] and [`IndexRead`] implementations.
+//!
+//! Instantiate it with [`index_conformance!`](crate::index_conformance),
+//! passing an expression that returns an empty index.
+
+#![allow(clippy::missing_panics_doc, reason = "test cases assert")]
+
+use std::path::PathBuf;
+
+use super::{
+    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, SessionId,
+    Timestamp,
+};
+use crate::log::{Digest, IdentityId, Lsn, StreamId};
+
+#[macro_export]
+macro_rules! index_conformance {
+    ($new:expr) => {
+        $crate::index_conformance!(@tests $new;
+            fresh_index_has_no_header,
+            reset_starts_at_the_seed,
+            apply_stores_docs_and_advances,
+            apply_without_docs_advances,
+            checkpoints_are_found_at_or_before,
+            scan_respects_after_upto_and_limit,
+            docs_keep_every_field,
+            first_copy_of_a_record_wins,
+            copies_differ_by_n,
+            line_keys_are_per_stream,
+            tool_output_takes_the_tool_of_its_call,
+            tool_output_keeps_its_own_tool,
+            tool_output_without_its_call_has_no_tool,
+            first_call_gives_the_tool,
+            rewind_drops_docs_and_checkpoints_past_it,
+            rewind_frees_the_keys_it_drops,
+            rewind_to_position_changes_nothing,
+            reset_empties_the_index,
+        );
+        $crate::index_conformance!(@panics $new;
+            apply_before_reset_panics => "apply before reset",
+            apply_at_the_position_panics => "batch does not advance the index",
+            apply_with_docs_out_of_order_panics => "docs out of order",
+            apply_with_doc_at_the_position_panics => "docs out of order",
+            apply_with_doc_past_the_batch_panics => "doc past the batch",
+            rewind_to_a_non_checkpoint_panics => "rewind to a non-checkpoint",
+        );
+    };
+    (@tests $new:expr; $($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                $crate::index::conformance::$name(&mut $new());
+            }
+        )*
+    };
+    (@panics $new:expr; $($name:ident => $expected:literal),* $(,)?) => {
+        $(
+            #[test]
+            #[should_panic(expected = $expected)]
+            fn $name() {
+                $crate::index::conformance::$name(&mut $new());
+            }
+        )*
+    };
+}
+
+const HEADER: Header = Header {
+    seed: Digest::from_bytes([7; 32]),
+    parsers: 1,
+};
+
+fn chain(lsn: u64) -> Digest {
+    Digest::of(&lsn.to_le_bytes())
+}
+
+fn checkpoint(lsn: u64) -> Checkpoint {
+    Checkpoint {
+        lsn: Lsn(lsn),
+        topic_chain: chain(lsn),
+    }
+}
+
+fn id(lsn: u64, n: u32) -> DocId {
+    DocId { lsn: Lsn(lsn), n }
+}
+
+fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Doc {
+    Doc {
+        id: id(lsn, n),
+        key: DocKey::Record(key.to_owned()),
+        ts: None,
+        session: None,
+        agent: None,
+        kind: Kind::Other,
+        tool: None,
+        call: None,
+        text: text.to_owned(),
+        truncated: false,
+    }
+}
+
+fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Doc {
+    Doc {
+        kind: Kind::ToolCall,
+        call: Some(call.to_owned()),
+        tool: Some(tool.to_owned()),
+        ..doc(lsn, 0, key, "call")
+    }
+}
+
+fn output(lsn: u64, key: &str, call: &str) -> Doc {
+    Doc {
+        kind: Kind::ToolOutput,
+        call: Some(call.to_owned()),
+        ..doc(lsn, 0, key, "output")
+    }
+}
+
+fn apply(index: &mut dyn IndexWrite, upto: u64, docs: Vec<Doc>) {
+    index
+        .apply(Batch {
+            docs,
+            upto: checkpoint(upto),
+        })
+        .expect("apply");
+}
+
+fn reset(index: &mut dyn IndexWrite) {
+    index.reset(HEADER).expect("reset");
+}
+
+fn position(index: &dyn IndexWrite) -> Checkpoint {
+    index.position().expect("position")
+}
+
+fn all(index: &dyn IndexWrite) -> Vec<Doc> {
+    index.scan(None, Lsn(u64::MAX), usize::MAX).expect("scan")
+}
+
+fn texts(index: &dyn IndexWrite) -> Vec<String> {
+    all(index).into_iter().map(|doc| doc.text).collect()
+}
+
+fn tools(index: &dyn IndexWrite) -> Vec<Option<String>> {
+    all(index).into_iter().map(|doc| doc.tool).collect()
+}
+
+pub fn fresh_index_has_no_header(index: &mut dyn IndexWrite) {
+    assert_eq!(index.header().unwrap(), None);
+    assert_eq!(
+        position(index),
+        Checkpoint {
+            lsn: Lsn(0),
+            topic_chain: Digest::EMPTY_CHAIN
+        }
+    );
+    assert_eq!(all(index), []);
+}
+
+pub fn reset_starts_at_the_seed(index: &mut dyn IndexWrite) {
+    reset(index);
+    assert_eq!(index.header().unwrap(), Some(HEADER));
+    let start = Checkpoint {
+        lsn: Lsn(0),
+        topic_chain: HEADER.seed,
+    };
+    assert_eq!(position(index), start);
+    assert_eq!(index.checkpoint_at_or_before(Lsn(0)).unwrap(), start);
+}
+
+pub fn apply_stores_docs_and_advances(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 2, vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")]);
+    apply(
+        index,
+        3,
+        vec![doc(3, 0, "c", "three"), doc(3, 1, "c", "four")],
+    );
+    assert_eq!(position(index), checkpoint(3));
+    assert_eq!(texts(index), ["one", "two", "three", "four"]);
+}
+
+pub fn apply_without_docs_advances(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 5, Vec::new());
+    assert_eq!(position(index), checkpoint(5));
+    assert_eq!(all(index), []);
+}
+
+pub fn checkpoints_are_found_at_or_before(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 2, Vec::new());
+    apply(index, 5, Vec::new());
+    let at = |lsn| index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
+    assert_eq!(at(0).topic_chain, HEADER.seed);
+    assert_eq!(at(1).topic_chain, HEADER.seed);
+    assert_eq!(at(2), checkpoint(2));
+    assert_eq!(at(4), checkpoint(2));
+    assert_eq!(at(5), checkpoint(5));
+    assert_eq!(at(u64::MAX), checkpoint(5));
+}
+
+pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        3,
+        vec![
+            doc(1, 0, "a", "a0"),
+            doc(1, 1, "a", "a1"),
+            doc(2, 0, "b", "b0"),
+            doc(3, 0, "c", "c0"),
+        ],
+    );
+    let scan = |after, upto, limit| -> Vec<String> {
+        index
+            .scan(after, Lsn(upto), limit)
+            .unwrap()
+            .into_iter()
+            .map(|doc| doc.text)
+            .collect()
+    };
+    assert_eq!(scan(None, 3, usize::MAX), ["a0", "a1", "b0", "c0"]);
+    assert_eq!(scan(Some(id(1, 0)), 3, usize::MAX), ["a1", "b0", "c0"]);
+    assert_eq!(scan(Some(id(1, 1)), 3, usize::MAX), ["b0", "c0"]);
+    assert_eq!(scan(None, 2, usize::MAX), ["a0", "a1", "b0"]);
+    assert_eq!(scan(None, 0, usize::MAX), Vec::<String>::new());
+    assert_eq!(scan(None, 3, 2), ["a0", "a1"]);
+    assert_eq!(scan(Some(id(1, 0)), 2, 1), ["a1"]);
+    assert_eq!(scan(None, 3, 0), Vec::<String>::new());
+    assert_eq!(scan(Some(id(3, 0)), 3, usize::MAX), Vec::<String>::new());
+}
+
+pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
+    reset(index);
+    let stream = StreamId {
+        identity: IdentityId(u64::MAX),
+        path: PathBuf::from("/home/ü/s.jsonl"),
+    };
+    let full = Doc {
+        id: id(1, 0),
+        key: DocKey::Line {
+            stream,
+            digest: Digest::of(b"line"),
+        },
+        ts: Some(Timestamp(-1_700_000_000_123)),
+        session: Some(SessionId("5f0e-session".to_owned())),
+        agent: Some("a1b2".to_owned()),
+        kind: Kind::ToolCall,
+        tool: Some("mcp__srv__tool".to_owned()),
+        call: Some("toolu_01".to_owned()),
+        text: "naïve \"quoted\" text\nwith lines".to_owned(),
+        truncated: true,
+    };
+    let kinds = [Kind::Prompt, Kind::Response, Kind::ToolOutput, Kind::Other];
+    let mut docs = vec![full];
+    docs.extend(kinds.iter().zip(1..).map(|(&kind, n)| Doc {
+        kind,
+        ..doc(1, n, "plain", "")
+    }));
+    apply(index, 1, docs.clone());
+    assert_eq!(all(index), docs);
+}
+
+pub fn first_copy_of_a_record_wins(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        2,
+        vec![doc(1, 0, "a", "first"), doc(2, 0, "a", "same batch")],
+    );
+    apply(index, 3, vec![doc(3, 0, "a", "later batch")]);
+    assert_eq!(texts(index), ["first"]);
+}
+
+pub fn copies_differ_by_n(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, vec![doc(1, 0, "a", "a0")]);
+    apply(index, 2, vec![doc(2, 0, "a", "copy"), doc(2, 1, "a", "a1")]);
+    assert_eq!(texts(index), ["a0", "a1"]);
+}
+
+pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
+    reset(index);
+    let line = |lsn, path: &str, text: &str| Doc {
+        key: DocKey::Line {
+            stream: StreamId {
+                identity: IdentityId(1),
+                path: PathBuf::from(path),
+            },
+            digest: Digest::of(b"same line"),
+        },
+        ..doc(lsn, 0, "", text)
+    };
+    apply(
+        index,
+        3,
+        vec![line(1, "a", "a"), line(2, "b", "b"), line(3, "a", "copy")],
+    );
+    assert_eq!(texts(index), ["a", "b"]);
+}
+
+pub fn tool_output_takes_the_tool_of_its_call(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        2,
+        vec![call(1, "c1", "x", "Bash"), output(2, "o1", "x")],
+    );
+    apply(index, 3, vec![output(3, "o2", "x")]);
+    assert_eq!(
+        tools(index),
+        [
+            Some("Bash".to_owned()),
+            Some("Bash".to_owned()),
+            Some("Bash".to_owned())
+        ]
+    );
+}
+
+pub fn tool_output_keeps_its_own_tool(index: &mut dyn IndexWrite) {
+    reset(index);
+    let named = Doc {
+        tool: Some("Read".to_owned()),
+        ..output(2, "o1", "x")
+    };
+    apply(index, 2, vec![call(1, "c1", "x", "Bash"), named]);
+    assert_eq!(tools(index)[1], Some("Read".to_owned()));
+}
+
+pub fn tool_output_without_its_call_has_no_tool(index: &mut dyn IndexWrite) {
+    reset(index);
+    let no_call = Doc {
+        call: None,
+        ..output(2, "o2", "")
+    };
+    apply(index, 2, vec![output(1, "o1", "x"), no_call]);
+    apply(index, 3, vec![call(3, "c1", "x", "Bash")]);
+    assert_eq!(tools(index), [None, None, Some("Bash".to_owned())]);
+}
+
+pub fn first_call_gives_the_tool(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        3,
+        vec![
+            call(1, "c1", "x", "Bash"),
+            call(2, "c2", "x", "Read"),
+            output(3, "o1", "x"),
+        ],
+    );
+    assert_eq!(tools(index)[2], Some("Bash".to_owned()));
+}
+
+pub fn rewind_drops_docs_and_checkpoints_past_it(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 2, vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")]);
+    apply(
+        index,
+        4,
+        vec![doc(3, 0, "c", "three"), doc(4, 0, "d", "four")],
+    );
+    apply(index, 5, vec![doc(5, 0, "e", "five")]);
+    index.rewind(Lsn(2)).unwrap();
+    assert_eq!(position(index), checkpoint(2));
+    assert_eq!(
+        index.checkpoint_at_or_before(Lsn(4)).unwrap(),
+        checkpoint(2)
+    );
+    assert_eq!(texts(index), ["one", "two"]);
+    apply(index, 3, vec![doc(3, 0, "f", "new")]);
+    assert_eq!(texts(index), ["one", "two", "new"]);
+}
+
+pub fn rewind_frees_the_keys_it_drops(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, vec![doc(1, 0, "a", "one")]);
+    apply(
+        index,
+        3,
+        vec![doc(2, 0, "b", "two"), call(3, "c", "x", "Bash")],
+    );
+    index.rewind(Lsn(1)).unwrap();
+    apply(index, 3, vec![doc(2, 0, "b", "again"), output(3, "o", "x")]);
+    assert_eq!(texts(index), ["one", "again", "output"]);
+    assert_eq!(tools(index)[2], None);
+}
+
+pub fn rewind_to_position_changes_nothing(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, vec![doc(1, 0, "a", "one")]);
+    index.rewind(Lsn(1)).unwrap();
+    assert_eq!(position(index), checkpoint(1));
+    assert_eq!(texts(index), ["one"]);
+}
+
+pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, vec![doc(1, 0, "a", "one")]);
+    let header = Header {
+        seed: Digest::from_bytes([8; 32]),
+        parsers: 2,
+    };
+    index.reset(header).unwrap();
+    assert_eq!(index.header().unwrap(), Some(header));
+    assert_eq!(position(index).lsn, Lsn(0));
+    assert_eq!(all(index), []);
+    apply(index, 1, vec![doc(1, 0, "a", "again")]);
+    assert_eq!(texts(index), ["again"]);
+}
+
+pub fn apply_before_reset_panics(index: &mut dyn IndexWrite) {
+    apply(index, 1, Vec::new());
+}
+
+pub fn apply_at_the_position_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, Vec::new());
+    apply(index, 1, Vec::new());
+}
+
+pub fn apply_with_docs_out_of_order_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 2, vec![doc(2, 0, "a", ""), doc(1, 0, "b", "")]);
+}
+
+pub fn apply_with_doc_at_the_position_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, Vec::new());
+    apply(index, 2, vec![doc(1, 0, "a", "")]);
+}
+
+pub fn apply_with_doc_past_the_batch_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, vec![doc(2, 0, "a", "")]);
+}
+
+pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 2, Vec::new());
+    index.rewind(Lsn(1)).unwrap();
+}

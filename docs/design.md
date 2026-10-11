@@ -548,10 +548,13 @@ appeared in a log, for longer than the agent keeps its own copy.
 
 ## Storage
 
-- SQLite: one control database (topics, identities, audit log) and one
-  database file per topic. The topic boundary is a file boundary: each topic
-  has its own writer lock, is backed up, exported or deleted on its own, and
-  no query can reach another topic's data.
+- SQLite: one control database (topics, identities, audit log), and per
+  topic a log database and an index database. The topic boundary is a file
+  boundary: each topic has its own writer locks, is backed up, exported or
+  deleted on its own, and no query can reach another topic's data. The log
+  and the index are separate files so that indexing never holds the log's
+  writer lock; Indexing describes how they are brought back in line after
+  a power loss.
 - The log, immutable and the source of truth: the topic's id, streams
   (identity, path), harness names, a head per generation (end offset, seq,
   chain) and entries
@@ -559,10 +562,11 @@ appeared in a log, for longer than the agent keeps its own copy.
   topic chain). The writer assigns LSNs itself, one past the last, and reads
   the last topic chain inside the append's transaction rather than caching
   it, so a rolled-back append leaves nothing ahead of the database.
-- The index, rebuilt from the log at any time and stamped with its
-  watermark LSN: docs (one per content block, with kind, tool, session,
-  timestamp and capped text), sessions (subagent sessions linked to their
-  parent) and the FTS5 table.
+- The index, rebuilt from the log at any time: its header (the topic's
+  seed and the parsers' version), the checkpoints, docs (one per content
+  block, with its key, kind, tool, call, session, agent, timestamp and
+  capped text) and the FTS5 table. The docs' unique `(key, n)` is what
+  deduplicates copies.
 - FTS5, informed by Lobsters' move to SQLite in 2026:
   - One `trigram` table over the docs' text gives the search semantics
     directly: partial identifiers, the middle of camelCase names and
@@ -573,9 +577,10 @@ appeared in a log, for longer than the agent keeps its own copy.
     snippets read it. Lobsters' search shows no snippets because `snippet()`
     returns NULL on contentless tables; ours never calls it.
   - The index is updated in the same transaction as the rows it covers, by
-    the one code path that writes them, and checked with FTS5's
-    `integrity-check` after migrations. Lobsters' index sync lived in
-    application hooks that their bulk load skipped.
+    the one code path that writes them. Lobsters' index sync lived in
+    application hooks that their bulk load skipped. On a contentless table
+    FTS5's `integrity-check` checks only the index's own structure, not
+    that it matches the docs, so tests compare the two directly.
 - Not indexed: opaque data such as thinking signatures, boilerplate the
   agent repeats in every session, images, and the query CLI's own results,
   which the next search would otherwise find again. NUL bytes are stripped

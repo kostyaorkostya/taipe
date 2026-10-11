@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
 mod indexer;
 mod memory;
 
@@ -96,6 +98,28 @@ pub struct Checkpoint {
 pub struct Batch {
     pub docs: Vec<Doc>,
     pub upto: Checkpoint,
+}
+
+impl Batch {
+    /// Checks the preconditions of [`IndexWrite::apply`] against the index's
+    /// position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `upto` is not past `position`, or if the docs are not in
+    /// [`DocId`] order between the two.
+    pub fn assert_follows(&self, position: Lsn) {
+        assert!(self.upto.lsn > position, "batch does not advance the index");
+        let mut previous = DocId {
+            lsn: position,
+            n: u32::MAX,
+        };
+        for doc in &self.docs {
+            assert!(doc.id > previous, "docs out of order");
+            assert!(doc.id.lsn <= self.upto.lsn, "doc past the batch");
+            previous = doc.id;
+        }
+    }
 }
 
 /// The `n`-th doc parsed from the entry at `lsn`.

@@ -1,10 +1,12 @@
 mod checkpoint;
 mod codec;
+mod index;
 mod log;
 mod read;
 mod reader;
 mod schema;
 
 pub use checkpoint::{Checkpoint, CheckpointMode};
+pub use index::SqliteIndex;
 pub use log::SqliteLog;
 pub use reader::SqliteReader;

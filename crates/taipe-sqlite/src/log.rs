@@ -31,16 +31,7 @@ impl SqliteLog {
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has a newer schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let conn = Connection::open(path).map_err(StorageError::new)?;
-        let mode: String = conn
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-            .map_err(StorageError::new)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(StorageError::new(format!(
-                "journal_mode is {mode}, not wal"
-            )));
-        }
-        Self::init(conn)
+        Self::init(schema::open_wal(path.as_ref())?)
     }
 
     /// # Errors

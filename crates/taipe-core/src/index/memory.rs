@@ -74,20 +74,7 @@ impl IndexWrite for MemoryIndex {
 
     fn apply(&mut self, batch: Batch) -> Result<(), StorageError> {
         assert!(self.header.is_some(), "apply before reset");
-        let position = self.position()?.lsn;
-        assert!(
-            batch.upto.lsn > position,
-            "batch does not advance the index"
-        );
-        let mut previous = DocId {
-            lsn: position,
-            n: u32::MAX,
-        };
-        for doc in &batch.docs {
-            assert!(doc.id > previous, "docs out of order");
-            assert!(doc.id.lsn <= batch.upto.lsn, "doc past the batch");
-            previous = doc.id;
-        }
+        batch.assert_follows(self.position()?.lsn);
         for mut doc in batch.docs {
             if !self.keys.insert((doc.key.clone(), doc.id.n)) {
                 continue;
@@ -119,4 +106,11 @@ impl IndexWrite for MemoryIndex {
             .collect();
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryIndex;
+
+    crate::index_conformance!(MemoryIndex::new);
 }

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rusqlite::{Connection, TransactionBehavior};
 use taipe_core::log::{StorageError, TopicId};
 
@@ -57,37 +59,58 @@ pub fn topic_id(conn: &Connection) -> Result<TopicId, StorageError> {
 }
 
 pub fn check(conn: &Connection) -> Result<(), StorageError> {
-    let version: u32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
+    check_version(conn, VERSION)
+}
+
+pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+    create(conn, VERSION, SCHEMA)
+}
+
+/// Opens the database at `path` in WAL mode, creating it if needed.
+pub fn open_wal(path: &Path) -> Result<Connection, StorageError> {
+    let conn = Connection::open(path).map_err(StorageError::new)?;
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
         .map_err(StorageError::new)?;
-    if version == VERSION {
-        Ok(())
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(conn)
     } else {
         Err(StorageError::new(format!(
-            "schema version is {version}, not {VERSION}"
+            "journal_mode is {mode}, not wal"
         )))
     }
 }
 
-pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+pub fn check_version(conn: &Connection, expected: u32) -> Result<(), StorageError> {
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(StorageError::new)?;
+    if version == expected {
+        Ok(())
+    } else {
+        Err(StorageError::new(format!(
+            "schema version is {version}, not {expected}"
+        )))
+    }
+}
+
+/// Creates `schema` at `version` in an empty database, and accepts one that
+/// already has it.
+pub fn create(conn: &mut Connection, version: u32, schema: &str) -> Result<(), StorageError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StorageError::new)?;
-    let version: u32 = tx
+    let found: u32 = tx
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(StorageError::new)?;
-    match version {
-        0 => {
-            tx.execute_batch(SCHEMA).map_err(StorageError::new)?;
-            tx.pragma_update(None, "user_version", VERSION)
-                .map_err(StorageError::new)?;
-        }
-        VERSION => {}
-        _ => {
-            return Err(StorageError::new(format!(
-                "schema version {version} is newer than {VERSION}"
-            )));
-        }
+    if found == 0 {
+        tx.execute_batch(schema).map_err(StorageError::new)?;
+        tx.pragma_update(None, "user_version", version)
+            .map_err(StorageError::new)?;
+    } else if found != version {
+        return Err(StorageError::new(format!(
+            "schema version is {found}, not {version}"
+        )));
     }
     tx.commit().map_err(StorageError::new)
 }
