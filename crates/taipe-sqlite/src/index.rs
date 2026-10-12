@@ -1,8 +1,8 @@
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
-use rusqlite::types::Type;
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
@@ -15,6 +15,7 @@ use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::error::Result;
 use crate::schema::Schema;
+use crate::sql::{RowExt, bound, path_bytes};
 
 // Also spelled out in `docs_calls` and the query that uses it: SQLite uses a
 // partial index only for queries that repeat its WHERE term.
@@ -105,15 +106,15 @@ impl SqliteIndex {
             .conn
             .query_row("SELECT seed, parsers FROM header", [], |row| {
                 Ok(Header {
-                    seed: Digest::from_bytes(row.get(0)?),
-                    parsers: row.get(1)?,
+                    seed: row.digest("seed")?,
+                    parsers: row.get("parsers")?,
                 })
             })
             .optional()?)
     }
 
     fn docs(&self, after: Option<DocId>, upto: Lsn, limit: usize) -> Result<Vec<Doc>> {
-        let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn), i64::from(after.n)));
+        let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn.0), i64::from(after.n)));
         let mut stmt = self.conn.prepare_cached(
             "SELECT lsn, n, key_kind, key, ts, session, agent, kind, tool, call, text,
                     truncated
@@ -126,8 +127,8 @@ impl SqliteIndex {
             named_params! {
                 ":lsn": lsn,
                 ":n": n,
-                ":upto": bound(upto),
-                ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+                ":upto": bound(upto.0),
+                ":limit": bound(limit),
             },
             doc,
         )?;
@@ -187,12 +188,15 @@ impl IndexLookups for Connection {
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint> {
         let found = self
             .prepare_cached(
-                "SELECT lsn, topic_chain FROM checkpoints WHERE lsn <= ?1 ORDER BY lsn DESC LIMIT 1",
+                "SELECT lsn, topic_chain FROM checkpoints
+                 WHERE lsn <= :lsn
+                 ORDER BY lsn DESC
+                 LIMIT 1",
             )?
-            .query_row([bound(lsn)], |row| {
+            .query_row(named_params! { ":lsn": bound(lsn.0) }, |row| {
                 Ok(Checkpoint {
-                    lsn: Lsn(row.get(0)?),
-                    topic_chain: Digest::from_bytes(row.get(1)?),
+                    lsn: Lsn(row.get("lsn")?),
+                    topic_chain: row.digest("topic_chain")?,
                 })
             })
             .optional()?;
@@ -226,12 +230,12 @@ impl<'c> IndexTx<'c> {
              DELETE FROM header;",
         )?;
         self.0.execute(
-            "INSERT INTO header (seed, parsers) VALUES (?1, ?2)",
-            (header.seed.as_bytes(), header.parsers),
+            "INSERT INTO header (seed, parsers) VALUES (:seed, :parsers)",
+            named_params! { ":seed": header.seed.as_bytes(), ":parsers": header.parsers },
         )?;
         self.0.execute(
-            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, ?1)",
-            [header.seed.as_bytes()],
+            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, :seed)",
+            named_params! { ":seed": header.seed.as_bytes() },
         )?;
         Ok(())
     }
@@ -243,26 +247,29 @@ impl<'c> IndexTx<'c> {
             self.insert(doc)?;
         }
         self.0.execute(
-            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (?1, ?2)",
-            (batch.upto.lsn.0, batch.upto.topic_chain.as_bytes()),
+            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (:lsn, :topic_chain)",
+            named_params! {
+                ":lsn": batch.upto.lsn.0,
+                ":topic_chain": batch.upto.topic_chain.as_bytes(),
+            },
         )?;
         Ok(())
     }
 
     fn rewind(&self, to: Lsn) -> Result<()> {
-        let to = bound(to);
+        let to = named_params! { ":to": bound(to.0) };
         let found = self
             .0
-            .query_row("SELECT 1 FROM checkpoints WHERE lsn = ?1", [to], |_| Ok(()))
+            .query_row("SELECT 1 FROM checkpoints WHERE lsn = :to", to, |_| Ok(()))
             .optional()?;
         assert!(found.is_some(), "rewind to a non-checkpoint");
         self.0.execute(
-            "DELETE FROM docs_fts WHERE rowid IN (SELECT id FROM docs WHERE lsn > ?1)",
-            [to],
+            "DELETE FROM docs_fts WHERE rowid IN (SELECT id FROM docs WHERE lsn > :to)",
+            to,
         )?;
-        self.0.execute("DELETE FROM docs WHERE lsn > ?1", [to])?;
+        self.0.execute("DELETE FROM docs WHERE lsn > :to", to)?;
         self.0
-            .execute("DELETE FROM checkpoints WHERE lsn > ?1", [to])?;
+            .execute("DELETE FROM checkpoints WHERE lsn > :to", to)?;
         Ok(())
     }
 
@@ -277,14 +284,16 @@ impl<'c> IndexTx<'c> {
             (None, Kind::ToolOutput, Some(call)) => self
                 .0
                 .prepare_cached(
-                    "SELECT tool FROM docs WHERE kind = 2 AND call = ?1 ORDER BY lsn, n LIMIT 1",
+                    "SELECT tool FROM docs WHERE kind = 2 AND call = :call ORDER BY lsn, n LIMIT 1",
                 )?
-                .query_row([call], |row| row.get::<_, Option<String>>(0))
+                .query_row(named_params! { ":call": call }, |row| {
+                    row.get::<_, Option<String>>("tool")
+                })
                 .optional()?
                 .flatten(),
             _ => doc.tool.clone(),
         };
-        let (key_kind, key) = encode_key(&doc.key);
+        let key = StoredKey::from(&doc.key);
         let id: Option<i64> = self
             .0
             .prepare_cached(
@@ -299,107 +308,130 @@ impl<'c> IndexTx<'c> {
                 named_params! {
                     ":lsn": doc.id.lsn.0,
                     ":n": doc.id.n,
-                    ":key_kind": key_kind,
-                    ":key": key,
+                    ":key_kind": key.kind,
+                    ":key": key.bytes,
                     ":ts": doc.ts.map(|ts| ts.0),
                     ":session": doc.session.as_ref().map(|session| &session.0),
                     ":agent": doc.agent,
-                    ":kind": kind_id(doc.kind),
+                    ":kind": KindCode(doc.kind),
                     ":tool": tool,
                     ":call": doc.call,
                     ":text": doc.text,
                     ":truncated": doc.truncated,
                 },
-                |row| row.get(0),
+                |row| row.get("id"),
             )
             .optional()?;
         if let Some(id) = id {
             self.0
-                .prepare_cached("INSERT INTO docs_fts (rowid, text) VALUES (?1, ?2)")?
-                .execute((id, &doc.text))?;
+                .prepare_cached("INSERT INTO docs_fts (rowid, text) VALUES (:id, :text)")?
+                .execute(named_params! { ":id": id, ":text": doc.text })?;
         }
         Ok(())
     }
 }
 
-/// Clamps `lsn` into SQLite's integer range, for use as a bound only: stored
-/// LSNs never exceed `i64::MAX`.
-fn bound(lsn: Lsn) -> i64 {
-    i64::try_from(lsn.0).unwrap_or(i64::MAX)
-}
-
 fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
-    let kind: i64 = row.get(7)?;
+    let key_column = row.as_ref().column_index("key")?;
+    let key = StoredKey {
+        kind: row.get("key_kind")?,
+        bytes: row.get(key_column)?,
+    };
     Ok(Doc {
         id: DocId {
-            lsn: Lsn(row.get(0)?),
-            n: row.get(1)?,
+            lsn: Lsn(row.get("lsn")?),
+            n: row.get("n")?,
         },
-        key: decode_key(row.get(2)?, &row.get::<_, Vec<u8>>(3)?).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(3, Type::Blob, "bad doc key".into())
+        key: key.try_into().map_err(|error: FromSqlError| {
+            rusqlite::Error::FromSqlConversionFailure(key_column, Type::Blob, error.into())
         })?,
-        ts: row.get::<_, Option<i64>>(4)?.map(Timestamp),
-        session: row.get::<_, Option<String>>(5)?.map(SessionId),
-        agent: row.get(6)?,
-        kind: kind_of(kind).ok_or(rusqlite::Error::IntegralValueOutOfRange(7, kind))?,
-        tool: row.get(8)?,
-        call: row.get(9)?,
-        text: row.get(10)?,
-        truncated: row.get(11)?,
+        ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
+        session: row.get::<_, Option<String>>("session")?.map(SessionId),
+        agent: row.get("agent")?,
+        kind: row.get::<_, KindCode>("kind")?.0,
+        tool: row.get("tool")?,
+        call: row.get("call")?,
+        text: row.get("text")?,
+        truncated: row.get("truncated")?,
     })
 }
 
-fn kind_id(kind: Kind) -> i64 {
-    match kind {
-        Kind::Prompt => 0,
-        Kind::Response => 1,
-        Kind::ToolCall => TOOL_CALL,
-        Kind::ToolOutput => 3,
-        Kind::Other => 4,
+/// A [`Kind`] as stored.
+struct KindCode(Kind);
+
+impl ToSql for KindCode {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(match self.0 {
+            Kind::Prompt => 0,
+            Kind::Response => 1,
+            Kind::ToolCall => TOOL_CALL,
+            Kind::ToolOutput => 3,
+            Kind::Other => 4,
+        }))
     }
 }
 
-fn kind_of(id: i64) -> Option<Kind> {
-    Some(match id {
-        0 => Kind::Prompt,
-        1 => Kind::Response,
-        TOOL_CALL => Kind::ToolCall,
-        3 => Kind::ToolOutput,
-        4 => Kind::Other,
-        _ => return None,
-    })
+impl FromSql for KindCode {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(Self(match value.as_i64()? {
+            0 => Kind::Prompt,
+            1 => Kind::Response,
+            TOOL_CALL => Kind::ToolCall,
+            3 => Kind::ToolOutput,
+            4 => Kind::Other,
+            code => return Err(FromSqlError::OutOfRange(code)),
+        }))
+    }
 }
 
-/// Encodes a [`DocKey::Line`] as identity and digest, which have fixed
-/// widths, followed by the path, so distinct keys never share an encoding.
-fn encode_key(key: &DocKey) -> (i64, Vec<u8>) {
-    match key {
-        DocKey::Record(id) => (0, id.as_bytes().to_vec()),
-        DocKey::Line { stream, digest } => {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&stream.identity.0.to_le_bytes());
-            bytes.extend_from_slice(digest.as_bytes());
-            bytes.extend_from_slice(stream.path.as_os_str().as_bytes());
-            (1, bytes)
+/// A [`DocKey`] as stored. A [`DocKey::Line`] is its identity and digest,
+/// which have fixed widths, followed by its path, so distinct keys never
+/// share an encoding.
+struct StoredKey {
+    kind: i64,
+    bytes: Vec<u8>,
+}
+
+impl From<&DocKey> for StoredKey {
+    fn from(key: &DocKey) -> Self {
+        match key {
+            DocKey::Record(id) => Self {
+                kind: 0,
+                bytes: id.as_bytes().to_vec(),
+            },
+            DocKey::Line { stream, digest } => {
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(&stream.identity.0.to_le_bytes());
+                bytes.extend_from_slice(digest.as_bytes());
+                bytes.extend_from_slice(path_bytes(stream));
+                Self { kind: 1, bytes }
+            }
         }
     }
 }
 
-fn decode_key(kind: i64, bytes: &[u8]) -> Option<DocKey> {
-    match kind {
-        0 => String::from_utf8(bytes.to_vec()).ok().map(DocKey::Record),
-        1 => {
-            let (identity, rest) = bytes.split_first_chunk::<8>()?;
-            let (digest, path) = rest.split_first_chunk::<32>()?;
-            Some(DocKey::Line {
-                stream: StreamId::new(
-                    IdentityId(u64::from_le_bytes(*identity)),
-                    OsString::from_vec(path.to_vec()),
-                ),
-                digest: Digest::from_bytes(*digest),
-            })
-        }
-        _ => None,
+impl TryFrom<StoredKey> for DocKey {
+    type Error = FromSqlError;
+
+    fn try_from(key: StoredKey) -> FromSqlResult<Self> {
+        let decoded = match key.kind {
+            0 => String::from_utf8(key.bytes).ok().map(DocKey::Record),
+            1 => key
+                .bytes
+                .split_first_chunk::<8>()
+                .and_then(|(identity, rest)| {
+                    let (digest, path) = rest.split_first_chunk::<32>()?;
+                    Some(DocKey::Line {
+                        stream: StreamId::new(
+                            IdentityId(u64::from_le_bytes(*identity)),
+                            OsString::from_vec(path.to_vec()),
+                        ),
+                        digest: Digest::from_bytes(*digest),
+                    })
+                }),
+            _ => None,
+        };
+        decoded.ok_or_else(|| FromSqlError::Other("bad doc key".into()))
     }
 }
 

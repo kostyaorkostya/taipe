@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
@@ -14,6 +13,7 @@ use crate::codec::Encoder;
 use crate::error::Result;
 use crate::read::LogDb;
 use crate::schema;
+use crate::sql::{RowExt, path_bytes};
 
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
@@ -124,9 +124,9 @@ impl LogLookups for Connection {
             .query_row(
                 named_params! {
                     ":identity": stream.identity.0,
-                    ":path": stream.path.as_os_str().as_bytes(),
+                    ":path": path_bytes(stream),
                 },
-                |row| row.get(0),
+                |row| row.get("id"),
             )
             .optional()
     }
@@ -138,14 +138,7 @@ impl LogLookups for Connection {
              ORDER BY generation DESC
              LIMIT 1",
         )?
-        .query_row(named_params! { ":stream": stream_row }, |row| {
-            Ok(Head {
-                generation: row.get(0)?,
-                end: row.get(1)?,
-                seq: row.get(2)?,
-                chain: Digest::from_bytes(row.get(3)?),
-            })
-        })
+        .query_row(named_params! { ":stream": stream_row }, |row| row.head())
         .optional()
     }
 }
@@ -262,7 +255,7 @@ impl<'c> Writer<'c> {
             .tx
             .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
             .query_row([], |row| {
-                Ok((Lsn(row.get(0)?), Digest::from_bytes(row.get(1)?)))
+                Ok((Lsn(row.get("lsn")?), row.digest("topic_chain")?))
             })
             .optional()?
             .unwrap_or((Lsn(0), self.seed)))
@@ -273,7 +266,7 @@ impl<'c> Writer<'c> {
             .prepare_cached("INSERT INTO streams (identity, path) VALUES (:identity, :path)")?
             .insert(named_params! {
                 ":identity": stream.identity.0,
-                ":path": stream.path.as_os_str().as_bytes(),
+                ":path": path_bytes(stream),
             })
     }
 
@@ -281,7 +274,7 @@ impl<'c> Writer<'c> {
         let existing = self
             .tx
             .prepare_cached("SELECT id FROM harnesses WHERE name = :name")?
-            .query_row(named_params! { ":name": harness.0 }, |row| row.get(0))
+            .query_row(named_params! { ":name": harness.0 }, |row| row.get("id"))
             .optional()?;
         match existing {
             Some(row) => Ok(row),
@@ -301,7 +294,7 @@ struct CurrentGeneration<'a> {
 
 impl CurrentGeneration<'_> {
     fn lookup(&self, stream_row: i64, offset: u64, count: usize) -> Result<Option<Vec<Digest>>> {
-        let rows: Vec<(u64, [u8; 32])> = self
+        let rows: Vec<(u64, Digest)> = self
             .conn
             .prepare_cached(
                 "SELECT offset, digest FROM entries
@@ -316,17 +309,13 @@ impl CurrentGeneration<'_> {
                     ":offset": offset,
                     ":count": count,
                 },
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get("offset")?, row.digest("digest")?)),
             )?
             .collect::<rusqlite::Result<_>>()?;
         if rows.len() != count || rows.first().map(|&(first, _)| first) != Some(offset) {
             return Ok(None);
         }
-        Ok(Some(
-            rows.into_iter()
-                .map(|(_, digest)| Digest::from_bytes(digest))
-                .collect(),
-        ))
+        Ok(Some(rows.into_iter().map(|(_, digest)| digest).collect()))
     }
 }
 

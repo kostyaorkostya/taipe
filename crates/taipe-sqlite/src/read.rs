@@ -1,26 +1,25 @@
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::ops::Range;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, Harness, Head, IdentityId, Leaf, LogRead, Lsn, Problem, ReadLimit, Report,
-    Scrub, StorageError, StreamId, TopicProblem,
+    Digest, Entry, Harness, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub, StorageError,
+    StreamId, TopicProblem,
 };
 
 use crate::codec::Decoder;
 use crate::error::Result;
 use crate::schema;
+use crate::sql::{RowExt, bound, path_bytes};
 
-// The columns `entry` reads, in the order it reads them.
+// The columns `entry` reads.
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.bytes, e.len, coalesce(e.stored_digest, e.digest),
-         e.topic_chain"
+         e.digest, e.codec, e.bytes, e.len,
+         coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain"
     };
 }
 
@@ -59,7 +58,6 @@ impl LogDb {
         let Ok(from) = i64::try_from(from.0) else {
             return Ok(Vec::new());
         };
-        let entries = i64::try_from(limit.entries).unwrap_or(i64::MAX);
         let mut decoder = self.decoder.borrow_mut();
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT ",
@@ -71,9 +69,10 @@ impl LogDb {
               ORDER BY e.lsn
               LIMIT :limit",
         ))?;
-        let rows = stmt.query_map(named_params! { ":from": from, ":limit": entries }, |row| {
-            entry(row, &mut decoder)
-        })?;
+        let rows = stmt.query_map(
+            named_params! { ":from": from, ":limit": bound(limit.entries) },
+            |row| entry(row, &mut decoder),
+        )?;
         Ok(limit.take(rows)?)
     }
 
@@ -83,7 +82,6 @@ impl LogDb {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>> {
-        let clamp = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
         let mut decoder = self.decoder.borrow_mut();
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT ",
@@ -99,10 +97,10 @@ impl LogDb {
         let rows = stmt.query_map(
             named_params! {
                 ":identity": stream.identity.0,
-                ":path": stream.path.as_os_str().as_bytes(),
+                ":path": path_bytes(stream),
                 ":generation": generation,
-                ":start": clamp(seqs.start),
-                ":end": clamp(seqs.end),
+                ":start": bound(seqs.start),
+                ":end": bound(seqs.end),
             },
             |row| entry(row, &mut decoder),
         )?;
@@ -120,7 +118,7 @@ impl LogDb {
             .conn
             .prepare_cached("SELECT topic_chain FROM entries WHERE lsn = :lsn")?
             .query_row(named_params! { ":lsn": lsn }, |row| {
-                Ok(Digest::from_bytes(row.get(0)?))
+                row.digest("topic_chain")
             })
             .optional()?)
     }
@@ -149,12 +147,7 @@ impl LogDb {
     fn streams(&self) -> rusqlite::Result<Vec<(i64, StreamId)>> {
         self.conn
             .prepare_cached("SELECT id, identity, path FROM streams ORDER BY id")?
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?)),
-                ))
-            })?
+            .query_map([], |row| Ok((row.get("id")?, row.stream()?)))?
             .collect()
     }
 
@@ -166,7 +159,9 @@ impl LogDb {
                  SELECT generation FROM entries WHERE stream = :stream
                  ORDER BY generation",
             )?
-            .query_map(named_params! { ":stream": stream }, |row| row.get(0))?
+            .query_map(named_params! { ":stream": stream }, |row| {
+                row.get("generation")
+            })?
             .collect()
     }
 
@@ -187,14 +182,7 @@ impl LogDb {
             )?
             .query_row(
                 named_params! { ":stream": stream_row, ":generation": generation },
-                |row| {
-                    Ok(Head {
-                        generation: row.get(0)?,
-                        end: row.get(1)?,
-                        seq: row.get(2)?,
-                        chain: Digest::from_bytes(row.get(3)?),
-                    })
-                },
+                |row| row.head(),
             )
             .optional()?;
 
@@ -215,10 +203,10 @@ impl LogDb {
             match entry(row, &mut decoder) {
                 Ok(entry) => check.entry(&entry),
                 Err(error) => check.unreadable(
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(10)?,
-                    Digest::from_bytes(row.get(7)?),
+                    row.get("seq")?,
+                    row.get("offset")?,
+                    row.get("len")?,
+                    row.digest("digest")?,
                     error.to_string(),
                 ),
             }
@@ -234,7 +222,8 @@ impl LogDb {
         loop {
             let mut statement = self.conn.prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset, e.len,
-                        e.digest, coalesce(e.stored_digest, e.digest), e.topic_chain
+                        e.digest, coalesce(e.stored_digest, e.digest) AS stored_digest,
+                        e.topic_chain
                  FROM entries e
                  JOIN streams s ON s.id = e.stream
                  LEFT JOIN harnesses h ON h.id = e.harness
@@ -246,21 +235,20 @@ impl LogDb {
                 statement.query(named_params! { ":after": after, ":limit": TOPIC_BATCH })?;
             let mut rows_in_batch = 0;
             while let Some(row) = rows.next()? {
-                let lsn: u64 = row.get(0)?;
-                let stream =
-                    StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?));
-                let harness = Harness(row.get::<_, Option<String>>(3)?.unwrap_or_default());
+                let lsn: u64 = row.get("lsn")?;
+                let stream = row.stream()?;
+                let harness = Harness(row.get::<_, Option<String>>("name")?.unwrap_or_default());
                 let leaf = Leaf {
                     stream: &stream,
                     harness: &harness,
-                    generation: row.get(4)?,
-                    seq: row.get(5)?,
-                    offset: row.get(6)?,
-                    len: row.get(7)?,
-                    digest: Digest::from_bytes(row.get(8)?),
-                    stored_digest: Digest::from_bytes(row.get(9)?),
+                    generation: row.get("generation")?,
+                    seq: row.get("seq")?,
+                    offset: row.get("offset")?,
+                    len: row.get("len")?,
+                    digest: row.digest("digest")?,
+                    stored_digest: row.digest("stored_digest")?,
                 };
-                check.entry(Lsn(lsn), leaf.digest(), Digest::from_bytes(row.get(10)?));
+                check.entry(Lsn(lsn), leaf.digest(), row.digest("topic_chain")?);
                 after = lsn;
                 rows_in_batch += 1;
             }
@@ -297,22 +285,28 @@ impl Scrub for LogDb {
 }
 
 fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
+    let bytes_column = row.as_ref().column_index("bytes")?;
+    let len = row.get("len")?;
     let bytes = decoder
-        .decode(row.get(8)?, row.get_ref(9)?.as_blob()?, row.get(10)?)
+        .decode(
+            row.get("codec")?,
+            row.get_ref(bytes_column)?.as_blob()?,
+            len,
+        )
         .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(9, Type::Blob, Box::new(error))
+            rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
         })?;
     Ok(Entry {
-        lsn: Lsn(row.get(0)?),
-        stream: StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?)),
-        harness: Harness(row.get(3)?),
-        generation: row.get(4)?,
-        seq: row.get(5)?,
-        offset: row.get(6)?,
-        len: row.get(10)?,
-        digest: Digest::from_bytes(row.get(7)?),
+        lsn: Lsn(row.get("lsn")?),
+        stream: row.stream()?,
+        harness: Harness(row.get("name")?),
+        generation: row.get("generation")?,
+        seq: row.get("seq")?,
+        offset: row.get("offset")?,
+        len,
+        digest: row.digest("digest")?,
         bytes,
-        stored_digest: Digest::from_bytes(row.get(11)?),
-        topic_chain: Digest::from_bytes(row.get(12)?),
+        stored_digest: row.digest("stored_digest")?,
+        topic_chain: row.digest("topic_chain")?,
     })
 }
