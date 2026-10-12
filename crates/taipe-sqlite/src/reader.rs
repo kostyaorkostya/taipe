@@ -6,6 +6,7 @@ use taipe_core::log::{
     Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
 };
 
+use crate::error::Result;
 use crate::log::BUSY_TIMEOUT;
 use crate::read::Reads;
 use crate::schema;
@@ -25,12 +26,15 @@ impl SqliteReader {
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Ok(Self::open_read_only(path.as_ref())?)
+    }
+
+    fn open_read_only(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(StorageError::new)?;
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(StorageError::new)?;
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         schema::check(&conn)?;
         let reads = Reads::new(&conn)?;
         Ok(Self { conn, reads })
@@ -39,7 +43,7 @@ impl SqliteReader {
 
 impl LogRead for SqliteReader {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        self.reads.read(&self.conn, from, limit)
+        Ok(self.reads.read(&self.conn, from, limit)?)
     }
 
     fn read_stream(
@@ -48,17 +52,19 @@ impl LogRead for SqliteReader {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
-        self.reads.read_stream(&self.conn, stream, generation, seqs)
+        Ok(self
+            .reads
+            .read_stream(&self.conn, stream, generation, seqs)?)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        self.reads.topic_chain(&self.conn, lsn)
+        Ok(self.reads.topic_chain(&self.conn, lsn)?)
     }
 }
 
 impl Scrub for SqliteReader {
     fn scrub(&self) -> Result<Report, StorageError> {
-        self.reads.scrub(&self.conn)
+        Ok(self.reads.scrub(&self.conn)?)
     }
 }
 

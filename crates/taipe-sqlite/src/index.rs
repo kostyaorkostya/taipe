@@ -11,6 +11,7 @@ use taipe_core::index::{
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
+use crate::error::{Error, Result};
 use crate::log::BUSY_TIMEOUT;
 use crate::schema;
 
@@ -73,20 +74,21 @@ impl SqliteIndex {
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has another schema version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::init(schema::open_wal(path.as_ref())?)
+        Ok(Self::init(schema::open_wal(path.as_ref())?)?)
     }
 
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::init(Connection::open_in_memory().map_err(StorageError::new)?)
+        Ok(Self::init(
+            Connection::open_in_memory().map_err(Error::from)?,
+        )?)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StorageError> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(StorageError::new)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(StorageError::new)?;
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         schema::create(&mut conn, VERSION, SCHEMA)?;
         Ok(Self { conn })
     }
@@ -98,29 +100,110 @@ impl SqliteIndex {
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<Checkpoint>, StorageError> {
-        checkpoint::checkpoint(&self.conn, mode)
+        Ok(checkpoint::checkpoint(&self.conn, mode)?)
     }
-}
 
-impl IndexRead for SqliteIndex {
-    fn header(&self) -> Result<Option<Header>, StorageError> {
-        self.conn
+    fn stored_header(&self) -> Result<Option<Header>> {
+        Ok(self
+            .conn
             .query_row("SELECT seed, parsers FROM header", [], |row| {
                 Ok(Header {
                     seed: Digest::from_bytes(row.get(0)?),
                     parsers: row.get(1)?,
                 })
             })
-            .optional()
-            .map_err(StorageError::new)
+            .optional()?)
+    }
+
+    fn docs(&self, after: Option<DocId>, upto: Lsn, limit: usize) -> Result<Vec<Doc>> {
+        let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn), i64::from(after.n)));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT lsn, n, key_kind, key, ts, session, agent, kind, tool, call, text,
+                    truncated
+             FROM docs
+             WHERE (lsn, n) > (:lsn, :n) AND lsn <= :upto
+             ORDER BY lsn, n
+             LIMIT :limit",
+        )?;
+        let docs = stmt.query_map(
+            named_params! {
+                ":lsn": lsn,
+                ":n": n,
+                ":upto": bound(upto),
+                ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+            },
+            doc,
+        )?;
+        Ok(docs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn reset_to(&mut self, header: Header) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM docs;
+             INSERT INTO docs_fts (docs_fts) VALUES ('delete-all');
+             DELETE FROM checkpoints;
+             DELETE FROM header;",
+        )?;
+        tx.execute(
+            "INSERT INTO header (seed, parsers) VALUES (?1, ?2)",
+            (header.seed.as_bytes(), header.parsers),
+        )?;
+        tx.execute(
+            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, ?1)",
+            [header.seed.as_bytes()],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    fn apply_batch(&mut self, batch: &Batch) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert!(has_header(&tx)?, "apply before reset");
+        batch.assert_follows(checkpoint_at_or_before(&tx, Lsn::MAX)?.lsn);
+        for doc in &batch.docs {
+            insert(&tx, doc)?;
+        }
+        tx.execute(
+            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (?1, ?2)",
+            (batch.upto.lsn.0, batch.upto.topic_chain.as_bytes()),
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    fn rewind_to(&mut self, to: Lsn) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let to = bound(to);
+        let found = tx
+            .query_row("SELECT 1 FROM checkpoints WHERE lsn = ?1", [to], |_| Ok(()))
+            .optional()?;
+        assert!(found.is_some(), "rewind to a non-checkpoint");
+        tx.execute(
+            "DELETE FROM docs_fts WHERE rowid IN (SELECT id FROM docs WHERE lsn > ?1)",
+            [to],
+        )?;
+        tx.execute("DELETE FROM docs WHERE lsn > ?1", [to])?;
+        tx.execute("DELETE FROM checkpoints WHERE lsn > ?1", [to])?;
+        Ok(tx.commit()?)
+    }
+}
+
+impl IndexRead for SqliteIndex {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        Ok(self.stored_header()?)
     }
 
     fn position(&self) -> Result<IndexCheckpoint, StorageError> {
-        checkpoint_at_or_before(&self.conn, Lsn::MAX)
+        Ok(checkpoint_at_or_before(&self.conn, Lsn::MAX)?)
     }
 
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<IndexCheckpoint, StorageError> {
-        checkpoint_at_or_before(&self.conn, lsn)
+        Ok(checkpoint_at_or_before(&self.conn, lsn)?)
     }
 
     fn scan(
@@ -129,101 +212,26 @@ impl IndexRead for SqliteIndex {
         upto: Lsn,
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
-        let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn), i64::from(after.n)));
-        self.conn
-            .prepare_cached(
-                "SELECT lsn, n, key_kind, key, ts, session, agent, kind, tool, call, text,
-                        truncated
-                 FROM docs
-                 WHERE (lsn, n) > (:lsn, :n) AND lsn <= :upto
-                 ORDER BY lsn, n
-                 LIMIT :limit",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
-                    named_params! {
-                        ":lsn": lsn,
-                        ":n": n,
-                        ":upto": bound(upto),
-                        ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
-                    },
-                    doc,
-                )?
-                .collect()
-            })
-            .map_err(StorageError::new)
+        Ok(self.docs(after, upto, limit)?)
     }
 }
 
 impl IndexWrite for SqliteIndex {
     fn reset(&mut self, header: Header) -> Result<(), StorageError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StorageError::new)?;
-        tx.execute_batch(
-            "DELETE FROM docs;
-             INSERT INTO docs_fts (docs_fts) VALUES ('delete-all');
-             DELETE FROM checkpoints;
-             DELETE FROM header;",
-        )
-        .and_then(|()| {
-            tx.execute(
-                "INSERT INTO header (seed, parsers) VALUES (?1, ?2)",
-                (header.seed.as_bytes(), header.parsers),
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, ?1)",
-                [header.seed.as_bytes()],
-            )
-        })
-        .map_err(StorageError::new)?;
-        tx.commit().map_err(StorageError::new)
+        Ok(self.reset_to(header)?)
     }
 
     fn apply(&mut self, batch: Batch) -> Result<(), StorageError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StorageError::new)?;
-        assert!(has_header(&tx)?, "apply before reset");
-        batch.assert_follows(checkpoint_at_or_before(&tx, Lsn::MAX)?.lsn);
-        for doc in &batch.docs {
-            insert(&tx, doc).map_err(StorageError::new)?;
-        }
-        tx.execute(
-            "INSERT INTO checkpoints (lsn, topic_chain) VALUES (?1, ?2)",
-            (batch.upto.lsn.0, batch.upto.topic_chain.as_bytes()),
-        )
-        .map_err(StorageError::new)?;
-        tx.commit().map_err(StorageError::new)
+        Ok(self.apply_batch(&batch)?)
     }
 
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StorageError::new)?;
-        let to = bound(to);
-        let found = tx
-            .query_row("SELECT 1 FROM checkpoints WHERE lsn = ?1", [to], |_| Ok(()))
-            .optional()
-            .map_err(StorageError::new)?;
-        assert!(found.is_some(), "rewind to a non-checkpoint");
-        tx.execute(
-            "DELETE FROM docs_fts WHERE rowid IN (SELECT id FROM docs WHERE lsn > ?1)",
-            [to],
-        )
-        .and_then(|_| tx.execute("DELETE FROM docs WHERE lsn > ?1", [to]))
-        .and_then(|_| tx.execute("DELETE FROM checkpoints WHERE lsn > ?1", [to]))
-        .map_err(StorageError::new)?;
-        tx.commit().map_err(StorageError::new)
+        Ok(self.rewind_to(to)?)
     }
 }
 
-fn has_header(conn: &Connection) -> Result<bool, StorageError> {
-    conn.query_row("SELECT EXISTS (SELECT 1 FROM header)", [], |row| row.get(0))
-        .map_err(StorageError::new)
+fn has_header(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM header)", [], |row| row.get(0))?)
 }
 
 /// Clamps `lsn` into SQLite's integer range, for use as a bound only: stored
@@ -232,26 +240,22 @@ fn bound(lsn: Lsn) -> i64 {
     i64::try_from(lsn.0).unwrap_or(i64::MAX)
 }
 
-fn checkpoint_at_or_before(conn: &Connection, lsn: Lsn) -> Result<IndexCheckpoint, StorageError> {
-    conn.prepare_cached(
-        "SELECT lsn, topic_chain FROM checkpoints WHERE lsn <= ?1 ORDER BY lsn DESC LIMIT 1",
-    )
-    .and_then(|mut stmt| {
-        stmt.query_row([bound(lsn)], |row| {
+fn checkpoint_at_or_before(conn: &Connection, lsn: Lsn) -> Result<IndexCheckpoint> {
+    let found = conn
+        .prepare_cached(
+            "SELECT lsn, topic_chain FROM checkpoints WHERE lsn <= ?1 ORDER BY lsn DESC LIMIT 1",
+        )?
+        .query_row([bound(lsn)], |row| {
             Ok(IndexCheckpoint {
                 lsn: Lsn(row.get(0)?),
                 topic_chain: Digest::from_bytes(row.get(1)?),
             })
         })
-        .optional()
-    })
-    .map(|found| {
-        found.unwrap_or(IndexCheckpoint {
-            lsn: Lsn(0),
-            topic_chain: Digest::EMPTY_CHAIN,
-        })
-    })
-    .map_err(StorageError::new)
+        .optional()?;
+    Ok(found.unwrap_or(IndexCheckpoint {
+        lsn: Lsn(0),
+        topic_chain: Digest::EMPTY_CHAIN,
+    }))
 }
 
 fn insert(conn: &Connection, doc: &Doc) -> rusqlite::Result<()> {

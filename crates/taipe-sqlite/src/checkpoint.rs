@@ -1,5 +1,6 @@
 use rusqlite::Connection;
-use taipe_core::log::StorageError;
+
+use crate::error::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CheckpointMode {
@@ -19,17 +20,13 @@ pub struct Checkpoint {
 }
 
 /// Runs a checkpoint, returning `None` if the database is not in WAL mode.
-pub fn checkpoint(
-    conn: &Connection,
-    mode: CheckpointMode,
-) -> Result<Option<Checkpoint>, StorageError> {
+pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<Checkpoint>> {
     let sql = match mode {
         CheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
         CheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
     };
-    let (busy, wal_frames, checkpointed): (i64, i64, i64) = conn
-        .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .map_err(StorageError::new)?;
+    let (busy, wal_frames, checkpointed): (i64, i64, i64) =
+        conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     let (Ok(wal_frames), Ok(checkpointed)) =
         (u64::try_from(wal_frames), u64::try_from(checkpointed))
     else {

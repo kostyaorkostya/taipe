@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use rusqlite::{Connection, TransactionBehavior};
-use taipe_core::log::{StorageError, TopicId};
+use taipe_core::log::TopicId;
+
+use crate::error::{Error, Result};
 
 const VERSION: u32 = 1;
 
@@ -52,65 +54,52 @@ CREATE TABLE topic (
 INSERT INTO topic (id) VALUES (randomblob(16));
 ";
 
-pub fn topic_id(conn: &Connection) -> Result<TopicId, StorageError> {
-    conn.query_row("SELECT id FROM topic", [], |row| row.get(0))
-        .map(TopicId)
-        .map_err(StorageError::new)
+pub fn topic_id(conn: &Connection) -> Result<TopicId> {
+    Ok(conn.query_row("SELECT id FROM topic", [], |row| row.get(0).map(TopicId))?)
 }
 
-pub fn check(conn: &Connection) -> Result<(), StorageError> {
+pub fn check(conn: &Connection) -> Result<()> {
     check_version(conn, VERSION)
 }
 
-pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+pub fn migrate(conn: &mut Connection) -> Result<()> {
     create(conn, VERSION, SCHEMA)
 }
 
 /// Opens the database at `path` in WAL mode, creating it if needed.
-pub fn open_wal(path: &Path) -> Result<Connection, StorageError> {
-    let conn = Connection::open(path).map_err(StorageError::new)?;
-    let mode: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-        .map_err(StorageError::new)?;
+pub fn open_wal(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     if mode.eq_ignore_ascii_case("wal") {
         Ok(conn)
     } else {
-        Err(StorageError::new(format!(
-            "journal_mode is {mode}, not wal"
-        )))
+        Err(Error::JournalMode(mode))
     }
 }
 
-pub fn check_version(conn: &Connection, expected: u32) -> Result<(), StorageError> {
-    let version: u32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(StorageError::new)?;
-    if version == expected {
+pub fn check_version(conn: &Connection, expected: u32) -> Result<()> {
+    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found == expected {
         Ok(())
     } else {
-        Err(StorageError::new(format!(
-            "schema version is {version}, not {expected}"
-        )))
+        Err(Error::Version { found, expected })
     }
 }
 
 /// Creates `schema` at `version` in an empty database, and accepts one that
 /// already has it.
-pub fn create(conn: &mut Connection, version: u32, schema: &str) -> Result<(), StorageError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(StorageError::new)?;
-    let found: u32 = tx
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(StorageError::new)?;
+pub fn create(conn: &mut Connection, version: u32, schema: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found == 0 {
-        tx.execute_batch(schema).map_err(StorageError::new)?;
-        tx.pragma_update(None, "user_version", version)
-            .map_err(StorageError::new)?;
+        tx.execute_batch(schema)?;
+        tx.pragma_update(None, "user_version", version)?;
     } else if found != version {
-        return Err(StorageError::new(format!(
-            "schema version is {found}, not {version}"
-        )));
+        return Err(Error::Version {
+            found,
+            expected: version,
+        });
     }
-    tx.commit().map_err(StorageError::new)
+    Ok(tx.commit()?)
 }

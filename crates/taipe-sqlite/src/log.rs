@@ -12,6 +12,7 @@ use taipe_core::log::{
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
 use crate::codec::Encoder;
+use crate::error::{Error, Result};
 use crate::read::Reads;
 use crate::schema;
 
@@ -32,27 +33,27 @@ impl SqliteLog {
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has a newer schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::init(schema::open_wal(path.as_ref())?)
+        Ok(Self::init(schema::open_wal(path.as_ref())?)?)
     }
 
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::init(Connection::open_in_memory().map_err(StorageError::new)?)
+        Ok(Self::init(
+            Connection::open_in_memory().map_err(Error::from)?,
+        )?)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StorageError> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(StorageError::new)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(StorageError::new)?;
-        conn.pragma_update(None, "foreign_keys", true)
-            .map_err(StorageError::new)?;
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
         let reads = Reads::new(&conn)?;
         Ok(Self {
             conn,
-            encoder: Encoder::new().map_err(StorageError::new)?,
+            encoder: Encoder::new()?,
             reads,
         })
     }
@@ -67,39 +68,46 @@ impl SqliteLog {
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<Checkpoint>, StorageError> {
-        checkpoint::checkpoint(&self.conn, mode)
+        Ok(checkpoint::checkpoint(&self.conn, mode)?)
+    }
+
+    fn stored_head(&self, stream: &StreamId) -> Result<Option<Head>> {
+        let Some(id) = stream_id(&self.conn, stream)? else {
+            return Ok(None);
+        };
+        Ok(current_head(&self.conn, id)?)
+    }
+
+    fn append_verified(&mut self, stream: &StreamId, verified: &Verified) -> Result<Appended> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let appended = decide_and_store(&tx, &mut self.encoder, stream, verified)?;
+        tx.commit()?;
+        Ok(appended)
     }
 }
 
 impl LogWrite for SqliteLog {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
-        let Some(id) = stream_id(&self.conn, stream).map_err(StorageError::new)? else {
-            return Ok(None);
-        };
-        current_head(&self.conn, id).map_err(StorageError::new)
+        Ok(self.stored_head(stream)?)
     }
 
     fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
         let verified = append.verify()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StorageError::new)?;
-        let appended = decide_and_store(&tx, &mut self.encoder, stream, &verified)?;
-        tx.commit().map_err(StorageError::new)?;
-        Ok(appended)
+        Ok(self.append_verified(stream, &verified)?)
     }
 }
 
 impl Scrub for SqliteLog {
     fn scrub(&self) -> Result<Report, StorageError> {
-        self.reads.scrub(&self.conn)
+        Ok(self.reads.scrub(&self.conn)?)
     }
 }
 
 impl LogRead for SqliteLog {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        self.reads.read(&self.conn, from, limit)
+        Ok(self.reads.read(&self.conn, from, limit)?)
     }
 
     fn read_stream(
@@ -108,11 +116,13 @@ impl LogRead for SqliteLog {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
-        self.reads.read_stream(&self.conn, stream, generation, seqs)
+        Ok(self
+            .reads
+            .read_stream(&self.conn, stream, generation, seqs)?)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        self.reads.topic_chain(&self.conn, lsn)
+        Ok(self.reads.topic_chain(&self.conn, lsn)?)
     }
 }
 
@@ -121,10 +131,10 @@ fn decide_and_store(
     encoder: &mut Encoder,
     stream: &StreamId,
     verified: &Verified,
-) -> Result<Appended, StorageError> {
-    let id = stream_id(conn, stream).map_err(StorageError::new)?;
+) -> Result<Appended> {
+    let id = stream_id(conn, stream)?;
     let head = match id {
-        Some(id) => current_head(conn, id).map_err(StorageError::new)?,
+        Some(id) => current_head(conn, id)?,
         None => None,
     };
     let stored = CurrentGeneration {
@@ -136,11 +146,9 @@ fn decide_and_store(
         Verdict::Commit { base } => {
             let id = match id {
                 Some(id) => id,
-                None => insert_stream(conn, stream).map_err(StorageError::new)?,
+                None => insert_stream(conn, stream)?,
             };
-            Appended::Committed(
-                store(conn, encoder, id, stream, base, verified).map_err(StorageError::new)?,
-            )
+            Appended::Committed(store(conn, encoder, id, stream, base, verified)?)
         }
         Verdict::Duplicate(head) => Appended::Duplicate(head),
         Verdict::Conflict(head) => Appended::Conflict(head),
@@ -154,7 +162,7 @@ fn store(
     stream: &StreamId,
     base: Head,
     verified: &Verified,
-) -> rusqlite::Result<Head> {
+) -> Result<Head> {
     let harness = harness_id(conn, &verified.append().harness)?;
     let (last, topic_chain) = last_entry(conn)?;
     let end = verified.end(base);
@@ -180,9 +188,7 @@ fn store(
                  :len, :stored_digest, :topic_chain)",
     )?;
     for entry in verified.commit(stream, base, last, topic_chain) {
-        let (codec, stored) = encoder
-            .encode(entry.bytes)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let (codec, stored) = encoder.encode(entry.bytes)?;
         let leaf = entry.leaf;
         insert.execute(named_params! {
             ":lsn": entry.lsn.0,
@@ -280,12 +286,7 @@ struct CurrentGeneration<'a> {
 }
 
 impl CurrentGeneration<'_> {
-    fn lookup(
-        &self,
-        stream: i64,
-        offset: u64,
-        count: usize,
-    ) -> rusqlite::Result<Option<Vec<Digest>>> {
+    fn lookup(&self, stream: i64, offset: u64, count: usize) -> Result<Option<Vec<Digest>>> {
         let rows: Vec<(u64, [u8; 32])> = self
             .conn
             .prepare_cached(
@@ -320,8 +321,7 @@ impl StoredDigests for CurrentGeneration<'_> {
         let Some(stream) = self.stream else {
             return Ok(None);
         };
-        self.lookup(stream, offset, count)
-            .map_err(StorageError::new)
+        Ok(self.lookup(stream, offset, count)?)
     }
 }
 

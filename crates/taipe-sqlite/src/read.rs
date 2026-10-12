@@ -7,11 +7,12 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit, Report, StorageError,
-    StreamId, TopicProblem,
+    Digest, Entry, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit, Report, StreamId,
+    TopicProblem,
 };
 
 use crate::codec::Decoder;
+use crate::error::Result;
 use crate::schema;
 
 // The columns `entry` reads, in the order it reads them.
@@ -35,25 +36,20 @@ pub struct Reads {
 
 impl Reads {
     /// Reads the topic's id from `conn` to seed its topic chain.
-    pub fn new(conn: &Connection) -> Result<Self, StorageError> {
+    pub fn new(conn: &Connection) -> Result<Self> {
         Ok(Self {
             seed: schema::topic_id(conn)?.seed(),
-            decoder: RefCell::new(Decoder::new().map_err(StorageError::new)?),
+            decoder: RefCell::new(Decoder::new()?),
         })
     }
 
-    pub fn read(
-        &self,
-        conn: &Connection,
-        from: Lsn,
-        limit: ReadLimit,
-    ) -> Result<Vec<Entry>, StorageError> {
+    pub fn read(&self, conn: &Connection, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>> {
         let Ok(from) = i64::try_from(from.0) else {
             return Ok(Vec::new());
         };
         let entries = i64::try_from(limit.entries).unwrap_or(i64::MAX);
         let mut decoder = self.decoder.borrow_mut();
-        conn.prepare_cached(concat!(
+        let mut stmt = conn.prepare_cached(concat!(
             "SELECT ",
             entry_columns!(),
             " FROM entries e
@@ -62,15 +58,11 @@ impl Reads {
               WHERE e.lsn >= :from
               ORDER BY e.lsn
               LIMIT :limit",
-        ))
-        .and_then(|mut stmt| {
-            limit.take(
-                stmt.query_map(named_params! { ":from": from, ":limit": entries }, |row| {
-                    entry(row, &mut decoder)
-                })?,
-            )
-        })
-        .map_err(StorageError::new)
+        ))?;
+        let rows = stmt.query_map(named_params! { ":from": from, ":limit": entries }, |row| {
+            entry(row, &mut decoder)
+        })?;
+        Ok(limit.take(rows)?)
     }
 
     pub fn read_stream(
@@ -79,10 +71,10 @@ impl Reads {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<Entry>> {
         let clamp = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
         let mut decoder = self.decoder.borrow_mut();
-        conn.prepare_cached(concat!(
+        let mut stmt = conn.prepare_cached(concat!(
             "SELECT ",
             entry_columns!(),
             " FROM streams s
@@ -92,64 +84,58 @@ impl Reads {
                 AND e.generation = :generation
                 AND e.seq >= :start AND e.seq < :end
               ORDER BY e.seq",
-        ))
-        .and_then(|mut stmt| {
-            stmt.query_map(
-                named_params! {
-                    ":identity": stream.identity.0,
-                    ":path": stream.path.as_os_str().as_bytes(),
-                    ":generation": generation,
-                    ":start": clamp(seqs.start),
-                    ":end": clamp(seqs.end),
-                },
-                |row| entry(row, &mut decoder),
-            )?
-            .collect()
-        })
-        .map_err(StorageError::new)
+        ))?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":identity": stream.identity.0,
+                ":path": stream.path.as_os_str().as_bytes(),
+                ":generation": generation,
+                ":start": clamp(seqs.start),
+                ":end": clamp(seqs.end),
+            },
+            |row| entry(row, &mut decoder),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn topic_chain(&self, conn: &Connection, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+    pub fn topic_chain(&self, conn: &Connection, lsn: Lsn) -> Result<Option<Digest>> {
         if lsn == Lsn(0) {
             return Ok(Some(self.seed));
         }
         let Ok(lsn) = i64::try_from(lsn.0) else {
             return Ok(None);
         };
-        conn.prepare_cached("SELECT topic_chain FROM entries WHERE lsn = :lsn")
-            .and_then(|mut stmt| {
-                stmt.query_row(named_params! { ":lsn": lsn }, |row| {
-                    Ok(Digest::from_bytes(row.get(0)?))
-                })
-                .optional()
+        Ok(conn
+            .prepare_cached("SELECT topic_chain FROM entries WHERE lsn = :lsn")?
+            .query_row(named_params! { ":lsn": lsn }, |row| {
+                Ok(Digest::from_bytes(row.get(0)?))
             })
-            .map_err(StorageError::new)
+            .optional()?)
     }
 
     /// Checks each generation in its own read transaction, so its head and
     /// entries come from one snapshot and no snapshot is held long enough to
     /// stall checkpoints, then walks the topic chain in bounded batches.
-    pub fn scrub(&self, conn: &Connection) -> Result<Report, StorageError> {
+    pub fn scrub(&self, conn: &Connection) -> Result<Report> {
         let mut decoder = self.decoder.borrow_mut();
         let mut report = Report::default();
-        for (id, stream) in streams(conn).map_err(StorageError::new)? {
+        for (id, stream) in streams(conn)? {
             report.streams += 1;
-            let generations = generations(conn, id).map_err(StorageError::new)?;
+            let generations = generations(conn, id)?;
             report
                 .problems
                 .extend(missing_generations(&stream, &generations));
             for generation in generations {
-                let tx = conn.unchecked_transaction().map_err(StorageError::new)?;
+                let tx = conn.unchecked_transaction()?;
                 let (entries, problems) =
-                    scrub_generation(&tx, &mut decoder, id, &stream, generation)
-                        .map_err(StorageError::new)?;
+                    scrub_generation(&tx, &mut decoder, id, &stream, generation)?;
                 drop(tx);
                 report.generations += 1;
                 report.entries += entries;
                 report.problems.extend(problems);
             }
         }
-        report.topic_problems = scrub_topic(conn, self.seed).map_err(StorageError::new)?;
+        report.topic_problems = scrub_topic(conn, self.seed)?;
         Ok(report)
     }
 }

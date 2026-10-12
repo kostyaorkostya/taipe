@@ -1,5 +1,6 @@
 mod checkpoint;
 mod codec;
+mod error;
 mod index;
 mod log;
 mod read;

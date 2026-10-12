@@ -1259,6 +1259,7 @@ dependencies = [
  "rusqlite",
  "taipe-core",
  "tempfile",
+ "thiserror",
  "zstd",
 ]
 
