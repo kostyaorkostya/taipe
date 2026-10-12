@@ -9,6 +9,6 @@ mod schema;
 mod sql;
 
 pub use checkpoint::{CheckpointMode, WalCheckpoint};
-pub use index::SqliteIndex;
+pub use index::{SqliteIndex, SqliteIndexReader};
 pub use log::SqliteLog;
 pub use reader::SqliteReader;

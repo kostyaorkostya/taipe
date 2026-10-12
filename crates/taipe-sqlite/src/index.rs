@@ -66,7 +66,7 @@ CREATE VIRTUAL TABLE docs_fts USING fts5 (
 /// [`IndexWrite`] and [`IndexRead`] over one topic's index database, kept
 /// apart from the topic's log database.
 pub struct SqliteIndex {
-    conn: Connection,
+    db: IndexDb,
 }
 
 impl SqliteIndex {
@@ -78,23 +78,56 @@ impl SqliteIndex {
     /// WAL mode afterwards, or has another schema version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Ok(Self {
-            conn: SCHEMA.open(path.as_ref())?,
+            db: IndexDb {
+                conn: SCHEMA.open(path.as_ref())?,
+            },
         })
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         Ok(Self {
-            conn: SCHEMA.open_in_memory()?,
+            db: IndexDb {
+                conn: SCHEMA.open_in_memory()?,
+            },
         })
     }
 
     /// Copies committed pages from the WAL back into the database, returning
     /// `None` if the database is not in WAL mode.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
-        Ok(checkpoint::checkpoint(&self.conn, mode)?)
+        Ok(checkpoint::checkpoint(&self.db.conn, mode)?)
     }
+}
 
-    fn stored_header(&self) -> Result<Option<Header>> {
+/// [`IndexRead`] over a read-only connection to a topic's index database.
+///
+/// Each reading thread opens its own; a [`SqliteIndex`] must have created
+/// the database first.
+pub struct SqliteIndexReader {
+    db: IndexDb,
+}
+
+impl SqliteIndexReader {
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database does not exist, cannot be
+    /// opened, or has a schema other than the current one.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Ok(Self {
+            db: IndexDb {
+                conn: SCHEMA.open_read_only(path.as_ref())?,
+            },
+        })
+    }
+}
+
+/// The index's read queries, shared by every connection that reads it.
+struct IndexDb {
+    conn: Connection,
+}
+
+impl IndexDb {
+    fn header(&self) -> Result<Option<Header>> {
         Ok(self
             .conn
             .query_row("SELECT seed, parsers FROM header", [], |row| {
@@ -129,9 +162,9 @@ impl SqliteIndex {
     }
 }
 
-impl IndexRead for SqliteIndex {
+impl IndexRead for IndexDb {
     fn header(&self) -> Result<Option<Header>, StorageError> {
-        Ok(self.stored_header()?)
+        Ok(IndexDb::header(self)?)
     }
 
     fn position(&self) -> Result<Checkpoint, StorageError> {
@@ -152,21 +185,51 @@ impl IndexRead for SqliteIndex {
     }
 }
 
+macro_rules! read_through_db {
+    ($type:ty) => {
+        impl IndexRead for $type {
+            fn header(&self) -> Result<Option<Header>, StorageError> {
+                IndexRead::header(&self.db)
+            }
+
+            fn position(&self) -> Result<Checkpoint, StorageError> {
+                self.db.position()
+            }
+
+            fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+                self.db.checkpoint_at_or_before(lsn)
+            }
+
+            fn scan(
+                &self,
+                after: Option<DocId>,
+                upto: Lsn,
+                limit: usize,
+            ) -> Result<Vec<Doc>, StorageError> {
+                self.db.scan(after, upto, limit)
+            }
+        }
+    };
+}
+
+read_through_db!(SqliteIndex);
+read_through_db!(SqliteIndexReader);
+
 impl IndexWrite for SqliteIndex {
     fn reset(&mut self, header: Header) -> Result<(), StorageError> {
-        let tx = IndexTx::begin(&mut self.conn)?;
+        let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.reset(header)?;
         Ok(tx.commit()?)
     }
 
     fn apply(&mut self, batch: Batch) -> Result<(), StorageError> {
-        let tx = IndexTx::begin(&mut self.conn)?;
+        let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.apply(&batch)?;
         Ok(tx.commit()?)
     }
 
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
-        let tx = IndexTx::begin(&mut self.conn)?;
+        let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.rewind(to)?;
         Ok(tx.commit()?)
     }
@@ -441,7 +504,7 @@ mod tests {
     use taipe_core::index::conformance::{HEADER, apply, doc};
     use taipe_core::log::conformance::{push, stream};
 
-    use super::SqliteIndex;
+    use super::{SqliteIndex, SqliteIndexReader};
     use crate::{SqliteLog, SqliteReader};
 
     taipe_core::index_conformance!(in_memory);
@@ -452,6 +515,7 @@ mod tests {
 
     fn ids(index: &SqliteIndex, sql: &str, term: &str) -> BTreeSet<i64> {
         index
+            .db
             .conn
             .prepare(sql)
             .unwrap()
@@ -465,6 +529,7 @@ mod tests {
     /// cannot compare a contentless table with anything.
     fn assert_fts_matches_docs(index: &SqliteIndex, terms: &[&str]) {
         index
+            .db
             .conn
             .execute(
                 "INSERT INTO docs_fts (docs_fts) VALUES ('integrity-check')",
@@ -524,6 +589,7 @@ mod tests {
 
     fn plan(index: &SqliteIndex, sql: &str) -> String {
         index
+            .db
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
@@ -560,6 +626,50 @@ mod tests {
             assert!(plan.contains(index_name), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
+    }
+
+    #[test]
+    fn reader_sees_what_the_writer_applied() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("topic.index.sqlite");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        index.reset(HEADER).unwrap();
+        apply(&mut index, 2, vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")]);
+        let reader = SqliteIndexReader::open(&path).unwrap();
+        let same = |reader: &SqliteIndexReader, index: &SqliteIndex| {
+            assert_eq!(reader.header().unwrap(), index.header().unwrap());
+            assert_eq!(reader.position().unwrap(), index.position().unwrap());
+            assert_eq!(
+                reader.checkpoint_at_or_before(Lsn(1)).unwrap(),
+                index.checkpoint_at_or_before(Lsn(1)).unwrap()
+            );
+            assert_eq!(
+                reader.scan(None, Lsn::MAX, usize::MAX).unwrap(),
+                index.scan(None, Lsn::MAX, usize::MAX).unwrap()
+            );
+        };
+        same(&reader, &index);
+
+        apply(&mut index, 3, vec![doc(3, 0, "c", "three")]);
+        same(&reader, &index);
+        assert_eq!(reader.position().unwrap().lsn, Lsn(3));
+    }
+
+    #[test]
+    fn reader_refuses_a_missing_database() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("absent.index.sqlite");
+        assert!(SqliteIndexReader::open(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn reader_connection_rejects_writes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("topic.index.sqlite");
+        SqliteIndex::open(&path).unwrap().reset(HEADER).unwrap();
+        let reader = SqliteIndexReader::open(&path).unwrap();
+        assert!(reader.db.conn.execute("DELETE FROM header", []).is_err());
     }
 
     #[test]
