@@ -14,12 +14,15 @@ use bytes::Bytes;
 
 pub use chain::Digest;
 pub use memory::MemoryLog;
-pub use rules::{Commit, NewEntry, StoredDigests, Verdict, Verified};
-pub use scrub::{
-    GenerationCheck, Problem, ProblemKind, Report, Scrub, TopicCheck, TopicProblem,
-    missing_generations,
-};
+pub use scrub::{Problem, ProblemKind, Report, Scrub, TopicProblem};
 pub use topic::{Leaf, TopicId};
+
+/// What implementations of [`LogWrite`], [`LogRead`] and [`Scrub`] share, so
+/// that they decide appends, lay out entries and check stored ones alike.
+pub mod backend {
+    pub use super::rules::{Commit, NewEntry, StoredDigests, Verdict, Verified};
+    pub use super::scrub::{GenerationCheck, TopicCheck, missing_generations};
+}
 
 pub trait LogWrite {
     /// # Errors

@@ -5,9 +5,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit,
-    Report, StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
+    Digest, Entry, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit, Report, StorageError,
+    StreamId, TopicProblem,
 };
 
 use crate::codec::Decoder;

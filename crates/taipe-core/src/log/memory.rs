@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
-    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, LogRead, LogWrite, Lsn,
-    ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId, Verdict,
-    Verified,
+    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ReadLimit, Report,
+    Scrub, StorageError, StreamId, TopicId,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].

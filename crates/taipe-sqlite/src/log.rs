@@ -4,9 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
+use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, ReadLimit,
-    Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, Verified,
+    Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
