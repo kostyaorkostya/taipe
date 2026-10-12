@@ -32,9 +32,6 @@ impl SqliteLog {
         Ok(Self::new(schema::LOG.open(path.as_ref())?)?)
     }
 
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         Ok(Self::new(schema::LOG.open_in_memory()?)?)
     }
@@ -51,10 +48,6 @@ impl SqliteLog {
     ///
     /// A [`CheckpointMode::Truncate`] can block this connection, and so the
     /// writer, for up to the busy timeout while readers finish.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if SQLite fails.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
         Ok(checkpoint::checkpoint(self.db.conn(), mode)?)
     }

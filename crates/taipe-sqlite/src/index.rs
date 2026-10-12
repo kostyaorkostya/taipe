@@ -82,9 +82,6 @@ impl SqliteIndex {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         Ok(Self {
             conn: SCHEMA.open_in_memory()?,
@@ -93,10 +90,6 @@ impl SqliteIndex {
 
     /// Copies committed pages from the WAL back into the database, returning
     /// `None` if the database is not in WAL mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if SQLite fails.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
         Ok(checkpoint::checkpoint(&self.conn, mode)?)
     }

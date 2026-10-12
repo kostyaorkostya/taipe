@@ -12,32 +12,17 @@ use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};
 
 pub trait IndexRead {
     /// Returns `None` until the first [`IndexWrite::reset`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn header(&self) -> Result<Option<Header>, StorageError>;
 
     /// Returns the newest checkpoint: the watermark and the topic chain at
     /// it. Before the first [`IndexWrite::reset`] it is `Lsn(0)` with the
     /// empty chain.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn position(&self) -> Result<Checkpoint, StorageError>;
 
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError>;
 
     /// Returns up to `limit` docs after `after` in [`DocId`] order, none past
     /// `upto`, as stored: deduplicated and with tools filled in.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
     -> Result<Vec<Doc>, StorageError>;
 }

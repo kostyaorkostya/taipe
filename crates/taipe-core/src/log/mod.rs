@@ -25,9 +25,6 @@ pub mod backend {
 }
 
 pub trait LogWrite {
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current
@@ -46,15 +43,8 @@ pub trait LogWrite {
 pub trait LogRead {
     /// Returns the entries from `from` on in LSN order, as many as `limit`
     /// admits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
 
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn read_stream(
         &self,
         stream: &StreamId,
@@ -64,10 +54,6 @@ pub trait LogRead {
 
     /// Returns the topic chain up to and including `lsn`: the empty chain for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
 }
 

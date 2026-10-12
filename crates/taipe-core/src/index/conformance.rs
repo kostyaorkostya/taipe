@@ -1,4 +1,5 @@
-//! Conformance suite for [`IndexWrite`] and [`IndexRead`] implementations.
+//! Conformance suite for [`IndexWrite`] and
+//! [`IndexRead`](super::IndexRead) implementations.
 //!
 //! Instantiate it with [`index_conformance!`](crate::index_conformance),
 //! passing an expression that returns an empty index.

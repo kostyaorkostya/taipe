@@ -8,10 +8,6 @@ use super::{
 pub trait StoredDigests {
     /// Returns the digests of the `count` entries starting at byte `offset`,
     /// or `None` if no entry starts there or fewer than `count` follow.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the store fails.
     fn digests_from(&self, offset: u64, count: usize) -> Result<Option<Vec<Digest>>, StorageError>;
 }
 
@@ -82,10 +78,6 @@ impl Verified {
     ///
     /// A stream that does not exist yet behaves as an empty generation 0, and
     /// a conflict on it reports that head.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if `stored` fails.
     pub fn decide(
         &self,
         head: Option<Head>,
