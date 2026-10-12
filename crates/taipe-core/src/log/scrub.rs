@@ -193,7 +193,7 @@ impl TopicCheck {
             self.problems.push(TopicProblem::Chain { lsn });
         }
         self.chain = stored;
-        self.next = Lsn(lsn.0 + 1);
+        self.next = lsn.next();
     }
 
     #[must_use]
@@ -221,18 +221,13 @@ pub fn missing_generations(stream: &StreamId, generations: &[u32]) -> Vec<Proble
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use bytes::Bytes;
 
     use super::*;
     use crate::log::{Harness, IdentityId, Lsn, TopicId};
 
     fn stream() -> StreamId {
-        StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from("a"),
-        }
+        StreamId::new(IdentityId(1), "a")
     }
 
     fn entries(lines: &[&str]) -> (Vec<Entry>, Head) {
@@ -247,7 +242,7 @@ mod tests {
                 let mut entry = Entry {
                     lsn: Lsn(i as u64 + 1),
                     stream: stream(),
-                    harness: Harness(String::from("test")),
+                    harness: Harness::from("test"),
                     generation: 0,
                     seq: head.seq,
                     offset: head.end,

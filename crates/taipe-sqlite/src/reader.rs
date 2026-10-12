@@ -65,7 +65,6 @@ impl Scrub for SqliteReader {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
-    use std::path::PathBuf;
 
     use bytes::Bytes;
     use rusqlite::Connection;
@@ -168,16 +167,13 @@ mod tests {
     }
 
     fn append(log: &mut SqliteLog, generation: u32, lines: &[&[u8]], before: Option<Head>) {
-        let stream = StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from("a"),
-        };
+        let stream = StreamId::new(IdentityId(1), "a");
         let base = before.unwrap_or(Head::empty(generation));
-        let after = lines
-            .iter()
-            .fold(base.chain, |chain, line| chain.link_line(Digest::of(line)));
+        let after = base
+            .chain
+            .link_lines(lines.iter().map(|line| Digest::of(line)));
         let append = Append {
-            harness: Harness(String::from("claude-code")),
+            harness: Harness::from("claude-code"),
             generation,
             start: base.end,
             before: base.chain,

@@ -11,7 +11,7 @@ use super::{
 #[derive(Debug)]
 pub struct MemoryLog {
     seed: Digest,
-    entries: Vec<Entry>,
+    entries: Entries,
     streams: HashMap<StreamId, Vec<Generation>>,
 }
 
@@ -26,13 +26,9 @@ impl MemoryLog {
     pub fn new(topic: TopicId) -> Self {
         Self {
             seed: topic.seed(),
-            entries: Vec::new(),
+            entries: Entries::default(),
             streams: HashMap::new(),
         }
-    }
-
-    fn entry(&self, lsn: Lsn) -> &Entry {
-        entry(&self.entries, lsn)
     }
 
     fn generations(&self, stream: &StreamId) -> &[Generation] {
@@ -66,7 +62,7 @@ impl MemoryLog {
             .last()
             .map_or(self.seed, |last| last.topic_chain);
         for (line, digest) in append.lines.iter().zip(digests) {
-            let lsn = Lsn(self.entries.len() as u64 + 1);
+            let lsn = self.entries.next_lsn();
             let len = line.len();
             let stored_digest = line.stored_digest(digest);
             let leaf = Leaf {
@@ -80,7 +76,7 @@ impl MemoryLog {
                 stored_digest,
             };
             topic_chain = topic_chain.link_leaf(leaf.digest());
-            self.entries.push(Entry {
+            self.entries.0.push(Entry {
                 lsn,
                 stream: stream.clone(),
                 harness: append.harness.clone(),
@@ -126,9 +122,7 @@ impl LogWrite for MemoryLog {
 
 impl LogRead for MemoryLog {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        let start = usize::try_from(from.0.saturating_sub(1))
-            .map_or(self.entries.len(), |start| start.min(self.entries.len()));
-        limit.take(self.entries[start..].iter().cloned().map(Ok))
+        limit.take(self.entries.from(from).iter().cloned().map(Ok))
     }
 
     fn read_stream(
@@ -146,7 +140,7 @@ impl LogRead for MemoryLog {
         Ok(generation
             .lsns
             .iter()
-            .map(|&lsn| self.entry(lsn))
+            .map(|&lsn| self.entries.get(lsn))
             .filter(|entry| seqs.contains(&entry.seq))
             .cloned()
             .collect())
@@ -155,10 +149,7 @@ impl LogRead for MemoryLog {
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         Ok(match lsn {
             Lsn(0) => Some(self.seed),
-            Lsn(n) => usize::try_from(n - 1)
-                .ok()
-                .and_then(|index| self.entries.get(index))
-                .map(|entry| entry.topic_chain),
+            lsn => self.entries.find(lsn).map(|entry| entry.topic_chain),
         })
     }
 }
@@ -173,7 +164,7 @@ impl Scrub for MemoryLog {
             for generation in generations {
                 let mut check = GenerationCheck::new(stream.clone(), generation.head.generation);
                 for &lsn in &generation.lsns {
-                    check.entry(self.entry(lsn));
+                    check.entry(self.entries.get(lsn));
                 }
                 let (entries, problems) = check.finish(Some(generation.head));
                 report.generations += 1;
@@ -182,7 +173,7 @@ impl Scrub for MemoryLog {
             }
         }
         let mut topic = TopicCheck::new(self.seed);
-        for entry in &self.entries {
+        for entry in &self.entries.0 {
             topic.entry(entry.lsn, entry.leaf().digest(), entry.topic_chain);
         }
         report.topic_problems = topic.finish();
@@ -191,21 +182,21 @@ impl Scrub for MemoryLog {
 }
 
 struct CurrentGeneration<'a> {
-    entries: &'a [Entry],
+    entries: &'a Entries,
     generation: Option<&'a Generation>,
 }
 
 impl CurrentGeneration<'_> {
     fn lookup(&self, offset: u64, count: usize) -> Option<Vec<Digest>> {
         let lsns = &self.generation?.lsns;
-        let first = lsns.partition_point(|&lsn| entry(self.entries, lsn).offset < offset);
+        let first = lsns.partition_point(|&lsn| self.entries.get(lsn).offset < offset);
         let lsns = lsns.get(first..first.checked_add(count)?)?;
-        if entry(self.entries, *lsns.first()?).offset != offset {
+        if self.entries.get(*lsns.first()?).offset != offset {
             return None;
         }
         Some(
             lsns.iter()
-                .map(|&lsn| entry(self.entries, lsn).digest)
+                .map(|&lsn| self.entries.get(lsn).digest)
                 .collect(),
         )
     }
@@ -217,8 +208,33 @@ impl StoredDigests for CurrentGeneration<'_> {
     }
 }
 
-fn entry(entries: &[Entry], lsn: Lsn) -> &Entry {
-    &entries[usize::try_from(lsn.0 - 1).expect("LSN indexes the entries")]
+/// Every entry in LSN order, so `Lsn(n)` is at index `n - 1`.
+#[derive(Debug, Default)]
+struct Entries(Vec<Entry>);
+
+impl Entries {
+    fn next_lsn(&self) -> Lsn {
+        Lsn(self.0.len() as u64 + 1)
+    }
+
+    fn last(&self) -> Option<&Entry> {
+        self.0.last()
+    }
+
+    fn find(&self, lsn: Lsn) -> Option<&Entry> {
+        let index = usize::try_from(lsn.0.checked_sub(1)?).ok()?;
+        self.0.get(index)
+    }
+
+    fn get(&self, lsn: Lsn) -> &Entry {
+        self.find(lsn).expect("LSN indexes the entries")
+    }
+
+    /// Returns the entries from `lsn` on.
+    fn from(&self, lsn: Lsn) -> &[Entry] {
+        let start = usize::try_from(lsn.0.saturating_sub(1)).unwrap_or(usize::MAX);
+        &self.0[start.min(self.0.len())..]
+    }
 }
 
 #[cfg(test)]

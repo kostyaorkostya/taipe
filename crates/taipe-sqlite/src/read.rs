@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -174,10 +173,7 @@ fn scrub_topic(conn: &Connection, seed: Digest) -> rusqlite::Result<Vec<TopicPro
         let mut rows_in_batch = 0;
         while let Some(row) = rows.next()? {
             let lsn: u64 = row.get(0)?;
-            let stream = StreamId {
-                identity: IdentityId(row.get(1)?),
-                path: PathBuf::from(OsString::from_vec(row.get(2)?)),
-            };
+            let stream = StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?));
             let harness = Harness(row.get::<_, Option<String>>(3)?.unwrap_or_default());
             let leaf = Leaf {
                 stream: &stream,
@@ -204,10 +200,7 @@ fn streams(conn: &Connection) -> rusqlite::Result<Vec<(i64, StreamId)>> {
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
-                StreamId {
-                    identity: IdentityId(row.get(1)?),
-                    path: PathBuf::from(OsString::from_vec(row.get(2)?)),
-                },
+                StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?)),
             ))
         })?
         .collect()
@@ -283,10 +276,7 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         })?;
     Ok(Entry {
         lsn: Lsn(row.get(0)?),
-        stream: StreamId {
-            identity: IdentityId(row.get(1)?),
-            path: PathBuf::from(OsString::from_vec(row.get(2)?)),
-        },
+        stream: StreamId::new(IdentityId(row.get(1)?), OsString::from_vec(row.get(2)?)),
         harness: Harness(row.get(3)?),
         generation: row.get(4)?,
         seq: row.get(5)?,

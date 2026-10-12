@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params};
@@ -116,7 +116,7 @@ impl IndexRead for SqliteIndex {
     }
 
     fn position(&self) -> Result<IndexCheckpoint, StorageError> {
-        checkpoint_at_or_before(&self.conn, Lsn(u64::MAX))
+        checkpoint_at_or_before(&self.conn, Lsn::MAX)
     }
 
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<IndexCheckpoint, StorageError> {
@@ -187,7 +187,7 @@ impl IndexWrite for SqliteIndex {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StorageError::new)?;
         assert!(has_header(&tx)?, "apply before reset");
-        batch.assert_follows(checkpoint_at_or_before(&tx, Lsn(u64::MAX))?.lsn);
+        batch.assert_follows(checkpoint_at_or_before(&tx, Lsn::MAX)?.lsn);
         for doc in &batch.docs {
             insert(&tx, doc).map_err(StorageError::new)?;
         }
@@ -364,10 +364,10 @@ fn decode_key(kind: i64, bytes: &[u8]) -> Option<DocKey> {
             let (identity, rest) = bytes.split_first_chunk::<8>()?;
             let (digest, path) = rest.split_first_chunk::<32>()?;
             Some(DocKey::Line {
-                stream: StreamId {
-                    identity: IdentityId(u64::from_le_bytes(*identity)),
-                    path: PathBuf::from(OsString::from_vec(path.to_vec())),
-                },
+                stream: StreamId::new(
+                    IdentityId(u64::from_le_bytes(*identity)),
+                    OsString::from_vec(path.to_vec()),
+                ),
                 digest: Digest::from_bytes(*digest),
             })
         }
@@ -378,7 +378,6 @@ fn decode_key(kind: i64, bytes: &[u8]) -> Option<DocKey> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
 
     use bytes::Bytes;
     use taipe_core::index::{
@@ -555,13 +554,13 @@ mod tests {
         index.reset(HEADER).unwrap();
         apply(&mut index, 2, vec![doc(1, "a", "one"), doc(2, "b", "two")]);
         let position = index.position().unwrap();
-        let docs = index.scan(None, Lsn(u64::MAX), usize::MAX).unwrap();
+        let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
         drop(index);
 
         let index = SqliteIndex::open(&path).unwrap();
         assert_eq!(index.header().unwrap(), Some(HEADER));
         assert_eq!(index.position().unwrap(), position);
-        assert_eq!(index.scan(None, Lsn(u64::MAX), usize::MAX).unwrap(), docs);
+        assert_eq!(index.scan(None, Lsn::MAX, usize::MAX).unwrap(), docs);
     }
 
     struct Lines;
@@ -583,10 +582,7 @@ mod tests {
     }
 
     fn append(log: &mut SqliteLog, path: &str, lines: &[&str]) {
-        let stream = StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from(path),
-        };
+        let stream = StreamId::new(IdentityId(1), path);
         let head = log
             .head(&stream)
             .unwrap()
@@ -596,13 +592,13 @@ mod tests {
             .map(|line| Bytes::from(format!("{line}\n")))
             .collect();
         let append = Append {
-            harness: Harness(String::from("lines")),
+            harness: Harness::from("lines"),
             generation: head.generation,
             start: head.end,
             before: head.chain,
-            after: lines
-                .iter()
-                .fold(head.chain, |chain, line| chain.link_line(Digest::of(line))),
+            after: head
+                .chain
+                .link_lines(lines.iter().map(|line| Digest::of(line))),
             lines: lines.into_iter().map(Line::Whole).collect(),
         };
         assert!(matches!(
@@ -621,7 +617,7 @@ mod tests {
         append(&mut log, "b", &["one", "three"]);
         let indexer = || {
             Indexer::new(
-                Parsers::new(1).with(Harness(String::from("lines")), Box::new(Lines)),
+                Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
                 ReadLimit::entries(3),
             )
         };
@@ -631,7 +627,7 @@ mod tests {
             indexer.recover(&reader, &mut index).unwrap();
             while let Step::Indexed(_) = indexer.step(&reader, &mut index).unwrap() {}
             index
-                .scan(None, Lsn(u64::MAX), usize::MAX)
+                .scan(None, Lsn::MAX, usize::MAX)
                 .unwrap()
                 .into_iter()
                 .map(|doc| doc.text)

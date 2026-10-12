@@ -34,24 +34,16 @@ pub fn verify(append: &Append) -> Result<Vec<Digest>, AppendError> {
         .lines
         .iter()
         .map(|line| match line {
-            Line::Whole(bytes) => Ok(Digest::of(bytes)),
-            Line::Stub {
-                prefix,
-                len,
-                digest,
-            } => {
-                let prefix = prefix.len() as u64;
-                if prefix < *len {
-                    Ok(*digest)
-                } else {
-                    Err(AppendError::InvalidStub { prefix, len: *len })
-                }
+            Line::Stub { prefix, len, .. } if prefix.len() as u64 >= *len => {
+                Err(AppendError::InvalidStub {
+                    prefix: prefix.len() as u64,
+                    len: *len,
+                })
             }
+            line => Ok(line.digest()),
         })
         .collect::<Result<Vec<Digest>, AppendError>>()?;
-    let computed = digests
-        .iter()
-        .fold(append.before, |chain, &digest| chain.link_line(digest));
+    let computed = append.before.link_lines(digests.iter().copied());
     if computed == append.after {
         Ok(digests)
     } else {
@@ -129,7 +121,7 @@ mod tests {
             chain: Digest::of(b"chain"),
         };
         let empty = Append {
-            harness: Harness(String::from("test")),
+            harness: Harness::from("test"),
             generation: 0,
             start: 4,
             before: Digest::EMPTY_CHAIN,

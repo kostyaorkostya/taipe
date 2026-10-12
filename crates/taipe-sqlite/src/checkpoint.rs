@@ -44,7 +44,7 @@ pub fn checkpoint(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use bytes::Bytes;
     use rusqlite::Connection;
@@ -57,10 +57,7 @@ mod tests {
     use crate::SqliteLog;
 
     fn stream() -> StreamId {
-        StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from("a"),
-        }
+        StreamId::new(IdentityId(1), "a")
     }
 
     fn append(log: &mut SqliteLog, count: usize) {
@@ -68,11 +65,11 @@ mod tests {
         let lines: Vec<Bytes> = (0..count)
             .map(|i| Bytes::from(format!("{{\"line\":{}}}\n", base.seq + i as u64)))
             .collect();
-        let after = lines
-            .iter()
-            .fold(base.chain, |chain, line| chain.link_line(Digest::of(line)));
+        let after = base
+            .chain
+            .link_lines(lines.iter().map(|line| Digest::of(line)));
         let append = Append {
-            harness: Harness(String::from("claude-code")),
+            harness: Harness::from("claude-code"),
             generation: 0,
             start: base.end,
             before: base.chain,

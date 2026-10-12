@@ -110,7 +110,7 @@ impl Indexer {
     /// fails. Nothing is applied in either case.
     pub fn step(&self, log: &dyn LogRead, index: &mut dyn IndexWrite) -> Result<Step, IndexError> {
         let position = index.position()?;
-        let entries = log.read(Lsn(position.lsn.0 + 1), self.batch)?;
+        let entries = log.read(position.lsn.next(), self.batch)?;
         let mut upto = position;
         let mut docs = Vec::new();
         for entry in &entries {
@@ -138,8 +138,6 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use bytes::Bytes;
 
     use super::*;
@@ -185,7 +183,7 @@ mod tests {
     }
 
     fn words() -> Harness {
-        Harness("words".to_owned())
+        Harness::from("words")
     }
 
     fn indexer(version: u32, batch: usize) -> Indexer {
@@ -196,10 +194,7 @@ mod tests {
     }
 
     fn stream(path: &str) -> StreamId {
-        StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from(path),
-        }
+        StreamId::new(IdentityId(1), path)
     }
 
     fn append(log: &mut MemoryLog, harness: Harness, path: &str, lines: &[&str]) {
@@ -212,9 +207,9 @@ mod tests {
             .iter()
             .map(|line| Bytes::from(format!("{line}\n")))
             .collect();
-        let after = lines
-            .iter()
-            .fold(head.chain, |chain, line| chain.link_line(Digest::of(line)));
+        let after = head
+            .chain
+            .link_lines(lines.iter().map(|line| Digest::of(line)));
         let appended = log
             .append(
                 &stream,
@@ -248,7 +243,7 @@ mod tests {
     }
 
     fn docs(index: &MemoryIndex) -> Vec<Doc> {
-        index.scan(None, Lsn(u64::MAX), usize::MAX).unwrap()
+        index.scan(None, Lsn::MAX, usize::MAX).unwrap()
     }
 
     fn texts(index: &MemoryIndex) -> Vec<String> {
@@ -348,7 +343,7 @@ mod tests {
     #[test]
     fn other_harnesses_advance_the_watermark_without_docs() {
         let mut log = log_of(&LINES[..1]);
-        append(&mut log, Harness("unknown".to_owned()), "b", &["not words"]);
+        append(&mut log, Harness::from("unknown"), "b", &["not words"]);
         let index = built(&indexer(1, 10), &log);
 
         assert_eq!(index.position().unwrap().lsn, Lsn(2));

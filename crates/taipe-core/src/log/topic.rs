@@ -74,8 +74,6 @@ impl Entry {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::log::IdentityId;
 
@@ -90,11 +88,8 @@ mod tests {
 
     #[test]
     fn leaf_and_chain_match_known_answers() {
-        let stream = StreamId {
-            identity: IdentityId(7),
-            path: PathBuf::from("/home/a/s.jsonl"),
-        };
-        let harness = Harness(String::from("claude-code"));
+        let stream = StreamId::new(IdentityId(7), "/home/a/s.jsonl");
+        let harness = Harness::from("claude-code");
         let line: &[u8] = b"{\"type\":\"user\",\"text\":\"too long\"}\n";
         let next: &[u8] = b"next\n";
         let stub = Leaf {

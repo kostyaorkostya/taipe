@@ -343,8 +343,6 @@ impl StoredDigests for CurrentGeneration<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
@@ -366,13 +364,10 @@ mod tests {
     fn reopened_file_keeps_entries_and_heads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let stream = StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from("a"),
-        };
+        let stream = StreamId::new(IdentityId(1), "a");
         let line = Bytes::from_static(b"one\n");
         let append = Append {
-            harness: Harness(String::from("claude-code")),
+            harness: Harness::from("claude-code"),
             generation: 0,
             start: 0,
             before: Digest::EMPTY_CHAIN,
@@ -426,19 +421,13 @@ mod tests {
     #[test]
     fn lines_are_stored_compressed_only_when_smaller() {
         let mut log = in_memory();
-        let stream = StreamId {
-            identity: IdentityId(1),
-            path: PathBuf::from("a"),
-        };
+        let stream = StreamId::new(IdentityId(1), "a");
         let repetitive = Bytes::from(br#"{"type":"user","cwd":"/home/a"}"#.repeat(64));
         let short = Bytes::from_static(b"x\n");
-        let after = [&repetitive, &short]
-            .iter()
-            .fold(Digest::EMPTY_CHAIN, |chain, line| {
-                chain.link_line(Digest::of(line))
-            });
+        let after = Digest::EMPTY_CHAIN
+            .link_lines([&repetitive, &short].iter().map(|line| Digest::of(line)));
         let append = Append {
-            harness: Harness(String::from("claude-code")),
+            harness: Harness::from("claude-code"),
             generation: 0,
             start: 0,
             before: Digest::EMPTY_CHAIN,

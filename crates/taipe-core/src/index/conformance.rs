@@ -5,8 +5,6 @@
 
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
-use std::path::PathBuf;
-
 use super::{
     Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, SessionId, Timestamp,
 };
@@ -133,7 +131,7 @@ fn position(index: &dyn IndexWrite) -> Checkpoint {
 }
 
 fn all(index: &dyn IndexWrite) -> Vec<Doc> {
-    index.scan(None, Lsn(u64::MAX), usize::MAX).expect("scan")
+    index.scan(None, Lsn::MAX, usize::MAX).expect("scan")
 }
 
 fn texts(index: &dyn IndexWrite) -> Vec<String> {
@@ -232,10 +230,7 @@ pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
 
 pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
     reset(index);
-    let stream = StreamId {
-        identity: IdentityId(u64::MAX),
-        path: PathBuf::from("/home/ü/s.jsonl"),
-    };
+    let stream = StreamId::new(IdentityId(u64::MAX), "/home/ü/s.jsonl");
     let full = Doc {
         id: id(1, 0),
         key: DocKey::Line {
@@ -243,7 +238,7 @@ pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
             digest: Digest::of(b"line"),
         },
         ts: Some(Timestamp(-1_700_000_000_123)),
-        session: Some(SessionId("5f0e-session".to_owned())),
+        session: Some(SessionId::from("5f0e-session")),
         agent: Some("a1b2".to_owned()),
         kind: Kind::ToolCall,
         tool: Some("mcp__srv__tool".to_owned()),
@@ -283,10 +278,7 @@ pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
     reset(index);
     let line = |lsn, path: &str, text: &str| Doc {
         key: DocKey::Line {
-            stream: StreamId {
-                identity: IdentityId(1),
-                path: PathBuf::from(path),
-            },
+            stream: StreamId::new(IdentityId(1), path),
             digest: Digest::of(b"same line"),
         },
         ..doc(lsn, 0, "", text)

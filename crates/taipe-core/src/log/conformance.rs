@@ -6,7 +6,6 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use std::ops::Range;
-use std::path::PathBuf;
 
 use bytes::Bytes;
 
@@ -72,14 +71,11 @@ const A: &[&str] = &["one\n", "two\n", "three\n"];
 const B: &[&str] = &["four\n", "five\n"];
 
 fn stream(identity: u64, path: &str) -> StreamId {
-    StreamId {
-        identity: IdentityId(identity),
-        path: PathBuf::from(path),
-    }
+    StreamId::new(IdentityId(identity), path)
 }
 
 fn harness(name: &str) -> Harness {
-    Harness(String::from(name))
+    Harness::from(name)
 }
 
 fn bytes_of(text: &[&str]) -> Vec<Bytes> {
@@ -93,9 +89,7 @@ fn lines(text: &[&str]) -> Vec<Line> {
 }
 
 fn chain(before: Digest, lines: &[&str]) -> Digest {
-    lines.iter().fold(before, |chain, line| {
-        chain.link_line(Digest::of(line.as_bytes()))
-    })
+    before.link_lines(lines.iter().map(|line| Digest::of(line.as_bytes())))
 }
 
 fn len(text: &[&str]) -> u64 {
@@ -398,7 +392,7 @@ pub fn read_respects_from_and_limit(log: &mut dyn Log) {
     );
     assert_eq!(read(log, Lsn(0), ReadLimit::entries(0)), Vec::new());
     assert_eq!(
-        read(log, Lsn(entries[2].lsn.0 + 1), ReadLimit::UNLIMITED),
+        read(log, entries[2].lsn.next(), ReadLimit::UNLIMITED),
         Vec::new()
     );
 }
@@ -587,7 +581,7 @@ pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
         assert_eq!(topic_chain_at(log, entry.lsn), Some(chain));
     }
     let last = entries.last().expect("entries").lsn;
-    assert_eq!(topic_chain_at(log, Lsn(last.0 + 1)), None);
+    assert_eq!(topic_chain_at(log, last.next()), None);
 }
 
 pub fn identical_lines_in_two_streams_chain_differently(log: &mut dyn Log) {
@@ -623,5 +617,5 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
     ));
 
     assert_eq!(topic_chain_at(log, last), chain);
-    assert_eq!(topic_chain_at(log, Lsn(last.0 + 1)), None);
+    assert_eq!(topic_chain_at(log, last.next()), None);
 }

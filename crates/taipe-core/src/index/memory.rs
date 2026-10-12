@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 
 use super::{Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind};
 use crate::log::{Digest, Lsn, StorageError};
@@ -32,7 +33,7 @@ impl IndexRead for MemoryIndex {
     }
 
     fn position(&self) -> Result<Checkpoint, StorageError> {
-        self.checkpoint_at_or_before(Lsn(u64::MAX))
+        self.checkpoint_at_or_before(Lsn::MAX)
     }
 
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
@@ -51,10 +52,11 @@ impl IndexRead for MemoryIndex {
         upto: Lsn,
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
         Ok(self
             .docs
-            .values()
-            .filter(|doc| after.is_none_or(|after| doc.id > after))
+            .range((start, Bound::Unbounded))
+            .map(|(_, doc)| doc)
             .take_while(|doc| doc.id.lsn <= upto)
             .take(limit)
             .cloned()
@@ -94,9 +96,9 @@ impl IndexWrite for MemoryIndex {
             self.checkpoints.contains_key(&to),
             "rewind to a non-checkpoint"
         );
-        self.checkpoints.split_off(&Lsn(to.0 + 1));
+        self.checkpoints.split_off(&to.next());
         self.docs.split_off(&DocId {
-            lsn: Lsn(to.0 + 1),
+            lsn: to.next(),
             n: 0,
         });
         self.keys = self

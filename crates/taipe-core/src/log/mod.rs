@@ -73,6 +73,16 @@ pub trait LogRead {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Lsn(pub u64);
 
+impl Lsn {
+    /// Bounds a range that should reach past every entry.
+    pub const MAX: Self = Self(u64::MAX);
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 /// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the
 /// entry that brings their stored bytes to `bytes`. Unless `entries` is 0 it
 /// returns at least one entry if there is one, so one entry larger than
@@ -129,6 +139,16 @@ pub struct StreamId {
     pub path: PathBuf,
 }
 
+impl StreamId {
+    #[must_use]
+    pub fn new(identity: IdentityId, path: impl Into<PathBuf>) -> Self {
+        Self {
+            identity,
+            path: path.into(),
+        }
+    }
+}
+
 /// Position of a generation: `end` and `seq` are the offset and seq the next
 /// entry gets, and `chain` covers every entry before `end`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,6 +180,12 @@ impl Head {
 /// Agent harness that wrote an entry, such as `claude-code`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Harness(pub String);
+
+impl From<&str> for Harness {
+    fn from(name: &str) -> Self {
+        Self(name.to_owned())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Append {
@@ -195,6 +221,16 @@ impl Line {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns the digest the generation chain links: the hash of a whole
+    /// line, or the digest a stub claims for the line it stands for.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        match self {
+            Self::Whole(bytes) => Digest::of(bytes),
+            Self::Stub { digest, .. } => *digest,
+        }
     }
 
     /// Returns the bytes to store: the whole line, or a stub's prefix.

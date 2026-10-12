@@ -35,6 +35,12 @@ impl Digest {
         self.link(&LINE_LINK, line)
     }
 
+    /// Extends the generation chain `self` with each of `lines` in turn.
+    #[must_use]
+    pub fn link_lines(self, lines: impl IntoIterator<Item = Self>) -> Self {
+        lines.into_iter().fold(self, Self::link_line)
+    }
+
     /// Extends the topic chain `self` with an entry's leaf.
     #[must_use]
     pub fn link_leaf(self, leaf: Self) -> Self {
