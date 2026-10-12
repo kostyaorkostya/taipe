@@ -10,6 +10,12 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error("not a taipe {kind} database: application_id is {found:#010x}, not {expected:#010x}")]
+    Application {
+        kind: &'static str,
+        found: i32,
+        expected: i32,
+    },
     #[error("schema version is {found}, not {expected}")]
     Version { found: u32, expected: u32 },
     #[error("journal_mode is {0}, not wal")]

@@ -22,6 +22,8 @@ use crate::sql::{RowExt, bound, path_bytes};
 const TOOL_CALL: i64 = 2;
 
 const SCHEMA: Schema = Schema::new(
+    "index",
+    *b"tpix",
     1,
     "
 CREATE TABLE header (

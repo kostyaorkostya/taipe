@@ -9,15 +9,28 @@ use crate::error::{Error, Result};
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A database's tables, created at `version` and recognised by it through
-/// `user_version`.
+/// `user_version`. `application_id` tells the kinds of database apart, so
+/// a log is never opened as an index or the other way round.
 pub struct Schema {
+    kind: &'static str,
+    application_id: i32,
     version: u32,
     sql: &'static str,
 }
 
 impl Schema {
-    pub const fn new(version: u32, sql: &'static str) -> Self {
-        Self { version, sql }
+    pub const fn new(
+        kind: &'static str,
+        application_id: [u8; 4],
+        version: u32,
+        sql: &'static str,
+    ) -> Self {
+        Self {
+            kind,
+            application_id: i32::from_be_bytes(application_id),
+            version,
+            sql,
+        }
     }
 
     /// Opens the database at `path` in WAL mode, creating it and its tables
@@ -44,8 +57,7 @@ impl Schema {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        let found = user_version(&conn)?;
-        self.expect(found)?;
+        self.expect(&conn)?;
         Ok(conn)
     }
 
@@ -61,26 +73,38 @@ impl Schema {
     /// has them at this version.
     fn create(&self, conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = user_version(&tx)?;
-        if found == 0 {
+        if application_id(&tx)? == 0 && user_version(&tx)? == 0 {
             tx.execute_batch(self.sql)?;
+            tx.pragma_update(None, "application_id", self.application_id)?;
             tx.pragma_update(None, "user_version", self.version)?;
         } else {
-            self.expect(found)?;
+            self.expect(&tx)?;
         }
         Ok(tx.commit()?)
     }
 
-    fn expect(&self, found: u32) -> Result<()> {
-        if found == self.version {
-            Ok(())
-        } else {
-            Err(Error::Version {
+    fn expect(&self, conn: &Connection) -> Result<()> {
+        let found = application_id(conn)?;
+        if found != self.application_id {
+            return Err(Error::Application {
+                kind: self.kind,
+                found,
+                expected: self.application_id,
+            });
+        }
+        let found = user_version(conn)?;
+        if found != self.version {
+            return Err(Error::Version {
                 found,
                 expected: self.version,
-            })
+            });
         }
+        Ok(())
     }
+}
+
+fn application_id(conn: &Connection) -> Result<i32> {
+    Ok(conn.pragma_query_value(None, "application_id", |row| row.get(0))?)
 }
 
 fn user_version(conn: &Connection) -> Result<u32> {
@@ -88,6 +112,8 @@ fn user_version(conn: &Connection) -> Result<u32> {
 }
 
 pub const LOG: Schema = Schema::new(
+    "log",
+    *b"tplg",
     1,
     "
 CREATE TABLE harnesses (
@@ -139,4 +165,58 @@ INSERT INTO topic (id) VALUES (randomblob(16));
 
 pub fn topic_id(conn: &Connection) -> Result<TopicId> {
     Ok(conn.query_row("SELECT id FROM topic", [], |row| row.get(0).map(TopicId))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use crate::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
+
+    #[test]
+    fn log_and_index_files_are_not_interchangeable() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("topic.sqlite");
+        let index = dir.path().join("topic.index.sqlite");
+        drop(SqliteLog::open(&log).unwrap());
+        drop(SqliteIndex::open(&index).unwrap());
+
+        let refused = |error: String, kind: &str| {
+            assert!(
+                error.contains(&format!("not a taipe {kind} database")),
+                "{error}"
+            );
+        };
+        refused(SqliteIndex::open(&log).err().unwrap().to_string(), "index");
+        refused(
+            SqliteIndexReader::open(&log).err().unwrap().to_string(),
+            "index",
+        );
+        refused(SqliteLog::open(&index).err().unwrap().to_string(), "log");
+        refused(SqliteReader::open(&index).err().unwrap().to_string(), "log");
+
+        assert!(SqliteLog::open(&log).is_ok());
+        assert!(SqliteReader::open(&log).is_ok());
+        assert!(SqliteIndex::open(&index).is_ok());
+        assert!(SqliteIndexReader::open(&index).is_ok());
+    }
+
+    #[test]
+    fn another_applications_database_is_refused_and_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("other.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "application_id", 42)
+            .unwrap();
+
+        assert!(SqliteLog::open(&path).is_err());
+        assert!(SqliteIndex::open(&path).is_err());
+        let tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
 }
