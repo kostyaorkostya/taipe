@@ -11,8 +11,11 @@ are added as new harnesses.
 - **Collector**: a daemon on an agent host. The operator points it at the
   directories where an agent writes its session logs; it tails them and
   uploads what it reads. The agent does not know it exists.
-- **Server**: stores what it receives in SQLite, one database per topic,
-  indexes it and answers queries.
+- **Server**: three processes on one host, so that a fault in one leaves
+  the others running. The ingest server stores what collectors send, one log
+  database per topic. The indexer, under its watchdog, folds each topic's
+  log into the topic's index database. The query server answers searches and
+  log reads, and opens both databases read-only.
 - **Query CLI**: the agent-facing tool. Search and retrieve, read-only,
   within one topic.
 - **Admin CLI**: the operator's tool for topics and identities. It talks to
@@ -120,7 +123,7 @@ pub trait LogRead {
 
 pub enum AppendError {
     Corrupt(Corrupt),
-    InvalidStub { prefix: u64, len: u64 },
+    InvalidStub { stored: u64, len: u64 },
     Storage(StorageError),
 }
 
@@ -139,7 +142,7 @@ pub struct Append {
 
 pub enum Line {
     Whole(Bytes),
-    Stub { prefix: Bytes, len: u64, digest: Digest },
+    Stub { prefix: Bytes, suffix: Bytes, len: u64, digest: Digest },
 }
 
 pub enum Appended { Committed(Head), Duplicate(Head), Conflict(Head) }
@@ -154,19 +157,39 @@ pub struct Entry {
     len: u64,
     digest: Digest,
     bytes: Bytes,
+    suffix: Bytes,
+    redacted: bool,
     stored_digest: Digest,
     topic_chain: Digest,
 }
 ```
 
 - A stub stands for a line longer than the server's ceiling: its first
-  bytes, with the whole line's length and digest. Offsets and the chain
-  cover the whole line, so a stub is the one place where bytes are dropped
-  without breaking resume or duplicate detection. The server cannot check a
-  stub's digest, only that its prefix is shorter than its line; an entry is
-  a stub when `bytes` is shorter than `len`.
-- `digest` is what the chain links: for a stub, the collector's claim about
-  the whole line. `stored_digest` is the server's own digest of `bytes`, so
+  and last bytes, together within the ceiling, with the whole line's length
+  and digest. Offsets and the chain cover the whole line, so a stub is the
+  one place where bytes are dropped without breaking resume or duplicate
+  detection. The server cannot check a stub's digest, only that what it
+  keeps is shorter than its line; an entry is a stub when `bytes` and
+  `suffix` together are shorter than `len`, and `suffix` is empty
+  otherwise. The end is kept because records put their ids and times
+  last: Claude Code writes `uuid` and `timestamp` after `message`.
+- The server redacts secrets before it stores a line: each match of a
+  short list of token formats with distinctive prefixes (AWS `AKIA…`,
+  GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe keys,
+  private key blocks, in the manner of gitleaks' rules) is replaced by a
+  placeholder naming the rule. Tokens and placeholders use characters JSON
+  never escapes, so a redacted line still parses. A redacted entry is kept
+  the way a stub is: `digest` and `len` stay those of the line the
+  collector sent, so offsets, chains, resume and duplicate detection are
+  unaffected, and `redacted` marks it. Redaction is final, which is why
+  only formats that rarely match anything else qualify; rules that guess
+  by entropy would hit the commit hashes, digests and ids logs are full of.
+  The rules live in the ingest server, which is trusted and easy to
+  redeploy, and a new rule applies to lines appended after it; already
+  stored entries are never rewritten, since that would change their
+  `stored_digest` and every topic chain from there on.
+- `digest` is what the chain links: for a stub or a redacted entry, the
+  collector's claim about the whole line it read. `stored_digest` is the server's own digest of `bytes`, so
   the archive keeps what it observed apart from what it was told, and a
   scrub can check every stored byte. Neither stops someone who can write the
   database from rewriting both; that would take a key held outside it.
@@ -198,8 +221,8 @@ A stream that does not exist yet behaves as an empty generation 0, so a
 conflict on it reports that head.
 
 - Before committing, the server recomputes the chain over the lines it
-  received. If that differs from `after`, nothing is stored and the append
-  fails as `Corrupt`. Noise protects the bytes on the wire; this catches our
+  received, before redacting them. If that differs from `after`, nothing
+  is stored and the append fails as `Corrupt`. Noise protects the bytes on the wire; this catches our
   own bugs in splitting, reassembling and compressing lines.
 - `StorageError` is opaque: an implementation retries what can be retried,
   such as SQLite's busy wait, and what remains fails the request. The
@@ -253,9 +276,13 @@ pub struct Doc {
     pub truncated: bool,
 }
 
-pub enum DocKey { Record(String), Line { stream: StreamId, digest: Digest } }
+pub enum DocKey {
+    Record(String),
+    Line { stream: StreamId, digest: Digest },
+    Stub(Digest),
+}
 
-pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
+pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Thinking, Other }
 ```
 
 - Indexing is a fold over the log: the indexer reads from its position,
@@ -274,11 +301,12 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
   so the search is sound. The index's header holds the topic's seed and the
   parsers' version; a different seed means another topic's log, a
   different version new parsers, and either empties the index.
-- A doc is one part of the conversation, and its kind says which: what the
-  user typed (`Prompt`), the agent's own prose (`Response`), a tool
-  invocation with its name and input (`ToolCall`), what the tool returned
-  (`ToolOutput`), or anything else, such as attachments, titles and system
-  messages (`Other`).
+- A doc is one part of the conversation, and its kind says which: what
+  reached the agent as the user's turn (`Prompt`), the agent's own prose
+  (`Response`), a tool invocation with its name and input (`ToolCall`),
+  what the tool returned (`ToolOutput`), the agent's visible reasoning
+  (`Thinking`), or anything else, such as attachments and titles (`Other`).
+  Parsing says how a harness's records map to kinds.
 - `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
   the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Agents
   name their tools differently, and taipe passes the names through as they
@@ -287,14 +315,16 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
   with the same `call`; if that has not been indexed yet, the tool stays
   unknown.
 - Copies of a record are indexed once: the first doc with a given `key` and
-  `n` wins, and later copies are skipped. `key` is the harness's record id,
-  or for a record without one, its line within its stream. Resumed and
-  forked sessions copy earlier records into a new file, and a rewritten
-  file sends every line again as a new generation.
+  `n` wins, and later copies are skipped. `key` is the harness's record id;
+  for a record without one, its line within its stream; for a stub, whose
+  id may be in the dropped middle, the whole line's digest across the
+  topic. Resumed and forked sessions copy earlier records into a new file,
+  and a rewritten file sends every line again as a new generation.
 - `session` is the session the doc belongs to; a subagent's docs carry its
   parent's session and their own `agent`.
-- The parser caps each doc's text at 16 KiB, cut at a character boundary,
-  and marks it `truncated`, so the reference and FTS5 search the same text.
+- A doc's text is not capped beyond the line ceiling: the index costs about
+  half the text it covers (see Storage). `truncated` marks text from a
+  stub, which lacks the middle of its line.
 - Docs are never changed after they are applied, and only a rewind removes
   any, so the docs up to a position stay the same while the index grows.
 
@@ -352,11 +382,16 @@ pub struct Query {
     pub collapse: Option<Collapse>,
     pub limit: u16,
     pub after: Option<Cursor>,
+    pub exclude_entries: Vec<EntryRef>,
+    pub exclude_texts: Vec<Digest>,
 }
+
+pub struct EntryRef { pub lsn: Lsn, pub topic_chain: Digest }
 
 pub struct Filter {
     pub time: Option<Range<Timestamp>>,
     pub sessions: Vec<SessionId>,
+    pub exclude_sessions: Vec<SessionId>,
     pub kinds: Vec<Kind>,
     pub tools: Vec<String>,
 }
@@ -369,6 +404,8 @@ pub struct Page { pub hits: Vec<Hit>, pub at: Lsn, pub next: Option<Cursor> }
 
 pub struct Hit {
     pub doc: DocId,
+    pub entry: EntryRef,
+    pub text: Digest,           // of the doc's text
     pub ts: Option<Timestamp>,
     pub session: Option<SessionId>,
     pub kind: Kind,
@@ -383,10 +420,24 @@ pub struct Hit {
   term under three characters can't use the index, so it only narrows what
   longer terms found; a query whose terms are all that short is rejected
   with an error saying so.
+- The index finds candidates and Rust decides. Each term is split into its
+  trigrams after folding case, and a candidate is a doc that contains every
+  trigram of every term; each candidate's text is then checked for the
+  terms themselves. On the local transcripts the candidates for `error`
+  were 774 docs, of which 773 matched, so checking costs about as much as
+  the result.
 - Filters narrow by time, session, kind and tool. A query without terms
   lists every doc its filters admit.
-- `Relevance` takes the top candidates by BM25 and blends in recency on that
-  set only. `Newest` and `Oldest` sort by when the event happened, with the
+- Exclusions narrow further, for an agent that refines a search and does
+  not want back what it already rejected: entries it names by LSN and topic
+  chain, docs whose text has a digest it names, and whole sessions. The
+  agent keeps that list itself, and the server stays stateless; a stale
+  entry reference is ignored and reported. The lists are capped, and they
+  apply before `limit`.
+- `Relevance` ranks by BM25, computed in Rust over the checked matches:
+  checking gives each match's term frequencies and length, and the number of
+  matches is each term's document frequency. It blends in recency on the
+  top of that set only. `Newest` and `Oldest` sort by when the event happened, with the
   LSN as tie-break; arrival order would be wrong after a backfill, when a
   collector first starts on a host with weeks of transcripts and every old
   entry arrives at once.
@@ -398,7 +449,9 @@ pub struct Hit {
   page by (time, LSN).
 - Hits and cursors carry the topic chain at each LSN they hold, and the
   server checks it on use, so a reference that a power loss made stale is
-  reported rather than resolved to a different entry.
+  reported rather than resolved to a different entry. The topic chain names
+  a place in the log; the text digest names content, so excluding it also
+  excludes copies of the same text elsewhere.
 - Snippets come from one Rust function over the doc's text, shared by both
   implementations, so their output is identical. FTS5's `snippet()` is not
   used.
@@ -484,8 +537,9 @@ an index.
 
 Session logs are written by agents and contain untrusted text, such as web
 pages and tool output. Search carries that text into new sessions, so every
-hit says what produced it. The archive also keeps any secret that ever
-appeared in a log, for longer than the agent keeps its own copy.
+hit says what produced it. The archive also keeps, for longer than the
+agent keeps its own copy, any secret that appeared in a log and that the
+ingest server's redaction rules did not recognise when it arrived.
 
 ## Wire protocol and RPC
 
@@ -526,9 +580,9 @@ appeared in a log, for longer than the agent keeps its own copy.
 - Only complete, newline-terminated lines are sent. A long line is streamed
   from the file in chunks and committed with its last chunk.
 - The server announces a ceiling on line length, 1 MiB by default. A longer
-  line is sent as a stub: the collector keeps its first bytes and hashes the
-  rest as it streams past, so line length never bounds the collector's
-  memory. The ceiling must stay below SQLite's limit on the size of a row,
+  line is sent as a stub: the collector keeps its first bytes and a
+  rolling buffer of its last ones, and hashes the whole line as it streams
+  past, so line length never bounds the collector's memory. The ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default.
 - A line containing NUL bytes is retried, and stored as read if they
   persist; the indexer treats a line with NULs as damaged. JSON never
@@ -569,21 +623,66 @@ appeared in a log, for longer than the agent keeps its own copy.
 
 ## Parsing
 
-- Agents' log formats are undocumented and change between releases, so the
-  indexer picks a parser per entry by harness and producer version, the
-  version of the agent that wrote the entry.
-- The indexer sniffs the producer version of each entry. Claude Code writes
-  `version` on its message records but not on its metadata records, which
-  take the version of the nearest versioned record in the same file.
-  Resolving the version per entry rather than per file also covers a
-  session continued under a newer release.
-- Each parser covers a range of versions. An entry newer than every known
-  parser is parsed by the newest one in a lenient mode and flagged; once a
-  matching parser exists, the affected entries are indexed again.
-- The log keeps every generation verbatim, so the indexer skips entries it
-  has already indexed, recognised by the harness's record id (`uuid` for
-  Claude Code) or, failing that, by the entry's digest.
-- Parsers never change the log, so the index can always be rebuilt.
+Agents' log formats are undocumented and change between releases, and taipe
+does not own them. A parser assumes as little as it can, so that a change
+in an agent costs search quality rather than indexing, and taipe keeps
+working across releases without changes of its own.
+
+- A parser anchors on the documented API format inside each record, not on
+  the agent's own wrapper around it. For Claude Code that is the `message`
+  object of the Anthropic Messages API: `role`, and content blocks of type
+  `text`, `tool_use` (`name`, `input`), `tool_result` (`tool_use_id`) and
+  `thinking`.
+- One doc per content block, with every string value inside it joined as
+  its text. The kind comes from the role and the block type alone: user
+  text is a `Prompt`, assistant text a `Response`, `tool_use` a `ToolCall`
+  with its `name` as `tool`, `tool_result` a `ToolOutput` with its
+  `tool_use_id` as `call`, `thinking` `Thinking`, any other block `Other`.
+  Text that the agent itself injects into the user's turn, such as Claude
+  Code's `<system-reminder>`, is a `Prompt` too; telling it apart would take
+  the agent's private markers, and a reader can always fetch the context.
+- From the wrapper a parser reads only the record id, session, subagent and
+  time, here `uuid`, `sessionId`, `agentId` and `timestamp`, when present.
+  Of records without a `message`, only `ai-title` and `attachment` are
+  indexed, as `Other` docs of all their strings; the rest are metadata.
+- Never indexed: thinking signatures and image data, which are opaque; the
+  `toolUseResult` field, which repeats the tool result in the agent's own
+  shape; records carrying a key from a short deny list of personal and
+  account fields (`userEmail`, `organizationUuid`), whose rendered copies
+  would repeat the value; and write-once files such as `tool-results/*.txt`.
+  Personal data inside conversation text, such as emails in a tool's
+  output, stays.
+- A line that does not parse, and a stub, is indexed as one `Other` doc of
+  its raw text, so planting malformed records cannot hide their content
+  from search.
+- Parsers never change the log, so the index can always be rebuilt; a
+  change to any parser bumps the parsers' version and rebuilds it.
+
+### Untrusted input
+
+Session logs carry text from web pages and tool output, and an agent that
+can write to its own transcript directory can plant whole records. A parser
+treats every line as hostile; it makes no security decision, so the worst
+a record can do is to classify wrongly, or to crash or stall the indexer,
+which Supervision handles.
+
+- `serde_json`, with its depth limit of 128 kept: no `unbounded_depth`, and
+  no `preserve_order`, whose maps hash keys. Records deserialize from the
+  line's bytes into typed structs that borrow strings, never through a
+  `serde_json::Value`, which skips the depth limit (serde#3023). The type
+  is read first with the rest as a `RawValue`, since serde's tagged enums
+  buffer whole records.
+- The parser's own walk over nested values stops at depth 64 and keeps a
+  deeper value as one string of compact JSON. Local transcripts nest at
+  most 14 deep. A line yields at most 256 docs; the rest of its strings join
+  the last.
+- NUL bytes are stripped from derived text. Text is cut only at character
+  boundaries. Duplicate keys and other points where JSON parsers disagree
+  make a record unparsable here even if the agent read it, which only
+  changes its kind.
+- The parsers' crate denies clippy's `indexing_slicing`, `unwrap_used`,
+  `expect_used`, `panic`, `string_slice` and `arithmetic_side_effects`, and
+  is fuzzed from JSONTestSuite's cases.
 
 ## Storage
 
@@ -604,14 +703,21 @@ appeared in a log, for longer than the agent keeps its own copy.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, docs (one per content
   block, with its key, kind, tool, call, session, agent, timestamp and
-  capped text) and the FTS5 table. The docs' unique `(key, n)` is what
+  text) and the FTS5 table. The docs' unique `(key, n)` is what
   deduplicates copies.
 - FTS5, informed by Lobsters' move to SQLite in 2026:
-  - One `trigram` table over the docs' text gives the search semantics
-    directly: partial identifiers, the middle of camelCase names and
-    case-insensitive phrases with spaces all match, every term must match,
-    and `bm25()` ranks. Terms under three characters match nothing through
-    it.
+  - One `trigram` table over the docs' text, with `detail=none`: it
+    records only which docs hold each trigram, as Google Code Search's
+    index did, and the search checks candidates itself. Partial
+    identifiers, the middle of camelCase names and case-insensitive phrases
+    with spaces all match. Terms under three characters match nothing
+    through it.
+  - `detail=none` makes the index grow with the distinct trigrams in each
+    doc rather than its length. On the local transcripts it took 5.3 MB for
+    9.8 MB of text, against 26.2 MB with positions. Its price is that FTS5
+    can neither take terms longer than a trigram nor rank: `bm25()` reads
+    term frequencies that a contentless table without positions does not
+    have. Search splits terms and ranks in Rust instead.
   - The table is contentless-delete: the text lives in the docs table, where
     snippets read it. Lobsters' search shows no snippets because `snippet()`
     returns NULL on contentless tables; ours never calls it.
@@ -620,10 +726,8 @@ appeared in a log, for longer than the agent keeps its own copy.
     application hooks that their bulk load skipped. On a contentless table
     FTS5's `integrity-check` checks only the index's own structure, not
     that it matches the docs, so tests compare the two directly.
-- Not indexed: opaque data such as thinking signatures, boilerplate the
-  agent repeats in every session, images, and the query CLI's own results,
-  which the next search would otherwise find again. NUL bytes are stripped
-  from derived text.
+- Not indexed: what Parsing excludes, and the query CLI's own results,
+  which the next search would otherwise find again.
 - WAL with `synchronous=NORMAL`. A power loss or kernel crash can roll back
   the most recent commits but cannot corrupt the database; a crash of the
   server process alone loses nothing. The heads roll back with the entries,
@@ -636,7 +740,8 @@ appeared in a log, for longer than the agent keeps its own copy.
 - A scrub recomputes the chains over stored entries, which catches disk
   corruption and bugs in compression; SQLite checksums pages only with its
   optional checksum VFS. It decodes every entry, checks its bytes against
-  `stored_digest` and a whole line's against `digest`, relinks each
+  `stored_digest` and, for a line kept whole and unredacted, against
+  `digest`, relinks each
   generation's chain against its head, and reports every problem rather
   than stopping at the first. It reads one generation per read transaction,
   so it sees a consistent head and entries without holding a snapshot long
@@ -658,10 +763,12 @@ appeared in a log, for longer than the agent keeps its own copy.
 - Terms never reach FTS5 as syntax. Agents search for things like
   `error: ENOENT`, `/etc/hosts` and `--no-verify`: unquoted, FTS5 reads the
   first as a column filter and rejects the other two as syntax errors, and
-  a lowercase `and` is matched as a word. The server quotes every term,
-  doubling embedded quotes, and joins terms with spaces, FTS5's implicit
-  AND.
-- Human-readable and JSON output.
+  a lowercase `and` is matched as a word. The server splits every term
+  into trigrams, quotes each, doubling embedded quotes, and joins them with
+  `AND`.
+- Human-readable and JSON output. Human-readable output escapes control
+  characters: hits carry untrusted text, and terminal escape sequences in it
+  would reach whoever reads them.
 - The hits are the answer; the calling agent does the synthesis. No LLM runs
   on the server.
 
@@ -681,24 +788,31 @@ Observed on Claude Code 2.1.285.
   block (`last-prompt`, `mode`, `permission-mode`, `worktree-state`) written
   together with the first message; the same block is appended again later.
 - The schema is undocumented and changes between versions. Record types
-  include `user`, `assistant`, `attachment`, `ai-title`, `last-prompt`,
-  `file-history-snapshot`, `mode` and `permission-mode`. Each content block
-  of an assistant turn is its own line. Records link through `uuid` and
-  `parentUuid`.
+  include `user`, `assistant`, `attachment`, `ai-title`, `system`,
+  `last-prompt`, `file-history-snapshot`, `file-history-delta`, `mode`,
+  `permission-mode`, `worktree-state`, `atis-latch`, `queue-operation`,
+  `cost-state` and `relocated`; most are written once per turn and carry no
+  conversation. Each content block of an assistant turn is its own line.
+  Records link through `uuid` and `parentUuid`.
+- `message` is an Anthropic Messages API message. Around it the wrapper
+  carries ids, `cwd`, `version`, `gitBranch` and classifier state on every
+  line, and `toolUseResult` repeats a tool's result in Claude Code's own
+  shape, including the whole file before an edit (`originalFile`).
+- On the local transcripts (9,607 lines), the conversation is about a
+  quarter of the string bytes, thinking signatures a fifth, `toolUseResult`
+  a fifth, injected context in attachments a tenth, and ids and metadata
+  the rest. Attachments carry the user's email (`userEmail`) and
+  organisation (`organizationUuid`).
 - Message records (`user`, `assistant`, `system`, `attachment`, `progress`)
   carry the `version` of Claude Code that wrote them; metadata records
   (`summary`, `last-prompt`, `file-history-snapshot`, `permission-mode`,
   `queue-operation`) do not. Of the 164 transcripts in claude-code-log's test
   data, only a hand-made edge case mixes versions within one file.
-- Kinds: a `user` record with text content is a `Prompt`; in an `assistant`
-  record, a `text` block is a `Response` and a `tool_use` block a
-  `ToolCall`; a `tool_result` block, like a spilled `tool-results/*.txt`
-  file, is a `ToolOutput`; everything else is `Other`. A `tool_result`
-  carries only `tool_use_id`, so its tool name comes from the matching
-  `tool_use` earlier in the stream, which is why the parser keeps per-stream
-  state.
-- Thinking blocks carry no plaintext: `thinking` is empty and `signature` is
-  opaque.
+- A `tool_result` carries only `tool_use_id`; its tool name comes from the
+  matching `tool_use` when the index applies it.
+- Thinking blocks carry no plaintext: all 1,023 on the local transcripts
+  have an empty `thinking` and an opaque `signature`. Older versions wrote
+  the text: 407 of 421 in claude-code-log's test data.
 - Per-session boilerplate (prompt snapshot, instructions, skill listing)
   makes up most of a short transcript.
 - The Agent SDK's `SessionStore` contract describes the same model: entries
@@ -719,6 +833,9 @@ their layout.
   an oracle that compares, per generation, the multiset of entries stored
   with the lines the files held (the oracle of arXiv:2608.01564, there
   applied to Docker's log API).
+- Parsing: every line of a corpus of real transcripts yields docs or is
+  skipped by rule, and nothing panics; a fuzz target feeds arbitrary bytes
+  and JSONTestSuite's cases and checks the limits.
 - Search: terms with punctuation, phrases with spaces, terms under three
   characters, exclusions and every order, compared against `GrepSearch`;
   SQLite's statement counters show that searches never scan whole tables
@@ -736,11 +853,17 @@ Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid
 ranking); more harnesses; an MCP server wrapping the query CLI; a
 `SessionStore` adapter so Agent SDK applications can push entries directly;
-and a web UI as one more, mostly stateless, client of the server.
+a web UI as one more, mostly stateless, client of the server; dropping
+boilerplate by hashing paragraphs across a topic, as CCNet does; ranking a
+page for novelty as well as relevance (MMR); and a client-side search
+session that keeps exclusions, perhaps in the MCP server.
 
 ## Open questions
 
-- Retention per topic, and redaction of secrets in the index.
+- Retention per topic.
+- Redaction beyond the ingest server's token formats and the indexer's
+  deny-listed fields: other personal data and secrets inside conversation
+  text are archived and indexed as they are.
 - Wire schema: messages, size caps, flow control.
 
 ## References
@@ -757,6 +880,16 @@ and a web UI as one more, mostly stateless, client of the server.
   https://arxiv.org/abs/2608.01564
 - BLAKE3: https://github.com/BLAKE3-team/BLAKE3
 - SQLite FTS5: https://sqlite.org/fts5.html
+- Regular expression matching with a trigram index (Google Code Search):
+  https://swtch.com/~rsc/regexp/regexp4.html
+- Anthropic Messages API: https://platform.claude.com/docs/en/api/messages
+- serde: stack overflow deserializing a deep `Value`:
+  https://github.com/serde-rs/serde/issues/3023
+- Parsing JSON is a Minefield: https://seriot.ch/security/parsing_json.html
+- gitleaks rules: https://github.com/gitleaks/gitleaks
+- JSONTestSuite: https://github.com/nst/JSONTestSuite
+- CCNet: https://arxiv.org/abs/1911.00359
+- Maximal marginal relevance: https://doi.org/10.1145/290941.291025
 - SQLite checksum VFS: https://sqlite.org/cksumvfs.html
 - SQLite `PRAGMA synchronous`: https://sqlite.org/pragma.html#pragma_synchronous
 - Claude Code data retention: https://code.claude.com/docs/en/data-usage
