@@ -7,25 +7,25 @@ static LEAF_LINK: LazyLock<[u8; 32]> =
     LazyLock::new(|| blake3::derive_key("taipe topic chain link v1", b""));
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Digest([u8; 32]);
+pub struct Digest(blake3::Hash);
 
 impl Digest {
     /// Chain of a generation with no entries.
-    pub const EMPTY_CHAIN: Self = Self([0; 32]);
+    pub const EMPTY_CHAIN: Self = Self::from_bytes([0; 32]);
 
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
-        Self(*blake3::hash(bytes).as_bytes())
+        Self(blake3::hash(bytes))
     }
 
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(blake3::Hash::from_bytes(bytes))
     }
 
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        self.0.as_bytes()
     }
 
     /// Extends the generation chain `self` with the line whose digest is
@@ -49,15 +49,21 @@ impl Digest {
 
     fn link(self, key: &[u8; 32], next: Self) -> Self {
         let mut hasher = blake3::Hasher::new_keyed(key);
-        hasher.update(&self.0);
-        hasher.update(&next.0);
-        Self(*hasher.finalize().as_bytes())
+        hasher.update(self.as_bytes());
+        hasher.update(next.as_bytes());
+        Self(hasher.finalize())
+    }
+}
+
+impl From<blake3::Hash> for Digest {
+    fn from(hash: blake3::Hash) -> Self {
+        Self(hash)
     }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        self.0.fmt(f)
     }
 }
 

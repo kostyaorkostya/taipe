@@ -52,7 +52,7 @@ impl Leaf<'_> {
         hasher.update(&self.len.to_le_bytes());
         hasher.update(self.digest.as_bytes());
         hasher.update(self.stored_digest.as_bytes());
-        Digest::from_bytes(*hasher.finalize().as_bytes())
+        hasher.finalize().into()
     }
 }
 
