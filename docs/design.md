@@ -298,6 +298,45 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Other }
 - Docs are never changed after they are applied, and only a rewind removes
   any, so the docs up to a position stay the same while the index grows.
 
+#### Supervision
+
+```rust
+pub trait Heartbeat {
+    fn beat(&self, parsing: Option<Lsn>);
+}
+```
+
+- Parsers read untrusted bytes, so an entry can crash the indexer: a panic,
+  a stack overflow, or the out-of-memory killer. The indexer restarts,
+  recovers to the same position and reads the same entry again, so one bad
+  entry would stop indexing for good (the poison pill of message queues).
+- The indexer beats a heartbeat it is given: with the LSN it is about to
+  parse before each entry, and with `None` between batches and while it
+  waits for the log to grow. It never knows who listens; tests record the
+  beats.
+- In deployment the indexer runs under a watchdog: the same binary in
+  another mode, which starts the indexer as its child, never parses
+  anything, and restarts the child with backoff when it exits. The
+  heartbeat writes into a shared memory page the watchdog created, a few
+  atomic stores and no system call per entry.
+- A child that exits abnormally, or whose heartbeat stops for longer than a
+  timeout (30 s by default, long against the milliseconds a line takes),
+  has failed. If its last beat named an LSN, the failure is that entry's;
+  otherwise the watchdog only restarts it. A heartbeat rather than progress
+  alone tells an idle indexer, waiting for new sessions, from a hung one.
+- An entry that fails twice is skipped: the watchdog restarts the child
+  with that LSN in its skip set, and the indexer applies, in that entry's
+  place, an `Other` doc that names the entry and says it was skipped. The
+  doc is stored with its batch, so the skip outlives restarts of both
+  processes without state of its own; a watchdog that dies before the
+  batch is applied costs one more failure to find the entry again.
+- `catch_unwind` around each parse turns a panic into the same skipped doc
+  without a restart. It cannot catch a stack overflow or an abort, which is
+  what the watchdog is for; the indexer is built to unwind on panic.
+- The indexer runs in a cgroup with a memory limit, so a runaway parse is
+  killed rather than starving the other processes on the host, and the
+  watchdog sees it as a failure.
+
 ### Search
 
 ```rust
