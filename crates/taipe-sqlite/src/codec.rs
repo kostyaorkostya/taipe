@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::io;
 
 use bytes::Bytes;
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
 
 const LEVEL: i32 = 3;
@@ -12,19 +13,21 @@ pub enum Codec {
     Zstd,
 }
 
-impl Codec {
-    pub fn id(self) -> i64 {
-        match self {
+impl ToSql for Codec {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(match self {
             Self::Raw => 0,
             Self::Zstd => 1,
-        }
+        }))
     }
+}
 
-    pub fn from_id(id: i64) -> Option<Self> {
-        match id {
-            0 => Some(Self::Raw),
-            1 => Some(Self::Zstd),
-            _ => None,
+impl FromSql for Codec {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_i64()? {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Zstd),
+            id => Err(FromSqlError::OutOfRange(id)),
         }
     }
 }

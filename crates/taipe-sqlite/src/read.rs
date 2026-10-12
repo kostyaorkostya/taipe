@@ -11,7 +11,7 @@ use taipe_core::log::{
     StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
 };
 
-use crate::codec::{Codec, Decoder};
+use crate::codec::Decoder;
 use crate::schema;
 
 // The columns `entry` reads, in the order it reads them.
@@ -276,10 +276,8 @@ fn scrub_generation(
 }
 
 fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
-    let id: i64 = row.get(8)?;
-    let codec = Codec::from_id(id).ok_or(rusqlite::Error::IntegralValueOutOfRange(8, id))?;
     let bytes = decoder
-        .decode(codec, row.get_ref(9)?.as_blob()?)
+        .decode(row.get(8)?, row.get_ref(9)?.as_blob()?)
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(9, Type::Blob, Box::new(error))
         })?;

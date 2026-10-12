@@ -210,7 +210,7 @@ fn store(
             ":offset": head.end,
             ":harness": harness,
             ":digest": digest.as_bytes(),
-            ":codec": codec.id(),
+            ":codec": codec,
             ":bytes": stored.as_ref(),
             ":len": line.len(),
             ":stored_digest": (stored_digest != digest).then_some(stored_digest.as_bytes()),
@@ -445,7 +445,7 @@ mod tests {
         };
         log.append(&stream, append).unwrap();
 
-        let stored: Vec<(i64, usize)> = log
+        let stored: Vec<(Codec, usize)> = log
             .conn
             .prepare("SELECT codec, length(bytes) FROM entries ORDER BY lsn")
             .unwrap()
@@ -453,9 +453,9 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(stored[0].0, Codec::Zstd.id());
+        assert_eq!(stored[0].0, Codec::Zstd);
         assert!(stored[0].1 < repetitive.len());
-        assert_eq!(stored[1], (Codec::Raw.id(), short.len()));
+        assert_eq!(stored[1], (Codec::Raw, short.len()));
 
         let read: Vec<Bytes> = log
             .read(Lsn(0), ReadLimit::UNLIMITED)
