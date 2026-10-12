@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
-    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, Leaf, LogRead, LogWrite,
-    Lsn, ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId,
-    Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, GenerationCheck, Head, LogRead, LogWrite, Lsn,
+    ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicCheck, TopicId, Verdict,
+    Verified,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
@@ -39,61 +39,28 @@ impl MemoryLog {
         self.generations(stream).last().map(|current| current.head)
     }
 
-    fn commit(
-        &mut self,
-        stream: &StreamId,
-        mut head: Head,
-        append: &Append,
-        digests: Vec<Digest>,
-    ) -> Head {
+    fn commit(&mut self, stream: &StreamId, base: Head, verified: &Verified) -> Head {
         let generations = self.streams.entry(stream.clone()).or_default();
         if generations
             .last()
-            .is_none_or(|current| current.head.generation != head.generation)
+            .is_none_or(|current| current.head.generation != base.generation)
         {
             generations.push(Generation {
-                head,
+                head: base,
                 lsns: Vec::new(),
             });
         }
         let generation = generations.last_mut().expect("generation pushed above");
-        let mut topic_chain = self
+        let (last, topic_chain) = self
             .entries
             .last()
-            .map_or(self.seed, |last| last.topic_chain);
-        for (line, digest) in append.lines.iter().zip(digests) {
-            let lsn = self.entries.next_lsn();
-            let len = line.len();
-            let stored_digest = line.stored_digest(digest);
-            let leaf = Leaf {
-                stream,
-                harness: &append.harness,
-                generation: head.generation,
-                seq: head.seq,
-                offset: head.end,
-                len,
-                digest,
-                stored_digest,
-            };
-            topic_chain = topic_chain.link_leaf(leaf.digest());
-            self.entries.0.push(Entry {
-                lsn,
-                stream: stream.clone(),
-                harness: append.harness.clone(),
-                generation: head.generation,
-                seq: head.seq,
-                offset: head.end,
-                len,
-                digest,
-                bytes: line.stored().clone(),
-                stored_digest,
-                topic_chain,
-            });
-            generation.lsns.push(lsn);
-            head.push(len, digest);
+            .map_or((Lsn(0), self.seed), |last| (last.lsn, last.topic_chain));
+        for entry in verified.commit(stream, base, last, topic_chain) {
+            generation.lsns.push(entry.lsn);
+            self.entries.0.push(entry.to_entry());
         }
-        generation.head = head;
-        head
+        generation.head = verified.end(base);
+        generation.head
     }
 }
 
@@ -103,20 +70,16 @@ impl LogWrite for MemoryLog {
     }
 
     fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
-        let digests = verify(&append)?;
+        let verified = append.verify()?;
         let stored = CurrentGeneration {
             entries: &self.entries,
             generation: self.generations(stream).last(),
         };
-        Ok(
-            match classify(self.current_head(stream), &append, &digests, &stored)? {
-                Verdict::Commit { base } => {
-                    Appended::Committed(self.commit(stream, base, &append, digests))
-                }
-                Verdict::Duplicate(head) => Appended::Duplicate(head),
-                Verdict::Conflict(head) => Appended::Conflict(head),
-            },
-        )
+        Ok(match verified.decide(self.current_head(stream), &stored)? {
+            Verdict::Commit { base } => Appended::Committed(self.commit(stream, base, &verified)),
+            Verdict::Duplicate(head) => Appended::Duplicate(head),
+            Verdict::Conflict(head) => Appended::Conflict(head),
+        })
     }
 }
 
@@ -213,10 +176,6 @@ impl StoredDigests for CurrentGeneration<'_> {
 struct Entries(Vec<Entry>);
 
 impl Entries {
-    fn next_lsn(&self) -> Lsn {
-        Lsn(self.0.len() as u64 + 1)
-    }
-
     fn last(&self) -> Option<&Entry> {
         self.0.last()
     }

@@ -5,9 +5,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn,
-    ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, classify,
-    verify,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, ReadLimit,
+    Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, Verified,
 };
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
@@ -80,12 +79,12 @@ impl LogWrite for SqliteLog {
     }
 
     fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
-        let digests = verify(&append)?;
+        let verified = append.verify()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StorageError::new)?;
-        let appended = decide_and_store(&tx, &mut self.encoder, stream, &append, &digests)?;
+        let appended = decide_and_store(&tx, &mut self.encoder, stream, &verified)?;
         tx.commit().map_err(StorageError::new)?;
         Ok(appended)
     }
@@ -120,8 +119,7 @@ fn decide_and_store(
     conn: &Connection,
     encoder: &mut Encoder,
     stream: &StreamId,
-    append: &Append,
-    digests: &[Digest],
+    verified: &Verified,
 ) -> Result<Appended, StorageError> {
     let id = stream_id(conn, stream).map_err(StorageError::new)?;
     let head = match id {
@@ -133,15 +131,14 @@ fn decide_and_store(
         stream: id,
         generation: head.map_or(0, |head| head.generation),
     };
-    Ok(match classify(head, append, digests, &stored)? {
+    Ok(match verified.decide(head, &stored)? {
         Verdict::Commit { base } => {
             let id = match id {
                 Some(id) => id,
                 None => insert_stream(conn, stream).map_err(StorageError::new)?,
             };
             Appended::Committed(
-                store(conn, encoder, (id, stream), base, append, digests)
-                    .map_err(StorageError::new)?,
+                store(conn, encoder, id, stream, base, verified).map_err(StorageError::new)?,
             )
         }
         Verdict::Duplicate(head) => Appended::Duplicate(head),
@@ -152,17 +149,14 @@ fn decide_and_store(
 fn store(
     conn: &Connection,
     encoder: &mut Encoder,
-    (stream, stream_id): (i64, &StreamId),
+    stream_row: i64,
+    stream: &StreamId,
     base: Head,
-    append: &Append,
-    digests: &[Digest],
+    verified: &Verified,
 ) -> rusqlite::Result<Head> {
-    let harness = harness_id(conn, &append.harness)?;
-    let (mut lsn, mut topic_chain) = last_entry(conn)?;
-    let mut end = base;
-    for (line, &digest) in append.lines.iter().zip(digests) {
-        end.push(line.len(), digest);
-    }
+    let harness = harness_id(conn, &verified.append().harness)?;
+    let (last, topic_chain) = last_entry(conn)?;
+    let end = verified.end(base);
     conn.prepare_cached(
         "INSERT INTO heads (stream, generation, end, seq, chain)
          VALUES (:stream, :generation, :end, :seq, :chain)
@@ -170,7 +164,7 @@ fn store(
          SET end = excluded.end, seq = excluded.seq, chain = excluded.chain",
     )?
     .execute(named_params! {
-        ":stream": stream,
+        ":stream": stream_row,
         ":generation": end.generation,
         ":end": end.end,
         ":seq": end.seq,
@@ -184,39 +178,26 @@ fn store(
          VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes,
                  :len, :stored_digest, :topic_chain)",
     )?;
-    let mut head = base;
-    for (line, &digest) in append.lines.iter().zip(digests) {
+    for entry in verified.commit(stream, base, last, topic_chain) {
         let (codec, stored) = encoder
-            .encode(line.stored())
+            .encode(entry.bytes)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let stored_digest = line.stored_digest(digest);
-        let leaf = Leaf {
-            stream: stream_id,
-            harness: &append.harness,
-            generation: head.generation,
-            seq: head.seq,
-            offset: head.end,
-            len: line.len(),
-            digest,
-            stored_digest,
-        };
-        lsn += 1;
-        topic_chain = topic_chain.link_leaf(leaf.digest());
+        let leaf = entry.leaf;
         insert.execute(named_params! {
-            ":lsn": lsn,
-            ":topic_chain": topic_chain.as_bytes(),
-            ":stream": stream,
-            ":generation": head.generation,
-            ":seq": head.seq,
-            ":offset": head.end,
+            ":lsn": entry.lsn.0,
+            ":topic_chain": entry.topic_chain.as_bytes(),
+            ":stream": stream_row,
+            ":generation": leaf.generation,
+            ":seq": leaf.seq,
+            ":offset": leaf.offset,
             ":harness": harness,
-            ":digest": digest.as_bytes(),
+            ":digest": leaf.digest.as_bytes(),
             ":codec": codec,
             ":bytes": stored.as_ref(),
-            ":len": line.len(),
-            ":stored_digest": (stored_digest != digest).then_some(stored_digest.as_bytes()),
+            ":len": leaf.len,
+            ":stored_digest": (leaf.stored_digest != leaf.digest)
+                .then_some(leaf.stored_digest.as_bytes()),
         })?;
-        head.push(line.len(), digest);
     }
     Ok(end)
 }
@@ -224,10 +205,12 @@ fn store(
 /// Returns the last LSN and its topic chain, or `0` and the topic's seed when
 /// there are no entries. Read inside the append's write transaction rather
 /// than cached, so a rolled-back append leaves nothing ahead of the database.
-fn last_entry(conn: &Connection) -> rusqlite::Result<(i64, Digest)> {
+fn last_entry(conn: &Connection) -> rusqlite::Result<(Lsn, Digest)> {
     let last = conn
         .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
-        .query_row([], |row| Ok((row.get(0)?, Digest::from_bytes(row.get(1)?))))
+        .query_row([], |row| {
+            Ok((Lsn(row.get(0)?), Digest::from_bytes(row.get(1)?)))
+        })
         .optional()?;
     if let Some(last) = last {
         return Ok(last);
@@ -235,7 +218,7 @@ fn last_entry(conn: &Connection) -> rusqlite::Result<(i64, Digest)> {
     let id = conn
         .prepare_cached("SELECT id FROM topic")?
         .query_row([], |row| row.get(0))?;
-    Ok((0, TopicId(id).seed()))
+    Ok((Lsn(0), TopicId(id).seed()))
 }
 
 fn stream_id(conn: &Connection, stream: &StreamId) -> rusqlite::Result<Option<i64>> {

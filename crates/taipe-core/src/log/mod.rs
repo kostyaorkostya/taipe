@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 pub use chain::Digest;
 pub use memory::MemoryLog;
-pub use rules::{StoredDigests, Verdict, classify, verify};
+pub use rules::{Commit, NewEntry, StoredDigests, Verdict, Verified};
 pub use scrub::{
     GenerationCheck, Problem, ProblemKind, Report, Scrub, TopicCheck, TopicProblem,
     missing_generations,
@@ -241,9 +241,9 @@ impl Line {
         }
     }
 
-    /// Returns the digest of [`Line::stored`], given the line's digest as
-    /// returned by [`verify`]. A stub's prefix is hashed here rather than
-    /// trusted.
+    /// Returns the digest of [`Line::stored`], given the line's
+    /// [`Line::digest`], so a whole line is hashed once. A stub's prefix is
+    /// hashed here rather than trusted.
     #[must_use]
     pub fn stored_digest(&self, digest: Digest) -> Digest {
         match self {
