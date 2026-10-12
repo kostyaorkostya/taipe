@@ -43,40 +43,27 @@ pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<WalC
 mod tests {
     use std::path::Path;
 
-    use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{
-        Append, Appended, Digest, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn,
-        ReadLimit, StreamId,
-    };
+    use taipe_core::log::{LogRead, LogWrite, Lsn, ReadLimit};
+
+    use taipe_core::log::conformance::{push, stream};
 
     use super::CheckpointMode;
     use crate::SqliteLog;
 
-    fn stream() -> StreamId {
-        StreamId::new(IdentityId(1), "a")
-    }
-
     fn append(log: &mut SqliteLog, count: usize) {
-        let base = log.head(&stream()).unwrap().unwrap_or(Head::empty(0));
-        let lines: Vec<Bytes> = (0..count)
-            .map(|i| Bytes::from(format!("{{\"line\":{}}}\n", base.seq + i as u64)))
+        let stream = stream(1, "a");
+        let base = log.head(&stream).unwrap().map_or(0, |head| head.seq);
+        let lines: Vec<String> = (0..count as u64)
+            .map(|i| {
+                format!(
+                    "{{\"line\":{}}}
+",
+                    base + i
+                )
+            })
             .collect();
-        let after = base
-            .chain
-            .link_lines(lines.iter().map(|line| Digest::of(line)));
-        let append = Append {
-            harness: Harness::from("claude-code"),
-            generation: 0,
-            start: base.end,
-            before: base.chain,
-            after,
-            lines: lines.into_iter().map(Line::Whole).collect(),
-        };
-        assert!(matches!(
-            log.append(&stream(), append).unwrap(),
-            Appended::Committed(_)
-        ));
+        push(log, &stream, "claude-code", &lines);
     }
 
     fn wal_len(path: &Path) -> u64 {

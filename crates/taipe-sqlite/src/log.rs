@@ -332,10 +332,9 @@ impl StoredDigests for CurrentGeneration<'_> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{
-        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit,
-        StreamId,
-    };
+    use taipe_core::log::{Digest, LogRead, LogWrite, Lsn, ReadLimit};
+
+    use taipe_core::log::conformance::{push, stream};
 
     use super::SqliteLog;
     use crate::SqliteReader;
@@ -351,21 +350,9 @@ mod tests {
     fn reopened_file_keeps_entries_and_heads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let stream = StreamId::new(IdentityId(1), "a");
-        let line = Bytes::from_static(b"one\n");
-        let append = Append {
-            harness: Harness::from("claude-code"),
-            generation: 0,
-            start: 0,
-            before: Digest::EMPTY_CHAIN,
-            after: Digest::EMPTY_CHAIN.link_line(Digest::of(&line)),
-            lines: vec![Line::Whole(line)],
-        };
-
+        let stream = stream(1, "a");
         let mut log = SqliteLog::open(&path).unwrap();
-        let Appended::Committed(head) = log.append(&stream, append).unwrap() else {
-            panic!("expected Committed");
-        };
+        let head = push(&mut log, &stream, "claude-code", &["one\n"]);
         let entries = log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
         drop(log);
 
@@ -409,20 +396,14 @@ mod tests {
     #[test]
     fn lines_are_stored_compressed_only_when_smaller() {
         let mut log = in_memory();
-        let stream = StreamId::new(IdentityId(1), "a");
         let repetitive = Bytes::from(br#"{"type":"user","cwd":"/home/a"}"#.repeat(64));
         let short = Bytes::from_static(b"x\n");
-        let after = Digest::EMPTY_CHAIN
-            .link_lines([&repetitive, &short].iter().map(|line| Digest::of(line)));
-        let append = Append {
-            harness: Harness::from("claude-code"),
-            generation: 0,
-            start: 0,
-            before: Digest::EMPTY_CHAIN,
-            after,
-            lines: vec![Line::Whole(repetitive.clone()), Line::Whole(short.clone())],
-        };
-        log.append(&stream, append).unwrap();
+        push(
+            &mut log,
+            &stream(1, "a"),
+            "claude-code",
+            &[&repetitive, &short],
+        );
 
         let stored: Vec<(Codec, usize)> = log
             .db

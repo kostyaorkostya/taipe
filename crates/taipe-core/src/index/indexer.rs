@@ -138,14 +138,11 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
 
     use super::*;
     use crate::index::{Doc, DocId, DocKey, IndexRead, Kind, MemoryIndex, Parser};
-    use crate::log::{
-        Append, Appended, Digest, Entry, Harness, IdentityId, Line, LogWrite, MemoryLog, StreamId,
-        TopicId,
-    };
+    use crate::log::conformance::{push, stream};
+    use crate::log::{Entry, Harness, MemoryLog, TopicId};
 
     const TOPIC: TopicId = TopicId([1; 16]);
 
@@ -193,43 +190,15 @@ mod tests {
         )
     }
 
-    fn stream(path: &str) -> StreamId {
-        StreamId::new(IdentityId(1), path)
-    }
-
-    fn append(log: &mut MemoryLog, harness: Harness, path: &str, lines: &[&str]) {
-        let stream = stream(path);
-        let head = log
-            .head(&stream)
-            .unwrap()
-            .unwrap_or(crate::log::Head::empty(0));
-        let lines: Vec<Bytes> = lines
-            .iter()
-            .map(|line| Bytes::from(format!("{line}\n")))
-            .collect();
-        let after = head
-            .chain
-            .link_lines(lines.iter().map(|line| Digest::of(line)));
-        let appended = log
-            .append(
-                &stream,
-                Append {
-                    harness,
-                    generation: head.generation,
-                    start: head.end,
-                    before: head.chain,
-                    after,
-                    lines: lines.into_iter().map(Line::Whole).collect(),
-                },
-            )
-            .unwrap();
-        assert!(matches!(appended, Appended::Committed(_)));
+    fn append(log: &mut MemoryLog, harness: &str, path: &str, lines: &[&str]) {
+        let lines: Vec<String> = lines.iter().map(|line| format!("{line}\n")).collect();
+        push(log, &stream(1, path), harness, &lines);
     }
 
     fn log_of(lines: &[&str]) -> MemoryLog {
         let mut log = MemoryLog::new(TOPIC);
         for line in lines {
-            append(&mut log, words(), "a", &[line]);
+            append(&mut log, "words", "a", &[line]);
         }
         log
     }
@@ -328,7 +297,7 @@ mod tests {
         let mut log = log_of(&LINES[..3]);
         let mut index = built(&indexer(1, 2), &log);
         for line in &LINES[3..] {
-            append(&mut log, words(), "a", &[line]);
+            append(&mut log, "words", "a", &[line]);
         }
 
         let indexer = indexer(1, 2);
@@ -343,7 +312,7 @@ mod tests {
     #[test]
     fn other_harnesses_advance_the_watermark_without_docs() {
         let mut log = log_of(&LINES[..1]);
-        append(&mut log, Harness::from("unknown"), "b", &["not words"]);
+        append(&mut log, "unknown", "b", &["not words"]);
         let index = built(&indexer(1, 10), &log);
 
         assert_eq!(index.position().unwrap().lsn, Lsn(2));
@@ -355,7 +324,7 @@ mod tests {
         let mut log = log_of(&["k1 other - - first"]);
         append(
             &mut log,
-            words(),
+            "words",
             "b",
             &["k1 other - - copy", "k2 other - - next"],
         );
@@ -449,7 +418,7 @@ mod tests {
         let mut index = built(&indexer, &log_of(&LINES));
         let mut other = MemoryLog::new(TopicId([2; 16]));
         for line in LINES {
-            append(&mut other, words(), "a", &[line]);
+            append(&mut other, "words", "a", &[line]);
         }
 
         assert_eq!(

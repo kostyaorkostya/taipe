@@ -65,12 +65,72 @@ macro_rules! log_conformance {
 
 pub trait Log: LogWrite + LogRead + Scrub {}
 
+/// Appends `lines` whole to `stream` in `harness`, continuing its current
+/// generation, and returns the head they leave behind.
+///
+/// # Panics
+///
+/// Panics unless the append commits.
+pub fn push(
+    log: &mut dyn LogWrite,
+    stream: &StreamId,
+    harness: &str,
+    lines: &[impl AsRef<[u8]>],
+) -> Head {
+    let head = log.head(stream).expect("head").unwrap_or(Head::empty(0));
+    push_after(log, stream, harness, head, lines)
+}
+
+/// Appends `lines` whole to `stream` in `harness` as its next generation, and
+/// returns the head they leave behind.
+///
+/// # Panics
+///
+/// Panics unless the append commits.
+pub fn restart(
+    log: &mut dyn LogWrite,
+    stream: &StreamId,
+    harness: &str,
+    lines: &[impl AsRef<[u8]>],
+) -> Head {
+    let generation = log
+        .head(stream)
+        .expect("head")
+        .map_or(0, |head| head.generation + 1);
+    push_after(log, stream, harness, Head::empty(generation), lines)
+}
+
+fn push_after(
+    log: &mut dyn LogWrite,
+    stream: &StreamId,
+    harness: &str,
+    head: Head,
+    lines: &[impl AsRef<[u8]>],
+) -> Head {
+    let lines = lines
+        .iter()
+        .map(|line| Line::Whole(Bytes::copy_from_slice(line.as_ref())))
+        .collect();
+    match log
+        .append(
+            stream,
+            Append::continuing(head, Harness::from(harness), lines),
+        )
+        .expect("append")
+    {
+        Appended::Committed(head) => head,
+        other => panic!("expected Committed, got {other:?}"),
+    }
+}
+
 impl<L: LogWrite + LogRead + Scrub> Log for L {}
 
 const A: &[&str] = &["one\n", "two\n", "three\n"];
 const B: &[&str] = &["four\n", "five\n"];
 
-fn stream(identity: u64, path: &str) -> StreamId {
+/// Returns the stream of `path` under `IdentityId(identity)`.
+#[must_use]
+pub fn stream(identity: u64, path: &str) -> StreamId {
     StreamId::new(IdentityId(identity), path)
 }
 
@@ -108,7 +168,7 @@ fn append(generation: u32, start: u64, before: Digest, text: &[&str]) -> Append 
 }
 
 fn after(head: Head, text: &[&str]) -> Append {
-    append(head.generation, head.end, head.chain, text)
+    Append::continuing(head, harness("test"), lines(text))
 }
 
 fn head_of(log: &dyn Log, stream: &StreamId) -> Option<Head> {
@@ -460,15 +520,8 @@ fn stub(line: &str, prefix: usize) -> Line {
     }
 }
 
-fn append_lines(head: Head, lines: Vec<Line>, text: &[&str]) -> Append {
-    Append {
-        harness: harness("test"),
-        generation: head.generation,
-        start: head.end,
-        before: head.chain,
-        after: chain(head.chain, text),
-        lines,
-    }
+fn append_lines(head: Head, lines: Vec<Line>) -> Append {
+    Append::continuing(head, harness("test"), lines)
 }
 
 pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
@@ -480,7 +533,7 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
         stub(LONG, 8),
         Line::Whole(Bytes::from_static(B[1].as_bytes())),
     ];
-    let next = commit(log, &s, append_lines(head, lines, &text));
+    let next = commit(log, &s, append_lines(head, lines));
     assert_eq!(
         next,
         Head {
@@ -506,8 +559,8 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
 pub fn stub_resent_whole_is_duplicate(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    let next = commit(log, &s, append_lines(head, vec![stub(LONG, 8)], &[LONG]));
-    let whole = append_lines(head, lines(&[LONG]), &[LONG]);
+    let next = commit(log, &s, append_lines(head, vec![stub(LONG, 8)]));
+    let whole = append_lines(head, lines(&[LONG]));
     assert_eq!(apply(log, &s, whole), Appended::Duplicate(next));
     assert!(all(log).last().expect("entries").is_stub());
 }
@@ -515,7 +568,7 @@ pub fn stub_resent_whole_is_duplicate(log: &mut dyn Log) {
 pub fn invalid_stub_stores_nothing(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    let invalid = append_lines(head, vec![stub(LONG, LONG.len())], &[LONG]);
+    let invalid = append_lines(head, vec![stub(LONG, LONG.len())]);
     match log.append(&s, invalid) {
         Err(AppendError::InvalidStub { prefix, len }) => {
             assert_eq!((prefix, len), (LONG.len() as u64, LONG.len() as u64));
@@ -532,7 +585,7 @@ pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
     let a = stream(1, "a");
     let b = stream(1, "b");
     let head = seed(log, &a, A);
-    commit(log, &a, append_lines(head, vec![stub(LONG, 8)], &[LONG]));
+    commit(log, &a, append_lines(head, vec![stub(LONG, 8)]));
     commit(log, &a, append(1, 0, Digest::EMPTY_CHAIN, B));
     seed(log, &b, B);
 
@@ -571,7 +624,7 @@ pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
     let head_b = seed(log, &b, &B[..1]);
     let head_a = commit(log, &a, after(head_a, &A[1..]));
     commit(log, &b, after(head_b, &B[1..]));
-    commit(log, &a, append_lines(head_a, vec![stub(LONG, 8)], &[LONG]));
+    commit(log, &a, append_lines(head_a, vec![stub(LONG, 8)]));
 
     let entries = all(log);
     let mut chain = topic_chain_at(log, Lsn(0)).expect("seed");
@@ -610,7 +663,7 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
         log.append(&s, corrupt),
         Err(AppendError::Corrupt(_))
     ));
-    let invalid = append_lines(head, vec![stub(LONG, LONG.len())], &[LONG]);
+    let invalid = append_lines(head, vec![stub(LONG, LONG.len())]);
     assert!(matches!(
         log.append(&s, invalid),
         Err(AppendError::InvalidStub { .. })

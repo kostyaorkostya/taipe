@@ -200,6 +200,22 @@ pub struct Append {
     pub lines: Vec<Line>,
 }
 
+impl Append {
+    /// Returns the append of `lines` in `harness` right after `head`, in its
+    /// generation.
+    #[must_use]
+    pub fn continuing(head: Head, harness: Harness, lines: Vec<Line>) -> Self {
+        Self {
+            harness,
+            generation: head.generation,
+            start: head.end,
+            before: head.chain,
+            after: head.chain.link_lines(lines.iter().map(Line::digest)),
+            lines,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Line {
     Whole(Bytes),

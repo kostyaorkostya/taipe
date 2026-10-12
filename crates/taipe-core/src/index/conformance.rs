@@ -61,7 +61,7 @@ macro_rules! index_conformance {
     };
 }
 
-const HEADER: Header = Header {
+pub const HEADER: Header = Header {
     seed: Digest::from_bytes([7; 32]),
     parsers: 1,
 };
@@ -70,7 +70,9 @@ fn chain(lsn: u64) -> Digest {
     Digest::of(&lsn.to_le_bytes())
 }
 
-fn checkpoint(lsn: u64) -> Checkpoint {
+/// Returns a checkpoint at `lsn` with a topic chain made up from it.
+#[must_use]
+pub fn checkpoint(lsn: u64) -> Checkpoint {
     Checkpoint {
         lsn: Lsn(lsn),
         topic_chain: chain(lsn),
@@ -81,7 +83,10 @@ fn id(lsn: u64, n: u32) -> DocId {
     DocId { lsn: Lsn(lsn), n }
 }
 
-fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Doc {
+/// Returns an [`Kind::Other`] doc with record key `key` and nothing but
+/// `text`.
+#[must_use]
+pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Doc {
     Doc {
         id: id(lsn, n),
         key: DocKey::Record(key.to_owned()),
@@ -113,7 +118,12 @@ fn output(lsn: u64, key: &str, call: &str) -> Doc {
     }
 }
 
-fn apply(index: &mut dyn IndexWrite, upto: u64, docs: Vec<Doc>) {
+/// Applies `docs` up to [`checkpoint`]`(upto)`.
+///
+/// # Panics
+///
+/// Panics if the index fails.
+pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: Vec<Doc>) {
     index
         .apply(Batch {
             docs,

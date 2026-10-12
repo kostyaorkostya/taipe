@@ -439,16 +439,14 @@ impl TryFrom<StoredKey> for DocKey {
 mod tests {
     use std::collections::BTreeSet;
 
-    use bytes::Bytes;
     use taipe_core::index::{
-        Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Indexer, Kind,
-        Parser, Parsers, Recovery, Step,
+        Doc, DocKey, IndexRead, IndexWrite, Indexer, Parser, Parsers, Recovery, Step,
     };
-    use taipe_core::log::{
-        Append, Appended, Digest, Entry, Harness, IdentityId, Line, LogWrite, Lsn, ReadLimit,
-        StreamId,
-    };
+    use taipe_core::log::{Entry, Harness, Lsn, ReadLimit};
     use tempfile::TempDir;
+
+    use taipe_core::index::conformance::{HEADER, apply, doc};
+    use taipe_core::log::conformance::{push, stream};
 
     use super::SqliteIndex;
     use crate::{SqliteLog, SqliteReader};
@@ -457,41 +455,6 @@ mod tests {
 
     fn in_memory() -> SqliteIndex {
         SqliteIndex::open_in_memory().unwrap()
-    }
-
-    const HEADER: Header = Header {
-        seed: Digest::from_bytes([7; 32]),
-        parsers: 1,
-    };
-
-    fn doc(lsn: u64, key: &str, text: &str) -> Doc {
-        Doc {
-            id: DocId {
-                lsn: Lsn(lsn),
-                n: 0,
-            },
-            key: DocKey::Record(key.to_owned()),
-            ts: None,
-            session: None,
-            agent: None,
-            kind: Kind::Other,
-            tool: None,
-            call: None,
-            text: text.to_owned(),
-            truncated: false,
-        }
-    }
-
-    fn apply(index: &mut SqliteIndex, upto: u64, docs: Vec<Doc>) {
-        index
-            .apply(Batch {
-                docs,
-                upto: Checkpoint {
-                    lsn: Lsn(upto),
-                    topic_chain: Digest::of(&upto.to_le_bytes()),
-                },
-            })
-            .unwrap();
     }
 
     fn ids(index: &SqliteIndex, sql: &str, term: &str) -> BTreeSet<i64> {
@@ -535,13 +498,13 @@ mod tests {
         let mut index = in_memory();
         index.reset(HEADER).unwrap();
         let terms = ["alpha", "beta", "gamma", "delta", "Mixed Case", "ase wi"];
-        apply(&mut index, 1, vec![doc(1, "a", "alpha beta")]);
+        apply(&mut index, 1, vec![doc(1, 0, "a", "alpha beta")]);
         apply(
             &mut index,
             3,
             vec![
-                doc(2, "a", "gamma copy"),
-                doc(3, "c", "gamma Mixed Case with"),
+                doc(2, 0, "a", "gamma copy"),
+                doc(3, 0, "c", "gamma Mixed Case with"),
             ],
         );
         assert_fts_matches_docs(&index, &terms);
@@ -557,12 +520,12 @@ mod tests {
 
         index.rewind(Lsn(1)).unwrap();
         assert_fts_matches_docs(&index, &terms);
-        apply(&mut index, 2, vec![doc(2, "d", "delta gamma")]);
+        apply(&mut index, 2, vec![doc(2, 0, "d", "delta gamma")]);
         assert_fts_matches_docs(&index, &terms);
 
         index.reset(HEADER).unwrap();
         assert_fts_matches_docs(&index, &terms);
-        apply(&mut index, 1, vec![doc(1, "a", "beta again")]);
+        apply(&mut index, 1, vec![doc(1, 0, "a", "beta again")]);
         assert_fts_matches_docs(&index, &terms);
     }
 
@@ -612,7 +575,11 @@ mod tests {
         let path = dir.path().join("topic.index.sqlite");
         let mut index = SqliteIndex::open(&path).unwrap();
         index.reset(HEADER).unwrap();
-        apply(&mut index, 2, vec![doc(1, "a", "one"), doc(2, "b", "two")]);
+        apply(
+            &mut index,
+            2,
+            vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")],
+        );
         let position = index.position().unwrap();
         let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
         drop(index);
@@ -634,6 +601,7 @@ mod tests {
                 },
                 ..doc(
                     entry.lsn.0,
+                    0,
                     "",
                     std::str::from_utf8(&entry.bytes).unwrap().trim_end(),
                 )
@@ -642,29 +610,8 @@ mod tests {
     }
 
     fn append(log: &mut SqliteLog, path: &str, lines: &[&str]) {
-        let stream = StreamId::new(IdentityId(1), path);
-        let head = log
-            .head(&stream)
-            .unwrap()
-            .unwrap_or(taipe_core::log::Head::empty(0));
-        let lines: Vec<Bytes> = lines
-            .iter()
-            .map(|line| Bytes::from(format!("{line}\n")))
-            .collect();
-        let append = Append {
-            harness: Harness::from("lines"),
-            generation: head.generation,
-            start: head.end,
-            before: head.chain,
-            after: head
-                .chain
-                .link_lines(lines.iter().map(|line| Digest::of(line))),
-            lines: lines.into_iter().map(Line::Whole).collect(),
-        };
-        assert!(matches!(
-            log.append(&stream, append).unwrap(),
-            Appended::Committed(_)
-        ));
+        let lines: Vec<String> = lines.iter().map(|line| format!("{line}\n")).collect();
+        push(log, &stream(1, path), "lines", &lines);
     }
 
     #[test]

@@ -57,11 +57,11 @@ impl Scrub for SqliteReader {
 mod tests {
     use std::ops::Range;
 
-    use bytes::Bytes;
     use rusqlite::Connection;
+    use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Append, AppendError, Appended, Digest, Entry, Harness, Head, IdentityId, Line, LogRead,
-        LogWrite, Lsn, ProblemKind, ReadLimit, Report, Scrub, StorageError, StreamId, TopicProblem,
+        Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ProblemKind,
+        ReadLimit, Report, Scrub, StorageError, StreamId, TopicProblem,
     };
     use tempfile::TempDir;
 
@@ -156,33 +156,6 @@ mod tests {
         );
     }
 
-    fn whole(lines: &[&[u8]]) -> Vec<Line> {
-        lines
-            .iter()
-            .map(|line| Line::Whole(Bytes::copy_from_slice(line)))
-            .collect()
-    }
-
-    fn append(log: &mut SqliteLog, generation: u32, lines: &[&[u8]], before: Option<Head>) {
-        let stream = StreamId::new(IdentityId(1), "a");
-        let base = before.unwrap_or(Head::empty(generation));
-        let after = base
-            .chain
-            .link_lines(lines.iter().map(|line| Digest::of(line)));
-        let append = Append {
-            harness: Harness::from("claude-code"),
-            generation,
-            start: base.end,
-            before: base.chain,
-            after,
-            lines: whole(lines),
-        };
-        assert!(matches!(
-            log.append(&stream, append).unwrap(),
-            Appended::Committed(_)
-        ));
-    }
-
     /// Scrubs a topic holding generation 0 (two raw lines and one compressed
     /// line) and generation 1 (one line) after running `damage` on it.
     fn report_after(damage: &str) -> Report {
@@ -190,8 +163,14 @@ mod tests {
         let path = dir.path().join("topic.sqlite");
         let repetitive = br#"{"type":"user","cwd":"/home/a"}"#.repeat(64);
         let mut log = SqliteLog::open(&path).unwrap();
-        append(&mut log, 0, &[b"one\n", b"two\n", &repetitive], None);
-        append(&mut log, 1, &[b"four\n"], None);
+        let stream = stream(1, "a");
+        push(
+            &mut log,
+            &stream,
+            "claude-code",
+            &[b"one\n", b"two\n", &repetitive[..]],
+        );
+        restart(&mut log, &stream, "claude-code", &[b"four\n"]);
         drop(log);
 
         Connection::open(&path)
@@ -252,7 +231,7 @@ mod tests {
         let count = usize::try_from(TOPIC_BATCH).unwrap() + 5;
         let lines: Vec<Vec<u8>> = (0..count).map(|i| format!("{i}\n").into_bytes()).collect();
         let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
-        append(&mut log, 0, &lines, None);
+        push(&mut log, &stream(1, "a"), "claude-code", &lines);
         drop(log);
 
         let reader = SqliteReader::open(&path).unwrap();
