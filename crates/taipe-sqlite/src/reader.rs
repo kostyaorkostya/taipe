@@ -2,7 +2,9 @@ use std::ops::Range;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
-use taipe_core::log::{Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId};
+use taipe_core::log::{
+    Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
+};
 
 use crate::log::BUSY_TIMEOUT;
 use crate::read::Reads;
@@ -299,6 +301,18 @@ mod tests {
     fn scrub_reports_an_undecodable_row_and_keeps_going() {
         let problems = scrub_after(
             "UPDATE entries SET bytes = x'28b52ffd00' WHERE generation = 0 AND seq = 2",
+        );
+        assert!(
+            matches!(problems[..], [ProblemKind::Unreadable { seq: 2, .. }]),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn scrub_reports_a_frame_claiming_more_than_its_line() {
+        let problems = scrub_after(
+            "UPDATE entries SET bytes = x'28b52ffde00000000000200000010000'
+             WHERE generation = 0 AND seq = 2",
         );
         assert!(
             matches!(problems[..], [ProblemKind::Unreadable { seq: 2, .. }]),

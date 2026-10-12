@@ -58,13 +58,14 @@ impl Decoder {
         Decompressor::new().map(Self)
     }
 
-    pub fn decode(&mut self, codec: Codec, stored: &[u8]) -> io::Result<Bytes> {
+    /// Decodes `stored` into at most `len` bytes, the length of the line it
+    /// was stored for.
+    pub fn decode(&mut self, codec: Codec, stored: &[u8], len: u64) -> io::Result<Bytes> {
         match codec {
             Codec::Raw => Ok(Bytes::copy_from_slice(stored)),
             Codec::Zstd => {
-                let len = Decompressor::upper_bound(stored).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "zstd frame without a size")
-                })?;
+                let len = usize::try_from(len)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 self.0.decompress(stored, len).map(Bytes::from)
             }
         }
@@ -88,7 +89,10 @@ mod tests {
                 Codec::Raw
             };
             assert_eq!(codec, expected);
-            assert_eq!(decoder.decode(codec, &stored).unwrap(), line);
+            assert_eq!(
+                decoder.decode(codec, &stored, line.len() as u64).unwrap(),
+                line
+            );
         }
     }
 }

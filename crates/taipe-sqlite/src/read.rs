@@ -277,7 +277,7 @@ fn scrub_generation(
 
 fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
     let bytes = decoder
-        .decode(row.get(8)?, row.get_ref(9)?.as_blob()?)
+        .decode(row.get(8)?, row.get_ref(9)?.as_blob()?, row.get(10)?)
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(9, Type::Blob, Box::new(error))
         })?;
