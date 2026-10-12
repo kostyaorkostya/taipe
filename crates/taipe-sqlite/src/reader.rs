@@ -1,13 +1,11 @@
 use std::ops::Range;
 use std::path::Path;
 
-use rusqlite::Connection;
 use taipe_core::log::{
     Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
 };
 
-use crate::error::Result;
-use crate::read::Reads;
+use crate::read::LogDb;
 use crate::schema;
 
 /// [`LogRead`] over a read-only connection to a topic's SQLite database.
@@ -15,8 +13,7 @@ use crate::schema;
 /// Each reading thread opens its own; a [`SqliteLog`](crate::SqliteLog)
 /// must have created the database first.
 pub struct SqliteReader {
-    conn: Connection,
-    reads: Reads,
+    db: LogDb,
 }
 
 impl SqliteReader {
@@ -25,19 +22,15 @@ impl SqliteReader {
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self::open_read_only(path.as_ref())?)
-    }
-
-    fn open_read_only(path: &Path) -> Result<Self> {
-        let conn = schema::LOG.open_read_only(path)?;
-        let reads = Reads::new(&conn)?;
-        Ok(Self { conn, reads })
+        Ok(Self {
+            db: LogDb::new(schema::LOG.open_read_only(path.as_ref())?)?,
+        })
     }
 }
 
 impl LogRead for SqliteReader {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        Ok(self.reads.read(&self.conn, from, limit)?)
+        self.db.read(from, limit)
     }
 
     fn read_stream(
@@ -46,19 +39,17 @@ impl LogRead for SqliteReader {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
-        Ok(self
-            .reads
-            .read_stream(&self.conn, stream, generation, seqs)?)
+        self.db.read_stream(stream, generation, seqs)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        Ok(self.reads.topic_chain(&self.conn, lsn)?)
+        self.db.topic_chain(lsn)
     }
 }
 
 impl Scrub for SqliteReader {
     fn scrub(&self) -> Result<Report, StorageError> {
-        Ok(self.reads.scrub(&self.conn)?)
+        self.db.scrub()
     }
 }
 
@@ -156,7 +147,13 @@ mod tests {
     #[test]
     fn connection_rejects_writes() {
         let both = writer_and_reader();
-        assert!(both.reader.conn.execute("DELETE FROM entries", []).is_err());
+        assert!(
+            both.reader
+                .db
+                .conn()
+                .execute("DELETE FROM entries", [])
+                .is_err()
+        );
     }
 
     fn whole(lines: &[&[u8]]) -> Vec<Line> {
