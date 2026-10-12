@@ -388,10 +388,19 @@ pub fn read_respects_from_and_limit(log: &mut dyn Log) {
     let s = stream(1, "a");
     seed(log, &s, A);
     let entries = all(log);
-    assert_eq!(read(log, entries[1].lsn, ReadLimit::entries(1)), entries[1..2]);
-    assert_eq!(read(log, entries[1].lsn, ReadLimit::UNLIMITED), entries[1..]);
+    assert_eq!(
+        read(log, entries[1].lsn, ReadLimit::entries(1)),
+        entries[1..2]
+    );
+    assert_eq!(
+        read(log, entries[1].lsn, ReadLimit::UNLIMITED),
+        entries[1..]
+    );
     assert_eq!(read(log, Lsn(0), ReadLimit::entries(0)), Vec::new());
-    assert_eq!(read(log, Lsn(entries[2].lsn.0 + 1), ReadLimit::UNLIMITED), Vec::new());
+    assert_eq!(
+        read(log, Lsn(entries[2].lsn.0 + 1), ReadLimit::UNLIMITED),
+        Vec::new()
+    );
 }
 
 pub fn read_stops_at_the_entry_that_reaches_the_byte_limit(log: &mut dyn Log) {
@@ -408,10 +417,16 @@ pub fn read_stops_at_the_entry_that_reaches_the_byte_limit(log: &mut dyn Log) {
     assert_eq!(read(log, Lsn(0), limit(usize::MAX, 1)), entries[..1]);
     assert_eq!(read(log, Lsn(0), limit(usize::MAX, one)), entries[..1]);
     assert_eq!(read(log, Lsn(0), limit(usize::MAX, one + 1)), entries[..2]);
-    assert_eq!(read(log, Lsn(0), limit(usize::MAX, one + two)), entries[..2]);
+    assert_eq!(
+        read(log, Lsn(0), limit(usize::MAX, one + two)),
+        entries[..2]
+    );
     assert_eq!(read(log, Lsn(0), limit(1, usize::MAX)), entries[..1]);
     assert_eq!(read(log, Lsn(0), limit(0, usize::MAX)), Vec::new());
-    assert_eq!(read(log, entries[1].lsn, limit(usize::MAX, 0)), entries[1..2]);
+    assert_eq!(
+        read(log, entries[1].lsn, limit(usize::MAX, 0)),
+        entries[1..2]
+    );
 }
 
 pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {

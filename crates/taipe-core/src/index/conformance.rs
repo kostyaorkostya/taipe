@@ -8,8 +8,7 @@
 use std::path::PathBuf;
 
 use super::{
-    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, SessionId,
-    Timestamp,
+    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, SessionId, Timestamp,
 };
 use crate::log::{Digest, IdentityId, Lsn, StreamId};
 

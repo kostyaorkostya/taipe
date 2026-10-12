@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn, ReadLimit,
-    Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, classify, verify,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, Leaf, LogRead, LogWrite, Lsn,
+    ReadLimit, Report, Scrub, StorageError, StoredDigests, StreamId, TopicId, Verdict, classify,
+    verify,
 };
 
 use crate::checkpoint::{self, Checkpoint, CheckpointMode};
@@ -347,7 +348,8 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit, StreamId,
+        Append, Appended, Digest, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit,
+        StreamId,
     };
 
     use super::SqliteLog;

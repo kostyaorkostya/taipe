@@ -49,7 +49,8 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn, ReadLimit, StreamId,
+        Append, Appended, Digest, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn,
+        ReadLimit, StreamId,
     };
 
     use super::CheckpointMode;

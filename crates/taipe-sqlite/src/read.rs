@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::{
-    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit, Report,
-    StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
+    Digest, Entry, GenerationCheck, Harness, Head, IdentityId, Leaf, Lsn, Problem, ReadLimit,
+    Report, StorageError, StreamId, TopicCheck, TopicProblem, missing_generations,
 };
 
 use crate::codec::Decoder;

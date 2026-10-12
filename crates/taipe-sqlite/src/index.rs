@@ -407,7 +407,10 @@ mod tests {
 
     fn doc(lsn: u64, key: &str, text: &str) -> Doc {
         Doc {
-            id: DocId { lsn: Lsn(lsn), n: 0 },
+            id: DocId {
+                lsn: Lsn(lsn),
+                n: 0,
+            },
             key: DocKey::Record(key.to_owned()),
             ts: None,
             session: None,
@@ -448,7 +451,10 @@ mod tests {
     fn assert_fts_matches_docs(index: &SqliteIndex, terms: &[&str]) {
         index
             .conn
-            .execute("INSERT INTO docs_fts (docs_fts) VALUES ('integrity-check')", [])
+            .execute(
+                "INSERT INTO docs_fts (docs_fts) VALUES ('integrity-check')",
+                [],
+            )
             .unwrap();
         for term in terms {
             let fts = ids(
@@ -474,10 +480,21 @@ mod tests {
         apply(
             &mut index,
             3,
-            vec![doc(2, "a", "gamma copy"), doc(3, "c", "gamma Mixed Case with")],
+            vec![
+                doc(2, "a", "gamma copy"),
+                doc(3, "c", "gamma Mixed Case with"),
+            ],
         );
         assert_fts_matches_docs(&index, &terms);
-        assert_eq!(ids(&index, "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1", "gamma").len(), 1);
+        assert_eq!(
+            ids(
+                &index,
+                "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1",
+                "gamma"
+            )
+            .len(),
+            1
+        );
 
         index.rewind(Lsn(1)).unwrap();
         assert_fts_matches_docs(&index, &terms);
@@ -514,7 +531,10 @@ mod tests {
                 "SELECT text FROM docs WHERE (lsn, n) > (1, 0) AND lsn <= 9 ORDER BY lsn, n LIMIT 5",
                 "sqlite_autoindex_docs_1",
             ),
-            ("SELECT id FROM docs WHERE lsn > 5", "sqlite_autoindex_docs_1"),
+            (
+                "SELECT id FROM docs WHERE lsn > 5",
+                "sqlite_autoindex_docs_1",
+            ),
             (
                 "SELECT lsn FROM checkpoints WHERE lsn <= 5 ORDER BY lsn DESC LIMIT 1",
                 "INTEGER PRIMARY KEY",

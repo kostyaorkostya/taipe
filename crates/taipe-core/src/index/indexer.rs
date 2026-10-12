@@ -314,9 +314,18 @@ mod tests {
         let mut index = MemoryIndex::new();
         indexer.recover(&log, &mut index).unwrap();
 
-        assert_eq!(indexer.step(&log, &mut index).unwrap(), Step::Indexed(Lsn(2)));
-        assert_eq!(indexer.step(&log, &mut index).unwrap(), Step::Indexed(Lsn(4)));
-        assert_eq!(indexer.step(&log, &mut index).unwrap(), Step::Indexed(Lsn(5)));
+        assert_eq!(
+            indexer.step(&log, &mut index).unwrap(),
+            Step::Indexed(Lsn(2))
+        );
+        assert_eq!(
+            indexer.step(&log, &mut index).unwrap(),
+            Step::Indexed(Lsn(4))
+        );
+        assert_eq!(
+            indexer.step(&log, &mut index).unwrap(),
+            Step::Indexed(Lsn(5))
+        );
     }
 
     #[test]
