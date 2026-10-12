@@ -1,13 +1,12 @@
 use std::ops::Range;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use taipe_core::log::{
     Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
 };
 
 use crate::error::Result;
-use crate::log::BUSY_TIMEOUT;
 use crate::read::Reads;
 use crate::schema;
 
@@ -30,12 +29,7 @@ impl SqliteReader {
     }
 
     fn open_read_only(path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        schema::check(&conn)?;
+        let conn = schema::LOG.open_read_only(path)?;
         let reads = Reads::new(&conn)?;
         Ok(Self { conn, reads })
     }

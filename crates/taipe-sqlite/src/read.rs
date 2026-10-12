@@ -43,6 +43,10 @@ impl Reads {
         })
     }
 
+    pub fn seed(&self) -> Digest {
+        self.seed
+    }
+
     pub fn read(&self, conn: &Connection, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>> {
         let Ok(from) = i64::try_from(from.0) else {
             return Ok(Vec::new());

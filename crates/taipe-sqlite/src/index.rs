@@ -5,23 +5,22 @@ use std::path::Path;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params};
 use taipe_core::index::{
-    Batch, Checkpoint as IndexCheckpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind,
-    SessionId, Timestamp,
+    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind, SessionId,
+    Timestamp,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 
-use crate::checkpoint::{self, Checkpoint, CheckpointMode};
-use crate::error::{Error, Result};
-use crate::log::BUSY_TIMEOUT;
-use crate::schema;
-
-const VERSION: u32 = 1;
+use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
+use crate::error::Result;
+use crate::schema::Schema;
 
 // Also spelled out in `docs_calls` and the query that uses it: SQLite uses a
 // partial index only for queries that repeat its WHERE term.
 const TOOL_CALL: i64 = 2;
 
-const SCHEMA: &str = "
+const SCHEMA: Schema = Schema::new(
+    1,
+    "
 CREATE TABLE header (
     seed BLOB NOT NULL CHECK (length(seed) = 32),
     parsers INTEGER NOT NULL
@@ -58,7 +57,8 @@ CREATE VIRTUAL TABLE docs_fts USING fts5 (
     contentless_delete = 1,
     tokenize = 'trigram'
 );
-";
+",
+);
 
 /// [`IndexWrite`] and [`IndexRead`] over one topic's index database, kept
 /// apart from the topic's log database.
@@ -74,23 +74,18 @@ impl SqliteIndex {
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has another schema version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self::init(schema::open_wal(path.as_ref())?)?)
+        Ok(Self {
+            conn: SCHEMA.open(path.as_ref())?,
+        })
     }
 
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Ok(Self::init(
-            Connection::open_in_memory().map_err(Error::from)?,
-        )?)
-    }
-
-    fn init(mut conn: Connection) -> Result<Self> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        schema::create(&mut conn, VERSION, SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: SCHEMA.open_in_memory()?,
+        })
     }
 
     /// Copies committed pages from the WAL back into the database, returning
@@ -99,7 +94,7 @@ impl SqliteIndex {
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
-    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<Checkpoint>, StorageError> {
+    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
         Ok(checkpoint::checkpoint(&self.conn, mode)?)
     }
 
@@ -198,11 +193,11 @@ impl IndexRead for SqliteIndex {
         Ok(self.stored_header()?)
     }
 
-    fn position(&self) -> Result<IndexCheckpoint, StorageError> {
+    fn position(&self) -> Result<Checkpoint, StorageError> {
         Ok(checkpoint_at_or_before(&self.conn, Lsn::MAX)?)
     }
 
-    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<IndexCheckpoint, StorageError> {
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
         Ok(checkpoint_at_or_before(&self.conn, lsn)?)
     }
 
@@ -240,19 +235,19 @@ fn bound(lsn: Lsn) -> i64 {
     i64::try_from(lsn.0).unwrap_or(i64::MAX)
 }
 
-fn checkpoint_at_or_before(conn: &Connection, lsn: Lsn) -> Result<IndexCheckpoint> {
+fn checkpoint_at_or_before(conn: &Connection, lsn: Lsn) -> Result<Checkpoint> {
     let found = conn
         .prepare_cached(
             "SELECT lsn, topic_chain FROM checkpoints WHERE lsn <= ?1 ORDER BY lsn DESC LIMIT 1",
         )?
         .query_row([bound(lsn)], |row| {
-            Ok(IndexCheckpoint {
+            Ok(Checkpoint {
                 lsn: Lsn(row.get(0)?),
                 topic_chain: Digest::from_bytes(row.get(1)?),
             })
         })
         .optional()?;
-    Ok(found.unwrap_or(IndexCheckpoint {
+    Ok(found.unwrap_or(Checkpoint {
         lsn: Lsn(0),
         topic_chain: Digest::EMPTY_CHAIN,
     }))
@@ -385,8 +380,8 @@ mod tests {
 
     use bytes::Bytes;
     use taipe_core::index::{
-        Batch, Checkpoint as IndexCheckpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite,
-        Indexer, Kind, Parser, Parsers, Recovery, Step,
+        Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Indexer, Kind,
+        Parser, Parsers, Recovery, Step,
     };
     use taipe_core::log::{
         Append, Appended, Digest, Entry, Harness, IdentityId, Line, LogWrite, Lsn, ReadLimit,
@@ -430,7 +425,7 @@ mod tests {
         index
             .apply(Batch {
                 docs,
-                upto: IndexCheckpoint {
+                upto: Checkpoint {
                     lsn: Lsn(upto),
                     topic_chain: Digest::of(&upto.to_le_bytes()),
                 },

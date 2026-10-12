@@ -12,7 +12,7 @@ pub enum CheckpointMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Checkpoint {
+pub struct WalCheckpoint {
     /// False if a `Truncate` gave up waiting for readers.
     pub completed: bool,
     pub wal_frames: u64,
@@ -20,7 +20,7 @@ pub struct Checkpoint {
 }
 
 /// Runs a checkpoint, returning `None` if the database is not in WAL mode.
-pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<Checkpoint>> {
+pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<WalCheckpoint>> {
     let sql = match mode {
         CheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
         CheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
@@ -32,7 +32,7 @@ pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<Chec
     else {
         return Ok(None);
     };
-    Ok(Some(Checkpoint {
+    Ok(Some(WalCheckpoint {
         completed: busy == 0,
         wal_frames,
         checkpointed,

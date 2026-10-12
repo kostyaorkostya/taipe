@@ -1,13 +1,95 @@
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use taipe_core::log::TopicId;
 
 use crate::error::{Error, Result};
 
-const VERSION: u32 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA: &str = "
+/// A database's tables, created at `version` and recognised by it through
+/// `user_version`.
+pub struct Schema {
+    version: u32,
+    sql: &'static str,
+}
+
+impl Schema {
+    pub const fn new(version: u32, sql: &'static str) -> Self {
+        Self { version, sql }
+    }
+
+    /// Opens the database at `path` in WAL mode, creating it and its tables
+    /// if needed.
+    pub fn open(&self, path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path)?;
+        let mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::JournalMode(mode));
+        }
+        self.prepare(conn)
+    }
+
+    pub fn open_in_memory(&self) -> Result<Connection> {
+        self.prepare(Connection::open_in_memory()?)
+    }
+
+    /// Opens an existing database at `path` read-only, refusing one that
+    /// lacks this schema.
+    pub fn open_read_only(&self, path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let found = user_version(&conn)?;
+        self.expect(found)?;
+        Ok(conn)
+    }
+
+    fn prepare(&self, mut conn: Connection) -> Result<Connection> {
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        self.create(&mut conn)?;
+        Ok(conn)
+    }
+
+    /// Creates the tables in an empty database, and accepts one that already
+    /// has them at this version.
+    fn create(&self, conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found = user_version(&tx)?;
+        if found == 0 {
+            tx.execute_batch(self.sql)?;
+            tx.pragma_update(None, "user_version", self.version)?;
+        } else {
+            self.expect(found)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    fn expect(&self, found: u32) -> Result<()> {
+        if found == self.version {
+            Ok(())
+        } else {
+            Err(Error::Version {
+                found,
+                expected: self.version,
+            })
+        }
+    }
+}
+
+fn user_version(conn: &Connection) -> Result<u32> {
+    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+pub const LOG: Schema = Schema::new(
+    1,
+    "
 CREATE TABLE harnesses (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE
@@ -52,54 +134,9 @@ CREATE TABLE topic (
 ) STRICT;
 
 INSERT INTO topic (id) VALUES (randomblob(16));
-";
+",
+);
 
 pub fn topic_id(conn: &Connection) -> Result<TopicId> {
     Ok(conn.query_row("SELECT id FROM topic", [], |row| row.get(0).map(TopicId))?)
-}
-
-pub fn check(conn: &Connection) -> Result<()> {
-    check_version(conn, VERSION)
-}
-
-pub fn migrate(conn: &mut Connection) -> Result<()> {
-    create(conn, VERSION, SCHEMA)
-}
-
-/// Opens the database at `path` in WAL mode, creating it if needed.
-pub fn open_wal(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    let mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if mode.eq_ignore_ascii_case("wal") {
-        Ok(conn)
-    } else {
-        Err(Error::JournalMode(mode))
-    }
-}
-
-pub fn check_version(conn: &Connection, expected: u32) -> Result<()> {
-    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found == expected {
-        Ok(())
-    } else {
-        Err(Error::Version { found, expected })
-    }
-}
-
-/// Creates `schema` at `version` in an empty database, and accepts one that
-/// already has it.
-pub fn create(conn: &mut Connection, version: u32, schema: &str) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found == 0 {
-        tx.execute_batch(schema)?;
-        tx.pragma_update(None, "user_version", version)?;
-    } else if found != version {
-        return Err(Error::Version {
-            found,
-            expected: version,
-        });
-    }
-    Ok(tx.commit()?)
 }

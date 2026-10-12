@@ -1,22 +1,19 @@
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params};
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, ReadLimit,
-    Report, Scrub, StorageError, StreamId, TopicId,
+    Report, Scrub, StorageError, StreamId,
 };
 
-use crate::checkpoint::{self, Checkpoint, CheckpointMode};
+use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::codec::Encoder;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::read::Reads;
 use crate::schema;
-
-pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
@@ -33,23 +30,17 @@ impl SqliteLog {
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has a newer schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self::init(schema::open_wal(path.as_ref())?)?)
+        Ok(Self::new(schema::LOG.open(path.as_ref())?)?)
     }
 
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Ok(Self::init(
-            Connection::open_in_memory().map_err(Error::from)?,
-        )?)
+        Ok(Self::new(schema::LOG.open_in_memory()?)?)
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        schema::migrate(&mut conn)?;
+    fn new(conn: Connection) -> Result<Self> {
         let reads = Reads::new(&conn)?;
         Ok(Self {
             conn,
@@ -67,7 +58,7 @@ impl SqliteLog {
     /// # Errors
     ///
     /// Returns [`StorageError`] if SQLite fails.
-    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<Checkpoint>, StorageError> {
+    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
         Ok(checkpoint::checkpoint(&self.conn, mode)?)
     }
 
@@ -82,7 +73,8 @@ impl SqliteLog {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let appended = decide_and_store(&tx, &mut self.encoder, stream, verified)?;
+        let appended =
+            decide_and_store(&tx, &mut self.encoder, self.reads.seed(), stream, verified)?;
         tx.commit()?;
         Ok(appended)
     }
@@ -129,6 +121,7 @@ impl LogRead for SqliteLog {
 fn decide_and_store(
     conn: &Connection,
     encoder: &mut Encoder,
+    seed: Digest,
     stream: &StreamId,
     verified: &Verified,
 ) -> Result<Appended> {
@@ -148,7 +141,7 @@ fn decide_and_store(
                 Some(id) => id,
                 None => insert_stream(conn, stream)?,
             };
-            Appended::Committed(store(conn, encoder, id, stream, base, verified)?)
+            Appended::Committed(store(conn, encoder, seed, id, stream, base, verified)?)
         }
         Verdict::Duplicate(head) => Appended::Duplicate(head),
         Verdict::Conflict(head) => Appended::Conflict(head),
@@ -158,13 +151,14 @@ fn decide_and_store(
 fn store(
     conn: &Connection,
     encoder: &mut Encoder,
+    seed: Digest,
     stream_row: i64,
     stream: &StreamId,
     base: Head,
     verified: &Verified,
 ) -> Result<Head> {
     let harness = harness_id(conn, &verified.append().harness)?;
-    let (last, topic_chain) = last_entry(conn)?;
+    let (last, topic_chain) = last_entry(conn, seed)?;
     let end = verified.end(base);
     conn.prepare_cached(
         "INSERT INTO heads (stream, generation, end, seq, chain)
@@ -209,23 +203,17 @@ fn store(
     Ok(end)
 }
 
-/// Returns the last LSN and its topic chain, or `0` and the topic's seed when
-/// there are no entries. Read inside the append's write transaction rather
-/// than cached, so a rolled-back append leaves nothing ahead of the database.
-fn last_entry(conn: &Connection) -> rusqlite::Result<(Lsn, Digest)> {
-    let last = conn
+/// Returns the last LSN and its topic chain, or `0` and `seed` when there are
+/// no entries. Read inside the append's write transaction rather than cached,
+/// so a rolled-back append leaves nothing ahead of the database.
+fn last_entry(conn: &Connection, seed: Digest) -> rusqlite::Result<(Lsn, Digest)> {
+    Ok(conn
         .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
         .query_row([], |row| {
             Ok((Lsn(row.get(0)?), Digest::from_bytes(row.get(1)?)))
         })
-        .optional()?;
-    if let Some(last) = last {
-        return Ok(last);
-    }
-    let id = conn
-        .prepare_cached("SELECT id FROM topic")?
-        .query_row([], |row| row.get(0))?;
-    Ok((Lsn(0), TopicId(id).seed()))
+        .optional()?
+        .unwrap_or((Lsn(0), seed)))
 }
 
 fn stream_id(conn: &Connection, stream: &StreamId) -> rusqlite::Result<Option<i64>> {

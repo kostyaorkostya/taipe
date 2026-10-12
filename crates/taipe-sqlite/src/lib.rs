@@ -7,7 +7,7 @@ mod read;
 mod reader;
 mod schema;
 
-pub use checkpoint::{Checkpoint, CheckpointMode};
+pub use checkpoint::{CheckpointMode, WalCheckpoint};
 pub use index::SqliteIndex;
 pub use log::SqliteLog;
 pub use reader::SqliteReader;
