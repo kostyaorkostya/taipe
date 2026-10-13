@@ -31,6 +31,7 @@ pub struct Leaf<'a> {
     pub len: u64,
     pub digest: Digest,
     pub stored_digest: Digest,
+    pub redacted: bool,
 }
 
 impl Leaf<'_> {
@@ -52,6 +53,7 @@ impl Leaf<'_> {
         hasher.update(&self.len.to_le_bytes());
         hasher.update(self.digest.as_bytes());
         hasher.update(self.stored_digest.as_bytes());
+        hasher.update(&[u8::from(self.redacted)]);
         hasher.finalize().into()
     }
 }
@@ -68,6 +70,7 @@ impl Entry {
             len: self.len,
             digest: self.digest,
             stored_digest: self.stored_digest,
+            redacted: self.redacted,
         }
     }
 }
@@ -79,11 +82,11 @@ mod tests {
 
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/design.md, not with this code.
-    const STUB_LEAF: &str = "04d5c31060984e1d341153231ce1bf5258a32df289fc2517142e6ff0d5179515";
-    const NEXT_LEAF: &str = "f76bf1890c3b8d021b741398590b77778861c43c5a5b4cc0fba20a2402b1fc73";
+    const STUB_LEAF: &str = "6d7d0d2901976d117285f5eafd07ee8211d43d84616928fc8a2adeae21554f15";
+    const NEXT_LEAF: &str = "9b42348ce4731e523baa7ddabd817ccc3eb0b880b330cfafc8e0980284aa33b4";
     const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";
-    const CHAIN_1: &str = "a8d50545afa6d7f26d8af616014c146485d1f523befd941a314170d842b290ed";
-    const CHAIN_2: &str = "328b300c6fe04855348f0f691fa57a6b2dc3b931db2932844301002618383417";
+    const CHAIN_1: &str = "f3256eae6503e4fecff7423d89472543780bff7729f381e010530ddc5ddbdbad";
+    const CHAIN_2: &str = "e434a5a2ededae7b514797d64903e3c1ae82bc38b11b6014fb05a08c05a34e10";
     const GENERATION: &str = "a778de18eeb32aa405586a115f5372d0d683df1e71845120767bdcc97de8d7d7";
 
     #[test]
@@ -101,6 +104,7 @@ mod tests {
             len: line.len() as u64,
             digest: Digest::of(line),
             stored_digest: Digest::of(&line[..8]),
+            redacted: true,
         }
         .digest();
         let whole = Leaf {
@@ -112,6 +116,7 @@ mod tests {
             len: next.len() as u64,
             digest: Digest::of(next),
             stored_digest: Digest::of(next),
+            redacted: false,
         }
         .digest();
 

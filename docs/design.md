@@ -85,7 +85,8 @@ must pass the same tests.
   with the context
   `taipe topic chain leaf v1`, over identity (u64), path (u64 length, then
   bytes), harness (u64 length, then UTF-8), generation (u32), seq, offset
-  and len (u64 each), all little-endian, then `digest` and `stored_digest`.
+  and len (u64 each), all little-endian, then `digest`, `stored_digest`
+  and `redacted` (one byte, 0 or 1).
   It commits to everything a parser can observe, since two streams often
   hold byte-identical lines; the LSN is left out because position gives it.
   One comparison at LSN k says whether the log still holds what a consumer
@@ -110,7 +111,7 @@ must pass the same tests.
 ```rust
 pub trait LogWrite {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
-    fn append(&mut self, stream: &StreamId, append: Append)
+    fn append(&mut self, stream: &StreamId, append: Append, redact: &dyn Redact)
         -> Result<Appended, AppendError>;
 }
 
@@ -180,18 +181,24 @@ pub enum Kept {
 - The server redacts secrets before it stores a line: each match of a
   short list of token formats with distinctive prefixes (AWS `AKIA…`,
   GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe keys,
-  private key blocks, in the manner of gitleaks' rules) is replaced by a
-  placeholder naming the rule. Tokens and placeholders use characters JSON
-  never escapes, so a redacted line still parses. A redacted entry is kept
+  private key blocks, in the manner of gitleaks' rules) is replaced by
+  `[taipe:redacted]`. The placeholder does not name the rule, so stored
+  entries reveal nothing of the configuration and rules can change freely.
+  Tokens and the placeholder use characters JSON never escapes, so a
+  redacted line still parses. A redacted entry is kept
   the way a stub is: `digest` and `len` stay those of the line the
   collector sent, so offsets, chains, resume and duplicate detection are
   unaffected, and `redacted` marks it. Redaction is final, which is why
   only formats that rarely match anything else qualify; rules that guess
   by entropy would hit the commit hashes, digests and ids logs are full of.
   The rules live in the ingest server, which is trusted and easy to
-  redeploy, and a new rule applies to lines appended after it; already
-  stored entries are never rewritten, since that would change their
-  `stored_digest` and every topic chain from there on.
+  redeploy. The writer holds one set and passes it to every `append` as a
+  `Redact`; the log applies it after the chain is checked over the lines
+  as sent and before anything is stored, so no path stores a line
+  unredacted, and one compiled set serves every topic. A stub's prefix and
+  suffix are redacted on their own. A new rule applies to lines appended
+  after it; already stored entries are never rewritten, since that would
+  change their `stored_digest` and every topic chain from there on.
 - `digest` is what the chain links: for a stub or a redacted entry, the
   collector's claim about the whole line it read. `stored_digest` is the
   server's own digest of what it kept; a stub's covers the prefix's length
@@ -703,9 +710,13 @@ which Supervision handles.
   (identity, path), harness names, a head per generation (end offset, seq,
   chain) and entries
   (LSN, stream, harness, generation, seq, offset, digest, compressed bytes,
-  topic chain). The writer assigns LSNs itself, one past the last, and reads
-  the last topic chain inside the append's transaction rather than caching
-  it, so a rolled-back append leaves nothing ahead of the database.
+  topic chain). A stub's prefix and suffix are compressed as one blob with
+  the suffix's length beside it; a redacted entry stores the length of what
+  it kept, which bounds decompression, since a placeholder can be longer
+  than the secret it replaces. The writer assigns LSNs itself, one past
+  the last, and reads the last topic chain inside the append's transaction
+  rather than caching it, so a rolled-back append leaves nothing ahead of
+  the database.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, docs (one per content
   block, with its key, kind, tool, call, session, agent, timestamp and

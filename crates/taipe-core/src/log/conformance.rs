@@ -11,7 +11,7 @@ use bytes::Bytes;
 
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Kept, Line,
-    LogRead, LogWrite, Lsn, ReadLimit, Report, Scrub, StreamId,
+    LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub, StreamId, Unredacted,
 };
 
 #[macro_export]
@@ -47,6 +47,10 @@ macro_rules! log_conformance {
             stub_resent_whole_is_duplicate,
             invalid_stub_stores_nothing,
             scrub_finds_nothing_in_a_healthy_log,
+            redaction_keeps_what_the_collector_sent,
+            redacted_line_resent_is_duplicate,
+            stub_is_redacted_at_both_ends,
+            scrub_accepts_redacted_entries,
             topic_chain_starts_at_a_fixed_seed,
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
@@ -115,6 +119,7 @@ fn push_after(
         .append(
             stream,
             Append::continuing(head, Harness::from(harness), lines),
+            &Unredacted,
         )
         .expect("append")
     {
@@ -189,7 +194,7 @@ fn entries_of(log: &dyn Log, stream: &StreamId, generation: u32, seqs: Range<u64
 }
 
 fn apply(log: &mut dyn Log, stream: &StreamId, append: Append) -> Appended {
-    log.append(stream, append).expect("append")
+    log.append(stream, append, &RedactSecret).expect("append")
 }
 
 fn commit(log: &mut dyn Log, stream: &StreamId, append: Append) -> Head {
@@ -235,6 +240,7 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
                 len: line.len() as u64,
                 digest: Digest::of(line.as_bytes()),
                 kept: Kept::Whole(Bytes::copy_from_slice(line.as_bytes())),
+                redacted: false,
                 stored_digest: Digest::of(line.as_bytes()),
                 topic_chain: entry.topic_chain,
             }
@@ -382,7 +388,7 @@ pub fn corrupt_append_stores_nothing(log: &mut dyn Log) {
     let mut corrupt = after(head, B);
     let claimed = Digest::of(b"not the chain");
     corrupt.after = claimed;
-    match log.append(&s, corrupt) {
+    match log.append(&s, corrupt, &RedactSecret) {
         Err(AppendError::Corrupt(error)) => assert_eq!(
             error,
             Corrupt {
@@ -592,7 +598,7 @@ pub fn invalid_stub_stores_nothing(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let invalid = append_lines(head, vec![stub(LONG, LONG.len() - 3, 3)]);
-    match log.append(&s, invalid) {
+    match log.append(&s, invalid, &RedactSecret) {
         Err(AppendError::InvalidStub { kept, len }) => {
             assert_eq!((kept, len), (LONG.len() as u64, LONG.len() as u64));
         }
@@ -622,6 +628,119 @@ pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
             topic_problems: Vec::new(),
         }
     );
+}
+
+/// What [`RedactSecret`] redacts.
+pub const SECRET: &str = "s3cr3t";
+
+/// Redacts every occurrence of [`SECRET`], so the suite can check what
+/// redaction does to entries. Logs under test are built with it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RedactSecret;
+
+fn replace_secret(bytes: &Bytes) -> Option<Bytes> {
+    let secret = SECRET.as_bytes();
+    if !bytes.windows(secret.len()).any(|window| window == secret) {
+        return None;
+    }
+    let mut redacted = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.as_ref();
+    while let Some(&byte) = rest.first() {
+        if let Some(after) = rest.strip_prefix(secret) {
+            redacted.extend_from_slice(PLACEHOLDER);
+            rest = after;
+        } else {
+            redacted.push(byte);
+            rest = &rest[1..];
+        }
+    }
+    Some(Bytes::from(redacted))
+}
+
+impl Redact for RedactSecret {
+    fn redact(&self, kept: &Kept) -> Option<Kept> {
+        match kept {
+            Kept::Whole(bytes) => replace_secret(bytes).map(Kept::Whole),
+            Kept::Stub { prefix, suffix } => {
+                let (new_prefix, new_suffix) = (replace_secret(prefix), replace_secret(suffix));
+                (new_prefix.is_some() || new_suffix.is_some()).then(|| Kept::Stub {
+                    prefix: new_prefix.unwrap_or_else(|| prefix.clone()),
+                    suffix: new_suffix.unwrap_or_else(|| suffix.clone()),
+                })
+            }
+        }
+    }
+}
+
+const SECRET_LINE: &str = "token s3cr3t and s3cr3t\n";
+const REDACTED_LINE: &str = "token [taipe:redacted] and [taipe:redacted]\n";
+
+pub fn redaction_keeps_what_the_collector_sent(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let next = commit(log, &s, after(head, &[SECRET_LINE]));
+    assert_eq!(
+        next,
+        Head {
+            generation: 0,
+            end: head.end + len(&[SECRET_LINE]),
+            seq: head.seq + 1,
+            chain: chain(head.chain, &[SECRET_LINE]),
+        }
+    );
+
+    let entries = all(log);
+    let redacted = entries.last().expect("entries");
+    assert!(redacted.redacted);
+    assert_eq!(
+        redacted.kept,
+        Kept::Whole(Bytes::from_static(REDACTED_LINE.as_bytes()))
+    );
+    assert_eq!(redacted.len, SECRET_LINE.len() as u64);
+    assert_eq!(redacted.digest, Digest::of(SECRET_LINE.as_bytes()));
+    assert_eq!(redacted.stored_digest, redacted.kept.digest());
+    assert!(entries[..A.len()].iter().all(|entry| !entry.redacted));
+}
+
+pub fn redacted_line_resent_is_duplicate(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let next = commit(log, &s, after(head, &[SECRET_LINE]));
+    assert_eq!(
+        apply(log, &s, after(head, &[SECRET_LINE])),
+        Appended::Duplicate(next)
+    );
+    assert_eq!(all(log).len(), A.len() + 1);
+}
+
+pub fn stub_is_redacted_at_both_ends(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let line = "s3cr3t, then a long middle that is cut out, then s3cr3t\n";
+    let next = commit(log, &s, append_lines(head, vec![stub(line, 10, 10)]));
+    let entries = entries_of(log, &s, 0, head.seq..next.seq);
+    let redacted = &entries[0];
+    assert!(redacted.redacted && redacted.is_stub());
+    assert_eq!(
+        redacted.kept,
+        Kept::Stub {
+            prefix: Bytes::from_static(b"[taipe:redacted], th"),
+            suffix: Bytes::from_static(b"en [taipe:redacted]\n"),
+        }
+    );
+    assert_eq!(redacted.len, line.len() as u64);
+    assert_eq!(redacted.digest, Digest::of(line.as_bytes()));
+}
+
+pub fn scrub_accepts_redacted_entries(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let head = commit(log, &s, after(head, &[SECRET_LINE]));
+    let line = "s3cr3t, then a long middle that is cut out, then s3cr3t\n";
+    commit(log, &s, append_lines(head, vec![stub(line, 10, 10)]));
+    let report = log.scrub().expect("scrub");
+    assert_eq!(report.problems, Vec::new());
+    assert_eq!(report.topic_problems, Vec::new());
 }
 
 fn topic_chain_at(log: &dyn Log, lsn: Lsn) -> Option<Digest> {
@@ -683,12 +802,12 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
     let mut corrupt = after(head, B);
     corrupt.after = Digest::of(b"not the chain");
     assert!(matches!(
-        log.append(&s, corrupt),
+        log.append(&s, corrupt, &RedactSecret),
         Err(AppendError::Corrupt(_))
     ));
     let invalid = append_lines(head, vec![stub(LONG, LONG.len() - 3, 3)]);
     assert!(matches!(
-        log.append(&s, invalid),
+        log.append(&s, invalid, &RedactSecret),
         Err(AppendError::InvalidStub { .. })
     ));
 

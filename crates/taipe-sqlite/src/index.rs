@@ -636,7 +636,11 @@ mod tests {
         let path = dir.path().join("topic.index.sqlite");
         let mut index = SqliteIndex::open(&path).unwrap();
         index.reset(HEADER).unwrap();
-        apply(&mut index, 2, vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")]);
+        apply(
+            &mut index,
+            2,
+            vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")],
+        );
         let reader = SqliteIndexReader::open(&path).unwrap();
         let same = |reader: &SqliteIndexReader, index: &SqliteIndex| {
             assert_eq!(reader.header().unwrap(), index.header().unwrap());

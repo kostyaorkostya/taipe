@@ -1,6 +1,6 @@
 use super::{
-    Append, AppendError, Corrupt, Digest, Entry, Harness, Head, Kept, Leaf, Lsn, StorageError,
-    StreamId,
+    Append, AppendError, Corrupt, Digest, Entry, Harness, Head, Kept, Leaf, Lsn, Redact,
+    StorageError, StreamId,
 };
 
 /// Entries already stored in a stream's current generation.
@@ -37,29 +37,31 @@ struct VerifiedLine {
     len: u64,
     digest: Digest,
     kept: Kept,
+    redacted: bool,
 }
 
 impl VerifiedLine {
-    /// Returns [`Kept::digest`] of what is kept, reusing a whole line's
-    /// digest rather than hashing it again.
+    /// Returns [`Kept::digest`] of what is kept, reusing an unredacted whole
+    /// line's digest rather than hashing it again.
     fn stored_digest(&self) -> Digest {
         match self.kept {
-            Kept::Whole(_) => self.digest,
-            Kept::Stub { .. } => self.kept.digest(),
+            Kept::Whole(_) if !self.redacted => self.digest,
+            _ => self.kept.digest(),
         }
     }
 }
 
 impl Append {
-    /// Recomputes the chain over the lines. A stub's digest is taken as sent,
-    /// since the bytes it covers never reach the server.
+    /// Recomputes the chain over the lines as sent, then redacts what each
+    /// keeps. A stub's digest is taken as sent, since the bytes it covers
+    /// never reach the server.
     ///
     /// # Errors
     ///
     /// Returns [`AppendError::InvalidStub`] if a stub keeps no fewer bytes
     /// than its line, and [`AppendError::Corrupt`] if the lines do not chain
     /// from `before` to `after`.
-    pub fn verify(self) -> Result<Verified, AppendError> {
+    pub fn verify(self, redact: &dyn Redact) -> Result<Verified, AppendError> {
         let Append {
             harness,
             generation,
@@ -80,7 +82,12 @@ impl Append {
                         len,
                     });
                 }
-                Ok(VerifiedLine { len, digest, kept })
+                Ok(VerifiedLine {
+                    len,
+                    digest,
+                    kept,
+                    redacted: false,
+                })
             })
             .collect::<Result<Vec<_>, AppendError>>()?;
         let computed = before.link_lines(lines.iter().map(|line| line.digest));
@@ -90,6 +97,13 @@ impl Append {
                 computed,
             }
             .into());
+        }
+        let mut lines = lines;
+        for line in &mut lines {
+            if let Some(kept) = redact.redact(&line.kept) {
+                line.kept = kept;
+                line.redacted = true;
+            }
         }
         Ok(Verified {
             harness,
@@ -200,6 +214,7 @@ impl<'a> Iterator for Commit<'a> {
             len: line.len,
             digest: line.digest,
             stored_digest: line.stored_digest(),
+            redacted: line.redacted,
         };
         self.next += 1;
         self.lsn = self.lsn.next();
@@ -237,6 +252,7 @@ impl NewEntry<'_> {
             len: self.leaf.len,
             digest: self.leaf.digest,
             kept: self.kept.clone(),
+            redacted: self.leaf.redacted,
             stored_digest: self.leaf.stored_digest,
             topic_chain: self.topic_chain,
         }
@@ -246,7 +262,7 @@ impl NewEntry<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::Harness;
+    use crate::log::{Harness, Unredacted};
 
     struct EveryOffset;
 
@@ -278,7 +294,7 @@ mod tests {
         };
         assert_eq!(
             empty
-                .verify()
+                .verify(&Unredacted)
                 .unwrap()
                 .decide(Some(head), &EveryOffset)
                 .unwrap(),

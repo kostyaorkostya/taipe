@@ -3,8 +3,8 @@ use std::ops::Range;
 
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
-    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ReadLimit, Report,
-    Scrub, StorageError, StreamId, TopicId,
+    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ReadLimit, Redact,
+    Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
@@ -69,8 +69,13 @@ impl LogWrite for MemoryLog {
         Ok(self.current_head(stream))
     }
 
-    fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
-        let verified = append.verify()?;
+    fn append(
+        &mut self,
+        stream: &StreamId,
+        append: Append,
+        redact: &dyn Redact,
+    ) -> Result<Appended, AppendError> {
+        let verified = append.verify(redact)?;
         let stored = CurrentGeneration {
             entries: &self.entries,
             generation: self.generations(stream).last(),

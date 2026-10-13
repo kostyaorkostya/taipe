@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, Kept, LogRead, LogWrite, Lsn,
-    ReadLimit, Report, Scrub, StorageError, StreamId,
+    ReadLimit, Redact, Report, Scrub, StorageError, StreamId,
 };
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -74,8 +74,13 @@ impl LogWrite for SqliteLog {
         Ok(self.stored_head(stream)?)
     }
 
-    fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
-        let verified = append.verify()?;
+    fn append(
+        &mut self,
+        stream: &StreamId,
+        append: Append,
+        redact: &dyn Redact,
+    ) -> Result<Appended, AppendError> {
+        let verified = append.verify(redact)?;
         Ok(self.append_verified(stream, &verified)?)
     }
 }
@@ -215,9 +220,9 @@ impl<'c> Writer<'c> {
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
                  (lsn, stream, generation, seq, offset, harness, digest, codec, bytes,
-                  suffix_len, len, stored_digest, topic_chain)
+                  suffix_len, redacted_len, len, stored_digest, topic_chain)
              VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes,
-                     :suffix_len, :len, :stored_digest, :topic_chain)",
+                     :suffix_len, :redacted_len, :len, :stored_digest, :topic_chain)",
         )?;
         for entry in verified.commit(stream, base, last, topic_chain) {
             let (kept, suffix_len) = match &entry.kept {
@@ -241,6 +246,7 @@ impl<'c> Writer<'c> {
                 ":codec": codec,
                 ":bytes": stored.as_ref(),
                 ":suffix_len": suffix_len,
+                ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
                 ":len": leaf.len,
                 ":stored_digest": (leaf.stored_digest != leaf.digest)
                     .then_some(leaf.stored_digest.as_bytes()),

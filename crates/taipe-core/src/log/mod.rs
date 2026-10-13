@@ -2,6 +2,7 @@ mod chain;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod memory;
+mod redact;
 mod rules;
 mod scrub;
 mod topic;
@@ -14,6 +15,7 @@ use bytes::Bytes;
 
 pub use chain::Digest;
 pub use memory::MemoryLog;
+pub use redact::{PLACEHOLDER, Redact, Unredacted};
 pub use scrub::{Problem, ProblemKind, Report, Scrub, TopicProblem};
 pub use topic::{Leaf, TopicId};
 
@@ -28,7 +30,8 @@ pub trait LogWrite {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current
-    /// generation or starts the next one.
+    /// generation or starts the next one. Each line is redacted with
+    /// `redact` before it is stored.
     ///
     /// # Errors
     ///
@@ -37,7 +40,12 @@ pub trait LogWrite {
     /// [`AppendError::InvalidStub`] if a stub keeps no fewer bytes than its
     /// line, and [`AppendError::Storage`] if the store fails. In every case
     /// nothing is stored.
-    fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError>;
+    fn append(
+        &mut self,
+        stream: &StreamId,
+        append: Append,
+        redact: &dyn Redact,
+    ) -> Result<Appended, AppendError>;
 }
 
 pub trait LogRead {
@@ -314,6 +322,9 @@ pub struct Entry {
     /// collector's claim.
     pub digest: Digest,
     pub kept: Kept,
+    /// Whether secrets were replaced in `kept`. `digest` and `len` stay those
+    /// of the line the collector sent.
+    pub redacted: bool,
     /// [`Kept::digest`] of `kept`, computed by the server.
     pub stored_digest: Digest,
     /// The topic chain up to and including this entry: every entry's

@@ -61,7 +61,7 @@ mod tests {
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
         Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ProblemKind,
-        ReadLimit, Report, Scrub, StorageError, StreamId, TopicProblem,
+        ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicProblem,
     };
     use tempfile::TempDir;
 
@@ -81,8 +81,13 @@ mod tests {
             self.writer.head(stream)
         }
 
-        fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError> {
-            self.writer.append(stream, append)
+        fn append(
+            &mut self,
+            stream: &StreamId,
+            append: Append,
+            redact: &dyn Redact,
+        ) -> Result<Appended, AppendError> {
+            self.writer.append(stream, append, redact)
         }
     }
 

@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, MemoryIndex,
 };
+use taipe_core::log::conformance::RedactSecret;
 use taipe_core::log::{
     Append, AppendError, Digest, Entry, Harness, Head, IdentityId, Kept, Line, LogRead, LogWrite,
     Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
@@ -350,8 +351,13 @@ proptest! {
         let mut sqlite = SqliteLog::open_in_memory().unwrap();
         for op in &ops {
             let (stream, append) = resolve(&memory, op);
-            let expected = outcome(memory.append(&stream, append.clone()));
-            prop_assert_eq!(expected, outcome(sqlite.append(&stream, append)), "{:?}", op);
+            let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret));
+            prop_assert_eq!(
+                expected,
+                outcome(sqlite.append(&stream, append, &RedactSecret)),
+                "{:?}",
+                op
+            );
         }
 
         prop_assert_eq!(unchained(&memory), unchained(&sqlite));

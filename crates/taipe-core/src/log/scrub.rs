@@ -105,6 +105,7 @@ impl GenerationCheck {
             self.problem(ProblemKind::StoredDigest { seq });
         }
         match &entry.kept {
+            _ if entry.redacted => {}
             Kept::Whole(bytes) if bytes.len() as u64 != entry.len => {
                 self.problem(ProblemKind::Length { seq });
             }
@@ -256,6 +257,7 @@ mod tests {
                     len: bytes.len() as u64,
                     digest,
                     kept: Kept::Whole(bytes),
+                    redacted: false,
                     stored_digest: digest,
                     topic_chain: Digest::EMPTY_CHAIN,
                 };

@@ -18,7 +18,7 @@ use crate::sql::{RowExt, bound, path_bytes};
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.bytes, e.suffix_len, e.len,
+         e.digest, e.codec, e.bytes, e.suffix_len, e.redacted_len, e.len,
          coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain"
     };
 }
@@ -223,7 +223,7 @@ impl LogDb {
             let mut statement = self.conn.prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset, e.len,
                         e.digest, coalesce(e.stored_digest, e.digest) AS stored_digest,
-                        e.topic_chain
+                        e.redacted_len IS NOT NULL AS redacted, e.topic_chain
                  FROM entries e
                  JOIN streams s ON s.id = e.stream
                  LEFT JOIN harnesses h ON h.id = e.harness
@@ -247,6 +247,7 @@ impl LogDb {
                     len: row.get("len")?,
                     digest: row.digest("digest")?,
                     stored_digest: row.digest("stored_digest")?,
+                    redacted: row.get("redacted")?,
                 };
                 check.entry(Lsn(lsn), leaf.digest(), row.digest("topic_chain")?);
                 after = lsn;
@@ -287,11 +288,12 @@ impl Scrub for LogDb {
 fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
     let bytes_column = row.as_ref().column_index("bytes")?;
     let len = row.get("len")?;
+    let redacted_len: Option<u64> = row.get("redacted_len")?;
     let bytes = decoder
         .decode(
             row.get("codec")?,
             row.get_ref(bytes_column)?.as_blob()?,
-            len,
+            redacted_len.unwrap_or(len),
         )
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
@@ -322,6 +324,7 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         len,
         digest: row.digest("digest")?,
         kept,
+        redacted: redacted_len.is_some(),
         stored_digest: row.digest("stored_digest")?,
         topic_chain: row.digest("topic_chain")?,
     })
