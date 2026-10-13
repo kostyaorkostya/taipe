@@ -34,7 +34,7 @@ pub trait LogWrite {
     ///
     /// Returns [`AppendError::Corrupt`] if the chain over `append.lines`
     /// starting from `append.before` is not `append.after`,
-    /// [`AppendError::InvalidStub`] if a stub's prefix is not shorter than its
+    /// [`AppendError::InvalidStub`] if a stub keeps no fewer bytes than its
     /// line, and [`AppendError::Storage`] if the store fails. In every case
     /// nothing is stored.
     fn append(&mut self, stream: &StreamId, append: Append) -> Result<Appended, AppendError>;
@@ -112,7 +112,7 @@ impl ReadLimit {
             let Some(entry) = entries.next().transpose()? else {
                 break;
             };
-            bytes = bytes.saturating_add(entry.bytes.len() as u64);
+            bytes = bytes.saturating_add(entry.kept.len());
             taken.push(entry);
         }
         Ok(taken)
@@ -205,13 +205,59 @@ impl Append {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Line {
     Whole(Bytes),
-    /// First bytes of a line too long to store, with the whole line's length
-    /// and digest, so offsets and the chain still cover all of it.
+    /// First and last bytes of a line too long to store, with the whole
+    /// line's length and digest, so offsets and the chain still cover all of
+    /// it.
     Stub {
         prefix: Bytes,
+        suffix: Bytes,
         len: u64,
         digest: Digest,
     },
+}
+
+/// What the log keeps of a line: all of it, or a stub's first and last bytes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Kept {
+    Whole(Bytes),
+    Stub { prefix: Bytes, suffix: Bytes },
+}
+
+impl Kept {
+    /// Returns the number of bytes kept.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Whole(bytes) => bytes.len() as u64,
+            Self::Stub { prefix, suffix } => (prefix.len() + suffix.len()) as u64,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn is_stub(&self) -> bool {
+        matches!(self, Self::Stub { .. })
+    }
+
+    /// Returns the server's digest of the kept bytes. A stub's covers where its
+    /// prefix ends, so moving bytes between prefix and suffix changes it.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        match self {
+            Self::Whole(bytes) => Digest::of(bytes),
+            Self::Stub { prefix, suffix } => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&(prefix.len() as u64).to_le_bytes());
+                hasher.update(prefix);
+                hasher.update(suffix);
+                hasher.finalize().into()
+            }
+        }
+    }
 }
 
 impl Line {
@@ -238,22 +284,12 @@ impl Line {
         }
     }
 
-    /// Returns the bytes to store: the whole line, or a stub's prefix.
+    /// Returns what the log keeps of the line, moving its bytes.
     #[must_use]
-    pub fn stored(&self) -> &Bytes {
+    pub fn into_kept(self) -> Kept {
         match self {
-            Self::Whole(bytes) | Self::Stub { prefix: bytes, .. } => bytes,
-        }
-    }
-
-    /// Returns the digest of [`Line::stored`], given the line's
-    /// [`Line::digest`], so a whole line is hashed once. A stub's prefix is
-    /// hashed here rather than trusted.
-    #[must_use]
-    pub fn stored_digest(&self, digest: Digest) -> Digest {
-        match self {
-            Self::Whole(_) => digest,
-            Self::Stub { prefix, .. } => Digest::of(prefix),
+            Self::Whole(bytes) => Kept::Whole(bytes),
+            Self::Stub { prefix, suffix, .. } => Kept::Stub { prefix, suffix },
         }
     }
 }
@@ -277,9 +313,8 @@ pub struct Entry {
     /// Digest of the whole line, which the chain links. For a stub it is the
     /// collector's claim.
     pub digest: Digest,
-    /// The whole line, or only its first bytes if it was stored as a stub.
-    pub bytes: Bytes,
-    /// Digest of `bytes`, computed by the server.
+    pub kept: Kept,
+    /// [`Kept::digest`] of `kept`, computed by the server.
     pub stored_digest: Digest,
     /// The topic chain up to and including this entry: every entry's
     /// [`Leaf`] linked in LSN order from the empty chain.
@@ -289,7 +324,7 @@ pub struct Entry {
 impl Entry {
     #[must_use]
     pub fn is_stub(&self) -> bool {
-        (self.bytes.len() as u64) < self.len
+        self.kept.is_stub()
     }
 }
 
@@ -314,8 +349,8 @@ impl StorageError {
 pub enum AppendError {
     #[error(transparent)]
     Corrupt(#[from] Corrupt),
-    #[error("stub prefix of {prefix} bytes is not shorter than its line of {len}")]
-    InvalidStub { prefix: u64, len: u64 },
+    #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
+    InvalidStub { kept: u64, len: u64 },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

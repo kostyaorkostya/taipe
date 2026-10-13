@@ -152,7 +152,10 @@ mod tests {
 
     impl Parser for Words {
         fn parse(&self, entry: &Entry) -> Vec<Doc> {
-            let line = std::str::from_utf8(&entry.bytes).unwrap().trim_end();
+            let crate::log::Kept::Whole(bytes) = &entry.kept else {
+                panic!("test lines are whole");
+            };
+            let line = std::str::from_utf8(bytes).unwrap().trim_end();
             let [key, kind, call, tool, text] = line.splitn(5, ' ').collect::<Vec<_>>()[..] else {
                 panic!("malformed test line {line:?}");
             };

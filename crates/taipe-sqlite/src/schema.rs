@@ -150,6 +150,7 @@ CREATE TABLE entries (
     topic_chain BLOB NOT NULL,
     codec INTEGER NOT NULL,
     bytes BLOB NOT NULL,
+    suffix_len INTEGER,
     FOREIGN KEY (stream, generation) REFERENCES heads (stream, generation),
     UNIQUE (stream, generation, seq),
     UNIQUE (stream, generation, offset)

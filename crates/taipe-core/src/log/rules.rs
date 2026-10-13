@@ -1,7 +1,6 @@
-use bytes::Bytes;
-
 use super::{
-    Append, AppendError, Corrupt, Digest, Entry, Head, Leaf, Line, Lsn, StorageError, StreamId,
+    Append, AppendError, Corrupt, Digest, Entry, Harness, Head, Kept, Leaf, Lsn, StorageError,
+    StreamId,
 };
 
 /// Entries already stored in a stream's current generation.
@@ -21,12 +20,34 @@ pub enum Verdict {
     Conflict(Head),
 }
 
-/// An [`Append`] whose lines chain from `before` to `after`, with the digest
-/// the generation chain links for each line.
+/// An [`Append`] whose lines chain from `before` to `after`. Each line is
+/// kept with its length and the digest the generation chain links, its bytes
+/// moved rather than copied.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Verified {
-    append: Append,
-    digests: Vec<Digest>,
+    harness: Harness,
+    generation: u32,
+    start: u64,
+    before: Digest,
+    lines: Vec<VerifiedLine>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct VerifiedLine {
+    len: u64,
+    digest: Digest,
+    kept: Kept,
+}
+
+impl VerifiedLine {
+    /// Returns [`Kept::digest`] of what is kept, reusing a whole line's
+    /// digest rather than hashing it again.
+    fn stored_digest(&self) -> Digest {
+        match self.kept {
+            Kept::Whole(_) => self.digest,
+            Kept::Stub { .. } => self.kept.digest(),
+        }
+    }
 }
 
 impl Append {
@@ -35,43 +56,55 @@ impl Append {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendError::InvalidStub`] if a stub's prefix is not shorter
+    /// Returns [`AppendError::InvalidStub`] if a stub keeps no fewer bytes
     /// than its line, and [`AppendError::Corrupt`] if the lines do not chain
     /// from `before` to `after`.
     pub fn verify(self) -> Result<Verified, AppendError> {
-        let digests = self
-            .lines
-            .iter()
-            .map(|line| match line {
-                Line::Stub { prefix, len, .. } if prefix.len() as u64 >= *len => {
-                    Err(AppendError::InvalidStub {
-                        prefix: prefix.len() as u64,
-                        len: *len,
-                    })
+        let Append {
+            harness,
+            generation,
+            start,
+            before,
+            after,
+            lines,
+        } = self;
+        let lines = lines
+            .into_iter()
+            .map(|line| {
+                let len = line.len();
+                let digest = line.digest();
+                let kept = line.into_kept();
+                if kept.is_stub() && kept.len() >= len {
+                    return Err(AppendError::InvalidStub {
+                        kept: kept.len(),
+                        len,
+                    });
                 }
-                line => Ok(line.digest()),
+                Ok(VerifiedLine { len, digest, kept })
             })
-            .collect::<Result<Vec<Digest>, AppendError>>()?;
-        let computed = self.before.link_lines(digests.iter().copied());
-        if computed == self.after {
-            Ok(Verified {
-                append: self,
-                digests,
-            })
-        } else {
-            Err(Corrupt {
-                claimed: self.after,
+            .collect::<Result<Vec<_>, AppendError>>()?;
+        let computed = before.link_lines(lines.iter().map(|line| line.digest));
+        if computed != after {
+            return Err(Corrupt {
+                claimed: after,
                 computed,
             }
-            .into())
+            .into());
         }
+        Ok(Verified {
+            harness,
+            generation,
+            start,
+            before,
+            lines,
+        })
     }
 }
 
 impl Verified {
     #[must_use]
-    pub fn append(&self) -> &Append {
-        &self.append
+    pub fn harness(&self) -> &Harness {
+        &self.harness
     }
 
     /// Decides the append against the stream's current head.
@@ -83,27 +116,28 @@ impl Verified {
         head: Option<Head>,
         stored: &impl StoredDigests,
     ) -> Result<Verdict, StorageError> {
-        let append = &self.append;
         let current = head.unwrap_or(Head::empty(0));
-        let starts_generation = append.start == 0 && append.before == Digest::EMPTY_CHAIN;
+        let starts_generation = self.start == 0 && self.before == Digest::EMPTY_CHAIN;
 
-        if append.generation == current.generation {
-            if append.start == current.end && append.before == current.chain {
+        if self.generation == current.generation {
+            if self.start == current.end && self.before == current.chain {
                 return Ok(Verdict::Commit { base: current });
             }
-            let resent = !self.digests.is_empty()
+            let resent = !self.lines.is_empty()
                 && stored
-                    .digests_from(append.start, self.digests.len())?
-                    .is_some_and(|stored| stored == self.digests);
+                    .digests_from(self.start, self.lines.len())?
+                    .is_some_and(|stored| {
+                        stored.iter().eq(self.lines.iter().map(|line| &line.digest))
+                    });
             if resent {
                 return Ok(Verdict::Duplicate(current));
             }
         } else if head.is_some()
-            && current.generation.checked_add(1) == Some(append.generation)
+            && current.generation.checked_add(1) == Some(self.generation)
             && starts_generation
         {
             return Ok(Verdict::Commit {
-                base: Head::empty(append.generation),
+                base: Head::empty(self.generation),
             });
         }
         Ok(Verdict::Conflict(current))
@@ -113,8 +147,8 @@ impl Verified {
     #[must_use]
     pub fn end(&self, base: Head) -> Head {
         let mut head = base;
-        for (line, &digest) in self.append.lines.iter().zip(&self.digests) {
-            head.push(line.len(), digest);
+        for line in &self.lines {
+            head.push(line.len, line.digest);
         }
         head
     }
@@ -156,38 +190,37 @@ impl<'a> Iterator for Commit<'a> {
     type Item = NewEntry<'a>;
 
     fn next(&mut self) -> Option<NewEntry<'a>> {
-        let line = self.verified.append.lines.get(self.next)?;
-        let digest = self.verified.digests[self.next];
+        let line = self.verified.lines.get(self.next)?;
         let leaf = Leaf {
             stream: self.stream,
-            harness: &self.verified.append.harness,
+            harness: &self.verified.harness,
             generation: self.head.generation,
             seq: self.head.seq,
             offset: self.head.end,
-            len: line.len(),
-            digest,
-            stored_digest: line.stored_digest(digest),
+            len: line.len,
+            digest: line.digest,
+            stored_digest: line.stored_digest(),
         };
         self.next += 1;
         self.lsn = self.lsn.next();
         self.topic_chain = self.topic_chain.link_leaf(leaf.digest());
-        self.head.push(leaf.len, digest);
+        self.head.push(line.len, line.digest);
         Some(NewEntry {
             lsn: self.lsn,
             leaf,
-            bytes: line.stored(),
+            kept: &line.kept,
             topic_chain: self.topic_chain,
         })
     }
 }
 
 /// An entry about to be stored: everything an [`Entry`] holds, borrowed from
-/// the append.
+/// the verified append.
 #[derive(Clone, Copy, Debug)]
 pub struct NewEntry<'a> {
     pub lsn: Lsn,
     pub leaf: Leaf<'a>,
-    pub bytes: &'a Bytes,
+    pub kept: &'a Kept,
     pub topic_chain: Digest,
 }
 
@@ -203,7 +236,7 @@ impl NewEntry<'_> {
             offset: self.leaf.offset,
             len: self.leaf.len,
             digest: self.leaf.digest,
-            bytes: self.bytes.clone(),
+            kept: self.kept.clone(),
             stored_digest: self.leaf.stored_digest,
             topic_chain: self.topic_chain,
         }

@@ -10,7 +10,7 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Line,
+    Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Kept, Line,
     LogRead, LogWrite, Lsn, ReadLimit, Report, Scrub, StreamId,
 };
 
@@ -234,7 +234,7 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
                 offset,
                 len: line.len() as u64,
                 digest: Digest::of(line.as_bytes()),
-                bytes: Bytes::copy_from_slice(line.as_bytes()),
+                kept: Kept::Whole(Bytes::copy_from_slice(line.as_bytes())),
                 stored_digest: Digest::of(line.as_bytes()),
                 topic_chain: entry.topic_chain,
             }
@@ -490,8 +490,7 @@ pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {
     seed(log, &other, B);
     commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B));
 
-    let bytes =
-        |entries: Vec<Entry>| -> Vec<Bytes> { entries.into_iter().map(|e| e.bytes).collect() };
+    let bytes = |entries: Vec<Entry>| -> Vec<Bytes> { entries.iter().map(whole).collect() };
     assert_eq!(bytes(entries_of(log, &s, 0, 1..3)), bytes_of(&A[1..3]));
     assert_eq!(bytes(entries_of(log, &s, 0, 2..10)), bytes_of(&A[2..]));
     assert_eq!(bytes(entries_of(log, &s, 1, 0..1)), bytes_of(&B[..1]));
@@ -512,9 +511,33 @@ pub fn identities_never_share_a_stream(log: &mut dyn Log) {
 
 const LONG: &str = "{\"type\":\"user\",\"text\":\"too long to store whole\"}\n";
 
-fn stub(line: &str, prefix: usize) -> Line {
+/// Returns what a stub of `line` keeps: its first `prefix` and last `suffix`
+/// bytes.
+fn kept(line: &str, prefix: usize, suffix: usize) -> Kept {
+    let bytes = line.as_bytes();
+    Kept::Stub {
+        prefix: Bytes::copy_from_slice(&bytes[..prefix]),
+        suffix: Bytes::copy_from_slice(&bytes[bytes.len() - suffix..]),
+    }
+}
+
+/// Returns a whole entry's bytes.
+fn whole(entry: &Entry) -> Bytes {
+    match &entry.kept {
+        Kept::Whole(bytes) => bytes.clone(),
+        stub @ Kept::Stub { .. } => panic!("expected a whole line, got {stub:?}"),
+    }
+}
+
+/// Returns the stub of `line` keeping its first `prefix` and last `suffix`
+/// bytes.
+fn stub(line: &str, prefix: usize, suffix: usize) -> Line {
+    let Kept::Stub { prefix, suffix } = kept(line, prefix, suffix) else {
+        unreachable!()
+    };
     Line::Stub {
-        prefix: Bytes::copy_from_slice(&line.as_bytes()[..prefix]),
+        prefix,
+        suffix,
         len: line.len() as u64,
         digest: Digest::of(line.as_bytes()),
     }
@@ -530,7 +553,7 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
     let text = [B[0], LONG, B[1]];
     let lines = vec![
         Line::Whole(Bytes::from_static(B[0].as_bytes())),
-        stub(LONG, 8),
+        stub(LONG, 8, 6),
         Line::Whole(Bytes::from_static(B[1].as_bytes())),
     ];
     let next = commit(log, &s, append_lines(head, lines));
@@ -547,10 +570,10 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
     let entries = entries_of(log, &s, 0, head.seq..next.seq);
     let stubbed = &entries[1];
     assert!(stubbed.is_stub());
-    assert_eq!(stubbed.bytes, &LONG.as_bytes()[..8]);
+    assert_eq!(stubbed.kept, kept(LONG, 8, 6));
     assert_eq!(stubbed.len, LONG.len() as u64);
     assert_eq!(stubbed.digest, Digest::of(LONG.as_bytes()));
-    assert_eq!(stubbed.stored_digest, Digest::of(&LONG.as_bytes()[..8]));
+    assert_eq!(stubbed.stored_digest, kept(LONG, 8, 6).digest());
     assert_eq!(entries[0].stored_digest, entries[0].digest);
     assert_eq!(entries[2].offset, stubbed.offset + LONG.len() as u64);
     assert!(!entries[0].is_stub() && !entries[2].is_stub());
@@ -559,7 +582,7 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
 pub fn stub_resent_whole_is_duplicate(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    let next = commit(log, &s, append_lines(head, vec![stub(LONG, 8)]));
+    let next = commit(log, &s, append_lines(head, vec![stub(LONG, 8, 6)]));
     let whole = append_lines(head, lines(&[LONG]));
     assert_eq!(apply(log, &s, whole), Appended::Duplicate(next));
     assert!(all(log).last().expect("entries").is_stub());
@@ -568,10 +591,10 @@ pub fn stub_resent_whole_is_duplicate(log: &mut dyn Log) {
 pub fn invalid_stub_stores_nothing(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
-    let invalid = append_lines(head, vec![stub(LONG, LONG.len())]);
+    let invalid = append_lines(head, vec![stub(LONG, LONG.len() - 3, 3)]);
     match log.append(&s, invalid) {
-        Err(AppendError::InvalidStub { prefix, len }) => {
-            assert_eq!((prefix, len), (LONG.len() as u64, LONG.len() as u64));
+        Err(AppendError::InvalidStub { kept, len }) => {
+            assert_eq!((kept, len), (LONG.len() as u64, LONG.len() as u64));
         }
         other => panic!("expected InvalidStub, got {other:?}"),
     }
@@ -585,7 +608,7 @@ pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
     let a = stream(1, "a");
     let b = stream(1, "b");
     let head = seed(log, &a, A);
-    commit(log, &a, append_lines(head, vec![stub(LONG, 8)]));
+    commit(log, &a, append_lines(head, vec![stub(LONG, 8, 6)]));
     commit(log, &a, append(1, 0, Digest::EMPTY_CHAIN, B));
     seed(log, &b, B);
 
@@ -624,7 +647,7 @@ pub fn topic_chain_links_entries_in_lsn_order(log: &mut dyn Log) {
     let head_b = seed(log, &b, &B[..1]);
     let head_a = commit(log, &a, after(head_a, &A[1..]));
     commit(log, &b, after(head_b, &B[1..]));
-    commit(log, &a, append_lines(head_a, vec![stub(LONG, 8)]));
+    commit(log, &a, append_lines(head_a, vec![stub(LONG, 8, 6)]));
 
     let entries = all(log);
     let mut chain = topic_chain_at(log, Lsn(0)).expect("seed");
@@ -643,7 +666,7 @@ pub fn identical_lines_in_two_streams_chain_differently(log: &mut dyn Log) {
     seed(log, &a, &A[..1]);
     seed(log, &b, &A[..1]);
     let entries = all(log);
-    assert_eq!(entries[0].bytes, entries[1].bytes);
+    assert_eq!(entries[0].kept, entries[1].kept);
     assert_ne!(entries[0].leaf().digest(), entries[1].leaf().digest());
 }
 
@@ -663,7 +686,7 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
         log.append(&s, corrupt),
         Err(AppendError::Corrupt(_))
     ));
-    let invalid = append_lines(head, vec![stub(LONG, LONG.len())]);
+    let invalid = append_lines(head, vec![stub(LONG, LONG.len() - 3, 3)]);
     assert!(matches!(
         log.append(&s, invalid),
         Err(AppendError::InvalidStub { .. })

@@ -5,8 +5,8 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, Harness, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub, StorageError,
-    StreamId, TopicProblem,
+    Digest, Entry, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub,
+    StorageError, StreamId, TopicProblem,
 };
 
 use crate::codec::Decoder;
@@ -18,7 +18,7 @@ use crate::sql::{RowExt, bound, path_bytes};
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.bytes, e.len,
+         e.digest, e.codec, e.bytes, e.suffix_len, e.len,
          coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain"
     };
 }
@@ -296,6 +296,22 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
         })?;
+    let kept = match row.get::<_, Option<usize>>("suffix_len")? {
+        None => Kept::Whole(bytes),
+        Some(suffix_len) => {
+            let split = bytes.len().checked_sub(suffix_len).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    bytes_column,
+                    Type::Blob,
+                    format!("suffix of {suffix_len} bytes in a stub of {}", bytes.len()).into(),
+                )
+            })?;
+            Kept::Stub {
+                prefix: bytes.slice(..split),
+                suffix: bytes.slice(split..),
+            }
+        }
+    };
     Ok(Entry {
         lsn: Lsn(row.get("lsn")?),
         stream: row.stream()?,
@@ -305,7 +321,7 @@ fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         offset: row.get("offset")?,
         len,
         digest: row.digest("digest")?,
-        bytes,
+        kept,
         stored_digest: row.digest("stored_digest")?,
         topic_chain: row.digest("topic_chain")?,
     })

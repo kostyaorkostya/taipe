@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, LogRead, LogWrite, Lsn, ReadLimit,
-    Report, Scrub, StorageError, StreamId,
+    Append, AppendError, Appended, Digest, Entry, Harness, Head, Kept, LogRead, LogWrite, Lsn,
+    ReadLimit, Report, Scrub, StorageError, StreamId,
 };
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -193,7 +194,7 @@ impl<'c> Writer<'c> {
         base: Head,
         verified: &Verified,
     ) -> Result<Head> {
-        let harness = self.harness_row(&verified.append().harness)?;
+        let harness = self.harness_row(verified.harness())?;
         let (last, topic_chain) = self.last_entry()?;
         let end = verified.end(base);
         self.tx
@@ -213,13 +214,20 @@ impl<'c> Writer<'c> {
 
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
-                 (lsn, stream, generation, seq, offset, harness, digest, codec, bytes, len,
-                  stored_digest, topic_chain)
+                 (lsn, stream, generation, seq, offset, harness, digest, codec, bytes,
+                  suffix_len, len, stored_digest, topic_chain)
              VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes,
-                     :len, :stored_digest, :topic_chain)",
+                     :suffix_len, :len, :stored_digest, :topic_chain)",
         )?;
         for entry in verified.commit(stream, base, last, topic_chain) {
-            let (codec, stored) = encoder.encode(entry.bytes)?;
+            let (kept, suffix_len) = match &entry.kept {
+                Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None),
+                Kept::Stub { prefix, suffix } => (
+                    Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat()),
+                    Some(suffix.len() as u64),
+                ),
+            };
+            let (codec, stored) = encoder.encode(&kept)?;
             let leaf = entry.leaf;
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
@@ -232,6 +240,7 @@ impl<'c> Writer<'c> {
                 ":digest": leaf.digest.as_bytes(),
                 ":codec": codec,
                 ":bytes": stored.as_ref(),
+                ":suffix_len": suffix_len,
                 ":len": leaf.len,
                 ":stored_digest": (leaf.stored_digest != leaf.digest)
                     .then_some(leaf.stored_digest.as_bytes()),
@@ -325,7 +334,7 @@ impl StoredDigests for CurrentGeneration<'_> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{Digest, LogRead, LogWrite, Lsn, ReadLimit};
+    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, ReadLimit};
 
     use taipe_core::log::conformance::{push, stream};
 
@@ -415,7 +424,10 @@ mod tests {
             .read(Lsn(0), ReadLimit::UNLIMITED)
             .unwrap()
             .into_iter()
-            .map(|entry| entry.bytes)
+            .map(|entry| match entry.kept {
+                Kept::Whole(bytes) => bytes,
+                stub @ Kept::Stub { .. } => panic!("expected a whole line, got {stub:?}"),
+            })
             .collect();
         assert_eq!(read, [repetitive, short]);
     }

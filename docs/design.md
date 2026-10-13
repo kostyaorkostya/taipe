@@ -156,11 +156,15 @@ pub struct Entry {
     offset: u64,
     len: u64,
     digest: Digest,
-    bytes: Bytes,
-    suffix: Bytes,
+    kept: Kept,
     redacted: bool,
     stored_digest: Digest,
     topic_chain: Digest,
+}
+
+pub enum Kept {
+    Whole(Bytes),
+    Stub { prefix: Bytes, suffix: Bytes },
 }
 ```
 
@@ -169,10 +173,10 @@ pub struct Entry {
   and digest. Offsets and the chain cover the whole line, so a stub is the
   one place where bytes are dropped without breaking resume or duplicate
   detection. The server cannot check a stub's digest, only that what it
-  keeps is shorter than its line; an entry is a stub when `bytes` and
-  `suffix` together are shorter than `len`, and `suffix` is empty
-  otherwise. The end is kept because records put their ids and times
-  last: Claude Code writes `uuid` and `timestamp` after `message`.
+  keeps is shorter than its line. Whether an entry is a stub is stored, not
+  inferred from lengths, since redaction changes them. The end is kept
+  because records put their ids and times last: Claude Code writes `uuid`
+  and `timestamp` after `message`.
 - The server redacts secrets before it stores a line: each match of a
   short list of token formats with distinctive prefixes (AWS `AKIA…`,
   GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe keys,
@@ -189,9 +193,11 @@ pub struct Entry {
   stored entries are never rewritten, since that would change their
   `stored_digest` and every topic chain from there on.
 - `digest` is what the chain links: for a stub or a redacted entry, the
-  collector's claim about the whole line it read. `stored_digest` is the server's own digest of `bytes`, so
-  the archive keeps what it observed apart from what it was told, and a
-  scrub can check every stored byte. Neither stops someone who can write the
+  collector's claim about the whole line it read. `stored_digest` is the
+  server's own digest of what it kept; a stub's covers the prefix's length
+  as well, so bytes moved between prefix and suffix change it. The archive
+  thus keeps what it observed apart from what it was told, and a scrub can
+  check every stored byte. Neither stops someone who can write the
   database from rewriting both; that would take a key held outside it.
 
 - `LogWrite` is owned by the topic's one writer thread, and appends from

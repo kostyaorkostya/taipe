@@ -1,4 +1,4 @@
-use super::{Digest, Entry, Head, Lsn, StorageError, StreamId};
+use super::{Digest, Entry, Head, Kept, Lsn, StorageError, StreamId};
 
 pub trait Scrub {
     /// Checks every stored entry and head against each other, and the topic
@@ -57,7 +57,8 @@ pub enum ProblemKind {
     Digest {
         seq: u64,
     },
-    /// More bytes are stored than the line is long.
+    /// The kept bytes contradict the line's length: a whole line of another
+    /// length, or a stub that keeps no fewer bytes than its line.
     Length {
         seq: u64,
     },
@@ -100,14 +101,20 @@ impl GenerationCheck {
 
     pub fn entry(&mut self, entry: &Entry) {
         let seq = entry.seq;
-        let stored = entry.bytes.len() as u64;
-        if Digest::of(&entry.bytes) != entry.stored_digest {
+        if entry.kept.digest() != entry.stored_digest {
             self.problem(ProblemKind::StoredDigest { seq });
         }
-        if stored > entry.len {
-            self.problem(ProblemKind::Length { seq });
-        } else if stored == entry.len && entry.stored_digest != entry.digest {
-            self.problem(ProblemKind::Digest { seq });
+        match &entry.kept {
+            Kept::Whole(bytes) if bytes.len() as u64 != entry.len => {
+                self.problem(ProblemKind::Length { seq });
+            }
+            Kept::Whole(_) if entry.stored_digest != entry.digest => {
+                self.problem(ProblemKind::Digest { seq });
+            }
+            Kept::Stub { .. } if entry.kept.len() >= entry.len => {
+                self.problem(ProblemKind::Length { seq });
+            }
+            _ => {}
         }
         self.advance(seq, entry.offset, entry.len, entry.digest);
     }
@@ -248,7 +255,7 @@ mod tests {
                     offset: head.end,
                     len: bytes.len() as u64,
                     digest,
-                    bytes,
+                    kept: Kept::Whole(bytes),
                     stored_digest: digest,
                     topic_chain: Digest::EMPTY_CHAIN,
                 };
@@ -331,7 +338,7 @@ mod tests {
     #[test]
     fn rotted_bytes_are_reported_once() {
         let (mut entries, head) = entries(LINES);
-        entries[1].bytes = Bytes::from_static(b"twO\n");
+        entries[1].kept = Kept::Whole(Bytes::from_static(b"twO\n"));
         assert_eq!(
             check(&entries, Some(head)),
             [ProblemKind::StoredDigest { seq: 1 }]
@@ -341,7 +348,7 @@ mod tests {
     #[test]
     fn rewritten_whole_line_contradicts_its_chain_digest() {
         let (mut entries, head) = entries(LINES);
-        entries[1].bytes = Bytes::from_static(b"twO\n");
+        entries[1].kept = Kept::Whole(Bytes::from_static(b"twO\n"));
         entries[1].stored_digest = Digest::of(b"twO\n");
         assert_eq!(
             check(&entries, Some(head)),
@@ -352,11 +359,42 @@ mod tests {
     #[test]
     fn bytes_longer_than_the_line_are_reported() {
         let (mut entries, head) = entries(LINES);
-        entries[1].bytes = Bytes::from_static(b"two, and more\n");
+        entries[1].kept = Kept::Whole(Bytes::from_static(b"two, and more\n"));
         entries[1].stored_digest = Digest::of(b"two, and more\n");
         assert_eq!(
             check(&entries, Some(head)),
             [ProblemKind::Length { seq: 1 }]
+        );
+    }
+
+    fn stub_of_three(prefix: &'static [u8], suffix: &'static [u8]) -> Kept {
+        Kept::Stub {
+            prefix: Bytes::from_static(prefix),
+            suffix: Bytes::from_static(suffix),
+        }
+    }
+
+    #[test]
+    fn stub_keeping_its_whole_line_is_reported() {
+        let (mut entries, head) = entries(&["one\n", "three\n"]);
+        entries[1].kept = stub_of_three(b"thr", b"ee\n");
+        entries[1].stored_digest = entries[1].kept.digest();
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Length { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn stub_with_its_split_moved_is_reported() {
+        let (mut entries, head) = entries(&["one\n", "three\n"]);
+        entries[1].kept = stub_of_three(b"th", b"e\n");
+        entries[1].stored_digest = entries[1].kept.digest();
+        assert_eq!(check(&entries, Some(head)), []);
+        entries[1].kept = stub_of_three(b"t", b"he\n");
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::StoredDigest { seq: 1 }]
         );
     }
 

@@ -7,8 +7,8 @@ use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, MemoryIndex,
 };
 use taipe_core::log::{
-    Append, AppendError, Digest, Entry, Harness, Head, IdentityId, Line, LogRead, LogWrite, Lsn,
-    MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
+    Append, AppendError, Digest, Entry, Harness, Head, IdentityId, Kept, Line, LogRead, LogWrite,
+    Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog};
 
@@ -33,11 +33,13 @@ enum LogOp {
         count: u64,
         shift: u64,
     },
-    /// Continues the current generation with a stub of `line`.
+    /// Continues the current generation with a stub of `line`, keeping up
+    /// to `prefix` bytes from its start and `suffix` from its end.
     Stub {
         stream: usize,
         line: Vec<u8>,
         prefix: usize,
+        suffix: usize,
     },
     /// Continues the current generation but claims the wrong chain.
     Corrupt { stream: usize, lines: Vec<Vec<u8>> },
@@ -74,8 +76,9 @@ fn log_op() -> impl Strategy<Value = LogOp> {
                 count,
                 shift,
             }),
-        1 => (stream.clone(), line(), 0..6usize)
-            .prop_map(|(stream, line, prefix)| LogOp::Stub { stream, line, prefix }),
+        1 => (stream.clone(), line(), 0..6usize, 0..6usize).prop_map(|(stream, line, prefix, suffix)| {
+            LogOp::Stub { stream, line, prefix, suffix }
+        }),
         1 => (stream.clone(), lines()).prop_map(|(stream, lines)| LogOp::Corrupt { stream, lines }),
         1 => (stream, 0..3u32, 0..20u64, lines()).prop_map(|(stream, generation, start, lines)| {
             LogOp::Arbitrary { stream, generation, start, lines }
@@ -96,14 +99,14 @@ fn whole(lines: &[Vec<u8>]) -> Vec<Line> {
 }
 
 fn stored_line(entry: &Entry) -> Line {
-    if entry.is_stub() {
-        Line::Stub {
-            prefix: entry.bytes.clone(),
+    match &entry.kept {
+        Kept::Stub { prefix, suffix } => Line::Stub {
+            prefix: prefix.clone(),
+            suffix: suffix.clone(),
             len: entry.len,
             digest: entry.digest,
-        }
-    } else {
-        Line::Whole(entry.bytes.clone())
+        },
+        Kept::Whole(bytes) => Line::Whole(bytes.clone()),
     }
 }
 
@@ -152,10 +155,14 @@ fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
             stream: s,
             line,
             prefix,
+            suffix,
         } => {
             let s = stream(*s);
+            let prefix = (*prefix).min(line.len());
+            let suffix = (*suffix).min(line.len() - prefix);
             let stub = Line::Stub {
-                prefix: Bytes::copy_from_slice(&line[..(*prefix).min(line.len())]),
+                prefix: Bytes::copy_from_slice(&line[..prefix]),
+                suffix: Bytes::copy_from_slice(&line[line.len() - suffix..]),
                 len: line.len() as u64,
                 digest: Digest::of(line),
             };

@@ -500,7 +500,7 @@ mod tests {
     use taipe_core::index::{
         Doc, DocKey, IndexRead, IndexWrite, Indexer, Parser, Parsers, Recovery, Step,
     };
-    use taipe_core::log::{Entry, Harness, Lsn, ReadLimit};
+    use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit};
     use tempfile::TempDir;
 
     use taipe_core::index::conformance::{HEADER, apply, doc};
@@ -699,6 +699,9 @@ mod tests {
 
     impl Parser for Lines {
         fn parse(&self, entry: &Entry) -> Vec<Doc> {
+            let Kept::Whole(bytes) = &entry.kept else {
+                panic!("test lines are whole");
+            };
             vec![Doc {
                 key: DocKey::Line {
                     stream: entry.stream.clone(),
@@ -708,7 +711,7 @@ mod tests {
                     entry.lsn.0,
                     0,
                     "",
-                    std::str::from_utf8(&entry.bytes).unwrap().trim_end(),
+                    std::str::from_utf8(bytes).unwrap().trim_end(),
                 )
             }]
         }
