@@ -1318,6 +1318,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-redact"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "bytes",
+ "regex-automata",
+ "regex-syntax",
+ "taipe-core",
+ "thiserror",
+]
+
+[[package]]
 name = "taipe-server"
 version = "0.1.0"
 dependencies = [

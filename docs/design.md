@@ -179,26 +179,45 @@ pub enum Kept {
   because records put their ids and times last: Claude Code writes `uuid`
   and `timestamp` after `message`.
 - The server redacts secrets before it stores a line: each match of a
-  short list of token formats with distinctive prefixes (AWS `AKIA…`,
-  GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe keys,
-  private key blocks, in the manner of gitleaks' rules) is replaced by
-  `[taipe:redacted]`. The placeholder does not name the rule, so stored
+  configurable list of token formats with distinctive prefixes (AWS
+  `AKIA…`, GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe
+  keys, private key blocks; adapted from gitleaks' rules) is replaced by
+  `[REDACTED]`. The placeholder does not name the rule, so stored
   entries reveal nothing of the configuration and rules can change freely.
-  Tokens and the placeholder use characters JSON never escapes, so a
-  redacted line still parses. A redacted entry is kept
-  the way a stub is: `digest` and `len` stay those of the line the
-  collector sent, so offsets, chains, resume and duplicate detection are
-  unaffected, and `redacted` marks it. Redaction is final, which is why
-  only formats that rarely match anything else qualify; rules that guess
-  by entropy would hit the commit hashes, digests and ids logs are full of.
-  The rules live in the ingest server, which is trusted and easy to
+  A redacted entry is kept the way a stub is: `digest` and `len` stay those
+  of the line the collector sent, so offsets, chains, resume and duplicate
+  detection are unaffected, and `redacted` marks it. Redaction is final,
+  which is why only formats that rarely match anything else qualify; rules
+  that guess by entropy would hit the commit hashes, digests and ids logs
+  are full of.
+- A rule is a regex over bytes (`taipe-redact`, on regex-automata). A rule
+  is refused unless every match is between 8 bytes and 16 KiB long, every
+  match starts with one of a finite set of literals of 3 bytes or more, and
+  no match can contain `"`. The bound and the literal keep redaction linear
+  in the line's length. Excluding the quote keeps a match inside one JSON
+  string. All rules compile into one automaton. A match runs from its
+  leftmost start to the furthest end any rule reaches from there.
+  Overlapping matches merge. A replaced span widens so that it cuts no
+  JSON escape and no UTF-8 sequence, so a redacted line still parses.
+  Rules do not start with `\b`: in JSON a secret may follow an escape
+  such as `\n`, whose letter is a word byte.
+- A stub's prefix and suffix are cut out of a longer line, so a secret may
+  run past either cut. In the prefix, a match that starts with a rule's
+  whole literal and is still alive at the cut is redacted up to the cut. A
+  cut through the literal leaves none of the secret behind. Checking costs
+  a bounded number of automaton steps per stub. Past that bound, the
+  candidate being checked counts as a match, so adversarial input
+  over-redacts rather than stalling the writer. The suffix cannot show
+  where a secret began, so a run of 8 or more token bytes
+  (`[A-Za-z0-9+/=_.\\-]`) that opens it is redacted.
+- The rules live in the ingest server, which is trusted and easy to
   redeploy. The writer holds one set and passes it to every `append` as a
   `Redact`; the log applies it after the chain is checked over the lines
   as sent and before anything is stored, so no path stores a line
-  unredacted, and one compiled set serves every topic. A stub's prefix and
-  suffix are redacted on their own. A new rule applies to lines appended
-  after it; already stored entries are never rewritten, since that would
-  change their `stored_digest` and every topic chain from there on.
+  unredacted, and one compiled set serves every topic. A new rule applies
+  to lines appended after it; already stored entries are never rewritten,
+  since that would change their `stored_digest` and every topic chain from
+  there on.
 - `digest` is what the chain links: for a stub or a redacted entry, the
   collector's claim about the whole line it read. `stored_digest` is the
   server's own digest of what it kept; a stub's covers the prefix's length

@@ -1,0 +1,18 @@
+[package]
+name = "taipe-redact"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+bytes.workspace = true
+regex-automata.workspace = true
+regex-syntax.workspace = true
+taipe-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

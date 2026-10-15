@@ -673,7 +673,7 @@ impl Redact for RedactSecret {
 }
 
 const SECRET_LINE: &str = "token s3cr3t and s3cr3t\n";
-const REDACTED_LINE: &str = "token [taipe:redacted] and [taipe:redacted]\n";
+const REDACTED_LINE: &str = "token [REDACTED] and [REDACTED]\n";
 
 pub fn redaction_keeps_what_the_collector_sent(log: &mut dyn Log) {
     let s = stream(1, "a");
@@ -724,8 +724,8 @@ pub fn stub_is_redacted_at_both_ends(log: &mut dyn Log) {
     assert_eq!(
         redacted.kept,
         Kept::Stub {
-            prefix: Bytes::from_static(b"[taipe:redacted], th"),
-            suffix: Bytes::from_static(b"en [taipe:redacted]\n"),
+            prefix: Bytes::from_static(b"[REDACTED], th"),
+            suffix: Bytes::from_static(b"en [REDACTED]\n"),
         }
     );
     assert_eq!(redacted.len, line.len() as u64);
