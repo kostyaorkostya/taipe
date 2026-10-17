@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::fmt;
 
-use serde::Deserialize;
-use serde::de::Error as _;
+use bumpalo::collections::{String as BumpString, Vec as BumpVec};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use taipe_core::index::{Doc, DocId, DocKey, Kind, Parser, SessionId, Timestamp};
-use taipe_core::log::{Entry, Kept};
+use taipe_core::index::{Bump, DocId, DocRef, KeyRef, Kind, Parser, Timestamp};
+use taipe_core::log::{Entry, Kept, Lsn};
 
 use crate::walk::Text;
 
@@ -91,9 +93,14 @@ struct Block<'a> {
 #[serde(transparent)]
 struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
 
-impl Str<'_> {
-    fn into_owned(self) -> String {
-        self.0.into_owned()
+impl<'b> Str<'b> {
+    /// Returns the string for the batch's lifetime: borrowed from the line, or
+    /// copied into `arena` if serde had to unescape it.
+    fn keep(&self, arena: &'b Bump) -> &'b str {
+        match &self.0 {
+            Cow::Borrowed(text) => text,
+            Cow::Owned(text) => arena.alloc_str(text),
+        }
     }
 }
 
@@ -106,62 +113,75 @@ impl std::ops::Deref for Str<'_> {
 }
 
 impl Parser for ClaudeCode {
-    fn parse(&self, entry: &Entry) -> Vec<Doc> {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
         match &entry.kept {
-            Kept::Whole(line) => parse_line(entry, line).unwrap_or_else(|_| vec![raw(entry, line)]),
-            Kept::Stub { prefix, suffix } => vec![stub(entry, prefix, suffix)],
+            Kept::Whole(line) => {
+                let start = out.len();
+                if parse_line(entry, line, arena, out).is_err() {
+                    out.truncate(start);
+                    out.push(raw(entry, line, arena));
+                }
+            }
+            Kept::Stub { prefix, suffix } => out.push(stub(entry, prefix, suffix, arena)),
         }
     }
 }
 
 /// The docs of one parsed record: what they share, and how each is made.
-struct RecordDocs {
-    lsn: taipe_core::log::Lsn,
-    key: DocKey,
+struct RecordDocs<'b> {
+    arena: &'b Bump,
+    lsn: Lsn,
+    key: KeyRef<'b>,
     ts: Option<Timestamp>,
-    session: Option<SessionId>,
-    agent: Option<String>,
+    session: Option<&'b str>,
+    agent: Option<&'b str>,
 }
 
-fn parse_line(entry: &Entry, line: &[u8]) -> serde_json::Result<Vec<Doc>> {
-    let record: Record<'_> = serde_json::from_slice(line)?;
-    let docs = RecordDocs::new(entry, &record);
+fn parse_line<'b>(
+    entry: &'b Entry,
+    line: &'b [u8],
+    arena: &'b Bump,
+    out: &mut Vec<DocRef<'b>>,
+) -> serde_json::Result<()> {
+    let record: Record<'b> = serde_json::from_slice(line)?;
+    let docs = RecordDocs::new(entry, &record, arena);
     if let Some(message) = record.message {
-        return docs.message(message);
+        return docs.message(message, out);
     }
     match record.kind.as_deref() {
-        Some("ai-title" | "attachment") => docs.whole_record(line),
-        _ => Ok(Vec::new()),
+        Some("ai-title" | "attachment") => docs.whole_record(line, out),
+        _ => Ok(()),
     }
 }
 
-impl RecordDocs {
-    fn new(entry: &Entry, record: &Record<'_>) -> Self {
+impl<'b> RecordDocs<'b> {
+    fn new(entry: &'b Entry, record: &Record<'b>, arena: &'b Bump) -> Self {
         Self {
+            arena,
             lsn: entry.lsn,
-            key: record.uuid.as_deref().map_or_else(
-                || DocKey::Line {
-                    stream: entry.stream.clone(),
+            key: record.uuid.as_ref().map_or(
+                KeyRef::Line {
+                    stream: &entry.stream,
                     digest: entry.digest,
                 },
-                |uuid| DocKey::Record(uuid.to_owned()),
+                |uuid| KeyRef::Record(uuid.keep(arena)),
             ),
             ts: record.timestamp.as_deref().and_then(timestamp),
-            session: record.session.as_deref().map(SessionId::from),
-            agent: record.agent.as_deref().map(str::to_owned),
+            session: record.session.as_ref().map(|session| session.keep(arena)),
+            agent: record.agent.as_ref().map(|agent| agent.keep(arena)),
         }
     }
 
-    fn doc(&self, n: usize, kind: Kind, text: String) -> Option<Doc> {
-        Some(Doc {
+    fn doc(&self, n: usize, kind: Kind, text: &'b str) -> Option<DocRef<'b>> {
+        Some(DocRef {
             id: DocId {
                 lsn: self.lsn,
                 n: u32::try_from(n).ok()?,
             },
-            key: self.key.clone(),
+            key: self.key,
             ts: self.ts,
-            session: self.session.clone(),
-            agent: self.agent.clone(),
+            session: self.session,
+            agent: self.agent,
             kind,
             tool: None,
             call: None,
@@ -171,37 +191,39 @@ impl RecordDocs {
     }
 
     /// Returns the doc unless it has no text.
-    fn nonempty(&self, n: usize, kind: Kind, text: String) -> Option<Doc> {
+    fn nonempty(&self, n: usize, kind: Kind, text: &'b str) -> Option<DocRef<'b>> {
         self.doc(n, kind, text).filter(|doc| !doc.text.is_empty())
     }
 
-    /// Returns one `Other` doc of a record without a message: its strings
+    /// Adds one `Other` doc of a record without a message: its strings
     /// outside the wrapper, or none if it carries a denied field.
-    fn whole_record(&self, line: &[u8]) -> serde_json::Result<Vec<Doc>> {
+    fn whole_record(&self, line: &[u8], out: &mut Vec<DocRef<'b>>) -> serde_json::Result<()> {
         let json = std::str::from_utf8(line).map_err(serde_json::Error::custom)?;
-        let mut out = String::new();
-        let mut text = Text::new(&mut out);
+        let mut buffer = BumpString::new_in(self.arena);
+        let mut text = Text::new(&mut buffer);
         text.walk(json, WRAPPER)?;
         if text.denied {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        Ok(self.nonempty(0, Kind::Other, out).into_iter().collect())
+        out.extend(self.nonempty(0, Kind::Other, buffer.into_bump_str()));
+        Ok(())
     }
 
     /// Returns an `Other` doc of every string in `value`, for JSON whose shape
     /// the parser does not know, unless it has no text.
-    fn other(&self, n: usize, value: &RawValue) -> serde_json::Result<Option<Doc>> {
-        let mut out = String::new();
-        Text::new(&mut out).walk(value.get(), &[])?;
-        Ok(self.nonempty(n, Kind::Other, out))
+    fn other(&self, n: usize, value: &RawValue) -> serde_json::Result<Option<DocRef<'b>>> {
+        let mut buffer = BumpString::new_in(self.arena);
+        Text::new(&mut buffer).walk(value.get(), &[])?;
+        Ok(self.nonempty(n, Kind::Other, buffer.into_bump_str()))
     }
 
-    fn message(&self, raw: &RawValue) -> serde_json::Result<Vec<Doc>> {
-        let Ok(message) = serde_json::from_str::<Message<'_>>(raw.get()) else {
-            return Ok(self.other(0, raw)?.into_iter().collect());
+    fn message(&self, raw: &'b RawValue, out: &mut Vec<DocRef<'b>>) -> serde_json::Result<()> {
+        let Ok(message) = serde_json::from_str::<Message<'b>>(raw.get()) else {
+            out.extend(self.other(0, raw)?);
+            return Ok(());
         };
         let Some(content) = message.content else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let text_kind = match message.role.as_deref() {
             Some("user") => Kind::Prompt,
@@ -210,23 +232,26 @@ impl RecordDocs {
         };
         match content.get().trim_start().as_bytes().first() {
             Some(b'"') => {
-                let text: Cow<'_, str> = serde_json::from_str(content.get())?;
-                Ok(self
-                    .nonempty(0, text_kind, clean(text.into_owned()))
-                    .into_iter()
-                    .collect())
+                let text: Str<'b> = serde_json::from_str(content.get())?;
+                out.extend(self.nonempty(0, text_kind, clean(text.0, self.arena)));
             }
-            Some(b'[') => self.blocks(content, text_kind),
-            _ => Ok(self.other(0, content)?.into_iter().collect()),
+            Some(b'[') => self.blocks(content, text_kind, out)?,
+            _ => out.extend(self.other(0, content)?),
         }
+        Ok(())
     }
 
-    /// Returns a doc per content block, the blocks past [`MAX_DOCS`] joined
-    /// into the last.
-    fn blocks(&self, content: &RawValue, text_kind: Kind) -> serde_json::Result<Vec<Doc>> {
-        let blocks: Vec<&RawValue> = serde_json::from_str(content.get())?;
-        let mut docs = Vec::new();
-        let mut overflow = String::new();
+    /// Adds a doc per content block, the blocks past [`MAX_DOCS`] joined into
+    /// the last.
+    fn blocks(
+        &self,
+        content: &'b RawValue,
+        text_kind: Kind,
+        out: &mut Vec<DocRef<'b>>,
+    ) -> serde_json::Result<()> {
+        let mut deserializer = serde_json::Deserializer::from_str(content.get());
+        let blocks = deserializer.deserialize_seq(Blocks(self.arena))?;
+        let mut overflow = BumpString::new_in(self.arena);
         let mut overflowed = false;
         {
             let mut joined = Text::new(&mut overflow);
@@ -235,31 +260,35 @@ impl RecordDocs {
                     continue;
                 };
                 if n.saturating_add(1) >= MAX_DOCS {
-                    joined.push(&doc.text);
+                    joined.push(doc.text);
                     overflowed = true;
                 } else {
-                    docs.push(doc);
+                    out.push(doc);
                 }
             }
         }
         if overflowed {
-            docs.extend(self.doc(MAX_DOCS.saturating_sub(1), Kind::Other, overflow));
+            out.extend(self.doc(
+                MAX_DOCS.saturating_sub(1),
+                Kind::Other,
+                overflow.into_bump_str(),
+            ));
         }
-        Ok(docs)
+        Ok(())
     }
 
     fn block(
         &self,
         n: usize,
-        block: &RawValue,
+        block: &'b RawValue,
         text_kind: Kind,
-    ) -> serde_json::Result<Option<Doc>> {
-        let Ok(parsed) = serde_json::from_str::<Block<'_>>(block.get()) else {
+    ) -> serde_json::Result<Option<DocRef<'b>>> {
+        let Ok(parsed) = serde_json::from_str::<Block<'b>>(block.get()) else {
             return self.other(n, block);
         };
-        let mut out = String::new();
-        let mut text = Text::new(&mut out);
-        let walk = |value: Option<&RawValue>, text: &mut Text<'_, String>| {
+        let mut buffer = BumpString::new_in(self.arena);
+        let mut text = Text::new(&mut buffer);
+        let walk = |value: Option<&RawValue>, text: &mut Text<'_, BumpString<'b>>| {
             value.map_or(Ok(()), |value| text.walk(value.get(), &[]))
         };
         let (kind, tool, call) = match parsed.kind.as_deref() {
@@ -278,8 +307,8 @@ impl RecordDocs {
                 walk(parsed.input, &mut text)?;
                 (
                     Kind::ToolCall,
-                    parsed.name.map(Str::into_owned),
-                    parsed.id.map(Str::into_owned),
+                    parsed.name.as_ref().map(|name| name.keep(self.arena)),
+                    parsed.id.as_ref().map(|id| id.keep(self.arena)),
                 )
             }
             Some("tool_result") => {
@@ -287,7 +316,7 @@ impl RecordDocs {
                 (
                     Kind::ToolOutput,
                     None,
-                    parsed.tool_use_id.map(Str::into_owned),
+                    parsed.tool_use_id.as_ref().map(|id| id.keep(self.arena)),
                 )
             }
             Some("image" | "document" | "redacted_thinking") => return Ok(None),
@@ -296,10 +325,32 @@ impl RecordDocs {
                 (Kind::Other, None, None)
             }
         };
-        if out.is_empty() && kind != Kind::ToolCall {
+        let text = buffer.into_bump_str();
+        if text.is_empty() && kind != Kind::ToolCall {
             return Ok(None);
         }
-        Ok(self.doc(n, kind, out).map(|doc| Doc { tool, call, ..doc }))
+        Ok(self
+            .doc(n, kind, text)
+            .map(|doc| DocRef { tool, call, ..doc }))
+    }
+}
+
+/// Collects a JSON array's elements unparsed, into the arena.
+struct Blocks<'b>(&'b Bump);
+
+impl<'b> Visitor<'b> for Blocks<'b> {
+    type Value = BumpVec<'b, &'b RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of content blocks")
+    }
+
+    fn visit_seq<A: SeqAccess<'b>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut blocks = BumpVec::new_in(self.0);
+        while let Some(block) = seq.next_element::<&'b RawValue>()? {
+            blocks.push(block);
+        }
+        Ok(blocks)
     }
 }
 
@@ -309,24 +360,29 @@ fn timestamp(text: &str) -> Option<Timestamp> {
         .map(|ts| Timestamp(ts.as_millisecond()))
 }
 
-fn clean(text: String) -> String {
-    if text.contains('\0') {
-        text.replace('\0', "")
-    } else {
-        text
+/// Returns `text` without NUL bytes, borrowed if it has none and needs no
+/// copy, otherwise written into `arena`.
+fn clean<'b>(text: Cow<'b, str>, arena: &'b Bump) -> &'b str {
+    match text {
+        Cow::Borrowed(text) if !text.contains('\0') => text,
+        text => {
+            let mut buffer = BumpString::new_in(arena);
+            Text::new(&mut buffer).push(&text);
+            buffer.into_bump_str()
+        }
     }
 }
 
 /// A line that does not parse, indexed as its text so that malformed records
 /// cannot hide their content.
-fn raw(entry: &Entry, line: &[u8]) -> Doc {
-    Doc {
+fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
+    DocRef {
         id: DocId {
             lsn: entry.lsn,
             n: 0,
         },
-        key: DocKey::Line {
-            stream: entry.stream.clone(),
+        key: KeyRef::Line {
+            stream: &entry.stream,
             digest: entry.digest,
         },
         ts: None,
@@ -335,23 +391,22 @@ fn raw(entry: &Entry, line: &[u8]) -> Doc {
         kind: Kind::Other,
         tool: None,
         call: None,
-        text: clean(String::from_utf8_lossy(line).into_owned()),
+        text: clean(String::from_utf8_lossy(line), arena),
         truncated: false,
     }
 }
 
 /// A line too long to store, indexed as the text of its two ends.
-fn stub(entry: &Entry, prefix: &[u8], suffix: &[u8]) -> Doc {
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(prefix),
-        String::from_utf8_lossy(suffix)
-    );
-    Doc {
-        key: DocKey::Stub(entry.digest),
+fn stub<'b>(entry: &'b Entry, prefix: &[u8], suffix: &[u8], arena: &'b Bump) -> DocRef<'b> {
+    let mut buffer = BumpString::new_in(arena);
+    let mut text = Text::new(&mut buffer);
+    text.push(&String::from_utf8_lossy(prefix));
+    text.push(&String::from_utf8_lossy(suffix));
+    DocRef {
+        key: KeyRef::Stub(entry.digest),
         truncated: true,
-        text: clean(text),
-        ..raw(entry, &[])
+        text: buffer.into_bump_str(),
+        ..raw(entry, &[], arena)
     }
 }
 

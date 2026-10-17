@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::index::{DocKey, Kind};
+use taipe_core::index::{Bump, DocKey, DocRef, Kind};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 const CEILING: usize = 1 << 20;
@@ -84,7 +84,10 @@ fn every_line_parses_within_limits() {
                 topic_chain: Digest::EMPTY_CHAIN,
             };
             stubs += u64::from(entry.kept.is_stub());
-            let docs = parsers.parse(&entry);
+            let arena = Bump::new();
+            let mut parsed = Vec::new();
+            parsers.parse(&entry, &arena, &mut parsed);
+            let docs: Vec<_> = parsed.iter().map(DocRef::to_doc).collect();
             assert!(docs.len() <= 256, "{}: {} docs", file.display(), docs.len());
             assert!(docs.windows(2).all(|w| w[0].id < w[1].id));
             for doc in &docs {

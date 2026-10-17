@@ -38,6 +38,20 @@ impl TextSink for String {
     }
 }
 
+impl TextSink for bumpalo::collections::String<'_> {
+    fn push_str(&mut self, text: &str) {
+        bumpalo::collections::String::push_str(self, text);
+    }
+
+    fn len(&self) -> usize {
+        bumpalo::collections::String::len(self)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        bumpalo::collections::String::truncate(self, len);
+    }
+}
+
 /// One doc's text being written: string values in order, separated by
 /// newlines, with NUL bytes left out.
 pub struct Text<'s, S: TextSink> {

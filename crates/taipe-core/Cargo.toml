@@ -11,6 +11,7 @@ conformance = []
 
 [dependencies]
 blake3.workspace = true
+bumpalo.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::index::Parsers;
+use taipe_core::index::{Bump, Parsers};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 fn check(parsers: &Parsers, kept: Kept, input: usize) {
@@ -20,7 +20,9 @@ fn check(parsers: &Parsers, kept: Kept, input: usize) {
         stored_digest: Digest::EMPTY_CHAIN,
         topic_chain: Digest::EMPTY_CHAIN,
     };
-    let docs = parsers.parse(&entry);
+    let arena = Bump::new();
+    let mut docs = Vec::new();
+    parsers.parse(&entry, &arena, &mut docs);
     assert!(docs.len() <= 256);
     assert!(docs.windows(2).all(|pair| pair[0].id < pair[1].id));
     let mut text = 0;

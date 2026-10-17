@@ -6,6 +6,7 @@ mod trigram;
 
 use std::collections::HashMap;
 
+pub use bumpalo::Bump;
 pub use indexer::{IndexError, Indexer, Recovery, Step};
 pub use memory::MemoryIndex;
 pub use trigram::{NulInTerm, match_expression, trigrams};
@@ -51,7 +52,7 @@ pub trait IndexWrite: IndexRead {
     ///
     /// Panics if the index has no header, if `batch.upto` is not past the
     /// position, or if the docs are not in [`DocId`] order between the two.
-    fn apply(&mut self, batch: Batch) -> Result<(), StorageError>;
+    fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError>;
 
     /// Drops every checkpoint and doc past `to`, making `to` the position.
     ///
@@ -81,13 +82,15 @@ pub struct Checkpoint {
     pub topic_chain: Digest,
 }
 
+/// Docs parsed from one batch of entries, borrowing from the entries and the
+/// batch's arena, and the checkpoint they bring the index to.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Batch {
-    pub docs: Vec<Doc>,
+pub struct Batch<'b> {
+    pub docs: Vec<DocRef<'b>>,
     pub upto: Checkpoint,
 }
 
-impl Batch {
+impl Batch<'_> {
     /// Checks the preconditions of [`IndexWrite::apply`] against the index's
     /// position.
     ///
@@ -151,6 +154,43 @@ pub enum DocKey {
     Stub(Digest),
 }
 
+impl DocKey {
+    #[must_use]
+    pub fn view(&self) -> KeyRef<'_> {
+        match self {
+            Self::Record(id) => KeyRef::Record(id),
+            Self::Line { stream, digest } => KeyRef::Line {
+                stream,
+                digest: *digest,
+            },
+            Self::Stub(digest) => KeyRef::Stub(*digest),
+        }
+    }
+}
+
+/// A [`DocKey`] borrowed from a parsed entry.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum KeyRef<'b> {
+    Record(&'b str),
+    Line { stream: &'b StreamId, digest: Digest },
+    Stub(Digest),
+}
+
+impl KeyRef<'_> {
+    #[must_use]
+    pub fn to_key(&self) -> DocKey {
+        match *self {
+            Self::Record(id) => DocKey::Record(id.to_owned()),
+            Self::Line { stream, digest } => DocKey::Line {
+                stream: stream.clone(),
+                digest,
+            },
+            Self::Stub(digest) => DocKey::Stub(digest),
+        }
+    }
+}
+
+/// A doc as a reader of the index gets it, owning its fields.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Doc {
     pub id: DocId,
@@ -167,10 +207,65 @@ pub struct Doc {
     pub truncated: bool,
 }
 
+impl Doc {
+    #[must_use]
+    pub fn view(&self) -> DocRef<'_> {
+        DocRef {
+            id: self.id,
+            key: self.key.view(),
+            ts: self.ts,
+            session: self.session.as_ref().map(|session| session.0.as_str()),
+            agent: self.agent.as_deref(),
+            kind: self.kind,
+            tool: self.tool.as_deref(),
+            call: self.call.as_deref(),
+            text: &self.text,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// A [`Doc`] as a parser makes it: borrowing from its entry where the bytes
+/// are there as they are, and from the batch's arena where they had to be
+/// rewritten, so that parsing a batch makes no allocations per doc.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DocRef<'b> {
+    pub id: DocId,
+    pub key: KeyRef<'b>,
+    pub ts: Option<Timestamp>,
+    pub session: Option<&'b str>,
+    pub agent: Option<&'b str>,
+    pub kind: Kind,
+    pub tool: Option<&'b str>,
+    pub call: Option<&'b str>,
+    pub text: &'b str,
+    pub truncated: bool,
+}
+
+impl DocRef<'_> {
+    #[must_use]
+    pub fn to_doc(&self) -> Doc {
+        Doc {
+            id: self.id,
+            key: self.key.to_key(),
+            ts: self.ts,
+            session: self.session.map(SessionId::from),
+            agent: self.agent.map(str::to_owned),
+            kind: self.kind,
+            tool: self.tool.map(str::to_owned),
+            call: self.call.map(str::to_owned),
+            text: self.text.to_owned(),
+            truncated: self.truncated,
+        }
+    }
+}
+
 /// Turns one entry into docs. Depends on nothing but the entry, so an index
 /// rebuilt from the log gets the same docs.
 pub trait Parser: Send + Sync {
-    fn parse(&self, entry: &Entry) -> Vec<Doc>;
+    /// Appends the docs of `entry` to `out`, allocating what they cannot
+    /// borrow from `entry` in `arena`.
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>);
 }
 
 /// The parser for each harness. Entries of other harnesses yield no docs.
@@ -201,10 +296,11 @@ impl Parsers {
         self.version
     }
 
-    #[must_use]
-    pub fn parse(&self, entry: &Entry) -> Vec<Doc> {
-        self.harnesses
-            .get(&entry.harness)
-            .map_or_else(Vec::new, |parser| parser.parse(entry))
+    /// Appends the docs of `entry` to `out`, as its harness's parser makes
+    /// them; none for a harness without one.
+    pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        if let Some(parser) = self.harnesses.get(&entry.harness) {
+            parser.parse(entry, arena, out);
+        }
     }
 }

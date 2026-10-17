@@ -1,4 +1,4 @@
-use super::{Batch, Checkpoint, Header, IndexWrite, Parsers};
+use super::{Batch, Bump, Checkpoint, Header, IndexWrite, Parsers};
 use crate::log::{LogRead, Lsn, ReadLimit, StorageError};
 
 /// Folds a topic's log into an index, one batch of entries per [`step`],
@@ -111,6 +111,7 @@ impl Indexer {
     pub fn step(&self, log: &dyn LogRead, index: &mut dyn IndexWrite) -> Result<Step, IndexError> {
         let position = index.position()?;
         let entries = log.read(position.lsn.next(), self.batch)?;
+        let arena = Bump::new();
         let mut upto = position;
         let mut docs = Vec::new();
         for entry in &entries {
@@ -122,7 +123,7 @@ impl Indexer {
                 lsn: entry.lsn,
                 topic_chain,
             };
-            docs.extend(self.parsers.parse(entry));
+            self.parsers.parse(entry, &arena, &mut docs);
         }
         if upto == position {
             return Ok(Step::CaughtUp(position.lsn));
@@ -140,7 +141,7 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 mod tests {
 
     use super::*;
-    use crate::index::{Doc, DocId, DocKey, IndexRead, Kind, MemoryIndex, Parser};
+    use crate::index::{Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MemoryIndex, Parser};
     use crate::log::conformance::{push, stream};
     use crate::log::{Entry, Harness, MemoryLog, TopicId};
 
@@ -151,7 +152,7 @@ mod tests {
     struct Words;
 
     impl Parser for Words {
-        fn parse(&self, entry: &Entry) -> Vec<Doc> {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
             let crate::log::Kept::Whole(bytes) = &entry.kept else {
                 panic!("test lines are whole");
             };
@@ -159,13 +160,13 @@ mod tests {
             let [key, kind, call, tool, text] = line.splitn(5, ' ').collect::<Vec<_>>()[..] else {
                 panic!("malformed test line {line:?}");
             };
-            let some = |word: &str| (word != "-").then(|| word.to_owned());
-            vec![Doc {
+            let some = |word: &'b str| (word != "-").then_some(word);
+            out.push(DocRef {
                 id: DocId {
                     lsn: entry.lsn,
                     n: 0,
                 },
-                key: DocKey::Record(key.to_owned()),
+                key: KeyRef::Record(key),
                 ts: None,
                 session: None,
                 agent: None,
@@ -176,9 +177,9 @@ mod tests {
                 },
                 tool: some(tool),
                 call: some(call),
-                text: text.to_owned(),
+                text,
                 truncated: false,
-            }]
+            });
         }
     }
 

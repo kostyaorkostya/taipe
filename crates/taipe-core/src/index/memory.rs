@@ -74,10 +74,11 @@ impl IndexWrite for MemoryIndex {
         Ok(())
     }
 
-    fn apply(&mut self, batch: Batch) -> Result<(), StorageError> {
+    fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
         assert!(self.header.is_some(), "apply before reset");
         batch.assert_follows(self.position()?.lsn);
-        for mut doc in batch.docs {
+        for doc in &batch.docs {
+            let mut doc = doc.to_doc();
             if !self.keys.insert((doc.key.clone(), doc.id.n)) {
                 continue;
             }

@@ -1522,6 +1522,7 @@ name = "taipe-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bumpalo",
  "bytes",
  "thiserror",
 ]
@@ -1530,6 +1531,7 @@ dependencies = [
 name = "taipe-parsers"
 version = "0.1.0"
 dependencies = [
+ "bumpalo",
  "bytes",
  "dhat",
  "jiff",

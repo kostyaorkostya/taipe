@@ -10,12 +10,16 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use taipe_core::index::Bump;
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 const CEILING: usize = 1 << 20;
+
+/// Entries per batch, parsed into one arena as the indexer does.
+const BATCH: usize = 1000;
 
 fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -82,8 +86,13 @@ fn allocations_per_doc() {
     let before = dhat::HeapStats::get();
     let mut docs = 0u64;
     let mut text = 0u64;
-    for entry in &entries {
-        let parsed = black_box(parsers.parse(entry));
+    for batch in entries.chunks(BATCH) {
+        let arena = Bump::new();
+        let mut parsed = Vec::new();
+        for entry in batch {
+            parsers.parse(entry, &arena, &mut parsed);
+        }
+        let parsed = black_box(parsed);
         docs += parsed.len() as u64;
         text += parsed.iter().map(|doc| doc.text.len() as u64).sum::<u64>();
     }

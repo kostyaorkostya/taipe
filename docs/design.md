@@ -282,7 +282,7 @@ conflict on it reports that head.
 
 ```rust
 pub trait Parser: Send + Sync {
-    fn parse(&self, entry: &Entry) -> Vec<Doc>;
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>);
 }
 
 pub trait IndexRead {
@@ -295,7 +295,7 @@ pub trait IndexRead {
 
 pub trait IndexWrite: IndexRead {
     fn reset(&mut self, header: Header) -> Result<(), StorageError>;
-    fn apply(&mut self, batch: Batch) -> Result<(), StorageError>;
+    fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError>;
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError>;
 }
 
@@ -303,7 +303,7 @@ pub struct Header { pub seed: Digest, pub parsers: u32 }
 
 pub struct Checkpoint { pub lsn: Lsn, pub topic_chain: Digest }
 
-pub struct Batch { pub docs: Vec<Doc>, pub upto: Checkpoint }
+pub struct Batch<'b> { pub docs: Vec<DocRef<'b>>, pub upto: Checkpoint }
 
 pub struct Doc {
     pub id: DocId,              // (lsn, n): the n-th doc parsed from an entry
@@ -325,6 +325,19 @@ pub enum DocKey {
 }
 
 pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Thinking, Other }
+
+pub struct DocRef<'b> {         // a Doc borrowing its strings
+    pub id: DocId,
+    pub key: KeyRef<'b>,
+    pub ts: Option<Timestamp>,
+    pub session: Option<&'b str>,
+    pub agent: Option<&'b str>,
+    pub kind: Kind,
+    pub tool: Option<&'b str>,
+    pub call: Option<&'b str>,
+    pub text: &'b str,
+    pub truncated: bool,
+}
 ```
 
 - Indexing is a fold over the log: the indexer reads from its position,
@@ -334,6 +347,12 @@ pub enum Kind { Prompt, Response, ToolCall, ToolOutput, Thinking, Other }
 - A parser sees one entry and nothing else, so an index's state is a
   function of the log up to its position and the parsers' version, and
   rebuilding it from LSN 0 gives the same results.
+- A batch's docs live only until it is applied, so a parser hands out
+  `DocRef`s that borrow from their entry, or from an arena the indexer
+  makes for the batch and drops after it, rather than owned `Doc`s: a
+  string needs a copy only when parsing had to rewrite it, and the copy
+  costs a bump in the arena, not a heap allocation. Readers get owned
+  `Doc`s, which outlive any batch.
 - The index is its own database, so indexing never takes the log's writer
   lock, and a power loss can leave it ahead of the log. Each batch records
   a checkpoint, the topic chain at its last LSN. On open the indexer

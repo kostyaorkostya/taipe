@@ -320,7 +320,12 @@ fn run_index(index: &mut dyn IndexWrite, op: &IndexOp) {
                 docs.extend((0..).zip(specs).map(|(n, spec)| doc(lsn, n, spec)));
             }
             let upto = checkpoint(position.0 + entries.len().max(1) as u64);
-            index.apply(Batch { docs, upto }).unwrap();
+            index
+                .apply(Batch {
+                    docs: docs.iter().map(Doc::view).collect(),
+                    upto,
+                })
+                .unwrap();
         }
         IndexOp::Rewind(back) => {
             let position = index.position().unwrap().lsn;

@@ -125,10 +125,10 @@ fn output(lsn: u64, key: &str, call: &str) -> Doc {
 /// # Panics
 ///
 /// Panics if the index fails.
-pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: Vec<Doc>) {
+pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: impl AsRef<[Doc]>) {
     index
         .apply(Batch {
-            docs,
+            docs: docs.as_ref().iter().map(Doc::view).collect(),
             upto: checkpoint(upto),
         })
         .expect("apply");

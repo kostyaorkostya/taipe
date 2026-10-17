@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
@@ -7,8 +8,8 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind, SessionId,
-    Timestamp,
+    Batch, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, KeyRef, Kind,
+    SessionId, Timestamp,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 
@@ -225,7 +226,7 @@ impl IndexWrite for SqliteIndex {
         Ok(tx.commit()?)
     }
 
-    fn apply(&mut self, batch: Batch) -> Result<(), StorageError> {
+    fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.apply(&batch)?;
         Ok(tx.commit()?)
@@ -299,7 +300,7 @@ impl<'c> IndexTx<'c> {
         Ok(())
     }
 
-    fn apply(&self, batch: &Batch) -> Result<()> {
+    fn apply(&self, batch: &Batch<'_>) -> Result<()> {
         assert!(self.has_header()?, "apply before reset");
         batch.assert_follows(self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn);
         for doc in &batch.docs {
@@ -338,19 +339,23 @@ impl<'c> IndexTx<'c> {
             .query_row("SELECT EXISTS (SELECT 1 FROM header)", [], |row| row.get(0))?)
     }
 
-    fn insert(&self, doc: &Doc) -> Result<()> {
-        let tool = match (&doc.tool, doc.kind, &doc.call) {
-            (None, Kind::ToolOutput, Some(call)) => self
-                .0
-                .prepare_cached(
-                    "SELECT tool FROM docs WHERE kind = 2 AND call = :call ORDER BY lsn, n LIMIT 1",
-                )?
-                .query_row(named_params! { ":call": call }, |row| {
-                    row.get::<_, Option<String>>("tool")
-                })
-                .optional()?
-                .flatten(),
-            _ => doc.tool.clone(),
+    fn insert(&self, doc: &DocRef<'_>) -> Result<()> {
+        let looked_up: Option<String>;
+        let tool = match (doc.tool, doc.kind, doc.call) {
+            (None, Kind::ToolOutput, Some(call)) => {
+                looked_up = self
+                    .0
+                    .prepare_cached(
+                        "SELECT tool FROM docs WHERE kind = 2 AND call = :call ORDER BY lsn, n LIMIT 1",
+                    )?
+                    .query_row(named_params! { ":call": call }, |row| {
+                        row.get::<_, Option<String>>("tool")
+                    })
+                    .optional()?
+                    .flatten();
+                looked_up.as_deref()
+            }
+            _ => doc.tool,
         };
         let key = StoredKey::from(&doc.key);
         let id: Option<i64> = self
@@ -370,7 +375,7 @@ impl<'c> IndexTx<'c> {
                     ":key_kind": key.kind,
                     ":key": key.bytes,
                     ":ts": doc.ts.map(|ts| ts.0),
-                    ":session": doc.session.as_ref().map(|session| &session.0),
+                    ":session": doc.session,
                     ":agent": doc.agent,
                     ":kind": KindCode(doc.kind),
                     ":tool": tool,
@@ -394,7 +399,7 @@ fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
     let key_column = row.as_ref().column_index("key")?;
     let key = StoredKey {
         kind: row.get("key_kind")?,
-        bytes: row.get(key_column)?,
+        bytes: Cow::Owned(row.get(key_column)?),
     };
     Ok(Doc {
         id: DocId {
@@ -448,39 +453,44 @@ impl FromSql for KindCode {
 /// A [`DocKey`] as stored. A [`DocKey::Line`] is its identity and digest,
 /// which have fixed widths, followed by its path, so distinct keys never
 /// share an encoding.
-struct StoredKey {
+struct StoredKey<'k> {
     kind: i64,
-    bytes: Vec<u8>,
+    bytes: Cow<'k, [u8]>,
 }
 
-impl From<&DocKey> for StoredKey {
-    fn from(key: &DocKey) -> Self {
+impl<'k> From<&'k KeyRef<'k>> for StoredKey<'k> {
+    fn from(key: &'k KeyRef<'k>) -> Self {
         match key {
-            DocKey::Record(id) => Self {
+            KeyRef::Record(id) => Self {
                 kind: 0,
-                bytes: id.as_bytes().to_vec(),
+                bytes: Cow::Borrowed(id.as_bytes()),
             },
-            DocKey::Line { stream, digest } => {
+            KeyRef::Line { stream, digest } => {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(&stream.identity.0.to_le_bytes());
                 bytes.extend_from_slice(digest.as_bytes());
                 bytes.extend_from_slice(path_bytes(stream));
-                Self { kind: 1, bytes }
+                Self {
+                    kind: 1,
+                    bytes: Cow::Owned(bytes),
+                }
             }
-            DocKey::Stub(digest) => Self {
+            KeyRef::Stub(digest) => Self {
                 kind: 2,
-                bytes: digest.as_bytes().to_vec(),
+                bytes: Cow::Borrowed(digest.as_bytes()),
             },
         }
     }
 }
 
-impl TryFrom<StoredKey> for DocKey {
+impl TryFrom<StoredKey<'_>> for DocKey {
     type Error = FromSqlError;
 
-    fn try_from(key: StoredKey) -> FromSqlResult<Self> {
+    fn try_from(key: StoredKey<'_>) -> FromSqlResult<Self> {
         let decoded = match key.kind {
-            0 => String::from_utf8(key.bytes).ok().map(DocKey::Record),
+            0 => String::from_utf8(key.bytes.into_owned())
+                .ok()
+                .map(DocKey::Record),
             1 => key
                 .bytes
                 .split_first_chunk::<8>()
@@ -494,7 +504,7 @@ impl TryFrom<StoredKey> for DocKey {
                         digest: Digest::from_bytes(*digest),
                     })
                 }),
-            2 => <[u8; 32]>::try_from(key.bytes.as_slice())
+            2 => <[u8; 32]>::try_from(key.bytes.as_ref())
                 .ok()
                 .map(|digest| DocKey::Stub(Digest::from_bytes(digest))),
             _ => None,
@@ -508,8 +518,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use taipe_core::index::{
-        Doc, DocKey, IndexRead, IndexWrite, Indexer, Parser, Parsers, Recovery, Step,
-        match_expression, trigrams,
+        Bump, DocId, DocRef, IndexRead, IndexWrite, Indexer, KeyRef, Kind, Parser, Parsers,
+        Recovery, Step, match_expression, trigrams,
     };
     use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit};
     use tempfile::TempDir;
@@ -747,22 +757,25 @@ mod tests {
     struct Lines;
 
     impl Parser for Lines {
-        fn parse(&self, entry: &Entry) -> Vec<Doc> {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
             let Kept::Whole(bytes) = &entry.kept else {
                 panic!("test lines are whole");
             };
-            vec![Doc {
-                key: DocKey::Line {
-                    stream: entry.stream.clone(),
+            out.push(DocRef {
+                id: DocId { lsn: entry.lsn, n: 0 },
+                key: KeyRef::Line {
+                    stream: &entry.stream,
                     digest: entry.digest,
                 },
-                ..doc(
-                    entry.lsn.0,
-                    0,
-                    "",
-                    std::str::from_utf8(bytes).unwrap().trim_end(),
-                )
-            }]
+                ts: None,
+                session: None,
+                agent: None,
+                kind: Kind::Other,
+                tool: None,
+                call: None,
+                text: std::str::from_utf8(bytes).unwrap().trim_end(),
+                truncated: false,
+            });
         }
     }
 

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use bytes::Bytes;
-use taipe_core::index::{Doc, DocKey, Kind, Parser, SessionId, Timestamp};
+use taipe_core::index::{Bump, Doc, DocKey, DocRef, Kind, Parser, SessionId, Timestamp};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 use super::{ClaudeCode, MAX_DOCS};
@@ -23,8 +23,15 @@ fn entry(kept: Kept) -> Entry {
     }
 }
 
+fn parse_entry(entry: &Entry) -> Vec<Doc> {
+    let arena = Bump::new();
+    let mut out = Vec::new();
+    ClaudeCode.parse(entry, &arena, &mut out);
+    out.iter().map(DocRef::to_doc).collect()
+}
+
 fn parse(line: &str) -> Vec<Doc> {
-    ClaudeCode.parse(&entry(Kept::Whole(Bytes::from(line.to_owned()))))
+    parse_entry(&entry(Kept::Whole(Bytes::from(line.to_owned()))))
 }
 
 fn one(line: &str) -> Doc {
@@ -204,7 +211,7 @@ fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
         prefix: Bytes::from_static(b"{\"type\":\"user\",\"message\":{\"content\":\"start"),
         suffix: Bytes::from_static(b"end\"},\"uuid\":\"u-9\"}"),
     });
-    let docs = ClaudeCode.parse(&entry);
+    let docs = parse_entry(&entry);
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].key, DocKey::Stub(entry.digest));
     assert!(docs[0].truncated);
