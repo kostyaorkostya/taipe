@@ -1579,6 +1579,7 @@ dependencies = [
  "proptest",
  "rusqlite",
  "taipe-core",
+ "taipe-parsers",
  "tempfile",
  "thiserror",
  "zstd",
