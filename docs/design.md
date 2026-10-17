@@ -675,8 +675,12 @@ working across releases without changes of its own.
   object of the Anthropic Messages API: `role`, and content blocks of type
   `text`, `tool_use` (`name`, `input`), `tool_result` (`tool_use_id`) and
   `thinking`.
-- One doc per content block, with every string value inside it joined as
-  its text. The kind comes from the role and the block type alone: user
+- One doc per content block. A known block's text is the strings of the
+  fields the API documents for it: `text`, `thinking`, a `tool_use`'s
+  `name` and `input`, a `tool_result`'s `content`; fields an agent adds,
+  such as Claude Code's `caller`, stay out. Any other block's text is all
+  its strings but its `type`. The kind comes from the role and the block
+  type alone: user
   text is a `Prompt`, assistant text a `Response`, `tool_use` a `ToolCall`
   with its `name` as `tool`, `tool_result` a `ToolOutput` with its
   `tool_use_id` as `call`, `thinking` `Thinking`, any other block `Other`.
@@ -686,17 +690,22 @@ working across releases without changes of its own.
 - From the wrapper a parser reads only the record id, session, subagent and
   time, here `uuid`, `sessionId`, `agentId` and `timestamp`, when present.
   Of records without a `message`, only `ai-title` and `attachment` are
-  indexed, as `Other` docs of all their strings; the rest are metadata.
+  indexed, each as one `Other` doc of its strings outside a list of
+  wrapper keys (`cwd`, `version`, `parentUuid`, …); the rest are metadata.
+  A wrapper key the agent adds later costs only noise.
 - Never indexed: thinking signatures and image data, which are opaque; the
   `toolUseResult` field, which repeats the tool result in the agent's own
-  shape; records carrying a key from a short deny list of personal and
-  account fields (`userEmail`, `organizationUuid`), whose rendered copies
-  would repeat the value; and write-once files such as `tool-results/*.txt`.
+  shape; such a whole-record doc when the record carries a key from a
+  short deny list of personal and account fields (`userEmail`,
+  `organizationUuid`), since its rendered copy would repeat the value; and
+  write-once files such as `tool-results/*.txt`.
   Personal data inside conversation text, such as emails in a tool's
   output, stays.
 - A line that does not parse, and a stub, is indexed as one `Other` doc of
   its raw text, so planting malformed records cannot hide their content
-  from search.
+  from search. A stub's text is both its ends. A record that parses but
+  whose `message` or a block has an unexpected shape keeps its id,
+  session and time; the odd part becomes an `Other` doc of its strings.
 - Parsers never change the log, so the index can always be rebuilt; a
   change to any parser bumps the parsers' version and rebuilds it.
 

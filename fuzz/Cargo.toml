@@ -1,0 +1,23 @@
+[package]
+name = "taipe-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1.12.1"
+libfuzzer-sys = "0.4"
+taipe-core = { path = "../crates/taipe-core" }
+taipe-parsers = { path = "../crates/taipe-parsers" }
+
+[[bin]]
+name = "parse_claude_code"
+path = "fuzz_targets/parse_claude_code.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

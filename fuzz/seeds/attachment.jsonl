@@ -1,0 +1,1 @@
+{"parentUuid":null,"isSidechain":false,"attachment":{"type":"session_context","context":{"userEmail":"someone@example.com"}},"type":"attachment","uuid":"u-4","timestamp":"2026-10-06T06:03:34.806Z","rendered":[{"content":"<system-reminder>\n# userEmail\nsomeone@example.com\n</system-reminder>"}],"renderedRole":"system","sessionId":"s-1"}

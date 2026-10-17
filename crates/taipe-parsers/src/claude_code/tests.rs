@@ -1,0 +1,237 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use bytes::Bytes;
+use taipe_core::index::{Doc, DocKey, Kind, Parser, SessionId, Timestamp};
+use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
+
+use super::{ClaudeCode, MAX_DOCS};
+
+fn entry(kept: Kept) -> Entry {
+    Entry {
+        lsn: Lsn(7),
+        stream: StreamId::new(IdentityId(1), "s.jsonl"),
+        harness: "claude-code".into(),
+        generation: 0,
+        seq: 0,
+        offset: 0,
+        len: kept.len(),
+        digest: Digest::of(b"line"),
+        kept,
+        redacted: false,
+        stored_digest: Digest::EMPTY_CHAIN,
+        topic_chain: Digest::EMPTY_CHAIN,
+    }
+}
+
+fn parse(line: &str) -> Vec<Doc> {
+    ClaudeCode.parse(&entry(Kept::Whole(Bytes::from(line.to_owned()))))
+}
+
+fn one(line: &str) -> Doc {
+    let mut docs = parse(line);
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    docs.remove(0)
+}
+
+const WRAPPER: &str = r#""uuid":"u-1","sessionId":"s-1","timestamp":"2026-10-06T06:03:34.806Z","cwd":"/home/a/work","version":"2.1.285""#;
+
+fn record(kind: &str, message: &str) -> String {
+    format!(r#"{{"type":"{kind}",{WRAPPER},"message":{message}}}"#)
+}
+
+#[test]
+fn typed_prompt_reads_the_wrapper_and_nothing_else_of_it() {
+    let doc = one(&record(
+        "user",
+        r#"{"role":"user","content":"why does it hang?"}"#,
+    ));
+    assert_eq!(doc.kind, Kind::Prompt);
+    assert_eq!(doc.text, "why does it hang?");
+    assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
+    assert_eq!(doc.session, Some(SessionId::from("s-1")));
+    assert_eq!(doc.ts, Some(Timestamp(1_791_266_614_806)));
+    assert_eq!((doc.id.lsn, doc.id.n), (Lsn(7), 0));
+}
+
+#[test]
+fn blocks_become_docs_numbered_by_position() {
+    let docs = parse(&record(
+        "assistant",
+        r#"{"role":"assistant","content":[
+            {"type":"thinking","thinking":"","signature":"c2lnbmF0dXJl"},
+            {"type":"text","text":"Checking the lock."},
+            {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"grep -rn \"lock\" src","description":"find locks"},"caller":{"type":"direct"}}
+        ]}"#,
+    ));
+    assert_eq!(docs.len(), 2, "empty thinking makes no doc: {docs:?}");
+    assert_eq!((docs[0].id.n, docs[0].kind), (1, Kind::Response));
+    assert_eq!(docs[0].text, "Checking the lock.");
+    assert_eq!((docs[1].id.n, docs[1].kind), (2, Kind::ToolCall));
+    assert_eq!(docs[1].tool.as_deref(), Some("Bash"));
+    assert_eq!(docs[1].call.as_deref(), Some("toolu_1"));
+    assert_eq!(docs[1].text, "Bash\ngrep -rn \"lock\" src\nfind locks");
+}
+
+#[test]
+fn tool_result_names_its_call_and_drops_images() {
+    let doc = one(&record(
+        "user",
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":[
+            {"type":"text","text":"src/lock.rs:3: lock()"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+        ]}]}"#,
+    ));
+    assert_eq!(doc.kind, Kind::ToolOutput);
+    assert_eq!(doc.call.as_deref(), Some("toolu_1"));
+    assert_eq!(doc.tool, None);
+    assert_eq!(doc.text, "src/lock.rs:3: lock()");
+}
+
+#[test]
+fn thinking_with_text_is_indexed_without_its_signature() {
+    let doc = one(&record(
+        "assistant",
+        r#"{"role":"assistant","content":[{"type":"thinking","thinking":"maybe a deadlock","signature":"c2ln"}]}"#,
+    ));
+    assert_eq!(
+        (doc.kind, doc.text.as_str()),
+        (Kind::Thinking, "maybe a deadlock")
+    );
+}
+
+#[test]
+fn unknown_blocks_and_roles_are_other() {
+    let docs = parse(&record(
+        "system",
+        r#"{"role":"system","content":[{"type":"text","text":"note"},{"type":"server_tool_use","name":"web","query":"q"}]}"#,
+    ));
+    assert_eq!(
+        docs.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        [Kind::Other, Kind::Other]
+    );
+    assert_eq!(docs[1].text, "web\nq");
+    assert_eq!(
+        parse(&record(
+            "user",
+            r#"{"role":"user","content":[{"type":"image","source":{}}]}"#
+        )),
+        []
+    );
+}
+
+#[test]
+fn titles_and_attachments_are_other_without_wrapper_noise() {
+    let doc = one(r#"{"type":"ai-title","aiTitle":"Session log search","sessionId":"s-1"}"#);
+    assert_eq!(
+        (doc.kind, doc.text.as_str()),
+        (Kind::Other, "Session log search")
+    );
+    assert_eq!(doc.session, Some(SessionId::from("s-1")));
+    assert!(matches!(doc.key, DocKey::Line { .. }));
+
+    let doc = one(&format!(
+        r#"{{"type":"attachment",{WRAPPER},"attachment":{{"type":"hook_success","content":"hook ran"}},"rendered":[{{"content":"<system-reminder>hook ran</system-reminder>"}}]}}"#
+    ));
+    assert_eq!(
+        doc.text,
+        "hook ran\n<system-reminder>hook ran</system-reminder>"
+    );
+}
+
+#[test]
+fn records_with_denied_fields_yield_nothing() {
+    let line = format!(
+        r#"{{"type":"attachment",{WRAPPER},"attachment":{{"type":"session_context","context":{{"userEmail":"a@b.c"}}}},"rendered":[{{"content":"email a@b.c"}}]}}"#
+    );
+    assert_eq!(parse(&line), []);
+}
+
+#[test]
+fn metadata_records_yield_nothing() {
+    assert_eq!(
+        parse(r#"{"type":"mode","mode":"normal","sessionId":"s-1"}"#),
+        []
+    );
+    assert_eq!(
+        parse(r#"{"type":"permission-mode","permissionMode":"auto"}"#),
+        []
+    );
+}
+
+#[test]
+fn malformed_messages_and_blocks_keep_the_record() {
+    let doc = one(&record("user", r#""just a string""#));
+    assert_eq!(
+        (doc.kind, doc.text.as_str()),
+        (Kind::Other, "just a string")
+    );
+    assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
+
+    let docs = parse(&record(
+        "user",
+        r#"{"role":"user","content":["bare", {"type":"text","text":42}, {"type":"text","text":"fine"}]}"#,
+    ));
+    assert_eq!(
+        docs.iter()
+            .map(|d| (d.id.n, d.kind, d.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, Kind::Other, "bare"), (2, Kind::Prompt, "fine")]
+    );
+    assert!(
+        docs.iter()
+            .all(|d| d.session == Some(SessionId::from("s-1")))
+    );
+}
+
+#[test]
+fn unparsable_lines_are_indexed_raw() {
+    for line in [
+        "{not json",
+        r#"{"type":"user","type":"assistant","message":{"role":"user","content":"x"}}"#,
+        r#"{"type":"user","uuid":5,"message":{"role":"user","content":"x"}}"#,
+        "{\"type\":\"user\",\"message\":\"\u{0}\"}",
+    ] {
+        let doc = one(line);
+        assert_eq!(doc.kind, Kind::Other);
+        assert_eq!(doc.text, line.replace('\0', ""));
+        assert!(matches!(doc.key, DocKey::Line { .. }));
+    }
+}
+
+#[test]
+fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
+    let entry = entry(Kept::Stub {
+        prefix: Bytes::from_static(b"{\"type\":\"user\",\"message\":{\"content\":\"start"),
+        suffix: Bytes::from_static(b"end\"},\"uuid\":\"u-9\"}"),
+    });
+    let docs = ClaudeCode.parse(&entry);
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].key, DocKey::Stub(entry.digest));
+    assert!(docs[0].truncated);
+    assert!(docs[0].text.contains("start") && docs[0].text.contains("u-9"));
+}
+
+#[test]
+fn nul_bytes_are_stripped_from_text() {
+    let doc = one(&record("user", r#"{"role":"user","content":"a\u0000b"}"#));
+    assert_eq!(doc.text, "ab");
+}
+
+#[test]
+fn blocks_past_the_limit_join_the_last_doc() {
+    let blocks: Vec<String> = (0..MAX_DOCS + 10)
+        .map(|i| format!(r#"{{"type":"text","text":"b{i}"}}"#))
+        .collect();
+    let docs = parse(&record(
+        "assistant",
+        &format!(r#"{{"role":"assistant","content":[{}]}}"#, blocks.join(",")),
+    ));
+    assert_eq!(docs.len(), MAX_DOCS);
+    let last = docs.last().unwrap();
+    assert_eq!(
+        (last.id.n, last.kind),
+        (u32::try_from(MAX_DOCS - 1).unwrap(), Kind::Other)
+    );
+    assert!(last.text.starts_with(&format!("b{}\n", MAX_DOCS - 1)));
+    assert!(last.text.ends_with(&format!("b{}", MAX_DOCS + 9)));
+}
