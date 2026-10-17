@@ -25,6 +25,7 @@ macro_rules! index_conformance {
             first_copy_of_a_record_wins,
             copies_differ_by_n,
             line_keys_are_per_stream,
+            stub_keys_span_streams,
             tool_output_takes_the_tool_of_its_call,
             tool_output_keeps_its_own_tool,
             tool_output_without_its_call_has_no_tool,
@@ -257,12 +258,22 @@ pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
         text: "naïve \"quoted\" text\nwith lines".to_owned(),
         truncated: true,
     };
-    let kinds = [Kind::Prompt, Kind::Response, Kind::ToolOutput, Kind::Other];
+    let kinds = [
+        Kind::Prompt,
+        Kind::Response,
+        Kind::ToolOutput,
+        Kind::Thinking,
+        Kind::Other,
+    ];
     let mut docs = vec![full];
     docs.extend(kinds.iter().zip(1..).map(|(&kind, n)| Doc {
         kind,
         ..doc(1, n, "plain", "")
     }));
+    docs.push(Doc {
+        key: DocKey::Stub(Digest::of(b"long line")),
+        ..doc(1, 6, "", "stub")
+    });
     apply(index, 1, docs.clone());
     assert_eq!(all(index), docs);
 }
@@ -300,6 +311,24 @@ pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
         vec![line(1, "a", "a"), line(2, "b", "b"), line(3, "a", "copy")],
     );
     assert_eq!(texts(index), ["a", "b"]);
+}
+
+pub fn stub_keys_span_streams(index: &mut dyn IndexWrite) {
+    reset(index);
+    let stub = |lsn, digest: &[u8], text: &str| Doc {
+        key: DocKey::Stub(Digest::of(digest)),
+        ..doc(lsn, 0, "", text)
+    };
+    apply(
+        index,
+        3,
+        vec![
+            stub(1, b"long", "first"),
+            stub(2, b"long", "copy in another stream"),
+            stub(3, b"other", "other"),
+        ],
+    );
+    assert_eq!(texts(index), ["first", "other"]);
 }
 
 pub fn tool_output_takes_the_tool_of_its_call(index: &mut dyn IndexWrite) {

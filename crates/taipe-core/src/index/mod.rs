@@ -133,6 +133,7 @@ pub enum Kind {
     Response,
     ToolCall,
     ToolOutput,
+    Thinking,
     Other,
 }
 
@@ -143,6 +144,9 @@ pub enum DocKey {
     Record(String),
     /// For records without an id: the line, within its stream.
     Line { stream: StreamId, digest: Digest },
+    /// For a stub, whose id may be in the bytes it dropped: the whole line's
+    /// digest, across streams.
+    Stub(Digest),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

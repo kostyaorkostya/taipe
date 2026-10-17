@@ -60,7 +60,8 @@ CREATE VIRTUAL TABLE docs_fts USING fts5 (
     text,
     content = '',
     contentless_delete = 1,
-    tokenize = 'trigram'
+    tokenize = 'trigram',
+    detail = none
 );
 ",
 );
@@ -425,6 +426,7 @@ impl ToSql for KindCode {
             Kind::ToolCall => TOOL_CALL,
             Kind::ToolOutput => 3,
             Kind::Other => 4,
+            Kind::Thinking => 5,
         }))
     }
 }
@@ -437,6 +439,7 @@ impl FromSql for KindCode {
             TOOL_CALL => Kind::ToolCall,
             3 => Kind::ToolOutput,
             4 => Kind::Other,
+            5 => Kind::Thinking,
             code => return Err(FromSqlError::OutOfRange(code)),
         }))
     }
@@ -464,6 +467,10 @@ impl From<&DocKey> for StoredKey {
                 bytes.extend_from_slice(path_bytes(stream));
                 Self { kind: 1, bytes }
             }
+            DocKey::Stub(digest) => Self {
+                kind: 2,
+                bytes: digest.as_bytes().to_vec(),
+            },
         }
     }
 }
@@ -487,6 +494,9 @@ impl TryFrom<StoredKey> for DocKey {
                         digest: Digest::from_bytes(*digest),
                     })
                 }),
+            2 => <[u8; 32]>::try_from(key.bytes.as_slice())
+                .ok()
+                .map(|digest| DocKey::Stub(Digest::from_bytes(digest))),
             _ => None,
         };
         decoded.ok_or_else(|| FromSqlError::Other("bad doc key".into()))
@@ -527,8 +537,30 @@ mod tests {
             .unwrap()
     }
 
-    /// Asserts that FTS holds exactly the stored docs: `integrity-check`
-    /// cannot compare a contentless table with anything.
+    fn trigrams(term: &str) -> Vec<String> {
+        let chars: Vec<char> = term.to_lowercase().chars().collect();
+        chars.windows(3).map(|w| w.iter().collect()).collect()
+    }
+
+    /// Returns the docs FTS names as candidates for `term`: those holding
+    /// every trigram of it, which is all a `detail=none` table can answer.
+    fn candidates(index: &SqliteIndex, term: &str) -> BTreeSet<i64> {
+        let query = trigrams(term)
+            .iter()
+            .map(|trigram| format!("\"{}\"", trigram.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        ids(
+            index,
+            "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1",
+            &query,
+        )
+    }
+
+    /// Asserts that FTS holds exactly the stored docs: the candidates for each
+    /// term are the docs whose text holds every trigram of it, no fewer and
+    /// no stale rows. `integrity-check` cannot compare a contentless table
+    /// with anything.
     fn assert_fts_matches_docs(index: &SqliteIndex, terms: &[&str]) {
         index
             .db
@@ -538,18 +570,22 @@ mod tests {
                 [],
             )
             .unwrap();
+        let docs: Vec<(i64, String)> = index
+            .db
+            .conn
+            .prepare("SELECT id, lower(text) FROM docs")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
         for term in terms {
-            let fts = ids(
-                index,
-                "SELECT rowid FROM docs_fts WHERE docs_fts MATCH '\"' || ?1 || '\"'",
-                term,
-            );
-            let docs = ids(
-                index,
-                "SELECT id FROM docs WHERE instr(lower(text), lower(?1)) > 0",
-                term,
-            );
-            assert_eq!(fts, docs, "term {term:?}");
+            let expected: BTreeSet<i64> = docs
+                .iter()
+                .filter(|(_, text)| trigrams(term).iter().all(|t| text.contains(t.as_str())))
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(candidates(index, term), expected, "term {term:?}");
         }
     }
 
@@ -568,15 +604,7 @@ mod tests {
             ],
         );
         assert_fts_matches_docs(&index, &terms);
-        assert_eq!(
-            ids(
-                &index,
-                "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1",
-                "gamma"
-            )
-            .len(),
-            1
-        );
+        assert_eq!(candidates(&index, "gamma").len(), 1);
 
         index.rewind(Lsn(1)).unwrap();
         assert_fts_matches_docs(&index, &terms);
