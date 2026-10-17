@@ -2,11 +2,13 @@
 pub mod conformance;
 mod indexer;
 mod memory;
+mod trigram;
 
 use std::collections::HashMap;
 
 pub use indexer::{IndexError, Indexer, Recovery, Step};
 pub use memory::MemoryIndex;
+pub use trigram::{NulInTerm, match_expression, trigrams};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};
 

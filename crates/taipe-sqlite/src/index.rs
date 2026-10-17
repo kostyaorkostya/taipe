@@ -509,6 +509,7 @@ mod tests {
 
     use taipe_core::index::{
         Doc, DocKey, IndexRead, IndexWrite, Indexer, Parser, Parsers, Recovery, Step,
+        match_expression, trigrams,
     };
     use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit};
     use tempfile::TempDir;
@@ -537,19 +538,11 @@ mod tests {
             .unwrap()
     }
 
-    fn trigrams(term: &str) -> Vec<String> {
-        let chars: Vec<char> = term.to_lowercase().chars().collect();
-        chars.windows(3).map(|w| w.iter().collect()).collect()
-    }
-
     /// Returns the docs FTS names as candidates for `term`: those holding
     /// every trigram of it, which is all a `detail=none` table can answer.
     fn candidates(index: &SqliteIndex, term: &str) -> BTreeSet<i64> {
-        let query = trigrams(term)
-            .iter()
-            .map(|trigram| format!("\"{}\"", trigram.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
+        let mut query = String::new();
+        match_expression([term], &mut query).unwrap();
         ids(
             index,
             "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1",
@@ -573,7 +566,7 @@ mod tests {
         let docs: Vec<(i64, String)> = index
             .db
             .conn
-            .prepare("SELECT id, lower(text) FROM docs")
+            .prepare("SELECT id, text FROM docs")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
@@ -582,11 +575,35 @@ mod tests {
         for term in terms {
             let expected: BTreeSet<i64> = docs
                 .iter()
-                .filter(|(_, text)| trigrams(term).iter().all(|t| text.contains(t.as_str())))
+                .filter(|(_, text)| {
+                    let text = text.to_lowercase();
+                    trigrams(term).all(|t| text.contains(&t.to_lowercase()))
+                })
                 .map(|(id, _)| *id)
                 .collect();
             assert_eq!(candidates(index, term), expected, "term {term:?}");
         }
+    }
+
+    #[test]
+    fn match_expression_finds_case_multibyte_and_quotes_as_fts5_folds_them() {
+        let mut index = in_memory();
+        index.reset(HEADER).unwrap();
+        apply(
+            &mut index,
+            3,
+            vec![
+                doc(1, 0, "a", "Grüße aus Köln"),
+                doc(2, 0, "b", r#"say "hi" now"#),
+                doc(3, 0, "c", "plain text"),
+            ],
+        );
+        let found = |term: &str| candidates(&index, term).into_iter().collect::<Vec<_>>();
+        assert_eq!(found("GRÜẞE"), [1]);
+        assert_eq!(found("GRÜßE"), [1]);
+        assert_eq!(found("köln"), [1]);
+        assert_eq!(found(r#""hi""#), [2]);
+        assert_eq!(found("PLAIN"), [3]);
     }
 
     #[test]
