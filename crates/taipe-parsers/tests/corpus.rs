@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,7 @@ fn every_line_parses_within_limits() {
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut empty_by_type: BTreeMap<String, u64> = BTreeMap::new();
     let mut raw_valid_json = Vec::new();
+    let mut digest = DefaultHasher::new();
     for file in &files {
         let content = fs::read(file).unwrap();
         for line in content.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -110,6 +112,7 @@ fn every_line_parses_within_limits() {
                 with_docs += 1;
             }
             docs_total += docs.len() as u64;
+            format!("{docs:?}").hash(&mut digest);
         }
     }
     eprintln!(
@@ -117,6 +120,7 @@ fn every_line_parses_within_limits() {
         files.len()
     );
     eprintln!("docs by kind: {kinds:?}");
+    eprintln!("digest of every doc: {:016x}", digest.finish());
     eprintln!("lines without docs, by record type: {empty_by_type:?}");
     assert!(
         raw_valid_json.is_empty(),

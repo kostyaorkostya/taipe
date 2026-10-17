@@ -14,6 +14,7 @@ taipe-core.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+dhat.workspace = true
 
 [lints]
 workspace = true
