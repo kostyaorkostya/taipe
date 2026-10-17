@@ -14,6 +14,10 @@ use crate::rule::{self, MIN_MATCH_LEN, Rule, RuleError};
 use crate::span;
 
 const NFA_SIZE_LIMIT: usize = 16 << 20;
+// meta::Regex silently falls back to its PikeVM, two orders slower, if its lazy
+// DFA cannot fit this cache. The anchored DFA, built from the same rules, fails
+// to build instead, which is the only warning large rules get.
+const DFA_CACHE_CAPACITY: usize = 16 << 20;
 const STEP_BUDGET: usize = 4 * rule::MAX_MATCH_LEN;
 
 /// Redacts every match of a set of [`Rule`]s. Each match runs from its
@@ -47,7 +51,11 @@ impl RedactionRules {
             max_len = max_len.max(checked.max_len);
         }
         let regex = meta::Builder::new()
-            .configure(meta::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
+            .configure(
+                meta::Config::new()
+                    .nfa_size_limit(Some(NFA_SIZE_LIMIT))
+                    .hybrid_cache_capacity(DFA_CACHE_CAPACITY),
+            )
             .build_many_from_hir(&hirs)
             .map_err(build)?;
         let nfa = thompson::Compiler::new()
@@ -59,7 +67,11 @@ impl RedactionRules {
             .build_many_from_hir(&hirs)
             .map_err(build)?;
         let anchored = DFA::builder()
-            .configure(DFA::config().match_kind(MatchKind::All))
+            .configure(
+                DFA::config()
+                    .match_kind(MatchKind::All)
+                    .cache_capacity(DFA_CACHE_CAPACITY),
+            )
             .build_from_nfa(nfa)
             .map_err(build)?;
         Ok(Self {

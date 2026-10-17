@@ -1,6 +1,6 @@
 use regex_syntax::ParserBuilder;
+use regex_syntax::hir::Hir;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
-use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::Deserialize;
 
 /// The longest match a rule may have. It bounds the work spent on each
@@ -45,8 +45,6 @@ pub enum RuleError {
     TooShort { id: String },
     #[error("rule {id} does not start with a literal of {MIN_PREFIX_LEN} bytes or more")]
     NoPrefix { id: String },
-    #[error("rule {id} can match a double quote, and so cross a JSON string")]
-    MatchesQuote { id: String },
     #[error("rule {id} appears twice")]
     Duplicate { id: String },
     #[error("the rules do not compile")]
@@ -83,9 +81,6 @@ pub(crate) fn check(rule: &Rule) -> Result<Checked, RuleError> {
     {
         return Err(RuleError::TooShort { id: id() });
     }
-    if can_match_quote(&hir) {
-        return Err(RuleError::MatchesQuote { id: id() });
-    }
     let prefixes = Extractor::new()
         .kind(ExtractKind::Prefix)
         .extract(&hir)
@@ -105,22 +100,4 @@ pub(crate) fn check(rule: &Rule) -> Result<Checked, RuleError> {
         max_len,
         prefixes,
     })
-}
-
-fn can_match_quote(hir: &Hir) -> bool {
-    match hir.kind() {
-        HirKind::Empty | HirKind::Look(_) => false,
-        HirKind::Literal(literal) => literal.0.contains(&b'"'),
-        HirKind::Class(Class::Bytes(class)) => class
-            .ranges()
-            .iter()
-            .any(|range| range.start() <= b'"' && b'"' <= range.end()),
-        HirKind::Class(Class::Unicode(class)) => class
-            .ranges()
-            .iter()
-            .any(|range| range.start() <= '"' && '"' <= range.end()),
-        HirKind::Repetition(repetition) => can_match_quote(&repetition.sub),
-        HirKind::Capture(capture) => can_match_quote(&capture.sub),
-        HirKind::Concat(hirs) | HirKind::Alternation(hirs) => hirs.iter().any(can_match_quote),
-    }
 }

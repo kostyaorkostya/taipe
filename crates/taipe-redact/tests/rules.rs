@@ -48,66 +48,50 @@ fn stub(rules: &RedactionRules, prefix: &str, suffix: &str) -> Option<(String, S
     }
 }
 
+fn private_key() -> String {
+    format!(
+        r"-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+        "aB3".repeat(30)
+    )
+}
+
 fn samples() -> Vec<(&'static str, String)> {
     let alnum = |len| "aB3".repeat(len).chars().take(len).collect::<String>();
+    let hex = |len| "a3f9".repeat(len).chars().take(len).collect::<String>();
     vec![
         ("aws-access-token", "AKIAIOSFODNN7EXAMPLE".to_owned()),
         ("github-pat", format!("ghp_{}", alnum(36))),
         ("github-oauth", format!("gho_{}", alnum(36))),
         ("github-app-token", format!("ghs_{}", alnum(36))),
         ("github-refresh-token", format!("ghr_{}", alnum(36))),
-        (
-            "github-fine-grained-pat",
-            format!("github_pat_{}", alnum(82)),
-        ),
+        ("github-fine-grained-pat", format!("github_pat_{}", alnum(82))),
         ("gitlab-pat", format!("glpat-{}", alnum(20))),
-        ("anthropic-api-key", format!("sk-ant-api03-{}AA", alnum(93))),
-        (
-            "anthropic-admin-api-key",
-            format!("sk-ant-admin01-{}AA", alnum(93)),
-        ),
-        (
-            "openai-api-key",
-            format!("sk-proj-{}T3BlbkFJ{}", alnum(74), alnum(74)),
-        ),
+        ("anthropic-key", format!("sk-ant-oat01-{}", alnum(95))),
+        ("openai-api-key", format!("sk-proj-{}T3BlbkFJ{}", alnum(74), alnum(74))),
         ("gcp-api-key", format!("AIza{}", alnum(35))),
-        (
-            "huggingface-access-token",
-            format!("hf_{}", "abC".repeat(12)[..34].to_owned()),
-        ),
+        ("google-oauth-access-token", format!("ya29.{}", alnum(60))),
+        ("huggingface-access-token", format!("hf_{}", "abC".repeat(12))),
         ("npm-access-token", format!("npm_{}", alnum(36))),
-        (
-            "pypi-upload-token",
-            format!("pypi-AgEIcHlwaS5vcmc{}", alnum(60)),
-        ),
-        (
-            "slack-bot-token",
-            "xoxb-1234567890-1234567890-aBcDeF".to_owned(),
-        ),
-        (
-            "slack-user-token",
-            format!("xoxp-1234567890-1234567890-1234567890-{}", alnum(32)),
-        ),
-        (
-            "slack-app-token",
-            "xapp-1-A0123456789-1234567890123-abc123".to_owned(),
-        ),
-        (
-            "slack-config-access-token",
-            format!("xoxe.xoxp-1-{}", alnum(164).to_uppercase()),
-        ),
-        (
-            "slack-config-refresh-token",
-            format!("xoxe-1-{}", alnum(146).to_uppercase()),
-        ),
+        ("pypi-upload-token", format!("pypi-AgEIcHlwaS5vcmc{}", alnum(60))),
+        ("slack-bot-token", "xoxb-1234567890-1234567890-aBcDeF".to_owned()),
+        ("slack-user-token", format!("xoxp-1234567890-1234567890-1234567890-{}", alnum(32))),
+        ("slack-app-token", "xapp-1-A0123456789-1234567890123-abc123".to_owned()),
+        ("slack-config-access-token", format!("xoxe.xoxp-1-{}", alnum(164).to_uppercase())),
+        ("slack-config-refresh-token", format!("xoxe-1-{}", alnum(146).to_uppercase())),
         ("stripe-access-token", format!("sk_live_{}", alnum(24))),
-        (
-            "private-key",
-            format!(
-                r"-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
-                alnum(64)
-            ),
-        ),
+        ("age-secret-key", format!("AGE-SECRET-KEY-1{}", &"QPZRY9X8GF".repeat(6)[..58])),
+        ("digitalocean-pat", format!("dop_v1_{}", hex(64))),
+        ("grafana-service-account-token", format!("glsa_{}_{}", alnum(32), hex(8))),
+        ("sendgrid-api-token", format!("SG.{}.{}", alnum(22), alnum(43))),
+        ("sentry-org-token", format!("sntrys_eyJpYXQiO{}", alnum(80))),
+        ("shopify-access-token", format!("shpat_{}", hex(32))),
+        ("vault-service-token", format!("hvs.{}", alnum(95))),
+        ("docker-pat", format!("dckr_pat_{}", alnum(27))),
+        ("tailscale-key", format!("tskey-auth-{}", alnum(40))),
+        ("jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_owned()),
+        ("url-userinfo", "://admin:hunter2@".to_owned()),
+        ("private-key", private_key()),
+        ("private-key-truncated", format!(r"-----BEGIN PRIVATE KEY-----\n{}\n{}", alnum(64), alnum(20))),
     ]
 }
 
@@ -149,7 +133,7 @@ fn leaves_lines_without_secrets_alone() {
     for line in [
         r#"{"text":"the AKIA prefix alone, ghp_short, sk-ant-api03-short"}"#,
         r#"{"text":"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"}"#,
-        r#"{"text":"AKIAIOSFODNN7EXAMPLEXYZ"}"#,
+        r#"{"text":"postgres://localhost:5432/db, user@example.com"}"#,
         "",
     ] {
         assert_eq!(redacted(&rules, line), None, "{line}");
@@ -185,7 +169,7 @@ fn a_match_runs_to_the_furthest_end_any_rule_reaches() {
 #[test]
 fn a_private_key_keeps_its_closing_quote() {
     let rules = rules();
-    let (_, key) = samples().pop().unwrap();
+    let key = private_key();
     let line = format!(r#"{{"key":"{key}","next":"KEY-----"}}"#);
     assert_eq!(
         redacted(&rules, &line).as_deref(),
@@ -291,14 +275,6 @@ fn rejects_rules_that_could_run_slow_or_destroy_text() {
     ));
     assert!(matches!(reject("[a-z]{8,16}"), RuleError::NoPrefix { .. }));
     assert!(matches!(reject("t[a-z]{8,16}"), RuleError::NoPrefix { .. }));
-    assert!(matches!(
-        reject("tok_[^x]{8,16}"),
-        RuleError::MatchesQuote { .. }
-    ));
-    assert!(matches!(
-        reject("tok_.{8,16}"),
-        RuleError::MatchesQuote { .. }
-    ));
 }
 
 #[test]
@@ -379,4 +355,43 @@ fn rejects_unknown_fields_in_the_rules_file() {
     ] {
         assert!(parse(toml).is_err(), "{toml}");
     }
+}
+
+#[test]
+fn redacts_the_whole_run_of_a_longer_token() {
+    let rules = rules();
+    let token = format!("ghp_{}", "aB3".repeat(20));
+    assert_eq!(
+        redacted(&rules, &format!(r#"{{"t":"{token}"}}"#)).as_deref(),
+        Some(r#"{"t":"[REDACTED]"}"#)
+    );
+}
+
+#[test]
+fn redacts_a_token_followed_by_a_word_byte() {
+    let rules = rules();
+    assert_eq!(
+        redacted(&rules, r#"{"t":"AKIAIOSFODNN7EXAMPLE_backup"}"#).as_deref(),
+        Some(r#"{"t":"[REDACTED]_backup"}"#)
+    );
+}
+
+#[test]
+fn redacts_a_private_key_with_no_end() {
+    let rules = rules();
+    let body = "aB3".repeat(40);
+    let line = format!(r#"{{"t":"-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}","n":1}}"#);
+    assert_eq!(
+        redacted(&rules, &line).as_deref(),
+        Some(r#"{"t":"[REDACTED]","n":1}"#)
+    );
+}
+
+#[test]
+fn redacts_the_password_in_a_url() {
+    let rules = rules();
+    assert_eq!(
+        redacted(&rules, r#"{"t":"postgres://admin:hunter2@db:5432/app"}"#).as_deref(),
+        Some(r#"{"t":"postgres[REDACTED]db:5432/app"}"#)
+    );
 }

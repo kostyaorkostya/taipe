@@ -1,59 +1,61 @@
-# Formats adapted from gitleaks' rules (https://github.com/gitleaks/gitleaks,
-# MIT, Copyright (c) 2019 Zachary Rice), with unbounded repetitions bounded,
-# trailing delimiter groups dropped, and no leading \b: in JSON a secret may
-# follow an escape such as \n, whose letter is a word byte.
+# A starting set of rules, many adapted from gitleaks' rules
+# (https://github.com/gitleaks/gitleaks, MIT, Copyright (c) 2019 Zachary Rice).
+# Repetitions are bounded and consume the whole token run, so a longer token
+# leaks no tail. No rule starts or ends with \b: in JSON a secret may follow
+# an escape such as \n, whose letter is a word byte, and a trailing \b misses
+# a token followed by a word byte.
 
 [[rules]]
 id = "aws-access-token"
-regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b'''
+regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16,64}'''
 
 [[rules]]
 id = "github-pat"
-regex = '''ghp_[0-9a-zA-Z]{36}'''
+regex = '''ghp_[0-9a-zA-Z]{36,255}'''
 
 [[rules]]
 id = "github-oauth"
-regex = '''gho_[0-9a-zA-Z]{36}'''
+regex = '''gho_[0-9a-zA-Z]{36,255}'''
 
 [[rules]]
 id = "github-app-token"
-regex = '''(?:ghu|ghs)_[0-9a-zA-Z]{36}'''
+regex = '''(?:ghu|ghs)_[0-9a-zA-Z]{36,255}'''
 
 [[rules]]
 id = "github-refresh-token"
-regex = '''ghr_[0-9a-zA-Z]{36}'''
+regex = '''ghr_[0-9a-zA-Z]{36,255}'''
 
 [[rules]]
 id = "github-fine-grained-pat"
-regex = '''github_pat_\w{82}'''
+regex = '''github_pat_\w{82,255}'''
 
 [[rules]]
 id = "gitlab-pat"
-regex = '''glpat-[\w-]{20}'''
+regex = '''glpat-[\w-]{20,255}'''
 
 [[rules]]
-id = "anthropic-api-key"
-regex = '''sk-ant-api03-[a-zA-Z0-9_\-]{93}AA'''
-
-[[rules]]
-id = "anthropic-admin-api-key"
-regex = '''sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA'''
+id = "anthropic-key"
+regex = '''sk-ant-[a-z]{2,8}[0-9]{2}-[\w-]{20,255}'''
 
 [[rules]]
 id = "openai-api-key"
-regex = '''sk-(?:(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})|[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})\b'''
+regex = '''sk-(?:(?:proj|svcacct|admin)-)?[\w-]{20,255}T3BlbkFJ[\w-]{20,255}'''
 
 [[rules]]
 id = "gcp-api-key"
-regex = '''AIza[\w-]{35}'''
+regex = '''AIza[\w-]{35,255}'''
+
+[[rules]]
+id = "google-oauth-access-token"
+regex = '''ya29\.[\w.-]{20,2048}'''
 
 [[rules]]
 id = "huggingface-access-token"
-regex = '''hf_(?i:[a-z]{34})\b'''
+regex = '''hf_[a-zA-Z]{34,255}'''
 
 [[rules]]
 id = "npm-access-token"
-regex = '''(?i)npm_[a-z0-9]{36}\b'''
+regex = '''(?i:npm_)[a-zA-Z0-9]{36,255}'''
 
 [[rules]]
 id = "pypi-upload-token"
@@ -61,28 +63,76 @@ regex = '''pypi-AgEIcHlwaS5vcmc[\w-]{50,1000}'''
 
 [[rules]]
 id = "slack-bot-token"
-regex = '''xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]{0,64}'''
+regex = '''xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]{0,255}'''
 
 [[rules]]
 id = "slack-user-token"
-regex = '''xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}'''
+regex = '''xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,255}'''
 
 [[rules]]
 id = "slack-app-token"
-regex = '''(?i)xapp-\d-[A-Z0-9]{1,64}-\d{1,64}-[a-z0-9]{1,128}'''
+regex = '''(?i)xapp-\d-[A-Z0-9]{1,64}-\d{1,64}-[a-z0-9]{1,255}'''
 
 [[rules]]
 id = "slack-config-access-token"
-regex = '''(?i)xoxe\.xox[bp]-\d-[A-Z0-9]{163,166}'''
+regex = '''(?i)xoxe\.xox[bp]-\d-[A-Z0-9]{163,255}'''
 
 [[rules]]
 id = "slack-config-refresh-token"
-regex = '''(?i)xoxe-\d-[A-Z0-9]{146}'''
+regex = '''(?i)xoxe-\d-[A-Z0-9]{146,255}'''
 
 [[rules]]
 id = "stripe-access-token"
-regex = '''(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99}\b'''
+regex = '''(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,255}'''
+
+[[rules]]
+id = "age-secret-key"
+regex = '''AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}'''
+
+[[rules]]
+id = "digitalocean-pat"
+regex = '''dop_v1_[a-f0-9]{64,255}'''
+
+[[rules]]
+id = "grafana-service-account-token"
+regex = '''glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8,255}'''
+
+[[rules]]
+id = "sendgrid-api-token"
+regex = '''SG\.[\w.=-]{66,255}'''
+
+[[rules]]
+id = "sentry-org-token"
+regex = '''sntrys_eyJpYXQiO[\w+/=]{20,1000}'''
+
+[[rules]]
+id = "shopify-access-token"
+regex = '''shpat_[a-fA-F0-9]{32,255}'''
+
+[[rules]]
+id = "vault-service-token"
+regex = '''hvs\.[\w-]{90,255}'''
+
+[[rules]]
+id = "docker-pat"
+regex = '''dckr_pat_[\w-]{27,255}'''
+
+[[rules]]
+id = "tailscale-key"
+regex = '''tskey-[a-z]{3,8}-[\w-]{20,255}'''
+
+[[rules]]
+id = "jwt"
+regex = '''eyJ[\w-]{10,1000}\.eyJ[\w-]{10,4000}\.[\w-]{0,1000}'''
+
+[[rules]]
+id = "url-userinfo"
+regex = '''://[^\s/:@"\\]{1,256}:[^\s/@"\\]{3,256}@'''
 
 [[rules]]
 id = "private-key"
 regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[^"]{64,16000}?KEY(?: BLOCK)?-----'''
+
+[[rules]]
+id = "private-key-truncated"
+regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=\r\n]|\\[nr]){64,8000}'''

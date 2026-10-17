@@ -181,29 +181,36 @@ pub enum Kept {
 - The server redacts secrets before it stores a line: each match of a
   configurable list of token formats with distinctive prefixes (AWS
   `AKIA…`, GitHub `ghp_…` and `github_pat_…`, `sk-ant-…`, Slack and Stripe
-  keys, private key blocks; adapted from gitleaks' rules) is replaced by
-  `[REDACTED]`. The placeholder does not name the rule, so stored
-  entries reveal nothing of the configuration and rules can change freely.
-  A redacted entry is kept the way a stub is: `digest` and `len` stay those
-  of the line the collector sent, so offsets, chains, resume and duplicate
-  detection are unaffected, and `redacted` marks it. Redaction is final,
-  which is why only formats that rarely match anything else qualify; rules
-  that guess by entropy would hit the commit hashes, digests and ids logs
-  are full of.
+  keys, JWTs, the password in a URL, private key blocks with or without
+  their end) is replaced by `[REDACTED]`. The placeholder does not name the
+  rule, so stored entries reveal nothing of the configuration and rules can
+  change freely. A redacted entry is kept the way a stub is: `digest` and
+  `len` stay those of the line the collector sent, so offsets, chains,
+  resume and duplicate detection are unaffected, and `redacted` marks it.
+  Redaction is final, which is why only formats that rarely match anything
+  else qualify; rules that guess by entropy would hit the commit hashes,
+  digests and ids logs are full of.
 - A rule is a regex over bytes (`taipe-redact`, on regex-automata). A rule
   deserializes from an `id` and a `regex`, and refuses unknown fields; the
   server's configuration holds the list. No rules are built in.
-  `crates/taipe-redact/rules.toml` is a starting set in the shape of
-  gitleaks' config. The `id` names a rule in errors only. A rule is refused unless every match is between 8 bytes and 16 KiB long, every
-  match starts with one of a finite set of literals of 3 bytes or more, and
-  no match can contain `"`. The bound and the literal keep redaction linear
-  in the line's length. Excluding the quote keeps a match inside one JSON
-  string. All rules compile into one automaton. A match runs from its
-  leftmost start to the furthest end any rule reaches from there.
-  Overlapping matches merge. A replaced span widens so that it cuts no
-  JSON escape and no UTF-8 sequence, so a redacted line still parses.
-  Rules do not start with `\b`: in JSON a secret may follow an escape
-  such as `\n`, whose letter is a word byte.
+  `crates/taipe-redact/rules.toml` is a starting set, many adapted from
+  gitleaks' rules. The `id` names a rule in errors only. A rule is refused
+  unless every match is between 8 bytes and 16 KiB long and starts with
+  one of a finite set of literals of 3 bytes or more. The length bound
+  keeps redaction linear in the line's length; the literal is what the
+  prefix cut of a stub looks for, and keeps rules precise. All rules
+  compile into one automaton. A match runs from its leftmost start to the
+  furthest end any rule reaches from there, and overlapping matches merge.
+  A replaced span widens so that it cuts no UTF-8 sequence.
+- Matching runs on the raw line, not on parsed JSON, so a redacted line
+  usually still parses but is not guaranteed to: a match that takes a
+  string's closing quote or half of an escape breaks it, and the harness
+  parser treats such a line like any other it cannot parse. The starting
+  rules never match a quote, and start and end outside escapes. They do
+  not start or end with `\b`, since in JSON a secret may follow an escape
+  such as `\n`, whose letter is a word byte. Their final repetitions run to
+  the end of a token's alphabet, so a token longer than expected leaves no
+  tail behind.
 - A stub's prefix and suffix are cut out of a longer line, so a secret may
   run past either cut. In the prefix, a match that starts with a rule's
   whole literal and is still alive at the cut is redacted up to the cut. A

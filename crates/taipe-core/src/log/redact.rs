@@ -1,7 +1,7 @@
 use super::Kept;
 
 /// What replaces each secret. JSON never escapes any of its bytes, so a line
-/// that parsed before redaction still parses after it.
+/// that parsed before redaction usually still parses after it.
 pub const PLACEHOLDER: &[u8] = b"[REDACTED]";
 
 /// Removes secrets from what the log keeps of a line, before it is stored.
