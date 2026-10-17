@@ -741,9 +741,13 @@ working across releases without changes of its own.
   the agent's private markers, and a reader can always fetch the context.
 - From the wrapper a parser reads only the record id, session, subagent and
   time, here `uuid`, `sessionId`, `agentId` and `timestamp`, when present.
-  Of records without a `message`, only `ai-title` and `attachment` are
-  indexed, each as one `Other` doc of its strings outside a list of
-  wrapper keys (`cwd`, `version`, `parentUuid`, …); the rest are metadata.
+  Of records without a `message`, `ai-title`, `summary` (the title older
+  versions wrote) and `attachment` are indexed, each as one `Other` doc of
+  its strings outside a list of wrapper keys (`cwd`, `version`,
+  `parentUuid`, …), and `system` as one `Other` doc of its `content`, such
+  as a recap of the session (`away_summary`) or a warning; its other fields
+  are hook paths and timings. The rest are metadata, and `queue-operation`
+  holds text that reaches the transcript again as a user turn.
   A wrapper key the agent adds later costs only noise.
 - Never indexed: thinking signatures and image data, which are opaque; the
   `toolUseResult` field, which repeats the tool result in the agent's own

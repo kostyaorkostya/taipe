@@ -56,6 +56,8 @@ struct Record<'a> {
     timestamp: Option<Str<'a>>,
     #[serde(borrow, default)]
     message: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    content: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +151,13 @@ fn parse_line<'b>(
         return docs.message(message, out);
     }
     match record.kind.as_deref() {
-        Some("ai-title" | "attachment") => docs.whole_record(line, out),
+        Some("ai-title" | "summary" | "attachment") => docs.whole_record(line, out),
+        Some("system") => {
+            if let Some(content) = record.content {
+                out.extend(docs.other(0, content)?);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

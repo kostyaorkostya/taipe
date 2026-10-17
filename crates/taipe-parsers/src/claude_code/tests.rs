@@ -146,6 +146,35 @@ fn titles_and_attachments_are_other_without_wrapper_noise() {
 }
 
 #[test]
+fn old_titles_and_system_content_are_other() {
+    let doc = one(r#"{"type":"summary","summary":"Tested edge cases","leafUuid":"edge_011"}"#);
+    assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, "Tested edge cases"));
+
+    let doc = one(&format!(
+        r#"{{"type":"system","subtype":"away_summary",{WRAPPER},"content":"We are adding a transport.","isMeta":false}}"#
+    ));
+    assert_eq!(
+        (doc.kind, doc.text.as_str()),
+        (Kind::Other, "We are adding a transport.")
+    );
+    assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
+    assert_eq!(
+        parse(&format!(
+            r#"{{"type":"system","subtype":"turn_duration",{WRAPPER},"durationMs":5,"hookInfos":[{{"command":"/hook.sh"}}]}}"#
+        )),
+        []
+    );
+}
+
+#[test]
+fn queued_prompts_are_left_to_their_user_turn() {
+    assert_eq!(
+        parse(r#"{"type":"queue-operation","operation":"enqueue","content":"also check the tests","sessionId":"s-1"}"#),
+        []
+    );
+}
+
+#[test]
 fn records_with_denied_fields_yield_nothing() {
     let line = format!(
         r#"{{"type":"attachment",{WRAPPER},"attachment":{{"type":"session_context","context":{{"userEmail":"a@b.c"}}}},"rendered":[{{"content":"email a@b.c"}}]}}"#
