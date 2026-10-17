@@ -404,7 +404,8 @@ pub trait Heartbeat {
 - The indexer beats a heartbeat it is given: with the LSN it is about to
   parse before each entry, and with `None` between batches and while it
   waits for the log to grow. It never knows who listens; tests record the
-  beats.
+  beats. One indexer process serves every topic and LSNs are per topic, so
+  the heartbeat a topic's step is given records the topic with each LSN.
 - In deployment the indexer runs under a watchdog: the same binary in
   another mode, which starts the indexer as its child, never parses
   anything, and restarts the child with backoff when it exits. The
@@ -416,8 +417,10 @@ pub trait Heartbeat {
   otherwise the watchdog only restarts it. A heartbeat rather than progress
   alone tells an idle indexer, waiting for new sessions, from a hung one.
 - An entry that fails twice is skipped: the watchdog restarts the child
-  with that LSN in its skip set, and the indexer applies, in that entry's
-  place, an `Other` doc that names the entry and says it was skipped. The
+  with the entry's topic and LSN in its skip set, passed in the same shared
+  page, and the indexer applies, in that entry's place, one `Other` doc
+  keyed by the entry's line, whose text says the entry was skipped and
+  why. The
   doc is stored with its batch, so the skip outlives restarts of both
   processes without state of its own; a watchdog that dies before the
   batch is applied costs one more failure to find the entry again.
@@ -630,6 +633,36 @@ ingest server's redaction rules did not recognise when it arrived.
 - Compatibility follows protobuf's evolution rules, checked with `buf lint`
   and `buf breaking`. Code is generated with prost and protox, so protoc is
   not needed.
+
+## Processes
+
+- The ingest server, the indexer and the query server share the per-topic
+  databases through SQLite's WAL, which coordinates readers and a writer
+  across processes through the `-shm` file. That needs one host and a local
+  filesystem.
+- Identities split by capability: collectors, holding `write`, connect to
+  the ingest server, and query CLIs, holding `read`, to the query server.
+  The two listeners never share an identity, nor the per-identity
+  handshake timestamps that guard against replay. Both read the control
+  database on every request, so a revocation reaches open connections in
+  either.
+- Each process writes only what it owns: the ingest server the logs, the
+  indexer the indexes, the query server nothing. Each can then run in its
+  own sandbox; the indexer needs the logs read-only, its indexes
+  read-write, and no network.
+- One indexer process serves every topic. It notices new entries by polling
+  each log's `PRAGMA data_version`, which changes whenever another
+  connection commits, and takes turns between topics with work, one batch
+  at a time, so a backfill on one topic does not starve the others. A
+  notification from the ingest server could cut the latency later; polling
+  stays as the fallback.
+- A writer watches the WAL of every database it writes and truncates it
+  past a size limit, so steady readers cannot make it grow without bound:
+  the ingest server for the logs, the indexer for the indexes.
+- The indexer's `ReadLimit` bounds a batch: its memory, at most the byte
+  budget plus one line under the ceiling, and the length of the write
+  transaction that applies it. Its numbers are open until measured on real
+  topics.
 
 ## Ingestion
 
