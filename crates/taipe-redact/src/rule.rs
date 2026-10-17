@@ -1,6 +1,7 @@
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use regex_syntax::hir::{Class, Hir, HirKind};
+use serde::Deserialize;
 
 /// The longest match a rule may have. It bounds the work spent on each
 /// candidate secret, and so keeps redaction linear in the line's length.
@@ -15,7 +16,8 @@ pub const MIN_PREFIX_LEN: usize = 3;
 
 /// A secret format: a regex over bytes, with ASCII classes. `id` names the rule
 /// in errors only; it never reaches stored data.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     pub regex: String,

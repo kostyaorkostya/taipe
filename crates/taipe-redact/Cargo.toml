@@ -11,8 +11,12 @@ aho-corasick.workspace = true
 bytes.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true
+serde.workspace = true
 taipe-core.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
 
 [lints]
 workspace = true

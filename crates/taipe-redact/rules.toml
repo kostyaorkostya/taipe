@@ -1,0 +1,88 @@
+# Formats adapted from gitleaks' rules (https://github.com/gitleaks/gitleaks,
+# MIT, Copyright (c) 2019 Zachary Rice), with unbounded repetitions bounded,
+# trailing delimiter groups dropped, and no leading \b: in JSON a secret may
+# follow an escape such as \n, whose letter is a word byte.
+
+[[rules]]
+id = "aws-access-token"
+regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b'''
+
+[[rules]]
+id = "github-pat"
+regex = '''ghp_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-oauth"
+regex = '''gho_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-app-token"
+regex = '''(?:ghu|ghs)_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-refresh-token"
+regex = '''ghr_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-fine-grained-pat"
+regex = '''github_pat_\w{82}'''
+
+[[rules]]
+id = "gitlab-pat"
+regex = '''glpat-[\w-]{20}'''
+
+[[rules]]
+id = "anthropic-api-key"
+regex = '''sk-ant-api03-[a-zA-Z0-9_\-]{93}AA'''
+
+[[rules]]
+id = "anthropic-admin-api-key"
+regex = '''sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA'''
+
+[[rules]]
+id = "openai-api-key"
+regex = '''sk-(?:(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})|[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})\b'''
+
+[[rules]]
+id = "gcp-api-key"
+regex = '''AIza[\w-]{35}'''
+
+[[rules]]
+id = "huggingface-access-token"
+regex = '''hf_(?i:[a-z]{34})\b'''
+
+[[rules]]
+id = "npm-access-token"
+regex = '''(?i)npm_[a-z0-9]{36}\b'''
+
+[[rules]]
+id = "pypi-upload-token"
+regex = '''pypi-AgEIcHlwaS5vcmc[\w-]{50,1000}'''
+
+[[rules]]
+id = "slack-bot-token"
+regex = '''xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]{0,64}'''
+
+[[rules]]
+id = "slack-user-token"
+regex = '''xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}'''
+
+[[rules]]
+id = "slack-app-token"
+regex = '''(?i)xapp-\d-[A-Z0-9]{1,64}-\d{1,64}-[a-z0-9]{1,128}'''
+
+[[rules]]
+id = "slack-config-access-token"
+regex = '''(?i)xoxe\.xox[bp]-\d-[A-Z0-9]{163,166}'''
+
+[[rules]]
+id = "slack-config-refresh-token"
+regex = '''(?i)xoxe-\d-[A-Z0-9]{146}'''
+
+[[rules]]
+id = "stripe-access-token"
+regex = '''(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99}\b'''
+
+[[rules]]
+id = "private-key"
+regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[^"]{64,16000}?KEY(?: BLOCK)?-----'''

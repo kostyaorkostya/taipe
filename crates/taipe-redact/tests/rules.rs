@@ -1,8 +1,23 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use serde::Deserialize;
 use taipe_core::log::{Kept, PLACEHOLDER, Redact};
-use taipe_redact::{RedactionRules, Rule, RuleError, builtin};
+use taipe_redact::{RedactionRules, Rule, RuleError};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    rules: Vec<Rule>,
+}
+
+fn parse(toml: &str) -> Result<Vec<Rule>, toml::de::Error> {
+    toml::from_str::<Config>(toml).map(|config| config.rules)
+}
+
+fn builtin() -> Vec<Rule> {
+    parse(include_str!("../rules.toml")).unwrap()
+}
 
 fn rules() -> RedactionRules {
     RedactionRules::new(builtin()).unwrap()
@@ -339,4 +354,29 @@ fn too_many_candidates_at_the_prefix_cut_give_up_towards_redaction() {
     prefix.push_str(r#"","n":1"#);
     let (prefix, _) = stub(&rules, &prefix, "}").unwrap();
     assert!(prefix.ends_with("[REDACTED]"), "{prefix}");
+}
+
+#[test]
+fn parses_rules_from_toml() {
+    let rules = parse(
+        r#"
+[[rules]]
+id = "tok"
+regex = '''tok_[a-z]{8}\b'''
+"#,
+    )
+    .unwrap();
+    assert_eq!(rules, [Rule::new("tok", r"tok_[a-z]{8}\b")]);
+    assert!(parse("").is_err());
+    assert_eq!(parse("rules = []").unwrap(), []);
+}
+
+#[test]
+fn rejects_unknown_fields_in_the_rules_file() {
+    for toml in [
+        "rules = []\nallowlist = []",
+        "[[rules]]\nid = \"tok\"\nregex = 'tok_[a-z]{8}'\nkeywords = [\"tok_\"]",
+    ] {
+        assert!(parse(toml).is_err(), "{toml}");
+    }
 }

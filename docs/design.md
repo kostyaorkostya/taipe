@@ -191,7 +191,10 @@ pub enum Kept {
   that guess by entropy would hit the commit hashes, digests and ids logs
   are full of.
 - A rule is a regex over bytes (`taipe-redact`, on regex-automata). A rule
-  is refused unless every match is between 8 bytes and 16 KiB long, every
+  deserializes from an `id` and a `regex`, and refuses unknown fields; the
+  server's configuration holds the list. No rules are built in.
+  `crates/taipe-redact/rules.toml` is a starting set in the shape of
+  gitleaks' config. The `id` names a rule in errors only. A rule is refused unless every match is between 8 bytes and 16 KiB long, every
   match starts with one of a finite set of literals of 3 bytes or more, and
   no match can contain `"`. The bound and the literal keep redaction linear
   in the line's length. Excluding the quote keeps a match inside one JSON
