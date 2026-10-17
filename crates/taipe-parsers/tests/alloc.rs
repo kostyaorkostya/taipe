@@ -72,7 +72,10 @@ fn allocations_per_doc() {
         eprintln!("TAIPE_CORPUS not set; skipping");
         return;
     };
-    let _profiler = dhat::Profiler::builder().testing().build();
+    let _profiler = match std::env::var_os("TAIPE_DHAT_FILE") {
+        Some(file) => dhat::Profiler::builder().file_name(file).build(),
+        None => dhat::Profiler::builder().testing().build(),
+    };
     let entries = entries(&dirs);
     let parsers = taipe_parsers::parsers();
 

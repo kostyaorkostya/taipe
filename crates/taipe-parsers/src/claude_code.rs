@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 
 use serde::Deserialize;
+use serde::de::Error as _;
 use serde_json::value::RawValue;
 use taipe_core::index::{Doc, DocId, DocKey, Kind, Parser, SessionId, Timestamp};
 use taipe_core::log::{Entry, Kept};
 
-use crate::walk::Strings;
+use crate::walk::Text;
 
 /// Docs one line may yield; blocks past the last one join it.
 const MAX_DOCS: usize = 256;
@@ -42,15 +43,15 @@ pub struct ClaudeCode;
 #[derive(Deserialize)]
 struct Record<'a> {
     #[serde(rename = "type", borrow, default)]
-    kind: Option<Cow<'a, str>>,
+    kind: Option<Str<'a>>,
     #[serde(borrow, default)]
-    uuid: Option<Cow<'a, str>>,
+    uuid: Option<Str<'a>>,
     #[serde(rename = "sessionId", borrow, default)]
-    session: Option<Cow<'a, str>>,
+    session: Option<Str<'a>>,
     #[serde(rename = "agentId", borrow, default)]
-    agent: Option<Cow<'a, str>>,
+    agent: Option<Str<'a>>,
     #[serde(borrow, default)]
-    timestamp: Option<Cow<'a, str>>,
+    timestamp: Option<Str<'a>>,
     #[serde(borrow, default)]
     message: Option<&'a RawValue>,
 }
@@ -58,7 +59,7 @@ struct Record<'a> {
 #[derive(Deserialize)]
 struct Message<'a> {
     #[serde(borrow, default)]
-    role: Option<Cow<'a, str>>,
+    role: Option<Str<'a>>,
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
 }
@@ -66,21 +67,42 @@ struct Message<'a> {
 #[derive(Deserialize)]
 struct Block<'a> {
     #[serde(rename = "type", borrow, default)]
-    kind: Option<Cow<'a, str>>,
+    kind: Option<Str<'a>>,
     #[serde(borrow, default)]
     text: Option<&'a RawValue>,
     #[serde(borrow, default)]
     thinking: Option<&'a RawValue>,
     #[serde(borrow, default)]
-    name: Option<Cow<'a, str>>,
+    name: Option<Str<'a>>,
     #[serde(borrow, default)]
-    id: Option<Cow<'a, str>>,
+    id: Option<Str<'a>>,
     #[serde(borrow, default)]
     input: Option<&'a RawValue>,
     #[serde(borrow, default)]
-    tool_use_id: Option<Cow<'a, str>>,
+    tool_use_id: Option<Str<'a>>,
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
+}
+
+/// A string borrowed from the line unless it had escapes. serde borrows into a
+/// `Cow` only when the `Cow` is the field itself; an `Option<Cow<str>>` field
+/// always allocates, which this wrapper avoids.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl Str<'_> {
+    fn into_owned(self) -> String {
+        self.0.into_owned()
+    }
+}
+
+impl std::ops::Deref for Str<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Parser for ClaudeCode {
@@ -143,7 +165,7 @@ impl RecordDocs {
             kind,
             tool: None,
             call: None,
-            text: clean(text),
+            text,
             truncated: false,
         })
     }
@@ -156,26 +178,22 @@ impl RecordDocs {
     /// Returns one `Other` doc of a record without a message: its strings
     /// outside the wrapper, or none if it carries a denied field.
     fn whole_record(&self, line: &[u8]) -> serde_json::Result<Vec<Doc>> {
-        let mut strings = Strings::default();
-        strings.walk(
-            &RawValue::from_string(String::from_utf8_lossy(line).into_owned())?,
-            WRAPPER,
-        )?;
-        if strings.denied {
+        let json = std::str::from_utf8(line).map_err(serde_json::Error::custom)?;
+        let mut out = String::new();
+        let mut text = Text::new(&mut out);
+        text.walk(json, WRAPPER)?;
+        if text.denied {
             return Ok(Vec::new());
         }
-        Ok(self
-            .nonempty(0, Kind::Other, strings.join())
-            .into_iter()
-            .collect())
+        Ok(self.nonempty(0, Kind::Other, out).into_iter().collect())
     }
 
     /// Returns an `Other` doc of every string in `value`, for JSON whose shape
     /// the parser does not know, unless it has no text.
     fn other(&self, n: usize, value: &RawValue) -> serde_json::Result<Option<Doc>> {
-        let mut strings = Strings::default();
-        strings.walk(value, &[])?;
-        Ok(self.nonempty(n, Kind::Other, strings.join()))
+        let mut out = String::new();
+        Text::new(&mut out).walk(value.get(), &[])?;
+        Ok(self.nonempty(n, Kind::Other, out))
     }
 
     fn message(&self, raw: &RawValue) -> serde_json::Result<Vec<Doc>> {
@@ -194,7 +212,7 @@ impl RecordDocs {
             Some(b'"') => {
                 let text: Cow<'_, str> = serde_json::from_str(content.get())?;
                 Ok(self
-                    .nonempty(0, text_kind, text.into_owned())
+                    .nonempty(0, text_kind, clean(text.into_owned()))
                     .into_iter()
                     .collect())
             }
@@ -208,74 +226,80 @@ impl RecordDocs {
     fn blocks(&self, content: &RawValue, text_kind: Kind) -> serde_json::Result<Vec<Doc>> {
         let blocks: Vec<&RawValue> = serde_json::from_str(content.get())?;
         let mut docs = Vec::new();
-        let mut overflow = Vec::new();
-        for (n, block) in blocks.into_iter().enumerate() {
-            let Some(mut doc) = self.block(n, block, text_kind)? else {
-                continue;
-            };
-            if n.saturating_add(1) >= MAX_DOCS {
-                overflow.push(std::mem::take(&mut doc.text));
-            } else {
-                docs.push(doc);
+        let mut overflow = String::new();
+        let mut overflowed = false;
+        {
+            let mut joined = Text::new(&mut overflow);
+            for (n, block) in blocks.into_iter().enumerate() {
+                let Some(doc) = self.block(n, block, text_kind)? else {
+                    continue;
+                };
+                if n.saturating_add(1) >= MAX_DOCS {
+                    joined.push(&doc.text);
+                    overflowed = true;
+                } else {
+                    docs.push(doc);
+                }
             }
         }
-        if !overflow.is_empty() {
-            docs.extend(self.doc(
-                MAX_DOCS.saturating_sub(1),
-                Kind::Other,
-                overflow.join("\n"),
-            ));
+        if overflowed {
+            docs.extend(self.doc(MAX_DOCS.saturating_sub(1), Kind::Other, overflow));
         }
         Ok(docs)
     }
 
-    fn block(&self, n: usize, block: &RawValue, text_kind: Kind) -> serde_json::Result<Option<Doc>> {
+    fn block(
+        &self,
+        n: usize,
+        block: &RawValue,
+        text_kind: Kind,
+    ) -> serde_json::Result<Option<Doc>> {
         let Ok(parsed) = serde_json::from_str::<Block<'_>>(block.get()) else {
             return self.other(n, block);
         };
-        let mut strings = Strings::default();
-        let walk = |value: Option<&RawValue>, strings: &mut Strings| {
-            value.map_or(Ok(()), |value| strings.walk(value, &[]))
+        let mut out = String::new();
+        let mut text = Text::new(&mut out);
+        let walk = |value: Option<&RawValue>, text: &mut Text<'_, String>| {
+            value.map_or(Ok(()), |value| text.walk(value.get(), &[]))
         };
         let (kind, tool, call) = match parsed.kind.as_deref() {
             Some("text") => {
-                walk(parsed.text, &mut strings)?;
+                walk(parsed.text, &mut text)?;
                 (text_kind, None, None)
             }
             Some("thinking") => {
-                walk(parsed.thinking, &mut strings)?;
+                walk(parsed.thinking, &mut text)?;
                 (Kind::Thinking, None, None)
             }
             Some("tool_use") => {
-                strings
-                    .texts
-                    .extend(parsed.name.as_deref().map(str::to_owned));
-                walk(parsed.input, &mut strings)?;
+                if let Some(name) = parsed.name.as_deref() {
+                    text.push(name);
+                }
+                walk(parsed.input, &mut text)?;
                 (
                     Kind::ToolCall,
-                    parsed.name.map(Cow::into_owned),
-                    parsed.id.map(Cow::into_owned),
+                    parsed.name.map(Str::into_owned),
+                    parsed.id.map(Str::into_owned),
                 )
             }
             Some("tool_result") => {
-                walk(parsed.content, &mut strings)?;
+                walk(parsed.content, &mut text)?;
                 (
                     Kind::ToolOutput,
                     None,
-                    parsed.tool_use_id.map(Cow::into_owned),
+                    parsed.tool_use_id.map(Str::into_owned),
                 )
             }
             Some("image" | "document" | "redacted_thinking") => return Ok(None),
             _ => {
-                strings.walk(block, &["type"])?;
+                text.walk(block.get(), &["type"])?;
                 (Kind::Other, None, None)
             }
         };
-        let text = strings.join();
-        if text.is_empty() && kind != Kind::ToolCall {
+        if out.is_empty() && kind != Kind::ToolCall {
             return Ok(None);
         }
-        Ok(self.doc(n, kind, text).map(|doc| Doc { tool, call, ..doc }))
+        Ok(self.doc(n, kind, out).map(|doc| Doc { tool, call, ..doc }))
     }
 }
 

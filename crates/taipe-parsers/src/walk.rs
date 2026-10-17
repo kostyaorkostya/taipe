@@ -15,42 +15,99 @@ const DENIED: &[&str] = &["userEmail", "organizationUuid"];
 /// Object types whose content is opaque binary data.
 const OPAQUE_TYPES: &[&str] = &["image", "document"];
 
-/// The string values of JSON walked so far, in document order.
-#[derive(Default, Debug)]
-pub struct Strings {
-    pub texts: Vec<String>,
+/// Where a doc's text is written. A walk appends to it and may cut back to
+/// an earlier length, to drop an object it only recognises as opaque once
+/// its `type` key arrives.
+pub trait TextSink {
+    fn push_str(&mut self, text: &str);
+    fn len(&self) -> usize;
+    fn truncate(&mut self, len: usize);
+}
+
+impl TextSink for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn len(&self) -> usize {
+        String::len(self)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        String::truncate(self, len);
+    }
+}
+
+/// One doc's text being written: string values in order, separated by
+/// newlines, with NUL bytes left out.
+pub struct Text<'s, S: TextSink> {
+    sink: &'s mut S,
+    started: bool,
     /// Whether a key from [`DENIED`] was seen.
     pub denied: bool,
 }
 
-impl Strings {
-    /// Walks `json`, adding its strings, except under keys in `skip` at its
-    /// top level.
-    pub fn walk(&mut self, json: &RawValue, skip: &[&str]) -> serde_json::Result<()> {
-        let mut deserializer = serde_json::Deserializer::from_str(json.get());
+#[derive(Clone, Copy)]
+struct Mark {
+    len: usize,
+    started: bool,
+}
+
+impl<'s, S: TextSink> Text<'s, S> {
+    pub fn new(sink: &'s mut S) -> Self {
+        Self {
+            sink,
+            started: false,
+            denied: false,
+        }
+    }
+
+    /// Appends one string value.
+    pub fn push(&mut self, value: &str) {
+        if self.started {
+            self.sink.push_str("\n");
+        }
+        self.started = true;
+        for part in value.split('\0') {
+            self.sink.push_str(part);
+        }
+    }
+
+    /// Appends the strings of the JSON value `json`, except under keys in
+    /// `skip` at its top level.
+    pub fn walk(&mut self, json: &str, skip: &[&str]) -> serde_json::Result<()> {
+        let mut deserializer = serde_json::Deserializer::from_str(json);
         Walk {
-            strings: self,
+            text: self,
             depth: 0,
             skip,
         }
         .deserialize(&mut deserializer)
     }
 
-    pub fn join(self) -> String {
-        self.texts.join("\n")
+    fn mark(&self) -> Mark {
+        Mark {
+            len: self.sink.len(),
+            started: self.started,
+        }
+    }
+
+    fn reset(&mut self, mark: Mark) {
+        self.sink.truncate(mark.len);
+        self.started = mark.started;
     }
 }
 
-struct Walk<'s> {
-    strings: &'s mut Strings,
+struct Walk<'t, 's, S: TextSink> {
+    text: &'t mut Text<'s, S>,
     depth: u32,
-    skip: &'s [&'s str],
+    skip: &'t [&'t str],
 }
 
-impl Walk<'_> {
-    fn nested(&mut self) -> Walk<'_> {
+impl<'s, S: TextSink> Walk<'_, 's, S> {
+    fn nested(&mut self) -> Walk<'_, 's, S> {
         Walk {
-            strings: self.strings,
+            text: self.text,
             depth: self.depth.saturating_add(1),
             skip: &[],
         }
@@ -61,7 +118,7 @@ impl Walk<'_> {
     }
 }
 
-impl<'de> DeserializeSeed<'de> for Walk<'_> {
+impl<'de, S: TextSink> DeserializeSeed<'de> for Walk<'_, '_, S> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -69,7 +126,7 @@ impl<'de> DeserializeSeed<'de> for Walk<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Walk<'_> {
+impl<'de, S: TextSink> Visitor<'de> for Walk<'_, '_, S> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,12 +134,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 
     fn visit_str<E: Error>(self, value: &str) -> Result<(), E> {
-        self.strings.texts.push(value.to_owned());
-        Ok(())
-    }
-
-    fn visit_string<E: Error>(self, value: String) -> Result<(), E> {
-        self.strings.texts.push(value);
+        self.text.push(value);
         Ok(())
     }
 
@@ -108,8 +160,8 @@ impl<'de> Visitor<'de> for Walk<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
         if self.too_deep() {
-            while let Some(raw) = seq.next_element::<Box<RawValue>>()? {
-                self.strings.texts.push(raw.get().to_owned());
+            while let Some(raw) = seq.next_element::<&RawValue>()? {
+                self.text.push(raw.get());
             }
             return Ok(());
         }
@@ -118,38 +170,27 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        let start = self.strings.texts.len();
+        let mark = self.text.mark();
         let mut opaque = false;
-        while let Some(key) = map.next_key_seed(KeySeed)? {
+        while let Some(key) = map.next_key_seed(KeySeed { skip: self.skip })? {
             match key {
-                Key::Type => {
-                    let mut kind = Strings::default();
-                    map.next_value_seed(Walk {
-                        strings: &mut kind,
-                        depth: self.depth.saturating_add(1),
-                        skip: &[],
-                    })?;
-                    opaque |= matches!(kind.texts.as_slice(), [only] if OPAQUE_TYPES.contains(&only.as_str()));
-                }
-                Key::Signature => {
+                Key::Type => opaque |= map.next_value_seed(IsOpaque)?,
+                Key::Signature | Key::Skip => {
                     map.next_value::<IgnoredAny>()?;
                 }
                 Key::Denied => {
-                    self.strings.denied = true;
+                    self.text.denied = true;
                     map.next_value::<IgnoredAny>()?;
                 }
-                Key::Other(name) if self.skip.contains(&name.as_str()) => {
-                    map.next_value::<IgnoredAny>()?;
+                Key::Walk if self.too_deep() => {
+                    let raw = map.next_value::<&RawValue>()?;
+                    self.text.push(raw.get());
                 }
-                Key::Other(_) if self.too_deep() => {
-                    let raw = map.next_value::<Box<RawValue>>()?;
-                    self.strings.texts.push(raw.get().to_owned());
-                }
-                Key::Other(_) => map.next_value_seed(self.nested())?,
+                Key::Walk => map.next_value_seed(self.nested())?,
             }
         }
         if opaque {
-            self.strings.texts.truncate(start);
+            self.text.reset(mark);
         }
         Ok(())
     }
@@ -159,12 +200,15 @@ enum Key {
     Type,
     Signature,
     Denied,
-    Other(String),
+    Skip,
+    Walk,
 }
 
-struct KeySeed;
+struct KeySeed<'k> {
+    skip: &'k [&'k str],
+}
 
-impl<'de> DeserializeSeed<'de> for KeySeed {
+impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
     type Value = Key;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key, D::Error> {
@@ -172,7 +216,7 @@ impl<'de> DeserializeSeed<'de> for KeySeed {
     }
 }
 
-impl Visitor<'_> for KeySeed {
+impl Visitor<'_> for KeySeed<'_> {
     type Value = Key;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,8 +228,62 @@ impl Visitor<'_> for KeySeed {
             "type" => Key::Type,
             "signature" => Key::Signature,
             key if DENIED.contains(&key) => Key::Denied,
-            key => Key::Other(key.to_owned()),
+            key if self.skip.contains(&key) => Key::Skip,
+            _ => Key::Walk,
         })
+    }
+}
+
+/// Reads a `type` value: whether it names an opaque object.
+struct IsOpaque;
+
+impl<'de> DeserializeSeed<'de> for IsOpaque {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for IsOpaque {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a type")
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<bool, E> {
+        Ok(OPAQUE_TYPES.contains(&value))
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
     }
 }
 
@@ -193,64 +291,87 @@ impl Visitor<'_> for KeySeed {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use serde_json::value::RawValue;
+    use super::{MAX_DEPTH, Text};
 
-    use super::{MAX_DEPTH, Strings};
-
-    fn strings(json: &str, skip: &[&str]) -> Strings {
-        let mut strings = Strings::default();
-        strings
-            .walk(&RawValue::from_string(json.to_owned()).unwrap(), skip)
-            .unwrap();
-        strings
+    fn walk(json: &str, skip: &[&str]) -> (String, bool) {
+        let mut out = String::new();
+        let mut text = Text::new(&mut out);
+        text.walk(json, skip).unwrap();
+        let denied = text.denied;
+        (out, denied)
     }
 
     #[test]
     fn collects_strings_in_order_and_ignores_other_values() {
-        let found = strings(
+        let (text, denied) = walk(
             r#"{"a": "x", "b": [1, true, null, "y", {"c": "z"}], "d": 2.5}"#,
             &[],
         );
-        assert_eq!(found.texts, ["x", "y", "z"]);
-        assert!(!found.denied);
+        assert_eq!(text, "x\ny\nz");
+        assert!(!denied);
     }
 
     #[test]
     fn unescapes_strings() {
-        let found = strings(r#"["say \"hi\"\nnow", "é"]"#, &[]);
-        assert_eq!(found.texts, ["say \"hi\"\nnow", "é"]);
+        assert_eq!(
+            walk(r#"["say \"hi\"\nnow", "é"]"#, &[]).0,
+            "say \"hi\"\nnow\né"
+        );
+    }
+
+    #[test]
+    fn empty_strings_keep_their_separators() {
+        assert_eq!(walk(r#"["a", "", "b"]"#, &[]).0, "a\n\nb");
+    }
+
+    #[test]
+    fn strips_nul_bytes() {
+        assert_eq!(walk(r#"["a\u0000b", "\u0000"]"#, &[]).0, "ab\n");
     }
 
     #[test]
     fn skips_types_signatures_and_top_level_keys() {
-        let found = strings(
+        let (text, _) = walk(
             r#"{"type": "text", "id": "x", "text": "kept", "signature": "c2ln", "inner": {"id": "kept too"}}"#,
             &["id"],
         );
-        assert_eq!(found.texts, ["kept", "kept too"]);
+        assert_eq!(text, "kept\nkept too");
     }
 
     #[test]
     fn drops_opaque_objects_whatever_the_key_order() {
-        let found = strings(
+        let (text, _) = walk(
             r#"[{"source": {"data": "aGk="}, "type": "image"}, {"type": "text", "text": "kept"}]"#,
             &[],
         );
-        assert_eq!(found.texts, ["kept"]);
+        assert_eq!(text, "kept");
+        let (text, _) = walk(
+            r#"["first", {"data": "aGk=", "type": "document"}, "last"]"#,
+            &[],
+        );
+        assert_eq!(text, "first\nlast");
+    }
+
+    #[test]
+    fn appends_across_pushes_and_walks() {
+        let mut out = String::new();
+        let mut text = Text::new(&mut out);
+        text.push("Bash");
+        text.walk(r#"{"command": "ls"}"#, &[]).unwrap();
+        assert_eq!(out, "Bash\nls");
     }
 
     #[test]
     fn flags_denied_keys_at_any_depth() {
-        let found = strings(r#"{"context": {"userEmail": "a@b.c"}, "x": "y"}"#, &[]);
-        assert!(found.denied);
-        assert_eq!(found.texts, ["y"]);
+        let (text, denied) = walk(r#"{"context": {"userEmail": "a@b.c"}, "x": "y"}"#, &[]);
+        assert!(denied);
+        assert_eq!(text, "y");
     }
 
     #[test]
     fn keeps_values_past_the_depth_limit_as_json() {
         let depth = usize::try_from(MAX_DEPTH).unwrap() + 3;
         let json = format!("{}\"deep\"{}", "[".repeat(depth), "]".repeat(depth));
-        let found = strings(&json, &[]);
-        assert_eq!(found.texts, ["[[\"deep\"]]"]);
+        assert_eq!(walk(&json, &[]).0, "[[\"deep\"]]");
     }
 }
