@@ -12,6 +12,7 @@ use taipe_core::index::{
     SessionId, Timestamp,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
+use taipe_core::search::{Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::error::Result;
@@ -22,11 +23,30 @@ use crate::sql::{RowExt, bound, path_bytes};
 // partial index only for queries that repeat its WHERE term.
 const TOOL_CALL: i64 = 2;
 
+/// A doc's time as the time orders sort it, with a missing one as the
+/// earliest (`TimeKey::UNDATED`). Queries must spell it exactly as the
+/// indexes on it do for SQLite to use them.
+macro_rules! time_key {
+    () => {
+        "ifnull(ts, -9223372036854775807 - 1)"
+    };
+}
+pub(crate) use time_key;
+
+/// The columns [`doc`] reads a row of `docs` from.
+macro_rules! doc_columns {
+    () => {
+        "docs.lsn, docs.n, key_kind, key, ts, session, agent, kind, tool, call, docs.text, truncated"
+    };
+}
+pub(crate) use doc_columns;
+
 const SCHEMA: Schema = Schema::new(
     "index",
     *b"tpix",
     1,
-    "
+    concat!(
+        "
 CREATE TABLE header (
     seed BLOB NOT NULL CHECK (length(seed) = 32),
     parsers INTEGER NOT NULL
@@ -57,6 +77,14 @@ CREATE TABLE docs (
 
 CREATE INDEX docs_calls ON docs (call, lsn, n) WHERE kind = 2;
 
+CREATE INDEX docs_time ON docs (",
+        time_key!(),
+        ", lsn, n);
+
+CREATE INDEX docs_sessions ON docs (session, ",
+        time_key!(),
+        ", lsn, n);
+
 CREATE VIRTUAL TABLE docs_fts USING fts5 (
     text,
     content = '',
@@ -64,13 +92,14 @@ CREATE VIRTUAL TABLE docs_fts USING fts5 (
     tokenize = 'trigram',
     detail = none
 );
-",
+"
+    ),
 );
 
 /// [`IndexWrite`] and [`IndexRead`] over one topic's index database, kept
 /// apart from the topic's log database.
 pub struct SqliteIndex {
-    db: IndexDb,
+    pub(crate) db: IndexDb,
 }
 
 impl SqliteIndex {
@@ -126,8 +155,8 @@ impl SqliteIndexReader {
 }
 
 /// The index's read queries, shared by every connection that reads it.
-struct IndexDb {
-    conn: Connection,
+pub(crate) struct IndexDb {
+    pub(crate) conn: Connection,
 }
 
 impl IndexDb {
@@ -146,12 +175,14 @@ impl IndexDb {
     fn docs(&self, after: Option<DocId>, upto: Lsn, limit: usize) -> Result<Vec<Doc>> {
         let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn.0), i64::from(after.n)));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT lsn, n, key_kind, key, ts, session, agent, kind, tool, call, text,
-                    truncated
-             FROM docs
-             WHERE (lsn, n) > (:lsn, :n) AND lsn <= :upto
-             ORDER BY lsn, n
-             LIMIT :limit",
+            concat!(
+                "SELECT ",
+                doc_columns!(),
+                " FROM docs
+                 WHERE (lsn, n) > (:lsn, :n) AND lsn <= :upto
+                 ORDER BY lsn, n
+                 LIMIT :limit"
+            ),
         )?;
         let docs = stmt.query_map(
             named_params! {
@@ -211,6 +242,12 @@ macro_rules! read_through_db {
                 limit: usize,
             ) -> Result<Vec<Doc>, StorageError> {
                 self.db.scan(after, upto, limit)
+            }
+        }
+
+        impl Search for $type {
+            fn search(&self, query: &Query) -> Result<Page, SearchError> {
+                self.db.search(query)
             }
         }
     };
@@ -302,17 +339,20 @@ impl<'c> IndexTx<'c> {
 
     fn apply(&self, batch: &Batch<'_>) -> Result<()> {
         assert!(self.has_header()?, "apply before reset");
-        batch.assert_follows(self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn);
+        let position = self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn;
+        batch.assert_follows(position);
         for doc in &batch.docs {
             self.insert(doc)?;
         }
-        self.0.execute(
+        let mut insert = self.0.prepare_cached(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (:lsn, :topic_chain)",
-            named_params! {
-                ":lsn": batch.upto.lsn.0,
-                ":topic_chain": batch.upto.topic_chain.as_bytes(),
-            },
         )?;
+        for checkpoint in batch.checkpoints(position) {
+            insert.execute(named_params! {
+                ":lsn": checkpoint.lsn.0,
+                ":topic_chain": checkpoint.topic_chain.as_bytes(),
+            })?;
+        }
         Ok(())
     }
 
@@ -395,7 +435,7 @@ impl<'c> IndexTx<'c> {
     }
 }
 
-fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
+pub(crate) fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
     let key_column = row.as_ref().column_index("key")?;
     let key = StoredKey {
         kind: row.get("key_kind")?,
@@ -421,7 +461,7 @@ fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
 }
 
 /// A [`Kind`] as stored.
-struct KindCode(Kind);
+pub(crate) struct KindCode(pub(crate) Kind);
 
 impl ToSql for KindCode {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
@@ -531,6 +571,10 @@ mod tests {
     use crate::{SqliteLog, SqliteReader};
 
     taipe_core::index_conformance!(in_memory);
+
+    mod search {
+        taipe_core::search_conformance!(super::in_memory);
+    }
 
     fn in_memory() -> SqliteIndex {
         SqliteIndex::open_in_memory().unwrap()
@@ -762,7 +806,10 @@ mod tests {
                 panic!("test lines are whole");
             };
             out.push(DocRef {
-                id: DocId { lsn: entry.lsn, n: 0 },
+                id: DocId {
+                    lsn: entry.lsn,
+                    n: 0,
+                },
                 key: KeyRef::Line {
                     stream: &entry.stream,
                     digest: entry.digest,

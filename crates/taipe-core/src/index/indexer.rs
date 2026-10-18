@@ -114,6 +114,7 @@ impl Indexer {
         let arena = Bump::new();
         let mut upto = position;
         let mut docs = Vec::new();
+        let mut chains = Vec::with_capacity(entries.len());
         for entry in &entries {
             let topic_chain = upto.topic_chain.link_leaf(entry.leaf().digest());
             if entry.lsn.0 != upto.lsn.0 + 1 || entry.topic_chain != topic_chain {
@@ -123,12 +124,13 @@ impl Indexer {
                 lsn: entry.lsn,
                 topic_chain,
             };
+            chains.push(topic_chain);
             self.parsers.parse(entry, &arena, &mut docs);
         }
-        if upto == position {
+        if chains.is_empty() {
             return Ok(Step::CaughtUp(position.lsn));
         }
-        index.apply(Batch { docs, upto })?;
+        index.apply(Batch { docs, chains })?;
         Ok(Step::Indexed(upto.lsn))
     }
 }
@@ -378,7 +380,7 @@ mod tests {
             indexer.recover(&rolled_back, &mut index).unwrap(),
             Recovery::Rewound {
                 from: Lsn(5),
-                to: Lsn(2)
+                to: Lsn(3)
             }
         );
         run(&indexer, &rolled_back, &mut index);

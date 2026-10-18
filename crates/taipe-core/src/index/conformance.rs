@@ -19,7 +19,8 @@ macro_rules! index_conformance {
             reset_starts_at_the_seed,
             apply_stores_docs_and_advances,
             apply_without_docs_advances,
-            checkpoints_are_found_at_or_before,
+            every_entry_is_a_checkpoint,
+            rewind_inside_a_batch_keeps_its_earlier_entries,
             scan_respects_after_upto_and_limit,
             docs_keep_every_field,
             first_copy_of_a_record_wins,
@@ -120,16 +121,20 @@ fn output(lsn: u64, key: &str, call: &str) -> Doc {
     }
 }
 
-/// Applies `docs` up to [`checkpoint`]`(upto)`.
+/// Applies `docs` with a [`checkpoint`] at every LSN past the position up to
+/// `upto`.
 ///
 /// # Panics
 ///
 /// Panics if the index fails.
 pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: impl AsRef<[Doc]>) {
+    let position = index.position().expect("position").lsn;
     index
         .apply(Batch {
             docs: docs.as_ref().iter().map(Doc::view).collect(),
-            upto: checkpoint(upto),
+            chains: (position.0 + 1..=upto)
+                .map(|lsn| checkpoint(lsn).topic_chain)
+                .collect(),
         })
         .expect("apply");
 }
@@ -196,17 +201,34 @@ pub fn apply_without_docs_advances(index: &mut dyn IndexWrite) {
     assert_eq!(all(index), []);
 }
 
-pub fn checkpoints_are_found_at_or_before(index: &mut dyn IndexWrite) {
+pub fn every_entry_is_a_checkpoint(index: &mut dyn IndexWrite) {
     reset(index);
     apply(index, 2, Vec::new());
-    apply(index, 5, Vec::new());
+    apply(index, 5, vec![doc(4, 0, "a", "four")]);
     let at = |lsn| index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
     assert_eq!(at(0).topic_chain, HEADER.seed);
-    assert_eq!(at(1).topic_chain, HEADER.seed);
-    assert_eq!(at(2), checkpoint(2));
-    assert_eq!(at(4), checkpoint(2));
-    assert_eq!(at(5), checkpoint(5));
+    for lsn in 1..=5 {
+        assert_eq!(at(lsn), checkpoint(lsn));
+    }
     assert_eq!(at(u64::MAX), checkpoint(5));
+}
+
+pub fn rewind_inside_a_batch_keeps_its_earlier_entries(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        3,
+        vec![
+            doc(1, 0, "a", "one"),
+            call(2, "c", "x", "Bash"),
+            doc(3, 0, "d", "three"),
+        ],
+    );
+    index.rewind(Lsn(2)).unwrap();
+    assert_eq!(position(index), checkpoint(2));
+    assert_eq!(texts(index), ["one", "call"]);
+    apply(index, 3, vec![output(3, "o", "x")]);
+    assert_eq!(tools(index)[2], Some("Bash".to_owned()));
 }
 
 pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
@@ -470,5 +492,5 @@ pub fn apply_with_doc_past_the_batch_panics(index: &mut dyn IndexWrite) {
 pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
     reset(index);
     apply(index, 2, Vec::new());
-    index.rewind(Lsn(1)).unwrap();
+    index.rewind(Lsn(3)).unwrap();
 }

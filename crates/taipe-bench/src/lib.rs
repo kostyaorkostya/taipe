@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use taipe_core::index::{Batch, Bump, Checkpoint, Header, IndexRead, IndexWrite, Parsers};
+use taipe_core::index::{Batch, Bump, Header, IndexRead, IndexWrite, Parsers};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, StreamId};
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
@@ -181,20 +181,23 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
     loop {
         let position = index.position().unwrap();
         let entries = log.read(position.lsn.next(), BATCH).unwrap();
-        let Some(last) = entries.last() else {
+        if entries.is_empty() {
             return docs;
-        };
+        }
         let arena = Bump::new();
         let mut parsed = Vec::new();
+        let mut chains = Vec::with_capacity(entries.len());
         for entry in &entries {
             parsers.parse(entry, &arena, &mut parsed);
+            chains.push(entry.topic_chain);
         }
         docs += parsed.len();
-        let upto = Checkpoint {
-            lsn: last.lsn,
-            topic_chain: last.topic_chain,
-        };
-        index.apply(Batch { docs: parsed, upto }).unwrap();
+        index
+            .apply(Batch {
+                docs: parsed,
+                chains,
+            })
+            .unwrap();
     }
 }
 
@@ -399,7 +402,8 @@ impl Generator {
                 let content = self.output(lines);
                 let mut record = self.message(session, "user", json!({"role": "user", "content": [
                     {"tool_use_id": id, "type": "tool_result", "content": content, "is_error": false}]}));
-                record["toolUseResult"] = json!({"stdout": content, "stderr": "", "interrupted": false});
+                record["toolUseResult"] =
+                    json!({"stdout": content, "stderr": "", "interrupted": false});
                 record
             }
             65..68 => {

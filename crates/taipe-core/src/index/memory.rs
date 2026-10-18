@@ -76,7 +76,8 @@ impl IndexWrite for MemoryIndex {
 
     fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
         assert!(self.header.is_some(), "apply before reset");
-        batch.assert_follows(self.position()?.lsn);
+        let position = self.position()?.lsn;
+        batch.assert_follows(position);
         for doc in &batch.docs {
             let mut doc = doc.to_doc();
             if !self.keys.insert((doc.key.clone(), doc.id.n)) {
@@ -87,8 +88,11 @@ impl IndexWrite for MemoryIndex {
             }
             self.docs.insert(doc.id, doc);
         }
-        self.checkpoints
-            .insert(batch.upto.lsn, batch.upto.topic_chain);
+        self.checkpoints.extend(
+            batch
+                .checkpoints(position)
+                .map(|checkpoint| (checkpoint.lsn, checkpoint.topic_chain)),
+        );
         Ok(())
     }
 

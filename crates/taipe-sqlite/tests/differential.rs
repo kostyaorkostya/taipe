@@ -319,11 +319,13 @@ fn run_index(index: &mut dyn IndexWrite, op: &IndexOp) {
                 let lsn = Lsn(position.0 + i);
                 docs.extend((0..).zip(specs).map(|(n, spec)| doc(lsn, n, spec)));
             }
-            let upto = checkpoint(position.0 + entries.len().max(1) as u64);
+            let upto = position.0 + entries.len().max(1) as u64;
             index
                 .apply(Batch {
                     docs: docs.iter().map(Doc::view).collect(),
-                    upto,
+                    chains: (position.0 + 1..=upto)
+                        .map(|lsn| checkpoint(lsn).topic_chain)
+                        .collect(),
                 })
                 .unwrap();
         }

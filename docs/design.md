@@ -303,7 +303,7 @@ pub struct Header { pub seed: Digest, pub parsers: u32 }
 
 pub struct Checkpoint { pub lsn: Lsn, pub topic_chain: Digest }
 
-pub struct Batch<'b> { pub docs: Vec<DocRef<'b>>, pub upto: Checkpoint }
+pub struct Batch<'b> { pub docs: Vec<DocRef<'b>>, pub chains: Vec<Digest> } // from position+1
 
 pub struct Doc {
     pub id: DocId,              // (lsn, n): the n-th doc parsed from an entry
@@ -342,7 +342,7 @@ pub struct DocRef<'b> {         // a Doc borrowing its strings
 
 - Indexing is a fold over the log: the indexer reads from its position,
   parses each entry with the parser for its harness, and applies the docs
-  and the new checkpoint together. It relinks the topic chain over the
+  and a checkpoint at each entry together. It relinks the topic chain over the
   entries it reads, so an index only ever extends the chain it covers.
 - A parser sees one entry and nothing else, so an index's state is a
   function of the log up to its position and the parsers' version, and
@@ -355,11 +355,14 @@ pub struct DocRef<'b> {         // a Doc borrowing its strings
   `Doc`s, which outlive any batch.
 - The index is its own database, so indexing never takes the log's writer
   lock, and a power loss can leave it ahead of the log. Each batch records
-  a checkpoint, the topic chain at its last LSN. On open the indexer
-  compares the index's position with the log; if they disagree, it
-  binary-searches the checkpoints for the last one the log agrees with and
-  rewinds the index to it. Agreement at an LSN implies agreement before it,
-  so the search is sound. The index's header holds the topic's seed and the
+  a checkpoint at every entry it covers: the topic chain at that LSN, which
+  is also what a search hit carries. On open the indexer compares the
+  index's position with the log; if they disagree, it binary-searches the
+  checkpoints for the last one the log agrees with and rewinds the index to
+  it. Agreement at an LSN implies agreement before it, so the search is
+  sound. The rewind can land inside a batch: a parser sees one entry, and
+  copies and tools resolve only against earlier LSNs, so the index up to
+  an LSN is the same however its entries were batched. The index's header holds the topic's seed and the
   parsers' version; a different seed means another topic's log, a
   different version new parsers, and either empties the index.
 - A doc is one part of the conversation, and its kind says which: what
@@ -464,7 +467,12 @@ pub enum Order { Relevance, Newest, Oldest }
 
 pub enum Collapse { Session }
 
-pub struct Page { pub hits: Vec<Hit>, pub at: Lsn, pub next: Option<Cursor> }
+pub struct Page {
+    pub hits: Vec<Hit>,
+    pub at: Lsn,
+    pub next: Option<Cursor>,
+    pub ignored: Vec<EntryRef>, // exclude_entries the index does not hold
+}
 
 pub struct Hit {
     pub doc: DocId,
@@ -475,50 +483,83 @@ pub struct Hit {
     pub kind: Kind,
     pub tool: Option<String>,
     pub score: Option<f32>,     // Relevance only
-    pub snippet: Snippet,       // an excerpt and the byte ranges that matched
+    pub snippet: Snippet,
 }
+
+pub struct Snippet { pub text: String, pub start: usize, pub matches: Vec<Range<usize>> }
+
+pub struct Cursor { pub at: Checkpoint, pub after: After }
+
+pub enum After { Rank(usize), Newest(TimeKey), Oldest(TimeKey) }
+
+pub struct TimeKey { pub ts: Timestamp, pub doc: DocId } // no ts: i64::MIN
 ```
 
 - Matching is `grep -F -i` per term: every term must appear in the doc's
   text as a case-insensitive substring, and no excluded term may appear. A
   term under three characters can't use the index, so it only narrows what
   longer terms found; a query whose terms are all that short is rejected
-  with an error saying so.
+  with an error saying so. An empty term, or one holding a NUL byte, is
+  rejected too.
+- Case is folded one codepoint to one, exactly as FTS5's trigram tokenizer
+  folds it, so that every doc Rust finds is a candidate the index proposes.
+  That is not `char::to_lowercase`: `İ` stays as it is, characters newer
+  than SQLite's tables do not fold, and U+FFFE and U+FFFF read as U+FFFD.
+  `fold` in taipe-core transcribes the bundled SQLite's tables, and a test
+  compares the two over every codepoint they cover.
 - The index finds candidates and Rust decides. Each term is split into its
   trigrams after folding case, and a candidate is a doc that contains every
   trigram of every term; each candidate's text is then checked for the
   terms themselves. On the local transcripts the candidates for `error`
   were 774 docs, of which 773 matched, so checking costs about as much as
   the result.
-- Filters narrow by time, session, kind and tool. A query without terms
-  lists every doc its filters admit.
+- Filters narrow by time, session, kind and tool. A time filter is
+  half-open and admits no doc without a time. A query without terms lists
+  every doc its filters admit.
 - Exclusions narrow further, for an agent that refines a search and does
   not want back what it already rejected: entries it names by LSN and topic
   chain, docs whose text has a digest it names, and whole sessions. The
-  agent keeps that list itself, and the server stays stateless; a stale
-  entry reference is ignored and reported. The lists are capped, and they
-  apply before `limit`.
+  agent keeps that list itself, and the server stays stateless; an entry
+  reference the index does not hold, with that topic chain at that LSN, is
+  ignored and reported in `ignored`. The lists are capped (32 terms and
+  excluded terms together, 1024 items in each other list, `limit` up to
+  50, so a page fits an agent's context and paging gives the rest), and
+  they apply before `limit` and before the relevance cap.
 - `Relevance` ranks by BM25, computed in Rust over the checked matches:
-  checking gives each match's term frequencies and length, and the number of
-  matches is each term's document frequency. It blends in recency on the
-  top of that set only. `Newest` and `Oldest` sort by when the event happened, with the
-  LSN as tie-break; arrival order would be wrong after a backfill, when a
+  checking gives each match's term frequencies (non-overlapping occurrences
+  in the folded text) and length (in characters), and the number of
+  matches is each term's document frequency. Since every match holds every
+  term, IDF is the same for all of them and drops out; `k1` is 1.2 and `b`
+  0.75. It ranks the newest 2,000 matches by `DocId`, and every page ranks
+  them again, since the server keeps no state. It blends in recency on the
+  top 100 only: there a match scores 0.8 of its BM25 over the best
+  one's plus 0.2 of its rank in time, and the rest score 0.8 of their BM25
+  ratio, below them. Ties go to the newer `DocId`. Without terms,
+  `Relevance` is `Newest`. `Newest` and `Oldest` sort by when the event
+  happened, with the `DocId` as tie-break, and a doc without a time as the
+  earliest; arrival order would be wrong after a backfill, when a
   collector first starts on a host with weeks of transcripts and every old
   entry arrives at once.
 - `Collapse::Session` keeps one hit per session: the best one under
-  `Relevance`, the first one under a time order.
+  `Relevance`, the first one under a time order. Docs without a session are
+  kept each.
 - The first page records the index position it was computed at, and its
-  cursor carries that position, so later pages stay consistent while the log
-  grows. `Relevance` pages through a capped candidate set; the time orders
-  page by (time, LSN).
+  cursor carries that checkpoint, so later pages stay consistent while the
+  log grows; a cursor whose checkpoint the index no longer holds, after a
+  rewind or a reset, is refused as stale, and so is one from another order.
+  `Relevance` pages by rank through the capped set, which is the same at
+  the same position; the time orders page by `TimeKey`.
 - Hits and cursors carry the topic chain at each LSN they hold, and the
   server checks it on use, so a reference that a power loss made stale is
   reported rather than resolved to a different entry. The topic chain names
   a place in the log; the text digest names content, so excluding it also
   excludes copies of the same text elsewhere.
 - Snippets come from one Rust function over the doc's text, shared by both
-  implementations, so their output is identical. FTS5's `snippet()` is not
-  used.
+  implementations, so their output is identical: up to 240 bytes from 60
+  before the first match, cut at character boundaries, with the byte
+  ranges that matched. FTS5's `snippet()` is not used.
+- A search reads one snapshot of the index, in one read transaction, so
+  an indexer rewinding meanwhile cannot tear a page.
 - Every hit carries its kind and tool, which is how it says what produced it.
 
 The query CLI's commands are all built from `search` and the log:
@@ -533,8 +574,9 @@ The query CLI's commands are all built from `search` and the log:
 The reference implementation, `GrepSearch`, has no index: it scans the docs
 up to the page's index position and applies the same rules with `str::contains`, after
 folding case the way the trigram tokenizer does. For generated logs and
-queries, the FTS5 implementation must return exactly the same set;
-`Relevance` ordering is tested separately.
+queries, the FTS5 implementation must return exactly the same pages. Both
+rank one capped set with the same function, so `Relevance` orders agree
+too; the ranking itself is tested separately.
 
 ### Permissions
 
@@ -812,10 +854,23 @@ which Supervision handles.
   rather than caching it, so a rolled-back append leaves nothing ahead of
   the database.
 - The index, rebuilt from the log at any time: its header (the topic's
-  seed and the parsers' version), the checkpoints, docs (one per content
-  block, with its key, kind, tool, call, session, agent, timestamp and
-  text) and the FTS5 table. The docs' unique `(key, n)` is what
-  deduplicates copies.
+  seed and the parsers' version), the checkpoints, one per entry, docs (one
+  per content block, with its key, kind, tool, call, session, agent,
+  timestamp and text) and the FTS5 table. The docs' unique `(key, n)` is
+  what deduplicates copies. The time orders walk an index on the docs'
+  `TimeKey`, or on session and `TimeKey` for one session, from the cursor
+  on, streaming until the page is full; a time order with terms sorts the
+  candidates' ids, never their rows, so the sort holds no text. `Relevance`
+  reads the candidates in FTS5's rowid order, newest first, without sorting
+  them: docs are applied in `DocId` order and only the newest are ever
+  removed, so the rowid grows with the `DocId`.
+- A search checks each candidate as borrowed from its row, so one that
+  fails costs no allocation, and keeps what it ranks or collapses on in one
+  arena that it drops with the page, as the indexer does per batch: no doc
+  text, only its id, time, session, term frequencies and length. Only the
+  page's hits are read back whole. A search's memory is thus the longest
+  candidate text, the candidates' ids under a time order with terms, and
+  the ranking pool, whatever the size of the topic.
 - FTS5, informed by Lobsters' move to SQLite in 2026:
   - One `trigram` table over the docs' text, with `detail=none`: it
     records only which docs hold each trigram, as Google Code Search's
@@ -948,9 +1003,12 @@ their layout.
   skipped by rule, and nothing panics; a fuzz target feeds arbitrary bytes
   and JSONTestSuite's cases and checks the limits.
 - Search: terms with punctuation, phrases with spaces, terms under three
-  characters, exclusions and every order, compared against `GrepSearch`;
-  SQLite's statement counters show that searches never scan whole tables
-  and that relevance searches don't sort every match.
+  characters, exclusions and every order, compared against `GrepSearch`
+  page by page, on generated docs, rewinds and queries;
+  SQLite's statement counters show that searches never scan whole tables,
+  that a deep page in a time order costs what the first does, and that
+  relevance searches don't sort every match. `fold` is checked against the
+  trigram tokenizer for every codepoint its tables cover.
 
 ## Delivery plan
 

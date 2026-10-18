@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9ad9e1a99f7be8800598d87d272c003d0b0c3c9d3893417424936e11046cc0e6 # shrinks to ops = [Apply([[DocSpec { words: [0], ts: None, session: Some(1), kind: 2, tool: None, key: 1 }], [DocSpec { words: [0], ts: None, session: None, kind: 2, tool: None, key: 2 }], [DocSpec { words: [0], ts: None, session: None, kind: 2, tool: None, key: 3 }], [DocSpec { words: [0], ts: None, session: Some(1), kind: 0, tool: None, key: 0 }], [DocSpec { words: [0], ts: None, session: None, kind: 2, tool: None, key: 4 }, DocSpec { words: [0], ts: None, session: None, kind: 0, tool: None, key: 0 }]])], queries = [Query { terms: [], exclude: [], filter: Filter { time: None, sessions: [], exclude_sessions: [], kinds: [], tools: [] }, order: Relevance, collapse: Some(Session), limit: 1, after: None, exclude_entries: [], exclude_texts: [] }]

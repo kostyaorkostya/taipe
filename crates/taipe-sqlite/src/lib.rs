@@ -6,6 +6,7 @@ mod log;
 mod read;
 mod reader;
 mod schema;
+mod search;
 mod sql;
 
 pub use checkpoint::{CheckpointMode, WalCheckpoint};

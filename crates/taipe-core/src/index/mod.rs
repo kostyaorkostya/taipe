@@ -39,10 +39,11 @@ pub trait IndexWrite: IndexRead {
     /// unchanged.
     fn reset(&mut self, header: Header) -> Result<(), StorageError>;
 
-    /// Stores `batch.docs` and makes `batch.upto` the newest checkpoint, all
-    /// at once. A doc whose [`DocKey`] and `n` are already stored is
-    /// skipped. A [`Kind::ToolOutput`] doc without a tool takes the tool of
-    /// the first stored [`Kind::ToolCall`] with the same `call`, if any.
+    /// Stores `batch.docs` and a checkpoint at each of its entries all at
+    /// once, making the last one the position. A doc whose [`DocKey`] and `n` are
+    /// already stored is skipped. A [`Kind::ToolOutput`] doc without a tool
+    /// takes the tool of the first stored [`Kind::ToolCall`] with the same
+    /// `call`, if any.
     ///
     /// # Errors
     ///
@@ -50,8 +51,8 @@ pub trait IndexWrite: IndexRead {
     ///
     /// # Panics
     ///
-    /// Panics if the index has no header, if `batch.upto` is not past the
-    /// position, or if the docs are not in [`DocId`] order between the two.
+    /// Panics if the index has no header, or if `batch` does not follow the
+    /// position (see [`Batch::assert_follows`]).
     fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError>;
 
     /// Drops every checkpoint and doc past `to`, making `to` the position.
@@ -75,7 +76,7 @@ pub struct Header {
     pub parsers: u32,
 }
 
-/// The topic chain at an LSN the index was applied up to.
+/// The topic chain at an LSN the index has applied.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checkpoint {
     pub lsn: Lsn,
@@ -83,30 +84,44 @@ pub struct Checkpoint {
 }
 
 /// Docs parsed from one batch of entries, borrowing from the entries and the
-/// batch's arena, and the checkpoint they bring the index to.
+/// batch's arena, and the topic chain at each entry from the one just past
+/// the index's position on, so that the index knows the chain at every LSN it
+/// holds docs for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Batch<'b> {
     pub docs: Vec<DocRef<'b>>,
-    pub upto: Checkpoint,
+    pub chains: Vec<Digest>,
 }
 
 impl Batch<'_> {
+    /// Returns the checkpoint at each entry of the batch applied at
+    /// `position`.
+    pub fn checkpoints(&self, position: Lsn) -> impl Iterator<Item = Checkpoint> {
+        (position.0 + 1..)
+            .zip(&self.chains)
+            .map(|(lsn, &topic_chain)| Checkpoint {
+                lsn: Lsn(lsn),
+                topic_chain,
+            })
+    }
+
     /// Checks the preconditions of [`IndexWrite::apply`] against the index's
     /// position.
     ///
     /// # Panics
     ///
-    /// Panics if `upto` is not past `position`, or if the docs are not in
-    /// [`DocId`] order between the two.
+    /// Panics if the batch has no entries, or if the docs are not in
+    /// [`DocId`] order between `position` and the batch's last entry.
     pub fn assert_follows(&self, position: Lsn) {
-        assert!(self.upto.lsn > position, "batch does not advance the index");
+        assert!(!self.chains.is_empty(), "batch does not advance the index");
+        let upto = Lsn(position.0 + self.chains.len() as u64);
         let mut previous = DocId {
             lsn: position,
             n: u32::MAX,
         };
         for doc in &self.docs {
             assert!(doc.id > previous, "docs out of order");
-            assert!(doc.id.lsn <= self.upto.lsn, "doc past the batch");
+            assert!(doc.id.lsn <= upto, "doc past the batch");
             previous = doc.id;
         }
     }
@@ -172,7 +187,10 @@ impl DocKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum KeyRef<'b> {
     Record(&'b str),
-    Line { stream: &'b StreamId, digest: Digest },
+    Line {
+        stream: &'b StreamId,
+        digest: Digest,
+    },
     Stub(Digest),
 }
 

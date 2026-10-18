@@ -1,0 +1,214 @@
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+mod fold;
+mod grep;
+mod matcher;
+mod plan;
+mod rank;
+mod snippet;
+
+use std::ops::Range;
+
+#[cfg(any(test, feature = "conformance"))]
+pub use fold::fold;
+pub use grep::GrepSearch;
+
+use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
+use crate::log::{Digest, Lsn, StorageError};
+
+/// What implementations of [`Search`] share, so that they check, rank and
+/// page docs alike: a [`Plan`](backend::Plan) fed docs in a page's order.
+pub mod backend {
+    pub use super::plan::{Chosen, DocView, Plan, Ranked, Scratch, Timeline};
+}
+
+pub trait Search {
+    /// Returns the page of docs that `query` selects, as of the index's
+    /// position for a first page and as of the cursor's for later ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError`] if the query is malformed, its cursor no
+    /// longer matches the index, or the store fails.
+    fn search(&self, query: &Query) -> Result<Page, SearchError>;
+}
+
+/// Most terms and excluded terms a query can hold, together.
+pub const MAX_TERMS: usize = 32;
+/// Most items in each of a query's lists of sessions, tools, entries and
+/// texts.
+pub const MAX_LISTED: usize = 1024;
+/// Largest [`Query::limit`].
+pub const MAX_LIMIT: u16 = 50;
+/// Most matches [`Order::Relevance`] ranks: the newest by [`DocId`].
+pub const RELEVANCE_CAP: usize = 2_000;
+/// Longest [`Snippet::text`], in bytes.
+pub const SNIPPET_BYTES: usize = 240;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Query {
+    /// Each must appear in a doc's text, ignoring case.
+    pub terms: Vec<String>,
+    /// None may appear in a doc's text, ignoring case.
+    pub exclude: Vec<String>,
+    pub filter: Filter,
+    pub order: Order,
+    pub collapse: Option<Collapse>,
+    pub limit: u16,
+    /// The [`Page::next`] of the previous page.
+    pub after: Option<Cursor>,
+    /// Entries whose docs to leave out; one the index no longer holds is
+    /// reported in [`Page::ignored`].
+    pub exclude_entries: Vec<EntryRef>,
+    /// Digests of texts to leave out, as in [`Hit::text`].
+    pub exclude_texts: Vec<Digest>,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            terms: Vec::new(),
+            exclude: Vec::new(),
+            filter: Filter::default(),
+            order: Order::Relevance,
+            collapse: None,
+            limit: 20,
+            after: None,
+            exclude_entries: Vec::new(),
+            exclude_texts: Vec::new(),
+        }
+    }
+}
+
+/// An entry by its LSN and the topic chain at it, which tells whether the
+/// log or the index still holds the same entry there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EntryRef {
+    pub lsn: Lsn,
+    pub topic_chain: Digest,
+}
+
+/// Narrows a query to docs that pass every non-empty part.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Filter {
+    /// Docs without a time never pass a time filter.
+    pub time: Option<Range<Timestamp>>,
+    pub sessions: Vec<SessionId>,
+    pub exclude_sessions: Vec<SessionId>,
+    pub kinds: Vec<Kind>,
+    pub tools: Vec<String>,
+}
+
+/// How a page is ordered. The time orders sort by [`TimeKey`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Order {
+    /// By BM25 over the terms, blended with recency at the top. Without
+    /// terms, the same as [`Order::Newest`].
+    Relevance,
+    Newest,
+    Oldest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Collapse {
+    /// One hit per session: the best under [`Order::Relevance`], the first
+    /// under a time order. Docs without a session are kept each.
+    Session,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Page {
+    pub hits: Vec<Hit>,
+    /// The index position the page was computed at.
+    pub at: Lsn,
+    /// Where the next page starts, if there are more hits.
+    pub next: Option<Cursor>,
+    /// The [`Query::exclude_entries`] that the index does not hold as named.
+    pub ignored: Vec<EntryRef>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Hit {
+    pub doc: DocId,
+    pub entry: EntryRef,
+    /// Digest of the doc's text.
+    pub text: Digest,
+    pub ts: Option<Timestamp>,
+    pub session: Option<SessionId>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    /// Under [`Order::Relevance`] with terms only.
+    pub score: Option<f32>,
+    pub snippet: Snippet,
+}
+
+/// An excerpt of a doc's text, cut at character boundaries.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Snippet {
+    pub text: String,
+    /// Byte offset of the excerpt in the doc's text.
+    pub start: usize,
+    /// Byte ranges of the excerpt that matched a term, in order and apart.
+    pub matches: Vec<Range<usize>>,
+}
+
+/// Where a page ends: the index position it was computed at, so later pages
+/// see the same docs, and the last hit's place in the order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cursor {
+    pub at: Checkpoint,
+    pub after: After,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum After {
+    /// The number of hits on earlier pages of a [`Order::Relevance`] search.
+    Rank(usize),
+    Newest(TimeKey),
+    Oldest(TimeKey),
+}
+
+/// A doc's place in the time orders: its time, then its [`DocId`]. A doc
+/// without a time sorts as the earliest possible one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TimeKey {
+    pub ts: Timestamp,
+    pub doc: DocId,
+}
+
+impl TimeKey {
+    /// The time of a doc that has none.
+    pub const UNDATED: Timestamp = Timestamp(i64::MIN);
+
+    #[must_use]
+    pub fn new(ts: Option<Timestamp>, doc: DocId) -> Self {
+        Self {
+            ts: ts.unwrap_or(Self::UNDATED),
+            doc,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SearchError {
+    #[error("every search term is shorter than three characters, too short to search for")]
+    ShortTerms,
+    #[error("search term is empty")]
+    EmptyTerm,
+    #[error(transparent)]
+    NulInTerm(#[from] NulInTerm),
+    #[error("{list} holds {len} items, more than {max}")]
+    TooMany {
+        list: &'static str,
+        len: usize,
+        max: usize,
+    },
+    #[error("limit {0} is not in 1..={MAX_LIMIT}")]
+    Limit(u16),
+    #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
+    StaleCursor(Lsn),
+    #[error("cursor is for another order")]
+    CursorOrder,
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}

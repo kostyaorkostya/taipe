@@ -1,0 +1,478 @@
+use std::cell::OnceCell;
+
+use rusqlite::types::FromSqlError;
+use rusqlite::{Row, named_params};
+use taipe_core::index::{Bump, Doc, DocId, Timestamp, match_expression};
+use taipe_core::log::{Digest, Lsn, StorageError};
+use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
+use taipe_core::search::{Order, Page, Query, Search, SearchError, TimeKey};
+
+use crate::error::Error;
+use crate::index::{IndexDb, KindCode, doc, doc_columns, time_key};
+use crate::sql::{RowExt, bound};
+
+/// The columns [`view`] reads.
+macro_rules! view_columns {
+    () => {
+        "docs.lsn, docs.n, ts, session, kind, tool, docs.text"
+    };
+}
+
+/// The candidates for `:terms`, newest [`DocId`] first: `docs.id` grows with
+/// it, since docs are applied in order and only the newest are ever removed.
+const RELEVANCE: &str = concat!(
+    "SELECT ",
+    view_columns!(),
+    " FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid
+      WHERE docs_fts MATCH :terms AND lsn <= :at
+      ORDER BY docs_fts.rowid DESC"
+);
+
+const BY_ID: &str = concat!("SELECT ", view_columns!(), " FROM docs WHERE id = :id");
+
+const HIT: &str = concat!(
+    "SELECT ",
+    doc_columns!(),
+    ", topic_chain FROM docs JOIN checkpoints USING (lsn) WHERE lsn = :lsn AND n = :n"
+);
+
+const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms";
+
+impl Search for IndexDb {
+    fn search(&self, query: &Query) -> Result<Page, SearchError> {
+        // One read transaction, so that the page sees one state of the index
+        // even if the indexer rewinds it meanwhile.
+        let tx = self.conn.unchecked_transaction().map_err(storage)?;
+        let plan = Plan::new(self, query)?;
+        let mut terms = String::new();
+        match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
+        let terms = (!terms.is_empty()).then_some(terms.as_str());
+        let bump = Bump::new();
+        let chosen = match (plan.order(), terms) {
+            (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
+            _ => Walk::new(self, &plan, terms).page(&bump),
+        }?;
+        let page = plan.page(chosen, |id| self.hit(id))?;
+        tx.finish().map_err(storage)?;
+        Ok(page)
+    }
+}
+
+impl IndexDb {
+    fn relevance(&self, plan: &Plan<'_>, bump: &Bump, terms: &str) -> Result<Chosen, SearchError> {
+        let mut ranked = plan.ranked(bump);
+        let mut stmt = self.conn.prepare_cached(RELEVANCE).map_err(storage)?;
+        let mut rows = stmt
+            .query(named_params! { ":terms": terms, ":at": bound(plan.at().0) })
+            .map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            if ranked.push(&view(row).map_err(storage)?).is_break() {
+                break;
+            }
+        }
+        Ok(ranked.finish())
+    }
+
+    fn hit(&self, id: DocId) -> Result<(Doc, Digest), SearchError> {
+        self.conn
+            .prepare_cached(HIT)
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    named_params! { ":lsn": bound(id.lsn.0), ":n": id.n },
+                    |row| Ok((doc(row)?, row.digest("topic_chain")?)),
+                )
+            })
+            .map_err(storage)
+    }
+}
+
+/// Feeds a time order's docs to a page's timeline from the cursor on,
+/// through `docs_time`, or `docs_sessions` for a single session. With terms,
+/// it sorts the candidates' ids rather than their rows, so that the sort
+/// holds no text.
+struct Walk<'a> {
+    db: &'a IndexDb,
+    plan: &'a Plan<'a>,
+    terms: Option<&'a str>,
+    direction: Direction,
+    /// The candidates for the terms in rowid order, read once a session is
+    /// probed.
+    candidates: OnceCell<Vec<i64>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Direction {
+    Ascending,
+    Descending,
+}
+
+impl Direction {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+/// What a walk's statement selects: the docs' views, or the ids of the
+/// candidates for the terms, to read the views by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Select {
+    Views,
+    CandidateIds,
+}
+
+impl<'a> Walk<'a> {
+    fn new(db: &'a IndexDb, plan: &'a Plan<'a>, terms: Option<&'a str>) -> Self {
+        Self {
+            db,
+            plan,
+            terms,
+            direction: if plan.order() == Order::Oldest {
+                Direction::Ascending
+            } else {
+                Direction::Descending
+            },
+            candidates: OnceCell::new(),
+        }
+    }
+
+    fn page(&self, bump: &Bump) -> Result<Chosen, SearchError> {
+        let mut timeline = self.plan.timeline(bump);
+        let select = if self.terms.is_some() {
+            Select::CandidateIds
+        } else {
+            Select::Views
+        };
+        let from = self.plan.after().unwrap_or(self.extreme());
+        let sql = walk_sql(self.direction, false, select, self.plan.session().is_some());
+        let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
+        let params = self.params(select, from, self.plan.session());
+        let mut rows = stmt.query(&params[..]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let flow = match select {
+                Select::Views => timeline.push(&view(row).map_err(storage)?, |session| {
+                    self.shown_earlier(session)
+                })?,
+                Select::CandidateIds => {
+                    let id: i64 = row.get(0).map_err(storage)?;
+                    self.by_id(id, |view| {
+                        timeline.push(view, |session| self.shown_earlier(session))
+                    })?
+                }
+            };
+            if flow.is_break() {
+                break;
+            }
+        }
+        Ok(timeline.finish())
+    }
+
+    /// Returns whether a doc of `session` that passes the query comes at or
+    /// before the cursor, so that the session had its hit on an earlier
+    /// page.
+    fn shown_earlier(&self, session: &str) -> Result<bool, SearchError> {
+        let Some(cursor) = self.plan.after() else {
+            return Ok(false);
+        };
+        let sql = walk_sql(self.direction.reversed(), true, Select::Views, true);
+        let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
+        let params = self.params(Select::Views, cursor, Some(session));
+        let mut rows = stmt.query(&params[..]).map_err(storage)?;
+        let mut scratch = Scratch::default();
+        while let Some(row) = rows.next().map_err(storage)? {
+            if self.is_candidate(row)?
+                && self.plan.admits(&view(row).map_err(storage)?, &mut scratch)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_candidate(&self, row: &Row<'_>) -> Result<bool, SearchError> {
+        let Some(terms) = self.terms else {
+            return Ok(true);
+        };
+        let id: i64 = row.get("id").map_err(storage)?;
+        if self.candidates.get().is_none() {
+            let mut stmt = self.db.conn.prepare_cached(CANDIDATES).map_err(storage)?;
+            let ids = stmt
+                .query_map(named_params! { ":terms": terms }, |row| row.get(0))
+                .and_then(Iterator::collect)
+                .map_err(storage)?;
+            let _ = self.candidates.set(ids);
+        }
+        Ok(self
+            .candidates
+            .get()
+            .is_some_and(|ids| ids.binary_search(&id).is_ok()))
+    }
+
+    fn by_id<T>(
+        &self,
+        id: i64,
+        visit: impl FnOnce(&DocView<'_>) -> Result<T, SearchError>,
+    ) -> Result<T, SearchError> {
+        let mut stmt = self.db.conn.prepare_cached(BY_ID).map_err(storage)?;
+        let mut rows = stmt.query(named_params! { ":id": id }).map_err(storage)?;
+        let row = rows
+            .next()
+            .map_err(storage)?
+            .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
+        visit(&view(row).map_err(storage)?)
+    }
+
+    fn params<'p>(
+        &'p self,
+        select: Select,
+        from: TimeKey,
+        session: Option<&'p str>,
+    ) -> Vec<(&'static str, Box<dyn rusqlite::ToSql + 'p>)> {
+        let mut params: Vec<(&'static str, Box<dyn rusqlite::ToSql + 'p>)> = vec![
+            (":at", Box::new(bound(self.plan.at().0))),
+            (":ts", Box::new(from.ts.0)),
+            (":lsn", Box::new(bound(from.doc.lsn.0))),
+            (":n", Box::new(from.doc.n)),
+        ];
+        if let (Select::CandidateIds, Some(terms)) = (select, self.terms) {
+            params.push((":terms", Box::new(terms)));
+        }
+        if let Some(session) = session {
+            params.push((":session", Box::new(session)));
+        }
+        params
+    }
+
+    /// The key before every doc in the page's order.
+    fn extreme(&self) -> TimeKey {
+        match self.direction {
+            Direction::Descending => TimeKey {
+                ts: Timestamp(i64::MAX),
+                doc: DocId {
+                    lsn: Lsn::MAX,
+                    n: u32::MAX,
+                },
+            },
+            Direction::Ascending => TimeKey {
+                ts: TimeKey::UNDATED,
+                doc: DocId { lsn: Lsn(0), n: 0 },
+            },
+        }
+    }
+}
+
+/// Returns the statement of a walk: docs whose key comes after `:ts, :lsn,
+/// :n` in `direction`, or at it if `inclusive`, in that order. Candidate ids
+/// take `:terms`, and `session` restricts the walk to `:session`.
+fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool) -> String {
+    let (direction, from, past, comparison) = match (direction, inclusive) {
+        (Direction::Ascending, false) => ("ASC", ">=", ">", ">"),
+        (Direction::Ascending, true) => ("ASC", ">=", ">", ">="),
+        (Direction::Descending, false) => ("DESC", "<=", "<", "<"),
+        (Direction::Descending, true) => ("DESC", "<=", "<", "<="),
+    };
+    let time = time_key!();
+    let (columns, terms) = match select {
+        Select::Views => (concat!("docs.id, ", view_columns!()), ""),
+        Select::CandidateIds => (
+            "docs.id",
+            "AND id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
+        ),
+    };
+    let session = if session {
+        "AND session = :session"
+    } else {
+        ""
+    };
+    // A row value over the expression would compare the same, but SQLite
+    // seeks the index only for a range on the expression itself.
+    format!(
+        "SELECT {columns} FROM docs
+         WHERE lsn <= :at {terms} {session}
+           AND {time} {from} :ts
+           AND ({time} {past} :ts OR (lsn, n) {comparison} (:lsn, :n))
+         ORDER BY {time} {direction}, lsn {direction}, n {direction}"
+    )
+}
+
+/// Reads the [`view_columns`] of a row, borrowing its strings.
+fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
+    let text = |column: &str| -> rusqlite::Result<Option<&'r str>> {
+        Ok(row.get_ref(column)?.as_str_or_null()?)
+    };
+    Ok(DocView {
+        id: DocId {
+            lsn: Lsn(row.get("lsn")?),
+            n: row.get("n")?,
+        },
+        ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
+        session: text("session")?,
+        kind: row.get::<_, KindCode>("kind")?.0,
+        tool: text("tool")?,
+        text: text("text")?.ok_or(FromSqlError::InvalidType)?,
+    })
+}
+
+fn storage(error: impl Into<Error>) -> SearchError {
+    SearchError::Storage(StorageError::from(error.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{StatementStatus, named_params};
+    use taipe_core::index::conformance::{HEADER, apply, doc};
+    use taipe_core::index::{Doc, IndexWrite, SessionId, Timestamp};
+    use taipe_core::log::Lsn;
+
+    use super::{Direction, RELEVANCE, Select, walk_sql};
+    use crate::SqliteIndex;
+
+    /// Binds whichever of the search statements' parameters `stmt` has.
+    fn bind(stmt: &mut rusqlite::Statement<'_>) {
+        for (name, value) in named_params! {
+            ":at": 1_000_000, ":ts": 0, ":lsn": 0, ":n": 0,
+            ":terms": "\"abc\"", ":session": "s3",
+        } {
+            if let Some(index) = stmt.parameter_index(name).unwrap() {
+                stmt.raw_bind_parameter(index, value).unwrap();
+            }
+        }
+    }
+
+    fn plan(index: &SqliteIndex, sql: &str) -> String {
+        let mut stmt = index
+            .db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        bind(&mut stmt);
+        let mut rows = stmt.raw_query();
+        let mut plan = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            plan.push(row.get::<_, String>(3).unwrap());
+        }
+        plan.join("; ")
+    }
+
+    #[test]
+    fn search_statements_seek_their_indexes() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let relevance = plan(&index, RELEVANCE);
+        assert!(relevance.starts_with("SCAN docs_fts"), "{relevance}");
+        assert!(!relevance.contains("TEMP B-TREE"), "{relevance}");
+        for direction in [Direction::Descending, Direction::Ascending] {
+            for inclusive in [false, true] {
+                for select in [Select::Views, Select::CandidateIds] {
+                    for session in [false, true] {
+                        let sql = walk_sql(direction, inclusive, select, session);
+                        let plan = plan(&index, &sql);
+                        let seek = if session {
+                            "INDEX docs_sessions (session=? AND <expr>"
+                        } else if select == Select::CandidateIds {
+                            "SEARCH docs USING INTEGER PRIMARY KEY"
+                        } else {
+                            "INDEX docs_time (<expr>"
+                        };
+                        assert!(plan.contains(seek), "{sql}: {plan}");
+                        assert!(!plan.contains("SCAN docs "), "{sql}: {plan}");
+                        if select == Select::Views {
+                            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn timeline(docs: u64) -> SqliteIndex {
+        let mut index = SqliteIndex::open_in_memory().unwrap();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Doc> = (1..=docs)
+            .map(|lsn| Doc {
+                ts: Some(Timestamp(i64::try_from(lsn).unwrap() * 1000)),
+                session: Some(SessionId(format!("s{}", lsn % 7))),
+                ..doc(lsn, 0, &format!("r{lsn}"), &format!("abc doc {lsn}"))
+            })
+            .collect();
+        let upto = docs.len() as u64;
+        apply(&mut index, upto, docs);
+        index
+    }
+
+    /// Reads 10 rows of `sql` from the key of doc `lsn` in [`timeline`] and
+    /// returns the statement's counters: full scan steps, sorts and VM steps.
+    fn counters(index: &SqliteIndex, sql: &str, lsn: i64) -> (i32, i32, i32) {
+        let mut stmt = index.db.conn.prepare(sql).unwrap();
+        bind(&mut stmt);
+        let ts = stmt.parameter_index(":ts").unwrap().unwrap();
+        stmt.raw_bind_parameter(ts, lsn * 1000).unwrap();
+        let lsn_index = stmt.parameter_index(":lsn").unwrap().unwrap();
+        stmt.raw_bind_parameter(lsn_index, lsn).unwrap();
+        let mut rows = stmt.raw_query();
+        for _ in 0..10 {
+            assert!(rows.next().unwrap().is_some());
+        }
+        drop(rows);
+        (
+            stmt.get_status(StatementStatus::FullscanStep),
+            stmt.get_status(StatementStatus::Sort),
+            stmt.get_status(StatementStatus::VmStep),
+        )
+    }
+
+    #[test]
+    fn a_page_deep_in_a_time_order_costs_what_the_first_does() {
+        let index = timeline(5000);
+        for session in [false, true] {
+            let sql = walk_sql(Direction::Descending, false, Select::Views, session);
+            let (scans, sorts, first) = counters(&index, &sql, 5001);
+            assert_eq!((scans, sorts), (0, 0), "{sql}");
+            let (scans, sorts, deep) = counters(&index, &sql, 2500);
+            assert_eq!((scans, sorts), (0, 0), "{sql}");
+            assert!(
+                deep < 2 * first + 100,
+                "{sql}: {deep} VM steps against {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn relevance_reads_candidates_without_sorting_them() {
+        let index = timeline(5000);
+        let mut stmt = index.db.conn.prepare(RELEVANCE).unwrap();
+        bind(&mut stmt);
+        let mut rows = stmt.raw_query();
+        let mut read = 0;
+        while rows.next().unwrap().is_some() {
+            read += 1;
+        }
+        assert_eq!(read, 5000);
+        drop(rows);
+        assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+    }
+
+    #[test]
+    fn doc_ids_grow_with_doc_order() {
+        let mut index = timeline(50);
+        index.rewind(Lsn(20)).unwrap();
+        apply(
+            &mut index,
+            30,
+            vec![doc(25, 0, "again", "x"), doc(26, 0, "r3", "dup")],
+        );
+        let ids: Vec<(i64, i64, i64)> = index
+            .db
+            .conn
+            .prepare("SELECT id, lsn, n FROM docs ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids.len(), 21);
+        assert!(ids.windows(2).all(|w| (w[0].1, w[0].2) < (w[1].1, w[1].2)));
+    }
+}
