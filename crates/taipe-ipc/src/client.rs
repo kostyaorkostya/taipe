@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
+use std::marker::PhantomData;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -12,8 +13,8 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 
-use crate::frame::{FrameReader, read_message, write_message};
-use crate::{BuildId, Envelope, Error, Hello, Protocol};
+use crate::frame::{FrameReader, read_message, read_prefix, write_message};
+use crate::{BuildId, Envelope, Error, Hello, Method, Protocol};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -26,11 +27,12 @@ struct Handle<P: Protocol>(Rc<Shared<P>>);
 struct Shared<P: Protocol> {
     max_frame: usize,
     next_id: Cell<u64>,
-    pending: RefCell<VecDeque<(u64, oneshot::Sender<P::Response>)>>,
+    pending: RefCell<VecDeque<(u64, Decode)>>,
     outgoing: RefCell<Vec<u8>>,
     wake_writer: Signal,
     hung_up: Cell<bool>,
     closed: Cell<bool>,
+    protocol: PhantomData<P>,
 }
 
 impl<P: Protocol> Client<P> {
@@ -96,19 +98,20 @@ impl<P: Protocol> Client<P> {
             wake_writer: Signal::default(),
             hung_up: Cell::new(false),
             closed: Cell::new(false),
+            protocol: PhantomData,
         });
         let driver = drive(Rc::clone(&shared), reader, writer, frames, chunk);
         Ok((Self(Rc::new(Handle(shared))), driver))
     }
 
-    /// Sends `request` and resolves to its response.
+    /// Sends `request` and resolves to the response of its method.
     ///
     /// The request is queued before `call` returns, not when the future is
     /// first polled, so requests reach the server in the order of the calls.
-    pub fn call(
+    pub fn call<M: Method<P>>(
         &self,
-        request: &P::Request,
-    ) -> impl Future<Output = Result<P::Response, Error>> + 'static + use<P> {
+        request: M,
+    ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
         let queued = self.queue(request);
         async move { queued?.await.map_err(|_| Error::Closed) }
     }
@@ -118,7 +121,7 @@ impl<P: Protocol> Client<P> {
         self.0.0.pending.borrow().len()
     }
 
-    fn queue(&self, request: &P::Request) -> Result<oneshot::Receiver<P::Response>, Error> {
+    fn queue<M: Method<P>>(&self, request: M) -> Result<oneshot::Receiver<M::Response>, Error> {
         let shared = &self.0.0;
         if shared.closed.get() {
             return Err(Error::Closed);
@@ -127,15 +130,26 @@ impl<P: Protocol> Client<P> {
         write_message(
             &mut shared.outgoing.borrow_mut(),
             shared.max_frame,
-            &Envelope { id, body: request },
+            &Envelope {
+                id,
+                body: request.into(),
+            },
         )?;
         shared.next_id.set(id.wrapping_add(1));
         let (sender, receiver) = oneshot::channel();
-        shared.pending.borrow_mut().push_back((id, sender));
+        let decode: Decode = Box::new(move |body| {
+            let _ = sender.send(read_message::<M::Response>(body)?);
+            Ok(())
+        });
+        shared.pending.borrow_mut().push_back((id, decode));
         shared.wake_writer.notify();
         Ok(receiver)
     }
 }
+
+/// Decodes the body of the response to one pending request and hands it to
+/// its caller.
+type Decode = Box<dyn FnOnce(&[u8]) -> Result<(), Error>>;
 
 impl<P: Protocol> Clone for Client<P> {
     fn clone(&self) -> Self {
@@ -209,16 +223,14 @@ async fn read_responses<P: Protocol>(
 ) -> Result<(), Error> {
     loop {
         while let Some(payload) = frames.next_frame()? {
-            let response: Envelope<P::Response> = read_message(payload)?;
+            let (received, body) = read_prefix::<u64>(payload)?;
             let oldest = shared.pending.borrow_mut().pop_front();
             match oldest {
-                Some((id, sender)) if id == response.id => {
-                    let _ = sender.send(response.body);
-                }
+                Some((id, decode)) if id == received => decode(body)?,
                 oldest => {
                     return Err(Error::UnexpectedResponse {
                         expected: oldest.map(|(id, _)| id),
-                        received: response.id,
+                        received,
                     });
                 }
             }

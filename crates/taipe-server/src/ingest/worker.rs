@@ -6,12 +6,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use taipe_core::log::{AppendError, Appended, LogWrite, StorageError, TopicId};
+use taipe_core::log::{self, Appended, LogWrite, StorageError, TopicId};
 use taipe_ipc::{BuildId, serve};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_sqlite::{CheckpointMode, SqliteLog};
 
-use super::{Failure, Ingest, Request, Response};
+use super::{Append, AppendError, Head, Ingest, LogError, Service, dispatch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,32 +62,31 @@ impl Worker {
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Ingest>(stream, build, max_frame, |request| self.handle(request))
+        serve::<Ingest>(stream, build, max_frame, |request, reply| {
+            dispatch(&mut self, request, reply)
+        })
+    }
+}
+
+impl Service for Worker {
+    fn head(&mut self, Head { topic, stream }: Head) -> Result<Option<log::Head>, LogError> {
+        Ok(open(&mut self.logs, &self.data, topic)?.head(&stream)?)
     }
 
-    pub fn handle(&mut self, request: Request) -> Response {
-        self.try_handle(request).unwrap_or_else(Response::Failed)
-    }
-
-    fn try_handle(&mut self, request: Request) -> Result<Response, Failure> {
-        match request {
-            Request::Head { topic, stream } => {
-                let log = open(&mut self.logs, &self.data, topic)?;
-                Ok(Response::Head(log.head(&stream)?))
-            }
-            Request::Append {
-                topic,
-                stream,
-                append,
-            } => {
-                let log = open(&mut self.logs, &self.data, topic)?;
-                let appended = log.append(&stream, append, &self.rules)?;
-                if matches!(appended, Appended::Committed(_)) {
-                    truncate_wal(log, &log_path(&self.data, topic), self.wal_limit);
-                }
-                Ok(Response::Appended(appended))
-            }
+    fn append(
+        &mut self,
+        Append {
+            topic,
+            stream,
+            append,
+        }: Append,
+    ) -> Result<Appended, AppendError> {
+        let log = open(&mut self.logs, &self.data, topic)?;
+        let appended = log.append(&stream, append, &self.rules)?;
+        if matches!(appended, Appended::Committed(_)) {
+            truncate_wal(log, &log_path(&self.data, topic), self.wal_limit);
         }
+        Ok(appended)
     }
 }
 
@@ -95,17 +94,17 @@ fn open<'a>(
     logs: &'a mut HashMap<TopicId, SqliteLog>,
     data: &Path,
     topic: TopicId,
-) -> Result<&'a mut SqliteLog, Failure> {
+) -> Result<&'a mut SqliteLog, LogError> {
     match logs.entry(topic) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
             let path = log_path(data, topic);
             if !path.is_file() {
-                return Err(Failure::UnknownTopic);
+                return Err(LogError::UnknownTopic);
             }
             let log = SqliteLog::open(&path)?;
             if log.topic() != topic {
-                return Err(Failure::Storage(format!(
+                return Err(LogError::Storage(format!(
                     "{} holds the log of another topic",
                     path.display()
                 )));
@@ -134,18 +133,24 @@ fn truncate_wal(log: &SqliteLog, path: &Path, limit: u64) {
     }
 }
 
-impl From<StorageError> for Failure {
+impl From<StorageError> for LogError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error.to_string())
     }
 }
 
-impl From<AppendError> for Failure {
-    fn from(error: AppendError) -> Self {
+impl From<StorageError> for AppendError {
+    fn from(error: StorageError) -> Self {
+        Self::Log(error.into())
+    }
+}
+
+impl From<log::AppendError> for AppendError {
+    fn from(error: log::AppendError) -> Self {
         match error {
-            AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
-            AppendError::InvalidStub { kept, len } => Self::InvalidStub { kept, len },
-            AppendError::Storage(error) => error.into(),
+            log::AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
+            log::AppendError::InvalidStub { kept, len } => Self::InvalidStub { kept, len },
+            log::AppendError::Storage(error) => error.into(),
         }
     }
 }

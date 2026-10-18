@@ -8,12 +8,14 @@ use std::thread;
 use bytes::Bytes;
 use compio::net::UnixStream;
 use taipe_core::log::{
-    Append, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Kept, Line, LogRead, Lsn,
+    self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, Lsn,
     PLACEHOLDER, ReadLimit, StreamId, TopicId,
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
-use taipe_server::ingest::{Config, Failure, Ingest, Request, Response, Worker, log_path};
+use taipe_server::ingest::{
+    Append, AppendError, Config, Head, Ingest, LogError, Service, Worker, log_path,
+};
 use taipe_sqlite::{SqliteLog, SqliteReader};
 use tempfile::TempDir;
 
@@ -48,28 +50,32 @@ fn stream(path: &str) -> StreamId {
     StreamId::new(IdentityId(1), path)
 }
 
-fn lines(lines: &[&str]) -> Vec<Line> {
-    lines
+fn after(head: log::Head, text: &[&str]) -> log::Append {
+    let lines = text
         .iter()
         .map(|line| Line::Whole(Bytes::copy_from_slice(line.as_bytes())))
-        .collect()
+        .collect();
+    log::Append::continuing(head, Harness::from("claude-code"), lines)
 }
 
-fn append_after(head: Head, text: &[&str]) -> Append {
-    Append::continuing(head, Harness::from("claude-code"), lines(text))
-}
-
-fn append(worker: &mut Worker, topic: TopicId, stream: &StreamId, append: Append) -> Response {
-    worker.handle(Request::Append {
+fn append(topic: TopicId, stream: &StreamId, append: log::Append) -> Append {
+    Append {
         topic,
         stream: stream.clone(),
         append,
-    })
+    }
 }
 
-fn committed(response: Response) -> Head {
-    match response {
-        Response::Appended(Appended::Committed(head)) => head,
+fn head(topic: TopicId, stream: &StreamId) -> Head {
+    Head {
+        topic,
+        stream: stream.clone(),
+    }
+}
+
+fn committed(appended: Result<Appended, AppendError>) -> log::Head {
+    match appended {
+        Ok(Appended::Committed(head)) => head,
         other => panic!("not committed: {other:?}"),
     }
 }
@@ -86,27 +92,15 @@ fn appends_continue_the_head_they_report() {
     let data = data_with(&[TOPIC]);
     let mut worker = Worker::new(config(data.path())).unwrap();
     let stream = stream("a.jsonl");
-    let head = |worker: &mut Worker| {
-        worker.handle(Request::Head {
-            topic: TOPIC,
-            stream: stream.clone(),
-        })
-    };
 
-    assert_eq!(head(&mut worker), Response::Head(None));
-    let first = committed(append(
-        &mut worker,
+    assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
+    let first = committed(worker.append(append(
         TOPIC,
         &stream,
-        append_after(Head::empty(0), &["one\n", "two\n"]),
-    ));
-    assert_eq!(head(&mut worker), Response::Head(Some(first)));
-    let second = committed(append(
-        &mut worker,
-        TOPIC,
-        &stream,
-        append_after(first, &["three\n"]),
-    ));
+        after(log::Head::empty(0), &["one\n", "two\n"]),
+    )));
+    assert_eq!(worker.head(head(TOPIC, &stream)), Ok(Some(first)));
+    let second = committed(worker.append(append(TOPIC, &stream, after(first, &["three\n"]))));
     assert_eq!((second.seq, second.end), (3, 14));
 }
 
@@ -115,18 +109,18 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
     let data = data_with(&[TOPIC]);
     let mut worker = Worker::new(config(data.path())).unwrap();
     let stream = stream("a.jsonl");
-    let sent = append_after(Head::empty(0), &["one\n"]);
-    let head = committed(append(&mut worker, TOPIC, &stream, sent.clone()));
+    let sent = after(log::Head::empty(0), &["one\n"]);
+    let head = committed(worker.append(append(TOPIC, &stream, sent.clone())));
 
     assert_eq!(
-        append(&mut worker, TOPIC, &stream, sent),
-        Response::Appended(Appended::Duplicate(head))
+        worker.append(append(TOPIC, &stream, sent)),
+        Ok(Appended::Duplicate(head))
     );
-    let mut stale = append_after(head, &["two\n"]);
+    let mut stale = after(head, &["two\n"]);
     stale.start += 1;
     assert_eq!(
-        append(&mut worker, TOPIC, &stream, stale),
-        Response::Appended(Appended::Conflict(head))
+        worker.append(append(TOPIC, &stream, stale)),
+        Ok(Appended::Conflict(head))
     );
 }
 
@@ -134,13 +128,13 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
 fn a_corrupt_append_is_refused() {
     let data = data_with(&[TOPIC]);
     let mut worker = Worker::new(config(data.path())).unwrap();
-    let mut corrupt = append_after(Head::empty(0), &["one\n"]);
+    let mut corrupt = after(log::Head::empty(0), &["one\n"]);
     let computed = corrupt.after;
     corrupt.after = Digest::of(b"something else");
 
     assert_eq!(
-        append(&mut worker, TOPIC, &stream("a.jsonl"), corrupt.clone()),
-        Response::Failed(Failure::Corrupt(Corrupt {
+        worker.append(append(TOPIC, &stream("a.jsonl"), corrupt.clone())),
+        Err(AppendError::Corrupt(Corrupt {
             claimed: corrupt.after,
             computed,
         }))
@@ -155,9 +149,9 @@ fn a_wal_past_its_limit_is_truncated_after_a_commit() {
     config.wal_limit = 0;
     let mut truncating = Worker::new(config).unwrap();
     let mut keeping = Worker::new(self::config(data.path())).unwrap();
-    let first = append_after(Head::empty(0), &["one\n"]);
-    committed(append(&mut truncating, TOPIC, &stream("a"), first.clone()));
-    committed(append(&mut keeping, OTHER, &stream("a"), first));
+    let first = after(log::Head::empty(0), &["one\n"]);
+    committed(truncating.append(append(TOPIC, &stream("a"), first.clone())));
+    committed(keeping.append(append(OTHER, &stream("a"), first)));
 
     let wal_len = |topic| {
         let mut wal = log_path(data.path(), topic).into_os_string();
@@ -172,15 +166,19 @@ fn a_wal_past_its_limit_is_truncated_after_a_commit() {
 fn a_topic_without_a_log_is_refused_and_not_created() {
     let data = data_with(&[]);
     let mut worker = Worker::new(config(data.path())).unwrap();
+    let stream = stream("a.jsonl");
 
     assert_eq!(
-        append(
-            &mut worker,
+        worker.head(head(TOPIC, &stream)),
+        Err(LogError::UnknownTopic)
+    );
+    assert_eq!(
+        worker.append(append(
             TOPIC,
-            &stream("a.jsonl"),
-            append_after(Head::empty(0), &["one\n"])
-        ),
-        Response::Failed(Failure::UnknownTopic)
+            &stream,
+            after(log::Head::empty(0), &["one\n"])
+        )),
+        Err(AppendError::Log(LogError::UnknownTopic))
     );
     assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
 }
@@ -193,12 +191,9 @@ fn a_log_holding_another_topic_is_refused() {
     drop(SqliteLog::create(&path, OTHER).unwrap());
     let mut worker = Worker::new(config(data.path())).unwrap();
 
-    let refused = worker.handle(Request::Head {
-        topic: TOPIC,
-        stream: stream("a.jsonl"),
-    });
+    let refused = worker.head(head(TOPIC, &stream("a.jsonl")));
     assert!(
-        matches!(&refused, Response::Failed(Failure::Storage(message)) if message.contains("another topic")),
+        matches!(&refused, Err(LogError::Storage(message)) if message.contains("another topic")),
         "{refused:?}"
     );
 }
@@ -208,18 +203,16 @@ fn topics_keep_their_entries_apart() {
     let data = data_with(&[TOPIC, OTHER]);
     let mut worker = Worker::new(config(data.path())).unwrap();
     let stream = stream("a.jsonl");
-    committed(append(
-        &mut worker,
+    committed(worker.append(append(
         TOPIC,
         &stream,
-        append_after(Head::empty(0), &["one\n"]),
-    ));
-    committed(append(
-        &mut worker,
+        after(log::Head::empty(0), &["one\n"]),
+    )));
+    committed(worker.append(append(
         OTHER,
         &stream,
-        append_after(Head::empty(0), &["two\n", "three\n"]),
-    ));
+        after(log::Head::empty(0), &["two\n", "three\n"]),
+    )));
 
     assert_eq!(entries(data.path(), TOPIC).len(), 1);
     assert_eq!(entries(data.path(), OTHER).len(), 2);
@@ -229,12 +222,11 @@ fn topics_keep_their_entries_apart() {
 fn lines_are_redacted_before_they_are_stored() {
     let data = data_with(&[TOPIC]);
     let mut worker = Worker::new(config(data.path())).unwrap();
-    committed(append(
-        &mut worker,
+    committed(worker.append(append(
         TOPIC,
         &stream("a.jsonl"),
-        append_after(Head::empty(0), &["key TOKENABCDEFGH here\n"]),
-    ));
+        after(log::Head::empty(0), &["key TOKENABCDEFGH here\n"]),
+    )));
 
     let stored = entries(data.path(), TOPIC);
     let mut expected = b"key ".to_vec();
@@ -248,27 +240,15 @@ fn lines_are_redacted_before_they_are_stored() {
 fn a_restarted_worker_continues_the_stored_heads() {
     let data = data_with(&[TOPIC]);
     let stream = stream("a.jsonl");
-    let head = committed(append(
-        &mut Worker::new(config(data.path())).unwrap(),
+    let first = committed(Worker::new(config(data.path())).unwrap().append(append(
         TOPIC,
         &stream,
-        append_after(Head::empty(0), &["one\n"]),
-    ));
+        after(log::Head::empty(0), &["one\n"]),
+    )));
 
     let mut restarted = Worker::new(config(data.path())).unwrap();
-    assert_eq!(
-        restarted.handle(Request::Head {
-            topic: TOPIC,
-            stream: stream.clone()
-        }),
-        Response::Head(Some(head))
-    );
-    committed(append(
-        &mut restarted,
-        TOPIC,
-        &stream,
-        append_after(head, &["two\n"]),
-    ));
+    assert_eq!(restarted.head(head(TOPIC, &stream)), Ok(Some(first)));
+    committed(restarted.append(append(TOPIC, &stream, after(first, &["two\n"]))));
 }
 
 #[test]
@@ -312,21 +292,17 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let driver = compio::runtime::spawn(driver);
 
     let stream = stream("a.jsonl");
-    let mut head = Head::empty(0);
+    let mut head = log::Head::empty(0);
     let mut replies = Vec::new();
     for n in 0..50 {
-        let append = append_after(head, &[&format!("line {n}\n")]);
-        head = Head {
-            end: head.end + append.lines[0].len(),
+        let next = after(head, &[&format!("line {n}\n")]);
+        head = log::Head {
+            end: head.end + next.lines[0].len(),
             seq: head.seq + 1,
-            chain: append.after,
+            chain: next.after,
             ..head
         };
-        replies.push(client.call(&Request::Append {
-            topic: TOPIC,
-            stream: stream.clone(),
-            append,
-        }));
+        replies.push(client.call(append(TOPIC, &stream, next)));
     }
     for reply in replies {
         committed(reply.await.unwrap());
@@ -346,7 +322,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 }
 
 #[compio::test]
-async fn a_path_that_is_not_utf8_reaches_the_log() {
+async fn heads_and_appends_get_their_own_responses_over_the_channel() {
     let data = data_with(&[TOPIC]);
     let (stream_end, server) = start(data.path());
     let (client, driver) = Client::<Ingest>::connect(stream_end, BUILD, MAX_FRAME)
@@ -356,16 +332,17 @@ async fn a_path_that_is_not_utf8_reaches_the_log() {
 
     let path = OsString::from_vec(b"session-\xff.jsonl".to_vec());
     let stream = StreamId::new(IdentityId(1), path);
-    committed(
-        client
-            .call(&Request::Append {
-                topic: TOPIC,
-                stream: stream.clone(),
-                append: append_after(Head::empty(0), &["one\n"]),
-            })
-            .await
-            .unwrap(),
-    );
+    let unknown = client.call(head(OTHER, &stream));
+    let appended = client.call(append(
+        TOPIC,
+        &stream,
+        after(log::Head::empty(0), &["one\n"]),
+    ));
+    let stored = client.call(head(TOPIC, &stream));
+
+    assert_eq!(unknown.await.unwrap(), Err(LogError::UnknownTopic));
+    let first = committed(appended.await.unwrap());
+    assert_eq!(stored.await.unwrap(), Ok(Some(first)));
 
     drop(client);
     driver.await.unwrap().unwrap();

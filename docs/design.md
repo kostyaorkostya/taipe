@@ -710,10 +710,14 @@ ingest server's redaction rules did not recognise when it arrived.
 - Every channel but the starter's control channels is one shape: a client
   sends requests, each with an id, and a server answers them one at a time
   in the order they arrive. One implementation serves all of them,
-  parametrized by the protocol's request and response types. A client
-  queues a request when it is called, not when its reply is awaited, so
-  calls reach the server in their order; the server is blocking and
-  single-threaded, the client runs on compio.
+  parametrized by the protocol's methods: each request type names the
+  response it gets, so a call's result is typed, and a server can answer a
+  request only with its method's response. Responses carry no tag of their
+  own; each is decoded as the response of the request it answers. A method
+  that can fail has a `Result` as its response, with errors of its own,
+  apart from the channel's. A client queues a request when it is called,
+  not when its reply is awaited, so calls reach the server in their order;
+  the server is blocking and single-threaded, the client runs on compio.
 - postcard decodes without a depth limit, so internal message types are
   never recursive: nesting from a compromised front would overflow a
   worker's stack.

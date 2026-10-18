@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{BuildId, Protocol, serve};
+use taipe_ipc::{BuildId, Method, Protocol, serve};
 
 const BUILD: BuildId = BuildId([1; 32]);
 const MAX: usize = 1 << 16;
@@ -15,6 +15,9 @@ struct Fuzz;
 impl Protocol for Fuzz {
     const NAME: &'static str = "fuzz";
     type Request = Request;
+}
+
+impl Method<Fuzz> for Request {
     type Response = Request;
 }
 
@@ -71,5 +74,7 @@ fuzz_target!(|data: &[u8]| {
         at: 0,
         chunk: usize::from(chunk) + 1,
     };
-    let _ = serve::<Fuzz>(&mut stream, BUILD, MAX, |request| request);
+    let _ = serve::<Fuzz>(&mut stream, BUILD, MAX, |request, reply| {
+        reply.answer(request, |request| request)
+    });
 });

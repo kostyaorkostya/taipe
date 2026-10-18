@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 
 pub use client::Client;
 pub use hello::{BuildId, Hello};
-pub use serve::serve;
+pub use serve::{Reply, Sent, serve};
 
-/// What a client sends and what the server answers on one kind of channel.
+/// One kind of channel: the requests a client may send, as one enum whose
+/// variants are the protocol's [`Method`]s.
 ///
-/// Neither message type may be recursive, nor hold a sequence of zero-sized
+/// No message type may be recursive, nor hold a sequence of zero-sized
 /// values: postcard decodes without a depth limit, and trusts a sequence's
 /// length when its elements take no bytes, so a hostile peer could overflow
 /// the stack or keep the decoder looping.
@@ -26,7 +27,15 @@ pub trait Protocol: 'static {
     /// peer fails on its first exchange.
     const NAME: &'static str;
     type Request: Serialize + DeserializeOwned;
-    type Response: Serialize + DeserializeOwned;
+}
+
+/// A request of protocol `P` and the response it gets.
+///
+/// Responses travel without a tag: each is decoded as the response type of
+/// the request it answers, so a server must answer through
+/// [`Reply::answer`], which takes the same method's response.
+pub trait Method<P: Protocol>: Into<P::Request> {
+    type Response: Serialize + DeserializeOwned + 'static;
 }
 
 #[derive(Debug, thiserror::Error)]

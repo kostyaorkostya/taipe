@@ -135,13 +135,17 @@ pub fn write_message<T: Serialize>(
 ///
 /// Returns [`Error::Decode`] if the payload is not one `T`, or holds more.
 pub fn read_message<T: DeserializeOwned>(payload: &[u8]) -> Result<T, Error> {
-    let (message, rest) = postcard::take_from_bytes(payload)
-        .map_err(|error| Error::Decode(CodecError(Codec::Postcard(error))))?;
+    let (message, rest) = read_prefix(payload)?;
     if rest.is_empty() {
         Ok(message)
     } else {
         Err(Error::Decode(CodecError(Codec::TrailingBytes(rest.len()))))
     }
+}
+
+pub(crate) fn read_prefix<T: DeserializeOwned>(payload: &[u8]) -> Result<(T, &[u8]), Error> {
+    postcard::take_from_bytes(payload)
+        .map_err(|error| Error::Decode(CodecError(Codec::Postcard(error))))
 }
 
 #[cfg(test)]
