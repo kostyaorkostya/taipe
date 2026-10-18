@@ -17,8 +17,10 @@ pub use serve::serve;
 
 /// What a client sends and what the server answers on one kind of channel.
 ///
-/// Neither message type may be recursive: postcard decodes without a depth
-/// limit, so nesting from a hostile peer would overflow the stack.
+/// Neither message type may be recursive, nor hold a sequence of zero-sized
+/// values: postcard decodes without a depth limit, and trusts a sequence's
+/// length when its elements take no bytes, so a hostile peer could overflow
+/// the stack or keep the decoder looping.
 pub trait Protocol: 'static {
     /// Names the protocol in the hello, so that a channel joined to the wrong
     /// peer fails on its first exchange.

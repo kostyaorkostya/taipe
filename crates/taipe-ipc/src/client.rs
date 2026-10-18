@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
+use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -9,6 +10,7 @@ use compio::BufResult;
 use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 
 use crate::frame::{FrameReader, read_message, write_message};
 use crate::{BuildId, Envelope, Error, Hello, Protocol};
@@ -38,7 +40,13 @@ impl<P: Protocol> Client<P> {
     /// Calls complete only while the driver is polled, typically as a task of
     /// its own. It resolves once the channel closes: after every clone of the
     /// client is dropped and the server has answered what was sent, or on the
-    /// first error, which it returns.
+    /// first error, which it returns. Dropping it closes the channel, failing
+    /// every pending and later call with [`Error::Closed`].
+    ///
+    /// The stream's halves must make progress independently, as those of
+    /// `UnixStream` and `TcpStream` do: the driver keeps a read pending while
+    /// it writes, so halves that share a lock, such as compio's `Split`,
+    /// deadlock.
     ///
     /// # Errors
     ///
@@ -121,7 +129,7 @@ impl<P: Protocol> Client<P> {
             shared.max_frame,
             &Envelope { id, body: request },
         )?;
-        shared.next_id.set(id + 1);
+        shared.next_id.set(id.wrapping_add(1));
         let (sender, receiver) = oneshot::channel();
         shared.pending.borrow_mut().push_back((id, sender));
         shared.wake_writer.notify();
@@ -151,27 +159,32 @@ impl<P: Protocol> Shared<P> {
     }
 }
 
-async fn drive<P: Protocol>(
+fn drive<P: Protocol>(
     shared: Rc<Shared<P>>,
-    reader: impl AsyncRead,
-    writer: impl AsyncWrite,
+    reader: impl AsyncRead + 'static,
+    writer: impl AsyncWrite + 'static,
     frames: FrameReader,
     chunk: Vec<u8>,
-) -> Result<(), Error> {
-    let reading = async {
-        let read = read_responses(&shared, reader, frames, chunk).await;
-        shared.close();
-        read
-    };
-    let writing = async {
-        let written = write_requests(&shared, writer).await;
-        if written.is_err() {
-            shared.close();
+) -> impl Future<Output = Result<(), Error>> + 'static {
+    let closing = CloseOnDrop(Rc::clone(&shared));
+    async move {
+        let _closing = closing;
+        let reading = pin!(read_responses(&shared, reader, frames, chunk));
+        let writing = pin!(write_requests(&shared, writer));
+        match select(reading, writing).await {
+            Either::Left((read, _)) => read,
+            Either::Right((Ok(()), reading)) => reading.await,
+            Either::Right((Err(error), _)) => Err(error),
         }
-        written
-    };
-    let (read, written) = futures_util::future::join(reading, writing).await;
-    read.and(written)
+    }
+}
+
+struct CloseOnDrop<P: Protocol>(Rc<Shared<P>>);
+
+impl<P: Protocol> Drop for CloseOnDrop<P> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 async fn read_responses<P: Protocol>(
@@ -210,7 +223,7 @@ async fn read_responses<P: Protocol>(
         };
         if read == 0 {
             frames.end()?;
-            return if shared.pending.borrow().is_empty() {
+            return if shared.hung_up.get() && shared.pending.borrow().is_empty() {
                 Ok(())
             } else {
                 Err(Error::Closed)
@@ -227,9 +240,6 @@ async fn write_requests<P: Protocol>(
     let mut batch = Vec::new();
     loop {
         shared.wake_writer.wait().await;
-        if shared.closed.get() {
-            return Ok(());
-        }
         std::mem::swap(&mut batch, &mut *shared.outgoing.borrow_mut());
         if !batch.is_empty() {
             let BufResult(written, back) = writer.write_all(batch).await;

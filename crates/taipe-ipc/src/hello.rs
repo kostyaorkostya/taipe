@@ -28,6 +28,9 @@ impl Hello {
     }
 
     pub(crate) fn check(&self, payload: &[u8]) -> Result<(), Error> {
+        if payload.strip_prefix(&self.build.0[..]) == Some(self.protocol.as_bytes()) {
+            return Ok(());
+        }
         let received = match payload.split_first_chunk::<32>() {
             Some((build, protocol)) => Hello {
                 build: BuildId(*build),
@@ -38,14 +41,10 @@ impl Hello {
                 protocol: String::from_utf8_lossy(payload).into_owned(),
             },
         };
-        if received == *self {
-            Ok(())
-        } else {
-            Err(Error::Mismatch {
-                expected: self.clone(),
-                received,
-            })
-        }
+        Err(Error::Mismatch {
+            expected: self.clone(),
+            received,
+        })
     }
 }
 

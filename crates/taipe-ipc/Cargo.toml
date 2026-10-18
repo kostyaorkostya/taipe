@@ -15,6 +15,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+compio = { workspace = true, features = ["time"] }
 proptest.workspace = true
 
 [lints]

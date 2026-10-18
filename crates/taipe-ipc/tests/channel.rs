@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::os::unix::net;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,80 @@ async fn a_server_that_exits_with_requests_unread_fails_every_call() {
     ));
     server.join().unwrap();
     assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+}
+
+#[compio::test]
+async fn a_failed_read_ends_the_driver_while_a_write_is_blocked() {
+    let (stream, server) = start::<Echo>(BUILD, 8 << 20, |_| vec![0; 4 << 20]);
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let calls: Vec<_> = (0..2000)
+        .map(|_| client.call(&Request(vec![0; 4000])))
+        .collect();
+    let ended = compio::time::timeout(Duration::from_secs(10), driver)
+        .await
+        .expect("driver hangs");
+    assert!(matches!(ended.unwrap(), Err(Error::TooLarge { .. })));
+    for call in calls {
+        assert!(matches!(call.await, Err(Error::Closed)));
+    }
+    assert!(matches!(server.join().unwrap(), Err(Error::Io(_))));
+}
+
+#[compio::test]
+async fn dropping_the_driver_fails_every_call() {
+    let (stream, server) = start::<Echo>(BUILD, MAX, echo);
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
+
+    let pending = client.call(&Request(vec![1]));
+    drop(driver);
+    let ended = compio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("call hangs");
+    assert!(matches!(ended, Err(Error::Closed)));
+    assert!(matches!(
+        client.call(&Request(vec![2])).await,
+        Err(Error::Closed)
+    ));
+    server.join().unwrap().unwrap();
+}
+
+#[compio::test]
+async fn a_server_that_ends_while_clients_remain_fails_the_driver() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let hello = hello_frame();
+        theirs.write_all(&hello).unwrap();
+        let mut received = vec![0; hello.len()];
+        theirs.read_exact(&mut received).unwrap();
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
+    server.join().unwrap();
+
+    assert!(matches!(driver.await, Err(Error::Closed)));
+    drop(client);
+}
+
+#[test]
+fn a_hello_shorter_than_a_build_id_is_refused() {
+    let (mut ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || serve::<Echo>(&mut theirs, BuildId([0; 32]), MAX, echo));
+
+    let mut out = Vec::new();
+    write_frame(&mut out, MAX, |out| {
+        out.extend_from_slice(Echo::NAME.as_bytes());
+        Ok(())
+    })
+    .unwrap();
+    ours.write_all(&out).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+
+    assert!(matches!(
+        server.join().unwrap(),
+        Err(Error::Mismatch { .. })
+    ));
 }
 
 fn hello_frame() -> Vec<u8> {
