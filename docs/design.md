@@ -666,6 +666,17 @@ the request on to a worker, so nothing touches a log or an index unchecked.
   peer: Landlock to the paths its role needs, none for a front, and seccomp
   to the system calls it needs. Only the fronts open network sockets, and
   only the starter creates processes.
+- Landlock grants each writer its own tree and every other process read
+  access only. A writer needs truncation (Landlock ABI 3), since SQLite
+  truncates `-shm` and the checkpointer truncates `-wal`, and removal, since
+  switching a new database to WAL passes through a rollback journal.
+  Rules attach to directories, so they cover topics created later.
+
+| Process | `logs/` | `indexes/` |
+|---|---|---|
+| ingest worker | read, write, create, truncate, remove | none |
+| indexer | read | read, write, create, truncate, remove |
+| query worker | read | read |
 - A front is the process an attacker reaches first, and it opens no
   database. It terminates Noise, so a worker trusts the identity and topic
   a front attaches to each request: a compromised front can act as any
@@ -758,6 +769,25 @@ ingest server's redaction rules did not recognise when it arrived.
 - The processes share the per-topic databases through SQLite's WAL, which
   coordinates readers and a writer across processes through the `-shm`
   file. That needs one host and a local filesystem.
+- Logs and indexes live in trees of their own, `logs/` and `indexes/`, so
+  that each tree has one writer: the ingest worker writes `logs/`, the
+  indexer `indexes/`, and every other access is read-only.
+- A reader opens a database read-only and maps its `-shm` read-only too
+  (`readonly_shm`), so it needs no write access where the database lives.
+  It cannot create `-wal` or `-shm` there, so every read-write connection
+  keeps them when it closes (`SQLITE_FCNTL_PERSIST_WAL`); without them a
+  reader fails rather than reads.
+- A reader with a read-only `-shm` fails with `SQLITE_READONLY_RECOVERY`,
+  without waiting, when it finds the writer updating the WAL index's header
+  (`walIndexReadHdr` in SQLite's wal.c), about once in ten thousand reads
+  under a steady writer; reading again succeeds. Readers retry it a bounded
+  number of times, since a WAL a crashed writer left for recovery keeps
+  failing until a writer opens it.
+- A process opens a database either read-only or read-write, never both:
+  SQLite keeps one `-shm` mapping per database file in a process, made by
+  the first connection to open it, so a reader beside a writer would read
+  through the writer's mapping, and a writer beside a reader could not
+  write.
 
 ### Fronts and workers
 
@@ -833,8 +863,9 @@ ingest server's redaction rules did not recognise when it arrived.
 - A process adopts each descriptor by name, checks its type and marks it
   close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
   dead starter takes it down. Adopting inherited descriptors, mapping the
-  heartbeat page and installing the seccomp filter are the workspace's only
-  unsafe code, in one module.
+  heartbeat page and installing the seccomp filter are the starter's only
+  unsafe code, in one module; the SQLite crate's only unsafe code sets
+  `SQLITE_FCNTL_PERSIST_WAL`, which rusqlite does not wrap.
 - Every process has a control channel to the starter, which carries its
   start signal and shutdown request.
 - The starter waits for its processes on pidfds, and for signals and
@@ -1018,10 +1049,14 @@ which Supervision handles.
   rather than caching it, so a rolled-back append leaves nothing ahead of
   the database.
 - A topic's log is created once, holding the id the topic was given, at
-  `topics/<topic id in hex>/log.db` under the data directory, and only
+  `logs/<topic id in hex>/log.db` under the data directory, and only
   opened afterwards. The ingest worker never creates one, so a request
   naming a topic without a log cannot make it create a file; it refuses
-  a log that holds another topic's id.
+  a log that holds another topic's id. A topic's index lives at
+  `indexes/<topic id in hex>/index.db`, and the indexer creates it.
+- A database is made in a staging directory beside its own, in WAL mode
+  with its `-wal` and `-shm`, and the directory is then renamed into place,
+  so that a reader never finds it half made.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, one per entry, docs (one
   per content block, with its key, kind, tool, call, session, agent,
@@ -1206,8 +1241,8 @@ session that keeps exclusions, perhaps in the MCP server.
   text are archived and indexed as they are.
 - Wire schema: messages, size caps, flow control.
 - Which process serves the admin socket: creating a topic writes the
-  control database and creates the topic's log and index databases, which
-  three different processes own.
+  control database and creates the topic's log, which two different
+  processes own; the indexer creates the index itself.
 
 ## References
 

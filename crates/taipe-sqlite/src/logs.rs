@@ -1,19 +1,15 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
 
-use crate::{Checkpointer, SqliteLog};
-
-const LOG_FILE: &str = "log.db";
-const INDEX_FILE: &str = "index.db";
+use crate::layout::{self, LOG_FILE, create_in_place};
+use crate::{Checkpointer, SqliteLog, log_path};
 
 /// Every topic's log under a data directory, at
-/// `topics/<topic id in hex>/log.db`.
+/// `logs/<topic id in hex>/log.db`.
 ///
 /// Opens a topic's log the first time it is asked for and keeps it open;
 /// never creates one when asked for it.
@@ -38,10 +34,8 @@ impl SqliteLogs {
     /// created, or the topic already has a log.
     pub fn create(&mut self, topic: TopicId) -> Result<&mut SqliteLog, StorageError> {
         let path = log_path(&self.data, topic);
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(StorageError::new)?;
-        }
-        let log = SqliteLog::create(&path, topic)?;
+        create_in_place(&path, |staging| SqliteLog::create(staging, topic).map(drop))?;
+        let log = SqliteLog::open(&path)?;
         Ok(self.logs.entry(topic).insert_entry(log).into_mut())
     }
 
@@ -57,7 +51,7 @@ impl SqliteLogs {
         on_error: impl FnMut(&Path, StorageError) + Send + 'static,
     ) -> std::io::Result<Checkpointer> {
         Checkpointer::spawn(
-            self.data.join("topics"),
+            layout::logs(&self.data),
             LOG_FILE,
             every,
             wal_limit,
@@ -87,24 +81,6 @@ impl Logs for SqliteLogs {
         };
         Ok(Some(log))
     }
-}
-
-/// Returns where the log of `topic` lives under `data`.
-pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
-    topic_dir(data, topic).join(LOG_FILE)
-}
-
-/// Returns where the index of `topic` lives under `data`.
-pub fn index_path(data: &Path, topic: TopicId) -> PathBuf {
-    topic_dir(data, topic).join(INDEX_FILE)
-}
-
-fn topic_dir(data: &Path, topic: TopicId) -> PathBuf {
-    let hex = topic.0.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    });
-    data.join("topics").join(hex)
 }
 
 #[cfg(test)]
@@ -143,8 +119,7 @@ mod tests {
         let log = logs.log(TOPIC).unwrap().unwrap();
         assert_eq!(log.head(&stream).unwrap(), Some(head));
         assert!(
-            log_path(data.path(), TOPIC)
-                .ends_with("topics/01010101010101010101010101010101/log.db")
+            log_path(data.path(), TOPIC).ends_with("logs/01010101010101010101010101010101/log.db")
         );
     }
 

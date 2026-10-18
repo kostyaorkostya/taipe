@@ -1,0 +1,99 @@
+//! Where each topic's databases live under a data directory: logs and
+//! indexes in trees of their own, so that each tree has one writer.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use taipe_core::log::{StorageError, TopicId};
+
+use crate::SqliteIndex;
+
+pub(crate) const LOG_FILE: &str = "log.db";
+pub(crate) const INDEX_FILE: &str = "index.db";
+
+/// Returns the tree holding every topic's log.
+pub(crate) fn logs(data: &Path) -> PathBuf {
+    data.join("logs")
+}
+
+/// Returns the tree holding every topic's index.
+pub(crate) fn indexes(data: &Path) -> PathBuf {
+    data.join("indexes")
+}
+
+/// Returns where the log of `topic` lives under `data`.
+pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
+    logs(data).join(hex(topic)).join(LOG_FILE)
+}
+
+/// Returns where the index of `topic` lives under `data`.
+pub fn index_path(data: &Path, topic: TopicId) -> PathBuf {
+    indexes(data).join(hex(topic)).join(INDEX_FILE)
+}
+
+/// Creates the index of `topic` under `data`.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] if the topic already has an index, or it cannot
+/// be created.
+pub fn create_index(data: &Path, topic: TopicId) -> Result<SqliteIndex, StorageError> {
+    let path = index_path(data, topic);
+    create_in_place(&path, |staging| SqliteIndex::open(staging).map(drop))?;
+    SqliteIndex::open(&path)
+}
+
+/// Whether `name` is a directory [`create_in_place`] is still filling.
+pub(crate) fn is_staging(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
+/// Creates the database at `path` through `create`, in a staging directory
+/// beside the one that holds it, then renames that into place, so that
+/// readers never see the database half made or without its WAL files.
+pub(crate) fn create_in_place(
+    path: &Path,
+    create: impl FnOnce(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
+        return Err(StorageError::new(format!(
+            "{} names no file",
+            path.display()
+        )));
+    };
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(StorageError::new(format!(
+            "{} has no parent",
+            dir.display()
+        )));
+    };
+    if dir.exists() {
+        return Err(StorageError::new(format!(
+            "{} already exists",
+            dir.display()
+        )));
+    }
+    let mut staging_name = OsString::from(".");
+    staging_name.push(name);
+    let staging = root.join(staging_name);
+    fs::create_dir_all(root).map_err(StorageError::new)?;
+    match fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(StorageError::new(error));
+        }
+        _ => {}
+    }
+    fs::create_dir(&staging).map_err(StorageError::new)?;
+    create(&staging.join(file))?;
+    fs::rename(&staging, dir).map_err(StorageError::new)
+}
+
+fn hex(topic: TopicId) -> String {
+    topic.0.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}

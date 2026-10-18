@@ -11,7 +11,7 @@ use taipe_ipc::{BuildId, Client};
 use taipe_server::query::{
     Config, Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker, run,
 };
-use taipe_sqlite::{SqliteIndex, SqliteLogs, SqliteReader, index_path, log_path};
+use taipe_sqlite::{SqliteLogs, SqliteReader, create_index, log_path};
 use tempfile::TempDir;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -244,7 +244,7 @@ async fn run_searches_and_shows_from_sqlite() {
     fill(SqliteLogs::new(data.path()).create(TOPIC).unwrap(), STREAMS);
     index_into(
         &SqliteReader::open(log_path(data.path(), TOPIC)).unwrap(),
-        &mut SqliteIndex::open(index_path(data.path(), TOPIC)).unwrap(),
+        &mut create_index(data.path(), TOPIC).unwrap(),
     );
     let config = Config {
         data: data.path().to_owned(),

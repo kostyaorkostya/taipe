@@ -87,7 +87,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::SqliteReaders;
-    use crate::{SqliteIndex, SqliteLog, SqliteLogs, SqliteReader, index_path, log_path};
+    use crate::{
+        SqliteIndex, SqliteLog, SqliteLogs, SqliteReader, create_index, index_path, log_path,
+    };
 
     const TOPIC: TopicId = TopicId([1; 16]);
 
@@ -107,7 +109,10 @@ mod tests {
             ReadLimit::entries(16),
         );
         let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
-        let mut index = SqliteIndex::open(index_path(data.path(), TOPIC)).unwrap();
+        let mut index = match SqliteIndex::open(index_path(data.path(), TOPIC)) {
+            Ok(index) => index,
+            Err(_) => create_index(data.path(), TOPIC).unwrap(),
+        };
         indexer.recover(&log, &mut index).unwrap();
         while let Step::Indexed(_) = indexer.step(&log, &mut index).unwrap() {}
     }
@@ -171,7 +176,7 @@ mod tests {
     fn an_index_of_another_topic_is_refused() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
-        SqliteIndex::open(index_path(data.path(), TOPIC))
+        create_index(data.path(), TOPIC)
             .unwrap()
             .reset(Header {
                 seed: TopicId([2; 16]).seed(),

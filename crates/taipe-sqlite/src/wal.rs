@@ -1,0 +1,139 @@
+//! Sharing a WAL database between its writer and readers that may not write
+//! where it lives.
+
+use std::ffi::c_int;
+use std::fmt::Write as _;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, ffi};
+use taipe_core::log::StorageError;
+use taipe_core::search::SearchError;
+
+use crate::error::{Error, Result};
+
+const RECOVERY_RETRIES: u32 = 100;
+
+/// Keeps the database's `-wal` and `-shm` files when its last connection
+/// closes: readers cannot create them, and cannot open the database without
+/// them.
+#[allow(unsafe_code)]
+pub(crate) fn persist_wal(conn: &Connection) -> Result<()> {
+    let mut persist: c_int = 1;
+    // SAFETY: the handle is valid while `conn` lives, the schema name is
+    // NUL-terminated, and SQLITE_FCNTL_PERSIST_WAL reads and writes one
+    // `c_int` through its argument.
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut persist).cast(),
+        )
+    };
+    if code == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into())
+    }
+}
+
+/// Opens the database at `path` read-only, mapping its WAL index read-only
+/// too, so that the reader needs no write access to the database's
+/// directory as long as its `-wal` and `-shm` files exist.
+pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        uri(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+
+fn uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?readonly_shm=1");
+    uri
+}
+
+/// Runs `read` again while it fails with `SQLITE_READONLY_RECOVERY`.
+///
+/// A reader whose WAL index is read-only fails that way, without waiting,
+/// when it finds the writer updating the index's header (`walIndexReadHdr`
+/// in SQLite's wal.c); reading again sees the finished header. A WAL left
+/// for recovery by a crashed writer fails until a writer opens it, so the
+/// retries are bounded.
+pub(crate) fn retry_recovery<T, E: StorageFailure>(
+    mut read: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut retries = 0;
+    loop {
+        match read() {
+            Err(error)
+                if retries < RECOVERY_RETRIES && error.storage().is_some_and(needs_recovery) =>
+            {
+                retries += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// An error that may be the store's own.
+pub(crate) trait StorageFailure {
+    fn storage(&self) -> Option<&StorageError>;
+}
+
+impl StorageFailure for StorageError {
+    fn storage(&self) -> Option<&StorageError> {
+        Some(self)
+    }
+}
+
+impl StorageFailure for SearchError {
+    fn storage(&self) -> Option<&StorageError> {
+        match self {
+            SearchError::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+fn needs_recovery(error: &StorageError) -> bool {
+    matches!(
+        error.get_ref().downcast_ref::<Error>(),
+        Some(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.extended_code == ffi::SQLITE_READONLY_RECOVERY
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::uri;
+
+    #[test]
+    fn a_path_becomes_a_uri_that_names_only_it() {
+        assert_eq!(
+            uri(Path::new("/data/logs/ab-01/log.db")),
+            "file:/data/logs/ab-01/log.db?readonly_shm=1"
+        );
+        assert_eq!(
+            uri(Path::new("/d a/t?x#y%z/log.db")),
+            "file:/d%20a/t%3Fx%23y%25z/log.db?readonly_shm=1"
+        );
+    }
+}

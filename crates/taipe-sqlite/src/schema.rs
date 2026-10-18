@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use taipe_core::log::TopicId;
 
 use crate::error::{Error, Result};
+use crate::wal;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,7 +37,7 @@ impl Schema {
     /// Opens the database at `path` in WAL mode, creating it and its tables
     /// if needed.
     pub fn open(&self, path: &Path) -> Result<Connection> {
-        let mut conn = configure(wal(Connection::open(path)?)?)?;
+        let mut conn = configure(wal(writer(Connection::open(path)?)?)?)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if is_empty(&tx)? {
             self.fill(&tx, |_| Ok(()))?;
@@ -55,7 +56,7 @@ impl Schema {
         path: &Path,
         init: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Connection> {
-        self.create_in(wal(Connection::open(path)?)?, init)
+        self.create_in(wal(writer(Connection::open(path)?)?)?, init)
     }
 
     pub fn create_in_memory(
@@ -69,7 +70,7 @@ impl Schema {
     /// that lacks this schema.
     pub fn open_existing(&self, path: &Path) -> Result<Connection> {
         let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = configure(Connection::open_with_flags(path, flags)?)?;
+        let conn = configure(writer(Connection::open_with_flags(path, flags)?)?)?;
         self.expect(&conn)?;
         wal(conn)
     }
@@ -77,10 +78,7 @@ impl Schema {
     /// Opens an existing database at `path` read-only, refusing one that
     /// lacks this schema.
     pub fn open_read_only(&self, path: &Path) -> Result<Connection> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = wal::open_reader(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         self.expect(&conn)?;
         Ok(conn)
@@ -133,6 +131,13 @@ fn configure(conn: Connection) -> Result<Connection> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+/// Makes a read-write connection to a file keep the database's WAL files
+/// when it closes, before anything can fail and close it.
+fn writer(conn: Connection) -> Result<Connection> {
+    wal::persist_wal(&conn)?;
     Ok(conn)
 }
 

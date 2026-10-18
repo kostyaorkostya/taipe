@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 use taipe_core::log::StorageError;
 
 use crate::error::Result;
+use crate::{layout, wal};
 
 /// How long a checkpoint waits for readers before giving up until the next
 /// tick. A truncating checkpoint blocks new writers while it waits, so this
@@ -76,6 +77,7 @@ fn tick(
     };
     for dir in dirs {
         let path = match dir {
+            Ok(dir) if layout::is_staging(&dir.file_name()) => continue,
             Ok(dir) => dir.path().join(file),
             Err(error) => return on_error(root, StorageError::new(error)),
         };
@@ -100,6 +102,7 @@ fn checkpoint_past(
             let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
             let conn = Connection::open_with_flags(path, flags)?;
             conn.busy_timeout(BUSY_TIMEOUT)?;
+            wal::persist_wal(&conn)?;
             entry.insert(conn)
         }
     };

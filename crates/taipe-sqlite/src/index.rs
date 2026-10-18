@@ -18,6 +18,7 @@ use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::error::Result;
 use crate::schema::Schema;
 use crate::sql::{RowExt, bound, path_bytes};
+use crate::wal::retry_recovery;
 
 // Also spelled out in `docs_calls` and the query that uses it: SQLite uses a
 // partial index only for queries that repeat its WHERE term.
@@ -146,11 +147,43 @@ impl SqliteIndexReader {
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self {
-            db: IndexDb {
-                conn: SCHEMA.open_read_only(path.as_ref())?,
-            },
+        let path = path.as_ref();
+        retry_recovery(|| {
+            Ok(Self {
+                db: IndexDb {
+                    conn: SCHEMA.open_read_only(path)?,
+                },
+            })
         })
+    }
+}
+
+impl IndexRead for SqliteIndexReader {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        retry_recovery(|| IndexRead::header(&self.db))
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        retry_recovery(|| self.db.position())
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        retry_recovery(|| self.db.checkpoint_at_or_before(lsn))
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        retry_recovery(|| self.db.scan(after, upto, limit))
+    }
+}
+
+impl Search for SqliteIndexReader {
+    fn search(&self, query: &Query) -> Result<Page, SearchError> {
+        retry_recovery(|| self.db.search(query))
     }
 }
 
@@ -254,7 +287,6 @@ macro_rules! read_through_db {
 }
 
 read_through_db!(SqliteIndex);
-read_through_db!(SqliteIndexReader);
 
 impl IndexWrite for SqliteIndex {
     fn reset(&mut self, header: Header) -> Result<(), StorageError> {

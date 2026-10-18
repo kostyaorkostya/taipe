@@ -7,6 +7,7 @@ use taipe_core::log::{
 
 use crate::read::LogDb;
 use crate::schema;
+use crate::wal::retry_recovery;
 
 /// [`LogRead`] over a read-only connection to a topic's SQLite database.
 ///
@@ -22,8 +23,11 @@ impl SqliteReader {
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self {
-            db: LogDb::new(schema::LOG.open_read_only(path.as_ref())?)?,
+        let path = path.as_ref();
+        retry_recovery(|| {
+            Ok(Self {
+                db: LogDb::new(schema::LOG.open_read_only(path)?)?,
+            })
         })
     }
 
@@ -34,7 +38,7 @@ impl SqliteReader {
 
 impl LogRead for SqliteReader {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        self.db.read(from, limit)
+        retry_recovery(|| self.db.read(from, limit))
     }
 
     fn read_stream(
@@ -43,17 +47,17 @@ impl LogRead for SqliteReader {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<Entry>, StorageError> {
-        self.db.read_stream(stream, generation, seqs)
+        retry_recovery(|| self.db.read_stream(stream, generation, seqs.clone()))
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        self.db.topic_chain(lsn)
+        retry_recovery(|| self.db.topic_chain(lsn))
     }
 }
 
 impl Scrub for SqliteReader {
     fn scrub(&self) -> Result<Report, StorageError> {
-        self.db.scrub()
+        retry_recovery(|| self.db.scrub())
     }
 }
 
@@ -186,6 +190,7 @@ mod tests {
             .unwrap()
             .execute_batch(damage)
             .unwrap();
+        drop(SqliteLog::open(&path).unwrap());
         SqliteReader::open(&path).unwrap().scrub().unwrap()
     }
 
@@ -255,6 +260,7 @@ mod tests {
                 [beyond],
             )
             .unwrap();
+        drop(SqliteLog::open(&path).unwrap());
         let report = SqliteReader::open(&path).unwrap().scrub().unwrap();
         assert_eq!(
             report.topic_problems,

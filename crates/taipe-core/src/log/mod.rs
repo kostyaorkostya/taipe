@@ -398,6 +398,12 @@ impl StorageError {
     pub fn new(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self(error.into())
     }
+
+    /// Returns the error the store failed with, for the store to recognise
+    /// its own errors.
+    pub fn get_ref(&self) -> &(dyn Error + Send + Sync + 'static) {
+        &*self.0
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
