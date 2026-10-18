@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use divan::counter::BytesCount;
 use divan::{AllocProfiler, Bencher};
 use taipe_bench::Corpus;
+use taipe_core::log::TopicId;
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
 use tempfile::TempDir;
 
@@ -31,7 +32,7 @@ static CORPUS: LazyLock<Corpus> = LazyLock::new(|| Corpus::from_env_or_synthetic
 static LOG: LazyLock<(TempDir, PathBuf)> = LazyLock::new(|| {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("topic.sqlite");
-    CORPUS.load(&mut SqliteLog::open(&path).unwrap());
+    CORPUS.load(&mut SqliteLog::create(&path, TopicId([1; 16])).unwrap());
     (dir, path)
 });
 
@@ -59,7 +60,9 @@ fn load(bencher: Bencher) {
         .counter(BytesCount::new(CORPUS.bytes()))
         .with_inputs(|| TempDir::new().unwrap())
         .bench_local_values(|dir| {
-            CORPUS.load(&mut SqliteLog::open(dir.path().join("topic.sqlite")).unwrap());
+            CORPUS.load(
+                &mut SqliteLog::create(dir.path().join("topic.sqlite"), TopicId([1; 16])).unwrap(),
+            );
             dir
         });
 }

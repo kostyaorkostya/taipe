@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, Harness, Head, Kept, LogRead, LogWrite, Lsn,
-    ReadLimit, Redact, Report, Scrub, StorageError, StreamId,
+    ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -23,18 +23,36 @@ pub struct SqliteLog {
 }
 
 impl SqliteLog {
-    /// Opens the topic database at `path`, creating it if needed.
+    /// Creates the log of `topic` at `path`.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if the database cannot be opened, is not in
-    /// WAL mode afterwards, or has a newer schema.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self::new(schema::LOG.open(path.as_ref())?)?)
+    /// Returns [`StorageError`] if a taipe database already exists at
+    /// `path`, or the database cannot be created in WAL mode.
+    pub fn create(path: impl AsRef<Path>, topic: TopicId) -> Result<Self, StorageError> {
+        Ok(Self::new(schema::LOG.create(path.as_ref(), |conn| {
+            schema::insert_topic_id(conn, topic)
+        })?)?)
     }
 
-    pub fn open_in_memory() -> Result<Self, StorageError> {
-        Ok(Self::new(schema::LOG.open_in_memory()?)?)
+    pub fn create_in_memory(topic: TopicId) -> Result<Self, StorageError> {
+        Ok(Self::new(schema::LOG.create_in_memory(|conn| {
+            schema::insert_topic_id(conn, topic)
+        })?)?)
+    }
+
+    /// Opens the existing log at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if there is no file at `path`, it is not a
+    /// taipe log of this schema version, or it cannot be put in WAL mode.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Ok(Self::new(schema::LOG.open_existing(path.as_ref())?)?)
+    }
+
+    pub fn topic(&self) -> TopicId {
+        self.db.topic()
     }
 
     fn new(conn: Connection) -> Result<Self> {
@@ -340,7 +358,7 @@ impl StoredDigests for CurrentGeneration<'_> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, ReadLimit};
+    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, ReadLimit, TopicId};
 
     use taipe_core::log::conformance::{push, stream};
 
@@ -349,7 +367,7 @@ mod tests {
     use crate::codec::Codec;
 
     fn in_memory() -> SqliteLog {
-        SqliteLog::open_in_memory().expect("open in-memory log")
+        SqliteLog::create_in_memory(TopicId([1; 16])).expect("open in-memory log")
     }
 
     taipe_core::log_conformance!(in_memory);
@@ -359,7 +377,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         let stream = stream(1, "a");
-        let mut log = SqliteLog::open(&path).unwrap();
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         let head = push(&mut log, &stream, "claude-code", &["one\n"]);
         let entries = log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
         drop(log);
@@ -382,9 +400,12 @@ mod tests {
         let two = dir.path().join("two.sqlite");
         let seed = |log: &dyn LogRead| log.topic_chain(Lsn(0)).unwrap().unwrap();
 
-        let first = seed(&SqliteLog::open(&one).unwrap());
+        let first = seed(&SqliteLog::create(&one, TopicId([1; 16])).unwrap());
         assert_ne!(first, Digest::EMPTY_CHAIN);
-        assert_ne!(first, seed(&SqliteLog::open(&two).unwrap()));
+        assert_ne!(
+            first,
+            seed(&SqliteLog::create(&two, TopicId([2; 16])).unwrap())
+        );
         assert_eq!(first, seed(&SqliteLog::open(&one).unwrap()));
         assert_eq!(first, seed(&SqliteReader::open(&one).unwrap()));
     }
@@ -393,12 +414,43 @@ mod tests {
     fn newer_schema_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        drop(SqliteLog::open(&path).unwrap());
+        drop(SqliteLog::create(&path, TopicId([1; 16])).unwrap());
         Connection::open(&path)
             .unwrap()
             .pragma_update(None, "user_version", 2)
             .unwrap();
         assert!(SqliteLog::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_log_keeps_the_topic_it_was_created_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let topic = TopicId([7; 16]);
+        drop(SqliteLog::create(&path, topic).unwrap());
+
+        let log = SqliteLog::open(&path).unwrap();
+        assert_eq!(log.topic(), topic);
+        assert_eq!(log.topic_chain(Lsn(0)).unwrap(), Some(topic.seed()));
+    }
+
+    #[test]
+    fn creating_an_existing_log_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        drop(SqliteLog::create(&path, TopicId([1; 16])).unwrap());
+
+        let refused = SqliteLog::create(&path, TopicId([2; 16])).err().unwrap();
+        assert!(refused.to_string().contains("already exists"), "{refused}");
+        assert_eq!(SqliteLog::open(&path).unwrap().topic(), TopicId([1; 16]));
+    }
+
+    #[test]
+    fn opening_a_missing_log_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        assert!(SqliteLog::open(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

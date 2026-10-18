@@ -61,7 +61,7 @@ mod tests {
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
         Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ProblemKind,
-        ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicProblem,
+        ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId, TopicProblem,
     };
     use tempfile::TempDir;
 
@@ -119,7 +119,7 @@ mod tests {
     fn writer_and_reader() -> WriterAndReader {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let writer = SqliteLog::open(&path).unwrap();
+        let writer = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         let reader = SqliteReader::open(&path).unwrap();
         WriterAndReader {
             writer,
@@ -167,7 +167,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         let repetitive = br#"{"type":"user","cwd":"/home/a"}"#.repeat(64);
-        let mut log = SqliteLog::open(&path).unwrap();
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         let stream = stream(1, "a");
         push(
             &mut log,
@@ -232,7 +232,7 @@ mod tests {
     fn scrub_carries_the_topic_chain_across_batches() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let mut log = SqliteLog::open(&path).unwrap();
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         let count = usize::try_from(TOPIC_BATCH).unwrap() + 5;
         let lines: Vec<Vec<u8>> = (0..count).map(|i| format!("{i}\n").into_bytes()).collect();
         let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();

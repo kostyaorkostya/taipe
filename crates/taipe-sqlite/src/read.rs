@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
     Digest, Entry, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub,
-    StorageError, StreamId, TopicProblem,
+    StorageError, StreamId, TopicId, TopicProblem,
 };
 
 use crate::codec::Decoder;
@@ -29,17 +29,24 @@ pub const TOPIC_BATCH: i64 = 10_000;
 /// decoder for the entries it reads.
 pub struct LogDb {
     conn: Connection,
+    topic: TopicId,
     seed: Digest,
     decoder: RefCell<Decoder>,
 }
 
 impl LogDb {
     pub fn new(conn: Connection) -> Result<Self> {
+        let topic = schema::topic_id(&conn)?;
         Ok(Self {
-            seed: schema::topic_id(&conn)?.seed(),
+            topic,
+            seed: topic.seed(),
             decoder: RefCell::new(Decoder::new()?),
             conn,
         })
+    }
+
+    pub fn topic(&self) -> TopicId {
+        self.topic
     }
 
     pub fn conn(&self) -> &Connection {

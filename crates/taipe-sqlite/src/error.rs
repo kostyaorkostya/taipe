@@ -16,6 +16,8 @@ pub enum Error {
         found: i32,
         expected: i32,
     },
+    #[error("the taipe {kind} database already exists")]
+    Exists { kind: &'static str },
     #[error("schema version is {found}, not {expected}")]
     Version { found: u32, expected: u32 },
     #[error("journal_mode is {0}, not wal")]

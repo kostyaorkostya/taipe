@@ -44,7 +44,7 @@ mod tests {
     use std::path::Path;
 
     use rusqlite::Connection;
-    use taipe_core::log::{LogRead, LogWrite, Lsn, ReadLimit};
+    use taipe_core::log::{LogRead, LogWrite, Lsn, ReadLimit, TopicId};
 
     use taipe_core::log::conformance::{push, stream};
 
@@ -74,14 +74,14 @@ mod tests {
 
     #[test]
     fn in_memory_database_has_no_wal() {
-        let log = SqliteLog::open_in_memory().unwrap();
+        let log = SqliteLog::create_in_memory(TopicId([1; 16])).unwrap();
         assert_eq!(log.checkpoint(CheckpointMode::Passive).unwrap(), None);
     }
 
     #[test]
     fn passive_copies_every_frame_without_readers() {
         let dir = tempfile::tempdir().unwrap();
-        let mut log = SqliteLog::open(dir.path().join("topic.sqlite")).unwrap();
+        let mut log = SqliteLog::create(dir.path().join("topic.sqlite"), TopicId([1; 16])).unwrap();
         append(&mut log, 50);
         let done = log.checkpoint(CheckpointMode::Passive).unwrap().unwrap();
         assert!(done.completed);
@@ -93,7 +93,7 @@ mod tests {
     fn truncate_empties_the_wal_and_keeps_the_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let mut log = SqliteLog::open(&path).unwrap();
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         append(&mut log, 50);
         assert!(wal_len(&path) > 0);
 
@@ -107,7 +107,7 @@ mod tests {
     fn passive_stops_at_the_oldest_reader() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        let mut log = SqliteLog::open(&path).unwrap();
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         append(&mut log, 10);
 
         let reader = Connection::open(&path).unwrap();

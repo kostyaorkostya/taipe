@@ -355,7 +355,7 @@ proptest! {
     #[test]
     fn sqlite_log_matches_memory_log(ops in prop::collection::vec(log_op(), 0..40)) {
         let mut memory = MemoryLog::new(TopicId([9; 16]));
-        let mut sqlite = SqliteLog::open_in_memory().unwrap();
+        let mut sqlite = SqliteLog::create_in_memory(TopicId([9; 16])).unwrap();
         for op in &ops {
             let (stream, append) = resolve(&memory, op);
             let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret));

@@ -36,17 +36,42 @@ impl Schema {
     /// Opens the database at `path` in WAL mode, creating it and its tables
     /// if needed.
     pub fn open(&self, path: &Path) -> Result<Connection> {
-        let conn = Connection::open(path)?;
-        let mode: String =
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(Error::JournalMode(mode));
+        let mut conn = configure(wal(Connection::open(path)?)?)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if is_empty(&tx)? {
+            self.fill(&tx, |_| Ok(()))?;
+        } else {
+            self.expect(&tx)?;
         }
-        self.prepare(conn)
+        tx.commit()?;
+        Ok(conn)
     }
 
-    pub fn open_in_memory(&self) -> Result<Connection> {
-        self.prepare(Connection::open_in_memory()?)
+    /// Creates the database at `path` in WAL mode, running `init` in the
+    /// transaction that creates its tables, and refuses a database that
+    /// already has tables.
+    pub fn create(
+        &self,
+        path: &Path,
+        init: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Connection> {
+        self.create_in(wal(Connection::open(path)?)?, init)
+    }
+
+    pub fn create_in_memory(
+        &self,
+        init: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Connection> {
+        self.create_in(Connection::open_in_memory()?, init)
+    }
+
+    /// Opens the existing database at `path`, refusing a missing file or one
+    /// that lacks this schema.
+    pub fn open_existing(&self, path: &Path) -> Result<Connection> {
+        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = configure(Connection::open_with_flags(path, flags)?)?;
+        self.expect(&conn)?;
+        wal(conn)
     }
 
     /// Opens an existing database at `path` read-only, refusing one that
@@ -61,26 +86,27 @@ impl Schema {
         Ok(conn)
     }
 
-    fn prepare(&self, mut conn: Connection) -> Result<Connection> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        self.create(&mut conn)?;
+    fn create_in(
+        &self,
+        conn: Connection,
+        init: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Connection> {
+        let mut conn = configure(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !is_empty(&tx)? {
+            return Err(Error::Exists { kind: self.kind });
+        }
+        self.fill(&tx, init)?;
+        tx.commit()?;
         Ok(conn)
     }
 
-    /// Creates the tables in an empty database, and accepts one that already
-    /// has them at this version.
-    fn create(&self, conn: &mut Connection) -> Result<()> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if application_id(&tx)? == 0 && user_version(&tx)? == 0 {
-            tx.execute_batch(self.sql)?;
-            tx.pragma_update(None, "application_id", self.application_id)?;
-            tx.pragma_update(None, "user_version", self.version)?;
-        } else {
-            self.expect(&tx)?;
-        }
-        Ok(tx.commit()?)
+    fn fill(&self, conn: &Connection, init: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        conn.execute_batch(self.sql)?;
+        init(conn)?;
+        conn.pragma_update(None, "application_id", self.application_id)?;
+        conn.pragma_update(None, "user_version", self.version)?;
+        Ok(())
     }
 
     fn expect(&self, conn: &Connection) -> Result<()> {
@@ -101,6 +127,27 @@ impl Schema {
         }
         Ok(())
     }
+}
+
+fn configure(conn: Connection) -> Result<Connection> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+fn wal(conn: Connection) -> Result<Connection> {
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(conn)
+    } else {
+        Err(Error::JournalMode(mode))
+    }
+}
+
+fn is_empty(conn: &Connection) -> Result<bool> {
+    Ok(application_id(conn)? == 0 && user_version(conn)? == 0)
 }
 
 fn application_id(conn: &Connection) -> Result<i32> {
@@ -160,10 +207,13 @@ CREATE TABLE entries (
 CREATE TABLE topic (
     id BLOB NOT NULL CHECK (length(id) = 16)
 ) STRICT;
-
-INSERT INTO topic (id) VALUES (randomblob(16));
 ",
 );
+
+pub fn insert_topic_id(conn: &Connection, topic: TopicId) -> Result<()> {
+    conn.execute("INSERT INTO topic (id) VALUES (?1)", [topic.0])?;
+    Ok(())
+}
 
 pub fn topic_id(conn: &Connection) -> Result<TopicId> {
     Ok(conn.query_row("SELECT id FROM topic", [], |row| row.get(0).map(TopicId))?)
@@ -172,6 +222,7 @@ pub fn topic_id(conn: &Connection) -> Result<TopicId> {
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
+    use taipe_core::log::TopicId;
     use tempfile::TempDir;
 
     use crate::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
@@ -202,7 +253,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("topic.sqlite");
         let index = dir.path().join("topic.index.sqlite");
-        drop(SqliteLog::open(&log).unwrap());
+        drop(SqliteLog::create(&log, TopicId([1; 16])).unwrap());
         drop(SqliteIndex::open(&index).unwrap());
 
         let refused = |error: String, kind: &str| {

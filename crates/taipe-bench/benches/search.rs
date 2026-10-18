@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use divan::{AllocProfiler, Bencher};
 use taipe_bench::Corpus;
 use taipe_core::index::{IndexRead, Kind, SessionId};
-use taipe_core::log::Lsn;
+use taipe_core::log::{Lsn, TopicId};
 use taipe_core::search::{Collapse, Cursor, Filter, GrepSearch, Order, Query, Search};
 use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
 use tempfile::TempDir;
@@ -57,7 +57,7 @@ static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("topic.sqlite");
     let index = dir.path().join("topic.index.sqlite");
-    corpus.load(&mut SqliteLog::open(&log).unwrap());
+    corpus.load(&mut SqliteLog::create(&log, TopicId([1; 16])).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
     let mut writer = SqliteIndex::open(&index).unwrap();
     taipe_bench::reset(&reader, &mut writer);

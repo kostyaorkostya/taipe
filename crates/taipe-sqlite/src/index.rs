@@ -120,7 +120,7 @@ impl SqliteIndex {
     pub fn open_in_memory() -> Result<Self, StorageError> {
         Ok(Self {
             db: IndexDb {
-                conn: SCHEMA.open_in_memory()?,
+                conn: SCHEMA.create_in_memory(|_| Ok(()))?,
             },
         })
     }
@@ -561,7 +561,7 @@ mod tests {
         Bump, DocId, DocRef, IndexRead, IndexWrite, Indexer, KeyRef, Kind, Parser, Parsers,
         Recovery, Step, match_expression, trigrams,
     };
-    use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit};
+    use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit, TopicId};
     use tempfile::TempDir;
 
     use taipe_core::index::conformance::{HEADER, apply, doc};
@@ -836,7 +836,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let log_path = dir.path().join("topic.sqlite");
         let index_path = dir.path().join("topic.index.sqlite");
-        let mut log = SqliteLog::open(&log_path).unwrap();
+        let mut log = SqliteLog::create(&log_path, TopicId([1; 16])).unwrap();
         append(&mut log, "a", &["one", "two"]);
         append(&mut log, "b", &["one", "three"]);
         let indexer = || {
