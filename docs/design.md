@@ -11,11 +11,14 @@ are added as new harnesses.
 - **Collector**: a daemon on an agent host. The operator points it at the
   directories where an agent writes its session logs; it tails them and
   uploads what it reads. The agent does not know it exists.
-- **Server**: three processes on one host, so that a fault in one leaves
-  the others running. The ingest server stores what collectors send, one log
-  database per topic. The indexer, under its watchdog, folds each topic's
-  log into the topic's index database. The query server answers searches and
-  log reads, and opens both databases read-only.
+- **Server**: processes on one host under a starter, so that a fault in one
+  leaves the others running. The ingest server stores what collectors send,
+  one log database per topic. The indexer, under the starter's watch, folds
+  each topic's log into the topic's index database. The query server answers
+  searches and log reads, and opens both databases read-only. The ingest
+  and query servers are each a front, which speaks the wire protocol, and a
+  worker, which holds the databases; an ACL server alone holds identities
+  and topics.
 - **Query CLI**: the agent-facing tool. Search and retrieve, read-only,
   within one topic.
 - **Admin CLI**: the operator's tool for topics and identities. It talks to
@@ -220,7 +223,7 @@ pub enum Kept {
   over-redacts rather than stalling the writer. The suffix cannot show
   where a secret began, so a run of 8 or more token bytes
   (`[A-Za-z0-9+/=_.\\-]`) that opens it is redacted.
-- The rules live in the ingest server, which is trusted and easy to
+- The rules live in the ingest worker, which is trusted and easy to
   redeploy. The writer holds one set and passes it to every `append` as a
   `Redact`; the log applies it after the chain is checked over the lines
   as sent and before anything is stored, so no path stores a line
@@ -236,9 +239,10 @@ pub enum Kept {
   check every stored byte. Neither stops someone who can write the
   database from rewriting both; that would take a key held outside it.
 
-- `LogWrite` is owned by the topic's one writer thread, and appends from
-  every connection queue up for it; that queue is where LSN order comes
-  from. `LogRead` is shared by the indexer and the query path.
+- Every topic's `LogWrite` is owned by the ingest worker's one thread, and
+  appends from every connection queue up for it in the order the ingest
+  front received them; that queue is where LSN order comes from. `LogRead`
+  is shared by the indexer and the query path.
 - `read` walks the topic in commit order, which is what the indexer
   consumes. It stops at the limit's entry count or after the entry that
   brings the stored bytes to its byte budget, whichever comes first, and
@@ -409,11 +413,12 @@ pub trait Heartbeat {
   waits for the log to grow. It never knows who listens; tests record the
   beats. One indexer process serves every topic and LSNs are per topic, so
   the heartbeat a topic's step is given records the topic with each LSN.
-- In deployment the indexer runs under a watchdog: the same binary in
-  another mode, which starts the indexer as its child, never parses
-  anything, and restarts the child with backoff when it exits. The
-  heartbeat writes into a shared memory page the watchdog created, a few
-  atomic stores and no system call per entry.
+- In deployment the starter (see Processes) is the indexer's watchdog: it
+  never parses anything, and restarts the indexer with backoff when it
+  exits. The heartbeat writes into a memfd page the starter created, sealed
+  against resizing and handed to the indexer, a few atomic stores and no
+  system call per entry. The starter keeps the page, so it outlives the
+  indexer.
 - A child that exits abnormally, or whose heartbeat stops for longer than a
   timeout (30 s by default, long against the milliseconds a line takes),
   has failed. If its last beat named an LSN, the failure is that entry's;
@@ -430,9 +435,11 @@ pub trait Heartbeat {
 - `catch_unwind` around each parse turns a panic into the same skipped doc
   without a restart. It cannot catch a stack overflow or an abort, which is
   what the watchdog is for; the indexer is built to unwind on panic.
-- The indexer runs in a cgroup with a memory limit, so a runaway parse is
-  killed rather than starving the other processes on the host, and the
-  watchdog sees it as a failure.
+- The indexer runs in its own cgroup with a memory limit, so a runaway
+  parse is killed rather than starving the other processes on the host,
+  and the watchdog sees it as a failure. The `oom_kill` count in the
+  cgroup's `memory.events` tells such a kill from a crash, so the skipped
+  doc can say which it was.
 
 ### Search
 
@@ -581,8 +588,8 @@ too; the ranking itself is tested separately.
 ### Permissions
 
 `authorize(principal, action) -> Result<TopicId, Denied>` is a pure
-function. The server checks every request with it before touching a log or
-an index.
+function. The ACL server checks every request with it before a front passes
+the request on to a worker, so nothing touches a log or an index unchecked.
 
 ## Security
 
@@ -639,6 +646,23 @@ an index.
   hostile tree cannot make it read anything outside its roots.
 - Ships bytes and does not parse them.
 
+### Server processes
+
+- The unit's systemd sandbox is the union of what its processes need, so
+  each child narrows itself as it starts, before it reads anything from a
+  peer: Landlock to the paths its role needs, none for a front, and seccomp
+  to the system calls it needs. Only the fronts open network sockets, and
+  only the starter creates processes.
+- A front is the process an attacker reaches first, and it opens no
+  database. It terminates Noise, so a worker trusts the identity and topic
+  a front attaches to each request: a compromised front can act as any
+  identity of its listener, and so on any topic, but cannot reach the
+  database files, the host's network beyond its listener, or the other
+  service's worker. Keeping topics apart from a compromised front would take
+  a front per topic.
+- Workers and the ACL server decode what a front sends, so the internal
+  decoders are fuzzed as the wire's are.
+
 ### Content
 
 Session logs are written by agents and contain untrusted text, such as web
@@ -654,8 +678,8 @@ ingest server's redaction rules did not recognise when it arrived.
 - The protocol is written sans-IO: state machines that never touch sockets,
   clocks or threads. Bytes and the current time go in; bytes to send,
   decoded messages and the next deadline come out. A thin driver on the
-  compio runtime owns the sockets, timers and hand-off to the SQLite
-  threads. compio's QUIC support works the same way, driving the quinn-proto
+  compio runtime owns the sockets, timers and hand-off to the worker
+  process. compio's QUIC support works the same way, driving the quinn-proto
   state machine (compio-quic, `src/connection.rs`). The protocol can then be
   tested byte for byte and fuzzed without a network.
 - Layers, bottom up, each its own state machine:
@@ -675,36 +699,140 @@ ingest server's redaction rules did not recognise when it arrived.
 - Compatibility follows protobuf's evolution rules, checked with `buf lint`
   and `buf breaking`. Code is generated with prost and protox, so protoc is
   not needed.
+- Protobuf is only for the outside world. The server's processes talk over
+  socketpairs the starter created, in Rust enums encoded with postcard and
+  length-prefixed over `SOCK_STREAM`; a seqpacket record could not exceed
+  the socket's send buffer, and a line can. Every process runs from one
+  build, so these messages follow no evolution rules: each channel opens
+  with both ends' build ids, and a mismatch is a hard error.
 
 ## Processes
 
-- The ingest server, the indexer and the query server share the per-topic
-  databases through SQLite's WAL, which coordinates readers and a writer
-  across processes through the `-shm` file. That needs one host and a local
-  filesystem.
-- Identities split by capability: collectors, holding `write`, connect to
-  the ingest server, and query CLIs, holding `read`, to the query server.
-  The two listeners never share an identity, nor the per-identity
-  handshake timestamps that guard against replay. Both read the control
-  database on every request, so a revocation reaches open connections in
-  either.
-- Each process writes only what it owns: the ingest server the logs, the
-  indexer the indexes, the query server nothing. Each can then run in its
-  own sandbox; the indexer needs the logs read-only, its indexes
-  read-write, and no network.
+| Process | Holds | Talks to |
+|---|---|---|
+| starter | the cgroups, every channel, the heartbeat page | each child, over its control channel |
+| ingest front | the ingest listener | collectors, the ingest worker, the ACL server |
+| ingest worker | the logs, read-write | the ingest front |
+| query front | the query listener | query CLIs, the query worker, the ACL server |
+| query worker | the logs and the indexes, read-only | the query front |
+| ACL server | the control database | both fronts |
+| indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
+
+- One systemd unit runs the server, and its main process is the starter. It
+  receives the two listening sockets by socket activation, named `ingest`
+  and `query`, creates every other descriptor the processes share, runs each
+  process, and restarts it when it exits. It parses nothing, opens no
+  database and accepts no connection.
+- Each process writes only what it owns: the ingest worker the logs, the
+  indexer the indexes, the ACL server the control database, the others
+  nothing.
+- The processes share the per-topic databases through SQLite's WAL, which
+  coordinates readers and a writer across processes through the `-shm`
+  file. That needs one host and a local filesystem.
+
+### Fronts and workers
+
+- Ingest and query are each split in two: a front that speaks the wire
+  protocol and a worker that holds the databases, so the process reachable
+  from the network holds no database, and the one holding the databases is
+  not reachable from the network.
+- Each runs one thread. A front runs compio and serves every connection; a
+  worker runs blocking SQLite and handles requests one at a time, in the
+  order they arrive, for every topic. Under `synchronous=NORMAL` an append
+  costs CPU rather than an fsync, and a search is bounded by its caps, so
+  one thread serves both until measured otherwise; more workers would each
+  get a channel of their own.
+- A front hands a request to its worker without awaiting anything first,
+  so a collector's pipelined appends reach the log in the order it sent
+  them. Out of order, every append after the first misplaced one would end
+  in `Conflict` and a resynchronisation.
+- A full channel stops the front reading from its connections, and a cap on
+  each connection's requests in flight keeps one collector's backfill from
+  filling the channel.
+- When a worker exits, the requests in flight fail and its front restarts
+  with it; a collector reconnects and resends, and conditional appends make
+  that safe.
+
+### ACL server
+
+- The ACL server alone opens the control database. A front asks it to look
+  up a client's static key during the handshake and to authorize every
+  request, so a revocation reaches open connections.
+- Collectors, holding `write`, connect to the ingest front, and query CLIs,
+  holding `read`, to the query front. Each front has its own channel to the
+  ACL server, which tells them apart by it, so the two listeners never
+  share an identity, nor the per-identity handshake timestamps that guard
+  against replay.
+
+### Indexer
+
 - One indexer process serves every topic. It notices new entries by polling
   each log's `PRAGMA data_version`, which changes whenever another
   connection commits, and takes turns between topics with work, one batch
   at a time, so a backfill on one topic does not starve the others. A
-  notification from the ingest server could cut the latency later; polling
-  stays as the fallback.
+  notification from the ingest worker, over a channel the starter creates,
+  could cut the latency later; polling stays as the fallback. It has no
+  network and no async runtime.
 - A writer watches the WAL of every database it writes and truncates it
   past a size limit, so steady readers cannot make it grow without bound:
-  the ingest server for the logs, the indexer for the indexes.
+  the ingest worker for the logs, the indexer for the indexes.
 - The indexer's `ReadLimit` bounds a batch: its memory, at most the byte
   budget plus one line under the ceiling, and the length of the write
   transaction that applies it. Its numbers are open until measured on real
   topics.
+
+### Starting processes
+
+- The starter is single-threaded and runs each process as
+  `/proc/self/exe <role>`. Exec rather than a bare fork gives every process
+  a fresh address space and layout, and nothing of the starter's heap.
+  `/proc/self/exe` names the running inode, so after an upgrade replaces
+  the binary on disk the processes still run the starter's own build.
+- It spawns one process at a time: it clears `FD_CLOEXEC` on exactly that
+  process's descriptors, spawns it, then closes them or marks them again.
+  Their names and numbers go in `TAIPE_FDS`, such as
+  `listener:5,worker:6,control:7`. This is not systemd's `LISTEN_FDS`
+  protocol: moving descriptors to 3 and setting `LISTEN_PID` would need
+  code between fork and exec, which costs std its `posix_spawn` path.
+- A process adopts each descriptor by name, checks its type and marks it
+  close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
+  dead starter takes it down. Adopting inherited descriptors, mapping the
+  heartbeat page and installing the seccomp filter are the workspace's only
+  unsafe code, in one module.
+- Every process has a control channel to the starter, which carries its
+  start signal and shutdown request.
+- The starter waits for its processes on pidfds, and for signals and
+  heartbeat checks on a signalfd and a timerfd, with `poll`.
+
+### Resources
+
+- The unit delegates its cgroup (`Delegate=memory cpu pids`), starts the
+  starter in a subgroup of it (`DelegateSubgroup=supervisor`), since a
+  cgroup with processes of its own cannot enable controllers for its
+  children, and gives the starter a writable cgroup namespace rooted at the
+  unit (`ProtectControlGroups=private`). The unit's own limits cap the whole
+  server.
+- The starter makes one cgroup per process beside its own, enables the
+  memory, cpu and pids controllers, and sets each one's limits from its
+  configuration, with `memory.oom.group` so that the out-of-memory killer
+  takes a process whole.
+- A process waits for a start signal on its control channel while the
+  starter moves it into its cgroup. `CLONE_INTO_CGROUP` would spare the
+  wait, but std does not expose `clone3`; memory a process charged before
+  the move stays charged to the starter's cgroup, a few pages of loading.
+
+### Restarts and shutdown
+
+- A process that exits is restarted with backoff, together with every peer
+  holding the other end of one of its channels, which needs a fresh
+  socketpair: a worker with its front, the ACL server with both fronts.
+  Collectors and query CLIs reconnect. Later, the starter can hand a front
+  a fresh end over its control channel (`SCM_RIGHTS`), so that a front
+  outlives its worker.
+- `KillMode=mixed` sends systemd's stop signal to the starter alone. It stops
+  the fronts first, which stop accepting and drain, then the workers, the
+  ACL server and the indexer; systemd kills what remains after
+  `TimeoutStopSec=`.
 
 ## Ingestion
 
@@ -1014,9 +1142,11 @@ their layout.
 
 1. The core contracts with their in-memory references, then SQLite and FTS5
    behind the same tests, over real transcripts, locally, without a network.
-2. Server, Noise transport and query CLI.
+2. Server processes: the starter, the fronts and workers, the indexer under
+   the starter, and an ACL server answering from a fixed table; then the
+   Noise transport and query CLI.
 3. Collector with server-side progress.
-4. Admin CLI and packaging.
+4. Admin CLI, the control database behind the ACL server, and packaging.
 
 Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid
@@ -1034,6 +1164,9 @@ session that keeps exclusions, perhaps in the MCP server.
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
 - Wire schema: messages, size caps, flow control.
+- Which process serves the admin socket: creating a topic writes the
+  control database and creates the topic's log and index databases, which
+  three different processes own.
 
 ## References
 
@@ -1064,3 +1197,8 @@ session that keeps exclusions, perhaps in the MCP server.
 - Claude Code data retention: https://code.claude.com/docs/en/data-usage
 - Agent SDK session storage:
   https://code.claude.com/docs/en/agent-sdk/session-storage
+- systemd cgroup delegation: https://systemd.io/CGROUP_DELEGATION/, and
+  `Delegate=`, `DelegateSubgroup=` in systemd.resource-control(5)
+- Control group v2: https://docs.kernel.org/admin-guide/cgroup-v2.html
+- Landlock: https://docs.kernel.org/userspace-api/landlock.html
+- postcard: https://docs.rs/postcard
