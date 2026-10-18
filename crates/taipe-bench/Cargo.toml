@@ -21,5 +21,9 @@ mimalloc.workspace = true
 name = "indexing"
 harness = false
 
+[[bench]]
+name = "search"
+harness = false
+
 [lints]
 workspace = true
