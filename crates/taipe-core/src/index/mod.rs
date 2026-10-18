@@ -78,6 +78,7 @@ pub struct Header {
 
 /// The topic chain at an LSN the index has applied.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Checkpoint {
     pub lsn: Lsn,
     pub topic_chain: Digest,
@@ -129,6 +130,7 @@ impl Batch<'_> {
 
 /// The `n`-th doc parsed from the entry at `lsn`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocId {
     pub lsn: Lsn,
     pub n: u32,
@@ -136,9 +138,11 @@ pub struct DocId {
 
 /// Milliseconds since the Unix epoch.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Timestamp(pub i64);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionId(pub String);
 
 impl From<&str> for SessionId {
@@ -148,6 +152,7 @@ impl From<&str> for SessionId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kind {
     Prompt,
     Response,

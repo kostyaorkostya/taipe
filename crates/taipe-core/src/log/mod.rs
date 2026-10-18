@@ -79,6 +79,7 @@ pub trait LogRead {
 /// Position in a topic's log. The first entry gets `Lsn(1)`, so `Lsn(0)`
 /// precedes every entry.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lsn(pub u64);
 
 impl Lsn {
@@ -265,6 +266,7 @@ pub enum Line {
 
 /// What the log keeps of a line: all of it, or a stub's first and last bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kept {
     Whole(Bytes),
     Stub { prefix: Bytes, suffix: Bytes },
@@ -350,6 +352,7 @@ pub enum Appended {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
     pub lsn: Lsn,
     pub stream: StreamId,

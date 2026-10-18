@@ -46,6 +46,7 @@ pub const RELEVANCE_CAP: usize = 2_000;
 pub const SNIPPET_BYTES: usize = 240;
 
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Query {
     /// Each must appear in a doc's text, ignoring case.
     pub terms: Vec<String>,
@@ -83,6 +84,7 @@ impl Default for Query {
 /// An entry by its LSN and the topic chain at it, which tells whether the
 /// log or the index still holds the same entry there.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EntryRef {
     pub lsn: Lsn,
     pub topic_chain: Digest,
@@ -90,6 +92,7 @@ pub struct EntryRef {
 
 /// Narrows a query to docs that pass every non-empty part.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Filter {
     /// Docs without a time never pass a time filter.
     pub time: Option<Range<Timestamp>>,
@@ -101,6 +104,7 @@ pub struct Filter {
 
 /// How a page is ordered. The time orders sort by [`TimeKey`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Order {
     /// By BM25 over the terms, blended with recency at the top. Without
     /// terms, the same as [`Order::Newest`].
@@ -110,6 +114,7 @@ pub enum Order {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Collapse {
     /// One hit per session: the best under [`Order::Relevance`], the first
     /// under a time order. Docs without a session are kept each.
@@ -117,6 +122,7 @@ pub enum Collapse {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Page {
     pub hits: Vec<Hit>,
     /// The index position the page was computed at.
@@ -128,6 +134,7 @@ pub struct Page {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Hit {
     pub doc: DocId,
     pub entry: EntryRef,
@@ -144,6 +151,7 @@ pub struct Hit {
 
 /// An excerpt of a doc's text, cut at character boundaries.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Snippet {
     pub text: String,
     /// Byte offset of the excerpt in the doc's text.
@@ -155,12 +163,14 @@ pub struct Snippet {
 /// Where a page ends: the index position it was computed at, so later pages
 /// see the same docs, and the last hit's place in the order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cursor {
     pub at: Checkpoint,
     pub after: After,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum After {
     /// The number of hits on earlier pages of a [`Order::Relevance`] search.
     Rank(usize),
@@ -171,6 +181,7 @@ pub enum After {
 /// A doc's place in the time orders: its time, then its [`DocId`]. A doc
 /// without a time sorts as the earliest possible one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimeKey {
     pub ts: Timestamp,
     pub doc: DocId,
