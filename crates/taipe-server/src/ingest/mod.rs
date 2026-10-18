@@ -68,11 +68,11 @@ pub trait Service {
 /// # Errors
 ///
 /// Returns what [`Reply::answer`] returns.
-pub fn dispatch(
+pub fn dispatch<'a>(
     service: &mut impl Service,
     request: Request,
-    reply: Reply<'_, Ingest>,
-) -> Result<Sent, taipe_ipc::Error> {
+    reply: Reply<'a, Ingest>,
+) -> Result<Sent<'a>, taipe_ipc::Error> {
     match request {
         Request::Head(request) => reply.answer(request, |request| service.head(request)),
         Request::Append(request) => reply.answer(request, |request| service.append(request)),

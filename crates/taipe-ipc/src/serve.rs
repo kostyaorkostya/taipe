@@ -10,7 +10,7 @@ const READ_CHUNK: usize = 64 * 1024;
 /// arrive, until the client closes its end. Blocks the calling thread.
 ///
 /// `handle` answers each request through the [`Reply`] it is given; the
-/// [`Sent`] it must return can only come from that reply.
+/// [`Sent`] it must return can only come from that same reply.
 ///
 /// # Errors
 ///
@@ -21,7 +21,7 @@ pub fn serve<P: Protocol>(
     stream: &mut (impl Read + Write),
     build: BuildId,
     max_frame: usize,
-    mut handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent, Error>,
+    mut handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
     let hello = Hello {
         build,
@@ -61,6 +61,7 @@ pub fn serve<P: Protocol>(
                 out: &mut out,
                 max_frame,
                 protocol: PhantomData,
+                brand: PhantomData,
             };
             handle(request.body, reply)?;
             stream.write_all(&out)?;
@@ -74,12 +75,41 @@ pub struct Reply<'a, P> {
     out: &'a mut Vec<u8>,
     max_frame: usize,
     protocol: PhantomData<P>,
+    brand: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-/// Proof that a request was answered.
-pub struct Sent(());
+/// Proof that a request was answered, which only the [`Reply`] to that
+/// request can give.
+///
+/// Its lifetime and its reply's are invariant, so a `Sent` kept from another
+/// reply does not pass for this one's:
+///
+/// ```compile_fail
+/// # use serde::{Deserialize, Serialize};
+/// # use taipe_ipc::{Error, Method, Protocol, Reply, Sent};
+/// # struct Counter;
+/// # impl Protocol for Counter {
+/// #     const NAME: &'static str = "counter";
+/// #     type Request = Count;
+/// # }
+/// # #[derive(Serialize, Deserialize)]
+/// # struct Count(Vec<u8>);
+/// # impl Method<Counter> for Count {
+/// #     type Response = u64;
+/// # }
+/// # fn smuggle<'a: 'b, 'b>(
+/// #     first: Reply<'a, Counter>,
+/// #     second: Reply<'b, Counter>,
+/// #     request: Count,
+/// # ) -> Result<Sent<'b>, Error> {
+/// let sent = first.answer(request, |Count(bytes)| bytes.len() as u64)?;
+/// drop(second);
+/// Ok(sent)
+/// # }
+/// ```
+pub struct Sent<'a>(PhantomData<fn(&'a ()) -> &'a ()>);
 
-impl<P: Protocol> Reply<'_, P> {
+impl<'a, P: Protocol> Reply<'a, P> {
     /// Answers `request` with what `respond` makes of it, which has to be
     /// the response of the request's own method.
     ///
@@ -96,7 +126,7 @@ impl<P: Protocol> Reply<'_, P> {
     /// # impl Method<Counter> for Count {
     /// #     type Response = u64;
     /// # }
-    /// # fn answer(request: Count, reply: Reply<'_, Counter>) -> Result<Sent, Error> {
+    /// # fn answer(request: Count, reply: Reply<'_, Counter>) -> Result<Sent<'_>, Error> {
     /// reply.answer(request, |Count(bytes)| bytes)
     /// # }
     /// ```
@@ -109,12 +139,12 @@ impl<P: Protocol> Reply<'_, P> {
         self,
         request: M,
         respond: impl FnOnce(M) -> M::Response,
-    ) -> Result<Sent, Error> {
+    ) -> Result<Sent<'a>, Error> {
         let response = Envelope {
             id: self.id,
             body: respond(request),
         };
         write_message(self.out, self.max_frame, &response)?;
-        Ok(Sent(()))
+        Ok(Sent(PhantomData))
     }
 }

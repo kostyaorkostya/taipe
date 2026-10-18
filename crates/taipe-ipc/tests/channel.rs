@@ -60,7 +60,7 @@ impl<P: Protocol<Request = Request>> Method<P> for Count {
 
 fn dispatch<P: Protocol<Request = Request>>(
     mut say: impl FnMut(Vec<u8>) -> Vec<u8>,
-) -> impl FnMut(Request, Reply<'_, P>) -> Result<Sent, Error> {
+) -> impl FnMut(Request, Reply<'_, P>) -> Result<Sent<'_>, Error> {
     move |request: Request, reply: Reply<'_, P>| match request {
         Request::Say(request) => reply.answer(request, |Say(bytes)| say(bytes)),
         Request::Count(request) => {
