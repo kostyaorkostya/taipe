@@ -8,12 +8,22 @@ publish.workspace = true
 
 [features]
 conformance = []
+serde = ["dep:serde", "bytes/serde"]
 
 [dependencies]
 blake3.workspace = true
 bumpalo.workspace = true
 bytes.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+proptest.workspace = true
+
+[[test]]
+name = "serde"
+required-features = ["serde"]
 
 [lints]
 workspace = true

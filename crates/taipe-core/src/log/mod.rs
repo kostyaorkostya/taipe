@@ -128,11 +128,14 @@ impl ReadLimit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IdentityId(pub u64);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StreamId {
     pub identity: IdentityId,
+    #[cfg_attr(feature = "serde", serde(with = "path_bytes"))]
     pub path: PathBuf,
 }
 
@@ -146,9 +149,31 @@ impl StreamId {
     }
 }
 
+/// Encodes a path as its raw bytes: serde's own `Path` impl refuses names
+/// that are not UTF-8, which a collector's host may hold.
+#[cfg(feature = "serde")]
+mod path_bytes {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(path.as_os_str().as_bytes())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        let bytes = Bytes::deserialize(deserializer)?;
+        Ok(OsString::from_vec(bytes.into()).into())
+    }
+}
+
 /// Position of a generation: `end` and `seq` are the offset and seq the next
 /// entry gets, and `chain` covers every entry before `end`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Head {
     pub generation: u32,
     pub end: u64,
@@ -176,6 +201,7 @@ impl Head {
 
 /// Agent harness that wrote an entry, such as `claude-code`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Harness(pub String);
 
 impl From<&str> for Harness {
@@ -185,6 +211,7 @@ impl From<&str> for Harness {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Append {
     pub harness: Harness,
     pub generation: u32,
@@ -211,6 +238,7 @@ impl Append {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Line {
     Whole(Bytes),
     /// First and last bytes of a line too long to store, with the whole
@@ -303,6 +331,7 @@ impl Line {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Appended {
     Committed(Head),
     Duplicate(Head),
@@ -341,6 +370,7 @@ impl Entry {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 #[error("append claims chain {claimed} but its lines chain to {computed}")]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Corrupt {
     pub claimed: Digest,
     pub computed: Digest,
