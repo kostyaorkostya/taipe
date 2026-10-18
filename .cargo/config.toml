@@ -1,2 +1,8 @@
 [alias]
 release-musl = "zigbuild --release --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
+
+# Recommended compile-time options for the bundled SQLite
+# (https://sqlite.org/compile.html#rcmd), less those that remove functions
+# rusqlite binds.
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DQS=0 SQLITE_OMIT_SHARED_CACHE SQLITE_LIKE_DOESNT_MATCH_BLOBS"

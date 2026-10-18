@@ -177,6 +177,27 @@ mod tests {
     use crate::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
 
     #[test]
+    fn sqlite_is_built_with_the_recommended_options() {
+        let conn = Connection::open_in_memory().unwrap();
+        for option in [
+            "DEFAULT_MEMSTATUS=0",
+            "DQS=0",
+            "OMIT_SHARED_CACHE",
+            "LIKE_DOESNT_MATCH_BLOBS",
+        ] {
+            let used: bool = conn
+                .query_row("SELECT sqlite_compileoption_used(?1)", [option], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(
+                used,
+                "SQLite built without {option}; see .cargo/config.toml"
+            );
+        }
+    }
+
+    #[test]
     fn log_and_index_files_are_not_interchangeable() {
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("topic.sqlite");
