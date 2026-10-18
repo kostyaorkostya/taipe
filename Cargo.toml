@@ -41,3 +41,13 @@ unsafe_code = "deny"
 pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"
 must_use_candidate = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# The indexer catches parser panics with catch_unwind, so panics must unwind:
+# panic = "abort" would turn every parser bug back into a crash.
+
+[profile.profiling]
+inherits = "release"
+debug = true
