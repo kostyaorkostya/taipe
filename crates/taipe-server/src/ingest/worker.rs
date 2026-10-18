@@ -1,15 +1,12 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::fmt::Write as _;
-use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, LogWrite, StorageError, TopicId};
+use taipe_core::log::{self, Appended, Logs, StorageError};
 use taipe_ipc::{BuildId, serve};
 use taipe_redact::{RedactionRules, Rule, RuleError};
-use taipe_sqlite::{CheckpointMode, SqliteLog};
+use taipe_sqlite::SqliteLogs;
 
 use super::{Append, AppendError, Head, Ingest, LogError, Service, dispatch};
 
@@ -20,34 +17,72 @@ pub struct Config {
     pub data: PathBuf,
     /// Redacts every line before it is stored.
     pub rules: Vec<Rule>,
-    /// Size in bytes past which a log's WAL is truncated after a commit.
+    /// Size in bytes past which a log's WAL is truncated.
     #[serde(default = "default_wal_limit")]
     pub wal_limit: u64,
+    /// Milliseconds between checkpoints of every log.
+    #[serde(default = "default_checkpoint_ms")]
+    pub checkpoint_ms: u64,
 }
 
 fn default_wal_limit() -> u64 {
     64 << 20
 }
 
-/// Appends to every topic's log, one request at a time. Opens a topic's log
-/// on its first request and keeps it open; never creates one.
-pub struct Worker {
-    data: PathBuf,
-    rules: RedactionRules,
-    wal_limit: u64,
-    logs: HashMap<TopicId, SqliteLog>,
+fn default_checkpoint_ms() -> u64 {
+    1000
 }
 
-impl Worker {
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Rule(#[from] RuleError),
+    #[error("cannot start the checkpointer: {0}")]
+    Checkpointer(std::io::Error),
+    #[error(transparent)]
+    Channel(#[from] taipe_ipc::Error),
+}
+
+/// Runs the ingest worker on the logs under `config.data`, with a
+/// checkpointer beside it, until the ingest front closes `stream`.
+///
+/// # Errors
+///
+/// Returns [`RunError`] if a redaction rule is refused, the checkpointer
+/// does not start, or the channel fails.
+pub fn run(
+    config: Config,
+    stream: &mut (impl Read + Write),
+    build: BuildId,
+    max_frame: usize,
+) -> Result<(), RunError> {
+    let mut logs = SqliteLogs::new(config.data);
+    let _checkpointer = logs
+        .checkpointer(
+            Duration::from_millis(config.checkpoint_ms),
+            config.wal_limit,
+            |path, error| eprintln!("checkpoint of {} failed: {error}", path.display()),
+        )
+        .map_err(RunError::Checkpointer)?;
+    Worker::new(&mut logs, config.rules)?.serve(stream, build, max_frame)?;
+    Ok(())
+}
+
+/// Appends to every topic's log in `logs`, one request at a time, redacting
+/// each line with its rules.
+pub struct Worker<'a> {
+    logs: &'a mut dyn Logs,
+    rules: RedactionRules,
+}
+
+impl<'a> Worker<'a> {
     /// # Errors
     ///
     /// Returns [`RuleError`] if a redaction rule is refused.
-    pub fn new(config: Config) -> Result<Self, RuleError> {
+    pub fn new(logs: &'a mut dyn Logs, rules: Vec<Rule>) -> Result<Self, RuleError> {
         Ok(Self {
-            data: config.data,
-            rules: RedactionRules::new(config.rules)?,
-            wal_limit: config.wal_limit,
-            logs: HashMap::new(),
+            logs,
+            rules: RedactionRules::new(rules)?,
         })
     }
 
@@ -57,20 +92,21 @@ impl Worker {
     ///
     /// Returns what [`serve`] returns.
     pub fn serve(
-        mut self,
+        &mut self,
         stream: &mut (impl Read + Write),
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
         serve::<Ingest>(stream, build, max_frame, |request, reply| {
-            dispatch(&mut self, request, reply)
+            dispatch(self, request, reply)
         })
     }
 }
 
-impl Service for Worker {
+impl Service for Worker<'_> {
     fn head(&mut self, Head { topic, stream }: Head) -> Result<Option<log::Head>, LogError> {
-        Ok(open(&mut self.logs, &self.data, topic)?.head(&stream)?)
+        let log = self.logs.log(topic)?.ok_or(LogError::UnknownTopic)?;
+        Ok(log.head(&stream)?)
     }
 
     fn append(
@@ -81,55 +117,8 @@ impl Service for Worker {
             append,
         }: Append,
     ) -> Result<Appended, AppendError> {
-        let log = open(&mut self.logs, &self.data, topic)?;
-        let appended = log.append(&stream, append, &self.rules)?;
-        if matches!(appended, Appended::Committed(_)) {
-            truncate_wal(log, &log_path(&self.data, topic), self.wal_limit);
-        }
-        Ok(appended)
-    }
-}
-
-fn open<'a>(
-    logs: &'a mut HashMap<TopicId, SqliteLog>,
-    data: &Path,
-    topic: TopicId,
-) -> Result<&'a mut SqliteLog, LogError> {
-    match logs.entry(topic) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(entry) => {
-            let path = log_path(data, topic);
-            if !path.is_file() {
-                return Err(LogError::UnknownTopic);
-            }
-            let log = SqliteLog::open(&path)?;
-            if log.topic() != topic {
-                return Err(LogError::Storage(format!(
-                    "{} holds the log of another topic",
-                    path.display()
-                )));
-            }
-            Ok(entry.insert(log))
-        }
-    }
-}
-
-/// Returns where the log of `topic` lives under `data`.
-pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
-    let hex = topic.0.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    });
-    data.join("topics").join(hex).join("log.db")
-}
-
-fn truncate_wal(log: &SqliteLog, path: &Path, limit: u64) {
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if fs::metadata(wal).is_ok_and(|wal| wal.len() > limit) {
-        // The append is committed whatever happens to the WAL; a truncation
-        // that fails is tried again after the next commit.
-        let _ = log.checkpoint(CheckpointMode::Truncate);
+        let log = self.logs.log(topic)?.ok_or(LogError::UnknownTopic)?;
+        Ok(log.append(&stream, append, &self.rules)?)
     }
 }
 

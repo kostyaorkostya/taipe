@@ -3,9 +3,39 @@ use std::ops::Range;
 
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
-    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ReadLimit, Redact,
-    Report, Scrub, StorageError, StreamId, TopicId,
+    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit,
+    Redact, Report, Scrub, StorageError, StreamId, TopicId,
 };
+
+/// Reference implementation of [`Logs`]: the logs of the topics created in
+/// it.
+#[derive(Debug, Default)]
+pub struct MemoryLogs {
+    logs: HashMap<TopicId, MemoryLog>,
+}
+
+impl MemoryLogs {
+    /// Creates the log of `topic`, or returns the one it already has.
+    pub fn create(&mut self, topic: TopicId) -> &mut MemoryLog {
+        self.logs
+            .entry(topic)
+            .or_insert_with(|| MemoryLog::new(topic))
+    }
+
+    #[must_use]
+    pub fn get(&self, topic: TopicId) -> Option<&MemoryLog> {
+        self.logs.get(&topic)
+    }
+}
+
+impl Logs for MemoryLogs {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Ok(self
+            .logs
+            .get_mut(&topic)
+            .map(|log| log as &mut dyn LogWrite))
+    }
+}
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
 #[derive(Debug)]

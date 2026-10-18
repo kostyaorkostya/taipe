@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use bytes::Bytes;
 
 pub use chain::Digest;
-pub use memory::MemoryLog;
+pub use memory::{MemoryLog, MemoryLogs};
 pub use redact::{PLACEHOLDER, Redact, Unredacted};
 pub use scrub::{Problem, ProblemKind, Report, Scrub, TopicProblem};
 pub use topic::{Leaf, TopicId};
@@ -46,6 +46,17 @@ pub trait LogWrite {
         append: Append,
         redact: &dyn Redact,
     ) -> Result<Appended, AppendError>;
+}
+
+/// Every topic's log, as their writer reaches them.
+pub trait Logs {
+    /// Returns the log of `topic`, or `None` if the topic has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the topic's log exists but cannot be
+    /// opened.
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError>;
 }
 
 pub trait LogRead {

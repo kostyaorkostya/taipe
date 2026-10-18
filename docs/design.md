@@ -118,6 +118,10 @@ pub trait LogWrite {
         -> Result<Appended, AppendError>;
 }
 
+pub trait Logs {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError>;
+}
+
 pub trait LogRead {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
     fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
@@ -752,9 +756,11 @@ ingest server's redaction rules did not recognise when it arrived.
   protocol and a worker that holds the databases, so the process reachable
   from the network holds no database, and the one holding the databases is
   not reachable from the network.
-- Each runs one thread. A front runs compio and serves every connection; a
-  worker runs blocking SQLite and handles requests one at a time, in the
-  order they arrive, for every topic. Under `synchronous=NORMAL` an append
+- Each serves on one thread. A front runs compio and serves every
+  connection; a worker runs blocking SQLite and handles requests one at a
+  time, in the order they arrive, for every topic. The ingest worker
+  reaches each topic's log through `Logs`, which opens a topic's existing
+  log and never creates one. Under `synchronous=NORMAL` an append
   costs CPU rather than an fsync, and a search is bounded by its caps, so
   one thread serves both until measured otherwise; more workers would each
   get a channel of their own.
@@ -789,9 +795,13 @@ ingest server's redaction rules did not recognise when it arrived.
   notification from the ingest worker, over a channel the starter creates,
   could cut the latency later; polling stays as the fallback. It has no
   network and no async runtime.
-- A writer watches the WAL of every database it writes and truncates it
-  past a size limit, so steady readers cannot make it grow without bound:
-  the ingest worker for the logs, the indexer for the indexes.
+- The process that writes a database runs a checkpointer over it, so
+  steady readers cannot make its WAL grow without bound: a thread with
+  connections of its own, which on a timer checkpoints passively and
+  truncates a WAL past a size limit. A truncation blocks new writers while
+  it waits for readers, so the checkpointer waits only briefly and tries
+  again on its next tick. The ingest worker runs one over the logs, the
+  indexer over the indexes.
 - The indexer's `ReadLimit` bounds a batch: its memory, at most the byte
   budget plus one line under the ceiling, and the length of the write
   transaction that applies it. Its numbers are open until measured on real

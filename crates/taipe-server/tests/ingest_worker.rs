@@ -4,19 +4,20 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net;
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::net::UnixStream;
 use taipe_core::log::{
-    self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, Lsn,
-    PLACEHOLDER, ReadLimit, StreamId, TopicId,
+    self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
+    Logs, Lsn, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
 use taipe_server::ingest::{
-    Append, AppendError, Config, Head, Ingest, LogError, Service, Worker, log_path,
+    Append, AppendError, Config, Head, Ingest, LogError, Service, Worker, run,
 };
-use taipe_sqlite::{SqliteLog, SqliteReader};
+use taipe_sqlite::{SqliteLogs, SqliteReader, log_path};
 use tempfile::TempDir;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -24,26 +25,16 @@ const OTHER: TopicId = TopicId([2; 16]);
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
-fn create_topic(data: &Path, topic: TopicId) {
-    let path = log_path(data, topic);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    drop(SqliteLog::create(&path, topic).unwrap());
+fn rules() -> Vec<Rule> {
+    vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")]
 }
 
-fn config(data: &Path) -> Config {
-    Config {
-        data: data.to_owned(),
-        rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
-        wal_limit: 64 << 20,
-    }
-}
-
-fn data_with(topics: &[TopicId]) -> TempDir {
-    let data = TempDir::new().unwrap();
+fn memory(topics: &[TopicId]) -> MemoryLogs {
+    let mut logs = MemoryLogs::default();
     for &topic in topics {
-        create_topic(data.path(), topic);
+        logs.create(topic);
     }
-    data
+    logs
 }
 
 fn stream(path: &str) -> StreamId {
@@ -80,8 +71,8 @@ fn committed(appended: Result<Appended, AppendError>) -> log::Head {
     }
 }
 
-fn entries(data: &Path, topic: TopicId) -> Vec<Entry> {
-    SqliteReader::open(log_path(data, topic))
+fn entries(logs: &MemoryLogs, topic: TopicId) -> Vec<Entry> {
+    logs.get(topic)
         .unwrap()
         .read(Lsn(0), ReadLimit::UNLIMITED)
         .unwrap()
@@ -89,8 +80,8 @@ fn entries(data: &Path, topic: TopicId) -> Vec<Entry> {
 
 #[test]
 fn appends_continue_the_head_they_report() {
-    let data = data_with(&[TOPIC]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+    let mut logs = memory(&[TOPIC]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
@@ -106,8 +97,8 @@ fn appends_continue_the_head_they_report() {
 
 #[test]
 fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
-    let data = data_with(&[TOPIC]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+    let mut logs = memory(&[TOPIC]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     let stream = stream("a.jsonl");
     let sent = after(log::Head::empty(0), &["one\n"]);
     let head = committed(worker.append(append(TOPIC, &stream, sent.clone())));
@@ -126,8 +117,8 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
 
 #[test]
 fn a_corrupt_append_is_refused() {
-    let data = data_with(&[TOPIC]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+    let mut logs = memory(&[TOPIC]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     let mut corrupt = after(log::Head::empty(0), &["one\n"]);
     let computed = corrupt.after;
     corrupt.after = Digest::of(b"something else");
@@ -139,33 +130,14 @@ fn a_corrupt_append_is_refused() {
             computed,
         }))
     );
-    assert_eq!(entries(data.path(), TOPIC), []);
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC), []);
 }
 
 #[test]
-fn a_wal_past_its_limit_is_truncated_after_a_commit() {
-    let data = data_with(&[TOPIC, OTHER]);
-    let mut config = config(data.path());
-    config.wal_limit = 0;
-    let mut truncating = Worker::new(config).unwrap();
-    let mut keeping = Worker::new(self::config(data.path())).unwrap();
-    let first = after(log::Head::empty(0), &["one\n"]);
-    committed(truncating.append(append(TOPIC, &stream("a"), first.clone())));
-    committed(keeping.append(append(OTHER, &stream("a"), first)));
-
-    let wal_len = |topic| {
-        let mut wal = log_path(data.path(), topic).into_os_string();
-        wal.push("-wal");
-        fs::metadata(wal).unwrap().len()
-    };
-    assert_eq!(wal_len(TOPIC), 0);
-    assert!(wal_len(OTHER) > 0);
-}
-
-#[test]
-fn a_topic_without_a_log_is_refused_and_not_created() {
-    let data = data_with(&[]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+fn a_topic_without_a_log_is_refused() {
+    let mut logs = memory(&[]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(
@@ -180,28 +152,40 @@ fn a_topic_without_a_log_is_refused_and_not_created() {
         )),
         Err(AppendError::Log(LogError::UnknownTopic))
     );
-    assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
+struct Broken;
+
+impl Logs for Broken {
+    fn log(&mut self, _: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
 }
 
 #[test]
-fn a_log_holding_another_topic_is_refused() {
-    let data = data_with(&[]);
-    let path = log_path(data.path(), TOPIC);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    drop(SqliteLog::create(&path, OTHER).unwrap());
-    let mut worker = Worker::new(config(data.path())).unwrap();
+fn storage_failures_reach_the_caller() {
+    let mut broken = Broken;
+    let mut worker = Worker::new(&mut broken, rules()).unwrap();
+    let stream = stream("a.jsonl");
+    let failed = LogError::Storage("the disk is gone".to_owned());
 
-    let refused = worker.head(head(TOPIC, &stream("a.jsonl")));
-    assert!(
-        matches!(&refused, Err(LogError::Storage(message)) if message.contains("another topic")),
-        "{refused:?}"
+    assert_eq!(worker.head(head(TOPIC, &stream)), Err(failed.clone()));
+    assert_eq!(
+        worker.append(append(
+            TOPIC,
+            &stream,
+            after(log::Head::empty(0), &["one\n"])
+        )),
+        Err(AppendError::Log(failed))
     );
 }
 
 #[test]
 fn topics_keep_their_entries_apart() {
-    let data = data_with(&[TOPIC, OTHER]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+    let mut logs = memory(&[TOPIC, OTHER]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     let stream = stream("a.jsonl");
     committed(worker.append(append(
         TOPIC,
@@ -214,21 +198,23 @@ fn topics_keep_their_entries_apart() {
         after(log::Head::empty(0), &["two\n", "three\n"]),
     )));
 
-    assert_eq!(entries(data.path(), TOPIC).len(), 1);
-    assert_eq!(entries(data.path(), OTHER).len(), 2);
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC).len(), 1);
+    assert_eq!(entries(&logs, OTHER).len(), 2);
 }
 
 #[test]
 fn lines_are_redacted_before_they_are_stored() {
-    let data = data_with(&[TOPIC]);
-    let mut worker = Worker::new(config(data.path())).unwrap();
+    let mut logs = memory(&[TOPIC]);
+    let mut worker = Worker::new(&mut logs, rules()).unwrap();
     committed(worker.append(append(
         TOPIC,
         &stream("a.jsonl"),
         after(log::Head::empty(0), &["key TOKENABCDEFGH here\n"]),
     )));
 
-    let stored = entries(data.path(), TOPIC);
+    drop(worker);
+    let stored = entries(&logs, TOPIC);
     let mut expected = b"key ".to_vec();
     expected.extend_from_slice(PLACEHOLDER);
     expected.extend_from_slice(b" here\n");
@@ -237,18 +223,10 @@ fn lines_are_redacted_before_they_are_stored() {
 }
 
 #[test]
-fn a_restarted_worker_continues_the_stored_heads() {
-    let data = data_with(&[TOPIC]);
-    let stream = stream("a.jsonl");
-    let first = committed(Worker::new(config(data.path())).unwrap().append(append(
-        TOPIC,
-        &stream,
-        after(log::Head::empty(0), &["one\n"]),
-    )));
-
-    let mut restarted = Worker::new(config(data.path())).unwrap();
-    assert_eq!(restarted.head(head(TOPIC, &stream)), Ok(Some(first)));
-    committed(restarted.append(append(TOPIC, &stream, after(first, &["two\n"]))));
+fn an_invalid_rule_is_refused_at_start() {
+    let mut rules = rules();
+    rules.push(Rule::new("short", "ab"));
+    assert!(Worker::new(&mut MemoryLogs::default(), rules).is_err());
 }
 
 #[test]
@@ -264,28 +242,27 @@ fn the_config_reads_the_starting_rules_shape() {
     )
     .unwrap();
     assert_eq!(config.wal_limit, 64 << 20);
-    Worker::new(config).unwrap();
+    assert_eq!(config.checkpoint_ms, 1000);
+    assert_eq!(config.rules, rules());
 }
 
-#[test]
-fn an_invalid_rule_is_refused_at_start() {
-    let data = data_with(&[]);
-    let mut config = config(data.path());
-    config.rules.push(Rule::new("short", "ab"));
-    assert!(Worker::new(config).is_err());
-}
+type Served = thread::JoinHandle<(MemoryLogs, Result<(), taipe_ipc::Error>)>;
 
-fn start(data: &Path) -> (UnixStream, thread::JoinHandle<Result<(), taipe_ipc::Error>>) {
+fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let worker = Worker::new(config(data)).unwrap();
-    let server = thread::spawn(move || worker.serve(&mut theirs, BUILD, MAX_FRAME));
+    let server = thread::spawn(move || {
+        let mut logs = memory(topics);
+        let served = Worker::new(&mut logs, rules())
+            .unwrap()
+            .serve(&mut theirs, BUILD, MAX_FRAME);
+        (logs, served)
+    });
     (UnixStream::from_std(ours).unwrap(), server)
 }
 
 #[compio::test]
 async fn pipelined_appends_reach_the_log_in_the_order_sent() {
-    let data = data_with(&[TOPIC]);
-    let (stream_end, server) = start(data.path());
+    let (stream_end, server) = start(&[TOPIC]);
     let (client, driver) = Client::<Ingest>::connect(stream_end, BUILD, MAX_FRAME)
         .await
         .unwrap();
@@ -310,8 +287,9 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 
     drop(client);
     driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    let stored = entries(data.path(), TOPIC);
+    let (logs, served) = server.join().unwrap();
+    served.unwrap();
+    let stored = entries(&logs, TOPIC);
     assert_eq!(stored.len(), 50);
     assert!(
         stored
@@ -322,9 +300,8 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 }
 
 #[compio::test]
-async fn heads_and_appends_get_their_own_responses_over_the_channel() {
-    let data = data_with(&[TOPIC]);
-    let (stream_end, server) = start(data.path());
+async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() {
+    let (stream_end, server) = start(&[TOPIC]);
     let (client, driver) = Client::<Ingest>::connect(stream_end, BUILD, MAX_FRAME)
         .await
         .unwrap();
@@ -346,6 +323,59 @@ async fn heads_and_appends_get_their_own_responses_over_the_channel() {
 
     drop(client);
     driver.await.unwrap().unwrap();
+    let (logs, served) = server.join().unwrap();
+    served.unwrap();
+    assert_eq!(entries(&logs, TOPIC)[0].stream, stream);
+}
+
+fn wal_len(log: &Path) -> u64 {
+    let mut wal = log.as_os_str().to_owned();
+    wal.push("-wal");
+    fs::metadata(wal).map_or(0, |wal| wal.len())
+}
+
+#[compio::test]
+async fn run_stores_appends_in_sqlite_and_checkpoints_them() {
+    let data = TempDir::new().unwrap();
+    SqliteLogs::new(data.path()).create(TOPIC).unwrap();
+    let config = Config {
+        data: data.path().to_owned(),
+        rules: rules(),
+        wal_limit: 0,
+        checkpoint_ms: 10,
+    };
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || run(config, &mut theirs, BUILD, MAX_FRAME));
+    let (client, driver) =
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let stream = stream("a.jsonl");
+    committed(
+        client
+            .call(append(
+                TOPIC,
+                &stream,
+                after(log::Head::empty(0), &["one\n"]),
+            ))
+            .await
+            .unwrap(),
+    );
+    let path = log_path(data.path(), TOPIC);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while wal_len(&path) > 0 && Instant::now() < deadline {
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(wal_len(&path), 0);
+
+    drop(client);
+    driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
-    assert_eq!(entries(data.path(), TOPIC)[0].stream, stream);
+    let stored = SqliteReader::open(&path)
+        .unwrap()
+        .read(Lsn(0), ReadLimit::UNLIMITED)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
 }

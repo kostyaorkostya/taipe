@@ -1,6 +1,116 @@
-use rusqlite::Connection;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
+use taipe_core::log::StorageError;
 
 use crate::error::Result;
+
+/// How long a checkpoint waits for readers before giving up until the next
+/// tick. A truncating checkpoint blocks new writers while it waits, so this
+/// bounds how long it can stall an append.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Checkpoints, on a thread of its own and with connections of its own,
+/// every database named `file` in the directories under `root`: passively
+/// on each tick, and truncating its WAL once that is past `wal_limit`.
+/// Stops when dropped.
+pub struct Checkpointer {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Checkpointer {
+    /// # Errors
+    ///
+    /// Returns the error of spawning the thread.
+    pub fn spawn(
+        root: PathBuf,
+        file: &'static str,
+        every: Duration,
+        wal_limit: u64,
+        mut on_error: impl FnMut(&Path, StorageError) + Send + 'static,
+    ) -> io::Result<Self> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("checkpointer".to_owned())
+            .spawn(move || {
+                let mut conns = HashMap::new();
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    tick(&root, file, wal_limit, &mut conns, &mut on_error);
+                }
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn tick(
+    root: &Path,
+    file: &str,
+    wal_limit: u64,
+    conns: &mut HashMap<PathBuf, Connection>,
+    on_error: &mut impl FnMut(&Path, StorageError),
+) {
+    let dirs = match fs::read_dir(root) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => return on_error(root, StorageError::new(error)),
+    };
+    for dir in dirs {
+        let path = match dir {
+            Ok(dir) => dir.path().join(file),
+            Err(error) => return on_error(root, StorageError::new(error)),
+        };
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = checkpoint_past(&path, wal_limit, conns) {
+            conns.remove(&path);
+            on_error(&path, error.into());
+        }
+    }
+}
+
+fn checkpoint_past(
+    path: &Path,
+    wal_limit: u64,
+    conns: &mut HashMap<PathBuf, Connection>,
+) -> Result<()> {
+    let conn = match conns.entry(path.to_owned()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
+            let conn = Connection::open_with_flags(path, flags)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            entry.insert(conn)
+        }
+    };
+    checkpoint(conn, CheckpointMode::Passive)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if fs::metadata(wal).is_ok_and(|wal| wal.len() > wal_limit) {
+        checkpoint(conn, CheckpointMode::Truncate)?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CheckpointMode {
@@ -125,5 +235,121 @@ mod tests {
         reader.execute_batch("COMMIT").unwrap();
         let done = log.checkpoint(CheckpointMode::Passive).unwrap().unwrap();
         assert_eq!(done.checkpointed, done.wal_frames);
+    }
+
+    mod checkpointer {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use std::{fs, thread};
+
+        use rusqlite::Connection;
+        use taipe_core::log::TopicId;
+        use tempfile::TempDir;
+
+        use super::append;
+        use crate::{Checkpointer, SqliteLogs, log_path};
+
+        const TOPIC: TopicId = TopicId([1; 16]);
+        const TICK: Duration = Duration::from_millis(10);
+
+        type Errors = Arc<Mutex<Vec<(PathBuf, String)>>>;
+
+        fn wal_len(log: &Path) -> u64 {
+            let mut wal = log.as_os_str().to_owned();
+            wal.push("-wal");
+            fs::metadata(wal).unwrap().len()
+        }
+
+        fn eventually(mut done: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if done() {
+                    return true;
+                }
+                thread::sleep(TICK);
+            }
+            false
+        }
+
+        fn start(logs: &SqliteLogs, wal_limit: u64) -> (Checkpointer, Errors) {
+            let errors = Errors::default();
+            let checkpointer = logs
+                .checkpointer(TICK, wal_limit, {
+                    let errors = Arc::clone(&errors);
+                    move |path, error| {
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push((path.to_owned(), error.to_string()));
+                    }
+                })
+                .unwrap();
+            (checkpointer, errors)
+        }
+
+        #[test]
+        fn a_wal_past_its_limit_is_truncated_on_a_tick() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            append(logs.create(TOPIC).unwrap(), 50);
+            let path = log_path(data.path(), TOPIC);
+            assert!(wal_len(&path) > 0);
+
+            let (checkpointer, errors) = start(&logs, 0);
+            assert!(eventually(|| wal_len(&path) == 0));
+            drop(checkpointer);
+            assert_eq!(*errors.lock().unwrap(), []);
+        }
+
+        #[test]
+        fn a_wal_within_its_limit_is_left_in_place() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            append(logs.create(TOPIC).unwrap(), 50);
+            let path = log_path(data.path(), TOPIC);
+
+            let (checkpointer, errors) = start(&logs, u64::MAX);
+            thread::sleep(TICK * 10);
+            drop(checkpointer);
+            assert!(wal_len(&path) > 0);
+            assert_eq!(*errors.lock().unwrap(), []);
+        }
+
+        #[test]
+        fn a_reader_of_an_old_snapshot_holds_truncation_back_until_it_lets_go() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            let path = log_path(data.path(), TOPIC);
+            let log = logs.create(TOPIC).unwrap();
+            append(log, 10);
+            let reader = Connection::open(&path).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let _: i64 = reader
+                .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+                .unwrap();
+            append(log, 10);
+
+            let (checkpointer, errors) = start(&logs, 0);
+            thread::sleep(TICK * 20);
+            assert!(wal_len(&path) > 0);
+            reader.execute_batch("COMMIT").unwrap();
+            assert!(eventually(|| wal_len(&path) == 0));
+            drop(checkpointer);
+            assert_eq!(*errors.lock().unwrap(), []);
+        }
+
+        #[test]
+        fn a_file_that_cannot_be_checkpointed_is_reported() {
+            let data = TempDir::new().unwrap();
+            let path = log_path(data.path(), TOPIC);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"not a database at all, not even close").unwrap();
+
+            let (checkpointer, errors) = start(&SqliteLogs::new(data.path()), 0);
+            assert!(eventually(|| !errors.lock().unwrap().is_empty()));
+            drop(checkpointer);
+            assert_eq!(errors.lock().unwrap()[0].0, path);
+        }
     }
 }
