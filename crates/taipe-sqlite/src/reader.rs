@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
+    Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 use crate::read::LogDb;
@@ -25,6 +25,10 @@ impl SqliteReader {
         Ok(Self {
             db: LogDb::new(schema::LOG.open_read_only(path.as_ref())?)?,
         })
+    }
+
+    pub fn topic(&self) -> TopicId {
+        self.db.topic()
     }
 }
 

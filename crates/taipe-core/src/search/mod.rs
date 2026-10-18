@@ -5,6 +5,7 @@ mod grep;
 mod matcher;
 mod plan;
 mod rank;
+mod readers;
 mod snippet;
 
 use std::ops::Range;
@@ -12,6 +13,7 @@ use std::ops::Range;
 #[cfg(any(test, feature = "conformance"))]
 pub use fold::fold;
 pub use grep::GrepSearch;
+pub use readers::{MemoryReaders, Reader, Readers};
 
 use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
 use crate::log::{Digest, Lsn, StorageError};

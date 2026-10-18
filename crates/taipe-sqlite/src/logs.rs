@@ -10,6 +10,7 @@ use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
 use crate::{Checkpointer, SqliteLog};
 
 const LOG_FILE: &str = "log.db";
+const INDEX_FILE: &str = "index.db";
 
 /// Every topic's log under a data directory, at
 /// `topics/<topic id in hex>/log.db`.
@@ -90,11 +91,20 @@ impl Logs for SqliteLogs {
 
 /// Returns where the log of `topic` lives under `data`.
 pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
+    topic_dir(data, topic).join(LOG_FILE)
+}
+
+/// Returns where the index of `topic` lives under `data`.
+pub fn index_path(data: &Path, topic: TopicId) -> PathBuf {
+    topic_dir(data, topic).join(INDEX_FILE)
+}
+
+fn topic_dir(data: &Path, topic: TopicId) -> PathBuf {
     let hex = topic.0.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex
     });
-    data.join("topics").join(hex).join(LOG_FILE)
+    data.join("topics").join(hex)
 }
 
 #[cfg(test)]

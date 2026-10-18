@@ -7,9 +7,10 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, SessionId, Timestamp,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexWrite, KeyRef, Kind, Parser,
+    SessionId, Timestamp,
 };
-use crate::log::{Digest, IdentityId, Lsn, StreamId};
+use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 #[macro_export]
 macro_rules! index_conformance {
@@ -493,4 +494,34 @@ pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
     reset(index);
     apply(index, 2, Vec::new());
     index.rewind(Lsn(3)).unwrap();
+}
+
+/// Parses each whole line as one [`Kind::Other`] doc of its text, without
+/// the newline.
+pub struct Lines;
+
+impl Parser for Lines {
+    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        let Kept::Whole(bytes) = &entry.kept else {
+            panic!("test lines are whole");
+        };
+        out.push(DocRef {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Line {
+                stream: &entry.stream,
+                digest: entry.digest,
+            },
+            ts: None,
+            session: None,
+            agent: None,
+            kind: Kind::Other,
+            tool: None,
+            call: None,
+            text: std::str::from_utf8(bytes).unwrap().trim_end(),
+            truncated: false,
+        });
+    }
 }
