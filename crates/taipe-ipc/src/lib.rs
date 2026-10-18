@@ -1,0 +1,70 @@
+//! Channels between the server's processes: request–response protocols over
+//! socketpairs, in postcard-encoded frames.
+
+mod client;
+pub mod frame;
+mod hello;
+mod serve;
+
+use std::io;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub use client::Client;
+pub use hello::{BuildId, Hello};
+pub use serve::serve;
+
+/// What a client sends and what the server answers on one kind of channel.
+///
+/// Neither message type may be recursive: postcard decodes without a depth
+/// limit, so nesting from a hostile peer would overflow the stack.
+pub trait Protocol: 'static {
+    /// Names the protocol in the hello, so that a channel joined to the wrong
+    /// peer fails on its first exchange.
+    const NAME: &'static str;
+    type Request: Serialize + DeserializeOwned;
+    type Response: Serialize + DeserializeOwned;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("frame of {len} bytes exceeds the limit of {max}")]
+    TooLarge { len: usize, max: usize },
+    #[error("stream ended inside a frame")]
+    Truncated,
+    #[error("peer is {received}, expected {expected}")]
+    Mismatch { expected: Hello, received: Hello },
+    #[error("malformed message: {0}")]
+    Decode(CodecError),
+    #[error("cannot encode message: {0}")]
+    Encode(CodecError),
+    #[error("response {received} does not answer the oldest pending request {expected:?}")]
+    UnexpectedResponse {
+        expected: Option<u64>,
+        received: u64,
+    },
+    #[error("channel closed")]
+    Closed,
+}
+
+/// Why a message could not be encoded or decoded, for logs only.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct CodecError(Codec);
+
+#[derive(Debug, thiserror::Error)]
+enum Codec {
+    #[error(transparent)]
+    Postcard(postcard::Error),
+    #[error("{0} bytes of trailing data after the message")]
+    TrailingBytes(usize),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope<T> {
+    id: u64,
+    body: T,
+}

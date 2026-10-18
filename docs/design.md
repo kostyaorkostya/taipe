@@ -704,7 +704,19 @@ ingest server's redaction rules did not recognise when it arrived.
   length-prefixed over `SOCK_STREAM`; a seqpacket record could not exceed
   the socket's send buffer, and a line can. Every process runs from one
   build, so these messages follow no evolution rules: each channel opens
-  with both ends' build ids, and a mismatch is a hard error.
+  with a hello from each end, its build id and the protocol's name, and a
+  mismatch is a hard error, so descriptors handed to the wrong process fail
+  on the first exchange.
+- Every channel but the starter's control channels is one shape: a client
+  sends requests, each with an id, and a server answers them one at a time
+  in the order they arrive. One implementation serves all of them,
+  parametrized by the protocol's request and response types. A client
+  queues a request when it is called, not when its reply is awaited, so
+  calls reach the server in their order; the server is blocking and
+  single-threaded, the client runs on compio.
+- postcard decodes without a depth limit, so internal message types are
+  never recursive: nesting from a compromised front would overflow a
+  worker's stack.
 
 ## Processes
 

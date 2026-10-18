@@ -1,0 +1,60 @@
+use std::fmt;
+
+use crate::Error;
+use crate::frame::write_frame;
+
+/// Identifies the build a process runs, so that processes of different
+/// builds refuse to talk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BuildId(pub [u8; 32]);
+
+/// The first frame each end of a channel sends.
+///
+/// Encoded by hand rather than with postcard, so that two builds always
+/// understand each other's hello and fail with [`Error::Mismatch`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hello {
+    pub build: BuildId,
+    pub protocol: String,
+}
+
+impl Hello {
+    pub(crate) fn write(&self, out: &mut Vec<u8>, max: usize) -> Result<(), Error> {
+        write_frame(out, max, |out| {
+            out.extend_from_slice(&self.build.0);
+            out.extend_from_slice(self.protocol.as_bytes());
+            Ok(())
+        })
+    }
+
+    pub(crate) fn check(&self, payload: &[u8]) -> Result<(), Error> {
+        let received = match payload.split_first_chunk::<32>() {
+            Some((build, protocol)) => Hello {
+                build: BuildId(*build),
+                protocol: String::from_utf8_lossy(protocol).into_owned(),
+            },
+            None => Hello {
+                build: BuildId([0; 32]),
+                protocol: String::from_utf8_lossy(payload).into_owned(),
+            },
+        };
+        if received == *self {
+            Ok(())
+        } else {
+            Err(Error::Mismatch {
+                expected: self.clone(),
+                received,
+            })
+        }
+    }
+}
+
+impl fmt::Display for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "protocol `{}` of build ", self.protocol)?;
+        self.build
+            .0
+            .iter()
+            .try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
