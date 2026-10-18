@@ -993,9 +993,11 @@ which Supervision handles.
   the last, and reads the last topic chain inside the append's transaction
   rather than caching it, so a rolled-back append leaves nothing ahead of
   the database.
-- A topic's log is created once, holding the id the topic was given, and
-  only opened afterwards. The ingest worker never creates one, so a
-  request naming a topic without a log cannot make it create a file.
+- A topic's log is created once, holding the id the topic was given, at
+  `topics/<topic id in hex>/log.db` under the data directory, and only
+  opened afterwards. The ingest worker never creates one, so a request
+  naming a topic without a log cannot make it create a file; it refuses
+  a log that holds another topic's id.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, one per entry, docs (one
   per content block, with its key, kind, tool, call, session, agent,

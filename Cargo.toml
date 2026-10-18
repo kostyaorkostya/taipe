@@ -34,6 +34,7 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 taipe-core = { path = "crates/taipe-core" }
 taipe-ipc = { path = "crates/taipe-ipc" }
 taipe-parsers = { path = "crates/taipe-parsers" }
+taipe-redact = { path = "crates/taipe-redact" }
 taipe-sqlite = { path = "crates/taipe-sqlite" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
