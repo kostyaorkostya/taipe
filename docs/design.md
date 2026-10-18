@@ -582,6 +582,15 @@ The query CLI's commands are all built from `search` and the log:
 | `session X` | `search` with no terms, sessions `[X]`, oldest first |
 | `sessions` | `search` with no terms, collapsed by session, newest first |
 
+- The query worker answers two requests: `search`, and `show`, which reads
+  the entry a hit names and up to 50 entries of its stream's generation on
+  either side. `show` refuses a reference whose LSN the log no longer
+  holds with that topic chain, as stale; the context is read after it, so
+  a rollback in between can change the context but not the entry.
+- A topic whose index does not exist yet, before the indexer first reaches
+  it, refuses `search` as not indexed rather than answering with no hits;
+  `show` reads only the log and works regardless.
+
 The reference implementation, `GrepSearch`, has no index: it scans the docs
 up to the page's index position and applies the same rules with `str::contains`, after
 folding case the way the trigram tokenizer does. For generated logs and
@@ -760,7 +769,8 @@ ingest server's redaction rules did not recognise when it arrived.
   connection; a worker runs blocking SQLite and handles requests one at a
   time, in the order they arrive, for every topic. The ingest worker
   reaches each topic's log through `Logs`, which opens a topic's existing
-  log and never creates one. Under `synchronous=NORMAL` an append
+  log and never creates one; the query worker reaches each topic's log and
+  index through `Readers`, read-only. Under `synchronous=NORMAL` an append
   costs CPU rather than an fsync, and a search is bounded by its caps, so
   one thread serves both until measured otherwise; more workers would each
   get a channel of their own.

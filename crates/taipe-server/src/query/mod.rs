@@ -1,0 +1,116 @@
+//! Query: the query front passes query CLIs' requests to the query worker,
+//! which reads every topic's log and index.
+
+mod worker;
+
+use serde::{Deserialize, Serialize};
+use taipe_core::log::{Entry, Lsn, TopicId};
+use taipe_core::search::{self, EntryRef, Page};
+use taipe_ipc::{Method, Protocol, Reply, Sent};
+
+pub use worker::{Config, Worker, run};
+
+/// Most entries of context a [`Show`] can ask for on either side.
+pub const MAX_CONTEXT: u64 = 50;
+
+/// The channel between the query front and the query worker.
+pub struct Queries;
+
+impl Protocol for Queries {
+    const NAME: &'static str = "query";
+    type Request = Request;
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Request {
+    Search(Box<Search>),
+    Show(Show),
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Search {
+    pub topic: TopicId,
+    pub query: search::Query,
+}
+
+/// Asks for an entry a hit named, with up to `before` and `after` entries of
+/// its stream's generation around it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Show {
+    pub topic: TopicId,
+    pub entry: EntryRef,
+    pub before: u64,
+    pub after: u64,
+}
+
+impl From<Search> for Request {
+    fn from(search: Search) -> Self {
+        Self::Search(Box::new(search))
+    }
+}
+
+impl From<Show> for Request {
+    fn from(show: Show) -> Self {
+        Self::Show(show)
+    }
+}
+
+impl Method<Queries> for Search {
+    type Response = Result<Page, SearchError>;
+}
+
+impl Method<Queries> for Show {
+    type Response = Result<Vec<Entry>, ShowError>;
+}
+
+/// What answers the query protocol's methods.
+pub trait Service {
+    fn search(&mut self, request: Search) -> Result<Page, SearchError>;
+    fn show(&mut self, request: Show) -> Result<Vec<Entry>, ShowError>;
+}
+
+/// Answers `request` with the `service` method it names.
+///
+/// # Errors
+///
+/// Returns what [`Reply::answer`] returns.
+pub fn dispatch<'a>(
+    service: &mut impl Service,
+    request: Request,
+    reply: Reply<'a, Queries>,
+) -> Result<Sent<'a>, taipe_ipc::Error> {
+    match request {
+        Request::Search(request) => reply.answer(*request, |request| service.search(request)),
+        Request::Show(request) => reply.answer(request, |request| service.show(request)),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum ReadError {
+    #[error("the topic has no log")]
+    UnknownTopic,
+    #[error("storage failed: {0}")]
+    Storage(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum SearchError {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error("the topic is not indexed yet")]
+    NotIndexed,
+    #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
+    StaleCursor(Lsn),
+    #[error("invalid query: {0}")]
+    Invalid(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum ShowError {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error("the log no longer holds the entry the reference saw")]
+    Stale,
+    #[error("invalid request: {0}")]
+    Invalid(String),
+}

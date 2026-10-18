@@ -19,6 +19,7 @@ thiserror.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 compio = { workspace = true, features = ["time"] }
+taipe-core = { workspace = true, features = ["serde", "conformance"] }
 tempfile.workspace = true
 toml.workspace = true
 
