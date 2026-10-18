@@ -16,7 +16,6 @@ zstd.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
-taipe-parsers.workspace = true
 tempfile.workspace = true
 
 [lints]
