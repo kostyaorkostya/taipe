@@ -173,10 +173,24 @@ fn drive<P: Protocol>(
         let writing = pin!(write_requests(&shared, writer));
         match select(reading, writing).await {
             Either::Left((read, _)) => read,
-            Either::Right((Ok(()), reading)) => reading.await,
+            Either::Right((Ok(()), reading)) => {
+                if shared.pending.borrow().is_empty() {
+                    Ok(())
+                } else {
+                    reading.await
+                }
+            }
+            Either::Right((Err(error), reading)) if server_went_away(&error) => reading.await,
             Either::Right((Err(error), _)) => Err(error),
         }
     }
+}
+
+fn server_went_away(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
+    ))
 }
 
 struct CloseOnDrop<P: Protocol>(Rc<Shared<P>>);
@@ -208,6 +222,9 @@ async fn read_responses<P: Protocol>(
                     });
                 }
             }
+        }
+        if shared.hung_up.get() && shared.pending.borrow().is_empty() {
+            return Ok(());
         }
         chunk.clear();
         let BufResult(read, back) = reader.read(chunk).await;

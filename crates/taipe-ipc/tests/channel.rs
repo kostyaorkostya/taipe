@@ -195,6 +195,67 @@ async fn a_server_that_exits_with_requests_unread_fails_every_call() {
 }
 
 #[compio::test]
+async fn responses_that_arrived_survive_a_failed_write() {
+    let (stream, server) = start::<Echo>(BUILD, 2 << 20, |_| vec![7; 1 << 20]);
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, 16 << 20)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let first = client.call(&Request(vec![1]));
+    let second = client.call(&Request(vec![0; 8 << 20]));
+    assert_eq!(first.await.unwrap(), vec![7; 1 << 20]);
+    assert!(matches!(second.await, Err(Error::Closed)));
+    assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+    assert!(matches!(
+        server.join().unwrap(),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[compio::test]
+async fn hanging_up_while_requests_are_written_answers_them_all() {
+    let (stream, server) = start::<Echo>(BUILD, 2 << 20, echo);
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, 2 << 20)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let calls: Vec<_> = (0..64_u8)
+        .map(|n| client.call(&Request(vec![n; 1 << 16])))
+        .collect();
+    drop(client);
+    for (n, call) in (0..64_u8).zip(calls) {
+        assert_eq!(call.await.unwrap(), vec![n; 1 << 16]);
+    }
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[compio::test]
+async fn hanging_up_ends_the_driver_while_the_server_end_stays_open() {
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    let held = theirs.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut theirs = theirs;
+        serve::<Echo>(&mut theirs, BUILD, MAX, echo)
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    assert_eq!(client.call(&Request(vec![1])).await.unwrap(), vec![1]);
+    drop(client);
+    compio::time::timeout(Duration::from_secs(10), driver)
+        .await
+        .expect("driver waits for the server's end to close")
+        .unwrap()
+        .unwrap();
+    server.join().unwrap().unwrap();
+    drop(held);
+}
+
+#[compio::test]
 async fn a_failed_read_ends_the_driver_while_a_write_is_blocked() {
     let (stream, server) = start::<Echo>(BUILD, 8 << 20, |_| vec![0; 4 << 20]);
     let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
