@@ -3,11 +3,13 @@ pub mod conformance;
 mod indexer;
 mod memory;
 mod trigram;
+mod watch;
 
 use std::collections::HashMap;
 
 pub use bumpalo::Bump;
 pub use indexer::{IndexError, Indexer, Recovery, Step};
+pub use watch::{Heartbeat, Skips, Watch};
 pub use memory::MemoryIndex;
 pub use trigram::{NulInTerm, match_expression, trigrams};
 

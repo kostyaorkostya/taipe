@@ -80,7 +80,7 @@ mod tests {
     use std::fs;
 
     use taipe_core::index::conformance::Lines;
-    use taipe_core::index::{Header, IndexWrite, Indexer, Parsers, Step};
+    use taipe_core::index::{Header, IndexWrite, Indexer, Parsers, Step, Watch};
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Lsn, ReadLimit, TopicId};
     use taipe_core::search::{Query, Readers};
@@ -114,7 +114,7 @@ mod tests {
             Err(_) => create_index(data.path(), TOPIC).unwrap(),
         };
         indexer.recover(&log, &mut index).unwrap();
-        while let Step::Indexed(_) = indexer.step(&log, &mut index).unwrap() {}
+        while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     }
 
     fn files(data: &TempDir) -> usize {

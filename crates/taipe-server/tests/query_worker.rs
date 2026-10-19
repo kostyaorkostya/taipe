@@ -3,7 +3,7 @@ use std::thread;
 
 use compio::net::UnixStream;
 use taipe_core::index::conformance::Lines;
-use taipe_core::index::{IndexWrite, Indexer, MemoryIndex, Parsers, Step};
+use taipe_core::index::{IndexWrite, Indexer, MemoryIndex, Parsers, Step, Watch};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{Digest, Entry, Harness, Kept, LogRead, Lsn, MemoryLog, ReadLimit, TopicId};
 use taipe_core::search::{EntryRef, MemoryReaders, Query};
@@ -32,7 +32,7 @@ fn index_into(log: &dyn LogRead, index: &mut dyn IndexWrite) {
         ReadLimit::entries(16),
     );
     indexer.recover(log, index).unwrap();
-    while let Step::Indexed(_) = indexer.step(log, index).unwrap() {}
+    while let Step::Indexed(_) = indexer.step(log, index, Watch::NONE).unwrap() {}
 }
 
 fn readers(streams: &[(&str, &[&str])], indexed: bool) -> MemoryReaders {

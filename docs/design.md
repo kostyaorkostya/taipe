@@ -406,6 +406,15 @@ pub struct DocRef<'b> {         // a Doc borrowing its strings
 pub trait Heartbeat {
     fn beat(&self, parsing: Option<Lsn>);
 }
+
+pub struct Skips(BTreeSet<Lsn>);             // entries not to parse
+
+pub struct Watch<'a> { pub heartbeat: &'a dyn Heartbeat, pub skips: &'a Skips }
+
+impl Indexer {
+    pub fn step(&self, log: &dyn LogRead, index: &mut dyn IndexWrite, watch: Watch<'_>)
+        -> Result<Step, IndexError>;
+}
 ```
 
 - Parsers read untrusted bytes, so an entry can crash the indexer: a panic,
@@ -431,19 +440,23 @@ pub trait Heartbeat {
 - An entry that fails twice is skipped: the watchdog restarts the child
   with the entry's topic and LSN in its skip set, passed in the same shared
   page, and the indexer applies, in that entry's place, one `Other` doc
-  keyed by the entry's line, whose text says the entry was skipped and
-  why. The
-  doc is stored with its batch, so the skip outlives restarts of both
+  keyed by the entry's line, whose text says the entry was skipped after
+  it crashed the indexer. The doc is stored with its batch, so the skip outlives restarts of both
   processes without state of its own; a watchdog that dies before the
   batch is applied costs one more failure to find the entry again.
-- `catch_unwind` around each parse turns a panic into the same skipped doc
-  without a restart. It cannot catch a stack overflow or an abort, which is
-  what the watchdog is for; the indexer is built to unwind on panic.
+- Every process aborts on a panic (`panic = "abort"`), the indexer
+  included, so a parser's panic is a crash like a stack overflow or an
+  out-of-memory kill, with one path to handle all of them: the watchdog's.
+  Nothing unwinds through a half-applied batch, and the crash leaves a core
+  dump where the parser failed. The price is that an entry that panics a
+  parser costs two restarts before it is skipped, and indexing stops for
+  every topic meanwhile; parsers are written not to panic, see Untrusted
+  input.
 - The indexer runs in its own cgroup with a memory limit, so a runaway
   parse is killed rather than starving the other processes on the host,
   and the watchdog sees it as a failure. The `oom_kill` count in the
-  cgroup's `memory.events` tells such a kill from a crash, so the skipped
-  doc can say which it was.
+  cgroup's `memory.events` tells such a kill from a crash, so the
+  watchdog can report which it was.
 
 ### Search
 

@@ -1,4 +1,5 @@
-use super::{Batch, Bump, Checkpoint, Header, IndexWrite, Parsers};
+use super::watch::skipped;
+use super::{Batch, Bump, Checkpoint, Header, IndexWrite, Parsers, Watch};
 use crate::log::{LogRead, Lsn, ReadLimit, StorageError};
 
 /// Folds a topic's log into an index, one batch of entries per [`step`],
@@ -100,7 +101,10 @@ impl Indexer {
     }
 
     /// Parses and applies the entries after the index's position, as many
-    /// as the batch's [`ReadLimit`] admits. Relinks the topic chain over them on the way, so the
+    /// as the batch's [`ReadLimit`] admits. Beats `watch`'s heartbeat with
+    /// each entry's LSN before parsing it and with `None` once the batch is
+    /// applied, and puts the skipped doc in place of each entry `watch`
+    /// skips. Relinks the topic chain over them on the way, so the
     /// index only ever holds what extends the chain it already covers.
     ///
     /// # Errors
@@ -108,7 +112,12 @@ impl Indexer {
     /// Returns [`IndexError::Diverged`] if the log no longer extends the
     /// index's position, and [`IndexError::Storage`] if the log or the index
     /// fails. Nothing is applied in either case.
-    pub fn step(&self, log: &dyn LogRead, index: &mut dyn IndexWrite) -> Result<Step, IndexError> {
+    pub fn step(
+        &self,
+        log: &dyn LogRead,
+        index: &mut dyn IndexWrite,
+        watch: Watch<'_>,
+    ) -> Result<Step, IndexError> {
         let position = index.position()?;
         let entries = log.read(position.lsn.next(), self.batch)?;
         let arena = Bump::new();
@@ -125,12 +134,19 @@ impl Indexer {
                 topic_chain,
             };
             chains.push(topic_chain);
-            self.parsers.parse(entry, &arena, &mut docs);
+            if watch.skips.contains(entry.lsn) {
+                docs.push(skipped(entry));
+            } else {
+                watch.heartbeat.beat(Some(entry.lsn));
+                self.parsers.parse(entry, &arena, &mut docs);
+            }
         }
         if chains.is_empty() {
+            watch.heartbeat.beat(None);
             return Ok(Step::CaughtUp(position.lsn));
         }
         index.apply(Batch { docs, chains })?;
+        watch.heartbeat.beat(None);
         Ok(Step::Indexed(upto.lsn))
     }
 }
@@ -143,7 +159,7 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 mod tests {
 
     use super::*;
-    use crate::index::{Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MemoryIndex, Parser};
+    use crate::index::{Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MemoryIndex, Parser, Skips};
     use crate::log::conformance::{push, stream};
     use crate::log::{Entry, Harness, MemoryLog, TopicId};
 
@@ -211,7 +227,7 @@ mod tests {
 
     fn run(indexer: &Indexer, log: &dyn LogRead, index: &mut MemoryIndex) -> Lsn {
         loop {
-            if let Step::CaughtUp(lsn) = indexer.step(log, index).unwrap() {
+            if let Step::CaughtUp(lsn) = indexer.step(log, index, Watch::NONE).unwrap() {
                 return lsn;
             }
         }
@@ -248,19 +264,19 @@ mod tests {
         indexer.recover(&log, &mut index).unwrap();
 
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(2))
         );
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(4))
         );
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(5))
         );
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::CaughtUp(Lsn(5))
         );
         assert_eq!(texts(&index), ["one", "two", "three", "four", "five"]);
@@ -285,15 +301,15 @@ mod tests {
         indexer.recover(&log, &mut index).unwrap();
 
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(2))
         );
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(4))
         );
         assert_eq!(
-            indexer.step(&log, &mut index).unwrap(),
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
             Step::Indexed(Lsn(5))
         );
     }
@@ -453,9 +469,77 @@ mod tests {
         let diverged = log_of(&[LINES[0], LINES[2], LINES[3]]);
 
         assert!(matches!(
-            indexer.step(&diverged, &mut index),
+            indexer.step(&diverged, &mut index, Watch::NONE),
             Err(IndexError::Diverged(Lsn(3)))
         ));
         assert_eq!(index.position().unwrap().lsn, Lsn(2));
+    }
+
+    #[derive(Default)]
+    struct Beats(std::cell::RefCell<Vec<Option<Lsn>>>);
+
+    impl crate::index::Heartbeat for Beats {
+        fn beat(&self, parsing: Option<Lsn>) {
+            self.0.borrow_mut().push(parsing);
+        }
+    }
+
+    #[test]
+    fn beats_before_each_entry_and_after_each_batch() {
+        let log = log_of(&LINES);
+        let indexer = indexer(1, 2);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+        let beats = Beats::default();
+        let watch = Watch {
+            heartbeat: &beats,
+            skips: &Skips::NONE,
+        };
+
+        while let Step::Indexed(_) = indexer.step(&log, &mut index, watch).unwrap() {}
+        assert_eq!(
+            beats.0.into_inner(),
+            [
+                Some(Lsn(1)),
+                Some(Lsn(2)),
+                None,
+                Some(Lsn(3)),
+                Some(Lsn(4)),
+                None,
+                Some(Lsn(5)),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_skipped_entry_is_not_parsed_and_says_why() {
+        let mut lines = LINES;
+        lines[2] = "a line that panics the parser";
+        let log = log_of(&lines);
+        let indexer = indexer(1, 16);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+        let mut skips = Skips::default();
+        skips.insert(Lsn(3));
+        let beats = Beats::default();
+        let watch = Watch {
+            heartbeat: &beats,
+            skips: &skips,
+        };
+
+        assert_eq!(
+            indexer.step(&log, &mut index, watch).unwrap(),
+            Step::Indexed(Lsn(5))
+        );
+        let skipped = &docs(&index)[2];
+        assert_eq!(skipped.id, DocId { lsn: Lsn(3), n: 0 });
+        assert_eq!(skipped.kind, Kind::Other);
+        assert_eq!(
+            skipped.text,
+            "taipe skipped this entry after it crashed the indexer"
+        );
+        assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
     }
 }

@@ -591,7 +591,7 @@ mod tests {
 
     use taipe_core::index::{
         Bump, DocId, DocRef, IndexRead, IndexWrite, Indexer, KeyRef, Kind, Parser, Parsers,
-        Recovery, Step, match_expression, trigrams,
+        Recovery, Step, Watch, match_expression, trigrams,
     };
     use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit, TopicId};
     use tempfile::TempDir;
@@ -881,7 +881,7 @@ mod tests {
             let reader = SqliteReader::open(&log_path).unwrap();
             let mut index = SqliteIndex::open(&index_path).unwrap();
             indexer.recover(&reader, &mut index).unwrap();
-            while let Step::Indexed(_) = indexer.step(&reader, &mut index).unwrap() {}
+            while let Step::Indexed(_) = indexer.step(&reader, &mut index, Watch::NONE).unwrap() {}
             index
                 .scan(None, Lsn::MAX, usize::MAX)
                 .unwrap()
