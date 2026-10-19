@@ -376,10 +376,17 @@ fn a_hello_shorter_than_a_build_id_is_refused() {
     ours.write_all(&out).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
 
-    assert!(matches!(
-        server.join().unwrap(),
-        Err(Error::Mismatch { .. })
-    ));
+    let refused = server.join().unwrap();
+    assert!(
+        matches!(&refused, Err(Error::Mismatch { received: None, .. })),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .starts_with("peer is a malformed hello"),
+    );
 }
 
 fn hello_frame() -> Vec<u8> {

@@ -49,6 +49,9 @@ impl<P: Protocol> Client<P> {
     /// it writes, so halves that share a lock, such as compio's `Split`,
     /// deadlock.
     ///
+    /// Waits for the server's hello without a deadline: a caller that cannot
+    /// trust the server to answer puts `connect` under a timeout of its own.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Mismatch`] if the server's hello differs from ours,

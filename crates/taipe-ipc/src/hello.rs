@@ -31,16 +31,14 @@ impl Hello {
         if payload.strip_prefix(&self.build.0[..]) == Some(self.protocol.as_bytes()) {
             return Ok(());
         }
-        let received = match payload.split_first_chunk::<32>() {
-            Some((build, protocol)) => Hello {
-                build: BuildId(*build),
-                protocol: String::from_utf8_lossy(protocol).into_owned(),
-            },
-            None => Hello {
-                build: BuildId([0; 32]),
-                protocol: String::from_utf8_lossy(payload).into_owned(),
-            },
-        };
+        let received = payload
+            .split_first_chunk::<32>()
+            .and_then(|(build, protocol)| {
+                Some(Hello {
+                    build: BuildId(*build),
+                    protocol: std::str::from_utf8(protocol).ok()?.to_owned(),
+                })
+            });
         Err(Error::Mismatch {
             expected: self.clone(),
             received,

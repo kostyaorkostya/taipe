@@ -46,8 +46,16 @@ pub enum Error {
     TooLarge { len: usize, max: usize },
     #[error("stream ended inside a frame")]
     Truncated,
-    #[error("peer is {received}, expected {expected}")]
-    Mismatch { expected: Hello, received: Hello },
+    /// `received` is `None` if the peer's hello was malformed: shorter than
+    /// a build id, or naming its protocol in bytes that are not UTF-8.
+    #[error(
+        "peer is {}, expected {expected}",
+        received.as_ref().map_or_else(|| "a malformed hello".to_owned(), ToString::to_string)
+    )]
+    Mismatch {
+        expected: Hello,
+        received: Option<Hello>,
+    },
     #[error("malformed message: {0}")]
     Decode(CodecError),
     #[error("cannot encode message: {0}")]

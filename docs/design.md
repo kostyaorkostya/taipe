@@ -760,9 +760,11 @@ ingest server's redaction rules did not recognise when it arrived.
   apart from the channel's. A client queues a request when it is called,
   not when its reply is awaited, so calls reach the server in their order;
   the server is blocking and single-threaded, the client runs on compio.
-- postcard decodes without a depth limit, so internal message types are
-  never recursive: nesting from a compromised front would overflow a
-  worker's stack.
+- postcard decodes without a depth limit, and trusts the length of a
+  sequence whose elements take no bytes, so internal message types are
+  never recursive and never hold a sequence of zero-sized values: nesting
+  from a compromised front would overflow a worker's stack, and a huge
+  length would keep it decoding nothing.
 
 ## Processes
 
