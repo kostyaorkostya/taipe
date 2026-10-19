@@ -1,0 +1,191 @@
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use taipe_core::index::{Indexes, Indexing};
+use taipe_core::log::{StorageError, TopicId};
+
+use crate::layout::{self, INDEX_FILE};
+use crate::{Checkpointer, SqliteIndex, SqliteReader, create_index, index_path, log_path};
+
+/// Every topic's log, read-only, and index, read-write, under a data
+/// directory, as the indexer reaches them. Opens a topic's log and index the
+/// first time it is asked for and keeps them open; creates the index if the
+/// topic has none.
+pub struct SqliteIndexes {
+    data: PathBuf,
+    topics: BTreeMap<TopicId, Opened>,
+}
+
+struct Opened {
+    log: SqliteReader,
+    index: SqliteIndex,
+    data_version: Option<u64>,
+}
+
+impl SqliteIndexes {
+    pub fn new(data: impl Into<PathBuf>) -> Self {
+        Self {
+            data: data.into(),
+            topics: BTreeMap::new(),
+        }
+    }
+
+    /// Starts checkpointing every topic's index, see [`Checkpointer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of spawning its thread.
+    pub fn checkpointer(
+        &self,
+        every: Duration,
+        wal_limit: u64,
+        on_error: impl FnMut(&Path, StorageError) + Send + 'static,
+    ) -> std::io::Result<Checkpointer> {
+        Checkpointer::spawn(
+            layout::indexes(&self.data),
+            INDEX_FILE,
+            every,
+            wal_limit,
+            on_error,
+        )
+    }
+}
+
+impl Indexes for SqliteIndexes {
+    fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        let dirs = match fs::read_dir(layout::logs(&self.data)) {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StorageError::new(error)),
+        };
+        let mut topics = Vec::new();
+        for dir in dirs {
+            let dir = dir.map_err(StorageError::new)?;
+            if let Some(topic) = layout::topic_of(&dir.file_name())
+                && log_path(&self.data, topic).is_file()
+            {
+                topics.push(topic);
+            }
+        }
+        topics.sort_unstable();
+        Ok(topics)
+    }
+
+    fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {
+        let opened = match self.topics.entry(topic) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let path = log_path(&self.data, topic);
+                let log = SqliteReader::open(&path)?;
+                if log.topic() != topic {
+                    return Err(StorageError::new(format!(
+                        "{} holds the log of another topic",
+                        path.display()
+                    )));
+                }
+                let index_path = index_path(&self.data, topic);
+                let index = if index_path.is_file() {
+                    SqliteIndex::open(&index_path)?
+                } else {
+                    create_index(&self.data, topic)?
+                };
+                entry.insert(Opened {
+                    log,
+                    index,
+                    data_version: None,
+                })
+            }
+        };
+        Ok(Indexing {
+            log: &opened.log,
+            index: &mut opened.index,
+        })
+    }
+
+    fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError> {
+        let Some(opened) = self.topics.get_mut(&topic) else {
+            return Ok(true);
+        };
+        let version = opened.log.data_version()?;
+        Ok(opened.data_version.replace(version) != Some(version))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use taipe_core::index::Indexes;
+    use taipe_core::log::TopicId;
+    use taipe_core::log::conformance::{push, stream};
+    use tempfile::TempDir;
+
+    use super::SqliteIndexes;
+    use crate::{SqliteLog, SqliteLogs, index_path, log_path};
+
+    const TOPIC: TopicId = TopicId([1; 16]);
+    const OTHER: TopicId = TopicId([2; 16]);
+
+    #[test]
+    fn topics_are_the_logs_there_are() {
+        let data = TempDir::new().unwrap();
+        assert_eq!(SqliteIndexes::new(data.path()).topics().unwrap(), []);
+
+        let mut logs = SqliteLogs::new(data.path());
+        logs.create(OTHER).unwrap();
+        logs.create(TOPIC).unwrap();
+        let root = data.path().join("logs");
+        fs::create_dir(root.join(".03030303030303030303030303030303")).unwrap();
+        fs::create_dir(root.join("not-a-topic")).unwrap();
+        fs::create_dir(root.join("04040404040404040404040404040404")).unwrap();
+
+        assert_eq!(
+            SqliteIndexes::new(data.path()).topics().unwrap(),
+            [TOPIC, OTHER]
+        );
+    }
+
+    #[test]
+    fn opening_a_topic_creates_its_index_once() {
+        let data = TempDir::new().unwrap();
+        SqliteLogs::new(data.path()).create(TOPIC).unwrap();
+        assert!(!index_path(data.path(), TOPIC).exists());
+
+        let mut topics = SqliteIndexes::new(data.path());
+        assert_eq!(topics.open(TOPIC).unwrap().index.header().unwrap(), None);
+        assert!(index_path(data.path(), TOPIC).is_file());
+        drop(topics);
+        assert!(SqliteIndexes::new(data.path()).open(TOPIC).is_ok());
+    }
+
+    #[test]
+    fn a_log_grows_when_its_writer_commits() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        let log = logs.create(TOPIC).unwrap();
+        let mut topics = SqliteIndexes::new(data.path());
+
+        assert!(topics.grown(TOPIC).unwrap());
+        topics.open(TOPIC).unwrap();
+        assert!(topics.grown(TOPIC).unwrap());
+        assert!(!topics.grown(TOPIC).unwrap());
+        push(log, &stream(1, "a"), "lines", &["one\n"]);
+        assert!(topics.grown(TOPIC).unwrap());
+        assert!(!topics.grown(TOPIC).unwrap());
+    }
+
+    #[test]
+    fn a_log_holding_another_topic_is_refused() {
+        let data = TempDir::new().unwrap();
+        let path = log_path(data.path(), TOPIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(SqliteLog::create(&path, OTHER).unwrap());
+
+        let refused = SqliteIndexes::new(data.path()).open(TOPIC).err().unwrap();
+        assert!(refused.to_string().contains("another topic"), "{refused}");
+    }
+}

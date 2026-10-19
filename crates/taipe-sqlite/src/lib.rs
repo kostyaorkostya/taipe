@@ -11,6 +11,7 @@ mod readers;
 mod schema;
 mod search;
 mod sql;
+mod indexes;
 mod wal;
 
 pub use checkpoint::{CheckpointMode, Checkpointer, WalCheckpoint};
@@ -20,3 +21,4 @@ pub use log::SqliteLog;
 pub use logs::SqliteLogs;
 pub use reader::SqliteReader;
 pub use readers::SqliteReaders;
+pub use indexes::SqliteIndexes;

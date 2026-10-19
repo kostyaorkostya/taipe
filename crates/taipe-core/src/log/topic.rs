@@ -6,7 +6,7 @@ const CONTEXT: &str = "taipe topic chain leaf v1";
 
 /// Identifies a topic for good: random, made when the topic is created, and
 /// kept through renames.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TopicId(pub [u8; 16]);
 

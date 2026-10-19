@@ -91,6 +91,23 @@ pub(crate) fn create_in_place(
     fs::rename(&staging, dir).map_err(StorageError::new)
 }
 
+/// Returns the topic a directory under `logs/` or `indexes/` is named for.
+pub(crate) fn topic_of(name: &std::ffi::OsStr) -> Option<TopicId> {
+    let name = name.to_str()?;
+    if name.len() != 32
+        || !name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut id = [0; 16];
+    for (byte, pair) in id.iter_mut().zip(name.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(TopicId(id))
+}
+
 fn hex(topic: TopicId) -> String {
     topic.0.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");

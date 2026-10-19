@@ -1742,6 +1742,7 @@ dependencies = [
  "serde",
  "taipe-core",
  "taipe-ipc",
+ "taipe-parsers",
  "taipe-redact",
  "taipe-sqlite",
  "tempfile",

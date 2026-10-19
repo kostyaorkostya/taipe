@@ -34,6 +34,22 @@ impl SqliteReader {
     pub fn topic(&self) -> TopicId {
         self.db.topic()
     }
+
+    /// Returns a number that changes whenever another connection commits to
+    /// the log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database cannot be read.
+    pub fn data_version(&self) -> Result<u64, StorageError> {
+        retry_recovery(|| -> Result<u64, StorageError> {
+            Ok(self
+                .db
+                .conn()
+                .pragma_query_value(None, "data_version", |row| row.get(0))
+                .map_err(crate::error::Error::from)?)
+        })
+    }
 }
 
 impl LogRead for SqliteReader {

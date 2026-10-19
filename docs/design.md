@@ -848,6 +848,14 @@ ingest server's redaction rules did not recognise when it arrived.
   notification from the ingest worker, over a channel the starter creates,
   could cut the latency later; polling stays as the fallback. It has no
   network and no async runtime.
+- It finds topics by listing `logs/`, again whenever no topic has work,
+  creates a topic's index the first time it opens the topic, and recovers
+  each index when it first opens the topic, after a failed step, and when a
+  step finds that the log no longer extends the index. When no topic has
+  work it beats `None` and waits a poll interval, 250 ms by default.
+- It reaches the logs and indexes through `Indexes`, as the workers reach
+  theirs through `Logs` and `Readers`, so the loop runs against in-memory
+  logs and indexes in tests.
 - The process that writes a database runs a checkpointer over it, so
   steady readers cannot make its WAL grow without bound: a thread with
   connections of its own, which on a timer checkpoints passively and

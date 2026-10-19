@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod indexer;
+mod indexes;
 mod memory;
 mod trigram;
 mod watch;
@@ -9,9 +10,10 @@ use std::collections::HashMap;
 
 pub use bumpalo::Bump;
 pub use indexer::{IndexError, Indexer, Recovery, Step};
-pub use watch::{Heartbeat, Skips, Watch};
+pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
 pub use trigram::{NulInTerm, match_expression, trigrams};
+pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};
 

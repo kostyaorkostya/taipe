@@ -12,6 +12,7 @@ mimalloc.workspace = true
 serde.workspace = true
 taipe-core = { workspace = true, features = ["serde"] }
 taipe-ipc.workspace = true
+taipe-parsers.workspace = true
 taipe-redact.workspace = true
 taipe-sqlite.workspace = true
 thiserror.workspace = true
