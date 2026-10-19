@@ -22,15 +22,22 @@ pub struct Config {
     /// Bytes of stored entries past which a batch ends.
     #[serde(default = "default_batch_bytes")]
     pub batch_bytes: u64,
-    /// Milliseconds to wait when no topic has work, before looking again.
-    #[serde(default = "default_poll_ms")]
-    pub poll_ms: u64,
+    /// Time to wait when no topic has work, before looking again, such as
+    /// `250ms`.
+    #[serde(
+        default = "default_poll",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub poll: Duration,
     /// Size in bytes past which an index's WAL is truncated.
     #[serde(default = "default_wal_limit")]
     pub wal_limit: u64,
-    /// Milliseconds between checkpoints of every index.
-    #[serde(default = "default_checkpoint_ms")]
-    pub checkpoint_ms: u64,
+    /// Time between checkpoints of every index, such as `1s`.
+    #[serde(
+        default = "default_checkpoint_every",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub checkpoint_every: Duration,
 }
 
 fn default_batch_entries() -> usize {
@@ -41,16 +48,16 @@ fn default_batch_bytes() -> u64 {
     8 << 20
 }
 
-fn default_poll_ms() -> u64 {
-    250
+fn default_poll() -> Duration {
+    Duration::from_millis(250)
 }
 
 fn default_wal_limit() -> u64 {
     64 << 20
 }
 
-fn default_checkpoint_ms() -> u64 {
-    1000
+fn default_checkpoint_every() -> Duration {
+    Duration::from_secs(1)
 }
 
 /// What the indexer tells its watchdog, and what the watchdog decided.
@@ -96,11 +103,10 @@ pub fn run(
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<()> {
     let mut topics = SqliteIndexes::new(&config.data);
-    let _checkpointer = topics.checkpointer(
-        Duration::from_millis(config.checkpoint_ms),
-        config.wal_limit,
-        |path, error| eprintln!("checkpoint of {} failed: {error}", path.display()),
-    )?;
+    let _checkpointer =
+        topics.checkpointer(config.checkpoint_every, config.wal_limit, |path, error| {
+            eprintln!("checkpoint of {} failed: {error}", path.display());
+        })?;
     let indexer = Indexer::new(
         taipe_parsers::parsers(),
         ReadLimit {
@@ -109,7 +115,6 @@ pub fn run(
         },
     );
     let mut scheduler = Scheduler::new(indexer);
-    let poll = Duration::from_millis(config.poll_ms);
     let report = |round: Round| {
         for (topic, error) in round.failed {
             eprintln!(
@@ -125,7 +130,7 @@ pub fn run(
         report(round);
         if idle {
             watchdog.beat(None);
-            thread::sleep(poll);
+            thread::sleep(config.poll);
             report(scheduler.discover(&mut topics));
         }
     }

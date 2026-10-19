@@ -242,7 +242,7 @@ fn the_config_reads_the_starting_rules_shape() {
     )
     .unwrap();
     assert_eq!(config.wal_limit, 64 << 20);
-    assert_eq!(config.checkpoint_ms, 1000);
+    assert_eq!(config.checkpoint_every, Duration::from_secs(1));
     assert_eq!(config.rules, rules());
 }
 
@@ -342,7 +342,7 @@ async fn run_stores_appends_in_sqlite_and_checkpoints_them() {
         data: data.path().to_owned(),
         rules: rules(),
         wal_limit: 0,
-        checkpoint_ms: 10,
+        checkpoint_every: Duration::from_millis(10),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || run(config, &mut theirs, BUILD, MAX_FRAME));

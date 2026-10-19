@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
@@ -254,9 +255,9 @@ fn run_indexes_claude_code_transcripts_until_stopped() {
         data: data.path().to_owned(),
         batch_entries: 16,
         batch_bytes: 1 << 20,
-        poll_ms: 1,
+        poll: Duration::from_millis(1),
         wal_limit: 64 << 20,
-        checkpoint_ms: 1000,
+        checkpoint_every: Duration::from_secs(1),
     };
     let checks = Cell::new(0);
     run(&config, &Unwatched, &|| {
@@ -273,4 +274,27 @@ fn run_indexes_claude_code_transcripts_until_stopped() {
         })
         .unwrap();
     assert_eq!(page.hits.len(), 1);
+}
+
+#[test]
+fn the_config_reads_times_with_their_units() {
+    let config: Config = toml::from_str(
+        r#"
+        data = "/var/lib/taipe"
+        poll = "250ms"
+        checkpoint_every = "PT2S"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll, Duration::from_millis(250));
+    assert_eq!(config.checkpoint_every, Duration::from_secs(2));
+
+    let defaults: Config = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
+    assert_eq!(defaults.poll, Duration::from_millis(250));
+    assert_eq!(defaults.checkpoint_every, Duration::from_secs(1));
+
+    for refused in [r#"poll = "-1s""#, "poll = 250"] {
+        let toml = format!("data = \"/var/lib/taipe\"\n{refused}");
+        assert!(toml::from_str::<Config>(&toml).is_err(), "{refused}");
+    }
 }

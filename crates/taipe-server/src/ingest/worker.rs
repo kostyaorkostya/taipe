@@ -20,17 +20,20 @@ pub struct Config {
     /// Size in bytes past which a log's WAL is truncated.
     #[serde(default = "default_wal_limit")]
     pub wal_limit: u64,
-    /// Milliseconds between checkpoints of every log.
-    #[serde(default = "default_checkpoint_ms")]
-    pub checkpoint_ms: u64,
+    /// Time between checkpoints of every log, such as `1s`.
+    #[serde(
+        default = "default_checkpoint_every",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub checkpoint_every: Duration,
 }
 
 fn default_wal_limit() -> u64 {
     64 << 20
 }
 
-fn default_checkpoint_ms() -> u64 {
-    1000
+fn default_checkpoint_every() -> Duration {
+    Duration::from_secs(1)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,11 +61,9 @@ pub fn run(
 ) -> Result<(), RunError> {
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
-        .checkpointer(
-            Duration::from_millis(config.checkpoint_ms),
-            config.wal_limit,
-            |path, error| eprintln!("checkpoint of {} failed: {error}", path.display()),
-        )
+        .checkpointer(config.checkpoint_every, config.wal_limit, |path, error| {
+            eprintln!("checkpoint of {} failed: {error}", path.display());
+        })
         .map_err(RunError::Checkpointer)?;
     Worker::new(&mut logs, config.rules)?.serve(stream, build, max_frame)?;
     Ok(())
