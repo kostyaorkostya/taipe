@@ -1,10 +1,7 @@
 use std::ffi::OsString;
-use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net;
-use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::net::UnixStream;
@@ -14,11 +11,7 @@ use taipe_core::log::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
-use taipe_server::ingest::{
-    Append, AppendError, Config, Head, Ingest, LogError, Service, Worker, run,
-};
-use taipe_sqlite::{SqliteLogs, SqliteReader, log_path};
-use tempfile::TempDir;
+use taipe_roles::ingest::{Append, AppendError, Config, Head, Ingest, LogError, Service, Worker};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -233,16 +226,12 @@ fn an_invalid_rule_is_refused_at_start() {
 fn the_config_reads_the_starting_rules_shape() {
     let config: Config = toml::from_str(
         r#"
-        data = "/var/lib/taipe"
-
         [[rules]]
         id = "test-token"
         regex = "TOKEN[A-Z]{8,32}"
         "#,
     )
     .unwrap();
-    assert_eq!(config.wal_limit, 64 << 20);
-    assert_eq!(config.checkpoint_every, Duration::from_secs(1));
     assert_eq!(config.rules, rules());
 }
 
@@ -326,56 +315,4 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
     let (logs, served) = server.join().unwrap();
     served.unwrap();
     assert_eq!(entries(&logs, TOPIC)[0].stream, stream);
-}
-
-fn wal_len(log: &Path) -> u64 {
-    let mut wal = log.as_os_str().to_owned();
-    wal.push("-wal");
-    fs::metadata(wal).map_or(0, |wal| wal.len())
-}
-
-#[compio::test]
-async fn run_stores_appends_in_sqlite_and_checkpoints_them() {
-    let data = TempDir::new().unwrap();
-    SqliteLogs::new(data.path()).create(TOPIC).unwrap();
-    let config = Config {
-        data: data.path().to_owned(),
-        rules: rules(),
-        wal_limit: 0,
-        checkpoint_every: Duration::from_millis(10),
-    };
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || run(config, &mut theirs, BUILD, MAX_FRAME));
-    let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
-
-    let stream = stream("a.jsonl");
-    committed(
-        client
-            .call(append(
-                TOPIC,
-                &stream,
-                after(log::Head::empty(0), &["one\n"]),
-            ))
-            .await
-            .unwrap(),
-    );
-    let path = log_path(data.path(), TOPIC);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while wal_len(&path) > 0 && Instant::now() < deadline {
-        compio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(wal_len(&path), 0);
-
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    let stored = SqliteReader::open(&path)
-        .unwrap()
-        .read(Lsn(0), ReadLimit::UNLIMITED)
-        .unwrap();
-    assert_eq!(stored.len(), 1);
 }

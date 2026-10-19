@@ -2,20 +2,18 @@
 //! a time per topic. It has no network and no async runtime.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_core::index::{Heartbeat, IndexError, Indexer, Indexes, Indexing, Skips, Step, Watch};
+use taipe_core::index::{
+    Heartbeat, IndexError, Indexer, Indexes, Indexing, Parsers, Skips, Step, Watch,
+};
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
-use taipe_sqlite::SqliteIndexes;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Holds each topic's log under `logs/` and index under `indexes/`.
-    pub data: PathBuf,
     /// Most entries in one batch.
     #[serde(default = "default_batch_entries")]
     pub batch_entries: usize,
@@ -29,15 +27,16 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub poll: Duration,
-    /// Size in bytes past which an index's WAL is truncated.
-    #[serde(default = "default_wal_limit")]
-    pub wal_limit: u64,
-    /// Time between checkpoints of every index, such as `1s`.
-    #[serde(
-        default = "default_checkpoint_every",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub checkpoint_every: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            batch_entries: default_batch_entries(),
+            batch_bytes: default_batch_bytes(),
+            poll: default_poll(),
+        }
+    }
 }
 
 fn default_batch_entries() -> usize {
@@ -50,14 +49,6 @@ fn default_batch_bytes() -> u64 {
 
 fn default_poll() -> Duration {
     Duration::from_millis(250)
-}
-
-fn default_wal_limit() -> u64 {
-    64 << 20
-}
-
-fn default_checkpoint_every() -> Duration {
-    Duration::from_secs(1)
 }
 
 /// What the indexer tells its watchdog, and what the watchdog decided.
@@ -91,24 +82,18 @@ impl Heartbeat for TopicBeat<'_> {
     }
 }
 
-/// Runs the indexer on the logs and indexes under `config.data`, with a
-/// checkpointer beside it, until `stop` returns true.
-///
-/// # Errors
-///
-/// Returns the error of starting the checkpointer.
+/// Folds every topic's log in `topics` into its index with `parsers`, until
+/// `stop` returns true. Waits `config.poll` whenever no topic has work, and
+/// looks for new topics after each wait.
 pub fn run(
     config: &Config,
+    topics: &mut dyn Indexes,
+    parsers: Parsers,
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
-) -> std::io::Result<()> {
-    let mut topics = SqliteIndexes::new(&config.data);
-    let _checkpointer =
-        topics.checkpointer(config.checkpoint_every, config.wal_limit, |path, error| {
-            eprintln!("checkpoint of {} failed: {error}", path.display());
-        })?;
+) {
     let indexer = Indexer::new(
-        taipe_parsers::parsers(),
+        parsers,
         ReadLimit {
             entries: config.batch_entries,
             bytes: config.batch_bytes,
@@ -117,24 +102,23 @@ pub fn run(
     let mut scheduler = Scheduler::new(indexer);
     let report = |round: Round| {
         for (topic, error) in round.failed {
-            eprintln!(
-                "indexing failed: {error}{}",
-                topic.map_or(String::new(), |topic| format!(" for {topic:?}"))
-            );
+            match topic {
+                Some(topic) => eprintln!("indexing {topic:?} failed: {error}"),
+                None => eprintln!("indexing failed: {error}"),
+            }
         }
     };
-    report(scheduler.discover(&mut topics));
+    report(scheduler.discover(topics));
     while !stop() {
-        let round = scheduler.round(&mut topics, watchdog);
+        let round = scheduler.round(topics, watchdog);
         let idle = !round.worked;
         report(round);
         if idle {
             watchdog.beat(None);
             thread::sleep(config.poll);
-            report(scheduler.discover(&mut topics));
+            report(scheduler.discover(topics));
         }
     }
-    Ok(())
 }
 
 /// Takes turns between the topics with work, one batch each, so that a

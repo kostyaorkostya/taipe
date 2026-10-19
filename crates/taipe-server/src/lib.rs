@@ -1,5 +1,156 @@
-//! The server's processes, one module per role.
+//! The server's processes as they run: each role from `taipe-roles`
+//! assembled with SQLite storage and the agents' parsers.
 
-pub mod indexer;
-pub mod ingest;
-pub mod query;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use taipe_core::log::StorageError;
+use taipe_ipc::BuildId;
+use taipe_redact::RuleError;
+use taipe_roles::indexer::Watchdog;
+use taipe_roles::{indexer, ingest, query};
+use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders};
+
+/// How a process that writes databases checkpoints them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoints {
+    /// Size in bytes past which a database's WAL is truncated.
+    #[serde(default = "default_wal_limit")]
+    pub wal_limit: u64,
+    /// Time between checkpoints of every database, such as `1s`.
+    #[serde(
+        default = "default_every",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub every: Duration,
+}
+
+impl Default for Checkpoints {
+    fn default() -> Self {
+        Self {
+            wal_limit: default_wal_limit(),
+            every: default_every(),
+        }
+    }
+}
+
+fn default_wal_limit() -> u64 {
+    64 << 20
+}
+
+fn default_every() -> Duration {
+    Duration::from_secs(1)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestConfig {
+    /// Holds each topic's log under `logs/`.
+    pub data: PathBuf,
+    #[serde(default)]
+    pub checkpoints: Checkpoints,
+    pub ingest: ingest::Config,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryConfig {
+    /// Holds each topic's log under `logs/` and index under `indexes/`.
+    pub data: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexerConfig {
+    /// Holds each topic's log under `logs/` and index under `indexes/`.
+    pub data: PathBuf,
+    #[serde(default)]
+    pub checkpoints: Checkpoints,
+    #[serde(default)]
+    pub indexer: indexer::Config,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Rule(#[from] RuleError),
+    #[error("cannot start the checkpointer: {0}")]
+    Checkpointer(io::Error),
+    #[error(transparent)]
+    Channel(#[from] taipe_ipc::Error),
+}
+
+fn report_checkpoint(path: &Path, error: &StorageError) {
+    eprintln!("checkpoint of {} failed: {error}", path.display());
+}
+
+/// Runs the ingest worker on the logs under `config.data`, with a
+/// checkpointer beside it, until the ingest front closes `stream`.
+///
+/// # Errors
+///
+/// Returns [`RunError`] if a redaction rule is refused, the checkpointer
+/// does not start, or the channel fails.
+pub fn ingest(
+    config: IngestConfig,
+    stream: &mut (impl Read + Write),
+    build: BuildId,
+    max_frame: usize,
+) -> Result<(), RunError> {
+    let mut logs = SqliteLogs::new(config.data);
+    let _checkpointer = logs
+        .checkpointer(
+            config.checkpoints.every,
+            config.checkpoints.wal_limit,
+            |path, error| report_checkpoint(path, &error),
+        )
+        .map_err(RunError::Checkpointer)?;
+    ingest::Worker::new(&mut logs, config.ingest.rules)?.serve(stream, build, max_frame)?;
+    Ok(())
+}
+
+/// Runs the query worker on the logs and indexes under `config.data` until
+/// the query front closes `stream`.
+///
+/// # Errors
+///
+/// Returns the channel's error.
+pub fn query(
+    config: QueryConfig,
+    stream: &mut (impl Read + Write),
+    build: BuildId,
+    max_frame: usize,
+) -> Result<(), taipe_ipc::Error> {
+    let mut readers = SqliteReaders::new(config.data);
+    query::Worker::new(&mut readers).serve(stream, build, max_frame)
+}
+
+/// Runs the indexer on the logs and indexes under `config.data`, with the
+/// agents' parsers and a checkpointer beside it, until `stop` returns true.
+///
+/// # Errors
+///
+/// Returns the error of starting the checkpointer.
+pub fn indexer(
+    config: &IndexerConfig,
+    watchdog: &dyn Watchdog,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    let mut topics = SqliteIndexes::new(&config.data);
+    let _checkpointer = topics.checkpointer(
+        config.checkpoints.every,
+        config.checkpoints.wal_limit,
+        |path, error| report_checkpoint(path, &error),
+    )?;
+    indexer::run(
+        &config.indexer,
+        &mut topics,
+        taipe_parsers::parsers(),
+        watchdog,
+        stop,
+    );
+    Ok(())
+}

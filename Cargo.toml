@@ -35,6 +35,7 @@ taipe-core = { path = "crates/taipe-core" }
 taipe-ipc = { path = "crates/taipe-ipc" }
 taipe-parsers = { path = "crates/taipe-parsers" }
 taipe-redact = { path = "crates/taipe-redact" }
+taipe-roles = { path = "crates/taipe-roles" }
 taipe-sqlite = { path = "crates/taipe-sqlite" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"

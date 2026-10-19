@@ -1,38 +1,12 @@
 use std::io::{Read, Write};
-use std::path::PathBuf;
 
-use serde::Deserialize;
 use taipe_core::log::{Entry, ReadLimit, StorageError};
 use taipe_core::search::{self, Page, Readers};
 use taipe_ipc::{BuildId, serve};
-use taipe_sqlite::SqliteReaders;
 
 use super::{
     MAX_CONTEXT, Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch,
 };
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// Holds each topic's log and index under `topics/<topic id in hex>/`.
-    pub data: PathBuf,
-}
-
-/// Runs the query worker on the logs and indexes under `config.data` until
-/// the query front closes `stream`.
-///
-/// # Errors
-///
-/// Returns what [`serve`] returns.
-pub fn run(
-    config: Config,
-    stream: &mut (impl Read + Write),
-    build: BuildId,
-    max_frame: usize,
-) -> Result<(), taipe_ipc::Error> {
-    let mut readers = SqliteReaders::new(config.data);
-    Worker::new(&mut readers).serve(stream, build, max_frame)
-}
 
 /// Searches and reads every topic in `readers`, one request at a time.
 pub struct Worker<'a> {

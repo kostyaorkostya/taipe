@@ -8,10 +8,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{Harness, Lsn, MemoryLog, ReadLimit, StorageError, TopicId};
-use taipe_core::search::{Query, Search};
-use taipe_server::indexer::{Config, Round, Scheduler, Unwatched, Watchdog, run};
-use taipe_sqlite::{SqliteIndexReader, SqliteIndexes, SqliteLogs, index_path};
-use tempfile::TempDir;
+use taipe_roles::indexer::{Config, Round, Scheduler, Unwatched, Watchdog};
 
 const A: TopicId = TopicId([1; 16]);
 const B: TopicId = TopicId([2; 16]);
@@ -219,82 +216,14 @@ fn a_failing_topic_is_reported_and_the_others_go_on() {
 }
 
 #[test]
-fn sqlite_topics_are_indexed_and_grow() {
-    let data = TempDir::new().unwrap();
-    let mut logs = SqliteLogs::new(data.path());
-    let log = logs.create(A).unwrap();
-    push(log, &stream(1, "a"), "lines", &["first line\n"]);
-    let mut topics = SqliteIndexes::new(data.path());
-    let mut scheduler = scheduler(16);
-
-    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
-    assert!(!scheduler.round(&mut topics, &Unwatched).worked);
-    push(log, &stream(1, "a"), "lines", &["second line\n"]);
-    assert!(scheduler.round(&mut topics, &Unwatched).worked);
-    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
-    drop(topics);
-
-    let index = SqliteIndexReader::open(index_path(data.path(), A)).unwrap();
-    assert_eq!(index.position().unwrap().lsn, Lsn(2));
-}
-
-#[test]
-fn run_indexes_claude_code_transcripts_until_stopped() {
-    let data = TempDir::new().unwrap();
-    push(
-        SqliteLogs::new(data.path()).create(A).unwrap(),
-        &stream(1, "s.jsonl"),
-        taipe_parsers::CLAUDE_CODE,
-        &[concat!(
-            r#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-01-01T00:00:00Z","#,
-            r#""message":{"role":"user","content":"where is the needle"}}"#,
-            "\n"
-        )],
-    );
-    let config = Config {
-        data: data.path().to_owned(),
-        batch_entries: 16,
-        batch_bytes: 1 << 20,
-        poll: Duration::from_millis(1),
-        wal_limit: 64 << 20,
-        checkpoint_every: Duration::from_secs(1),
-    };
-    let checks = Cell::new(0);
-    run(&config, &Unwatched, &|| {
-        checks.set(checks.get() + 1);
-        checks.get() > 20
-    })
-    .unwrap();
-
-    let index = SqliteIndexReader::open(index_path(data.path(), A)).unwrap();
-    let page = index
-        .search(&Query {
-            terms: vec!["needle".to_owned()],
-            ..Query::default()
-        })
-        .unwrap();
-    assert_eq!(page.hits.len(), 1);
-}
-
-#[test]
 fn the_config_reads_times_with_their_units() {
-    let config: Config = toml::from_str(
-        r#"
-        data = "/var/lib/taipe"
-        poll = "250ms"
-        checkpoint_every = "PT2S"
-        "#,
-    )
-    .unwrap();
-    assert_eq!(config.poll, Duration::from_millis(250));
-    assert_eq!(config.checkpoint_every, Duration::from_secs(2));
-
-    let defaults: Config = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
-    assert_eq!(defaults.poll, Duration::from_millis(250));
-    assert_eq!(defaults.checkpoint_every, Duration::from_secs(1));
-
+    let config: Config = toml::from_str(r#"poll = "PT2S""#).unwrap();
+    assert_eq!(config.poll, Duration::from_secs(2));
+    assert_eq!(
+        toml::from_str::<Config>("").unwrap().poll,
+        Duration::from_millis(250)
+    );
     for refused in [r#"poll = "-1s""#, "poll = 250"] {
-        let toml = format!("data = \"/var/lib/taipe\"\n{refused}");
-        assert!(toml::from_str::<Config>(&toml).is_err(), "{refused}");
+        assert!(toml::from_str::<Config>(refused).is_err(), "{refused}");
     }
 }

@@ -14,11 +14,9 @@ use taipe_core::log::{
 };
 use taipe_core::search::{self, EntryRef, MemoryReaders, Query, Readers};
 use taipe_ipc::{BuildId, Client};
-use taipe_server::query::{
-    Config, Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker, run,
+use taipe_roles::query::{
+    Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker,
 };
-use taipe_sqlite::{SqliteLogs, SqliteReader, create_index, log_path};
-use tempfile::TempDir;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -412,45 +410,6 @@ async fn search_and_show_answer_over_the_channel() {
         .unwrap()
         .unwrap();
     assert_eq!(texts(&shown), ["beta1", "beta2"]);
-
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-}
-
-#[compio::test]
-async fn run_searches_and_shows_from_sqlite() {
-    let data = TempDir::new().unwrap();
-    fill(SqliteLogs::new(data.path()).create(TOPIC).unwrap(), STREAMS);
-    index_into(
-        &SqliteReader::open(log_path(data.path(), TOPIC)).unwrap(),
-        &mut create_index(data.path(), TOPIC).unwrap(),
-    );
-    let config = Config {
-        data: data.path().to_owned(),
-    };
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || run(config, &mut theirs, BUILD, MAX_FRAME));
-    let (client, driver) =
-        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
-
-    let page = client.call(search(&["alpha7"])).await.unwrap().unwrap();
-    assert_eq!(page.hits.len(), 1);
-    let shown = client
-        .call(show(page.hits[0].entry, 1, 1))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(texts(&shown), ["alpha6", "alpha7", "alpha8"]);
-    let mut unknown = search(&["alpha7"]);
-    unknown.topic = OTHER;
-    assert_eq!(
-        client.call(unknown).await.unwrap(),
-        Err(SearchError::Read(ReadError::UnknownTopic))
-    );
 
     drop(client);
     driver.await.unwrap().unwrap();

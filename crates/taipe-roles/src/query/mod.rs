@@ -8,7 +8,7 @@ use taipe_core::log::{Entry, Lsn, TopicId};
 use taipe_core::search::{self, EntryRef, Page};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
 
-pub use worker::{Config, Worker, run};
+pub use worker::Worker;
 
 /// Most entries of context a [`Show`] can ask for on either side.
 pub const MAX_CONTEXT: u64 = 50;

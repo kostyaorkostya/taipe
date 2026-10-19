@@ -786,6 +786,10 @@ ingest server's redaction rules did not recognise when it arrived.
 - Each process writes only what it owns: the ingest worker the logs, the
   indexer the indexes, the ACL server the control database, the others
   nothing.
+- What each process does lives in `taipe-roles`, which knows the core's
+  contracts but neither SQLite nor the parsers; the server assembles each
+  role with them, so that every role is also tested against the in-memory
+  references.
 - The processes share the per-topic databases through SQLite's WAL, which
   coordinates readers and a writer across processes through the `-shm`
   file. That needs one host and a local filesystem.
