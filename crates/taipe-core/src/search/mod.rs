@@ -13,7 +13,7 @@ use std::ops::Range;
 #[cfg(any(test, feature = "conformance"))]
 pub use fold::fold;
 pub use grep::GrepSearch;
-pub use readers::{MemoryReaders, Reader, Readers};
+pub use readers::{MemoryReaders, Readers, started};
 
 use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
 use crate::log::{Digest, Lsn, StorageError};

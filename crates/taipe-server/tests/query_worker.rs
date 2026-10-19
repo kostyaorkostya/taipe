@@ -1,12 +1,18 @@
+use std::ops::Range;
 use std::os::unix::net;
+
+use bytes::Bytes;
 use std::thread;
 
 use compio::net::UnixStream;
 use taipe_core::index::conformance::Lines;
-use taipe_core::index::{IndexWrite, Indexer, MemoryIndex, Parsers, Step, Watch};
-use taipe_core::log::conformance::{push, stream};
-use taipe_core::log::{Digest, Entry, Harness, Kept, LogRead, Lsn, MemoryLog, ReadLimit, TopicId};
-use taipe_core::search::{EntryRef, MemoryReaders, Query};
+use taipe_core::index::{Header, IndexWrite, Indexer, MemoryIndex, Parsers, Step, Watch};
+use taipe_core::log::conformance::{push, restart, stream};
+use taipe_core::log::{
+    self, Digest, Entry, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog, ReadLimit,
+    StorageError, StreamId, TopicId, Unredacted,
+};
+use taipe_core::search::{self, EntryRef, MemoryReaders, Query, Readers};
 use taipe_ipc::{BuildId, Client};
 use taipe_server::query::{
     Config, Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker, run,
@@ -195,6 +201,180 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
             "{stale:?}"
         );
     }
+}
+
+fn reference(log: &MemoryLog, lsn: u64) -> EntryRef {
+    let entry = &log.read(Lsn(lsn), ReadLimit::entries(1)).unwrap()[0];
+    EntryRef {
+        lsn: entry.lsn,
+        topic_chain: entry.topic_chain,
+    }
+}
+
+fn worker_over(log: MemoryLog, index: Option<MemoryIndex>) -> MemoryReaders {
+    let mut readers = MemoryReaders::default();
+    readers.insert(TOPIC, log, index);
+    readers
+}
+
+#[test]
+fn show_context_skips_the_streams_in_between() {
+    let mut log = MemoryLog::new(TOPIC);
+    for n in 0..5 {
+        push(&mut log, &stream(1, "a"), "lines", &[format!("alpha{n}\n")]);
+        push(&mut log, &stream(1, "b"), "lines", &[format!("beta{n}\n")]);
+    }
+    let alpha2 = reference(&log, 5);
+
+    let mut readers = worker_over(log, None);
+    assert_eq!(
+        texts(&Worker::new(&mut readers).show(show(alpha2, 1, 1)).unwrap()),
+        ["alpha1", "alpha2", "alpha3"]
+    );
+}
+
+#[test]
+fn show_context_stays_within_its_generation() {
+    let mut log = MemoryLog::new(TOPIC);
+    push(
+        &mut log,
+        &stream(1, "a"),
+        "lines",
+        &["alpha0\n", "alpha1\n"],
+    );
+    restart(
+        &mut log,
+        &stream(1, "a"),
+        "lines",
+        &["alpha2\n", "alpha3\n"],
+    );
+    let alpha2 = reference(&log, 3);
+
+    let mut readers = worker_over(log, None);
+    assert_eq!(
+        texts(&Worker::new(&mut readers).show(show(alpha2, 5, 5)).unwrap()),
+        ["alpha2", "alpha3"]
+    );
+}
+
+#[test]
+fn show_gives_a_stub_as_kept() {
+    let mut log = MemoryLog::new(TOPIC);
+    let line = b"{\"long\":\"................\"}\n";
+    let stub = Line::Stub {
+        prefix: Bytes::from_static(b"{\"long\""),
+        suffix: Bytes::from_static(b"\"}\n"),
+        len: line.len() as u64,
+        digest: Digest::of(line),
+    };
+    let append = log::Append::continuing(log::Head::empty(0), Harness::from("lines"), vec![stub]);
+    log.append(&stream(1, "a"), append, &Unredacted).unwrap();
+    let entry = reference(&log, 1);
+
+    let mut readers = worker_over(log, None);
+    let shown = Worker::new(&mut readers).show(show(entry, 0, 0)).unwrap();
+    assert_eq!(
+        shown[0].kept,
+        Kept::Stub {
+            prefix: Bytes::from_static(b"{\"long\""),
+            suffix: Bytes::from_static(b"\"}\n"),
+        }
+    );
+}
+
+#[test]
+fn an_index_of_another_topic_refuses_search_but_not_show() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let mut index = MemoryIndex::new();
+    index
+        .reset(Header {
+            seed: OTHER.seed(),
+            parsers: 1,
+        })
+        .unwrap();
+    let alpha5 = reference(&log, 6);
+
+    let mut readers = worker_over(log, Some(index));
+    let mut worker = Worker::new(&mut readers);
+    assert!(matches!(
+        worker.search(search(&["alpha5"])),
+        Err(SearchError::Read(ReadError::Storage(reason))) if reason.contains("another topic")
+    ));
+    assert_eq!(texts(&worker.show(show(alpha5, 0, 0)).unwrap()), ["alpha5"]);
+}
+
+/// A log rolled back between `show`'s two reads: entries read one by one come
+/// from `before`, a stream's from `after`.
+struct RolledBack {
+    before: MemoryLog,
+    after: MemoryLog,
+}
+
+impl LogRead for RolledBack {
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+        self.before.read(from, limit)
+    }
+
+    fn read_stream(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        seqs: Range<u64>,
+    ) -> Result<Vec<Entry>, StorageError> {
+        self.after.read_stream(stream, generation, seqs)
+    }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        self.before.topic_chain(lsn)
+    }
+}
+
+impl Readers for RolledBack {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(self))
+    }
+
+    fn search(&mut self, _: TopicId) -> Result<Option<&dyn search::Search>, StorageError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn show_refuses_an_entry_the_log_replaced_while_it_read() {
+    let mut before = MemoryLog::new(TOPIC);
+    push(
+        &mut before,
+        &stream(1, "a"),
+        "lines",
+        &["x0\n", "x1\n", "x2\n"],
+    );
+    let mut after = MemoryLog::new(TOPIC);
+    push(
+        &mut after,
+        &stream(1, "a"),
+        "lines",
+        &["x0\n", "rewritten\n", "x2\n"],
+    );
+    let x1 = reference(&before, 2);
+
+    let mut rolled_back = RolledBack { before, after };
+    assert_eq!(
+        Worker::new(&mut rolled_back).show(show(x1, 1, 1)),
+        Err(ShowError::Stale)
+    );
+}
+
+#[test]
+fn an_index_without_a_header_is_not_searched_yet() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+
+    let mut readers = worker_over(log, Some(MemoryIndex::new()));
+    assert_eq!(
+        Worker::new(&mut readers).search(search(&["alpha5"])),
+        Err(SearchError::NotIndexed)
+    );
 }
 
 #[test]

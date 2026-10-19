@@ -46,6 +46,20 @@ pub fn create_index(data: &Path, topic: TopicId) -> Result<SqliteIndex, StorageE
     SqliteIndex::open(&path)
 }
 
+/// Returns whether a regular file is at `path`, telling a missing file from
+/// one that cannot be reached.
+pub(crate) fn is_file(path: &Path) -> Result<bool, StorageError> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(StorageError::new(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StorageError::new(format!("{}: {error}", path.display()))),
+    }
+}
+
 /// Whether `name` is a directory [`create_in_place`] is still filling.
 pub(crate) fn is_staging(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")

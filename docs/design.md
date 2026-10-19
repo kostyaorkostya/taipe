@@ -598,11 +598,16 @@ The query CLI's commands are all built from `search` and the log:
 - The query worker answers two requests: `search`, and `show`, which reads
   the entry a hit names and up to 50 entries of its stream's generation on
   either side. `show` refuses a reference whose LSN the log no longer
-  holds with that topic chain, as stale; the context is read after it, so
-  a rollback in between can change the context but not the entry.
-- A topic whose index does not exist yet, before the indexer first reaches
-  it, refuses `search` as not indexed rather than answering with no hits;
-  `show` reads only the log and works regardless.
+  holds with that topic chain, as stale. The context is read after the
+  entry, so it also refuses the reference unless the context still holds
+  the entry it checked: a rollback between the two reads is reported, not
+  answered.
+- A topic whose index does not exist yet, or has no header yet, before
+  the indexer first reaches it, refuses `search` as not indexed rather than
+  answering with no hits. The index's header is checked on every search,
+  so an index of another topic is refused even if it changed after being
+  opened. `show` reads only the log, so a missing or broken index never
+  keeps it from working.
 
 The reference implementation, `GrepSearch`, has no index: it scans the docs
 up to the page's index position and applies the same rules with `str::contains`, after

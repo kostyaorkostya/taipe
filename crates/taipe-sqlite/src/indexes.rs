@@ -66,7 +66,7 @@ impl Indexes for SqliteIndexes {
         for dir in dirs {
             let dir = dir.map_err(StorageError::new)?;
             if let Some(topic) = layout::topic_of(&dir.file_name())
-                && log_path(&self.data, topic).is_file()
+                && layout::is_file(&log_path(&self.data, topic))?
             {
                 topics.push(topic);
             }
@@ -88,7 +88,7 @@ impl Indexes for SqliteIndexes {
                     )));
                 }
                 let index_path = index_path(&self.data, topic);
-                let index = if index_path.is_file() {
+                let index = if layout::is_file(&index_path)? {
                     SqliteIndex::open(&index_path)?
                 } else {
                     create_index(&self.data, topic)?

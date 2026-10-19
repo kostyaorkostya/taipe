@@ -1,41 +1,38 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use taipe_core::index::IndexRead;
-use taipe_core::log::{StorageError, TopicId};
-use taipe_core::search::{Reader, Readers, Search};
+use taipe_core::log::{LogRead, StorageError, TopicId};
+use taipe_core::search::{Readers, Search, started};
 
+use crate::layout::is_file;
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 
 /// Every topic's log and index under a data directory, opened read-only and
 /// kept open. Never creates either.
 pub struct SqliteReaders {
     data: PathBuf,
-    topics: HashMap<TopicId, Topic>,
-}
-
-struct Topic {
-    log: SqliteReader,
-    index: Option<SqliteIndexReader>,
+    logs: HashMap<TopicId, SqliteReader>,
+    indexes: HashMap<TopicId, SqliteIndexReader>,
 }
 
 impl SqliteReaders {
     pub fn new(data: impl Into<PathBuf>) -> Self {
         Self {
             data: data.into(),
-            topics: HashMap::new(),
+            logs: HashMap::new(),
+            indexes: HashMap::new(),
         }
     }
 }
 
 impl Readers for SqliteReaders {
-    fn reader(&mut self, topic: TopicId) -> Result<Option<Reader<'_>>, StorageError> {
-        let found = match self.topics.entry(topic) {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        let log = match self.logs.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let path = log_path(&self.data, topic);
-                if !path.is_file() {
+                if !is_file(&path)? {
                     return Ok(None);
                 }
                 let log = SqliteReader::open(&path)?;
@@ -45,34 +42,25 @@ impl Readers for SqliteReaders {
                         path.display()
                     )));
                 }
-                entry.insert(Topic { log, index: None })
+                entry.insert(log)
             }
         };
-        if found.index.is_none() {
-            found.index = open_index(&index_path(&self.data, topic), topic)?;
-        }
-        Ok(Some(Reader {
-            log: &found.log,
-            search: found.index.as_ref().map(|index| index as &dyn Search),
-        }))
+        Ok(Some(log))
     }
-}
 
-fn open_index(path: &Path, topic: TopicId) -> Result<Option<SqliteIndexReader>, StorageError> {
-    if !path.is_file() {
-        return Ok(None);
+    fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError> {
+        let index = match self.indexes.entry(topic) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let path = index_path(&self.data, topic);
+                if !is_file(&path)? {
+                    return Ok(None);
+                }
+                entry.insert(SqliteIndexReader::open(&path)?)
+            }
+        };
+        Ok(started(&*index, topic)?.map(|index| index as &dyn Search))
     }
-    let index = SqliteIndexReader::open(path)?;
-    if index
-        .header()?
-        .is_some_and(|header| header.seed != topic.seed())
-    {
-        return Err(StorageError::new(format!(
-            "{} holds the index of another topic",
-            path.display()
-        )));
-    }
-    Ok(Some(index))
 }
 
 #[cfg(test)]
@@ -121,36 +109,39 @@ mod tests {
         fs::read_dir(data.path()).unwrap().count()
     }
 
+    fn reads(readers: &mut SqliteReaders) -> usize {
+        readers
+            .log(TOPIC)
+            .unwrap()
+            .unwrap()
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap()
+            .len()
+    }
+
     #[test]
-    fn a_topic_without_a_log_has_no_readers_and_gets_no_files() {
+    fn a_topic_without_a_log_has_none_and_gets_no_files() {
         let data = TempDir::new().unwrap();
-        assert!(
-            SqliteReaders::new(data.path())
-                .reader(TOPIC)
-                .unwrap()
-                .is_none()
-        );
+        let mut readers = SqliteReaders::new(data.path());
+        assert!(readers.log(TOPIC).unwrap().is_none());
+        assert!(readers.search(TOPIC).unwrap().is_none());
         assert_eq!(files(&data), 0);
     }
 
     #[test]
-    fn a_log_without_an_index_reads_but_does_not_search_until_indexed() {
+    fn a_log_reads_before_its_index_exists_and_searches_once_indexed() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one", "two"]);
         let mut readers = SqliteReaders::new(data.path());
 
-        let reader = readers.reader(TOPIC).unwrap().unwrap();
-        assert_eq!(
-            reader.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(),
-            2
-        );
-        assert!(reader.search.is_none());
+        assert_eq!(reads(&mut readers), 2);
+        assert!(readers.search(TOPIC).unwrap().is_none());
         assert!(!index_path(data.path(), TOPIC).exists());
 
         index(&data);
-        let reader = readers.reader(TOPIC).unwrap().unwrap();
-        let page = reader
-            .search
+        let page = readers
+            .search(TOPIC)
+            .unwrap()
             .unwrap()
             .search(&Query {
                 terms: vec!["two".to_owned()],
@@ -162,18 +153,39 @@ mod tests {
     }
 
     #[test]
+    fn an_index_without_a_header_is_not_searched_yet() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        drop(create_index(data.path(), TOPIC).unwrap());
+
+        assert!(
+            SqliteReaders::new(data.path())
+                .search(TOPIC)
+                .unwrap()
+                .is_none()
+        );
+        index(&data);
+        assert!(
+            SqliteReaders::new(data.path())
+                .search(TOPIC)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn a_log_holding_another_topic_is_refused() {
         let data = TempDir::new().unwrap();
         let path = log_path(data.path(), TOPIC);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         drop(SqliteLog::create(&path, TopicId([2; 16])).unwrap());
 
-        let refused = SqliteReaders::new(data.path()).reader(TOPIC).err().unwrap();
+        let refused = SqliteReaders::new(data.path()).log(TOPIC).err().unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
     }
 
     #[test]
-    fn an_index_of_another_topic_is_refused() {
+    fn an_index_of_another_topic_is_refused_and_the_log_still_reads() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
         create_index(data.path(), TOPIC)
@@ -184,7 +196,22 @@ mod tests {
             })
             .unwrap();
 
-        let refused = SqliteReaders::new(data.path()).reader(TOPIC).err().unwrap();
+        let mut readers = SqliteReaders::new(data.path());
+        let refused = readers.search(TOPIC).err().unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
+        assert_eq!(reads(&mut readers), 1);
+    }
+
+    #[test]
+    fn an_index_that_is_not_a_database_leaves_the_log_readable() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        let path = index_path(data.path(), TOPIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+
+        let mut readers = SqliteReaders::new(data.path());
+        assert!(readers.search(TOPIC).is_err());
+        assert_eq!(reads(&mut readers), 1);
     }
 }

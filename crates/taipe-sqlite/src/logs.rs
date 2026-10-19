@@ -66,7 +66,7 @@ impl Logs for SqliteLogs {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let path = log_path(&self.data, topic);
-                if !path.is_file() {
+                if !layout::is_file(&path)? {
                     return Ok(None);
                 }
                 let log = SqliteLog::open(&path)?;

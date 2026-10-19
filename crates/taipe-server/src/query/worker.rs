@@ -63,12 +63,15 @@ impl<'a> Worker<'a> {
 
 impl Service for Worker<'_> {
     fn search(&mut self, Search { topic, query }: Search) -> Result<Page, SearchError> {
-        let reader = self
-            .readers
-            .reader(topic)
+        self.readers
+            .log(topic)
             .map_err(ReadError::from)?
             .ok_or(ReadError::UnknownTopic)?;
-        let search = reader.search.ok_or(SearchError::NotIndexed)?;
+        let search = self
+            .readers
+            .search(topic)
+            .map_err(ReadError::from)?
+            .ok_or(SearchError::NotIndexed)?;
         Ok(search.search(&query)?)
     }
 
@@ -86,13 +89,12 @@ impl Service for Worker<'_> {
                 "context of {before} before and {after} after exceeds {MAX_CONTEXT} on a side"
             )));
         }
-        let reader = self
+        let log = self
             .readers
-            .reader(topic)
+            .log(topic)
             .map_err(ReadError::from)?
             .ok_or(ReadError::UnknownTopic)?;
-        let shown = reader
-            .log
+        let shown = log
             .read(entry.lsn, ReadLimit::entries(1))
             .map_err(ReadError::from)?
             .into_iter()
@@ -101,10 +103,16 @@ impl Service for Worker<'_> {
             .ok_or(ShowError::Stale)?;
         let seqs =
             shown.seq.saturating_sub(before)..shown.seq.saturating_add(after).saturating_add(1);
-        Ok(reader
-            .log
+        let context = log
             .read_stream(&shown.stream, shown.generation, seqs)
-            .map_err(ReadError::from)?)
+            .map_err(ReadError::from)?;
+        // The context is read apart from the entry, so a rollback in between
+        // could have replaced the entry itself.
+        if context.contains(&shown) {
+            Ok(context)
+        } else {
+            Err(ShowError::Stale)
+        }
     }
 }
 
