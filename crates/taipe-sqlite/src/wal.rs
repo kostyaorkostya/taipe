@@ -81,7 +81,8 @@ pub(crate) fn retry_recovery<T, E: StorageFailure>(
     loop {
         match read() {
             Err(error)
-                if retries < RECOVERY_RETRIES && error.storage().is_some_and(needs_recovery) =>
+                if retries < RECOVERY_RETRIES
+                    && error.sqlite().is_some_and(Error::needs_recovery) =>
             {
                 retries += 1;
                 thread::sleep(Duration::from_millis(1));
@@ -94,6 +95,11 @@ pub(crate) fn retry_recovery<T, E: StorageFailure>(
 /// An error that may be the store's own.
 pub(crate) trait StorageFailure {
     fn storage(&self) -> Option<&StorageError>;
+
+    /// Returns the error SQLite failed with, if it is one.
+    fn sqlite(&self) -> Option<&Error> {
+        self.storage()?.get_ref().downcast_ref()
+    }
 }
 
 impl StorageFailure for StorageError {
@@ -109,14 +115,6 @@ impl StorageFailure for SearchError {
             _ => None,
         }
     }
-}
-
-fn needs_recovery(error: &StorageError) -> bool {
-    matches!(
-        error.get_ref().downcast_ref::<Error>(),
-        Some(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
-            if failure.extended_code == ffi::SQLITE_READONLY_RECOVERY
-    )
 }
 
 #[cfg(test)]

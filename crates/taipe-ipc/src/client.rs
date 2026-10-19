@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
-use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::pin::pin;
 use std::rc::Rc;
@@ -194,17 +193,10 @@ fn drive<P: Protocol>(
                     reading.await
                 }
             }
-            Either::Right((Err(error), reading)) if server_went_away(&error) => reading.await,
+            Either::Right((Err(error), reading)) if error.server_went_away() => reading.await,
             Either::Right((Err(error), _)) => Err(error),
         }
     }
-}
-
-fn server_went_away(error: &Error) -> bool {
-    matches!(error, Error::Io(error) if matches!(
-        error.kind(),
-        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
-    ))
 }
 
 struct CloseOnDrop<P: Protocol>(Rc<Shared<P>>);
@@ -241,13 +233,8 @@ async fn read_responses<P: Protocol>(
         chunk.clear();
         let BufResult(read, back) = reader.read(chunk).await;
         chunk = back;
-        let read = match read {
-            // A server that exits with requests unread resets the stream
-            // instead of ending it: `unix_release_sock` in net/unix/af_unix.c,
-            // `__tcp_close` in net/ipv4/tcp.c.
-            Err(error) if error.kind() == ErrorKind::ConnectionReset => {
-                return Err(Error::Closed);
-            }
+        let read = match read.map_err(Error::from) {
+            Err(error) if error.server_went_away() => return Err(Error::Closed),
             read => read?,
         };
         if read == 0 {

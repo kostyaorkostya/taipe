@@ -61,6 +61,19 @@ pub enum Error {
     Closed,
 }
 
+impl Error {
+    /// Whether the stream failed because the server's end is gone. A server
+    /// that exits with requests unread resets the stream instead of ending
+    /// it (`unix_release_sock` in `net/unix/af_unix.c`, `__tcp_close` in
+    /// `net/ipv4/tcp.c`), and writing to it then fails too.
+    pub(crate) fn server_went_away(&self) -> bool {
+        matches!(self, Self::Io(error) if matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
+        ))
+    }
+}
+
 /// Why a message could not be encoded or decoded, for logs only.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]

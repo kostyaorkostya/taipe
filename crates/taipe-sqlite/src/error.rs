@@ -26,6 +26,19 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// Whether a reader with a read-only `-shm` found the WAL index needing
+    /// recovery, which it cannot run itself; see
+    /// [`retry_recovery`](crate::wal::retry_recovery).
+    pub(crate) fn needs_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY
+        )
+    }
+}
+
 impl From<Error> for StorageError {
     fn from(error: Error) -> Self {
         match error {
