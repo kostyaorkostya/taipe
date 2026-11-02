@@ -14,6 +14,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 taipe-core = { path = "../crates/taipe-core" }
 taipe-ipc = { path = "../crates/taipe-ipc" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
+taipe-roles = { path = "../crates/taipe-roles" }
 
 [[bin]]
 name = "parse_claude_code"

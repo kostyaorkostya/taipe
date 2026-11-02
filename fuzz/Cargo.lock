@@ -59,6 +59,9 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cc"
@@ -976,6 +979,7 @@ dependencies = [
  "blake3",
  "bumpalo",
  "bytes",
+ "serde",
  "thiserror",
 ]
 
@@ -989,6 +993,7 @@ dependencies = [
  "taipe-core",
  "taipe-ipc",
  "taipe-parsers",
+ "taipe-roles",
 ]
 
 [[package]]
@@ -1012,6 +1017,31 @@ dependencies = [
  "serde",
  "serde_json",
  "taipe-core",
+]
+
+[[package]]
+name = "taipe-redact"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "bytes",
+ "regex-automata",
+ "regex-syntax",
+ "serde",
+ "taipe-core",
+ "thiserror",
+]
+
+[[package]]
+name = "taipe-roles"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "taipe-core",
+ "taipe-ipc",
+ "taipe-redact",
+ "thiserror",
 ]
 
 [[package]]

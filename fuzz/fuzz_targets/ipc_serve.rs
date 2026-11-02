@@ -4,8 +4,12 @@ use std::io::{self, Read, Write};
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
+use taipe_core::log::{self, Appended, Entry};
+use taipe_core::search::Page;
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{BuildId, Method, Protocol, serve};
+use taipe_roles::ingest::{self, Ingest};
+use taipe_roles::query::{self, Queries};
 
 const BUILD: BuildId = BuildId([1; 32]);
 const MAX: usize = 1 << 16;
@@ -29,6 +33,28 @@ enum Request {
     Bytes(Vec<u8>),
     List(Vec<(String, u64)>),
     Array([u8; 32]),
+}
+
+struct Refuse;
+
+impl ingest::Service for Refuse {
+    fn head(&mut self, _: ingest::Head) -> Result<Option<log::Head>, ingest::LogError> {
+        Err(ingest::LogError::UnknownTopic)
+    }
+
+    fn append(&mut self, _: ingest::Append) -> Result<Appended, ingest::AppendError> {
+        Err(ingest::LogError::UnknownTopic.into())
+    }
+}
+
+impl query::Service for Refuse {
+    fn search(&mut self, _: query::Search) -> Result<Page, query::SearchError> {
+        Err(query::SearchError::NotIndexed)
+    }
+
+    fn show(&mut self, _: query::Show) -> Result<Vec<Entry>, query::ShowError> {
+        Err(query::ShowError::Stale)
+    }
 }
 
 struct Stream {
@@ -57,24 +83,61 @@ impl Write for Stream {
     }
 }
 
-fuzz_target!(|data: &[u8]| {
-    let Some((&chunk, requests)) = data.split_first() else {
-        return;
-    };
+/// Reads the first byte as: the protocol in bits 0–1, whether the rest is
+/// payloads to frame (bit 2) rather than the raw stream, and the read size in
+/// bits 3–7. Payloads are each prefixed with a little-endian `u16` length.
+fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
     let mut input = Vec::new();
     write_frame(&mut input, MAX, |out| {
         out.extend_from_slice(&BUILD.0);
-        out.extend_from_slice(Fuzz::NAME.as_bytes());
+        out.extend_from_slice(P::NAME.as_bytes());
         Ok(())
     })
     .unwrap();
-    input.extend_from_slice(requests);
-    let mut stream = Stream {
+    if control & 4 == 0 {
+        input.extend_from_slice(rest);
+    } else {
+        let mut rest = rest;
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let (payload, tail) =
+                tail.split_at(usize::from(u16::from_le_bytes(*len)).min(tail.len()));
+            write_frame(&mut input, MAX, |out| {
+                out.extend_from_slice(payload);
+                Ok(())
+            })
+            .unwrap();
+            rest = tail;
+        }
+    }
+    Stream {
         input,
         at: 0,
-        chunk: usize::from(chunk) + 1,
+        chunk: usize::from(control >> 3) + 1,
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some((&control, rest)) = data.split_first() else {
+        return;
     };
-    let _ = serve::<Fuzz>(&mut stream, BUILD, MAX, |request, reply| {
-        reply.answer(request, |request| request)
-    });
+    let _ = match control & 3 {
+        0 => serve::<Ingest>(
+            &mut stream::<Ingest>(control, rest),
+            BUILD,
+            MAX,
+            |request, reply| ingest::dispatch(&mut Refuse, request, reply),
+        ),
+        1 => serve::<Queries>(
+            &mut stream::<Queries>(control, rest),
+            BUILD,
+            MAX,
+            |request, reply| query::dispatch(&mut Refuse, request, reply),
+        ),
+        _ => serve::<Fuzz>(
+            &mut stream::<Fuzz>(control, rest),
+            BUILD,
+            MAX,
+            |request, reply| reply.answer(request, |request| request),
+        ),
+    };
 });
