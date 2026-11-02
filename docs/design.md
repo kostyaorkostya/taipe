@@ -630,7 +630,7 @@ the request on to a worker, so nothing touches a log or an index unchecked.
   static public key; a client's static key pair is its credential.
 - In IK the client's static key travels encrypted in the first handshake
   message, so the server checks it against its identities before replying.
-  Connections from unknown keys are closed without a reply.
+  Connections from unknown keys get no reply (see Unobservability).
 - The first message's payload can be replayed (Noise §7.7, property 2), so
   it carries only a timestamp. The server accepts it only if it falls within
   a freshness window and is newer than the last one accepted for that
@@ -643,6 +643,35 @@ the request on to a worker, so nothing touches a log or an index unchecked.
   server key would reveal which identities connected, not what they sent.
 - The prologue carries the protocol name and major version, so mismatched
   peers fail the handshake (Noise §6).
+
+### Unobservability
+
+taipe does not need its traffic to be unidentifiable; this is built and
+shipped because the operator wants to learn how it is done. The goal is that
+a passive observer sees uniformly random bytes in randomly sized writes, and
+an active prober learns nothing from how the server reacts. obfs4 is the
+prior art.
+
+- Ephemeral keys travel as Elligator2 representatives, from the `elligator2`
+  crate, so the first 32 bytes of handshake messages 1 and 2 are uniform
+  rather than a Curve25519 u-coordinate. A snow `CryptoResolver` swaps in a
+  `Dh` whose `generate` draws a key that has a representative; the Noise
+  transcript still uses the point, so snow's test vectors hold. Static keys
+  are generated with the stock resolver, since snow's
+  `Builder::generate_keypair` also goes through `Dh::generate`.
+- Every handshake payload carries random-length padding, so neither
+  handshake message has a fixed size. Transport messages may carry padding
+  too, and either side may send frames that are only padding.
+- No length goes on the wire in the clear. A handshake message's length is
+  masked with a key both sides derive from the server's static public key
+  and the message's representative; frame lengths are masked with a
+  keystream derived from the handshake hash. Without the server's public
+  key, an observer cannot tell where a message ends.
+- The server never reacts to a bad hello at a protocol boundary. A hello
+  that does not decode, fails its AEAD, names an unknown key or carries a
+  stale or replayed timestamp is read and discarded until the client gives
+  up or a randomized timeout passes, then the connection is closed.
+- Not addressed: timing and volume patterns, and the TCP and IP layers.
 
 ### Identities
 
@@ -726,8 +755,9 @@ ingest server's redaction rules did not recognise when it arrived.
   tested byte for byte and fuzzed without a network.
 - Layers, bottom up, each its own state machine:
   1. Noise handshake and transport; snow already works on plain buffers.
-  2. Frames: each Noise transport message is prefixed with a 16-bit
-     big-endian length and is at most 65535 bytes long (Noise §3, §13).
+  2. Frames: each Noise transport message is prefixed with a masked 16-bit
+     big-endian length (see Unobservability) and is at most 65535 bytes long
+     (Noise §3, §13).
   3. Messages: the frames' plaintext is a byte stream of
      varint-length-delimited protobuf messages with a size cap. Lines longer
      than the cap travel in chunks.
