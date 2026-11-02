@@ -1653,13 +1653,18 @@ dependencies = [
 name = "taipe-bench"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "dhat",
  "divan",
  "mimalloc",
+ "serde",
  "serde_json",
  "taipe-core",
  "taipe-parsers",
+ "taipe-redact",
  "taipe-sqlite",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
