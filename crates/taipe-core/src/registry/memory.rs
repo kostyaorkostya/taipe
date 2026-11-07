@@ -1,0 +1,113 @@
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::{Audited, Change, ChangeError, Registry, RegistryRead, RegistryWrite};
+use crate::index::Timestamp;
+use crate::log::StorageError;
+
+/// Reference implementation of [`RegistryWrite`]; its readers are
+/// [`MemoryRegistryReader`]s.
+#[derive(Debug, Default)]
+pub struct MemoryRegistry {
+    shared: Arc<Mutex<Shared>>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    registry: Registry,
+    audit: Vec<Audited>,
+}
+
+impl MemoryRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a reader that sees this registry's changes.
+    #[must_use]
+    pub fn reader(&self) -> MemoryRegistryReader {
+        MemoryRegistryReader {
+            shared: Arc::clone(&self.shared),
+            seen: None,
+        }
+    }
+
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl RegistryWrite for MemoryRegistry {
+    fn registry(&self) -> Result<Registry, StorageError> {
+        Ok(self.shared().registry.clone())
+    }
+
+    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
+        let mut shared = self.shared();
+        shared.registry.check(&change)?;
+        shared.registry.apply(&change);
+        let seq = shared.audit.len() as u64 + 1;
+        shared.audit.push(Audited { seq, at, change });
+        Ok(())
+    }
+
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
+        Ok(self
+            .shared()
+            .audit
+            .iter()
+            .filter(|audited| audited.seq > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+}
+
+/// Reference implementation of [`RegistryRead`], over a [`MemoryRegistry`].
+#[derive(Debug)]
+pub struct MemoryRegistryReader {
+    shared: Arc<Mutex<Shared>>,
+    seen: Option<usize>,
+}
+
+impl RegistryRead for MemoryRegistryReader {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let version = shared.audit.len();
+        if self.seen == Some(version) {
+            return Ok(None);
+        }
+        self.seen = Some(version);
+        Ok(Some(shared.registry.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryRegistry, MemoryRegistryReader};
+    use crate::registry::conformance::Registries;
+    use crate::registry::{RegistryRead, RegistryWrite};
+
+    struct Memory {
+        writer: MemoryRegistry,
+        reader: MemoryRegistryReader,
+    }
+
+    impl Registries for Memory {
+        fn writer(&mut self) -> &mut dyn RegistryWrite {
+            &mut self.writer
+        }
+
+        fn reader(&mut self) -> &mut dyn RegistryRead {
+            &mut self.reader
+        }
+    }
+
+    fn memory() -> Memory {
+        let writer = MemoryRegistry::new();
+        let reader = writer.reader();
+        Memory { writer, reader }
+    }
+
+    crate::registry_conformance!(memory);
+}

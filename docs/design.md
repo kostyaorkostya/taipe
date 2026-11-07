@@ -620,9 +620,57 @@ too; the ranking itself is tested separately.
 
 ### Permissions
 
-`authorize(principal, action) -> Result<TopicId, Denied>` is a pure
-function. The ACL server checks every request with it before a front passes
-the request on to a worker, so nothing touches a log or an index unchecked.
+```rust
+pub trait RegistryWrite {
+    fn registry(&self) -> Result<Registry, StorageError>;
+    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError>;
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
+}
+
+pub trait RegistryRead {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError>;
+}
+
+impl Registry {
+    pub fn authorize(&self, identity: IdentityId, access: Access) -> Result<TopicId, Denied>;
+    pub fn check(&self, change: &Change) -> Result<(), Refusal>;
+}
+
+pub enum Change {
+    CreateTopic { id: TopicId, name: String },
+    RenameTopic { id: TopicId, name: String },
+    DeleteTopic { id: TopicId },
+    AddIdentity { id: IdentityId, name: String, key: PublicKey,
+                  capabilities: Capabilities, topic: Option<TopicId> },
+    SetCapabilities { id: IdentityId, capabilities: Capabilities },
+    RevokeIdentity { id: IdentityId },
+}
+
+pub struct Audited { pub seq: u64, pub at: Timestamp, pub change: Change }
+
+pub enum Access { Read, Write }
+```
+
+- The registry is a fold over changes, as the log is over appends: the
+  admin server applies each change through `RegistryWrite`, and the audit
+  log is the list of changes applied, each with its time. `check` decides
+  every change for every store, so they refuse alike; a refused change
+  stores nothing.
+- A `Registry` is the whole registry at one point, deleted topics and
+  revoked identities included, small enough to hold in memory. A reader's
+  `refresh` returns one when the registry changed since its last call, so
+  the ACL server and the ingest worker reload only then.
+- The caller makes the ids, from the operating system's random source, and
+  `check` refuses one that the registry ever held, as it does a key. Names
+  are unique among live topics and among live identities, so a deleted
+  topic's name can be given again.
+- An identity is issued a topic exactly when it can read or write, and
+  keeps it: taking reading and writing away leaves the topic in place, and
+  an identity issued none can never gain them.
+- `authorize` is a pure function of a `Registry`. The ACL server checks
+  every request with it before a front passes the request on to a worker,
+  so nothing touches a log or an index unchecked. It denies an unknown or
+  revoked identity, a missing capability, and a deleted topic.
 
 ## Security
 

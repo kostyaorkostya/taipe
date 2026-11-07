@@ -1,0 +1,723 @@
+//! Conformance suite for [`RegistryWrite`] and [`RegistryRead`]
+//! implementations.
+//!
+//! Instantiate it with [`registry_conformance!`](crate::registry_conformance),
+//! passing an expression that returns empty [`Registries`].
+
+#![allow(clippy::missing_panics_doc, reason = "test cases assert")]
+
+use super::{
+    Access, Audited, Capabilities, Change, ChangeError, Denied, Identity, PublicKey, Refusal,
+    Registry, RegistryRead, RegistryWrite, Topic,
+};
+use crate::index::Timestamp;
+use crate::log::{IdentityId, TopicId};
+
+#[macro_export]
+macro_rules! registry_conformance {
+    ($new:expr) => {
+        $crate::registry_conformance!(@tests $new;
+            empty_registry_holds_nothing,
+            created_topic_is_listed,
+            topic_ids_are_never_reused,
+            live_topic_names_are_unique,
+            deleted_topic_frees_its_name,
+            renamed_topic_keeps_its_id,
+            rename_to_its_own_name_is_admitted,
+            rename_of_unknown_or_deleted_topic_is_refused,
+            empty_names_are_refused,
+            deleted_topic_keeps_its_row_and_revokes_its_identities,
+            deleted_topic_cannot_be_deleted_again,
+            added_identity_is_found_by_id_name_and_key,
+            identity_ids_are_never_reused,
+            identity_keys_are_never_reused,
+            live_identity_names_are_unique,
+            revoked_identity_frees_its_name,
+            identity_needs_a_capability,
+            reading_or_writing_needs_a_live_topic,
+            admin_alone_is_issued_no_topic,
+            capabilities_can_be_taken_away,
+            topic_stays_when_reading_and_writing_are_taken_away,
+            topicless_identity_cannot_gain_reading,
+            revoked_identity_keeps_its_row,
+            revoked_identity_cannot_be_changed,
+            authorize_returns_the_identitys_topic,
+            authorize_denies_missing_capability,
+            authorize_denies_revoked_and_unknown_identities,
+            refused_change_changes_nothing,
+            audit_records_applied_changes_in_order,
+            audit_respects_after_and_limit,
+            reader_sees_the_registry_on_first_refresh,
+            reader_sees_each_change_once,
+            reader_ignores_refused_changes,
+        );
+    };
+    (@tests $new:expr; $($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                $crate::registry::conformance::$name(&mut $new());
+            }
+        )*
+    };
+}
+
+/// A registry's writer with a reader of it.
+pub trait Registries {
+    fn writer(&mut self) -> &mut dyn RegistryWrite;
+    fn reader(&mut self) -> &mut dyn RegistryRead;
+}
+
+const AT: Timestamp = Timestamp(1_000);
+
+#[must_use]
+pub fn topic_id(n: u8) -> TopicId {
+    TopicId([n; 16])
+}
+
+#[must_use]
+pub fn identity_id(n: u8) -> IdentityId {
+    IdentityId([n; 16])
+}
+
+#[must_use]
+pub fn key(n: u8) -> PublicKey {
+    PublicKey([n; 32])
+}
+
+#[must_use]
+pub fn create_topic(n: u8, name: &str) -> Change {
+    Change::CreateTopic {
+        id: topic_id(n),
+        name: name.to_owned(),
+    }
+}
+
+/// Returns the change that adds identity `n` with key `n` under `name`.
+#[must_use]
+pub fn add_identity(
+    n: u8,
+    name: &str,
+    capabilities: Capabilities,
+    topic: Option<TopicId>,
+) -> Change {
+    Change::AddIdentity {
+        id: identity_id(n),
+        name: name.to_owned(),
+        key: key(n),
+        capabilities,
+        topic,
+    }
+}
+
+fn apply(registries: &mut dyn Registries, change: Change) {
+    registries.writer().apply(change, AT).expect("apply");
+}
+
+fn refused(registries: &mut dyn Registries, change: Change) -> Refusal {
+    match registries.writer().apply(change, AT) {
+        Err(ChangeError::Refused(refusal)) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn registry(registries: &mut dyn Registries) -> Registry {
+    registries.writer().registry().expect("registry")
+}
+
+fn read(registries: &mut dyn Registries) -> Option<Registry> {
+    registries.reader().refresh().expect("refresh")
+}
+
+/// Applies a topic, `1` named `a`, and a writer of it, identity `1` named
+/// `w`.
+fn topic_with_writer(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(
+        registries,
+        add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
+    );
+}
+
+pub fn empty_registry_holds_nothing(registries: &mut dyn Registries) {
+    let registry = registry(registries);
+    assert_eq!(registry, Registry::default());
+    assert_eq!(registry.topics().count(), 0);
+    assert_eq!(registry.identities().count(), 0);
+    assert_eq!(registries.writer().audit(0, 10).unwrap(), []);
+}
+
+pub fn created_topic_is_listed(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    let registry = registry(registries);
+    let topic = Topic {
+        id: topic_id(1),
+        name: "a".into(),
+        deleted: false,
+    };
+    assert_eq!(registry.topic(topic_id(1)), Some(&topic));
+    assert_eq!(registry.live_topic("a"), Some(&topic));
+    assert_eq!(registry.topics().collect::<Vec<_>>(), [&topic]);
+}
+
+pub fn topic_ids_are_never_reused(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    assert_eq!(
+        refused(registries, create_topic(1, "b")),
+        Refusal::TopicExists
+    );
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(
+        refused(registries, create_topic(1, "b")),
+        Refusal::TopicExists
+    );
+}
+
+pub fn live_topic_names_are_unique(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, create_topic(2, "b"));
+    assert_eq!(
+        refused(registries, create_topic(3, "a")),
+        Refusal::TopicNameTaken
+    );
+    assert_eq!(
+        refused(
+            registries,
+            Change::RenameTopic {
+                id: topic_id(2),
+                name: "a".into(),
+            }
+        ),
+        Refusal::TopicNameTaken
+    );
+}
+
+pub fn deleted_topic_frees_its_name(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    apply(registries, create_topic(2, "a"));
+    let registry = registry(registries);
+    assert_eq!(
+        registry.live_topic("a").map(|topic| topic.id),
+        Some(topic_id(2))
+    );
+    assert_eq!(
+        registry.topic(topic_id(1)).map(|topic| topic.name.as_str()),
+        Some("a")
+    );
+}
+
+pub fn renamed_topic_keeps_its_id(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(
+        registries,
+        Change::RenameTopic {
+            id: topic_id(1),
+            name: "b".into(),
+        },
+    );
+    let registry = registry(registries);
+    assert_eq!(registry.live_topic("a"), None);
+    assert_eq!(
+        registry.live_topic("b").map(|topic| topic.id),
+        Some(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Ok(topic_id(1))
+    );
+}
+
+pub fn rename_to_its_own_name_is_admitted(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(
+        registries,
+        Change::RenameTopic {
+            id: topic_id(1),
+            name: "a".into(),
+        },
+    );
+    assert_eq!(
+        registry(registries).live_topic("a").map(|topic| topic.id),
+        Some(topic_id(1))
+    );
+}
+
+pub fn rename_of_unknown_or_deleted_topic_is_refused(registries: &mut dyn Registries) {
+    let rename = Change::RenameTopic {
+        id: topic_id(1),
+        name: "b".into(),
+    };
+    assert_eq!(refused(registries, rename.clone()), Refusal::UnknownTopic);
+    apply(registries, create_topic(1, "a"));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(refused(registries, rename), Refusal::TopicDeleted);
+}
+
+pub fn empty_names_are_refused(registries: &mut dyn Registries) {
+    assert_eq!(refused(registries, create_topic(1, "")), Refusal::EmptyName);
+    apply(registries, create_topic(1, "a"));
+    assert_eq!(
+        refused(
+            registries,
+            Change::RenameTopic {
+                id: topic_id(1),
+                name: String::new(),
+            }
+        ),
+        Refusal::EmptyName
+    );
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "", Capabilities::WRITE, Some(topic_id(1)))
+        ),
+        Refusal::EmptyName
+    );
+}
+
+pub fn deleted_topic_keeps_its_row_and_revokes_its_identities(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, create_topic(2, "b"));
+    apply(
+        registries,
+        add_identity(2, "r", Capabilities::READ, Some(topic_id(2))),
+    );
+    apply(
+        registries,
+        add_identity(3, "admin", Capabilities::ADMIN, None),
+    );
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+
+    let registry = registry(registries);
+    assert_eq!(
+        registry.topic(topic_id(1)),
+        Some(&Topic {
+            id: topic_id(1),
+            name: "a".into(),
+            deleted: true,
+        })
+    );
+    assert_eq!(registry.live_topic("a"), None);
+    let revoked = |n| {
+        registry
+            .identity(identity_id(n))
+            .map(|identity| identity.revoked)
+    };
+    assert_eq!(revoked(1), Some(true));
+    assert_eq!(revoked(2), Some(false));
+    assert_eq!(revoked(3), Some(false));
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Err(Denied::Revoked)
+    );
+}
+
+pub fn deleted_topic_cannot_be_deleted_again(registries: &mut dyn Registries) {
+    let delete = Change::DeleteTopic { id: topic_id(1) };
+    assert_eq!(refused(registries, delete.clone()), Refusal::UnknownTopic);
+    apply(registries, create_topic(1, "a"));
+    apply(registries, delete.clone());
+    assert_eq!(refused(registries, delete), Refusal::TopicDeleted);
+}
+
+pub fn added_identity_is_found_by_id_name_and_key(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    let identity = Identity {
+        id: identity_id(1),
+        name: "w".into(),
+        key: key(1),
+        capabilities: Capabilities::WRITE,
+        topic: Some(topic_id(1)),
+        revoked: false,
+    };
+    let registry = registry(registries);
+    assert_eq!(registry.identity(identity_id(1)), Some(&identity));
+    assert_eq!(registry.live_identity("w"), Some(&identity));
+    assert_eq!(registry.identity_by_key(&key(1)), Some(&identity));
+    assert_eq!(registry.identity_by_key(&key(2)), None);
+    assert_eq!(registry.identities().collect::<Vec<_>>(), [&identity]);
+}
+
+pub fn identity_ids_are_never_reused(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    let again = Change::AddIdentity {
+        id: identity_id(1),
+        name: "other".into(),
+        key: key(9),
+        capabilities: Capabilities::WRITE,
+        topic: Some(topic_id(1)),
+    };
+    assert_eq!(refused(registries, again.clone()), Refusal::IdentityExists);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    assert_eq!(refused(registries, again), Refusal::IdentityExists);
+}
+
+pub fn identity_keys_are_never_reused(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    let again = Change::AddIdentity {
+        id: identity_id(2),
+        name: "other".into(),
+        key: key(1),
+        capabilities: Capabilities::WRITE,
+        topic: Some(topic_id(1)),
+    };
+    assert_eq!(refused(registries, again.clone()), Refusal::KeyTaken);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    assert_eq!(refused(registries, again), Refusal::KeyTaken);
+}
+
+pub fn live_identity_names_are_unique(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(2, "w", Capabilities::READ, Some(topic_id(1)))
+        ),
+        Refusal::IdentityNameTaken
+    );
+}
+
+pub fn revoked_identity_frees_its_name(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    apply(
+        registries,
+        add_identity(2, "w", Capabilities::WRITE, Some(topic_id(1))),
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry.live_identity("w").map(|identity| identity.id),
+        Some(identity_id(2))
+    );
+}
+
+pub fn identity_needs_a_capability(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "w", Capabilities::default(), Some(topic_id(1)))
+        ),
+        Refusal::NoCapabilities
+    );
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "w", Capabilities::default(), None)
+        ),
+        Refusal::NoCapabilities
+    );
+}
+
+pub fn reading_or_writing_needs_a_live_topic(registries: &mut dyn Registries) {
+    assert_eq!(
+        refused(registries, add_identity(1, "r", Capabilities::READ, None)),
+        Refusal::TopicRequired
+    );
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1)))
+        ),
+        Refusal::UnknownTopic
+    );
+    apply(registries, create_topic(1, "a"));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1)))
+        ),
+        Refusal::TopicDeleted
+    );
+}
+
+pub fn admin_alone_is_issued_no_topic(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, "admin", Capabilities::ADMIN, Some(topic_id(1)))
+        ),
+        Refusal::TopicNotAllowed
+    );
+    apply(
+        registries,
+        add_identity(1, "admin", Capabilities::ADMIN, None),
+    );
+    let both = Capabilities {
+        admin: true,
+        ..Capabilities::READ
+    };
+    apply(registries, add_identity(2, "both", both, Some(topic_id(1))));
+    assert_eq!(
+        registry(registries).authorize(identity_id(2), Access::Read),
+        Ok(topic_id(1))
+    );
+}
+
+pub fn capabilities_can_be_taken_away(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    let both = Capabilities {
+        read: true,
+        ..Capabilities::WRITE
+    };
+    apply(registries, add_identity(1, "rw", both, Some(topic_id(1))));
+    apply(
+        registries,
+        Change::SetCapabilities {
+            id: identity_id(1),
+            capabilities: Capabilities::READ,
+        },
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Read),
+        Ok(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Err(Denied::Lacks(Access::Write))
+    );
+    assert_eq!(
+        refused(
+            registries,
+            Change::SetCapabilities {
+                id: identity_id(1),
+                capabilities: Capabilities::default(),
+            }
+        ),
+        Refusal::NoCapabilities
+    );
+}
+
+pub fn topic_stays_when_reading_and_writing_are_taken_away(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    let both = Capabilities {
+        admin: true,
+        ..Capabilities::WRITE
+    };
+    apply(registries, add_identity(1, "aw", both, Some(topic_id(1))));
+    apply(
+        registries,
+        Change::SetCapabilities {
+            id: identity_id(1),
+            capabilities: Capabilities::ADMIN,
+        },
+    );
+    apply(
+        registries,
+        Change::SetCapabilities {
+            id: identity_id(1),
+            capabilities: Capabilities::WRITE,
+        },
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry
+            .identity(identity_id(1))
+            .and_then(|identity| identity.topic),
+        Some(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Ok(topic_id(1))
+    );
+}
+
+pub fn topicless_identity_cannot_gain_reading(registries: &mut dyn Registries) {
+    apply(
+        registries,
+        add_identity(1, "admin", Capabilities::ADMIN, None),
+    );
+    assert_eq!(
+        refused(
+            registries,
+            Change::SetCapabilities {
+                id: identity_id(1),
+                capabilities: Capabilities::READ,
+            }
+        ),
+        Refusal::TopicRequired
+    );
+}
+
+pub fn revoked_identity_keeps_its_row(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    let registry = registry(registries);
+    let identity = registry.identity(identity_id(1)).expect("identity");
+    assert!(identity.revoked);
+    assert_eq!(identity.name, "w");
+    assert_eq!(
+        registry
+            .identity_by_key(&key(1))
+            .map(|identity| identity.id),
+        Some(identity_id(1))
+    );
+    assert_eq!(registry.live_identity("w"), None);
+}
+
+pub fn revoked_identity_cannot_be_changed(registries: &mut dyn Registries) {
+    let revoke = Change::RevokeIdentity { id: identity_id(1) };
+    let set = Change::SetCapabilities {
+        id: identity_id(1),
+        capabilities: Capabilities::READ,
+    };
+    assert_eq!(
+        refused(registries, revoke.clone()),
+        Refusal::UnknownIdentity
+    );
+    assert_eq!(refused(registries, set.clone()), Refusal::UnknownIdentity);
+    topic_with_writer(registries);
+    apply(registries, revoke.clone());
+    assert_eq!(refused(registries, revoke), Refusal::IdentityRevoked);
+    assert_eq!(refused(registries, set), Refusal::IdentityRevoked);
+}
+
+pub fn authorize_returns_the_identitys_topic(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, create_topic(2, "b"));
+    apply(
+        registries,
+        add_identity(2, "r", Capabilities::READ, Some(topic_id(2))),
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Ok(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(2), Access::Read),
+        Ok(topic_id(2))
+    );
+}
+
+pub fn authorize_denies_missing_capability(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(
+        registries,
+        add_identity(2, "admin", Capabilities::ADMIN, None),
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Read),
+        Err(Denied::Lacks(Access::Read))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(2), Access::Write),
+        Err(Denied::Lacks(Access::Write))
+    );
+}
+
+pub fn authorize_denies_revoked_and_unknown_identities(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write),
+        Err(Denied::Revoked)
+    );
+    assert_eq!(
+        registry.authorize(identity_id(2), Access::Write),
+        Err(Denied::UnknownIdentity)
+    );
+}
+
+pub fn refused_change_changes_nothing(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    let before = registry(registries);
+    let audit = registries.writer().audit(0, 10).unwrap();
+    refused(registries, create_topic(1, "c"));
+    refused(
+        registries,
+        add_identity(1, "x", Capabilities::READ, Some(topic_id(1))),
+    );
+    assert_eq!(registry(registries), before);
+    assert_eq!(registries.writer().audit(0, 10).unwrap(), audit);
+}
+
+pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
+    let changes = [
+        create_topic(1, "a"),
+        Change::RenameTopic {
+            id: topic_id(1),
+            name: "b".into(),
+        },
+        add_identity(
+            1,
+            "rw",
+            Capabilities {
+                read: true,
+                ..Capabilities::WRITE
+            },
+            Some(topic_id(1)),
+        ),
+        add_identity(2, "admin", Capabilities::ADMIN, None),
+        Change::SetCapabilities {
+            id: identity_id(1),
+            capabilities: Capabilities::READ,
+        },
+        Change::RevokeIdentity { id: identity_id(2) },
+        Change::DeleteTopic { id: topic_id(1) },
+    ];
+    for (n, change) in (0i64..).zip(&changes) {
+        registries
+            .writer()
+            .apply(change.clone(), Timestamp(n * 10))
+            .expect("apply");
+    }
+    refused(registries, create_topic(1, "c"));
+    let expected: Vec<_> = (1u64..)
+        .zip(changes)
+        .map(|(seq, change)| Audited {
+            seq,
+            at: Timestamp((seq.cast_signed() - 1) * 10),
+            change,
+        })
+        .collect();
+    assert_eq!(registries.writer().audit(0, 100).unwrap(), expected);
+}
+
+pub fn audit_respects_after_and_limit(registries: &mut dyn Registries) {
+    for n in 1..=5 {
+        apply(registries, create_topic(n, &n.to_string()));
+    }
+    let seqs = |audit: Vec<Audited>| audit.iter().map(|audited| audited.seq).collect::<Vec<_>>();
+    let writer = registries.writer();
+    assert_eq!(seqs(writer.audit(0, 2).unwrap()), [1, 2]);
+    assert_eq!(seqs(writer.audit(2, 2).unwrap()), [3, 4]);
+    assert_eq!(seqs(writer.audit(4, 10).unwrap()), [5]);
+    assert_eq!(seqs(writer.audit(5, 10).unwrap()), Vec::<u64>::new());
+    assert_eq!(seqs(writer.audit(0, 0).unwrap()), Vec::<u64>::new());
+}
+
+pub fn reader_sees_the_registry_on_first_refresh(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    assert_eq!(read(registries), Some(registry(registries)));
+    assert_eq!(read(registries), None);
+}
+
+pub fn reader_sees_each_change_once(registries: &mut dyn Registries) {
+    assert_eq!(read(registries), Some(Registry::default()));
+    assert_eq!(read(registries), None);
+    topic_with_writer(registries);
+    let seen = read(registries).expect("changed");
+    assert_eq!(seen, registry(registries));
+    assert_eq!(read(registries), None);
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    let seen = read(registries).expect("changed");
+    assert_eq!(
+        seen.authorize(identity_id(1), Access::Write),
+        Err(Denied::Revoked)
+    );
+    assert_eq!(read(registries), None);
+}
+
+pub fn reader_ignores_refused_changes(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    read(registries);
+    refused(registries, create_topic(1, "b"));
+    assert_eq!(read(registries), None);
+}

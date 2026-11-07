@@ -1,0 +1,454 @@
+//! The topic registry: the topics and identities in the control database,
+//! which the admin server alone changes and every other process reads.
+
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+mod memory;
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::index::Timestamp;
+use crate::log::{IdentityId, StorageError, TopicId};
+
+pub use memory::{MemoryRegistry, MemoryRegistryReader};
+
+/// The registry as its writer reaches it.
+pub trait RegistryWrite {
+    /// Returns the registry as of the last change applied.
+    fn registry(&self) -> Result<Registry, StorageError>;
+
+    /// Applies `change` if [`Registry::check`] admits it, recording it in the
+    /// audit log at `at` in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChangeError::Refused`] if the registry refuses `change`, and
+    /// [`ChangeError::Storage`] if the store fails. In both cases nothing is
+    /// changed or recorded.
+    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError>;
+
+    /// Returns the applied changes after `after`, oldest first, at most
+    /// `limit` of them. The first change has `seq` 1.
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
+}
+
+/// The registry as a reader reaches it, seeing the writer's changes.
+pub trait RegistryRead {
+    /// Returns the registry if it changed since the last call, and on the
+    /// first call. A registry that does not exist yet reads as empty.
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError>;
+}
+
+/// An X25519 public key, an identity's credential.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PublicKey(pub [u8; 32]);
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Topic {
+    pub id: TopicId,
+    pub name: String,
+    pub deleted: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Identity {
+    pub id: IdentityId,
+    pub name: String,
+    pub key: PublicKey,
+    pub capabilities: Capabilities,
+    /// The topic it reads or writes, which never changes. Issued only to an
+    /// identity that can read or write, and kept if it later can neither.
+    pub topic: Option<TopicId>,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(clippy::struct_excessive_bools, reason = "one flag per capability")]
+pub struct Capabilities {
+    pub read: bool,
+    pub write: bool,
+    pub admin: bool,
+}
+
+impl Capabilities {
+    pub const READ: Self = Self {
+        read: true,
+        write: false,
+        admin: false,
+    };
+    pub const WRITE: Self = Self {
+        read: false,
+        write: true,
+        admin: false,
+    };
+    pub const ADMIN: Self = Self {
+        read: false,
+        write: false,
+        admin: true,
+    };
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !(self.read || self.write || self.admin)
+    }
+
+    /// Whether holding these capabilities takes a topic.
+    #[must_use]
+    pub const fn needs_topic(self) -> bool {
+        self.read || self.write
+    }
+
+    #[must_use]
+    pub const fn allows(self, access: Access) -> bool {
+        match access {
+            Access::Read => self.read,
+            Access::Write => self.write,
+        }
+    }
+}
+
+/// What a request does to its identity's topic.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// A change to the registry, as the admin server applies it and the audit
+/// log records it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Change {
+    CreateTopic {
+        id: TopicId,
+        name: String,
+    },
+    RenameTopic {
+        id: TopicId,
+        name: String,
+    },
+    /// Marks the topic deleted and revokes every identity of it.
+    DeleteTopic {
+        id: TopicId,
+    },
+    AddIdentity {
+        id: IdentityId,
+        name: String,
+        key: PublicKey,
+        capabilities: Capabilities,
+        topic: Option<TopicId>,
+    },
+    SetCapabilities {
+        id: IdentityId,
+        capabilities: Capabilities,
+    },
+    RevokeIdentity {
+        id: IdentityId,
+    },
+}
+
+/// A change as the audit log keeps it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Audited {
+    pub seq: u64,
+    pub at: Timestamp,
+    pub change: Change,
+}
+
+/// Why the registry refuses a change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Refusal {
+    #[error("a name must not be empty")]
+    EmptyName,
+    #[error("a topic with this id exists or existed")]
+    TopicExists,
+    #[error("another topic has this name")]
+    TopicNameTaken,
+    #[error("no such topic")]
+    UnknownTopic,
+    #[error("the topic is deleted")]
+    TopicDeleted,
+    #[error("an identity with this id exists or existed")]
+    IdentityExists,
+    #[error("another identity has this name")]
+    IdentityNameTaken,
+    #[error("an identity with this key exists or existed")]
+    KeyTaken,
+    #[error("no such identity")]
+    UnknownIdentity,
+    #[error("the identity is revoked")]
+    IdentityRevoked,
+    #[error("an identity needs at least one capability")]
+    NoCapabilities,
+    #[error("reading or writing takes a topic")]
+    TopicRequired,
+    #[error("only an identity that reads or writes is issued a topic")]
+    TopicNotAllowed,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChangeError {
+    #[error("refused: {0}")]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// Why [`Registry::authorize`] denies a request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Denied {
+    #[error("no such identity")]
+    UnknownIdentity,
+    #[error("the identity is revoked")]
+    Revoked,
+    #[error("the identity lacks {0:?} access")]
+    Lacks(Access),
+    #[error("the identity's topic is deleted")]
+    TopicDeleted,
+}
+
+/// The registry at one point: every topic and identity it ever held, those
+/// deleted or revoked included.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Registry {
+    topics: BTreeMap<TopicId, Topic>,
+    identities: BTreeMap<IdentityId, Identity>,
+    keys: HashMap<PublicKey, IdentityId>,
+}
+
+impl Registry {
+    /// Builds a registry from its rows as a store holds them.
+    pub fn new(
+        topics: impl IntoIterator<Item = Topic>,
+        identities: impl IntoIterator<Item = Identity>,
+    ) -> Self {
+        let mut registry = Self::default();
+        for topic in topics {
+            registry.topics.insert(topic.id, topic);
+        }
+        for identity in identities {
+            registry.keys.insert(identity.key, identity.id);
+            registry.identities.insert(identity.id, identity);
+        }
+        registry
+    }
+
+    pub fn topics(&self) -> impl Iterator<Item = &Topic> {
+        self.topics.values()
+    }
+
+    pub fn identities(&self) -> impl Iterator<Item = &Identity> {
+        self.identities.values()
+    }
+
+    pub fn topic(&self, id: TopicId) -> Option<&Topic> {
+        self.topics.get(&id)
+    }
+
+    /// Returns the topic named `name` that is not deleted.
+    pub fn live_topic(&self, name: &str) -> Option<&Topic> {
+        self.topics
+            .values()
+            .find(|topic| !topic.deleted && topic.name == name)
+    }
+
+    pub fn identity(&self, id: IdentityId) -> Option<&Identity> {
+        self.identities.get(&id)
+    }
+
+    /// Returns the identity named `name` that is not revoked.
+    pub fn live_identity(&self, name: &str) -> Option<&Identity> {
+        self.identities
+            .values()
+            .find(|identity| !identity.revoked && identity.name == name)
+    }
+
+    pub fn identity_by_key(&self, key: &PublicKey) -> Option<&Identity> {
+        self.keys.get(key).and_then(|id| self.identities.get(id))
+    }
+
+    /// Returns the topic that `identity` may `access`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Denied`] if the identity is unknown or revoked, lacks the
+    /// capability, or its topic is deleted.
+    pub fn authorize(&self, identity: IdentityId, access: Access) -> Result<TopicId, Denied> {
+        let identity = self.identity(identity).ok_or(Denied::UnknownIdentity)?;
+        if identity.revoked {
+            return Err(Denied::Revoked);
+        }
+        let topic = identity
+            .topic
+            .filter(|_| identity.capabilities.allows(access))
+            .ok_or(Denied::Lacks(access))?;
+        if self.topic(topic).is_none_or(|topic| topic.deleted) {
+            return Err(Denied::TopicDeleted);
+        }
+        Ok(topic)
+    }
+
+    /// Decides whether `change` may be applied to this registry. Every store
+    /// decides through this, so they refuse alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`Refusal`] that applies.
+    pub fn check(&self, change: &Change) -> Result<(), Refusal> {
+        match change {
+            Change::CreateTopic { id, name } => {
+                check_name(name)?;
+                if self.topics.contains_key(id) {
+                    return Err(Refusal::TopicExists);
+                }
+                self.check_topic_name(name, None)
+            }
+            Change::RenameTopic { id, name } => {
+                check_name(name)?;
+                self.live_topic_of(*id)?;
+                self.check_topic_name(name, Some(*id))
+            }
+            Change::DeleteTopic { id } => self.live_topic_of(*id).map(drop),
+            Change::AddIdentity {
+                id,
+                name,
+                key,
+                capabilities,
+                topic,
+            } => {
+                check_name(name)?;
+                if self.identities.contains_key(id) {
+                    return Err(Refusal::IdentityExists);
+                }
+                if self.keys.contains_key(key) {
+                    return Err(Refusal::KeyTaken);
+                }
+                if self.live_identity(name).is_some() {
+                    return Err(Refusal::IdentityNameTaken);
+                }
+                check_capabilities(*capabilities, topic.is_some())?;
+                if topic.is_some() && !capabilities.needs_topic() {
+                    return Err(Refusal::TopicNotAllowed);
+                }
+                match topic {
+                    Some(topic) => self.live_topic_of(*topic).map(drop),
+                    None => Ok(()),
+                }
+            }
+            Change::SetCapabilities { id, capabilities } => {
+                let identity = self.live_identity_of(*id)?;
+                check_capabilities(*capabilities, identity.topic.is_some())
+            }
+            Change::RevokeIdentity { id } => self.live_identity_of(*id).map(drop),
+        }
+    }
+
+    /// Applies `change`, which [`check`](Self::check) must have admitted.
+    pub fn apply(&mut self, change: &Change) {
+        match change {
+            Change::CreateTopic { id, name } => {
+                self.topics.insert(
+                    *id,
+                    Topic {
+                        id: *id,
+                        name: name.clone(),
+                        deleted: false,
+                    },
+                );
+            }
+            Change::RenameTopic { id, name } => {
+                if let Some(topic) = self.topics.get_mut(id) {
+                    topic.name.clone_from(name);
+                }
+            }
+            Change::DeleteTopic { id } => {
+                if let Some(topic) = self.topics.get_mut(id) {
+                    topic.deleted = true;
+                }
+                for identity in self.identities.values_mut() {
+                    if identity.topic == Some(*id) {
+                        identity.revoked = true;
+                    }
+                }
+            }
+            Change::AddIdentity {
+                id,
+                name,
+                key,
+                capabilities,
+                topic,
+            } => {
+                self.keys.insert(*key, *id);
+                self.identities.insert(
+                    *id,
+                    Identity {
+                        id: *id,
+                        name: name.clone(),
+                        key: *key,
+                        capabilities: *capabilities,
+                        topic: *topic,
+                        revoked: false,
+                    },
+                );
+            }
+            Change::SetCapabilities { id, capabilities } => {
+                if let Some(identity) = self.identities.get_mut(id) {
+                    identity.capabilities = *capabilities;
+                }
+            }
+            Change::RevokeIdentity { id } => {
+                if let Some(identity) = self.identities.get_mut(id) {
+                    identity.revoked = true;
+                }
+            }
+        }
+    }
+
+    fn live_topic_of(&self, id: TopicId) -> Result<&Topic, Refusal> {
+        let topic = self.topic(id).ok_or(Refusal::UnknownTopic)?;
+        if topic.deleted {
+            return Err(Refusal::TopicDeleted);
+        }
+        Ok(topic)
+    }
+
+    fn live_identity_of(&self, id: IdentityId) -> Result<&Identity, Refusal> {
+        let identity = self.identity(id).ok_or(Refusal::UnknownIdentity)?;
+        if identity.revoked {
+            return Err(Refusal::IdentityRevoked);
+        }
+        Ok(identity)
+    }
+
+    fn check_topic_name(&self, name: &str, renamed: Option<TopicId>) -> Result<(), Refusal> {
+        match self.live_topic(name) {
+            Some(topic) if Some(topic.id) != renamed => Err(Refusal::TopicNameTaken),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn check_name(name: &str) -> Result<(), Refusal> {
+    if name.is_empty() {
+        return Err(Refusal::EmptyName);
+    }
+    Ok(())
+}
+
+fn check_capabilities(capabilities: Capabilities, has_topic: bool) -> Result<(), Refusal> {
+    if capabilities.is_empty() {
+        return Err(Refusal::NoCapabilities);
+    }
+    if capabilities.needs_topic() && !has_topic {
+        return Err(Refusal::TopicRequired);
+    }
+    Ok(())
+}
