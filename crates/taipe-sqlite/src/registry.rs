@@ -82,27 +82,12 @@ impl SqliteRegistry {
             .map_err(Error::from)?;
         Ok(Self { conn })
     }
-
-    fn audit_rows(&self, after: u64, limit: usize) -> Result<Vec<Audited>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, at, kind, topic, identity, name, public_key,
-                    can_read, can_search, can_write, can_admin
-             FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
-        )?;
-        let audit = stmt
-            .query_map(
-                named_params! { ":after": bound(after), ":limit": bound(limit) },
-                audited,
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(audit)
-    }
 }
 
 impl RegistryWrite for SqliteRegistry {
     fn registry(&self) -> Result<Registry, StorageError> {
         let tx = self.conn.unchecked_transaction().map_err(Error::from)?;
-        Ok(load(&tx)?)
+        Ok(Tables(&tx).load()?)
     }
 
     fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
@@ -110,15 +95,16 @@ impl RegistryWrite for SqliteRegistry {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
-        load(&tx)?.check(&change)?;
-        write(&tx, &change)?;
-        record(&tx, &change, at)?;
+        let tables = Tables(&tx);
+        tables.load()?.check(&change)?;
+        tables.write(&change)?;
+        tables.record(&change, at)?;
         tx.commit().map_err(Error::from)?;
         Ok(())
     }
 
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
-        Ok(self.audit_rows(after, limit)?)
+        Ok(Tables(&self.conn).audit(after, limit)?)
     }
 }
 
@@ -171,115 +157,165 @@ impl RegistryRead for SqliteRegistryReader {
                 return Ok((version, None));
             }
             let tx = conn.unchecked_transaction().map_err(Error::from)?;
-            Ok((version, Some(load(&tx)?)))
+            Ok((version, Some(Tables(&tx).load()?)))
         })?;
         self.seen = Some(version);
         Ok(registry)
     }
 }
 
-fn load(conn: &Connection) -> Result<Registry> {
-    let topics = conn
-        .prepare_cached("SELECT id, name, deleted FROM topics")?
-        .query_map([], |row| {
-            Ok(Topic {
-                id: TopicId(row.get("id")?),
-                name: row.get("name")?,
-                deleted: row.get("deleted")?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let identities = conn
-        .prepare_cached(
-            "SELECT id, name, public_key, can_read, can_search, can_write, can_admin, topic,
-                    revoked
-             FROM identities",
-        )?
-        .query_map([], |row| {
-            Ok(Identity {
-                id: IdentityId(row.get("id")?),
-                name: row.get("name")?,
-                key: PublicKey(row.get("public_key")?),
-                capabilities: capabilities(row)?,
-                topic: row.get::<_, Option<_>>("topic")?.map(TopicId),
-                revoked: row.get("revoked")?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Registry::new(topics, identities))
-}
+/// The control database's tables, as one connection reaches them, inside
+/// a transaction or not.
+#[derive(Clone, Copy)]
+struct Tables<'c>(&'c Connection);
 
-fn capabilities(row: &Row<'_>) -> rusqlite::Result<Capabilities> {
-    Ok(Capabilities {
-        read: row.get("can_read")?,
-        search: row.get("can_search")?,
-        write: row.get("can_write")?,
-        admin: row.get("can_admin")?,
-    })
-}
-
-/// Stores `change`, which the registry has admitted.
-fn write(conn: &Connection, change: &Change) -> Result<()> {
-    match change {
-        Change::CreateTopic { id, name } => {
-            conn.prepare_cached("INSERT INTO topics (id, name, deleted) VALUES (:id, :name, 0)")?
-                .execute(named_params! { ":id": id.0, ":name": name })?;
-        }
-        Change::RenameTopic { id, name } => {
-            conn.prepare_cached("UPDATE topics SET name = :name WHERE id = :id")?
-                .execute(named_params! { ":id": id.0, ":name": name })?;
-        }
-        Change::DeleteTopic { id } => {
-            conn.prepare_cached("UPDATE topics SET deleted = 1 WHERE id = :id")?
-                .execute(named_params! { ":id": id.0 })?;
-            conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
-                .execute(named_params! { ":id": id.0 })?;
-        }
-        Change::AddIdentity {
-            id,
-            name,
-            key,
-            capabilities,
-            topic,
-        } => {
-            conn.prepare_cached(
-                "INSERT INTO identities
-                     (id, name, public_key, can_read, can_search, can_write, can_admin, topic,
-                      revoked)
-                 VALUES (:id, :name, :key, :read, :search, :write, :admin, :topic, 0)",
+impl Tables<'_> {
+    fn load(self) -> Result<Registry> {
+        let Self(conn) = self;
+        let topics = conn
+            .prepare_cached("SELECT id, name, deleted FROM topics")?
+            .query_map([], |row| {
+                Ok(Topic {
+                    id: TopicId(row.get("id")?),
+                    name: row.get("name")?,
+                    deleted: row.get("deleted")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let identities = conn
+            .prepare_cached(
+                "SELECT id, name, public_key, can_read, can_search, can_write, can_admin, topic,
+                        revoked
+                 FROM identities",
             )?
-            .execute(named_params! {
-                ":id": id.0,
-                ":name": name,
-                ":key": key.0,
-                ":read": capabilities.read,
-                ":search": capabilities.search,
-                ":write": capabilities.write,
-                ":admin": capabilities.admin,
-                ":topic": topic.map(|topic| topic.0),
-            })?;
-        }
-        Change::SetCapabilities { id, capabilities } => {
-            conn.prepare_cached(
-                "UPDATE identities
-                 SET can_read = :read, can_search = :search, can_write = :write,
-                     can_admin = :admin
-                 WHERE id = :id",
-            )?
-            .execute(named_params! {
-                ":id": id.0,
-                ":read": capabilities.read,
-                ":search": capabilities.search,
-                ":write": capabilities.write,
-                ":admin": capabilities.admin,
-            })?;
-        }
-        Change::RevokeIdentity { id } => {
-            conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE id = :id")?
-                .execute(named_params! { ":id": id.0 })?;
-        }
+            .query_map([], |row| {
+                Ok(Identity {
+                    id: IdentityId(row.get("id")?),
+                    name: row.get("name")?,
+                    key: PublicKey(row.get("public_key")?),
+                    capabilities: Self::capabilities(row)?,
+                    topic: row.get::<_, Option<_>>("topic")?.map(TopicId),
+                    revoked: row.get("revoked")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Registry::new(topics, identities))
     }
-    Ok(())
+
+    fn capabilities(row: &Row<'_>) -> rusqlite::Result<Capabilities> {
+        Ok(Capabilities {
+            read: row.get("can_read")?,
+            search: row.get("can_search")?,
+            write: row.get("can_write")?,
+            admin: row.get("can_admin")?,
+        })
+    }
+
+    /// Stores `change`, which the registry has admitted.
+    fn write(self, change: &Change) -> Result<()> {
+        let Self(conn) = self;
+        match change {
+            Change::CreateTopic { id, name } => {
+                conn.prepare_cached(
+                    "INSERT INTO topics (id, name, deleted) VALUES (:id, :name, 0)",
+                )?
+                .execute(named_params! { ":id": id.0, ":name": name })?;
+            }
+            Change::RenameTopic { id, name } => {
+                conn.prepare_cached("UPDATE topics SET name = :name WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0, ":name": name })?;
+            }
+            Change::DeleteTopic { id } => {
+                conn.prepare_cached("UPDATE topics SET deleted = 1 WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0 })?;
+                conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
+                    .execute(named_params! { ":id": id.0 })?;
+            }
+            Change::AddIdentity {
+                id,
+                name,
+                key,
+                capabilities,
+                topic,
+            } => {
+                conn.prepare_cached(
+                    "INSERT INTO identities
+                         (id, name, public_key, can_read, can_search, can_write, can_admin, topic,
+                          revoked)
+                     VALUES (:id, :name, :key, :read, :search, :write, :admin, :topic, 0)",
+                )?
+                .execute(named_params! {
+                    ":id": id.0,
+                    ":name": name,
+                    ":key": key.0,
+                    ":read": capabilities.read,
+                    ":search": capabilities.search,
+                    ":write": capabilities.write,
+                    ":admin": capabilities.admin,
+                    ":topic": topic.map(|topic| topic.0),
+                })?;
+            }
+            Change::SetCapabilities { id, capabilities } => {
+                conn.prepare_cached(
+                    "UPDATE identities
+                     SET can_read = :read, can_search = :search, can_write = :write,
+                         can_admin = :admin
+                     WHERE id = :id",
+                )?
+                .execute(named_params! {
+                    ":id": id.0,
+                    ":read": capabilities.read,
+                    ":search": capabilities.search,
+                    ":write": capabilities.write,
+                    ":admin": capabilities.admin,
+                })?;
+            }
+            Change::RevokeIdentity { id } => {
+                conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0 })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record(self, change: &Change, at: Timestamp) -> Result<()> {
+        let Self(conn) = self;
+        let row = AuditRow::from(change);
+        conn.prepare_cached(
+            "INSERT INTO audit
+                 (at, kind, topic, identity, name, public_key,
+                  can_read, can_search, can_write, can_admin)
+             VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :search, :write, :admin)",
+        )?
+        .execute(named_params! {
+            ":at": at.0,
+            ":kind": row.kind,
+            ":topic": row.topic,
+            ":identity": row.identity,
+            ":name": row.name,
+            ":key": row.key,
+            ":read": row.capabilities.map(|capabilities| capabilities.read),
+            ":search": row.capabilities.map(|capabilities| capabilities.search),
+            ":write": row.capabilities.map(|capabilities| capabilities.write),
+            ":admin": row.capabilities.map(|capabilities| capabilities.admin),
+        })?;
+        Ok(())
+    }
+
+    fn audit(self, after: u64, limit: usize) -> Result<Vec<Audited>> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT seq, at, kind, topic, identity, name, public_key,
+                    can_read, can_search, can_write, can_admin
+             FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
+        )?;
+        let audit = stmt
+            .query_map(
+                named_params! { ":after": bound(after), ":limit": bound(limit) },
+                AuditRow::audited,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(audit)
+    }
 }
 
 /// The audit columns that hold a change, those it does not use left null.
@@ -371,57 +407,34 @@ impl AuditRow {
             _ => return None,
         })
     }
-}
 
-fn record(conn: &Connection, change: &Change, at: Timestamp) -> Result<()> {
-    let row = AuditRow::from(change);
-    conn.prepare_cached(
-        "INSERT INTO audit
-             (at, kind, topic, identity, name, public_key,
-              can_read, can_search, can_write, can_admin)
-         VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :search, :write, :admin)",
-    )?
-    .execute(named_params! {
-        ":at": at.0,
-        ":kind": row.kind,
-        ":topic": row.topic,
-        ":identity": row.identity,
-        ":name": row.name,
-        ":key": row.key,
-        ":read": row.capabilities.map(|capabilities| capabilities.read),
-        ":search": row.capabilities.map(|capabilities| capabilities.search),
-        ":write": row.capabilities.map(|capabilities| capabilities.write),
-        ":admin": row.capabilities.map(|capabilities| capabilities.admin),
-    })?;
-    Ok(())
-}
-
-fn audited(row: &Row<'_>) -> rusqlite::Result<Audited> {
-    let capabilities = row
-        .get::<_, Option<bool>>("can_read")?
-        .map(|_| capabilities(row))
-        .transpose()?;
-    let change = AuditRow {
-        kind: row.get("kind")?,
-        topic: row.get("topic")?,
-        identity: row.get("identity")?,
-        name: row.get("name")?,
-        key: row.get("public_key")?,
-        capabilities,
+    fn audited(row: &Row<'_>) -> rusqlite::Result<Audited> {
+        let capabilities = row
+            .get::<_, Option<bool>>("can_read")?
+            .map(|_| Tables::capabilities(row))
+            .transpose()?;
+        let change = Self {
+            kind: row.get("kind")?,
+            topic: row.get("topic")?,
+            identity: row.get("identity")?,
+            name: row.get("name")?,
+            key: row.get("public_key")?,
+            capabilities,
+        }
+        .into_change()
+        .ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Integer,
+                Box::new(FromSqlError::Other("bad audit row".into())),
+            )
+        })?;
+        Ok(Audited {
+            seq: row.get("seq")?,
+            at: Timestamp(row.get("at")?),
+            change,
+        })
     }
-    .into_change()
-    .ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            2,
-            rusqlite::types::Type::Integer,
-            Box::new(FromSqlError::Other("bad audit row".into())),
-        )
-    })?;
-    Ok(Audited {
-        seq: row.get("seq")?,
-        at: Timestamp(row.get("at")?),
-        change,
-    })
 }
 
 #[cfg(test)]

@@ -114,6 +114,16 @@ impl Capabilities {
         self.read || self.search || self.write
     }
 
+    fn check(self, has_topic: bool) -> Result<(), Refusal> {
+        if self.is_empty() {
+            return Err(Refusal::NoCapabilities);
+        }
+        if self.needs_topic() && !has_topic {
+            return Err(Refusal::TopicRequired);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn allows(self, access: Access) -> bool {
         match access {
@@ -319,14 +329,14 @@ impl Registry {
     pub fn check(&self, change: &Change) -> Result<(), Refusal> {
         match change {
             Change::CreateTopic { id, name } => {
-                check_name(name)?;
+                Self::check_name(name)?;
                 if self.topics.contains_key(id) {
                     return Err(Refusal::TopicExists);
                 }
                 self.check_topic_name(name, None)
             }
             Change::RenameTopic { id, name } => {
-                check_name(name)?;
+                Self::check_name(name)?;
                 self.live_topic_of(*id)?;
                 self.check_topic_name(name, Some(*id))
             }
@@ -338,7 +348,7 @@ impl Registry {
                 capabilities,
                 topic,
             } => {
-                check_name(name)?;
+                Self::check_name(name)?;
                 if self.identities.contains_key(id) {
                     return Err(Refusal::IdentityExists);
                 }
@@ -348,7 +358,7 @@ impl Registry {
                 if self.live_identity(name).is_some() {
                     return Err(Refusal::IdentityNameTaken);
                 }
-                check_capabilities(*capabilities, topic.is_some())?;
+                capabilities.check(topic.is_some())?;
                 if topic.is_some() && !capabilities.needs_topic() {
                     return Err(Refusal::TopicNotAllowed);
                 }
@@ -359,7 +369,7 @@ impl Registry {
             }
             Change::SetCapabilities { id, capabilities } => {
                 let identity = self.live_identity_of(*id)?;
-                check_capabilities(*capabilities, identity.topic.is_some())
+                capabilities.check(identity.topic.is_some())
             }
             Change::RevokeIdentity { id } => self.live_identity_of(*id).map(drop),
         }
@@ -442,27 +452,17 @@ impl Registry {
         Ok(identity)
     }
 
+    fn check_name(name: &str) -> Result<(), Refusal> {
+        if name.is_empty() {
+            return Err(Refusal::EmptyName);
+        }
+        Ok(())
+    }
+
     fn check_topic_name(&self, name: &str, renamed: Option<TopicId>) -> Result<(), Refusal> {
         match self.live_topic(name) {
             Some(topic) if Some(topic.id) != renamed => Err(Refusal::TopicNameTaken),
             _ => Ok(()),
         }
     }
-}
-
-fn check_name(name: &str) -> Result<(), Refusal> {
-    if name.is_empty() {
-        return Err(Refusal::EmptyName);
-    }
-    Ok(())
-}
-
-fn check_capabilities(capabilities: Capabilities, has_topic: bool) -> Result<(), Refusal> {
-    if capabilities.is_empty() {
-        return Err(Refusal::NoCapabilities);
-    }
-    if capabilities.needs_topic() && !has_topic {
-        return Err(Refusal::TopicRequired);
-    }
-    Ok(())
 }
