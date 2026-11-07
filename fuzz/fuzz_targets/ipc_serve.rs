@@ -4,10 +4,12 @@ use std::io::{self, Read, Write};
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, Entry};
-use taipe_core::search::Page;
+use taipe_core::log::{self, Appended, Entry, IdentityId, TopicId};
+use taipe_core::registry::Denied;
+use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{BuildId, Method, Protocol, serve};
+use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::query::{self, Queries};
 
@@ -48,12 +50,22 @@ impl ingest::Service for Refuse {
 }
 
 impl query::Service for Refuse {
-    fn search(&mut self, _: query::Search) -> Result<Page, query::SearchError> {
+    fn search(&mut self, _: query::Search, _: &Interrupt) -> Result<Page, query::SearchError> {
         Err(query::SearchError::NotIndexed)
     }
 
     fn show(&mut self, _: query::Show) -> Result<Vec<Entry>, query::ShowError> {
         Err(query::ShowError::Stale)
+    }
+}
+
+impl acl::Service for Refuse {
+    fn hello(&mut self, _: acl::Hello) -> Result<IdentityId, acl::Refused> {
+        Err(acl::Refused::UnknownKey)
+    }
+
+    fn authorize(&mut self, _: acl::Authorize) -> Result<TopicId, acl::AclError> {
+        Err(Denied::UnknownIdentity.into())
     }
 }
 
@@ -123,18 +135,28 @@ fuzz_target!(|data: &[u8]| {
     let _ = match control & 3 {
         0 => serve::<Ingest>(
             &mut stream::<Ingest>(control, rest),
+            None,
             BUILD,
             MAX,
             |request, reply| ingest::dispatch(&mut Refuse, request, reply),
         ),
         1 => serve::<Queries>(
             &mut stream::<Queries>(control, rest),
+            None,
             BUILD,
             MAX,
             |request, reply| query::dispatch(&mut Refuse, request, reply),
         ),
+        2 => serve::<Acl>(
+            &mut stream::<Acl>(control, rest),
+            None,
+            BUILD,
+            MAX,
+            |request, reply| acl::dispatch(&mut Refuse, request, reply),
+        ),
         _ => serve::<Fuzz>(
             &mut stream::<Fuzz>(control, rest),
+            None,
             BUILD,
             MAX,
             |request, reply| reply.answer(request, |request| request),

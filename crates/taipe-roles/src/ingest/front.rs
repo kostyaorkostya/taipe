@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
-use taipe_core::registry::Denied;
+use taipe_core::registry::Access;
 use taipe_ipc::Client;
 use taipe_wire::ingest::{
     AppendFailure, AppendReply, Failure, HeadReply, Hello, IngestServer, Reason, Request,
@@ -22,6 +22,7 @@ use taipe_wire::ingest::{
 use tracing::{debug, warn};
 
 use super::{Append, AppendError, Head, Ingest, LogError};
+use crate::acl::{Acl, AclError, Authorize};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -55,25 +56,6 @@ fn default_max_in_flight() -> u32 {
     32
 }
 
-/// Decides which topic an identity may write.
-pub trait Acl {
-    /// Asks whether `identity` may write, and resolves to its topic. The
-    /// question is sent when this is called, not when the future is first
-    /// polled, so that the questions of pipelined requests overlap.
-    fn authorize(
-        &self,
-        identity: IdentityId,
-    ) -> impl Future<Output = Result<TopicId, AclError>> + 'static;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
-pub enum AclError {
-    #[error(transparent)]
-    Denied(#[from] Denied),
-    #[error("the ACL server did not answer")]
-    Unavailable,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("ingest.line_ceiling and ingest.max_in_flight must be longer than zero")]
@@ -81,20 +63,24 @@ pub enum ConfigError {
 }
 
 /// Serves collectors' connections, passing their requests to the ingest
-/// worker once the ACL server allows them.
-pub struct Front<A> {
+/// worker once its ACL server allows them.
+pub struct Front {
     hello: Hello,
-    acl: A,
+    acl: Client<Acl>,
     worker: Client<Ingest>,
     connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
     next_serial: Cell<u64>,
 }
 
-impl<A: Acl> Front<A> {
+impl Front {
     /// # Errors
     ///
     /// Returns [`ConfigError::Zero`] if the ceiling or the cap is zero.
-    pub fn new(config: Config, acl: A, worker: Client<Ingest>) -> Result<Self, ConfigError> {
+    pub fn new(
+        config: Config,
+        acl: Client<Acl>,
+        worker: Client<Ingest>,
+    ) -> Result<Self, ConfigError> {
         if config.line_ceiling == 0 || config.max_in_flight == 0 {
             return Err(ConfigError::Zero);
         }
@@ -222,7 +208,15 @@ impl<A: Acl> Front<A> {
             loop {
                 match server.next_request() {
                     Ok(Some(request)) => {
-                        let acl = Box::pin(self.acl.authorize(identity));
+                        let call = self.acl.call(Authorize {
+                            identity,
+                            access: Access::Write,
+                        });
+                        let acl = Box::pin(async move {
+                            call.await
+                                .map_err(Unauthorized::Unanswered)?
+                                .map_err(Unauthorized::Refused)
+                        });
                         let _ = authorizing.unbounded_send(Authorizing { acl, request });
                     }
                     Ok(None) => break,
@@ -248,11 +242,11 @@ impl<A: Acl> Front<A> {
             let topic = acl.await;
             let pending: Pending = match (topic, request) {
                 (Err(error), Request::Head { reply, .. }) => {
-                    let (failure, close) = refused(identity, error);
+                    let (failure, close) = error.failure(identity);
                     Box::pin(async move { (Answer::Head(reply, Err(failure)), close) })
                 }
                 (Err(error), Request::Append { reply, .. }) => {
-                    let (failure, close) = refused(identity, error);
+                    let (failure, close) = error.failure(identity);
                     Box::pin(async move { (Answer::Append(reply, Err(failure.into())), close) })
                 }
                 (Ok(topic), Request::Head { path, reply }) => {
@@ -308,7 +302,7 @@ impl Connection {
 }
 
 struct Authorizing {
-    acl: Pin<Box<dyn Future<Output = Result<TopicId, AclError>>>>,
+    acl: Pin<Box<dyn Future<Output = Result<TopicId, Unauthorized>>>>,
     request: Request,
 }
 
@@ -358,13 +352,27 @@ async fn write(connection: &Connection, mut writer: impl AsyncWrite) -> io::Resu
     }
 }
 
-fn refused(identity: IdentityId, error: AclError) -> (Failure, Option<Reason>) {
-    match error {
-        AclError::Denied(denied) => {
-            debug!(?identity, %denied, "request refused");
-            (Failure::Denied, Some(Reason::Denied))
+/// Why a request was not allowed.
+enum Unauthorized {
+    Refused(AclError),
+    Unanswered(taipe_ipc::Error),
+}
+
+impl Unauthorized {
+    /// Returns the failure that answers the request, and whether the
+    /// connection ends after it.
+    fn failure(self, identity: IdentityId) -> (Failure, Option<Reason>) {
+        match self {
+            Self::Refused(AclError::Denied(denied)) => {
+                debug!(?identity, %denied, "request refused");
+                (Failure::Denied, Some(Reason::Denied))
+            }
+            Self::Refused(AclError::Storage(_)) => (Failure::Unavailable, None),
+            Self::Unanswered(error) => {
+                warn!(%error, "the ACL server did not answer");
+                (Failure::Unavailable, Some(Reason::Shutdown))
+            }
         }
-        AclError::Unavailable => (Failure::Unavailable, None),
     }
 }
 

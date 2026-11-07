@@ -19,7 +19,7 @@ are added as new harnesses.
   and query servers are each a front, which speaks the wire protocol, and a
   worker, which holds the databases. The topics and identities live in a
   control database, which an admin server alone writes and an ACL server
-  reads.
+  per front reads.
 - **Query CLI**: the agent-facing tool. Search and retrieve, read-only,
   within one topic.
 - **Admin CLI**: the operator's tool for topics and identities. It talks to
@@ -675,7 +675,7 @@ pub enum Access { Read, Search, Write }
 - A `Registry` is the whole registry at one point, deleted topics and
   revoked identities included, small enough to hold in memory. A reader's
   `refresh` returns one when the registry changed since its last call, so
-  the ACL server and the ingest worker reload only then.
+  the ACL servers and the ingest worker reload only then.
 - The caller makes the ids, from the operating system's random source, and
   `check` refuses one that the registry ever held, as it does a key. Names
   are unique among live topics and among live identities, so a deleted
@@ -795,7 +795,7 @@ prior art.
 | ingest worker | read, write, create, truncate, remove | none | read |
 | indexer | read | read, write, create, truncate, remove | none |
 | query worker | read | read | none |
-| ACL server | none | none | read |
+| ACL servers | none | none | read |
 | admin server | none | none | read, write, create, truncate, remove |
 - A front is the process an attacker reaches first, and it opens no
   database. It terminates Noise, so a worker trusts the identity and topic
@@ -804,11 +804,12 @@ prior art.
   database files, the host's network beyond its listener, or the other
   service's worker. Keeping topics apart from a compromised front would take
   a front per topic.
-- The ACL server is the next process an attacker reaches, and it only reads
-  the control database, so a compromised ACL server can answer wrongly but
-  cannot issue an identity or grant a capability. Only the admin server,
-  behind the Unix socket, can.
-- Workers and the ACL server decode what a front sends, so the internal
+- A front's ACL server is the next process an attacker reaches, and it
+  only reads the control database, so a compromised ACL server can answer
+  its front wrongly but cannot issue an identity or grant a capability, nor
+  answer the other front. Only the admin server, behind the Unix socket,
+  can grant anything.
+- Workers and the ACL servers decode what a front sends, so the internal
   decoders are fuzzed as the wire's are.
 
 ### Content
@@ -972,11 +973,12 @@ ingest server's redaction rules did not recognise when it arrived.
 | Process | Holds | Talks to |
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page | each child, over its control channel |
-| ingest front | the ingest listener | collectors, the ingest worker, the ACL server |
+| ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
 | ingest worker | the logs read-write, the control database read-only | the ingest front |
-| query front | the query listener | query CLIs, the query worker, the ACL server |
+| query front | the query listener | query CLIs, the query worker, the query ACL server |
 | query worker | the logs and the indexes, read-only | the query front |
-| ACL server | the control database, read-only | both fronts |
+| ingest ACL server | the control database, read-only | the ingest front |
+| query ACL server | the control database, read-only | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 
@@ -1049,7 +1051,7 @@ ingest server's redaction rules did not recognise when it arrived.
 - A front hands a connection's requests to its worker in the order it read
   them, so a collector's pipelined appends reach the log in the order it
   sent them. Out of order, every append after the first misplaced one would
-  end in `Conflict` and a resynchronisation. It asks the ACL server about
+  end in `Conflict` and a resynchronisation. It asks its ACL server about
   each request as it reads it, so the questions overlap, and calls the
   worker for a request only once its own answer and every earlier
   request's call are in.
@@ -1070,31 +1072,43 @@ ingest server's redaction rules did not recognise when it arrived.
   with it; a collector reconnects and resends, and conditional appends make
   that safe.
 
-### ACL server
+### ACL servers
 
-- The ACL server opens the control database read-only. A front asks it to
-  look up a client's static key during the handshake and to authorize every
-  request, so a revocation reaches open connections.
+- Each front has an ACL server of its own, a process that runs the same
+  role and opens the control database read-only. A front asks it to look
+  up a client's static key during the handshake and to authorize every
+  request, so a revocation reaches open connections. One per front keeps
+  their restarts apart: a failed ACL server takes down its own front only.
 - It reads `PRAGMA data_version` before answering each request and reloads
   the registry when it changed, so a revocation takes effect on the next
   request rather than after a poll interval. A missing control database
   reads as an empty registry, which denies everything.
 - Collectors, holding `write`, connect to the ingest front, and query CLIs,
   holding `read` and `search`, to the query front. A `search` needs
-  `search` and a `show` needs `read`. Each front has its own channel to the
-  ACL server, which tells them apart by it, so the two listeners never
-  share an identity, nor the per-identity handshake timestamps that guard
-  against replay.
+  `search` and a `show` needs `read`. An ACL server is configured with the
+  accesses its front's requests take, `write` for ingest and `read` and
+  `search` for query, and denies any other, so the two listeners never
+  share an identity: a handshake is refused for an identity that holds
+  none of them. Nor do they share the per-identity handshake timestamps
+  that guard against replay.
+- A handshake is accepted when its key names a live identity and its
+  timestamp is within a freshness window of the server's clock, two minutes
+  by default, and newer than the last one accepted for that identity.
+  Timestamps have nanosecond resolution, so reconnects in quick succession
+  are not taken for replays.
 - The handshake timestamps live in the ACL server's memory only, since a
   write per handshake would make them the control database's busiest
   table. After a restart it accepts only timestamps newer than its start,
   so a handshake recorded before the restart still gets no reply.
+- A registry that cannot be read fails the request as unavailable rather
+  than answering from the registry last read, which may predate a
+  revocation.
 
 ### Admin server
 
 - The admin server serves the admin socket and alone writes the control
   database. It manages topics and identities and nothing else, so it has
-  no channel to any other process: the ACL server and the ingest worker
+  no channel to any other process: the ACL servers and the ingest worker
   see its changes by reading the database, and it restarts alone.
 - Each change commits with its audit record in one transaction.
 
@@ -1117,9 +1131,9 @@ ingest server's redaction rules did not recognise when it arrived.
   asked of every deleted topic, listed or not, so a removal cut short
   between its rename and its delete is finished. Once the worker has read
   a tombstone it refuses the topic even while its log remains; before
-  that, for up to a sync interval, the ACL server already refuses it.
-- A topic is deleted by marking its row, which is kept. The ACL server
-  refuses the topic from that commit on; the ingest worker then removes
+  that, for up to a sync interval, the ACL servers already refuse it.
+- A topic is deleted by marking its row, which is kept. The ACL servers
+  refuse the topic from that commit on; the ingest worker then removes
   its log, and the indexer the index once the log is gone. The query
   worker never hears of the topic again, so on every lookup, for any
   topic, it closes each log and index it holds whose file is gone, and the
@@ -1215,14 +1229,14 @@ ingest server's redaction rules did not recognise when it arrived.
 
 - A process that exits is restarted with backoff, together with every peer
   holding the other end of one of its channels, which needs a fresh
-  socketpair: a worker with its front, the ACL server with both fronts.
+  socketpair: a worker and an ACL server with their front.
   The admin server and the indexer have no such peers and restart alone.
   Collectors and query CLIs reconnect. Later, the starter can hand a front
   a fresh end over its control channel (`SCM_RIGHTS`), so that a front
   outlives its worker.
 - `KillMode=mixed` sends systemd's stop signal to the starter alone. It
   stops the fronts first, which stop accepting and drain, then the workers,
-  the ACL server, the admin server and the indexer; systemd kills what
+  the ACL servers, the admin server and the indexer; systemd kills what
   remains after `TimeoutStopSec=`.
 
 ## Ingestion

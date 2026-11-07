@@ -244,7 +244,11 @@ fn turn(
             Ok(false)
         }
         Err(IndexError::Diverged(lsn)) => {
-            info!(?topic, ?lsn, "the log no longer extends the index; recovering");
+            info!(
+                ?topic,
+                ?lsn,
+                "the log no longer extends the index; recovering"
+            );
             state.recovered = false;
             Ok(true)
         }

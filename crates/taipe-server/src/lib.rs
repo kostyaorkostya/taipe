@@ -11,7 +11,7 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, Cancels};
 use taipe_redact::RuleError;
 use taipe_roles::indexer::Watchdog;
-use taipe_roles::{indexer, ingest, query};
+use taipe_roles::{acl, indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 use tracing::{info_span, warn};
 
@@ -62,6 +62,14 @@ pub struct IngestConfig {
 pub struct QueryConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclConfig {
+    /// Holds the control database under `control/`.
+    pub data: PathBuf,
+    pub acl: acl::Config,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +151,24 @@ pub fn query(
     let _span = info_span!("query").entered();
     let mut readers = SqliteReaders::new(config.data);
     query::Worker::new(&mut readers).serve(stream, Some(cancels), build, max_frame)
+}
+
+/// Runs an ACL server on the control database under `config.data`, read
+/// again whenever it changed, until its front closes `stream`.
+///
+/// # Errors
+///
+/// Returns the channel's error.
+pub fn acl(
+    config: AclConfig,
+    stream: &mut (impl Read + Write),
+    build: BuildId,
+    max_frame: usize,
+) -> Result<(), taipe_ipc::Error> {
+    let _span = info_span!("acl").entered();
+    let mut registry = SqliteRegistryReader::new(&config.data);
+    acl::Server::new(&mut registry, config.acl, jiff::Timestamp::now())
+        .serve(stream, build, max_frame)
 }
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the

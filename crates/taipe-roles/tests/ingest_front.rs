@@ -1,6 +1,3 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::future::{Future, ready};
 use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
@@ -11,13 +8,17 @@ use bytes::Bytes;
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::UnixStream;
+use taipe_core::index::Timestamp;
 use taipe_core::log::{
     self, Appended, Entry, Harness, IdentityId, Line, LogRead, Lsn, MemoryLogs, ReadLimit,
     StreamId, TopicId,
 };
-use taipe_core::registry::{Denied, MemoryRegistry};
+use taipe_core::registry::{
+    Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
+};
 use taipe_ipc::{BuildId, Client};
-use taipe_roles::ingest::front::{Acl, AclError, Config, Front};
+use taipe_roles::acl::{self, Acl};
+use taipe_roles::ingest::front::{Config, Front};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
 
@@ -31,22 +32,58 @@ const CONFIG: Config = Config {
     max_in_flight: 8,
 };
 
-#[derive(Clone, Default)]
-struct Table(Rc<RefCell<HashMap<IdentityId, Result<TopicId, AclError>>>>);
+fn apply(registry: &mut MemoryRegistry, change: Change) {
+    registry.apply(change, Timestamp(0)).unwrap();
+}
 
-impl Acl for Table {
-    fn authorize(
-        &self,
-        identity: IdentityId,
-    ) -> impl Future<Output = Result<TopicId, AclError>> + 'static {
-        ready(
-            self.0
-                .borrow()
-                .get(&identity)
-                .copied()
-                .unwrap_or(Err(AclError::Denied(Denied::UnknownIdentity))),
-        )
+/// Returns a registry where `WRITER` writes `TOPIC` and `REVOKED` is revoked.
+fn registry() -> MemoryRegistry {
+    let mut registry = MemoryRegistry::new();
+    apply(
+        &mut registry,
+        Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        },
+    );
+    for (n, id) in [(7, WRITER), (8, REVOKED)] {
+        apply(
+            &mut registry,
+            Change::AddIdentity {
+                id,
+                name: format!("collector {n}"),
+                key: PublicKey([n; 32]),
+                capabilities: Capabilities {
+                    write: true,
+                    ..Capabilities::default()
+                },
+                topic: Some(TOPIC),
+            },
+        );
     }
+    apply(&mut registry, Change::RevokeIdentity { id: REVOKED });
+    registry
+}
+
+/// Starts an ingest ACL server on a thread of its own, reading `registry`.
+async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let mut reader = registry.reader();
+    thread::spawn(move || {
+        let config = acl::Config {
+            accesses: vec![Access::Write],
+            freshness: Duration::from_secs(120),
+        };
+        acl::Server::new(&mut reader, config, jiff::Timestamp::now())
+            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .unwrap();
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, BUILD, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    client
 }
 
 type Served = thread::JoinHandle<MemoryLogs>;
@@ -85,26 +122,22 @@ fn worker() -> (UnixStream, Served) {
     (UnixStream::from_std(ours).unwrap(), served)
 }
 
-/// A front on a worker, with `WRITER` allowed to write `TOPIC` and `REVOKED`
-/// denied.
-async fn front() -> (Rc<Front<Table>>, Table, Running) {
+/// A front on a worker and an ACL server reading `registry()`, and the
+/// registry, whose changes the ACL server sees.
+async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
     let (stream, served) = worker();
     let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let table = Table::default();
-    table.0.borrow_mut().insert(WRITER, Ok(TOPIC));
-    table
-        .0
-        .borrow_mut()
-        .insert(REVOKED, Err(AclError::Denied(Denied::Revoked)));
-    let front = Front::new(CONFIG, table.clone(), client).unwrap();
-    (Rc::new(front), table, Running { served, driver })
+    let front = Front::new(CONFIG, acl, client).unwrap();
+    (Rc::new(front), registry, Running { served, driver })
 }
 
 /// Opens a connection of `identity` to `front`, served by a task of its own.
-fn connect(front: &Rc<Front<Table>>, identity: IdentityId) -> Collector {
+fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
     let (ours, theirs) = net::UnixStream::pair().unwrap();
     let front = Rc::clone(front);
     let theirs = UnixStream::from_std(theirs).unwrap();
@@ -247,7 +280,7 @@ async fn a_denied_request_ends_the_connection() {
 
 #[compio::test]
 async fn a_revocation_reaches_an_open_connection() {
-    let (front, table, _running) = front().await;
+    let (front, mut registry, _running) = front().await;
     let mut collector = connect(&front, WRITER);
     collector.hello().await;
     let first = collector.client.head(Path::new("/a")).unwrap();
@@ -260,10 +293,7 @@ async fn a_revocation_reaches_an_open_connection() {
         })
     );
 
-    table
-        .0
-        .borrow_mut()
-        .insert(WRITER, Err(AclError::Denied(Denied::Revoked)));
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     let second = collector.client.head(Path::new("/a")).unwrap();
     collector.flush().await;
     assert_eq!(

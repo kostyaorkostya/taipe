@@ -9,20 +9,25 @@ use compio::net::UnixStream;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Timestamp, Watch};
 use taipe_core::log::conformance::{push, stream};
-use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit, TopicId};
-use taipe_core::registry::{Change, RegistryWrite};
+use taipe_core::log::{
+    self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
+};
+use taipe_core::registry::{Access, Capabilities, Change, Denied, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
-use taipe_sys::SharedTable;
 use taipe_redact::Rule;
+use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
-use taipe_server::{Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest};
+use taipe_server::{
+    AclConfig, Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest,
+};
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
     SqliteRegistryReader, create_index, index_path, log_path,
 };
+use taipe_sys::SharedTable;
 use tempfile::TempDir;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -437,4 +442,63 @@ fn configs_keep_storage_apart_from_each_role() {
     let query: QueryConfig = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
     assert_eq!(query.data, PathBuf::from("/var/lib/taipe"));
     assert!(toml::from_str::<QueryConfig>("data = \"/x\"\n[checkpoints]\n").is_err());
+}
+
+#[compio::test]
+async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
+    let data = TempDir::new().unwrap();
+    let mut registry = register(data.path(), TOPIC);
+    let writer = IdentityId([7; 16]);
+    let key = PublicKey([7; 32]);
+    registry
+        .apply(
+            Change::AddIdentity {
+                id: writer,
+                name: "collector".into(),
+                key,
+                capabilities: Capabilities {
+                    write: true,
+                    ..Capabilities::default()
+                },
+                topic: Some(TOPIC),
+            },
+            Timestamp(0),
+        )
+        .unwrap();
+    let config = AclConfig {
+        data: data.path().to_owned(),
+        acl: acl::Config {
+            accesses: vec![Access::Write],
+            freshness: Duration::from_secs(120),
+        },
+    };
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || taipe_server::acl(config, &mut theirs, BUILD, MAX_FRAME));
+    let (client, driver) =
+        Client::<Acl>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let hello = acl::Hello {
+        key,
+        timestamp: jiff::Timestamp::now(),
+    };
+    assert_eq!(client.call(hello).await.unwrap(), Ok(writer));
+    let write = acl::Authorize {
+        identity: writer,
+        access: Access::Write,
+    };
+    assert_eq!(client.call(write.clone()).await.unwrap(), Ok(TOPIC));
+    registry
+        .apply(Change::RevokeIdentity { id: writer }, Timestamp(1))
+        .unwrap();
+    assert_eq!(
+        client.call(write).await.unwrap(),
+        Err(AclError::Denied(Denied::Revoked))
+    );
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
 }

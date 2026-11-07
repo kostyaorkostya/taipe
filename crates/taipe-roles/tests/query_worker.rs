@@ -106,7 +106,9 @@ const STREAMS: &[(&str, &[&str])] = &[
 fn search_finds_what_the_index_holds() {
     let mut readers = readers(STREAMS, true);
     let mut worker = Worker::new(&mut readers);
-    let page = worker.search(search(&["alpha5"]), &Interrupt::NEVER).unwrap();
+    let page = worker
+        .search(search(&["alpha5"]), &Interrupt::NEVER)
+        .unwrap();
     assert_eq!(page.hits.len(), 1);
     assert_eq!(page.hits[0].snippet.text, "alpha5");
     assert_eq!(page.at, Lsn(13));
@@ -421,10 +423,7 @@ async fn search_and_show_answer_over_the_channel() {
 fn an_interrupted_search_is_refused_as_interrupted() {
     let mut readers = readers(STREAMS, true);
     assert_eq!(
-        Worker::new(&mut readers).search(
-            search(&["alpha5"]),
-            &Interrupt::NEVER.or_when(|| true)
-        ),
+        Worker::new(&mut readers).search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
         Err(SearchError::Interrupted)
     );
 }
@@ -450,13 +449,19 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
     .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let passed = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+    let passed = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
     assert!(matches!(
         client.call_by(search(&["beta2"]), passed).await,
         Err(Error::Unanswered(Unanswered::Expired))
     ));
     let later = Instant::now() + Duration::from_secs(60);
-    let page = client.call_by(search(&["beta2"]), later).await.unwrap().unwrap();
+    let page = client
+        .call_by(search(&["beta2"]), later)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(page.hits.len(), 1);
 
     drop(client);
