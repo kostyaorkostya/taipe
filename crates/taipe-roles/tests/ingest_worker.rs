@@ -155,6 +155,18 @@ impl Logs for Broken {
     fn log(&mut self, _: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
         Err(StorageError::new("the disk is gone"))
     }
+
+    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -72,9 +72,10 @@ fn tick(
 ) {
     let dirs = match fs::read_dir(root) {
         Ok(dirs) => dirs,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) if error.kind() == ErrorKind::NotFound => return conns.clear(),
         Err(error) => return on_error(root, StorageError::new(error)),
     };
+    let mut present = HashSet::new();
     for dir in dirs {
         let path = match dir {
             Ok(dir) if layout::is_staging(&dir.file_name()) => continue,
@@ -88,7 +89,9 @@ fn tick(
             conns.remove(&path);
             on_error(&path, error.into());
         }
+        present.insert(path);
     }
+    conns.retain(|path, _| present.contains(path));
 }
 
 fn checkpoint_past(
@@ -250,7 +253,13 @@ mod tests {
         use taipe_core::log::TopicId;
         use tempfile::TempDir;
 
+        use std::collections::HashMap;
+
+        use taipe_core::log::{Logs, StorageError};
+
         use super::append;
+        use crate::checkpoint::tick;
+        use crate::layout::LOG_FILE;
         use crate::{Checkpointer, SqliteLogs, log_path};
 
         const TOPIC: TopicId = TopicId([1; 16]);
@@ -353,6 +362,23 @@ mod tests {
             assert!(eventually(|| !errors.lock().unwrap().is_empty()));
             drop(checkpointer);
             assert_eq!(errors.lock().unwrap()[0].0, path);
+        }
+
+        #[test]
+        fn a_removed_database_loses_its_connection() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            append(logs.create(TOPIC).unwrap(), 1);
+            let root = data.path().join("logs");
+            let mut conns = HashMap::new();
+            let mut on_error =
+                |path: &Path, error: StorageError| panic!("{}: {error}", path.display());
+
+            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+            assert_eq!(conns.len(), 1);
+            Logs::remove(&mut logs, TOPIC).unwrap();
+            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+            assert!(conns.is_empty());
         }
     }
 }

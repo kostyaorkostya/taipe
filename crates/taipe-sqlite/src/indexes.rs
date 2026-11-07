@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -57,22 +55,7 @@ impl SqliteIndexes {
 
 impl Indexes for SqliteIndexes {
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
-        let dirs = match fs::read_dir(layout::logs(&self.data)) {
-            Ok(dirs) => dirs,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(StorageError::new(error)),
-        };
-        let mut topics = Vec::new();
-        for dir in dirs {
-            let dir = dir.map_err(StorageError::new)?;
-            if let Some(topic) = layout::topic_of(&dir.file_name())
-                && layout::is_file(&log_path(&self.data, topic))?
-            {
-                topics.push(topic);
-            }
-        }
-        topics.sort_unstable();
-        Ok(topics)
+        layout::log_topics(&self.data)
     }
 
     fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {

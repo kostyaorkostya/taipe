@@ -57,6 +57,20 @@ pub trait Logs {
     /// Returns [`StorageError`] if the topic's log exists but cannot be
     /// opened.
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError>;
+
+    /// Creates the log of `topic`, empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the topic already has a log, or it cannot
+    /// be created.
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError>;
+
+    /// Removes the log of `topic` and every entry in it, if it has one.
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError>;
+
+    /// Returns every topic that has a log, in order.
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError>;
 }
 
 pub trait LogRead {

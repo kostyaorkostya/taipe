@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 use std::ops::Range;
 
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
@@ -34,6 +34,24 @@ impl Logs for MemoryLogs {
             .logs
             .get_mut(&topic)
             .map(|log| log as &mut dyn LogWrite))
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        match self.logs.entry(topic) {
+            hash_map::Entry::Occupied(_) => Err(StorageError::new("the topic already has a log")),
+            hash_map::Entry::Vacant(entry) => Ok(entry.insert(MemoryLog::new(topic))),
+        }
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(&topic);
+        Ok(())
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        let mut topics: Vec<_> = self.logs.keys().copied().collect();
+        topics.sort_unstable();
+        Ok(topics)
     }
 }
 
@@ -241,6 +259,10 @@ mod tests {
     }
 
     crate::log_conformance!(memory_log);
+
+    mod logs {
+        crate::logs_conformance!(crate::log::MemoryLogs::default);
+    }
 
     #[test]
     fn topics_start_their_chains_apart() {

@@ -1,7 +1,10 @@
-//! Conformance suite for [`LogWrite`] and [`LogRead`] implementations.
+//! Conformance suites for [`LogWrite`] and [`LogRead`] implementations, and
+//! for [`Logs`] ones.
 //!
-//! Instantiate it with [`log_conformance!`](crate::log_conformance), passing
-//! an expression that returns an empty log.
+//! Instantiate them with [`log_conformance!`](crate::log_conformance),
+//! passing an expression that returns an empty log, and
+//! [`logs_conformance!`](crate::logs_conformance), passing one that returns
+//! logs holding no topic.
 
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
@@ -11,7 +14,8 @@ use bytes::Bytes;
 
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Kept, Line,
-    LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub, StreamId, Unredacted,
+    LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub, StreamId, TopicId,
+    Unredacted,
 };
 
 #[macro_export]
@@ -55,6 +59,28 @@ macro_rules! log_conformance {
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
+        );
+    };
+    (@tests $new:expr; $($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                $crate::log::conformance::$name(&mut $new());
+            }
+        )*
+    };
+}
+
+#[macro_export]
+macro_rules! logs_conformance {
+    ($new:expr) => {
+        $crate::logs_conformance!(@tests $new;
+            new_logs_hold_no_topic,
+            created_log_is_listed_and_found_empty,
+            creating_a_log_twice_is_refused,
+            topics_logs_are_apart,
+            removed_log_is_gone_with_its_entries,
+            removing_a_topic_without_a_log_changes_nothing,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -814,4 +840,69 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
 
     assert_eq!(topic_chain_at(log, last), chain);
     assert_eq!(topic_chain_at(log, last.next()), None);
+}
+
+const TOPIC_A: TopicId = TopicId([0xa; 16]);
+const TOPIC_B: TopicId = TopicId([0xb; 16]);
+
+fn has_log(logs: &mut dyn Logs, topic: TopicId) -> bool {
+    logs.log(topic).expect("log").is_some()
+}
+
+pub fn new_logs_hold_no_topic(logs: &mut dyn Logs) {
+    assert_eq!(logs.topics().unwrap(), []);
+    assert!(!has_log(logs, TOPIC_A));
+}
+
+pub fn created_log_is_listed_and_found_empty(logs: &mut dyn Logs) {
+    let created = logs.create(TOPIC_A).expect("create");
+    assert_eq!(created.head(&stream(1, "a")).unwrap(), None);
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A]);
+    assert!(has_log(logs, TOPIC_A));
+    assert!(!has_log(logs, TOPIC_B));
+}
+
+pub fn creating_a_log_twice_is_refused(logs: &mut dyn Logs) {
+    let head = push(
+        logs.create(TOPIC_A).expect("create"),
+        &stream(1, "a"),
+        "h",
+        A,
+    );
+    assert!(logs.create(TOPIC_A).is_err());
+    let log = logs.log(TOPIC_A).unwrap().expect("log");
+    assert_eq!(log.head(&stream(1, "a")).unwrap(), Some(head));
+}
+
+pub fn topics_logs_are_apart(logs: &mut dyn Logs) {
+    push(
+        logs.create(TOPIC_B).expect("create"),
+        &stream(1, "a"),
+        "h",
+        A,
+    );
+    logs.create(TOPIC_A).expect("create");
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A, TOPIC_B]);
+    let log = logs.log(TOPIC_A).unwrap().expect("log");
+    assert_eq!(log.head(&stream(1, "a")).unwrap(), None);
+}
+
+pub fn removed_log_is_gone_with_its_entries(logs: &mut dyn Logs) {
+    push(
+        logs.create(TOPIC_A).expect("create"),
+        &stream(1, "a"),
+        "h",
+        A,
+    );
+    logs.create(TOPIC_B).expect("create");
+    logs.remove(TOPIC_A).expect("remove");
+    assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
+    assert!(!has_log(logs, TOPIC_A));
+    assert!(has_log(logs, TOPIC_B));
+}
+
+pub fn removing_a_topic_without_a_log_changes_nothing(logs: &mut dyn Logs) {
+    logs.create(TOPIC_B).expect("create");
+    logs.remove(TOPIC_A).expect("remove");
+    assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
 }

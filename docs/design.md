@@ -124,6 +124,9 @@ pub trait LogWrite {
 
 pub trait Logs {
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError>;
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError>;
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError>;
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError>;
 }
 
 pub trait LogRead {
@@ -1240,7 +1243,11 @@ which Supervision handles.
   with its `-wal` and `-shm`, and the directory is then renamed into place,
   so that a reader never finds it half made. The control database sits one
   level down in `control/` so that its staging directory is inside the
-  tree its writer may change.
+  tree its writer may change. A database is removed the other way round:
+  its directory is renamed to the staging name, which every listing skips,
+  and then emptied, so a removal cut short leaves nothing that passes for
+  the database. The checkpointer drops its connection to a database that
+  is gone, so a removed log's files are not kept open.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, one per entry, docs (one
   per content block, with its key, kind, tool, call, session, agent,

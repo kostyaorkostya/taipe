@@ -61,6 +61,19 @@ impl SqliteLogs {
 }
 
 impl Logs for SqliteLogs {
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Ok(Self::create(self, topic)?)
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(&topic);
+        layout::remove_in_place(&log_path(&self.data, topic))
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        layout::log_topics(&self.data)
+    }
+
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
         let log: &mut SqliteLog = match self.logs.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -86,6 +99,46 @@ impl Logs for SqliteLogs {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    mod conformance {
+        use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
+        use tempfile::TempDir;
+
+        use crate::SqliteLogs;
+
+        struct InDir {
+            logs: SqliteLogs,
+            _data: TempDir,
+        }
+
+        impl Logs for InDir {
+            fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+                self.logs.log(topic)
+            }
+
+            fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+                Logs::create(&mut self.logs, topic)
+            }
+
+            fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+                self.logs.remove(topic)
+            }
+
+            fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+                self.logs.topics()
+            }
+        }
+
+        fn in_dir() -> InDir {
+            let data = TempDir::new().unwrap();
+            InDir {
+                logs: SqliteLogs::new(data.path()),
+                _data: data,
+            }
+        }
+
+        taipe_core::logs_conformance!(in_dir);
+    }
 
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Logs, TopicId};

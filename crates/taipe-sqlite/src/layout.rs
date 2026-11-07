@@ -79,28 +79,22 @@ pub(crate) fn create_in_place(
     path: &Path,
     create: impl FnOnce(&Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
+    let Some(file) = path.file_name() else {
         return Err(StorageError::new(format!(
             "{} names no file",
             path.display()
         )));
     };
-    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(StorageError::new(format!(
-            "{} has no parent",
-            dir.display()
-        )));
-    };
+    let (dir, staging) = staging_of(path)?;
     if dir.exists() {
         return Err(StorageError::new(format!(
             "{} already exists",
             dir.display()
         )));
     }
-    let mut staging_name = OsString::from(".");
-    staging_name.push(name);
-    let staging = root.join(staging_name);
-    fs::create_dir_all(root).map_err(StorageError::new)?;
+    if let Some(root) = staging.parent() {
+        fs::create_dir_all(root).map_err(StorageError::new)?;
+    }
     match fs::remove_dir_all(&staging) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             return Err(StorageError::new(error));
@@ -110,6 +104,63 @@ pub(crate) fn create_in_place(
     fs::create_dir(&staging).map_err(StorageError::new)?;
     create(&staging.join(file))?;
     fs::rename(&staging, dir).map_err(StorageError::new)
+}
+
+/// Returns the directory holding the database at `path`, and the staging
+/// directory beside it that [`create_in_place`] fills and
+/// [`remove_in_place`] empties.
+fn staging_of(path: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| StorageError::new(format!("{} names no file", path.display())))?;
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(StorageError::new(format!(
+            "{} has no parent",
+            dir.display()
+        )));
+    };
+    let mut staging_name = OsString::from(".");
+    staging_name.push(name);
+    Ok((dir.to_owned(), root.join(staging_name)))
+}
+
+/// Removes the database at `path` with its directory, renaming that to a
+/// staging name first, so that a removal cut short leaves nothing a reader
+/// would take for the database. Removes what an earlier removal left too.
+pub(crate) fn remove_in_place(path: &Path) -> Result<(), StorageError> {
+    let (dir, staging) = staging_of(path)?;
+    match fs::rename(&dir, &staging) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(StorageError::new(format!("{}: {error}", dir.display())));
+        }
+        _ => {}
+    }
+    match fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(StorageError::new(format!("{}: {error}", staging.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns every topic with a log under `data`, in order.
+pub(crate) fn log_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
+    let dirs = match fs::read_dir(logs(data)) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StorageError::new(error)),
+    };
+    let mut topics = Vec::new();
+    for dir in dirs {
+        let dir = dir.map_err(StorageError::new)?;
+        if let Some(topic) = topic_of(&dir.file_name())
+            && is_file(&log_path(data, topic))?
+        {
+            topics.push(topic);
+        }
+    }
+    topics.sort_unstable();
+    Ok(topics)
 }
 
 /// Returns the topic a directory under `logs/` or `indexes/` is named for.
