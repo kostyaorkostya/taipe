@@ -31,29 +31,31 @@ const READ_CHUNK: usize = 64 * 1024;
 pub struct Config {
     /// Longest line in bytes a collector may send whole; longer ones arrive as
     /// stubs.
-    #[serde(default = "default_line_ceiling")]
+    #[serde(default = "Config::default_line_ceiling")]
     pub line_ceiling: u64,
     /// Requests of one connection read and not yet answered, past which the
     /// front stops reading it.
-    #[serde(default = "default_max_in_flight")]
+    #[serde(default = "Config::default_max_in_flight")]
     pub max_in_flight: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            line_ceiling: default_line_ceiling(),
-            max_in_flight: default_max_in_flight(),
+            line_ceiling: Self::default_line_ceiling(),
+            max_in_flight: Self::default_max_in_flight(),
         }
     }
 }
 
-fn default_line_ceiling() -> u64 {
-    1 << 20
-}
+impl Config {
+    fn default_line_ceiling() -> u64 {
+        1 << 20
+    }
 
-fn default_max_in_flight() -> u32 {
-    32
+    fn default_max_in_flight() -> u32 {
+        32
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -163,12 +165,12 @@ impl Front {
             let (read, (), ()) = join3(
                 self.read(identity, connection, reader, authorizing),
                 self.call_worker(identity, authorized, answering),
-                answer(connection, answers),
+                connection.answer(answers),
             )
             .await;
             read
         };
-        let writing = pin!(write(connection, writer));
+        let writing = pin!(connection.write(writer));
         match select(writing, pin!(work)).await {
             Either::Left((written, _)) => written,
             Either::Right((Err(error), _)) => Err(error),
@@ -254,10 +256,7 @@ impl Front {
                         topic,
                         stream: StreamId::new(identity, path),
                     });
-                    Box::pin(async move {
-                        let (answer, close) = head_answer(topic, call.await);
-                        (Answer::Head(reply, answer), close)
-                    })
+                    Box::pin(async move { Answer::head(reply, topic, call.await) })
                 }
                 (
                     Ok(topic),
@@ -272,10 +271,7 @@ impl Front {
                         stream: StreamId::new(identity, path),
                         append,
                     });
-                    Box::pin(async move {
-                        let (answer, close) = append_answer(topic, call.await);
-                        (Answer::Append(reply, answer), close)
-                    })
+                    Box::pin(async move { Answer::append(reply, topic, call.await) })
                 }
             };
             let _ = answering.unbounded_send(pending);
@@ -299,6 +295,45 @@ impl Connection {
         self.readable.notify();
         self.writable.notify();
     }
+
+    /// Gives the server each answer in the order of the requests.
+    async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
+        while let Some(pending) = answers.next().await {
+            let (answer, close) = pending.await;
+            let mut server = self.server.borrow_mut();
+            match answer {
+                Answer::Head(reply, answer) => server.answer_head(reply, answer),
+                Answer::Append(reply, answer) => server.answer_append(reply, answer),
+            }
+            if let Some(reason) = close {
+                server.close(reason);
+            }
+            self.readable.notify();
+            self.writable.notify();
+        }
+    }
+
+    /// Writes the server's output until it finishes, then shuts `writer`.
+    async fn write(&self, mut writer: impl AsyncWrite) -> io::Result<()> {
+        let mut batch = Vec::new();
+        loop {
+            self.writable.wait().await;
+            let finished = {
+                let mut server = self.server.borrow_mut();
+                server.drain_output(&mut batch);
+                server.is_finished()
+            };
+            if !batch.is_empty() {
+                let BufResult(written, back) = writer.write_all(batch).await;
+                batch = back;
+                written?;
+                batch.clear();
+            }
+            if finished {
+                return writer.shutdown().await;
+            }
+        }
+    }
 }
 
 struct Authorizing {
@@ -315,39 +350,64 @@ enum Answer {
     Append(AppendReply, Result<Appended, AppendFailure>),
 }
 
-async fn answer(connection: &Connection, mut answers: mpsc::UnboundedReceiver<Pending>) {
-    while let Some(pending) = answers.next().await {
-        let (answer, close) = pending.await;
-        let mut server = connection.server.borrow_mut();
-        match answer {
-            Answer::Head(reply, answer) => server.answer_head(reply, answer),
-            Answer::Append(reply, answer) => server.answer_append(reply, answer),
-        }
-        if let Some(reason) = close {
-            server.close(reason);
-        }
-        connection.readable.notify();
-        connection.writable.notify();
+impl Answer {
+    /// Returns the answer to a head request from what the worker said about
+    /// `topic`, and whether the connection ends after it.
+    fn head(
+        reply: HeadReply,
+        topic: TopicId,
+        answer: Result<Result<Option<log::Head>, LogError>, taipe_ipc::Error>,
+    ) -> (Self, Option<Reason>) {
+        let (answer, close) = match answer {
+            Ok(Ok(head)) => (Ok(head), None),
+            Ok(Err(error)) => error.failure(topic),
+            Err(error) => Self::worker_failed(&error),
+        };
+        (Self::Head(reply, answer), close)
+    }
+
+    /// Returns the answer to an append from what the worker said about
+    /// `topic`, and whether the connection ends after it.
+    fn append(
+        reply: AppendReply,
+        topic: TopicId,
+        answer: Result<Result<Appended, AppendError>, taipe_ipc::Error>,
+    ) -> (Self, Option<Reason>) {
+        let (answer, close) = match answer {
+            Ok(Ok(appended)) => (Ok(appended), None),
+            Ok(Err(AppendError::Corrupt(corrupt))) => (Err(AppendFailure::Corrupt(corrupt)), None),
+            Ok(Err(AppendError::Log(error))) => {
+                let (failure, close) = error.failure(topic);
+                (failure.map_err(AppendFailure::from), close)
+            }
+            Ok(Err(error @ AppendError::InvalidStub { .. })) => {
+                warn!(?topic, %error, "the worker refused a stub the front let through");
+                (Err(Failure::Unavailable.into()), None)
+            }
+            Err(error) => {
+                let (failure, close) = Self::worker_failed(&error);
+                (failure.map_err(AppendFailure::from), close)
+            }
+        };
+        (Self::Append(reply, answer), close)
+    }
+
+    fn worker_failed<T>(error: &taipe_ipc::Error) -> (Result<T, Failure>, Option<Reason>) {
+        warn!(%error, "the ingest worker did not answer");
+        (Err(Failure::Unavailable), Some(Reason::Shutdown))
     }
 }
 
-async fn write(connection: &Connection, mut writer: impl AsyncWrite) -> io::Result<()> {
-    let mut batch = Vec::new();
-    loop {
-        connection.writable.wait().await;
-        let finished = {
-            let mut server = connection.server.borrow_mut();
-            server.drain_output(&mut batch);
-            server.is_finished()
-        };
-        if !batch.is_empty() {
-            let BufResult(written, back) = writer.write_all(batch).await;
-            batch = back;
-            written?;
-            batch.clear();
-        }
-        if finished {
-            return writer.shutdown().await;
+impl LogError {
+    /// Returns the failure that answers a request about `topic`, and whether
+    /// the connection ends after it.
+    fn failure<T>(&self, topic: TopicId) -> (Result<T, Failure>, Option<Reason>) {
+        match self {
+            Self::UnknownTopic => {
+                debug!(?topic, error = %self, "request refused");
+                (Err(Failure::Denied), Some(Reason::Denied))
+            }
+            Self::Storage(_) => (Err(Failure::Unavailable), None),
         }
     }
 }
@@ -374,54 +434,6 @@ impl Unauthorized {
             }
         }
     }
-}
-
-fn head_answer(
-    topic: TopicId,
-    answer: Result<Result<Option<log::Head>, LogError>, taipe_ipc::Error>,
-) -> (Result<Option<log::Head>, Failure>, Option<Reason>) {
-    match answer {
-        Ok(Ok(head)) => (Ok(head), None),
-        Ok(Err(error)) => log_failure(topic, &error),
-        Err(error) => worker_failed(&error),
-    }
-}
-
-fn append_answer(
-    topic: TopicId,
-    answer: Result<Result<Appended, AppendError>, taipe_ipc::Error>,
-) -> (Result<Appended, AppendFailure>, Option<Reason>) {
-    match answer {
-        Ok(Ok(appended)) => (Ok(appended), None),
-        Ok(Err(AppendError::Corrupt(corrupt))) => (Err(AppendFailure::Corrupt(corrupt)), None),
-        Ok(Err(AppendError::Log(error))) => {
-            let (failure, close) = log_failure(topic, &error);
-            (failure.map_err(AppendFailure::from), close)
-        }
-        Ok(Err(error @ AppendError::InvalidStub { .. })) => {
-            warn!(?topic, %error, "the worker refused a stub the front let through");
-            (Err(Failure::Unavailable.into()), None)
-        }
-        Err(error) => {
-            let (failure, close) = worker_failed(&error);
-            (failure.map_err(AppendFailure::from), close)
-        }
-    }
-}
-
-fn log_failure<T>(topic: TopicId, error: &LogError) -> (Result<T, Failure>, Option<Reason>) {
-    match error {
-        LogError::UnknownTopic => {
-            debug!(?topic, %error, "request refused");
-            (Err(Failure::Denied), Some(Reason::Denied))
-        }
-        LogError::Storage(_) => (Err(Failure::Unavailable), None),
-    }
-}
-
-fn worker_failed<T>(error: &taipe_ipc::Error) -> (Result<T, Failure>, Option<Reason>) {
-    warn!(%error, "the ingest worker did not answer");
-    (Err(Failure::Unavailable), Some(Reason::Shutdown))
 }
 
 #[derive(Default)]

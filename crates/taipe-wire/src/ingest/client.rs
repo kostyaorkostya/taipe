@@ -9,9 +9,8 @@ use taipe_proto::v1::{
 };
 
 use super::{
-    AppendFailure, Error, Failure, Hello, MAX_DATA, Reason, Shape, ShapeError, Violation,
-    check_shapes, digest, digest_bytes, end_from_wire, end_to_wire, failure_from_wire,
-    head_from_wire, path_bytes,
+    AppendFailure, Error, Failure, Hello, MAX_DATA, Reason, Shape, ShapeError, Violation, Wire,
+    path_bytes,
 };
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
@@ -150,7 +149,7 @@ impl IngestClient {
             return Err(SendError::NotReady);
         };
         let shapes: Vec<Shape> = append.lines.iter().map(Shape::of).collect();
-        check_shapes(&shapes, hello.line_ceiling)?;
+        Shape::check_all(&shapes, hello.line_ceiling)?;
         let id = self.next_id;
         self.send_request(
             id,
@@ -159,8 +158,8 @@ impl IngestClient {
                 harness: append.harness.0.clone(),
                 generation: append.generation,
                 start: append.start,
-                before: digest_bytes(append.before),
-                after: digest_bytes(append.after),
+                before: append.before.to_wire(),
+                after: append.after.to_wire(),
                 lines: shapes.iter().map(|shape| shape.to_wire()).collect(),
             }),
         )
@@ -174,7 +173,7 @@ impl IngestClient {
     /// ends too.
     pub fn finish(&mut self) {
         if !self.finished && !self.ended {
-            self.send(ingest_client_message::Body::End(end_to_wire(Reason::Done)));
+            self.send(ingest_client_message::Body::End(Reason::Done.into()));
             self.finished = true;
         }
     }
@@ -216,13 +215,7 @@ impl IngestClient {
                 Err(Violation::SecondHello)
             }
             ingest_server_message::Body::Hello(announced) => {
-                if announced.line_ceiling == 0 || announced.max_in_flight == 0 {
-                    return Err(Violation::EmptyHello);
-                }
-                let announced = Hello {
-                    line_ceiling: announced.line_ceiling,
-                    max_in_flight: announced.max_in_flight,
-                };
+                let announced = Hello::try_from(announced)?;
                 self.hello = Some(announced);
                 Ok(Event::Hello(announced))
             }
@@ -230,7 +223,7 @@ impl IngestClient {
             ingest_server_message::Body::Response(response) => self.response(response),
             ingest_server_message::Body::End(end) => {
                 self.ended = true;
-                Ok(Event::End(end_from_wire(end)))
+                Ok(Event::End(end.into()))
             }
         }
     }
@@ -246,24 +239,44 @@ impl IngestClient {
         let event = match (kind, response.body) {
             (Kind::Head, Some(ingest_response::Body::Head(head))) => Event::Head {
                 id,
-                answer: Ok(head.head.as_ref().map(head_from_wire).transpose()?),
+                answer: Ok(head.head.as_ref().map(log::Head::from_wire).transpose()?),
             },
             (Kind::Head, Some(ingest_response::Body::Failure(failure))) => Event::Head {
                 id,
-                answer: Err(failure_from_wire(failure)),
+                answer: Err(failure.into()),
             },
             (Kind::Append, Some(ingest_response::Body::Append(append))) => Event::Append {
                 id,
-                answer: append_outcome(append.outcome.ok_or(Violation::WrongKind { id })?)?,
+                answer: Self::append_outcome(append.outcome.ok_or(Violation::WrongKind { id })?)?,
             },
             (Kind::Append, Some(ingest_response::Body::Failure(failure))) => Event::Append {
                 id,
-                answer: Err(failure_from_wire(failure).into()),
+                answer: Err(Failure::from(failure).into()),
             },
             _ => return Err(Violation::WrongKind { id }),
         };
         self.pending.pop_front();
         Ok(event)
+    }
+
+    /// Returns the append's answer an `AppendResponse` carries.
+    fn append_outcome(
+        outcome: append_response::Outcome,
+    ) -> Result<Result<Appended, AppendFailure>, Violation> {
+        Ok(match outcome {
+            append_response::Outcome::Committed(head) => {
+                Ok(Appended::Committed(log::Head::from_wire(&head)?))
+            }
+            append_response::Outcome::Duplicate(head) => {
+                Ok(Appended::Duplicate(log::Head::from_wire(&head)?))
+            }
+            append_response::Outcome::Conflict(head) => {
+                Ok(Appended::Conflict(log::Head::from_wire(&head)?))
+            }
+            append_response::Outcome::Corrupt(corrupt) => {
+                Err(AppendFailure::Corrupt(Corrupt::from_wire(&corrupt)?))
+            }
+        })
     }
 
     fn sent(&mut self, id: u64, kind: Kind) {
@@ -296,7 +309,7 @@ impl IngestClient {
             while !slice.is_empty() {
                 if in_message == 0 {
                     in_message = left.min(MAX_DATA);
-                    write_data_prefix(&mut self.out, in_message);
+                    Self::write_data_prefix(&mut self.out, in_message);
                 }
                 let (now, later) = slice.split_at(slice.len().min(in_message));
                 self.out.extend_from_slice(now);
@@ -311,44 +324,26 @@ impl IngestClient {
         write_message(&mut self.out, &IngestClientMessage { body: Some(body) })
             .expect("data and end messages fit one message");
     }
-}
 
-fn append_outcome(
-    outcome: append_response::Outcome,
-) -> Result<Result<Appended, AppendFailure>, Violation> {
-    Ok(match outcome {
-        append_response::Outcome::Committed(head) => {
-            Ok(Appended::Committed(head_from_wire(&head)?))
-        }
-        append_response::Outcome::Duplicate(head) => {
-            Ok(Appended::Duplicate(head_from_wire(&head)?))
-        }
-        append_response::Outcome::Conflict(head) => Ok(Appended::Conflict(head_from_wire(&head)?)),
-        append_response::Outcome::Corrupt(corrupt) => Err(AppendFailure::Corrupt(Corrupt {
-            claimed: digest(&corrupt.claimed)?,
-            computed: digest(&corrupt.computed)?,
-        })),
-    })
+    /// Writes what precedes `len` bytes of data in an `IngestClientMessage`
+    /// holding one `AppendData`: the message's length prefix and the two
+    /// fields' keys and lengths.
+    fn write_data_prefix(out: &mut Vec<u8>, len: usize) {
+        let inner = key_len(DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
+        let outer = key_len(DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
+        debug_assert!(outer <= MAX_MESSAGE);
+        encode_varint(outer as u64, out);
+        encode_key(DATA_FIELD, WireType::LengthDelimited, out);
+        encode_varint(inner as u64, out);
+        encode_key(DATA_BYTES_FIELD, WireType::LengthDelimited, out);
+        encode_varint(len as u64, out);
+    }
 }
 
 /// Field of `AppendData` in `IngestClientMessage`, and of the bytes in
 /// `AppendData`, as `ingest.proto` numbers them.
 const DATA_FIELD: u32 = 2;
 const DATA_BYTES_FIELD: u32 = 1;
-
-/// Writes what precedes `len` bytes of data in an `IngestClientMessage`
-/// holding one `AppendData`: the message's length prefix and the two fields'
-/// keys and lengths.
-fn write_data_prefix(out: &mut Vec<u8>, len: usize) {
-    let inner = key_len(DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
-    let outer = key_len(DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
-    debug_assert!(outer <= MAX_MESSAGE);
-    encode_varint(outer as u64, out);
-    encode_key(DATA_FIELD, WireType::LengthDelimited, out);
-    encode_varint(inner as u64, out);
-    encode_key(DATA_BYTES_FIELD, WireType::LengthDelimited, out);
-    encode_varint(len as u64, out);
-}
 
 #[cfg(test)]
 mod tests {
@@ -371,7 +366,7 @@ mod tests {
             )
             .unwrap();
             let mut written = Vec::new();
-            write_data_prefix(&mut written, len);
+            IngestClient::write_data_prefix(&mut written, len);
             written.extend_from_slice(&data);
             assert_eq!(written, expected, "{len} bytes");
         }

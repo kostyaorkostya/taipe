@@ -150,7 +150,7 @@ impl Shape {
                 prefix: stub.prefix,
                 suffix: stub.suffix,
                 len: stub.len,
-                digest: digest(&stub.digest)?,
+                digest: Digest::from_wire(&stub.digest)?,
             }),
         }
     }
@@ -167,7 +167,7 @@ impl Shape {
                 prefix,
                 suffix,
                 len,
-                digest: digest_bytes(digest),
+                digest: digest.to_wire(),
             }),
         };
         v1::LineHeader { kind: Some(kind) }
@@ -180,38 +180,192 @@ impl Shape {
             Self::Stub { prefix, suffix, .. } => prefix.saturating_add(suffix),
         }
     }
-}
 
-/// Checks `shapes` against `ceiling` and returns the bytes of data they take.
-fn check_shapes(shapes: &[Shape], ceiling: u64) -> Result<u64, ShapeError> {
-    let mut total: u64 = 0;
-    for &shape in shapes {
-        match shape {
-            Shape::Whole(len) if len > ceiling => return Err(ShapeError::LineTooLong { len }),
-            Shape::Stub { len, .. } if shape.kept() > ceiling || shape.kept() >= len => {
-                return Err(ShapeError::StubTooLarge {
-                    kept: shape.kept(),
-                    len,
-                });
+    /// Checks `shapes` against `ceiling` and returns the bytes of data they
+    /// take.
+    fn check_all(shapes: &[Self], ceiling: u64) -> Result<u64, ShapeError> {
+        let mut total: u64 = 0;
+        for &shape in shapes {
+            match shape {
+                Self::Whole(len) if len > ceiling => return Err(ShapeError::LineTooLong { len }),
+                Self::Stub { len, .. } if shape.kept() > ceiling || shape.kept() >= len => {
+                    return Err(ShapeError::StubTooLarge {
+                        kept: shape.kept(),
+                        len,
+                    });
+                }
+                _ => {}
             }
-            _ => {}
+            total = total.saturating_add(shape.kept());
         }
-        total = total.saturating_add(shape.kept());
+        if total > ceiling {
+            return Err(ShapeError::AppendTooLarge);
+        }
+        Ok(total)
     }
-    if total > ceiling {
-        return Err(ShapeError::AppendTooLarge);
+
+    /// Takes the line from the front of `data`, which holds at least the bytes
+    /// it keeps.
+    fn take_line(self, data: &mut Bytes) -> Line {
+        let mut take = |len: u64| {
+            data.split_to(usize::try_from(len).expect("no longer than the append's data"))
+        };
+        match self {
+            Self::Whole(len) => Line::Whole(take(len)),
+            Self::Stub {
+                prefix,
+                suffix,
+                len,
+                digest,
+            } => Line::Stub {
+                prefix: take(prefix),
+                suffix: take(suffix),
+                len,
+                digest,
+            },
+        }
     }
-    Ok(total)
 }
 
-fn digest(bytes: &Bytes) -> Result<Digest, Violation> {
-    <[u8; 32]>::try_from(&bytes[..])
-        .map(Digest::from_bytes)
-        .map_err(|_| Violation::DigestLength)
+/// Converts a core type to the message the wire carries it in, and back. A
+/// trait, as `From` cannot join two types foreign to this crate.
+trait Wire: Sized {
+    type Message;
+
+    fn to_wire(&self) -> Self::Message;
+
+    fn from_wire(message: &Self::Message) -> Result<Self, Violation>;
 }
 
-fn digest_bytes(digest: Digest) -> Bytes {
-    Bytes::copy_from_slice(digest.as_bytes())
+impl Wire for Digest {
+    type Message = Bytes;
+
+    fn to_wire(&self) -> Bytes {
+        Bytes::copy_from_slice(self.as_bytes())
+    }
+
+    fn from_wire(bytes: &Bytes) -> Result<Self, Violation> {
+        <[u8; 32]>::try_from(&bytes[..])
+            .map(Self::from_bytes)
+            .map_err(|_| Violation::DigestLength)
+    }
+}
+
+impl Wire for log::Head {
+    type Message = v1::StreamHead;
+
+    fn to_wire(&self) -> v1::StreamHead {
+        v1::StreamHead {
+            generation: self.generation,
+            end: self.end,
+            seq: self.seq,
+            chain: self.chain.to_wire(),
+        }
+    }
+
+    fn from_wire(head: &v1::StreamHead) -> Result<Self, Violation> {
+        Ok(Self {
+            generation: head.generation,
+            end: head.end,
+            seq: head.seq,
+            chain: Digest::from_wire(&head.chain)?,
+        })
+    }
+}
+
+impl Wire for Corrupt {
+    type Message = v1::Corrupt;
+
+    fn to_wire(&self) -> v1::Corrupt {
+        v1::Corrupt {
+            claimed: self.claimed.to_wire(),
+            computed: self.computed.to_wire(),
+        }
+    }
+
+    fn from_wire(corrupt: &v1::Corrupt) -> Result<Self, Violation> {
+        Ok(Self {
+            claimed: Digest::from_wire(&corrupt.claimed)?,
+            computed: Digest::from_wire(&corrupt.computed)?,
+        })
+    }
+}
+
+impl From<Hello> for v1::IngestHello {
+    fn from(hello: Hello) -> Self {
+        Self {
+            line_ceiling: hello.line_ceiling,
+            max_in_flight: hello.max_in_flight,
+        }
+    }
+}
+
+impl TryFrom<v1::IngestHello> for Hello {
+    type Error = Violation;
+
+    fn try_from(hello: v1::IngestHello) -> Result<Self, Violation> {
+        if hello.line_ceiling == 0 || hello.max_in_flight == 0 {
+            return Err(Violation::EmptyHello);
+        }
+        Ok(Self {
+            line_ceiling: hello.line_ceiling,
+            max_in_flight: hello.max_in_flight,
+        })
+    }
+}
+
+impl From<Failure> for v1::Failure {
+    fn from(failure: Failure) -> Self {
+        let reason = match failure {
+            Failure::Unspecified => failure::Reason::Unspecified,
+            Failure::Denied => failure::Reason::Denied,
+            Failure::Unavailable => failure::Reason::Unavailable,
+            Failure::Unsupported => failure::Reason::Unsupported,
+        };
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<v1::Failure> for Failure {
+    fn from(failure: v1::Failure) -> Self {
+        match failure::Reason::try_from(failure.reason) {
+            Ok(failure::Reason::Denied) => Self::Denied,
+            Ok(failure::Reason::Unavailable) => Self::Unavailable,
+            Ok(failure::Reason::Unsupported) => Self::Unsupported,
+            Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
+        }
+    }
+}
+
+impl From<Reason> for v1::End {
+    fn from(reason: Reason) -> Self {
+        let reason = match reason {
+            Reason::Unspecified => end::Reason::Unspecified,
+            Reason::Done => end::Reason::Done,
+            Reason::Fenced => end::Reason::Fenced,
+            Reason::Denied => end::Reason::Denied,
+            Reason::Shutdown => end::Reason::Shutdown,
+            Reason::Protocol => end::Reason::Protocol,
+        };
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<v1::End> for Reason {
+    fn from(end: v1::End) -> Self {
+        match end::Reason::try_from(end.reason) {
+            Ok(end::Reason::Done) => Self::Done,
+            Ok(end::Reason::Fenced) => Self::Fenced,
+            Ok(end::Reason::Denied) => Self::Denied,
+            Ok(end::Reason::Shutdown) => Self::Shutdown,
+            Ok(end::Reason::Protocol) => Self::Protocol,
+            Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
+        }
+    }
 }
 
 fn path(bytes: &Bytes) -> PathBuf {
@@ -220,70 +374,6 @@ fn path(bytes: &Bytes) -> PathBuf {
 
 fn path_bytes(path: &Path) -> Bytes {
     Bytes::copy_from_slice(path.as_os_str().as_bytes())
-}
-
-fn head_to_wire(head: log::Head) -> v1::StreamHead {
-    v1::StreamHead {
-        generation: head.generation,
-        end: head.end,
-        seq: head.seq,
-        chain: digest_bytes(head.chain),
-    }
-}
-
-fn head_from_wire(head: &v1::StreamHead) -> Result<log::Head, Violation> {
-    Ok(log::Head {
-        generation: head.generation,
-        end: head.end,
-        seq: head.seq,
-        chain: digest(&head.chain)?,
-    })
-}
-
-fn failure_to_wire(failure: Failure) -> v1::Failure {
-    let reason = match failure {
-        Failure::Unspecified => failure::Reason::Unspecified,
-        Failure::Denied => failure::Reason::Denied,
-        Failure::Unavailable => failure::Reason::Unavailable,
-        Failure::Unsupported => failure::Reason::Unsupported,
-    };
-    v1::Failure {
-        reason: reason.into(),
-    }
-}
-
-fn failure_from_wire(failure: v1::Failure) -> Failure {
-    match failure::Reason::try_from(failure.reason) {
-        Ok(failure::Reason::Denied) => Failure::Denied,
-        Ok(failure::Reason::Unavailable) => Failure::Unavailable,
-        Ok(failure::Reason::Unsupported) => Failure::Unsupported,
-        Ok(failure::Reason::Unspecified) | Err(_) => Failure::Unspecified,
-    }
-}
-
-fn end_to_wire(reason: Reason) -> v1::End {
-    let reason = match reason {
-        Reason::Unspecified => end::Reason::Unspecified,
-        Reason::Done => end::Reason::Done,
-        Reason::Fenced => end::Reason::Fenced,
-        Reason::Denied => end::Reason::Denied,
-        Reason::Shutdown => end::Reason::Shutdown,
-        Reason::Protocol => end::Reason::Protocol,
-    };
-    v1::End {
-        reason: reason.into(),
-    }
-}
-
-fn end_from_wire(end: v1::End) -> Reason {
-    match end::Reason::try_from(end.reason) {
-        Ok(end::Reason::Done) => Reason::Done,
-        Ok(end::Reason::Fenced) => Reason::Fenced,
-        Ok(end::Reason::Denied) => Reason::Denied,
-        Ok(end::Reason::Shutdown) => Reason::Shutdown,
-        Ok(end::Reason::Protocol) => Reason::Protocol,
-        Ok(end::Reason::Unspecified) | Err(_) => Reason::Unspecified,
-    }
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ impl MessageReader {
     /// than [`MAX_MESSAGE`], and [`Error::Decode`] if its bytes are not one
     /// `M`.
     pub fn next_message<M: Message + Default>(&mut self) -> Result<Option<M>, Error> {
-        let Some((prefix, len)) = read_prefix(&self.buf)? else {
+        let Some((prefix, len)) = self.prefix()? else {
             return Ok(None);
         };
         if self.buf.len() - prefix < len {
@@ -69,24 +69,26 @@ impl MessageReader {
             Err(Error::Truncated)
         }
     }
-}
 
-fn read_prefix(buf: &[u8]) -> Result<Option<(usize, usize)>, Error> {
-    let mut len = 0;
-    for (i, &byte) in buf.iter().take(MAX_PREFIX).enumerate() {
-        len |= usize::from(byte & 0x7f) << (7 * i);
-        if byte & 0x80 == 0 {
-            return if len > MAX_MESSAGE {
-                Err(Error::TooLarge)
-            } else {
-                Ok(Some((i + 1, len)))
-            };
+    /// Returns the next message's prefix length and length, once its prefix
+    /// has arrived.
+    fn prefix(&self) -> Result<Option<(usize, usize)>, Error> {
+        let mut len = 0;
+        for (i, &byte) in self.buf.iter().take(MAX_PREFIX).enumerate() {
+            len |= usize::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                return if len > MAX_MESSAGE {
+                    Err(Error::TooLarge)
+                } else {
+                    Ok(Some((i + 1, len)))
+                };
+            }
         }
-    }
-    if buf.len() >= MAX_PREFIX {
-        Err(Error::TooLarge)
-    } else {
-        Ok(None)
+        if self.buf.len() >= MAX_PREFIX {
+            Err(Error::TooLarge)
+        } else {
+            Ok(None)
+        }
     }
 }
 

@@ -2,15 +2,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use bytes::BytesMut;
-use taipe_core::log::{self, Appended, Harness, Line};
+use taipe_core::log::{self, Appended, Digest, Harness};
 use taipe_proto::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
     ingest_request, ingest_response, ingest_server_message,
 };
 
 use super::{
-    AppendFailure, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, check_shapes,
-    digest, end_to_wire, failure_to_wire, head_to_wire, path,
+    AppendFailure, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -90,10 +89,7 @@ impl IngestServer {
             client_ended: false,
             ended: false,
         };
-        server.send(ingest_server_message::Body::Hello(v1::IngestHello {
-            line_ceiling: hello.line_ceiling,
-            max_in_flight: hello.max_in_flight,
-        }));
+        server.send(ingest_server_message::Body::Hello(hello.into()));
         server
     }
 
@@ -181,9 +177,9 @@ impl IngestServer {
     pub fn answer_head(&mut self, reply: HeadReply, answer: Result<Option<log::Head>, Failure>) {
         let body = match answer {
             Ok(head) => ingest_response::Body::Head(v1::HeadResponse {
-                head: head.map(head_to_wire),
+                head: head.as_ref().map(Wire::to_wire),
             }),
-            Err(failure) => ingest_response::Body::Failure(failure_to_wire(failure)),
+            Err(failure) => ingest_response::Body::Failure(failure.into()),
         };
         self.answer(reply.id, body);
     }
@@ -194,24 +190,14 @@ impl IngestServer {
     )]
     pub fn answer_append(&mut self, reply: AppendReply, answer: Result<Appended, AppendFailure>) {
         let outcome = match answer {
-            Ok(Appended::Committed(head)) => {
-                append_response::Outcome::Committed(head_to_wire(head))
-            }
-            Ok(Appended::Duplicate(head)) => {
-                append_response::Outcome::Duplicate(head_to_wire(head))
-            }
-            Ok(Appended::Conflict(head)) => append_response::Outcome::Conflict(head_to_wire(head)),
+            Ok(Appended::Committed(head)) => append_response::Outcome::Committed(head.to_wire()),
+            Ok(Appended::Duplicate(head)) => append_response::Outcome::Duplicate(head.to_wire()),
+            Ok(Appended::Conflict(head)) => append_response::Outcome::Conflict(head.to_wire()),
             Err(AppendFailure::Corrupt(corrupt)) => {
-                append_response::Outcome::Corrupt(v1::Corrupt {
-                    claimed: super::digest_bytes(corrupt.claimed),
-                    computed: super::digest_bytes(corrupt.computed),
-                })
+                append_response::Outcome::Corrupt(corrupt.to_wire())
             }
             Err(AppendFailure::Failure(failure)) => {
-                self.answer(
-                    reply.id,
-                    ingest_response::Body::Failure(failure_to_wire(failure)),
-                );
+                self.answer(reply.id, ingest_response::Body::Failure(failure.into()));
                 return;
             }
         };
@@ -252,9 +238,7 @@ impl IngestServer {
             None => {
                 self.pending.push_back(Slot {
                     id,
-                    answer: Some(ingest_response::Body::Failure(failure_to_wire(
-                        Failure::Unsupported,
-                    ))),
+                    answer: Some(ingest_response::Body::Failure(Failure::Unsupported.into())),
                 });
                 self.flush();
                 Ok(None)
@@ -272,7 +256,7 @@ impl IngestServer {
                     .iter()
                     .map(Shape::from_wire)
                     .collect::<Result<Vec<_>, _>>()?;
-                let total = check_shapes(&shapes, self.hello.line_ceiling)?;
+                let total = Shape::check_all(&shapes, self.hello.line_ceiling)?;
                 let total = usize::try_from(total).map_err(|_| ShapeError::AppendTooLarge)?;
                 self.pending.push_back(Slot { id, answer: None });
                 self.receiving = Some(Receiving {
@@ -282,8 +266,8 @@ impl IngestServer {
                         harness: Harness(append.harness),
                         generation: append.generation,
                         start: append.start,
-                        before: digest(&append.before)?,
-                        after: digest(&append.after)?,
+                        before: Digest::from_wire(&append.before)?,
+                        after: Digest::from_wire(&append.after)?,
                         lines: Vec::with_capacity(shapes.len()),
                     },
                     shapes,
@@ -316,20 +300,7 @@ impl IngestServer {
         let mut receiving = self.receiving.take()?;
         let mut data = receiving.data.freeze();
         for shape in receiving.shapes {
-            receiving.append.lines.push(match shape {
-                Shape::Whole(len) => Line::Whole(data.split_to(data_len(len))),
-                Shape::Stub {
-                    prefix,
-                    suffix,
-                    len,
-                    digest,
-                } => Line::Stub {
-                    prefix: data.split_to(data_len(prefix)),
-                    suffix: data.split_to(data_len(suffix)),
-                    len,
-                    digest,
-                },
-            });
+            receiving.append.lines.push(shape.take_line(&mut data));
         }
         Some(Request::Append {
             path: receiving.path,
@@ -372,7 +343,7 @@ impl IngestServer {
 
     fn end(&mut self, reason: Reason) {
         if !self.ended {
-            self.send(ingest_server_message::Body::End(end_to_wire(reason)));
+            self.send(ingest_server_message::Body::End(reason.into()));
             self.ended = true;
         }
     }
@@ -383,10 +354,4 @@ impl IngestServer {
                 .expect("server messages are smaller than the cap");
         }
     }
-}
-
-/// Converts the length of part of an append's data, whose total fits in
-/// memory.
-fn data_len(len: u64) -> usize {
-    usize::try_from(len).expect("no longer than the append's total")
 }
