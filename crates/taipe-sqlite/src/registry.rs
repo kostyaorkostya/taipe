@@ -33,6 +33,7 @@ CREATE TABLE identities (
     name TEXT NOT NULL,
     public_key BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
     can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
+    can_search INTEGER NOT NULL CHECK (can_search IN (0, 1)),
     can_write INTEGER NOT NULL CHECK (can_write IN (0, 1)),
     can_admin INTEGER NOT NULL CHECK (can_admin IN (0, 1)),
     topic BLOB REFERENCES topics (id),
@@ -50,6 +51,7 @@ CREATE TABLE audit (
     name TEXT,
     public_key BLOB,
     can_read INTEGER,
+    can_search INTEGER,
     can_write INTEGER,
     can_admin INTEGER
 ) STRICT;
@@ -83,8 +85,8 @@ impl SqliteRegistry {
 
     fn audit_rows(&self, after: u64, limit: usize) -> Result<Vec<Audited>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, at, kind, topic, identity, name, public_key, can_read, can_write,
-                    can_admin
+            "SELECT seq, at, kind, topic, identity, name, public_key,
+                    can_read, can_search, can_write, can_admin
              FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
         )?;
         let audit = stmt
@@ -189,7 +191,8 @@ fn load(conn: &Connection) -> Result<Registry> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let identities = conn
         .prepare_cached(
-            "SELECT id, name, public_key, can_read, can_write, can_admin, topic, revoked
+            "SELECT id, name, public_key, can_read, can_search, can_write, can_admin, topic,
+                    revoked
              FROM identities",
         )?
         .query_map([], |row| {
@@ -209,6 +212,7 @@ fn load(conn: &Connection) -> Result<Registry> {
 fn capabilities(row: &Row<'_>) -> rusqlite::Result<Capabilities> {
     Ok(Capabilities {
         read: row.get("can_read")?,
+        search: row.get("can_search")?,
         write: row.get("can_write")?,
         admin: row.get("can_admin")?,
     })
@@ -240,14 +244,16 @@ fn write(conn: &Connection, change: &Change) -> Result<()> {
         } => {
             conn.prepare_cached(
                 "INSERT INTO identities
-                     (id, name, public_key, can_read, can_write, can_admin, topic, revoked)
-                 VALUES (:id, :name, :key, :read, :write, :admin, :topic, 0)",
+                     (id, name, public_key, can_read, can_search, can_write, can_admin, topic,
+                      revoked)
+                 VALUES (:id, :name, :key, :read, :search, :write, :admin, :topic, 0)",
             )?
             .execute(named_params! {
                 ":id": id.0,
                 ":name": name,
                 ":key": key.0,
                 ":read": capabilities.read,
+                ":search": capabilities.search,
                 ":write": capabilities.write,
                 ":admin": capabilities.admin,
                 ":topic": topic.map(|topic| topic.0),
@@ -255,12 +261,15 @@ fn write(conn: &Connection, change: &Change) -> Result<()> {
         }
         Change::SetCapabilities { id, capabilities } => {
             conn.prepare_cached(
-                "UPDATE identities SET can_read = :read, can_write = :write, can_admin = :admin
+                "UPDATE identities
+                 SET can_read = :read, can_search = :search, can_write = :write,
+                     can_admin = :admin
                  WHERE id = :id",
             )?
             .execute(named_params! {
                 ":id": id.0,
                 ":read": capabilities.read,
+                ":search": capabilities.search,
                 ":write": capabilities.write,
                 ":admin": capabilities.admin,
             })?;
@@ -368,8 +377,9 @@ fn record(conn: &Connection, change: &Change, at: Timestamp) -> Result<()> {
     let row = AuditRow::from(change);
     conn.prepare_cached(
         "INSERT INTO audit
-             (at, kind, topic, identity, name, public_key, can_read, can_write, can_admin)
-         VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :write, :admin)",
+             (at, kind, topic, identity, name, public_key,
+              can_read, can_search, can_write, can_admin)
+         VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :search, :write, :admin)",
     )?
     .execute(named_params! {
         ":at": at.0,
@@ -379,6 +389,7 @@ fn record(conn: &Connection, change: &Change, at: Timestamp) -> Result<()> {
         ":name": row.name,
         ":key": row.key,
         ":read": row.capabilities.map(|capabilities| capabilities.read),
+        ":search": row.capabilities.map(|capabilities| capabilities.search),
         ":write": row.capabilities.map(|capabilities| capabilities.write),
         ":admin": row.capabilities.map(|capabilities| capabilities.admin),
     })?;

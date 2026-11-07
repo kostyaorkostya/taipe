@@ -59,8 +59,9 @@ pub struct Identity {
     pub name: String,
     pub key: PublicKey,
     pub capabilities: Capabilities,
-    /// The topic it reads or writes, which never changes. Issued only to an
-    /// identity that can read or write, and kept if it later can neither.
+    /// The topic it reads, searches or writes, which never changes. Issued
+    /// only to an identity that can do one of these, and kept if it later
+    /// can do none.
     pub topic: Option<TopicId>,
     pub revoked: bool,
 }
@@ -69,43 +70,55 @@ pub struct Identity {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(clippy::struct_excessive_bools, reason = "one flag per capability")]
 pub struct Capabilities {
+    /// Reads its topic's log: an entry and its context (`show`).
     pub read: bool,
+    /// Searches its topic's index.
+    pub search: bool,
+    /// Appends to its topic's log.
     pub write: bool,
     pub admin: bool,
 }
 
 impl Capabilities {
+    pub const NONE: Self = Self {
+        read: false,
+        search: false,
+        write: false,
+        admin: false,
+    };
     pub const READ: Self = Self {
         read: true,
-        write: false,
-        admin: false,
+        ..Self::NONE
+    };
+    pub const SEARCH: Self = Self {
+        search: true,
+        ..Self::NONE
     };
     pub const WRITE: Self = Self {
-        read: false,
         write: true,
-        admin: false,
+        ..Self::NONE
     };
     pub const ADMIN: Self = Self {
-        read: false,
-        write: false,
         admin: true,
+        ..Self::NONE
     };
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !(self.read || self.write || self.admin)
+        !(self.needs_topic() || self.admin)
     }
 
     /// Whether holding these capabilities takes a topic.
     #[must_use]
     pub const fn needs_topic(self) -> bool {
-        self.read || self.write
+        self.read || self.search || self.write
     }
 
     #[must_use]
     pub const fn allows(self, access: Access) -> bool {
         match access {
             Access::Read => self.read,
+            Access::Search => self.search,
             Access::Write => self.write,
         }
     }
@@ -116,6 +129,7 @@ impl Capabilities {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Access {
     Read,
+    Search,
     Write,
 }
 
@@ -187,9 +201,9 @@ pub enum Refusal {
     IdentityRevoked,
     #[error("an identity needs at least one capability")]
     NoCapabilities,
-    #[error("reading or writing takes a topic")]
+    #[error("reading, searching or writing takes a topic")]
     TopicRequired,
-    #[error("only an identity that reads or writes is issued a topic")]
+    #[error("only an identity that reads, searches or writes is issued a topic")]
     TopicNotAllowed,
 }
 

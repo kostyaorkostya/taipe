@@ -43,10 +43,12 @@ processes.
   "project": Claude Code already calls its per-directory transcript folders
   projects.)
 - **Identity**: a static X25519 key pair with a name, an id of 16 random
-  bytes made when it is issued, a set of capabilities and, if it can read
-  or write, exactly one topic, which never changes. Capabilities: `write`
-  (append to its topic), `read` (query its topic) and `admin` (manage topics
-  and identities). A collector holds `write` and a query CLI holds `read`;
+  bytes made when it is issued, a set of capabilities and, if it can read,
+  search or write, exactly one topic, which never changes. Capabilities:
+  `write` (append to its topic), `read` (read its topic's entries, as
+  `show` does), `search` (search its topic's index) and `admin` (manage
+  topics and identities). Neither of `read` and `search` implies the other.
+  A collector holds `write` and a query CLI holds `read` and `search`;
   `admin` is for later network clients such as a web UI. Capabilities are
   always listed explicitly when an identity is issued. Clients never name
   the topic they read or write; the server derives it from the authenticated
@@ -648,7 +650,7 @@ pub enum Change {
 
 pub struct Audited { pub seq: u64, pub at: Timestamp, pub change: Change }
 
-pub enum Access { Read, Write }
+pub enum Access { Read, Search, Write }
 ```
 
 - The registry is a fold over changes, as the log is over appends: the
@@ -664,9 +666,9 @@ pub enum Access { Read, Write }
   `check` refuses one that the registry ever held, as it does a key. Names
   are unique among live topics and among live identities, so a deleted
   topic's name can be given again.
-- An identity is issued a topic exactly when it can read or write, and
-  keeps it: taking reading and writing away leaves the topic in place, and
-  an identity issued none can never gain them.
+- An identity is issued a topic exactly when it can read, search or
+  write, and keeps it: taking those away leaves the topic in place, and an
+  identity issued none can never gain them.
 - `authorize` is a pure function of a `Registry`. The ACL server checks
   every request with it before a front passes the request on to a worker,
   so nothing touches a log or an index unchecked. It denies an unknown or
@@ -947,7 +949,8 @@ ingest server's redaction rules did not recognise when it arrived.
   request rather than after a poll interval. A missing control database
   reads as an empty registry, which denies everything.
 - Collectors, holding `write`, connect to the ingest front, and query CLIs,
-  holding `read`, to the query front. Each front has its own channel to the
+  holding `read` and `search`, to the query front. A `search` needs
+  `search` and a `show` needs `read`. Each front has its own channel to the
   ACL server, which tells them apart by it, so the two listeners never
   share an identity, nor the per-identity handshake timestamps that guard
   against replay.

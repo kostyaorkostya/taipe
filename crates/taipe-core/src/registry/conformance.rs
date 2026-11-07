@@ -34,7 +34,8 @@ macro_rules! registry_conformance {
             live_identity_names_are_unique,
             revoked_identity_frees_its_name,
             identity_needs_a_capability,
-            reading_or_writing_needs_a_live_topic,
+            reading_searching_or_writing_needs_a_live_topic,
+            search_and_read_are_granted_apart,
             admin_alone_is_issued_no_topic,
             capabilities_can_be_taken_away,
             topic_stays_when_reading_and_writing_are_taken_away,
@@ -397,24 +398,27 @@ pub fn identity_needs_a_capability(registries: &mut dyn Registries) {
     assert_eq!(
         refused(
             registries,
-            add_identity(1, "w", Capabilities::default(), Some(topic_id(1)))
+            add_identity(1, "w", Capabilities::NONE, Some(topic_id(1)))
         ),
         Refusal::NoCapabilities
     );
     assert_eq!(
-        refused(
-            registries,
-            add_identity(1, "w", Capabilities::default(), None)
-        ),
+        refused(registries, add_identity(1, "w", Capabilities::NONE, None)),
         Refusal::NoCapabilities
     );
 }
 
-pub fn reading_or_writing_needs_a_live_topic(registries: &mut dyn Registries) {
-    assert_eq!(
-        refused(registries, add_identity(1, "r", Capabilities::READ, None)),
-        Refusal::TopicRequired
-    );
+pub fn reading_searching_or_writing_needs_a_live_topic(registries: &mut dyn Registries) {
+    for capabilities in [
+        Capabilities::READ,
+        Capabilities::SEARCH,
+        Capabilities::WRITE,
+    ] {
+        assert_eq!(
+            refused(registries, add_identity(1, "r", capabilities, None)),
+            Refusal::TopicRequired
+        );
+    }
     assert_eq!(
         refused(
             registries,
@@ -430,6 +434,35 @@ pub fn reading_or_writing_needs_a_live_topic(registries: &mut dyn Registries) {
             add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1)))
         ),
         Refusal::TopicDeleted
+    );
+}
+
+pub fn search_and_read_are_granted_apart(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(
+        registries,
+        add_identity(1, "r", Capabilities::READ, Some(topic_id(1))),
+    );
+    apply(
+        registries,
+        add_identity(2, "s", Capabilities::SEARCH, Some(topic_id(1))),
+    );
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Read),
+        Ok(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Search),
+        Err(Denied::Lacks(Access::Search))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(2), Access::Search),
+        Ok(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(2), Access::Read),
+        Err(Denied::Lacks(Access::Read))
     );
 }
 
@@ -485,7 +518,7 @@ pub fn capabilities_can_be_taken_away(registries: &mut dyn Registries) {
             registries,
             Change::SetCapabilities {
                 id: identity_id(1),
-                capabilities: Capabilities::default(),
+                capabilities: Capabilities::NONE,
             }
         ),
         Refusal::NoCapabilities
@@ -647,9 +680,10 @@ pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
         },
         add_identity(
             1,
-            "rw",
+            "rsw",
             Capabilities {
                 read: true,
+                search: true,
                 ..Capabilities::WRITE
             },
             Some(topic_id(1)),
