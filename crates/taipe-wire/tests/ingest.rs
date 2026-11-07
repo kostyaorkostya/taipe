@@ -269,6 +269,32 @@ fn answers_leave_in_the_order_of_their_requests() {
 }
 
 #[test]
+fn an_append_spanning_messages_is_kept_in_one_buffer_of_its_size() {
+    let (mut client, mut server) = connected();
+    let sent = append(vec![
+        whole(&vec![b'a'; MAX_DATA + 5]),
+        stub(b"pre", b"suf", 5_000_000),
+        whole(&vec![b'b'; MAX_DATA]),
+    ]);
+    client.append(Path::new("/a"), &sent).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let Some(Request::Append { append, .. }) = requests.pop() else {
+        panic!("no append");
+    };
+    let slices: Vec<&Bytes> = append
+        .lines
+        .iter()
+        .flat_map(|line| match line {
+            Line::Whole(bytes) => vec![bytes],
+            Line::Stub { prefix, suffix, .. } => vec![prefix, suffix],
+        })
+        .collect();
+    for pair in slices.windows(2) {
+        assert_eq!(pair[0].as_ptr_range().end, pair[1].as_ptr());
+    }
+}
+
+#[test]
 fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     let mut client = IngestClient::new();
     let mut server = IngestServer::new(HELLO);

@@ -1,8 +1,7 @@
 use std::collections::VecDeque;
-use std::mem;
 use std::path::PathBuf;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use taipe_core::log::{self, Appended, Harness, Line};
 use taipe_proto::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
@@ -10,8 +9,8 @@ use taipe_proto::v1::{
 };
 
 use super::{
-    AppendFailure, Error, Failure, Hello, Reason, Shape, Violation, check_shapes, digest,
-    end_to_wire, failure_to_wire, head_to_wire, path,
+    AppendFailure, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, check_shapes,
+    digest, end_to_wire, failure_to_wire, head_to_wire, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -42,9 +41,8 @@ struct Receiving {
     path: PathBuf,
     append: log::Append,
     shapes: Vec<Shape>,
-    total: u64,
-    received: u64,
-    pieces: Vec<Bytes>,
+    total: usize,
+    data: BytesMut,
 }
 
 #[derive(Debug)]
@@ -228,7 +226,7 @@ impl IngestServer {
     fn receive(&mut self, message: IngestClientMessage) -> Result<Option<Request>, Violation> {
         match message.body {
             None => Err(Violation::UnknownBody),
-            Some(ingest_client_message::Body::Data(data)) => self.data(data.data),
+            Some(ingest_client_message::Body::Data(data)) => self.data(&data.data),
             Some(_) if self.receiving.is_some() => Err(Violation::DataExpected),
             Some(ingest_client_message::Body::End(_)) => {
                 self.client_ended = true;
@@ -271,6 +269,7 @@ impl IngestServer {
                     .map(Shape::from_wire)
                     .collect::<Result<Vec<_>, _>>()?;
                 let total = check_shapes(&shapes, self.hello.line_ceiling)?;
+                let total = usize::try_from(total).map_err(|_| ShapeError::AppendTooLarge)?;
                 self.pending.push_back(Slot { id, answer: None });
                 self.receiving = Some(Receiving {
                     id,
@@ -285,21 +284,19 @@ impl IngestServer {
                     },
                     shapes,
                     total,
-                    received: 0,
-                    pieces: Vec::new(),
+                    data: BytesMut::with_capacity(total),
                 });
                 Ok(self.complete())
             }
         }
     }
 
-    fn data(&mut self, data: Bytes) -> Result<Option<Request>, Violation> {
+    fn data(&mut self, data: &[u8]) -> Result<Option<Request>, Violation> {
         let receiving = self.receiving.as_mut().ok_or(Violation::UnexpectedData)?;
-        receiving.received += data.len() as u64;
-        if receiving.received > receiving.total {
+        if data.len() > receiving.total - receiving.data.len() {
             return Err(Violation::DataOverrun);
         }
-        receiving.pieces.push(data);
+        receiving.data.extend_from_slice(data);
         Ok(self.complete())
     }
 
@@ -308,22 +305,12 @@ impl IngestServer {
         if self
             .receiving
             .as_ref()
-            .is_none_or(|receiving| receiving.received < receiving.total)
+            .is_none_or(|receiving| receiving.data.len() < receiving.total)
         {
             return None;
         }
         let mut receiving = self.receiving.take()?;
-        let mut data = match mem::take(&mut receiving.pieces).as_mut_slice() {
-            [] => Bytes::new(),
-            [one] => mem::take(one),
-            many => {
-                let mut joined = BytesMut::with_capacity(data_len(receiving.total));
-                for piece in many {
-                    joined.extend_from_slice(piece);
-                }
-                joined.freeze()
-            }
-        };
+        let mut data = receiving.data.freeze();
         for shape in receiving.shapes {
             receiving.append.lines.push(match shape {
                 Shape::Whole(len) => Line::Whole(data.split_to(data_len(len))),
@@ -394,7 +381,8 @@ impl IngestServer {
     }
 }
 
-/// Converts a length of data that arrived, so that it fits in memory.
+/// Converts the length of part of an append's data, whose total fits in
+/// memory.
 fn data_len(len: u64) -> usize {
-    usize::try_from(len).expect("no longer than the data received")
+    usize::try_from(len).expect("no longer than the append's total")
 }
