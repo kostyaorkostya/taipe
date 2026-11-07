@@ -19,8 +19,8 @@ use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest};
 use taipe_sqlite::{
-    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry, control_path,
-    create_index, index_path, log_path,
+    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry, create_index,
+    index_path, log_path,
 };
 use tempfile::TempDir;
 
@@ -49,7 +49,7 @@ fn ingest_config() -> taipe_roles::ingest::Config {
 }
 
 fn register(data: &Path, topic: TopicId) -> SqliteRegistry {
-    let mut registry = SqliteRegistry::open(control_path(data)).unwrap();
+    let mut registry = SqliteRegistry::open(data).unwrap();
     let change = Change::CreateTopic {
         id: topic,
         name: format!("{topic:?}"),

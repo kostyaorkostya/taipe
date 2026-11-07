@@ -12,7 +12,7 @@ use taipe_ipc::BuildId;
 use taipe_redact::RuleError;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::{indexer, ingest, query};
-use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader, control_path};
+use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]
@@ -105,7 +105,7 @@ pub fn ingest(
     stream
         .set_read_timeout(Some(config.ingest.sync))
         .map_err(taipe_ipc::Error::from)?;
-    let mut registry = SqliteRegistryReader::new(control_path(&config.data));
+    let mut registry = SqliteRegistryReader::new(&config.data);
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
         .checkpointer(

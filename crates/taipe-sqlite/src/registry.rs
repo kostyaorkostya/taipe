@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, Row, TransactionBehavior, named_params};
@@ -9,8 +10,9 @@ use taipe_core::registry::{
     RegistryWrite, Topic,
 };
 
+use crate::Checkpointer;
 use crate::error::{Error, Result};
-use crate::layout::{self, create_in_place};
+use crate::layout::{self, CONTROL_FILE, create_in_place};
 use crate::schema::Schema;
 use crate::sql::bound;
 use crate::wal::retry_recovery;
@@ -58,29 +60,51 @@ CREATE TABLE audit (
 ",
 );
 
-/// [`RegistryWrite`] over the control database, the one connection that
-/// writes it.
+/// [`RegistryWrite`] over the control database under a data directory, at
+/// [`control_path`](crate::control_path): the one connection that writes it.
 pub struct SqliteRegistry {
+    data: PathBuf,
     conn: Connection,
 }
 
 impl SqliteRegistry {
-    /// Opens the control database at `path`, creating it in place if there
-    /// is none.
+    /// Opens the control database under `data`, creating it in place if
+    /// there is none.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the database cannot be created or
     /// opened, or has a schema other than the current one.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let path = path.as_ref();
-        if !layout::is_file(path)? {
-            create_in_place(path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
+    pub fn open(data: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let data = data.into();
+        let path = layout::control_path(&data);
+        if !layout::is_file(&path)? {
+            create_in_place(&path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
         }
-        let conn = SCHEMA.open_existing(path)?;
+        let conn = SCHEMA.open_existing(&path)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(Error::from)?;
-        Ok(Self { conn })
+        Ok(Self { data, conn })
+    }
+
+    /// Starts checkpointing the control database, see [`Checkpointer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of spawning its thread.
+    pub fn checkpointer(
+        &self,
+        every: Duration,
+        wal_limit: u64,
+        on_error: impl FnMut(&Path, StorageError) + Send + 'static,
+    ) -> std::io::Result<Checkpointer> {
+        Checkpointer::spawn(
+            layout::control(&self.data),
+            CONTROL_FILE,
+            every,
+            wal_limit,
+            on_error,
+        )
     }
 }
 
@@ -109,8 +133,8 @@ impl RegistryWrite for SqliteRegistry {
 }
 
 /// [`RegistryRead`] over a read-only connection to the control database,
-/// opened once the database exists: until then the registry reads as
-/// empty.
+/// opened once the database exists under the data directory: until then the
+/// registry reads as empty.
 pub struct SqliteRegistryReader {
     path: PathBuf,
     conn: Option<Connection>,
@@ -119,9 +143,9 @@ pub struct SqliteRegistryReader {
 }
 
 impl SqliteRegistryReader {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
+    pub fn new(data: impl AsRef<Path>) -> Self {
         Self {
-            path: path.into(),
+            path: layout::control_path(data.as_ref()),
             conn: None,
             seen: None,
             seen_missing: false,
@@ -439,6 +463,10 @@ impl AuditRow {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use taipe_core::registry::conformance::{Registries, create_topic};
     use taipe_core::registry::{Registry, RegistryRead, RegistryWrite};
     use tempfile::TempDir;
@@ -464,10 +492,9 @@ mod tests {
 
     fn writer_and_reader() -> WriterAndReader {
         let dir = tempfile::tempdir().unwrap();
-        let path = control_path(dir.path());
         WriterAndReader {
-            writer: SqliteRegistry::open(&path).unwrap(),
-            reader: SqliteRegistryReader::new(path),
+            writer: SqliteRegistry::open(dir.path()).unwrap(),
+            reader: SqliteRegistryReader::new(dir.path()),
             _dir: dir,
         }
     }
@@ -479,12 +506,11 @@ mod tests {
     #[test]
     fn missing_database_reads_as_empty_until_it_is_created() {
         let dir = tempfile::tempdir().unwrap();
-        let path = control_path(dir.path());
-        let mut reader = SqliteRegistryReader::new(&path);
+        let mut reader = SqliteRegistryReader::new(dir.path());
         assert_eq!(reader.refresh().unwrap(), Some(Registry::default()));
         assert_eq!(reader.refresh().unwrap(), None);
 
-        let mut writer = SqliteRegistry::open(&path).unwrap();
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
         writer.apply(create_topic(1, "a"), AT).unwrap();
         let registry = reader.refresh().unwrap().expect("changed");
         assert_eq!(registry, writer.registry().unwrap());
@@ -494,13 +520,12 @@ mod tests {
     #[test]
     fn reopened_database_keeps_the_registry_and_its_audit() {
         let dir = tempfile::tempdir().unwrap();
-        let path = control_path(dir.path());
-        let mut writer = SqliteRegistry::open(&path).unwrap();
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
         writer.apply(create_topic(1, "a"), AT).unwrap();
         let (registry, audit) = (writer.registry().unwrap(), writer.audit(0, 10).unwrap());
         drop(writer);
 
-        let writer = SqliteRegistry::open(&path).unwrap();
+        let writer = SqliteRegistry::open(dir.path()).unwrap();
         assert_eq!(writer.registry().unwrap(), registry);
         assert_eq!(writer.audit(0, 10).unwrap(), audit);
     }
@@ -508,7 +533,7 @@ mod tests {
     #[test]
     fn writer_syncs_every_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = SqliteRegistry::open(control_path(dir.path())).unwrap();
+        let writer = SqliteRegistry::open(dir.path()).unwrap();
         let synchronous: i64 = writer
             .conn
             .pragma_query_value(None, "synchronous", |row| row.get(0))
@@ -517,10 +542,38 @@ mod tests {
     }
 
     #[test]
+    fn the_checkpointer_truncates_the_control_databases_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
+        for n in 1..=20 {
+            writer.apply(create_topic(n, &n.to_string()), AT).unwrap();
+        }
+        let mut wal = control_path(dir.path()).into_os_string();
+        wal.push("-wal");
+        let wal_len = || std::fs::metadata(&wal).unwrap().len();
+        assert!(wal_len() > 0);
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let checkpointer = writer
+            .checkpointer(Duration::from_millis(10), 0, {
+                let errors = Arc::clone(&errors);
+                move |_, error| errors.lock().unwrap().push(error.to_string())
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while wal_len() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(checkpointer);
+        assert_eq!(wal_len(), 0);
+        assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
     fn database_keeps_its_wal_files_for_readers() {
         let dir = tempfile::tempdir().unwrap();
         let path = control_path(dir.path());
-        drop(SqliteRegistry::open(&path).unwrap());
+        drop(SqliteRegistry::open(dir.path()).unwrap());
         for suffix in ["-wal", "-shm"] {
             let mut file = path.clone().into_os_string();
             file.push(suffix);

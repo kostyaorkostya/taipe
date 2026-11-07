@@ -25,10 +25,15 @@ pub(crate) fn indexes(data: &Path) -> PathBuf {
     data.join("indexes")
 }
 
+/// Returns the tree holding the control database.
+pub(crate) fn control(data: &Path) -> PathBuf {
+    data.join("control")
+}
+
 /// Returns where the control database lives under `data`, in a directory
 /// of its own under `control/` so that it can be made in place there.
 pub fn control_path(data: &Path) -> PathBuf {
-    data.join("control").join("registry").join(CONTROL_FILE)
+    control(data).join("registry").join(CONTROL_FILE)
 }
 
 /// Returns where the log of `topic` lives under `data`.
