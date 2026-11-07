@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub use client::Client;
 pub use hello::{BuildId, Hello};
-pub use serve::{Reply, Sent, serve};
+pub use serve::{Handler, Reply, Sent, serve, serve_with};
 
 /// One kind of channel: the requests a client may send, as one enum whose
 /// variants are the protocol's [`Method`]s.

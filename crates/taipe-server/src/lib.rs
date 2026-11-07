@@ -2,6 +2,7 @@
 //! assembled with SQLite storage and the agents' parsers.
 
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use taipe_ipc::BuildId;
 use taipe_redact::RuleError;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::{indexer, ingest, query};
-use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders};
+use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader, control_path};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]
@@ -87,8 +88,9 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
     eprintln!("checkpoint of {} failed: {error}", path.display());
 }
 
-/// Runs the ingest worker on the logs under `config.data`, with a
-/// checkpointer beside it, until the ingest front closes `stream`.
+/// Runs the ingest worker on the logs under `config.data`, following the
+/// topic registry in its control database, with a checkpointer beside it,
+/// until the ingest front closes `stream`.
 ///
 /// # Errors
 ///
@@ -96,10 +98,14 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 /// does not start, or the channel fails.
 pub fn ingest(
     config: IngestConfig,
-    stream: &mut (impl Read + Write),
+    stream: &mut UnixStream,
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), RunError> {
+    stream
+        .set_read_timeout(Some(config.ingest.sync))
+        .map_err(taipe_ipc::Error::from)?;
+    let mut registry = SqliteRegistryReader::new(control_path(&config.data));
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
         .checkpointer(
@@ -108,7 +114,8 @@ pub fn ingest(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    ingest::Worker::new(&mut logs, config.ingest.rules)?.serve(stream, build, max_frame)?;
+    ingest::Worker::new(&mut logs, &mut registry, config.ingest)?
+        .serve(stream, build, max_frame)?;
     Ok(())
 }
 

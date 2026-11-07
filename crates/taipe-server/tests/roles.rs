@@ -7,18 +7,20 @@ use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::index::conformance::Lines;
-use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Watch};
+use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Timestamp, Watch};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit, TopicId};
+use taipe_core::registry::{Change, RegistryWrite};
 use taipe_core::search::{Query, Search};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
-use taipe_roles::ingest::{Append, Ingest};
+use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest};
 use taipe_sqlite::{
-    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, create_index, index_path, log_path,
+    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry, control_path,
+    create_index, index_path, log_path,
 };
 use tempfile::TempDir;
 
@@ -39,6 +41,34 @@ fn lines_indexer() -> Indexer {
     )
 }
 
+fn ingest_config() -> taipe_roles::ingest::Config {
+    taipe_roles::ingest::Config {
+        rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
+        sync: Duration::from_millis(10),
+    }
+}
+
+fn register(data: &Path, topic: TopicId) -> SqliteRegistry {
+    let mut registry = SqliteRegistry::open(control_path(data)).unwrap();
+    let change = Change::CreateTopic {
+        id: topic,
+        name: format!("{topic:?}"),
+    };
+    registry.apply(change, Timestamp(0)).unwrap();
+    registry
+}
+
+async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 fn wal_len(database: &Path) -> u64 {
     let mut wal = database.as_os_str().to_owned();
     wal.push("-wal");
@@ -48,16 +78,14 @@ fn wal_len(database: &Path) -> u64 {
 #[compio::test]
 async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
     let data = TempDir::new().unwrap();
-    SqliteLogs::new(data.path()).create(TOPIC).unwrap();
+    register(data.path(), TOPIC);
     let config = IngestConfig {
         data: data.path().to_owned(),
         checkpoints: Checkpoints {
             wal_limit: 0,
             every: Duration::from_millis(10),
         },
-        ingest: taipe_roles::ingest::Config {
-            rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
-        },
+        ingest: ingest_config(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || ingest(config, &mut theirs, BUILD, MAX_FRAME));
@@ -96,6 +124,70 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         .read(Lsn(0), ReadLimit::UNLIMITED)
         .unwrap();
     assert_eq!(stored[0].kept, Kept::Whole("one\n".into()));
+}
+
+#[compio::test]
+async fn ingest_creates_and_removes_logs_as_the_registry_says() {
+    let data = TempDir::new().unwrap();
+    let mut registry = register(data.path(), TOPIC);
+    let config = IngestConfig {
+        data: data.path().to_owned(),
+        checkpoints: Checkpoints::default(),
+        ingest: ingest_config(),
+    };
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || ingest(config, &mut theirs, BUILD, MAX_FRAME));
+    let (client, driver) =
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let path = log_path(data.path(), TOPIC);
+    assert!(eventually(|| path.is_file()).await);
+
+    let unknown = client
+        .call(Head {
+            topic: OTHER,
+            stream: stream(1, "a.jsonl"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unknown, Err(LogError::UnknownTopic));
+    registry
+        .apply(
+            Change::CreateTopic {
+                id: OTHER,
+                name: "other".into(),
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+    let found = client
+        .call(Head {
+            topic: OTHER,
+            stream: stream(1, "a.jsonl"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(found, Ok(None));
+
+    registry
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(2))
+        .unwrap();
+    assert!(eventually(|| !path.exists()).await);
+    let refused = client
+        .call(Head {
+            topic: TOPIC,
+            stream: stream(1, "a.jsonl"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused, Err(LogError::UnknownTopic));
+    assert!(log_path(data.path(), OTHER).is_file());
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
 }
 
 #[compio::test]

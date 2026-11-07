@@ -5,10 +5,14 @@ use std::thread;
 
 use bytes::Bytes;
 use compio::net::UnixStream;
+use std::time::{Duration, Instant};
 use taipe_core::log::{
     self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
     Logs, Lsn, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
 };
+
+use taipe_core::index::Timestamp;
+use taipe_core::registry::{Change, MemoryRegistry, RegistryWrite};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
 use taipe_roles::ingest::{Append, AppendError, Config, Head, Ingest, LogError, Service, Worker};
@@ -20,6 +24,29 @@ const MAX_FRAME: usize = 1 << 20;
 
 fn rules() -> Vec<Rule> {
     vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")]
+}
+
+fn config() -> Config {
+    Config {
+        rules: rules(),
+        sync: Duration::from_secs(1),
+    }
+}
+
+fn create_topic(topic: TopicId) -> Change {
+    Change::CreateTopic {
+        id: topic,
+        name: format!("{topic:?}"),
+    }
+}
+
+/// Returns a registry listing `topics`.
+fn registry(topics: &[TopicId]) -> MemoryRegistry {
+    let mut registry = MemoryRegistry::new();
+    for &topic in topics {
+        registry.apply(create_topic(topic), Timestamp(0)).unwrap();
+    }
+    registry
 }
 
 fn memory(topics: &[TopicId]) -> MemoryLogs {
@@ -74,7 +101,8 @@ fn entries(logs: &MemoryLogs, topic: TopicId) -> Vec<Entry> {
 #[test]
 fn appends_continue_the_head_they_report() {
     let mut logs = memory(&[TOPIC]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
@@ -91,7 +119,8 @@ fn appends_continue_the_head_they_report() {
 #[test]
 fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
     let mut logs = memory(&[TOPIC]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let stream = stream("a.jsonl");
     let sent = after(log::Head::empty(0), &["one\n"]);
     let head = committed(worker.append(append(TOPIC, &stream, sent.clone())));
@@ -111,7 +140,8 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
 #[test]
 fn a_corrupt_append_is_refused() {
     let mut logs = memory(&[TOPIC]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let mut corrupt = after(log::Head::empty(0), &["one\n"]);
     let computed = corrupt.after;
     corrupt.after = Digest::of(b"something else");
@@ -130,7 +160,8 @@ fn a_corrupt_append_is_refused() {
 #[test]
 fn a_topic_without_a_log_is_refused() {
     let mut logs = memory(&[]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(
@@ -172,7 +203,8 @@ impl Logs for Broken {
 #[test]
 fn storage_failures_reach_the_caller() {
     let mut broken = Broken;
-    let mut worker = Worker::new(&mut broken, rules()).unwrap();
+    let mut registry = registry(&[TOPIC]).reader();
+    let mut worker = Worker::new(&mut broken, &mut registry, config()).unwrap();
     let stream = stream("a.jsonl");
     let failed = LogError::Storage("the disk is gone".to_owned());
 
@@ -190,7 +222,8 @@ fn storage_failures_reach_the_caller() {
 #[test]
 fn topics_keep_their_entries_apart() {
     let mut logs = memory(&[TOPIC, OTHER]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let stream = stream("a.jsonl");
     committed(worker.append(append(
         TOPIC,
@@ -211,7 +244,8 @@ fn topics_keep_their_entries_apart() {
 #[test]
 fn lines_are_redacted_before_they_are_stored() {
     let mut logs = memory(&[TOPIC]);
-    let mut worker = Worker::new(&mut logs, rules()).unwrap();
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     committed(worker.append(append(
         TOPIC,
         &stream("a.jsonl"),
@@ -229,9 +263,10 @@ fn lines_are_redacted_before_they_are_stored() {
 
 #[test]
 fn an_invalid_rule_is_refused_at_start() {
-    let mut rules = rules();
-    rules.push(Rule::new("short", "ab"));
-    assert!(Worker::new(&mut MemoryLogs::default(), rules).is_err());
+    let mut config = config();
+    config.rules.push(Rule::new("short", "ab"));
+    let mut registry = MemoryRegistry::new().reader();
+    assert!(Worker::new(&mut MemoryLogs::default(), &mut registry, config).is_err());
 }
 
 #[test]
@@ -245,6 +280,7 @@ fn the_config_reads_the_starting_rules_shape() {
     )
     .unwrap();
     assert_eq!(config.rules, rules());
+    assert_eq!(config.sync, Duration::from_secs(1));
 }
 
 type Served = thread::JoinHandle<(MemoryLogs, Result<(), taipe_ipc::Error>)>;
@@ -253,7 +289,8 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut logs = memory(topics);
-        let served = Worker::new(&mut logs, rules())
+        let mut registry = MemoryRegistry::new().reader();
+        let served = Worker::new(&mut logs, &mut registry, config())
             .unwrap()
             .serve(&mut theirs, BUILD, MAX_FRAME);
         (logs, served)
@@ -327,4 +364,158 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
     let (logs, served) = server.join().unwrap();
     served.unwrap();
     assert_eq!(entries(&logs, TOPIC)[0].stream, stream);
+}
+
+#[test]
+fn a_registered_topic_gets_its_log_on_its_first_request() {
+    let mut logs = MemoryLogs::default();
+    let mut registry = registry(&[TOPIC]).reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stream = stream("a.jsonl");
+
+    assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
+    committed(worker.append(append(
+        TOPIC,
+        &stream,
+        after(log::Head::empty(0), &["one\n"]),
+    )));
+    assert_eq!(
+        worker.head(head(OTHER, &stream)),
+        Err(LogError::UnknownTopic)
+    );
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC).len(), 1);
+    assert!(logs.get(OTHER).is_none());
+}
+
+#[test]
+fn a_topic_refused_before_it_was_registered_is_found_after() {
+    let mut logs = MemoryLogs::default();
+    let mut writer = registry(&[]);
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stream = stream("a.jsonl");
+
+    assert_eq!(
+        worker.head(head(TOPIC, &stream)),
+        Err(LogError::UnknownTopic)
+    );
+    writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
+    assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
+}
+
+#[test]
+fn a_deleted_topic_is_refused_while_its_log_remains() {
+    let mut logs = MemoryLogs::default();
+    let mut writer = registry(&[TOPIC]);
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stream = stream("a.jsonl");
+    committed(worker.append(append(
+        TOPIC,
+        &stream,
+        after(log::Head::empty(0), &["one\n"]),
+    )));
+
+    writer
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.removed, [TOPIC]);
+    assert_eq!(
+        worker.head(head(TOPIC, &stream)),
+        Err(LogError::UnknownTopic)
+    );
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
+#[test]
+fn sync_creates_new_topics_logs_and_removes_deleted_ones_only() {
+    const DELETED: TopicId = TopicId([3; 16]);
+    const ORPHAN: TopicId = TopicId([4; 16]);
+    let mut logs = memory(&[DELETED, ORPHAN]);
+    let mut writer = registry(&[TOPIC, DELETED]);
+    writer
+        .apply(Change::DeleteTopic { id: DELETED }, Timestamp(1))
+        .unwrap();
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+
+    let synced = worker.sync();
+    assert_eq!(synced.created, [TOPIC]);
+    assert_eq!(synced.removed, [DELETED]);
+    assert_eq!(synced.orphans, [ORPHAN]);
+    assert!(synced.failed.is_empty());
+
+    let again = worker.sync();
+    assert!(again.created.is_empty() && again.removed.is_empty() && again.orphans.is_empty());
+    writer.apply(create_topic(OTHER), Timestamp(2)).unwrap();
+    assert_eq!(worker.sync().created, [OTHER]);
+    drop(worker);
+    assert_eq!(logs.topics().unwrap(), [TOPIC, OTHER, ORPHAN]);
+}
+
+#[test]
+fn a_failed_sync_is_tried_again_without_a_change() {
+    let mut broken = Broken;
+    let mut registry = registry(&[TOPIC]).reader();
+    let mut worker = Worker::new(&mut broken, &mut registry, config()).unwrap();
+    assert_eq!(worker.sync().failed.len(), 1);
+    assert_eq!(worker.sync().failed.len(), 1);
+}
+
+#[test]
+fn sync_at_waits_out_the_interval_from_the_last_sync() {
+    let mut logs = MemoryLogs::default();
+    let mut writer = registry(&[]);
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let start = Instant::now();
+
+    assert!(worker.sync_at(start).is_some());
+    writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
+    assert!(worker.sync_at(start + Duration::from_millis(999)).is_none());
+    let synced = worker.sync_at(start + Duration::from_secs(1)).unwrap();
+    assert_eq!(synced.created, [TOPIC]);
+    assert!(
+        worker
+            .sync_at(start + Duration::from_millis(1500))
+            .is_none()
+    );
+}
+
+#[compio::test]
+async fn a_served_worker_syncs_while_no_request_arrives() {
+    let mut writer = registry(&[]);
+    let mut registry = writer.reader();
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    theirs
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+    let server = thread::spawn(move || {
+        let mut logs = MemoryLogs::default();
+        let config = Config {
+            sync: Duration::from_millis(1),
+            ..config()
+        };
+        let served = Worker::new(&mut logs, &mut registry, config)
+            .unwrap()
+            .serve(&mut theirs, BUILD, MAX_FRAME);
+        (logs, served)
+    });
+    let (client, driver) =
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
+    compio::time::sleep(Duration::from_millis(100)).await;
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    let (logs, served) = server.join().unwrap();
+    served.unwrap();
+    assert!(logs.get(TOPIC).is_some());
 }

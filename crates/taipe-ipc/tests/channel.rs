@@ -2,12 +2,14 @@ use std::io::{Read, Write};
 use std::os::unix::net;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{BuildId, Client, Error, Method, Protocol, Reply, Sent, serve};
+use taipe_ipc::{
+    BuildId, Client, Error, Handler, Method, Protocol, Reply, Sent, serve, serve_with,
+};
 
 const BUILD: BuildId = BuildId([7; 32]);
 const MAX: usize = 4096;
@@ -129,6 +131,51 @@ async fn pipelined_requests_are_answered_in_the_order_called() {
     driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
     assert_eq!(*seen.lock().unwrap(), sent);
+}
+
+#[derive(Default)]
+struct Ticking {
+    ticks: Vec<Instant>,
+    before_request: Option<usize>,
+}
+
+impl Handler<Echo> for Ticking {
+    fn handle<'a>(&mut self, request: Request, reply: Reply<'a, Echo>) -> Result<Sent<'a>, Error> {
+        self.before_request.get_or_insert(self.ticks.len());
+        dispatch(echo)(request, reply)
+    }
+
+    fn tick(&mut self, now: Instant) -> Result<(), Error> {
+        self.ticks.push(now);
+        Ok(())
+    }
+}
+
+#[compio::test]
+async fn ticks_come_on_read_timeouts_and_after_requests_in_time_order() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    theirs
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+    let server = thread::spawn(move || {
+        let mut ticking = Ticking::default();
+        serve_with(&mut theirs, BUILD, MAX, &mut ticking).map(|()| ticking)
+    });
+    let (client, driver) = Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    compio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    let ticking = server.join().unwrap().unwrap();
+    let before = ticking.before_request.unwrap();
+    assert!(before > 0, "no tick while idle");
+    assert!(ticking.ticks.len() > before, "no tick after the request");
+    assert!(ticking.ticks.is_sorted());
 }
 
 #[compio::test]

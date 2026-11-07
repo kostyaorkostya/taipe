@@ -1,58 +1,227 @@
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, Logs, StorageError};
-use taipe_ipc::{BuildId, serve};
+use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId};
+use taipe_core::registry::{Registry, RegistryRead};
+use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 
-use super::{Append, AppendError, Head, Ingest, LogError, Service, dispatch};
+use super::{Append, AppendError, Head, Ingest, LogError, Request, Service, dispatch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Redacts every line before it is stored.
     pub rules: Vec<Rule>,
+    /// Time between checks of the topic registry for topics created or
+    /// deleted, such as `1s`.
+    #[serde(
+        default = "default_sync",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub sync: Duration,
+}
+
+fn default_sync() -> Duration {
+    Duration::from_secs(1)
 }
 
 /// Appends to every topic's log in `logs`, one request at a time, redacting
-/// each line with its rules.
+/// each line with its rules, and keeps the logs in line with the topic
+/// registry.
 pub struct Worker<'a> {
-    logs: &'a mut dyn Logs,
+    topics: Topics<'a>,
     rules: RedactionRules,
+    every: Duration,
+    synced: Option<Instant>,
+}
+
+/// The logs, with the registry they follow.
+struct Topics<'a> {
+    logs: &'a mut dyn Logs,
+    registry: &'a mut dyn RegistryRead,
+    seen: Registry,
+    unsynced: bool,
+}
+
+/// What a [`Worker::sync`] did to the logs.
+#[derive(Debug, Default)]
+pub struct Synced {
+    pub created: Vec<TopicId>,
+    pub removed: Vec<TopicId>,
+    /// Topics with a log that the registry has never held, whose logs are
+    /// kept.
+    pub orphans: Vec<TopicId>,
+    pub failed: Vec<(Option<TopicId>, StorageError)>,
 }
 
 impl<'a> Worker<'a> {
     /// # Errors
     ///
     /// Returns [`RuleError`] if a redaction rule is refused.
-    pub fn new(logs: &'a mut dyn Logs, rules: Vec<Rule>) -> Result<Self, RuleError> {
+    pub fn new(
+        logs: &'a mut dyn Logs,
+        registry: &'a mut dyn RegistryRead,
+        config: Config,
+    ) -> Result<Self, RuleError> {
         Ok(Self {
-            logs,
-            rules: RedactionRules::new(rules)?,
+            topics: Topics {
+                logs,
+                registry,
+                seen: Registry::default(),
+                unsynced: true,
+            },
+            rules: RedactionRules::new(config.rules)?,
+            every: config.sync,
+            synced: None,
         })
     }
 
-    /// Answers the ingest front's requests on `stream` until it closes.
+    /// Answers the ingest front's requests on `stream` until it closes, and
+    /// runs [`sync_at`](Self::sync_at) after each request and whenever
+    /// reading `stream` times out: the caller sets a read timeout of about
+    /// `config.sync` on it.
     ///
     /// # Errors
     ///
-    /// Returns what [`serve`] returns.
+    /// Returns what [`serve_with`] returns.
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write),
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Ingest>(stream, build, max_frame, |request, reply| {
-            dispatch(self, request, reply)
-        })
+        serve_with(stream, build, max_frame, self)
+    }
+
+    /// Reads the registry again and, if it changed or the last sync failed,
+    /// creates the logs of the topics it lists and removes those of the
+    /// topics it marks deleted. A log is never removed for a topic the
+    /// registry lacks: a missing or rolled-back registry would otherwise
+    /// empty the archive.
+    pub fn sync(&mut self) -> Synced {
+        self.topics.sync()
+    }
+
+    /// Syncs as [`sync`](Self::sync) does if `config.sync` has passed since
+    /// the last sync it ran, or it has run none, taking `now` as the time.
+    pub fn sync_at(&mut self, now: Instant) -> Option<Synced> {
+        if self
+            .synced
+            .is_some_and(|synced| now.saturating_duration_since(synced) < self.every)
+        {
+            return None;
+        }
+        self.synced = Some(now);
+        Some(self.sync())
+    }
+}
+
+impl Topics<'_> {
+    fn sync(&mut self) -> Synced {
+        let mut synced = Synced::default();
+        if let Err(error) = self.refresh() {
+            synced.failed.push((None, error));
+        }
+        if !self.unsynced {
+            return synced;
+        }
+        let existing = match self.logs.topics() {
+            Ok(existing) => existing,
+            Err(error) => {
+                synced.failed.push((None, error));
+                return synced;
+            }
+        };
+        for topic in self.seen.topics() {
+            let result = match (topic.deleted, existing.binary_search(&topic.id).is_ok()) {
+                (false, false) => self
+                    .logs
+                    .create(topic.id)
+                    .map(|_| synced.created.push(topic.id)),
+                (true, true) => self
+                    .logs
+                    .remove(topic.id)
+                    .map(|()| synced.removed.push(topic.id)),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                synced.failed.push((Some(topic.id), error));
+            }
+        }
+        synced.orphans = existing
+            .into_iter()
+            .filter(|&topic| self.seen.topic(topic).is_none())
+            .collect();
+        self.unsynced = !synced.failed.is_empty();
+        synced
+    }
+
+    fn refresh(&mut self) -> Result<(), StorageError> {
+        if let Some(seen) = self.registry.refresh()? {
+            self.seen = seen;
+            self.unsynced = true;
+        }
+        Ok(())
+    }
+
+    fn deleted(&self, topic: TopicId) -> bool {
+        self.seen.topic(topic).is_some_and(|topic| topic.deleted)
+    }
+
+    /// Returns the log of `topic`, creating it if the registry lists the
+    /// topic and it has none yet. A topic the registry marks deleted is
+    /// refused, whether or not its log is still there.
+    fn log(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, LogError> {
+        if self.logs.log(topic)?.is_none() {
+            self.refresh()?;
+            if self.seen.topic(topic).is_none() || self.deleted(topic) {
+                return Err(LogError::UnknownTopic);
+            }
+            self.logs.create(topic)?;
+        }
+        if self.deleted(topic) {
+            return Err(LogError::UnknownTopic);
+        }
+        self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
+    }
+}
+
+impl Synced {
+    fn report(&self) {
+        for topic in &self.orphans {
+            eprintln!("the log of {topic:?} belongs to no topic in the registry");
+        }
+        for (topic, error) in &self.failed {
+            match topic {
+                Some(topic) => eprintln!("syncing the log of {topic:?} failed: {error}"),
+                None => eprintln!("syncing with the registry failed: {error}"),
+            }
+        }
+    }
+}
+
+impl Handler<Ingest> for Worker<'_> {
+    fn handle<'a>(
+        &mut self,
+        request: Request,
+        reply: Reply<'a, Ingest>,
+    ) -> Result<Sent<'a>, taipe_ipc::Error> {
+        dispatch(self, request, reply)
+    }
+
+    fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
+        if let Some(synced) = self.sync_at(now) {
+            synced.report();
+        }
+        Ok(())
     }
 }
 
 impl Service for Worker<'_> {
     fn head(&mut self, Head { topic, stream }: Head) -> Result<Option<log::Head>, LogError> {
-        let log = self.logs.log(topic)?.ok_or(LogError::UnknownTopic)?;
-        Ok(log.head(&stream)?)
+        Ok(self.topics.log(topic)?.head(&stream)?)
     }
 
     fn append(
@@ -63,7 +232,7 @@ impl Service for Worker<'_> {
             append,
         }: Append,
     ) -> Result<Appended, AppendError> {
-        let log = self.logs.log(topic)?.ok_or(LogError::UnknownTopic)?;
+        let log = self.topics.log(topic)?;
         Ok(log.append(&stream, append, &self.rules)?)
     }
 }

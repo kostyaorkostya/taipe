@@ -1,5 +1,6 @@
 use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
+use std::time::Instant;
 
 use crate::frame::{FrameReader, read_message, write_message};
 use crate::{BuildId, Envelope, Error, Hello, Method, Protocol};
@@ -21,7 +22,58 @@ pub fn serve<P: Protocol>(
     stream: &mut (impl Read + Write),
     build: BuildId,
     max_frame: usize,
-    mut handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
+    handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
+) -> Result<(), Error> {
+    serve_with(stream, build, max_frame, &mut Answer(handle))
+}
+
+/// What [`serve_with`] answers requests with, and tells the time.
+pub trait Handler<P: Protocol> {
+    /// Answers `request` through `reply`, as [`serve`]'s `handle` does.
+    ///
+    /// # Errors
+    ///
+    /// An error ends serving with it.
+    fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error>;
+
+    /// Runs after each request it answers, and whenever reading the stream
+    /// times out, which it does once a read timeout is set on it. `now` is
+    /// when it runs: [`serve_with`] owns the clock, as it owns the stream, so
+    /// that a handler takes the time as an input.
+    ///
+    /// # Errors
+    ///
+    /// An error ends serving with it.
+    fn tick(&mut self, now: Instant) -> Result<(), Error> {
+        let _ = now;
+        Ok(())
+    }
+}
+
+struct Answer<F>(F);
+
+impl<P, F> Handler<P> for Answer<F>
+where
+    P: Protocol,
+    F: FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
+{
+    fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error> {
+        (self.0)(request, reply)
+    }
+}
+
+/// Serves as [`serve`] does, answering with `handler`, and runs
+/// [`Handler::tick`] after each request and whenever reading `stream` times
+/// out.
+///
+/// # Errors
+///
+/// Returns what [`serve`] returns, and the errors of `handler`.
+pub fn serve_with<P: Protocol>(
+    stream: &mut (impl Read + Write),
+    build: BuildId,
+    max_frame: usize,
+    handler: &mut impl Handler<P>,
 ) -> Result<(), Error> {
     let hello = Hello {
         build,
@@ -38,6 +90,10 @@ pub fn serve<P: Protocol>(
         let read = match stream.read(&mut chunk) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                handler.tick(Instant::now())?;
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         if read == 0 {
@@ -63,8 +119,9 @@ pub fn serve<P: Protocol>(
                 protocol: PhantomData,
                 brand: PhantomData,
             };
-            handle(request.body, reply)?;
+            handler.handle(request.body, reply)?;
             stream.write_all(&out)?;
+            handler.tick(Instant::now())?;
         }
     }
 }

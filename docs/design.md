@@ -925,9 +925,9 @@ ingest server's redaction rules did not recognise when it arrived.
 - Each serves on one thread. A front runs compio and serves every
   connection; a worker runs blocking SQLite and handles requests one at a
   time, in the order they arrive, for every topic. The ingest worker reaches
-  each topic's log through `Logs`, which creates a log only for a topic the
-  registry lists (see Topic registry); the query worker reaches each topic's
-  log and index through `Readers`, read-only. Under `synchronous=NORMAL` an
+  each topic's log through `Logs`, and asks it to create a log only for a
+  topic the registry lists (see Topic registry); the query worker reaches
+  each topic's log and index through `Readers`, read-only. Under `synchronous=NORMAL` an
   append costs CPU rather than an fsync, and a search is bounded by its
   caps, so one thread serves both until measured otherwise; more workers
   would each get a channel of their own.
@@ -981,10 +981,12 @@ ingest server's redaction rules did not recognise when it arrived.
   topic. An unlisted topic stays refused without another read until
   `data_version` changes, so naming unknown topics costs a front one pragma
   per request.
-- Once a second, between requests or when its channel's `poll` times out,
+- Once a second, between requests or when reading its channel times out,
   the ingest worker checks the registry for new topics, whose logs it
   creates, and for deleted ones, whose logs it removes. No message tells it
-  of a change; the admin server only commits.
+  of a change; the admin server only commits. A sync that failed is tried
+  again on the next check even if the registry did not change. A topic
+  the registry marks deleted is refused even while its log remains.
 - A topic is deleted by marking its row, which is kept. The ACL server
   refuses the topic from that commit on; the ingest worker then removes
   its log, and the indexer the index once the log is gone. A log is removed
