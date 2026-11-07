@@ -57,6 +57,7 @@ fn settle(
         let Round {
             worked,
             failed: more,
+            ..
         } = scheduler.round(topics, watchdog);
         failed.extend(more);
         if !worked {
@@ -187,6 +188,14 @@ impl Indexes for Flaky {
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError> {
         self.topics.grown(topic)
     }
+
+    fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        self.topics.indexed()
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.topics.remove(topic)
+    }
 }
 
 #[test]
@@ -213,6 +222,26 @@ fn a_failing_topic_is_reported_and_the_others_go_on() {
     flaky.failing.set(false);
     assert!(settle(&mut scheduler, &mut flaky, &Unwatched).is_empty());
     assert_eq!(texts(&flaky.topics, A), ["a1"]);
+}
+
+#[test]
+fn a_topic_whose_log_is_gone_loses_its_index_and_its_turns() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1"]));
+    topics.insert(B, log_of(B, &["b1"]));
+    let mut scheduler = scheduler(16);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert!(topics.index(A).is_some());
+
+    topics.remove_log(A);
+    let round = scheduler.discover(&mut topics);
+    assert_eq!(round.removed, [A]);
+    assert!(round.failed.is_empty());
+    assert!(topics.index(A).is_none());
+    assert_eq!(texts(&topics, B), ["b1"]);
+    let round = scheduler.round(&mut topics, &Unwatched);
+    assert!(round.failed.is_empty(), "{:?}", round.failed);
+    assert_eq!(scheduler.discover(&mut topics).removed, []);
 }
 
 #[test]

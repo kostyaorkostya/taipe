@@ -28,6 +28,22 @@ pub trait Indexes {
     ///
     /// Returns [`StorageError`] if the log cannot be asked.
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError>;
+
+    /// Returns every topic that has an index, whether or not it still has a
+    /// log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the indexes cannot be listed.
+    fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError>;
+
+    /// Closes the log and index of `topic` and removes the index, if it has
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the index cannot be removed.
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError>;
 }
 
 /// The log and index of one topic.
@@ -40,41 +56,56 @@ pub struct Indexing<'a> {
 /// index made for each when it is first opened.
 #[derive(Default)]
 pub struct MemoryIndexes {
-    topics: BTreeMap<TopicId, (MemoryLog, Option<MemoryIndex>)>,
+    logs: BTreeMap<TopicId, MemoryLog>,
+    indexes: BTreeMap<TopicId, MemoryIndex>,
 }
 
 impl MemoryIndexes {
     pub fn insert(&mut self, topic: TopicId, log: MemoryLog) {
-        self.topics.insert(topic, (log, None));
+        self.logs.insert(topic, log);
+    }
+
+    /// Removes the log of `topic`, as its writer does, leaving its index.
+    pub fn remove_log(&mut self, topic: TopicId) {
+        self.logs.remove(&topic);
     }
 
     pub fn log_mut(&mut self, topic: TopicId) -> Option<&mut MemoryLog> {
-        self.topics.get_mut(&topic).map(|(log, _)| log)
+        self.logs.get_mut(&topic)
     }
 
     #[must_use]
     pub fn index(&self, topic: TopicId) -> Option<&MemoryIndex> {
-        self.topics.get(&topic)?.1.as_ref()
+        self.indexes.get(&topic)
     }
 }
 
 impl Indexes for MemoryIndexes {
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
-        Ok(self.topics.keys().copied().collect())
+        Ok(self.logs.keys().copied().collect())
     }
 
     fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {
-        let (log, index) = self
-            .topics
-            .get_mut(&topic)
+        let log = self
+            .logs
+            .get(&topic)
             .ok_or_else(|| StorageError::new("the topic has no log"))?;
         Ok(Indexing {
             log,
-            index: index.get_or_insert_with(MemoryIndex::new),
+            index: self.indexes.entry(topic).or_default(),
         })
     }
 
     fn grown(&mut self, _: TopicId) -> Result<bool, StorageError> {
         Ok(true)
+    }
+
+    fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(self.indexes.keys().copied().collect())
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.indexes.remove(&topic);
+        Ok(())
     }
 }

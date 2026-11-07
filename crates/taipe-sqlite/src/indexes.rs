@@ -96,6 +96,15 @@ impl Indexes for SqliteIndexes {
         let version = opened.log.data_version()?;
         Ok(opened.data_version.replace(version) != Some(version))
     }
+
+    fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        layout::index_topics(&self.data)
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.topics.remove(&topic);
+        layout::remove_in_place(&index_path(&self.data, topic))
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +168,24 @@ mod tests {
         push(log, &stream(1, "a"), "lines", &["one\n"]);
         assert!(topics.grown(TOPIC).unwrap());
         assert!(!topics.grown(TOPIC).unwrap());
+    }
+
+    #[test]
+    fn a_removed_index_is_closed_and_gone() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        logs.create(TOPIC).unwrap();
+        logs.create(OTHER).unwrap();
+        let mut topics = SqliteIndexes::new(data.path());
+        topics.open(TOPIC).unwrap();
+        topics.open(OTHER).unwrap();
+        assert_eq!(topics.indexed().unwrap(), [TOPIC, OTHER]);
+
+        topics.remove(TOPIC).unwrap();
+        assert!(!index_path(data.path(), TOPIC).exists());
+        assert_eq!(topics.indexed().unwrap(), [OTHER]);
+        assert!(!topics.topics.contains_key(&TOPIC));
+        topics.remove(TOPIC).unwrap();
     }
 
     #[test]

@@ -145,7 +145,21 @@ pub(crate) fn remove_in_place(path: &Path) -> Result<(), StorageError> {
 
 /// Returns every topic with a log under `data`, in order.
 pub(crate) fn log_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
-    let dirs = match fs::read_dir(logs(data)) {
+    topics_under(&logs(data), |topic| log_path(data, topic))
+}
+
+/// Returns every topic with an index under `data`, in order.
+pub(crate) fn index_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
+    topics_under(&indexes(data), |topic| index_path(data, topic))
+}
+
+/// Returns every topic named by a directory under `tree` that holds its
+/// database at `path`, in order.
+fn topics_under(
+    tree: &Path,
+    path: impl Fn(TopicId) -> PathBuf,
+) -> Result<Vec<TopicId>, StorageError> {
+    let dirs = match fs::read_dir(tree) {
         Ok(dirs) => dirs,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(StorageError::new(error)),
@@ -154,7 +168,7 @@ pub(crate) fn log_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
     for dir in dirs {
         let dir = dir.map_err(StorageError::new)?;
         if let Some(topic) = topic_of(&dir.file_name())
-            && is_file(&log_path(data, topic))?
+            && is_file(&path(topic))?
         {
             topics.push(topic);
         }

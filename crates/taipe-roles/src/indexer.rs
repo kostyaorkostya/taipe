@@ -142,6 +142,8 @@ pub struct Round {
     /// The failures, by topic if they had one; each failed topic is
     /// recovered again on its next turn.
     pub failed: Vec<(Option<TopicId>, IndexError)>,
+    /// The topics whose index was removed because their log is gone.
+    pub removed: Vec<TopicId>,
 }
 
 impl Scheduler {
@@ -152,16 +154,34 @@ impl Scheduler {
         }
     }
 
-    /// Adds the topics that appeared since the last call.
+    /// Adds the topics whose log appeared since the last call, and drops
+    /// those whose log is gone, removing their index: an index can always
+    /// be rebuilt, so its log alone decides whether it stays.
     pub fn discover(&mut self, topics: &mut dyn Indexes) -> Round {
         let mut round = Round::default();
-        match topics.topics() {
-            Ok(found) => {
-                for topic in found {
-                    self.states.entry(topic).or_default();
-                }
+        let found = match topics.topics() {
+            Ok(found) => found,
+            Err(error) => {
+                round.failed.push((None, error.into()));
+                return round;
             }
-            Err(error) => round.failed.push((None, error.into())),
+        };
+        self.states.retain(|topic, _| found.contains(topic));
+        for &topic in &found {
+            self.states.entry(topic).or_default();
+        }
+        let indexed = match topics.indexed() {
+            Ok(indexed) => indexed,
+            Err(error) => {
+                round.failed.push((None, error.into()));
+                return round;
+            }
+        };
+        for topic in indexed.into_iter().filter(|topic| !found.contains(topic)) {
+            match topics.remove(topic) {
+                Ok(()) => round.removed.push(topic),
+                Err(error) => round.failed.push((Some(topic), error.into())),
+            }
         }
         round
     }

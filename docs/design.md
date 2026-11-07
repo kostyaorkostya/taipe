@@ -1008,9 +1008,9 @@ ingest server's redaction rules did not recognise when it arrived.
   creates a topic's index the first time it opens the topic, and recovers
   each index when it first opens the topic, after a failed step, and when a
   step finds that the log no longer extends the index. When no topic has
-  work it beats `None` and waits a poll interval, 250 ms by default. It
-  removes the index of a topic whose log is gone, since an index can always
-  be rebuilt.
+  work it beats `None` and waits a poll interval, 250 ms by default. Each
+  time it lists `logs/` it stops indexing topics whose log is gone and
+  removes their indexes, since an index can always be rebuilt.
 - It reaches the logs and indexes through `Indexes`, as the workers reach
   theirs through `Logs` and `Readers`, so the loop runs against in-memory
   logs and indexes in tests.

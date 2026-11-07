@@ -249,7 +249,7 @@ async fn query_searches_and_shows_from_sqlite() {
 fn settle(scheduler: &mut Scheduler, topics: &mut SqliteIndexes) {
     assert!(scheduler.discover(topics).failed.is_empty());
     loop {
-        let Round { worked, failed } = scheduler.round(topics, &Unwatched);
+        let Round { worked, failed, .. } = scheduler.round(topics, &Unwatched);
         assert!(failed.is_empty(), "{failed:?}");
         if !worked {
             return;
@@ -275,6 +275,26 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
 
     let index = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
     assert_eq!(index.position().unwrap().lsn, Lsn(2));
+}
+
+#[test]
+fn sqlite_indexes_go_once_their_logs_are_removed() {
+    let data = TempDir::new().unwrap();
+    let mut logs = SqliteLogs::new(data.path());
+    lines(logs.create(TOPIC).unwrap(), "a", &["first line"]);
+    lines(logs.create(OTHER).unwrap(), "a", &["other line"]);
+    let mut topics = SqliteIndexes::new(data.path());
+    let mut scheduler = Scheduler::new(lines_indexer());
+    settle(&mut scheduler, &mut topics);
+    assert!(index_path(data.path(), TOPIC).is_file());
+
+    log::Logs::remove(&mut logs, TOPIC).unwrap();
+    let round = scheduler.discover(&mut topics);
+    assert_eq!(round.removed, [TOPIC]);
+    assert!(!index_path(data.path(), TOPIC).exists());
+    assert!(index_path(data.path(), OTHER).is_file());
+    settle(&mut scheduler, &mut topics);
+    assert!(!index_path(data.path(), TOPIC).exists());
 }
 
 #[test]
