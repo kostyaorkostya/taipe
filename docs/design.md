@@ -17,12 +17,13 @@ are added as new harnesses.
   each topic's log into the topic's index database. The query server answers
   searches and log reads, and opens both databases read-only. The ingest
   and query servers are each a front, which speaks the wire protocol, and a
-  worker, which holds the databases; an ACL server alone holds identities
-  and topics.
+  worker, which holds the databases. The topics and identities live in a
+  control database, which an admin server alone writes and an ACL server
+  reads.
 - **Query CLI**: the agent-facing tool. Search and retrieve, read-only,
   within one topic.
 - **Admin CLI**: the operator's tool for topics and identities. It talks to
-  the server over a Unix socket on the server host.
+  the admin server over a Unix socket on the server host.
 
 ```text
 agent ---writes--> session logs <--reads-- collector -(write identity)-> server
@@ -41,8 +42,9 @@ processes.
   log that every entry belongs to. A reader sees exactly one topic. (Not
   "project": Claude Code already calls its per-directory transcript folders
   projects.)
-- **Identity**: a static X25519 key pair with a name, a set of capabilities
-  and, if it can read or write, exactly one topic. Capabilities: `write`
+- **Identity**: a static X25519 key pair with a name, an id of 16 random
+  bytes made when it is issued, a set of capabilities and, if it can read
+  or write, exactly one topic, which never changes. Capabilities: `write`
   (append to its topic), `read` (query its topic) and `admin` (manage topics
   and identities). A collector holds `write` and a query CLI holds `read`;
   `admin` is for later network clients such as a web UI. Capabilities are
@@ -86,10 +88,10 @@ must pass the same tests.
   `taipe topic chain link v1`, so no value of the generation chain can pass
   for one of the topic chain. The leaf is BLAKE3 in key-derivation mode
   with the context
-  `taipe topic chain leaf v1`, over identity (u64), path (u64 length, then
-  bytes), harness (u64 length, then UTF-8), generation (u32), seq, offset
-  and len (u64 each), all little-endian, then `digest`, `stored_digest`
-  and `redacted` (one byte, 0 or 1).
+  `taipe topic chain leaf v1`, over identity (16 bytes), path (u64 length,
+  then bytes), harness (u64 length, then UTF-8), generation (u32), seq,
+  offset and len (u64 each), integers little-endian, then `digest`,
+  `stored_digest` and `redacted` (one byte, 0 or 1).
   It commits to everything a parser can observe, since two streams often
   hold byte-identical lines; the LSN is left out because position gives it.
   One comparison at LSN k says whether the log still holds what a consumer
@@ -675,25 +677,30 @@ prior art.
 
 ### Identities
 
-- The server stores public keys only. Revoking deletes an identity or takes
-  a capability away from it.
+- The server stores public keys only. Revoking marks an identity revoked or
+  takes a capability away from it; its row is kept, so the identity that
+  wrote an entry can always be named.
 - Each request needs a capability, and the server checks it against the
   authenticated identity every time, so a revocation also cuts off open
   connections.
-- `issue`: the server generates a key pair, records the public key with the
-  identity's name, capabilities and topic, and prints a credential holding
-  the private key, the server's public key and its address. The private key
-  is not kept.
+- `issue`: the server generates a key pair and the identity's id, records
+  the public key with the identity's name, capabilities and topic, and
+  prints a credential holding the private key, the server's public key and
+  its address. The private key is not kept.
 - `grant`: the key pair is generated on the client host, and only the public
-  key reaches the server.
+  key reaches the server, which makes the id.
+- An identity's id is random rather than counted, because the control
+  database can be restored from an older backup while the logs keep the
+  streams its ids wrote: a counter that went back would hand an id out
+  again, and its new holder would inherit the old one's streams.
 - The admin CLI uses a Unix socket on the server host, and whoever can open
   it holds every capability: access to that host is the root of trust, and
-  the socket's file permissions are the access control. Requests over the
-  socket name their topic, and writing must be asked for explicitly, a guard
-  rail against appending to an archive by accident rather than a security
-  boundary.
+  the socket's file permissions are the access control. The socket manages
+  topics and identities only; reading or writing a topic takes an identity,
+  as for any other client.
 - Later, network identities can hold `admin` too, for example for a web UI.
-  What else `admin` grants, such as reading every topic, is decided then.
+  What else `admin` grants, such as reading every topic, is decided then. So
+  is a capability to remove entries from a topic.
 
 ### Collector
 
@@ -719,11 +726,13 @@ prior art.
   switching a new database to WAL passes through a rollback journal.
   Rules attach to directories, so they cover topics created later.
 
-| Process | `logs/` | `indexes/` |
-|---|---|---|
-| ingest worker | read, write, create, truncate, remove | none |
-| indexer | read | read, write, create, truncate, remove |
-| query worker | read | read |
+| Process | `logs/` | `indexes/` | `control/` |
+|---|---|---|---|
+| ingest worker | read, write, create, truncate, remove | none | read |
+| indexer | read | read, write, create, truncate, remove | none |
+| query worker | read | read | none |
+| ACL server | none | none | read |
+| admin server | none | none | read, write, create, truncate, remove |
 - A front is the process an attacker reaches first, and it opens no
   database. It terminates Noise, so a worker trusts the identity and topic
   a front attaches to each request: a compromised front can act as any
@@ -731,6 +740,10 @@ prior art.
   database files, the host's network beyond its listener, or the other
   service's worker. Keeping topics apart from a compromised front would take
   a front per topic.
+- The ACL server is the next process an attacker reaches, and it only reads
+  the control database, so a compromised ACL server can answer wrongly but
+  cannot issue an identity or grant a capability. Only the admin server,
+  behind the Unix socket, can.
 - Workers and the ACL server decode what a front sends, so the internal
   decoders are fuzzed as the wire's are.
 
@@ -802,19 +815,20 @@ ingest server's redaction rules did not recognise when it arrived.
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page | each child, over its control channel |
 | ingest front | the ingest listener | collectors, the ingest worker, the ACL server |
-| ingest worker | the logs, read-write | the ingest front |
+| ingest worker | the logs read-write, the control database read-only | the ingest front |
 | query front | the query listener | query CLIs, the query worker, the ACL server |
 | query worker | the logs and the indexes, read-only | the query front |
-| ACL server | the control database | both fronts |
+| ACL server | the control database, read-only | both fronts |
+| admin server | the admin socket, the control database read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 
 - One systemd unit runs the server, and its main process is the starter. It
-  receives the two listening sockets by socket activation, named `ingest`
-  and `query`, creates every other descriptor the processes share, runs each
-  process, and restarts it when it exits. It parses nothing, opens no
-  database and accepts no connection.
+  receives the three listening sockets by socket activation, named `ingest`,
+  `query` and `admin`, creates every other descriptor the processes share,
+  runs each process, and restarts it when it exits. It parses nothing, opens
+  no database and accepts no connection.
 - Each process writes only what it owns: the ingest worker the logs, the
-  indexer the indexes, the ACL server the control database, the others
+  indexer the indexes, the admin server the control database, the others
   nothing.
 - What each process does lives in `taipe-roles`, which knows the core's
   contracts but neither SQLite nor the parsers; the server assembles each
@@ -823,9 +837,15 @@ ingest server's redaction rules did not recognise when it arrived.
 - The processes share the per-topic databases through SQLite's WAL, which
   coordinates readers and a writer across processes through the `-shm`
   file. That needs one host and a local filesystem.
-- Logs and indexes live in trees of their own, `logs/` and `indexes/`, so
-  that each tree has one writer: the ingest worker writes `logs/`, the
-  indexer `indexes/`, and every other access is read-only.
+- Logs, indexes and the control database live in trees of their own,
+  `logs/`, `indexes/` and `control/`, so that each tree has one writer: the
+  ingest worker writes `logs/`, the indexer `indexes/`, the admin server
+  `control/`, and every other access is read-only.
+- The writers coordinate through these databases rather than by
+  messages: each polls what it depends on and brings what it owns in line,
+  as the ingest worker does with the topic registry and the indexer with
+  the logs. A late poll costs latency, never correctness, and no channel
+  ties two writers' restarts together.
 - A reader opens a database read-only and maps its `-shm` read-only too
   (`readonly_shm`), so it needs no write access where the database lives.
   It cannot create `-wal` or `-shm` there, so every read-write connection
@@ -851,13 +871,13 @@ ingest server's redaction rules did not recognise when it arrived.
   not reachable from the network.
 - Each serves on one thread. A front runs compio and serves every
   connection; a worker runs blocking SQLite and handles requests one at a
-  time, in the order they arrive, for every topic. The ingest worker
-  reaches each topic's log through `Logs`, which opens a topic's existing
-  log and never creates one; the query worker reaches each topic's log and
-  index through `Readers`, read-only. Under `synchronous=NORMAL` an append
-  costs CPU rather than an fsync, and a search is bounded by its caps, so
-  one thread serves both until measured otherwise; more workers would each
-  get a channel of their own.
+  time, in the order they arrive, for every topic. The ingest worker reaches
+  each topic's log through `Logs`, which creates a log only for a topic the
+  registry lists (see Topic registry); the query worker reaches each topic's
+  log and index through `Readers`, read-only. Under `synchronous=NORMAL` an
+  append costs CPU rather than an fsync, and a search is bounded by its
+  caps, so one thread serves both until measured otherwise; more workers
+  would each get a channel of their own.
 - A front hands a request to its worker without awaiting anything first,
   so a collector's pipelined appends reach the log in the order it sent
   them. Out of order, every append after the first misplaced one would end
@@ -871,14 +891,53 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### ACL server
 
-- The ACL server alone opens the control database. A front asks it to look
-  up a client's static key during the handshake and to authorize every
+- The ACL server opens the control database read-only. A front asks it to
+  look up a client's static key during the handshake and to authorize every
   request, so a revocation reaches open connections.
+- It reads `PRAGMA data_version` before answering each request and reloads
+  the registry when it changed, so a revocation takes effect on the next
+  request rather than after a poll interval. A missing control database
+  reads as an empty registry, which denies everything.
 - Collectors, holding `write`, connect to the ingest front, and query CLIs,
   holding `read`, to the query front. Each front has its own channel to the
   ACL server, which tells them apart by it, so the two listeners never
   share an identity, nor the per-identity handshake timestamps that guard
   against replay.
+- The handshake timestamps live in the ACL server's memory only, since a
+  write per handshake would make them the control database's busiest
+  table. After a restart it accepts only timestamps newer than its start,
+  so a handshake recorded before the restart still gets no reply.
+
+### Admin server
+
+- The admin server serves the admin socket and alone writes the control
+  database. It manages topics and identities and nothing else, so it has
+  no channel to any other process: the ACL server and the ingest worker
+  see its changes by reading the database, and it restarts alone.
+- Each change commits with its audit record in one transaction.
+
+### Topic registry
+
+- A topic exists when the control database holds its row. The ingest
+  worker reads the registry read-only and makes the logs follow it.
+- When an append names a topic it has no log open for, the ingest worker
+  reads `PRAGMA data_version`, reads the registry again if it changed, and
+  creates the log if the topic is listed. So a topic's first append never
+  waits for a poll, and a front cannot make it create a log for any other
+  topic. An unlisted topic stays refused without another read until
+  `data_version` changes, so naming unknown topics costs a front one pragma
+  per request.
+- Once a second, between requests or when its channel's `poll` times out,
+  the ingest worker checks the registry for new topics, whose logs it
+  creates, and for deleted ones, whose logs it removes. No message tells it
+  of a change; the admin server only commits.
+- A topic is deleted by marking its row, which is kept. The ACL server
+  refuses the topic from that commit on; the ingest worker then removes
+  its log, and the indexer the index once the log is gone. A log is removed
+  only for a topic marked deleted, never for one the registry lacks: a
+  registry that is missing, rolled back or another server's would
+  otherwise empty the archive. A log whose topic has no row is reported as
+  an orphan and kept.
 
 ### Indexer
 
@@ -893,7 +952,9 @@ ingest server's redaction rules did not recognise when it arrived.
   creates a topic's index the first time it opens the topic, and recovers
   each index when it first opens the topic, after a failed step, and when a
   step finds that the log no longer extends the index. When no topic has
-  work it beats `None` and waits a poll interval, 250 ms by default.
+  work it beats `None` and waits a poll interval, 250 ms by default. It
+  removes the index of a topic whose log is gone, since an index can always
+  be rebuilt.
 - It reaches the logs and indexes through `Indexes`, as the workers reach
   theirs through `Logs` and `Readers`, so the loop runs against in-memory
   logs and indexes in tests.
@@ -903,7 +964,7 @@ ingest server's redaction rules did not recognise when it arrived.
   truncates a WAL past a size limit. A truncation blocks new writers while
   it waits for readers, so the checkpointer waits only briefly and tries
   again on its next tick. The ingest worker runs one over the logs, the
-  indexer over the indexes.
+  indexer over the indexes, the admin server over the control database.
 - The indexer's `ReadLimit` bounds a batch: its memory, at most the byte
   budget plus one line under the ceiling, and the length of the write
   transaction that applies it. Its numbers are open until measured on real
@@ -955,13 +1016,14 @@ ingest server's redaction rules did not recognise when it arrived.
 - A process that exits is restarted with backoff, together with every peer
   holding the other end of one of its channels, which needs a fresh
   socketpair: a worker with its front, the ACL server with both fronts.
+  The admin server and the indexer have no such peers and restart alone.
   Collectors and query CLIs reconnect. Later, the starter can hand a front
   a fresh end over its control channel (`SCM_RIGHTS`), so that a front
   outlives its worker.
-- `KillMode=mixed` sends systemd's stop signal to the starter alone. It stops
-  the fronts first, which stop accepting and drain, then the workers, the
-  ACL server and the indexer; systemd kills what remains after
-  `TimeoutStopSec=`.
+- `KillMode=mixed` sends systemd's stop signal to the starter alone. It
+  stops the fronts first, which stop accepting and drain, then the workers,
+  the ACL server, the admin server and the indexer; systemd kills what
+  remains after `TimeoutStopSec=`.
 
 ## Ingestion
 
@@ -1092,13 +1154,13 @@ which Supervision handles.
 
 ## Storage
 
-- SQLite: one control database (topics, identities, audit log), and per
-  topic a log database and an index database. The topic boundary is a file
-  boundary: each topic has its own writer locks, is backed up, exported or
-  deleted on its own, and no query can reach another topic's data. The log
-  and the index are separate files so that indexing never holds the log's
-  writer lock; Indexing describes how they are brought back in line after
-  a power loss.
+- SQLite: one control database at `control/control.db` (topics, identities,
+  and an audit log of admin changes), and per topic a log database and an
+  index database. The topic boundary is a file boundary: each topic has its
+  own writer locks, is backed up, exported or deleted on its own, and no
+  query can reach another topic's data. The log and the index are separate
+  files so that indexing never holds the log's writer lock; Indexing
+  describes how they are brought back in line after a power loss.
 - The log, immutable and the source of truth: the topic's id, streams
   (identity, path), harness names, a head per generation (end offset, seq,
   chain) and entries
@@ -1111,11 +1173,18 @@ which Supervision handles.
   rather than caching it, so a rolled-back append leaves nothing ahead of
   the database.
 - A topic's log is created once, holding the id the topic was given, at
-  `logs/<topic id in hex>/log.db` under the data directory, and only
-  opened afterwards. The ingest worker never creates one, so a request
-  naming a topic without a log cannot make it create a file; it refuses
-  a log that holds another topic's id. A topic's index lives at
+  `logs/<topic id in hex>/log.db` under the data directory, and only opened
+  afterwards. The ingest worker creates one only for a topic the registry
+  lists, so a request naming any other topic cannot make it create a file;
+  it refuses a log that holds another topic's id. A topic's index lives at
   `indexes/<topic id in hex>/index.db`, and the indexer creates it.
+- The control database keeps a row for every topic and identity it ever
+  held: deleting a topic or revoking an identity marks its row. Topics and
+  identities are one database because each identity names its topic, and
+  a change to both, such as deleting a topic and revoking its identities,
+  must be one transaction: SQLite does not keep a transaction over
+  attached databases atomic in WAL mode, nor enforce foreign keys across
+  them.
 - A database is made in a staging directory beside its own, in WAL mode
   with its `-wal` and `-shm`, and the directory is then renamed into place,
   so that a reader never finds it half made.
@@ -1169,6 +1238,9 @@ which Supervision handles.
   load. Steady readers can starve
   checkpoints, so the server watches the WAL's size and truncates it past a
   limit.
+- The control database alone uses `synchronous=FULL`. It is written a few
+  times a day, and `issue` prints a credential that should not outlive its
+  row.
 - A scrub recomputes the chains over stored entries, which catches disk
   corruption and bugs in compression; SQLite checksums pages only with its
   optional checksum VFS. It decodes every entry, checks its bytes against
@@ -1284,7 +1356,7 @@ their layout.
    the starter, and an ACL server answering from a fixed table; then the
    Noise transport and query CLI.
 3. Collector with server-side progress.
-4. Admin CLI, the control database behind the ACL server, and packaging.
+4. Admin CLI, the admin server and the control database, and packaging.
 
 Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid
@@ -1302,9 +1374,6 @@ session that keeps exclusions, perhaps in the MCP server.
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
 - Wire schema: messages, size caps, flow control.
-- Which process serves the admin socket: creating a topic writes the
-  control database and creates the topic's log, which two different
-  processes own; the indexer creates the index itself.
 
 ## References
 
