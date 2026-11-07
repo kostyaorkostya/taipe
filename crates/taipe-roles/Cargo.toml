@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+compio = { workspace = true, features = ["io"] }
+futures-channel.workspace = true
+futures-util.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true
 taipe-core = { workspace = true, features = ["serde"] }
 taipe-ipc.workspace = true
 taipe-redact.workspace = true
+taipe-wire.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

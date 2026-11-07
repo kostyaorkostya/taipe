@@ -1046,10 +1046,13 @@ ingest server's redaction rules did not recognise when it arrived.
   deadline and by its
   caps, so one thread serves both until measured otherwise; more workers
   would each get a channel of their own.
-- A front hands a request to its worker without awaiting anything first,
-  so a collector's pipelined appends reach the log in the order it sent
-  them. Out of order, every append after the first misplaced one would end
-  in `Conflict` and a resynchronisation.
+- A front hands a connection's requests to its worker in the order it read
+  them, so a collector's pipelined appends reach the log in the order it
+  sent them. Out of order, every append after the first misplaced one would
+  end in `Conflict` and a resynchronisation. It asks the ACL server about
+  each request as it reads it, so the questions overlap, and calls the
+  worker for a request only once its own answer and every earlier
+  request's call are in.
 - A full channel stops the front reading from its connections, and a cap on
   each connection's requests in flight, which the ingest front announces,
   keeps one collector's backfill from filling the channel.

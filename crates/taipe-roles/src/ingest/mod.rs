@@ -1,6 +1,7 @@
 //! Ingest: the ingest front passes collectors' requests to the ingest
 //! worker, which owns every topic's log.
 
+pub mod front;
 mod worker;
 
 use serde::{Deserialize, Serialize};

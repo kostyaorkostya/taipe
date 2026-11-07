@@ -1,0 +1,444 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+
+use compio::BufResult;
+use compio::io::util::Splittable;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use futures_channel::mpsc;
+use futures_util::StreamExt;
+use futures_util::future::{Either, join3, select};
+use serde::Deserialize;
+use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
+use taipe_core::registry::Denied;
+use taipe_ipc::Client;
+use taipe_wire::ingest::{
+    AppendFailure, AppendReply, Failure, HeadReply, Hello, IngestServer, Reason, Request,
+};
+use tracing::{debug, warn};
+
+use super::{Append, AppendError, Head, Ingest, LogError};
+
+const READ_CHUNK: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Longest line in bytes a collector may send whole; longer ones arrive as
+    /// stubs.
+    #[serde(default = "default_line_ceiling")]
+    pub line_ceiling: u64,
+    /// Requests of one connection read and not yet answered, past which the
+    /// front stops reading it.
+    #[serde(default = "default_max_in_flight")]
+    pub max_in_flight: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            line_ceiling: default_line_ceiling(),
+            max_in_flight: default_max_in_flight(),
+        }
+    }
+}
+
+fn default_line_ceiling() -> u64 {
+    1 << 20
+}
+
+fn default_max_in_flight() -> u32 {
+    32
+}
+
+/// Decides which topic an identity may write.
+pub trait Acl {
+    /// Asks whether `identity` may write, and resolves to its topic. The
+    /// question is sent when this is called, not when the future is first
+    /// polled, so that the questions of pipelined requests overlap.
+    fn authorize(
+        &self,
+        identity: IdentityId,
+    ) -> impl Future<Output = Result<TopicId, AclError>> + 'static;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum AclError {
+    #[error(transparent)]
+    Denied(#[from] Denied),
+    #[error("the ACL server did not answer")]
+    Unavailable,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("ingest.line_ceiling and ingest.max_in_flight must be longer than zero")]
+    Zero,
+}
+
+/// Serves collectors' connections, passing their requests to the ingest
+/// worker once the ACL server allows them.
+pub struct Front<A> {
+    hello: Hello,
+    acl: A,
+    worker: Client<Ingest>,
+    connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
+    next_serial: Cell<u64>,
+}
+
+impl<A: Acl> Front<A> {
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Zero`] if the ceiling or the cap is zero.
+    pub fn new(config: Config, acl: A, worker: Client<Ingest>) -> Result<Self, ConfigError> {
+        if config.line_ceiling == 0 || config.max_in_flight == 0 {
+            return Err(ConfigError::Zero);
+        }
+        Ok(Self {
+            hello: Hello {
+                line_ceiling: config.line_ceiling,
+                max_in_flight: config.max_in_flight,
+            },
+            acl,
+            worker,
+            connections: RefCell::default(),
+            next_serial: Cell::new(0),
+        })
+    }
+
+    /// Serves the connection of `identity` on `stream` until it ends, and
+    /// fences the identity's older connection, if one is open.
+    ///
+    /// The stream's halves must make progress independently, as those of
+    /// `UnixStream` and `TcpStream` do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stream's error if it fails.
+    pub async fn serve<S>(&self, identity: IdentityId, stream: S) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
+        let connection = Rc::new(Connection {
+            server: RefCell::new(IngestServer::new(self.hello)),
+            readable: Signal::default(),
+            writable: Signal::default(),
+        });
+        let serial = self.next_serial.replace(self.next_serial.get() + 1);
+        let fenced = self
+            .connections
+            .borrow_mut()
+            .insert(identity, (serial, Rc::clone(&connection)));
+        if let Some((_, fenced)) = fenced {
+            debug!(?identity, "connection fenced");
+            fenced.close(Reason::Fenced);
+        }
+        let served = self.drive(identity, &connection, stream).await;
+        let mut connections = self.connections.borrow_mut();
+        if connections
+            .get(&identity)
+            .is_some_and(|(open, _)| *open == serial)
+        {
+            connections.remove(&identity);
+        }
+        served
+    }
+
+    /// Ends every open connection with `reason` once it has answered what it
+    /// read.
+    pub fn close_all(&self, reason: Reason) {
+        for (_, connection) in self.connections.borrow().values() {
+            connection.close(reason);
+        }
+    }
+
+    async fn drive<S>(
+        &self,
+        identity: IdentityId,
+        connection: &Connection,
+        stream: S,
+    ) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
+        let (reader, writer) = stream.split();
+        let (authorizing, authorized) = mpsc::unbounded();
+        let (answering, answers) = mpsc::unbounded();
+        connection.writable.notify();
+        let work = async {
+            let (read, (), ()) = join3(
+                self.read(identity, connection, reader, authorizing),
+                self.call_worker(identity, authorized, answering),
+                answer(connection, answers),
+            )
+            .await;
+            read
+        };
+        let writing = pin!(write(connection, writer));
+        match select(writing, pin!(work)).await {
+            Either::Left((written, _)) => written,
+            Either::Right((Err(error), _)) => Err(error),
+            Either::Right((Ok(()), writing)) => writing.await,
+        }
+    }
+
+    /// Reads requests while the connection wants them, and asks the ACL server
+    /// about each as it arrives.
+    async fn read(
+        &self,
+        identity: IdentityId,
+        connection: &Connection,
+        mut reader: impl AsyncRead,
+        authorizing: mpsc::UnboundedSender<Authorizing>,
+    ) -> io::Result<()> {
+        let mut chunk = Vec::with_capacity(READ_CHUNK);
+        loop {
+            while !connection.server.borrow().wants_input() {
+                if connection.server.borrow().is_finished() {
+                    return Ok(());
+                }
+                connection.readable.wait().await;
+            }
+            chunk.clear();
+            let BufResult(read, back) = reader.read(chunk).await;
+            chunk = back;
+            let mut server = connection.server.borrow_mut();
+            if read? == 0 {
+                if let Err(error) = server.eof() {
+                    debug!(?identity, %error, "connection cut short");
+                }
+                connection.writable.notify();
+                return Ok(());
+            }
+            server.push(&chunk);
+            loop {
+                match server.next_request() {
+                    Ok(Some(request)) => {
+                        let acl = Box::pin(self.acl.authorize(identity));
+                        let _ = authorizing.unbounded_send(Authorizing { acl, request });
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        debug!(?identity, %error, "collector broke the protocol");
+                        break;
+                    }
+                }
+            }
+            connection.writable.notify();
+        }
+    }
+
+    /// Hands each request, once allowed, to the worker in the order it was
+    /// read, so that pipelined appends reach the log in the order sent.
+    async fn call_worker(
+        &self,
+        identity: IdentityId,
+        mut authorized: mpsc::UnboundedReceiver<Authorizing>,
+        answering: mpsc::UnboundedSender<Pending>,
+    ) {
+        while let Some(Authorizing { acl, request }) = authorized.next().await {
+            let topic = acl.await;
+            let pending: Pending = match (topic, request) {
+                (Err(error), Request::Head { reply, .. }) => {
+                    let (failure, close) = refused(identity, error);
+                    Box::pin(async move { (Answer::Head(reply, Err(failure)), close) })
+                }
+                (Err(error), Request::Append { reply, .. }) => {
+                    let (failure, close) = refused(identity, error);
+                    Box::pin(async move { (Answer::Append(reply, Err(failure.into())), close) })
+                }
+                (Ok(topic), Request::Head { path, reply }) => {
+                    let call = self.worker.call(Head {
+                        topic,
+                        stream: StreamId::new(identity, path),
+                    });
+                    Box::pin(async move {
+                        let (answer, close) = head_answer(topic, call.await);
+                        (Answer::Head(reply, answer), close)
+                    })
+                }
+                (
+                    Ok(topic),
+                    Request::Append {
+                        path,
+                        append,
+                        reply,
+                    },
+                ) => {
+                    let call = self.worker.call(Append {
+                        topic,
+                        stream: StreamId::new(identity, path),
+                        append,
+                    });
+                    Box::pin(async move {
+                        let (answer, close) = append_answer(topic, call.await);
+                        (Answer::Append(reply, answer), close)
+                    })
+                }
+            };
+            let _ = answering.unbounded_send(pending);
+        }
+    }
+}
+
+/// One open connection, shared by the tasks that serve it and by the front,
+/// which may close it.
+struct Connection {
+    server: RefCell<IngestServer>,
+    /// Notified when the server may want input again.
+    readable: Signal,
+    /// Notified when the server may have output, or have finished.
+    writable: Signal,
+}
+
+impl Connection {
+    fn close(&self, reason: Reason) {
+        self.server.borrow_mut().close(reason);
+        self.readable.notify();
+        self.writable.notify();
+    }
+}
+
+struct Authorizing {
+    acl: Pin<Box<dyn Future<Output = Result<TopicId, AclError>>>>,
+    request: Request,
+}
+
+/// The answer to one request, once the worker gives it, and whether the
+/// connection ends after it.
+type Pending = Pin<Box<dyn Future<Output = (Answer, Option<Reason>)>>>;
+
+enum Answer {
+    Head(HeadReply, Result<Option<log::Head>, Failure>),
+    Append(AppendReply, Result<Appended, AppendFailure>),
+}
+
+async fn answer(connection: &Connection, mut answers: mpsc::UnboundedReceiver<Pending>) {
+    while let Some(pending) = answers.next().await {
+        let (answer, close) = pending.await;
+        let mut server = connection.server.borrow_mut();
+        match answer {
+            Answer::Head(reply, answer) => server.answer_head(reply, answer),
+            Answer::Append(reply, answer) => server.answer_append(reply, answer),
+        }
+        if let Some(reason) = close {
+            server.close(reason);
+        }
+        connection.readable.notify();
+        connection.writable.notify();
+    }
+}
+
+async fn write(connection: &Connection, mut writer: impl AsyncWrite) -> io::Result<()> {
+    let mut batch = Vec::new();
+    loop {
+        connection.writable.wait().await;
+        let finished = {
+            let mut server = connection.server.borrow_mut();
+            server.drain_output(&mut batch);
+            server.is_finished()
+        };
+        if !batch.is_empty() {
+            let BufResult(written, back) = writer.write_all(batch).await;
+            batch = back;
+            written?;
+            batch.clear();
+        }
+        if finished {
+            return writer.shutdown().await;
+        }
+    }
+}
+
+fn refused(identity: IdentityId, error: AclError) -> (Failure, Option<Reason>) {
+    match error {
+        AclError::Denied(denied) => {
+            debug!(?identity, %denied, "request refused");
+            (Failure::Denied, Some(Reason::Denied))
+        }
+        AclError::Unavailable => (Failure::Unavailable, None),
+    }
+}
+
+fn head_answer(
+    topic: TopicId,
+    answer: Result<Result<Option<log::Head>, LogError>, taipe_ipc::Error>,
+) -> (Result<Option<log::Head>, Failure>, Option<Reason>) {
+    match answer {
+        Ok(Ok(head)) => (Ok(head), None),
+        Ok(Err(error)) => log_failure(topic, &error),
+        Err(error) => worker_failed(&error),
+    }
+}
+
+fn append_answer(
+    topic: TopicId,
+    answer: Result<Result<Appended, AppendError>, taipe_ipc::Error>,
+) -> (Result<Appended, AppendFailure>, Option<Reason>) {
+    match answer {
+        Ok(Ok(appended)) => (Ok(appended), None),
+        Ok(Err(AppendError::Corrupt(corrupt))) => (Err(AppendFailure::Corrupt(corrupt)), None),
+        Ok(Err(AppendError::Log(error))) => {
+            let (failure, close) = log_failure(topic, &error);
+            (failure.map_err(AppendFailure::from), close)
+        }
+        Ok(Err(error @ AppendError::InvalidStub { .. })) => {
+            warn!(?topic, %error, "the worker refused a stub the front let through");
+            (Err(Failure::Unavailable.into()), None)
+        }
+        Err(error) => {
+            let (failure, close) = worker_failed(&error);
+            (failure.map_err(AppendFailure::from), close)
+        }
+    }
+}
+
+fn log_failure<T>(topic: TopicId, error: &LogError) -> (Result<T, Failure>, Option<Reason>) {
+    match error {
+        LogError::UnknownTopic => {
+            debug!(?topic, %error, "request refused");
+            (Err(Failure::Denied), Some(Reason::Denied))
+        }
+        LogError::Storage(_) => (Err(Failure::Unavailable), None),
+    }
+}
+
+fn worker_failed<T>(error: &taipe_ipc::Error) -> (Result<T, Failure>, Option<Reason>) {
+    warn!(%error, "the ingest worker did not answer");
+    (Err(Failure::Unavailable), Some(Reason::Shutdown))
+}
+
+#[derive(Default)]
+struct Signal {
+    set: Cell<bool>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl Signal {
+    fn notify(&self) {
+        self.set.set(true);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        poll_fn(|cx| {
+            if self.set.replace(false) {
+                Poll::Ready(())
+            } else {
+                self.waker.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
