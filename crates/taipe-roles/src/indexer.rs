@@ -83,8 +83,9 @@ impl Heartbeat for TopicBeat<'_> {
 }
 
 /// Folds every topic's log in `topics` into its index with `parsers`, until
-/// `stop` returns true. Waits `config.poll` whenever no topic has work, and
-/// looks for new topics after each wait.
+/// `stop` returns true. Looks for new and removed topics before every round,
+/// so a deleted topic's backlog is not indexed to its end, and waits
+/// `config.poll` whenever no topic has work.
 pub fn run(
     config: &Config,
     topics: &mut dyn Indexes,
@@ -108,15 +109,14 @@ pub fn run(
             }
         }
     };
-    report(scheduler.discover(topics));
     while !stop() {
+        report(scheduler.discover(topics));
         let round = scheduler.round(topics, watchdog);
         let idle = !round.worked;
         report(round);
         if idle {
             watchdog.beat(None);
             thread::sleep(config.poll);
-            report(scheduler.discover(topics));
         }
     }
 }

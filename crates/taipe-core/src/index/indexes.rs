@@ -30,7 +30,7 @@ pub trait Indexes {
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError>;
 
     /// Returns every topic that has an index, whether or not it still has a
-    /// log.
+    /// log, and every topic of which a removal cut short left something.
     ///
     /// # Errors
     ///
@@ -38,7 +38,7 @@ pub trait Indexes {
     fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError>;
 
     /// Closes the log and index of `topic` and removes the index, if it has
-    /// one.
+    /// one, or what a removal cut short left of it.
     ///
     /// # Errors
     ///

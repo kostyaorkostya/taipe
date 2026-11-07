@@ -66,7 +66,8 @@ pub trait Logs {
     /// be created.
     fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError>;
 
-    /// Removes the log of `topic` and every entry in it, if it has one.
+    /// Removes the log of `topic` and every entry in it, if it has one, or
+    /// what a removal cut short left of it.
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError>;
 
     /// Returns every topic that has a log, in order.

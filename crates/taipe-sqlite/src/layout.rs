@@ -153,9 +153,36 @@ pub(crate) fn log_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
     topics_under(&logs(data), |topic| log_path(data, topic))
 }
 
-/// Returns every topic with an index under `data`, in order.
+/// Returns every topic with an index under `data`, or with what a creation
+/// or removal cut short left of one, in order.
 pub(crate) fn index_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
-    topics_under(&indexes(data), |topic| index_path(data, topic))
+    let tree = indexes(data);
+    let mut topics = topics_under(&tree, |topic| index_path(data, topic))?;
+    topics.extend(staged_under(&tree)?);
+    topics.sort_unstable();
+    topics.dedup();
+    Ok(topics)
+}
+
+/// Returns the topics with a staging directory under `tree`.
+fn staged_under(tree: &Path) -> Result<Vec<TopicId>, StorageError> {
+    let dirs = match fs::read_dir(tree) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StorageError::new(error)),
+    };
+    let mut topics = Vec::new();
+    for dir in dirs {
+        let name = dir.map_err(StorageError::new)?.file_name();
+        if let Some(staged) = name.as_encoded_bytes().strip_prefix(b".")
+            && let Some(topic) = std::str::from_utf8(staged)
+                .ok()
+                .and_then(|name| topic_of(name.as_ref()))
+        {
+            topics.push(topic);
+        }
+    }
+    Ok(topics)
 }
 
 /// Returns every topic named by a directory under `tree` that holds its

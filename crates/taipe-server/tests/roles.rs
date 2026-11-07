@@ -19,8 +19,8 @@ use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest};
 use taipe_sqlite::{
-    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry, create_index,
-    index_path, log_path,
+    SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
+    SqliteRegistryReader, create_index, index_path, log_path,
 };
 use tempfile::TempDir;
 
@@ -295,6 +295,54 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
     assert!(index_path(data.path(), OTHER).is_file());
     settle(&mut scheduler, &mut topics);
     assert!(!index_path(data.path(), TOPIC).exists());
+}
+
+/// Renames the directory of the database at `path` to its staging name, as
+/// a removal cut short between its two steps leaves it.
+fn interrupt_removal(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap();
+    let mut staged = std::ffi::OsString::from(".");
+    staged.push(dir.file_name().unwrap());
+    let staged = dir.with_file_name(staged);
+    fs::rename(dir, &staged).unwrap();
+    staged
+}
+
+#[test]
+fn a_log_removal_cut_short_is_finished_by_the_next_sync() {
+    let data = TempDir::new().unwrap();
+    let mut registry = register(data.path(), TOPIC);
+    let mut logs = SqliteLogs::new(data.path());
+    lines(logs.create(TOPIC).unwrap(), "a", &["line"]);
+    registry
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    let staged = interrupt_removal(&log_path(data.path(), TOPIC));
+
+    let mut reader = SqliteRegistryReader::new(data.path());
+    let mut worker =
+        taipe_roles::ingest::Worker::new(&mut logs, &mut reader, ingest_config()).unwrap();
+    let synced = worker.sync();
+    assert!(synced.failed.is_empty(), "{:?}", synced.failed);
+    assert!(!staged.exists());
+}
+
+#[test]
+fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
+    let data = TempDir::new().unwrap();
+    let mut logs = SqliteLogs::new(data.path());
+    lines(logs.create(TOPIC).unwrap(), "a", &["line"]);
+    let mut topics = SqliteIndexes::new(data.path());
+    let mut scheduler = Scheduler::new(lines_indexer());
+    settle(&mut scheduler, &mut topics);
+    drop(topics);
+    log::Logs::remove(&mut logs, TOPIC).unwrap();
+    let staged = interrupt_removal(&index_path(data.path(), TOPIC));
+
+    let mut topics = SqliteIndexes::new(data.path());
+    let round = Scheduler::new(lines_indexer()).discover(&mut topics);
+    assert_eq!(round.removed, [TOPIC]);
+    assert!(!staged.exists());
 }
 
 #[test]

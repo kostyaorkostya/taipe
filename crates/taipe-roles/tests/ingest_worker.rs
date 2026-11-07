@@ -404,9 +404,30 @@ fn a_topic_refused_before_it_was_registered_is_found_after() {
     assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
 }
 
+/// Logs whose removal fails, so a deleted topic's log stays.
+struct Unremovable(MemoryLogs);
+
+impl Logs for Unremovable {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        self.0.log(topic)
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Logs::create(&mut self.0, topic)
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("busy"))
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.0.topics()
+    }
+}
+
 #[test]
 fn a_deleted_topic_is_refused_while_its_log_remains() {
-    let mut logs = MemoryLogs::default();
+    let mut logs = Unremovable(MemoryLogs::default());
     let mut writer = registry(&[TOPIC]);
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
@@ -421,13 +442,50 @@ fn a_deleted_topic_is_refused_while_its_log_remains() {
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
     let synced = worker.sync();
-    assert_eq!(synced.removed, [TOPIC]);
+    assert_eq!(synced.removed, []);
+    assert_eq!(synced.failed.len(), 1);
     assert_eq!(
         worker.head(head(TOPIC, &stream)),
         Err(LogError::UnknownTopic)
     );
     drop(worker);
-    assert!(logs.get(TOPIC).is_none());
+    assert!(logs.0.get(TOPIC).is_some());
+}
+
+#[test]
+fn a_deleted_topic_without_a_log_is_still_asked_to_be_removed() {
+    struct Removals(MemoryLogs, Vec<TopicId>);
+
+    impl Logs for Removals {
+        fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+            self.0.log(topic)
+        }
+
+        fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+            Logs::create(&mut self.0, topic)
+        }
+
+        fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+            self.1.push(topic);
+            self.0.remove(topic)
+        }
+
+        fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+            self.0.topics()
+        }
+    }
+
+    let mut logs = Removals(MemoryLogs::default(), Vec::new());
+    let mut writer = registry(&[TOPIC]);
+    writer
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.removed, []);
+    drop(worker);
+    assert_eq!(logs.1, [TOPIC]);
 }
 
 #[test]

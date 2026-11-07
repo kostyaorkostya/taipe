@@ -189,6 +189,23 @@ mod tests {
     }
 
     #[test]
+    fn what_a_removal_cut_short_left_is_listed_and_removed() {
+        let data = TempDir::new().unwrap();
+        let staged = data
+            .path()
+            .join("indexes")
+            .join(".01010101010101010101010101010101");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("index.db"), b"half removed").unwrap();
+        let mut topics = SqliteIndexes::new(data.path());
+        assert_eq!(topics.indexed().unwrap(), [TOPIC]);
+
+        topics.remove(TOPIC).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(topics.indexed().unwrap(), []);
+    }
+
+    #[test]
     fn a_log_holding_another_topic_is_refused() {
         let data = TempDir::new().unwrap();
         let path = log_path(data.path(), TOPIC);

@@ -97,9 +97,10 @@ impl<'a> Worker<'a> {
 
     /// Reads the registry again and, if it changed or the last sync failed,
     /// creates the logs of the topics it lists and removes those of the
-    /// topics it marks deleted. A log is never removed for a topic the
-    /// registry lacks: a missing or rolled-back registry would otherwise
-    /// empty the archive.
+    /// topics it marks deleted. Removing is asked of every deleted topic,
+    /// listed or not, so that a removal cut short is finished. A log is never
+    /// removed for a topic the registry lacks: a missing or rolled-back
+    /// registry would otherwise empty the archive.
     pub fn sync(&mut self) -> Synced {
         self.topics.sync()
     }
@@ -135,16 +136,18 @@ impl Topics<'_> {
             }
         };
         for topic in self.seen.topics() {
-            let result = match (topic.deleted, existing.binary_search(&topic.id).is_ok()) {
+            let present = existing.binary_search(&topic.id).is_ok();
+            let result = match (topic.deleted, present) {
                 (false, false) => self
                     .logs
                     .create(topic.id)
                     .map(|_| synced.created.push(topic.id)),
-                (true, true) => self
-                    .logs
-                    .remove(topic.id)
-                    .map(|()| synced.removed.push(topic.id)),
-                _ => Ok(()),
+                (true, present) => self.logs.remove(topic.id).map(|()| {
+                    if present {
+                        synced.removed.push(topic.id);
+                    }
+                }),
+                (false, true) => Ok(()),
             };
             if let Err(error) = result {
                 synced.failed.push((Some(topic.id), error));

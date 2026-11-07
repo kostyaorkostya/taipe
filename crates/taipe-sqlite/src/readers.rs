@@ -11,9 +11,10 @@ use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 /// Every topic's log and index under a data directory, opened read-only and
 /// kept open while their files are there. Never creates either.
 ///
-/// Each lookup checks that the file is still in place and closes it once it
-/// is gone, so a topic's removed log or index does not stay open and keep
-/// its disk space.
+/// Each lookup first closes every log and index it holds whose file is
+/// gone, whichever topic it is for: a deleted topic is never asked for
+/// again, since the ACL server refuses it, so its files would otherwise stay
+/// open and keep their disk space until a restart.
 pub struct SqliteReaders {
     data: PathBuf,
     logs: HashMap<TopicId, SqliteReader>,
@@ -28,13 +29,23 @@ impl SqliteReaders {
             indexes: HashMap::new(),
         }
     }
+
+    /// Closes the logs and indexes whose files are gone. One that cannot be
+    /// checked stays open, to be checked on the next lookup.
+    fn close_removed(&mut self) {
+        let data = &self.data;
+        self.logs
+            .retain(|&topic, _| is_file(&log_path(data, topic)).unwrap_or(true));
+        self.indexes
+            .retain(|&topic, _| is_file(&index_path(data, topic)).unwrap_or(true));
+    }
 }
 
 impl Readers for SqliteReaders {
     fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        self.close_removed();
         let path = log_path(&self.data, topic);
         if !is_file(&path)? {
-            self.logs.remove(&topic);
             return Ok(None);
         }
         let log = match self.logs.entry(topic) {
@@ -54,9 +65,9 @@ impl Readers for SqliteReaders {
     }
 
     fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError> {
+        self.close_removed();
         let path = index_path(&self.data, topic);
         if !is_file(&path)? {
-            self.indexes.remove(&topic);
             return Ok(None);
         }
         let index = match self.indexes.entry(topic) {
@@ -84,6 +95,7 @@ mod tests {
     };
 
     const TOPIC: TopicId = TopicId([1; 16]);
+    const OTHER: TopicId = TopicId([2; 16]);
 
     fn log_with(data: &TempDir, lines: &[&str]) {
         let lines: Vec<String> = lines.iter().map(|line| format!("{line}\n")).collect();
@@ -133,20 +145,22 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_log_and_index_are_closed_and_read_as_none() {
+    fn a_removed_topics_files_are_closed_when_another_topic_is_looked_up() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
         index(&data);
+        SqliteLogs::new(data.path()).create(OTHER).unwrap();
         let mut readers = SqliteReaders::new(data.path());
         assert_eq!(reads(&mut readers), 1);
         assert!(readers.search(TOPIC).unwrap().is_some());
 
         Logs::remove(&mut SqliteLogs::new(data.path()), TOPIC).unwrap();
-        assert!(readers.log(TOPIC).unwrap().is_none());
-        assert!(!readers.logs.contains_key(&TOPIC));
         fs::remove_dir_all(index_path(data.path(), TOPIC).parent().unwrap()).unwrap();
-        assert!(readers.search(TOPIC).unwrap().is_none());
+        assert!(readers.log(OTHER).unwrap().is_some());
+        assert!(!readers.logs.contains_key(&TOPIC));
         assert!(!readers.indexes.contains_key(&TOPIC));
+        assert!(readers.log(TOPIC).unwrap().is_none());
+        assert!(readers.search(TOPIC).unwrap().is_none());
     }
 
     #[test]

@@ -985,14 +985,18 @@ ingest server's redaction rules did not recognise when it arrived.
   the ingest worker checks the registry for new topics, whose logs it
   creates, and for deleted ones, whose logs it removes. No message tells it
   of a change; the admin server only commits. A sync that failed is tried
-  again on the next check even if the registry did not change. A topic
-  the registry marks deleted is refused even while its log remains.
+  again on the next check even if the registry did not change. Removal is
+  asked of every deleted topic, listed or not, so a removal cut short
+  between its rename and its delete is finished. Once the worker has read
+  a tombstone it refuses the topic even while its log remains; before
+  that, for up to a sync interval, the ACL server already refuses it.
 - A topic is deleted by marking its row, which is kept. The ACL server
   refuses the topic from that commit on; the ingest worker then removes
   its log, and the indexer the index once the log is gone. The query
-  worker closes a log or index it holds open as soon as a lookup finds the
-  file gone, so the removed files' space is freed without a restart. A log is removed
-  only for a topic marked deleted, never for one the registry lacks: a
+  worker never hears of the topic again, so on every lookup, for any
+  topic, it closes each log and index it holds whose file is gone, and the
+  removed files' space is freed without a restart. A log is removed only
+  for a topic marked deleted, never for one the registry lacks: a
   registry that is missing, rolled back or another server's would
   otherwise empty the archive. A log whose topic has no row is reported as
   an orphan and kept.
@@ -1006,13 +1010,15 @@ ingest server's redaction rules did not recognise when it arrived.
   notification from the ingest worker, over a channel the starter creates,
   could cut the latency later; polling stays as the fallback. It has no
   network and no async runtime.
-- It finds topics by listing `logs/`, again whenever no topic has work,
-  creates a topic's index the first time it opens the topic, and recovers
+- It finds topics by listing `logs/` before every round, so a new topic
+  starts and a deleted topic's backlog stops within a round, creates a
+  topic's index the first time it opens the topic, and recovers
   each index when it first opens the topic, after a failed step, and when a
   step finds that the log no longer extends the index. When no topic has
   work it beats `None` and waits a poll interval, 250 ms by default. Each
   time it lists `logs/` it stops indexing topics whose log is gone and
-  removes their indexes, since an index can always be rebuilt.
+  removes their indexes, and what an index removal cut short left, since
+  an index can always be rebuilt.
 - It reaches the logs and indexes through `Indexes`, as the workers reach
   theirs through `Logs` and `Readers`, so the loop runs against in-memory
   logs and indexes in tests.
