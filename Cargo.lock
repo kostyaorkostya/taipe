@@ -1798,6 +1798,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-wire"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "prost",
+ "taipe-proto",
+ "thiserror",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -10,11 +10,14 @@ cargo-fuzz = true
 [dependencies]
 bytes = "1.12.1"
 libfuzzer-sys = "0.4"
+prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }
 taipe-core = { path = "../crates/taipe-core" }
 taipe-ipc = { path = "../crates/taipe-ipc" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
+taipe-proto = { path = "../crates/taipe-proto" }
 taipe-roles = { path = "../crates/taipe-roles" }
+taipe-wire = { path = "../crates/taipe-wire" }
 
 [[bin]]
 name = "parse_claude_code"
@@ -26,6 +29,13 @@ bench = false
 [[bin]]
 name = "ipc_serve"
 path = "fuzz_targets/ipc_serve.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_messages"
+path = "fuzz_targets/wire_messages.rs"
 test = false
 doc = false
 bench = false

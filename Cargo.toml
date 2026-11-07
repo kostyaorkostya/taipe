@@ -35,10 +35,12 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 taipe-core = { path = "crates/taipe-core" }
 taipe-ipc = { path = "crates/taipe-ipc" }
 taipe-parsers = { path = "crates/taipe-parsers" }
+taipe-proto = { path = "crates/taipe-proto" }
 taipe-redact = { path = "crates/taipe-redact" }
 taipe-roles = { path = "crates/taipe-roles" }
 taipe-sqlite = { path = "crates/taipe-sqlite" }
 taipe-sys = { path = "crates/taipe-sys" }
+taipe-wire = { path = "crates/taipe-wire" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = { version = "1.1.8", default-features = false, features = ["std", "serde", "parse"] }

@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let fds = protox::compile(&files, [&root])?;
     prost_build::Config::new()
+        .bytes(["."])
         .include_file("taipe.rs")
         .compile_fds(fds)?;
     Ok(())
