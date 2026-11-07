@@ -13,6 +13,7 @@ use taipe_redact::RuleError;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::{indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
+use tracing::{info_span, warn};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]
@@ -87,7 +88,7 @@ pub enum RunError {
 }
 
 fn report_checkpoint(path: &Path, error: &StorageError) {
-    eprintln!("checkpoint of {} failed: {error}", path.display());
+    warn!(path = %path.display(), %error, "checkpoint failed");
 }
 
 /// Runs the ingest worker on the logs under `config.data`, following the
@@ -104,6 +105,7 @@ pub fn ingest(
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), RunError> {
+    let _span = info_span!("ingest").entered();
     if config.ingest.sync.is_zero() {
         return Err(RunError::ZeroSync);
     }
@@ -136,6 +138,7 @@ pub fn query(
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
+    let _span = info_span!("query").entered();
     let mut readers = SqliteReaders::new(config.data);
     query::Worker::new(&mut readers).serve(stream, build, max_frame)
 }
@@ -151,6 +154,7 @@ pub fn indexer(
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<()> {
+    let _span = info_span!("indexer").entered();
     let mut topics = SqliteIndexes::new(&config.data);
     let _checkpointer = topics.checkpointer(
         config.checkpoints.every,

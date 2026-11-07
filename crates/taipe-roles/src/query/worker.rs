@@ -1,8 +1,9 @@
 use std::io::{Read, Write};
 
-use taipe_core::log::{Entry, ReadLimit, StorageError};
+use taipe_core::log::{Entry, ReadLimit, StorageError, TopicId};
 use taipe_core::search::{self, Page, Readers};
 use taipe_ipc::{BuildId, serve};
+use tracing::{debug, error};
 
 use super::{
     MAX_CONTEXT, Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch,
@@ -37,6 +38,33 @@ impl<'a> Worker<'a> {
 
 impl Service for Worker<'_> {
     fn search(&mut self, Search { topic, query }: Search) -> Result<Page, SearchError> {
+        let page = self.search_topic(topic, &query);
+        match &page {
+            Err(error @ SearchError::Read(ReadError::Storage(_))) => {
+                error!(?topic, %error, "search failed");
+            }
+            Err(error) => debug!(?topic, %error, "search refused"),
+            Ok(_) => {}
+        }
+        page
+    }
+
+    fn show(&mut self, show: Show) -> Result<Vec<Entry>, ShowError> {
+        let topic = show.topic;
+        let shown = self.show_entry(show);
+        match &shown {
+            Err(error @ ShowError::Read(ReadError::Storage(_))) => {
+                error!(?topic, %error, "show failed");
+            }
+            Err(error) => debug!(?topic, %error, "show refused"),
+            Ok(_) => {}
+        }
+        shown
+    }
+}
+
+impl Worker<'_> {
+    fn search_topic(&mut self, topic: TopicId, query: &search::Query) -> Result<Page, SearchError> {
         self.readers
             .log(topic)
             .map_err(ReadError::from)?
@@ -46,10 +74,10 @@ impl Service for Worker<'_> {
             .search(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
-        Ok(search.search(&query)?)
+        Ok(search.search(query)?)
     }
 
-    fn show(
+    fn show_entry(
         &mut self,
         Show {
             topic,

@@ -1699,6 +1699,7 @@ dependencies = [
  "proptest",
  "serde",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1750,6 +1751,7 @@ dependencies = [
  "taipe-redact",
  "thiserror",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -1769,6 +1771,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -1781,6 +1784,7 @@ dependencies = [
  "taipe-core",
  "tempfile",
  "thiserror",
+ "tracing",
  "zstd",
 ]
 

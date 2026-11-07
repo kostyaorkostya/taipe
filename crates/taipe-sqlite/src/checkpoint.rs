@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use taipe_core::log::StorageError;
+use tracing::debug;
 
 use crate::error::Result;
 use crate::{layout, wal};
@@ -112,8 +113,10 @@ fn checkpoint_past(
     checkpoint(conn, CheckpointMode::Passive)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
-    if fs::metadata(wal).is_ok_and(|wal| wal.len() > wal_limit) {
-        checkpoint(conn, CheckpointMode::Truncate)?;
+    if fs::metadata(wal).is_ok_and(|wal| wal.len() > wal_limit)
+        && checkpoint(conn, CheckpointMode::Truncate)?.is_some_and(|done| !done.completed)
+    {
+        debug!(path = %path.display(), "truncating the WAL gave up waiting for readers");
     }
     Ok(())
 }

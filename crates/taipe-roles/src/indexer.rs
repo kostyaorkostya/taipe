@@ -10,6 +10,7 @@ use taipe_core::index::{
     Heartbeat, IndexError, Indexer, Indexes, Indexing, Parsers, Skips, Step, Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,12 +142,13 @@ pub struct Round {
 impl Round {
     fn report(&self) {
         for topic in &self.removed {
-            eprintln!("removed the index of {topic:?}, whose log is gone");
+            info!(?topic, "removed the index, whose log is gone");
         }
         for (topic, error) in &self.failed {
-            match topic {
-                Some(topic) => eprintln!("indexing {topic:?} failed: {error}"),
-                None => eprintln!("indexing failed: {error}"),
+            if let Some(topic) = topic {
+                warn!(?topic, %error, "indexing failed");
+            } else {
+                warn!(%error, "listing topics failed");
             }
         }
     }
@@ -229,15 +231,20 @@ fn turn(
         skips: watchdog.skips(topic),
     };
     match indexer.step(log, index, watch) {
-        Ok(Step::Indexed(_)) => {
+        Ok(Step::Indexed(lsn)) => {
+            debug!(?topic, ?lsn, "indexed");
             state.caught_up = false;
             Ok(true)
         }
-        Ok(Step::CaughtUp(_)) => {
+        Ok(Step::CaughtUp(lsn)) => {
+            if !state.caught_up {
+                debug!(?topic, ?lsn, "caught up");
+            }
             state.caught_up = true;
             Ok(false)
         }
-        Err(IndexError::Diverged(_)) => {
+        Err(IndexError::Diverged(lsn)) => {
+            info!(?topic, ?lsn, "the log no longer extends the index; recovering");
             state.recovered = false;
             Ok(true)
         }

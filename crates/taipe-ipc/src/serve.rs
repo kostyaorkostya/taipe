@@ -2,6 +2,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::time::Instant;
 
+use tracing::debug_span;
+
 use crate::frame::{FrameReader, read_message, write_message};
 use crate::{BuildId, Envelope, Error, Hello, Method, Protocol};
 
@@ -111,6 +113,7 @@ pub fn serve_with<P: Protocol>(
                 continue;
             }
             let request: Envelope<P::Request> = read_message(payload)?;
+            let _span = debug_span!("request", protocol = P::NAME, id = request.id).entered();
             out.clear();
             let reply = Reply {
                 id: request.id,

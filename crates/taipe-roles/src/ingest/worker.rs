@@ -6,6 +6,7 @@ use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId};
 use taipe_core::registry::{Registry, RegistryRead};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
+use tracing::{debug, error, info, warn};
 
 use super::{Append, AppendError, Head, Ingest, LogError, Request, Service, dispatch};
 
@@ -194,18 +195,19 @@ impl Topics<'_> {
 impl Synced {
     fn report(&self) {
         for topic in &self.created {
-            eprintln!("created the log of {topic:?}");
+            info!(?topic, "created the log");
         }
         for topic in &self.removed {
-            eprintln!("removed the log of deleted topic {topic:?}");
+            info!(?topic, "removed the log of a deleted topic");
         }
         for topic in &self.orphans {
-            eprintln!("the log of {topic:?} belongs to no topic in the registry");
+            warn!(?topic, "the log belongs to no topic in the registry");
         }
         for (topic, error) in &self.failed {
-            match topic {
-                Some(topic) => eprintln!("syncing the log of {topic:?} failed: {error}"),
-                None => eprintln!("syncing with the registry failed: {error}"),
+            if let Some(topic) = topic {
+                warn!(?topic, %error, "syncing the log failed");
+            } else {
+                warn!(%error, "syncing with the registry failed");
             }
         }
     }
@@ -230,7 +232,14 @@ impl Handler<Ingest> for Worker<'_> {
 
 impl Service for Worker<'_> {
     fn head(&mut self, Head { topic, stream }: Head) -> Result<Option<log::Head>, LogError> {
-        Ok(self.topics.log(topic)?.head(&stream)?)
+        let head = self
+            .topics
+            .log(topic)
+            .and_then(|log| Ok(log.head(&stream)?));
+        if let Err(error) = &head {
+            report_refusal(topic, "head", error);
+        }
+        head
     }
 
     fn append(
@@ -241,8 +250,25 @@ impl Service for Worker<'_> {
             append,
         }: Append,
     ) -> Result<Appended, AppendError> {
-        let log = self.topics.log(topic)?;
-        Ok(log.append(&stream, append, &self.rules)?)
+        let appended = self
+            .topics
+            .log(topic)
+            .map_err(AppendError::from)
+            .and_then(|log| Ok(log.append(&stream, append, &self.rules)?));
+        match &appended {
+            Ok(Appended::Conflict(head)) => debug!(?topic, ?head, "append conflicts with the head"),
+            Ok(_) => {}
+            Err(AppendError::Log(error)) => report_refusal(topic, "append", error),
+            Err(error) => debug!(?topic, %error, "append refused"),
+        }
+        appended
+    }
+}
+
+fn report_refusal(topic: TopicId, method: &str, error: &LogError) {
+    match error {
+        LogError::Storage(_) => error!(?topic, method, %error, "request failed"),
+        LogError::UnknownTopic => debug!(?topic, method, %error, "request refused"),
     }
 }
 

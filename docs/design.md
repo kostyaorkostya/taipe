@@ -883,6 +883,15 @@ ingest server's redaction rules did not recognise when it arrived.
 - Each process writes only what it owns: the ingest worker the logs, the
   indexer the indexes, the admin server the control database, the others
   nothing.
+- Processes report through `tracing`; each binary installs the subscriber
+  that decides where events go, and libraries and roles only emit. A role
+  runs in a span named after it and the channel opens a `request` span per
+  request, with its protocol and id. A storage failure answering a request
+  is an error on the server as well as a reply to the client; refusals a
+  client caused, such as an unknown topic or a conflict, are debug, so a
+  peer cannot flood the logs. Events carry topics, LSNs, heads, paths and
+  error text, never an entry's text or a query's terms, since session logs
+  hold secrets that redaction may have missed.
 - What each process does lives in `taipe-roles`, which knows the core's
   contracts but neither SQLite nor the parsers; the server assembles each
   role with them, so that every role is also tested against the in-memory

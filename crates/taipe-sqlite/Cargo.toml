@@ -11,6 +11,7 @@ bytes.workspace = true
 rusqlite.workspace = true
 taipe-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
