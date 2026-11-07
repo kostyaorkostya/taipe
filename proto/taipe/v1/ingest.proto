@@ -1,0 +1,156 @@
+syntax = "proto3";
+
+package taipe.v1;
+
+message IngestClientMessage {
+  oneof body {
+    IngestRequest request = 1;
+    // Carries bytes of the lines of the `AppendRequest` before it.
+    AppendData data = 2;
+    End end = 3;
+  }
+}
+
+message IngestServerMessage {
+  oneof body {
+    // Opens the connection; the collector sends nothing until it arrives.
+    IngestHello hello = 1;
+    IngestResponse response = 2;
+    End end = 3;
+  }
+}
+
+message IngestHello {
+  // Longest line in bytes that an append may carry whole, and the most
+  // bytes an append may carry in all.
+  uint64 line_ceiling = 1;
+  // Requests the server reads before it waits to answer one.
+  uint32 max_in_flight = 2;
+}
+
+message IngestRequest {
+  // Greater than the id of every earlier request on the connection.
+  uint64 id = 1;
+  oneof body {
+    HeadRequest head = 2;
+    AppendRequest append = 3;
+  }
+}
+
+message IngestResponse {
+  uint64 id = 1;
+  oneof body {
+    HeadResponse head = 2;
+    AppendResponse append = 3;
+    Failure failure = 4;
+  }
+}
+
+message HeadRequest {
+  // Path of the stream's source file, as raw bytes.
+  bytes path = 1;
+}
+
+message HeadResponse {
+  // Head of the stream's current generation, unset if the stream does not
+  // exist.
+  StreamHead head = 1;
+}
+
+message StreamHead {
+  uint32 generation = 1;
+  uint64 end = 2;
+  uint64 seq = 3;
+  // 32 bytes.
+  bytes chain = 4;
+}
+
+// Declares its lines' lengths; their bytes follow in `AppendData` messages,
+// concatenated in order and split anywhere, until exactly the declared total
+// has arrived.
+message AppendRequest {
+  // Path of the stream's source file, as raw bytes.
+  bytes path = 1;
+  string harness = 2;
+  uint32 generation = 3;
+  uint64 start = 4;
+  // 32 bytes.
+  bytes before = 5;
+  // 32 bytes.
+  bytes after = 6;
+  repeated LineHeader lines = 7;
+}
+
+message LineHeader {
+  oneof kind {
+    // Length in bytes of the line, newline included.
+    uint64 whole = 1;
+    StubHeader stub = 2;
+  }
+}
+
+// Stands for a line longer than the ceiling; its data is the prefix, then
+// the suffix.
+message StubHeader {
+  uint64 prefix = 1;
+  uint64 suffix = 2;
+  // Length in bytes of the whole line, newline included.
+  uint64 len = 3;
+  // Digest of the whole line, 32 bytes.
+  bytes digest = 4;
+}
+
+message AppendData {
+  bytes data = 1;
+}
+
+message AppendResponse {
+  oneof outcome {
+    StreamHead committed = 1;
+    StreamHead duplicate = 2;
+    StreamHead conflict = 3;
+    Corrupt corrupt = 4;
+  }
+}
+
+// Reports that the append's lines do not chain to its `after`; nothing was
+// stored.
+message Corrupt {
+  // 32 bytes.
+  bytes claimed = 1;
+  // 32 bytes.
+  bytes computed = 2;
+}
+
+message Failure {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // The identity may not write its topic, or the topic is gone; the server
+    // ends the connection after it.
+    REASON_DENIED = 1;
+    // Storage failed; the request may succeed if sent again.
+    REASON_UNAVAILABLE = 2;
+    // The server does not know the request's kind.
+    REASON_UNSUPPORTED = 3;
+  }
+  Reason reason = 1;
+}
+
+// Last message from either side; a connection that stops without one was
+// cut short.
+message End {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // Sent by the collector after its last request, and by the server after
+    // answering every request it read.
+    REASON_DONE = 1;
+    // A newer connection of the same identity arrived.
+    REASON_FENCED = 2;
+    // Follows a `Failure` with `REASON_DENIED`.
+    REASON_DENIED = 3;
+    REASON_SHUTDOWN = 4;
+    // The collector broke the protocol.
+    REASON_PROTOCOL = 5;
+  }
+  Reason reason = 1;
+}

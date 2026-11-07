@@ -836,11 +836,15 @@ ingest server's redaction rules did not recognise when it arrived.
      big-endian length (see Unobservability) and is at most 65535 bytes long
      (Noise §3, §13).
   3. Messages: the frames' plaintext is a byte stream of
-     varint-length-delimited protobuf messages with a size cap. Lines longer
-     than the cap travel in chunks.
-  4. RPC: every request carries an id that its response repeats. A
-     collector keeps several appends in flight; a query CLI typically sends
-     one request per connection.
+     varint-length-delimited protobuf messages. A message's length is at
+     most 64 KiB, a constant of the protocol's major version rather than
+     announced, since it bounds what a decoder buffers before it knows what
+     a message is. Lines longer than that travel in pieces (see Ingest
+     messages).
+  4. RPC: every request carries an id that its response repeats, and
+     responses come in the order of their requests. A collector keeps
+     several appends in flight; a query CLI typically sends one request per
+     connection.
 - Noise has no close signal, so every stream ends with an explicit end
   message. A stream that stops without one is treated as truncated.
 - The admin Unix socket carries the same messages and RPC layer without
@@ -907,6 +911,61 @@ ingest server's redaction rules did not recognise when it arrived.
   never recursive and never hold a sequence of zero-sized values: nesting
   from a compromised front would overflow a worker's stack, and a huge
   length would keep it decoding nothing.
+
+### Ingest messages
+
+- The schema is `proto/taipe/v1/ingest.proto`: a collector sends
+  `IngestClientMessage`s, the server `IngestServerMessage`s.
+- The server opens with `IngestHello`, which announces the line ceiling
+  and the cap on requests in flight. It leaves in the same flight as the
+  second handshake message, so the collector, which sends nothing before
+  it, waits no extra round trip.
+- `HeadRequest` names a stream by its path; clients never name an identity
+  or a topic. Paths travel as bytes, since a Linux path need not be UTF-8,
+  and digests as 32 bytes.
+- `AppendRequest` carries an `Append`'s fields with a header per line: a
+  whole line's length, or a stub's prefix and suffix lengths with the whole
+  line's length and digest. The lines' bytes follow in `AppendData`
+  messages: concatenated in order, split anywhere, until exactly the
+  declared total has arrived, with nothing in between. Line length is thus
+  independent of message size, and the front, which reassembles each append
+  and hands it to the worker as one `Append`, knows its size before it
+  buffers a byte and keeps every line as a slice of one buffer.
+- `after` is in the request, ahead of the bytes it covers, so the collector
+  reads an append through before sending it: a whole line is at most the
+  ceiling, and a stub's prefix and suffix together too.
+- The front checks an append's shape from its header: no whole line longer
+  than the ceiling, every stub keeping fewer bytes than its line and at most
+  the ceiling, and at most the ceiling in all. A connection therefore buffers
+  at most the ceiling per request in flight, and the log's `InvalidStub` is
+  never reached from the wire.
+- Request ids increase within a connection. A `HeadResponse` holds the
+  stream's head, unset if the stream does not exist; an `AppendResponse`
+  the append's outcome, a head with `Committed`, `Duplicate` or
+  `Conflict`, or both chains with `Corrupt`.
+- A request the server cannot answer so gets a `Failure`: `DENIED` when the
+  identity may no longer write or its topic is gone, after which the server
+  ends the connection, since every later request would be refused alike;
+  `UNAVAILABLE` when storage failed, without the error's text, which names
+  the server's paths and goes to its own log; `UNSUPPORTED` for a request
+  kind the server does not know, which is how a newer collector learns what
+  an older server lacks.
+- Flow control is the announced cap: the front stops reading a connection
+  that has that many requests read and unanswered, so a collector that
+  exceeds it only stalls, and announcing it lets the collector size its own
+  buffers.
+- Either side ends with `End` and a reason. The collector sends `DONE` after
+  its last request and reads on until the server's `End`; the server
+  answers what it read, sends `DONE` and closes. The server also ends with
+  `FENCED` when a newer connection of the same identity arrives, `DENIED`
+  as above, `SHUTDOWN` when draining, and `PROTOCOL` when the collector
+  broke a rule above: a message over the cap or without a known body,
+  `AppendData` that runs short or long, an append of the wrong shape. Past
+  the handshake the client is authenticated, so naming its mistake reveals
+  nothing to a prober.
+- A request still unanswered when the connection ends has an unknown
+  outcome. The collector reads the stream's head again after reconnecting,
+  and conditional appends make the resend safe.
 
 ## Processes
 
@@ -992,8 +1051,8 @@ ingest server's redaction rules did not recognise when it arrived.
   them. Out of order, every append after the first misplaced one would end
   in `Conflict` and a resynchronisation.
 - A full channel stops the front reading from its connections, and a cap on
-  each connection's requests in flight keeps one collector's backfill from
-  filling the channel.
+  each connection's requests in flight, which the ingest front announces,
+  keeps one collector's backfill from filling the channel.
 - The query front gives every search a deadline, from the budget the query
   CLI sent, clamped to the server's maximum, or the server's default, and
   connects to its worker with a cancels table, so a CLI that goes away
@@ -1505,11 +1564,12 @@ their layout.
 
 1. The core contracts with their in-memory references, then SQLite and FTS5
    behind the same tests, over real transcripts, locally, without a network.
-2. Server processes: the starter, the fronts and workers, the indexer under
-   the starter, and an ACL server answering from a fixed table; then the
-   Noise transport and query CLI.
-3. Collector with server-side progress.
-4. Admin CLI, the admin server and the control database, and packaging.
+2. The ingest path: the wire's messages and RPC, the ingest front, the ACL
+   server over the control database, and the collector with server-side
+   progress, end to end in one process over a plain byte stream; then the
+   Noise transport, before anything listens on a socket, and the starter.
+3. The query front and the query CLI.
+4. Admin CLI, the admin server, and packaging.
 
 Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid
@@ -1526,7 +1586,7 @@ session that keeps exclusions, perhaps in the MCP server.
 - Redaction beyond the ingest server's token formats and the indexer's
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
-- Wire schema: messages, size caps, flow control.
+- Wire schema of the query protocol.
 
 ## References
 
