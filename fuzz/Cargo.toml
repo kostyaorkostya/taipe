@@ -40,4 +40,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "wire_ingest_server"
+path = "fuzz_targets/wire_ingest_server.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

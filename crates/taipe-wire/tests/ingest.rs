@@ -1,0 +1,595 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
+use taipe_proto::v1::{self, IngestClientMessage, ingest_client_message, line_header};
+use taipe_wire::ingest::{
+    AppendFailure, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA, Reason,
+    Request, SendError, ShapeError, Violation,
+};
+use taipe_wire::message::{MessageReader, write_message};
+
+const HELLO: Hello = Hello {
+    line_ceiling: 1 << 20,
+    max_in_flight: 4,
+};
+
+fn head(n: u64) -> log::Head {
+    log::Head {
+        generation: 1,
+        end: n * 10,
+        seq: n,
+        chain: Digest::of(&n.to_le_bytes()),
+    }
+}
+
+fn whole(bytes: &[u8]) -> Line {
+    Line::Whole(Bytes::copy_from_slice(bytes))
+}
+
+fn stub(prefix: &[u8], suffix: &[u8], len: u64) -> Line {
+    Line::Stub {
+        prefix: Bytes::copy_from_slice(prefix),
+        suffix: Bytes::copy_from_slice(suffix),
+        len,
+        digest: Digest::of(&len.to_le_bytes()),
+    }
+}
+
+fn append(lines: Vec<Line>) -> log::Append {
+    log::Append::continuing(head(3), Harness::from("claude-code"), lines)
+}
+
+/// Moves every byte either side has to send to the other, until neither has
+/// more, and returns what the server read and what the client received.
+fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, Vec<Event>) {
+    let (mut requests, mut events) = (Vec::new(), Vec::new());
+    loop {
+        let mut bytes = Vec::new();
+        client.drain_output(&mut bytes);
+        server.push(&bytes);
+        while let Some(request) = server.next_request().unwrap() {
+            requests.push(request);
+        }
+        let mut back = Vec::new();
+        server.drain_output(&mut back);
+        client.push(&back);
+        while let Some(event) = client.next_event().unwrap() {
+            events.push(event);
+        }
+        if bytes.is_empty() && back.is_empty() {
+            return (requests, events);
+        }
+    }
+}
+
+fn connected() -> (IngestClient, IngestServer) {
+    let mut client = IngestClient::new();
+    let mut server = IngestServer::new(HELLO);
+    let (requests, events) = pump(&mut client, &mut server);
+    assert!(requests.is_empty());
+    assert_eq!(events, [Event::Hello(HELLO)]);
+    (client, server)
+}
+
+/// Returns what the server sends after the hello, given raw client messages.
+fn server_after(messages: &[IngestClientMessage]) -> (IngestServer, Result<Vec<Request>, Error>) {
+    let mut server = IngestServer::new(HELLO);
+    let mut hello = Vec::new();
+    server.drain_output(&mut hello);
+    let mut bytes = Vec::new();
+    for message in messages {
+        write_message(&mut bytes, message).unwrap();
+    }
+    server.push(&bytes);
+    let mut requests = Vec::new();
+    loop {
+        match server.next_request() {
+            Ok(Some(request)) => requests.push(request),
+            Ok(None) => return (server, Ok(requests)),
+            Err(error) => return (server, Err(error)),
+        }
+    }
+}
+
+fn sent(server: &mut IngestServer) -> Vec<v1::IngestServerMessage> {
+    let mut bytes = Vec::new();
+    server.drain_output(&mut bytes);
+    let mut reader = MessageReader::new();
+    reader.push(&bytes);
+    let mut messages = Vec::new();
+    while let Some(message) = reader.next_message().unwrap() {
+        messages.push(message);
+    }
+    messages
+}
+
+fn end_reason(message: &v1::IngestServerMessage) -> Option<v1::end::Reason> {
+    match &message.body {
+        Some(v1::ingest_server_message::Body::End(end)) => end.reason().into(),
+        _ => None,
+    }
+}
+
+fn request(id: u64, body: Option<v1::ingest_request::Body>) -> IngestClientMessage {
+    IngestClientMessage {
+        body: Some(ingest_client_message::Body::Request(v1::IngestRequest {
+            id,
+            body,
+        })),
+    }
+}
+
+fn head_request(id: u64) -> IngestClientMessage {
+    request(
+        id,
+        Some(v1::ingest_request::Body::Head(v1::HeadRequest {
+            path: Bytes::from_static(b"/a"),
+        })),
+    )
+}
+
+fn append_request(id: u64, lines: Vec<line_header::Kind>) -> IngestClientMessage {
+    let chain = Bytes::copy_from_slice(Digest::EMPTY_CHAIN.as_bytes());
+    request(
+        id,
+        Some(v1::ingest_request::Body::Append(v1::AppendRequest {
+            path: Bytes::from_static(b"/a"),
+            harness: "claude-code".into(),
+            generation: 0,
+            start: 0,
+            before: chain.clone(),
+            after: chain,
+            lines: lines
+                .into_iter()
+                .map(|kind| v1::LineHeader { kind: Some(kind) })
+                .collect(),
+        })),
+    )
+}
+
+fn data(bytes: &[u8]) -> IngestClientMessage {
+    IngestClientMessage {
+        body: Some(ingest_client_message::Body::Data(v1::AppendData {
+            data: Bytes::copy_from_slice(bytes),
+        })),
+    }
+}
+
+fn end() -> IngestClientMessage {
+    IngestClientMessage {
+        body: Some(ingest_client_message::Body::End(v1::End {
+            reason: v1::end::Reason::Done.into(),
+        })),
+    }
+}
+
+fn violation(result: Result<Vec<Request>, Error>) -> Violation {
+    match result {
+        Err(Error::Violation(violation)) => violation,
+        other => panic!("not a violation: {other:?}"),
+    }
+}
+
+fn ended_with_protocol(server: &mut IngestServer) {
+    let messages = sent(server);
+    assert_eq!(
+        messages.last().and_then(end_reason),
+        Some(v1::end::Reason::Protocol)
+    );
+    assert!(server.is_finished());
+}
+
+#[test]
+fn an_append_arrives_as_sent_with_its_path_bytes() {
+    let (mut client, mut server) = connected();
+    let path = Path::new(OsStr::from_bytes(b"/logs/\xff.jsonl"));
+    let sent = append(vec![
+        whole(b"{}\n"),
+        stub(b"{\"a\":", b"}\n", 5_000_000),
+        whole(&vec![b'x'; 3 * MAX_DATA + 17]),
+        whole(b""),
+    ]);
+    let id = client.append(path, &sent).unwrap();
+
+    let (mut requests, events) = pump(&mut client, &mut server);
+    assert_eq!(events, []);
+    let Some(Request::Append {
+        path: got,
+        append: received,
+        reply,
+    }) = requests.pop()
+    else {
+        panic!("no append");
+    };
+    assert_eq!(got, path);
+    assert_eq!(received, sent);
+
+    server.answer_append(reply, Ok(Appended::Committed(head(4))));
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(
+        events,
+        [Event::Append {
+            id,
+            answer: Ok(Appended::Committed(head(4)))
+        }]
+    );
+}
+
+#[test]
+fn answers_leave_in_the_order_of_their_requests() {
+    let (mut client, mut server) = connected();
+    let first = client.head(Path::new("/a")).unwrap();
+    let second = client
+        .append(Path::new("/b"), &append(vec![whole(b"x\n")]))
+        .unwrap();
+    let third = client.head(Path::new("/c")).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    let [
+        Request::Head { reply: r1, .. },
+        Request::Append { reply: r2, .. },
+        Request::Head { reply: r3, .. },
+    ] = <[Request; 3]>::try_from(requests).unwrap()
+    else {
+        panic!("not head, append, head");
+    };
+
+    let corrupt = Corrupt {
+        claimed: Digest::of(b"claimed"),
+        computed: Digest::of(b"computed"),
+    };
+    server.answer_head(r3, Err(Failure::Unavailable));
+    server.answer_append(r2, Err(AppendFailure::Corrupt(corrupt)));
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(events, []);
+
+    server.answer_head(r1, Ok(None));
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(
+        events,
+        [
+            Event::Head {
+                id: first,
+                answer: Ok(None)
+            },
+            Event::Append {
+                id: second,
+                answer: Err(AppendFailure::Corrupt(corrupt))
+            },
+            Event::Head {
+                id: third,
+                answer: Err(Failure::Unavailable)
+            },
+        ]
+    );
+}
+
+#[test]
+fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
+    let mut client = IngestClient::new();
+    let mut server = IngestServer::new(HELLO);
+    pump(&mut client, &mut server);
+    for _ in 0..HELLO.max_in_flight {
+        client.head(Path::new("/a")).unwrap();
+    }
+    assert!(matches!(
+        client.head(Path::new("/a")),
+        Err(SendError::NotReady)
+    ));
+
+    let mut extra = Vec::new();
+    write_message(&mut extra, &head_request(100)).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    server.push(&bytes);
+    server.push(&extra);
+    let mut replies = Vec::new();
+    while let Some(Request::Head { reply, .. }) = server.next_request().unwrap() {
+        replies.push(reply);
+    }
+    assert_eq!(replies.len(), HELLO.max_in_flight as usize);
+    assert!(!server.wants_input());
+
+    server.answer_head(replies.remove(0), Ok(None));
+    assert!(server.wants_input());
+    assert!(matches!(
+        server.next_request().unwrap(),
+        Some(Request::Head { .. })
+    ));
+    assert!(server.next_request().unwrap().is_none());
+}
+
+#[test]
+fn a_finished_client_gets_its_answers_then_the_end() {
+    let (mut client, mut server) = connected();
+    let id = client.head(Path::new("/a")).unwrap();
+    client.finish();
+    let (requests, _) = pump(&mut client, &mut server);
+    assert!(!server.is_finished());
+    assert!(!client.can_send());
+
+    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests).unwrap() else {
+        panic!("not a head");
+    };
+    server.answer_head(reply, Ok(Some(head(1))));
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(
+        events,
+        [
+            Event::Head {
+                id,
+                answer: Ok(Some(head(1)))
+            },
+            Event::End(Reason::Done)
+        ]
+    );
+    assert!(server.is_finished());
+    server.eof().unwrap();
+    client.eof().unwrap();
+}
+
+#[test]
+fn closing_drops_an_append_still_arriving_and_answers_the_rest() {
+    let (mut server, requests) = server_after(&[
+        head_request(0),
+        append_request(1, vec![line_header::Kind::Whole(10)]),
+        data(b"12345"),
+    ]);
+    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests.unwrap()).unwrap() else {
+        panic!("not a head");
+    };
+    server.close(Reason::Fenced);
+    assert!(!server.is_finished());
+    server.answer_head(reply, Ok(None));
+    let messages = sent(&mut server);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(end_reason(&messages[1]), Some(v1::end::Reason::Fenced));
+    assert!(server.is_finished());
+}
+
+#[test]
+fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn() {
+    let (mut server, requests) = server_after(&[head_request(0), request(1, None)]);
+    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests.unwrap()).unwrap() else {
+        panic!("not a head");
+    };
+    assert_eq!(sent(&mut server), []);
+    server.answer_head(reply, Ok(None));
+    let messages = sent(&mut server);
+    let Some(v1::ingest_server_message::Body::Response(response)) = &messages[1].body else {
+        panic!("not a response");
+    };
+    assert_eq!(response.id, 1);
+    assert!(matches!(
+        &response.body,
+        Some(v1::ingest_response::Body::Failure(failure))
+            if failure.reason() == v1::failure::Reason::Unsupported
+    ));
+}
+
+#[test]
+fn ids_must_increase() {
+    let (mut server, result) = server_after(&[head_request(5), head_request(5)]);
+    assert!(matches!(
+        violation(result),
+        Violation::IdNotIncreasing { id: 5, last: 5 }
+    ));
+    ended_with_protocol(&mut server);
+}
+
+#[test]
+fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
+    let ceiling = HELLO.line_ceiling;
+    let stub = |prefix, suffix, len| {
+        line_header::Kind::Stub(v1::StubHeader {
+            prefix,
+            suffix,
+            len,
+            digest: Bytes::copy_from_slice(&[0; 32]),
+        })
+    };
+    for (lines, expected) in [
+        (
+            vec![line_header::Kind::Whole(ceiling + 1)],
+            ShapeError::LineTooLong { len: ceiling + 1 },
+        ),
+        (
+            vec![stub(5, 5, 10)],
+            ShapeError::StubTooLarge { kept: 10, len: 10 },
+        ),
+        (
+            vec![stub(ceiling, 1, u64::MAX)],
+            ShapeError::StubTooLarge {
+                kept: ceiling + 1,
+                len: u64::MAX,
+            },
+        ),
+        (
+            vec![
+                line_header::Kind::Whole(ceiling),
+                line_header::Kind::Whole(1),
+            ],
+            ShapeError::AppendTooLarge,
+        ),
+    ] {
+        let (mut server, result) = server_after(&[append_request(0, lines)]);
+        assert!(matches!(violation(result), Violation::Shape(shape) if shape == expected));
+        ended_with_protocol(&mut server);
+    }
+}
+
+#[test]
+fn data_must_match_its_append() {
+    let one_line = || append_request(0, vec![line_header::Kind::Whole(3)]);
+    for (messages, expected) in [
+        (vec![data(b"abc")], "UnexpectedData"),
+        (vec![one_line(), data(b"abcd")], "DataOverrun"),
+        (
+            vec![one_line(), data(b"ab"), head_request(1)],
+            "DataExpected",
+        ),
+        (vec![one_line(), end()], "DataExpected"),
+    ] {
+        let (mut server, result) = server_after(&messages);
+        let violation = violation(result);
+        assert!(
+            format!("{violation:?}").starts_with(expected),
+            "{violation:?}"
+        );
+        ended_with_protocol(&mut server);
+    }
+}
+
+#[test]
+fn a_message_without_a_body_is_refused() {
+    let (mut server, result) = server_after(&[IngestClientMessage { body: None }]);
+    assert!(matches!(violation(result), Violation::UnknownBody));
+    ended_with_protocol(&mut server);
+}
+
+#[test]
+fn a_stream_without_an_end_is_truncated() {
+    let (mut client, mut server) = connected();
+    client.head(Path::new("/a")).unwrap();
+    pump(&mut client, &mut server);
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    assert!(matches!(client.eof(), Err(Error::Truncated)));
+}
+
+#[test]
+fn the_client_sends_nothing_before_the_hello() {
+    let mut client = IngestClient::new();
+    assert!(matches!(
+        client.head(Path::new("/a")),
+        Err(SendError::NotReady)
+    ));
+    assert!(matches!(
+        client.append(Path::new("/a"), &append(vec![])),
+        Err(SendError::NotReady)
+    ));
+}
+
+#[test]
+fn the_client_refuses_an_append_over_the_ceiling() {
+    let (mut client, _server) = connected();
+    let len = usize::try_from(HELLO.line_ceiling).unwrap() + 1;
+    let too_long = append(vec![whole(&vec![0; len])]);
+    assert!(matches!(
+        client.append(Path::new("/a"), &too_long),
+        Err(SendError::Shape(ShapeError::LineTooLong { .. }))
+    ));
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    assert_eq!(out, []);
+}
+
+#[test]
+fn the_client_refuses_a_response_out_of_turn() {
+    let mut server = IngestServer::new(HELLO);
+    let mut client = IngestClient::new();
+    pump(&mut client, &mut server);
+    client.head(Path::new("/a")).unwrap();
+    client.head(Path::new("/b")).unwrap();
+    pump(&mut client, &mut server);
+    let mut back = Vec::new();
+    write_message(
+        &mut back,
+        &v1::IngestServerMessage {
+            body: Some(v1::ingest_server_message::Body::Response(
+                v1::IngestResponse {
+                    id: 1,
+                    body: Some(v1::ingest_response::Body::Head(v1::HeadResponse {
+                        head: None,
+                    })),
+                },
+            )),
+        },
+    )
+    .unwrap();
+    client.push(&back);
+    assert!(matches!(
+        client.next_event(),
+        Err(Error::Violation(Violation::Unsolicited { id: 1 }))
+    ));
+}
+
+#[test]
+fn the_client_refuses_a_response_before_the_hello() {
+    let mut client = IngestClient::new();
+    let mut bytes = Vec::new();
+    write_message(
+        &mut bytes,
+        &v1::IngestServerMessage {
+            body: Some(v1::ingest_server_message::Body::End(v1::End {
+                reason: v1::end::Reason::Done.into(),
+            })),
+        },
+    )
+    .unwrap();
+    client.push(&bytes);
+    assert!(matches!(
+        client.next_event(),
+        Err(Error::Violation(Violation::NoHello))
+    ));
+}
+
+fn line() -> impl Strategy<Value = Line> {
+    prop_oneof![
+        vec(any::<u8>(), 0..3 * MAX_DATA).prop_map(|bytes| Line::Whole(bytes.into())),
+        (
+            vec(any::<u8>(), 0..2000),
+            vec(any::<u8>(), 0..2000),
+            any::<u32>()
+        )
+            .prop_map(|(prefix, suffix, extra)| {
+                let len = (prefix.len() + suffix.len()) as u64 + 1 + u64::from(extra);
+                Line::Stub {
+                    prefix: prefix.into(),
+                    suffix: suffix.into(),
+                    len,
+                    digest: Digest::of(&len.to_le_bytes()),
+                }
+            }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn appends_arrive_as_sent_whatever_the_stream_is_cut_into(
+        appends in vec(vec(line(), 0..4), 1..4),
+        cuts in vec(any::<prop::sample::Index>(), 0..20),
+    ) {
+        let (mut client, mut server) = connected();
+        let mut sent = Vec::new();
+        for (i, lines) in appends.into_iter().enumerate() {
+            let append = append(lines);
+            let path = PathBuf::from(format!("/{i}"));
+            client.append(&path, &append).unwrap();
+            sent.push((path, append));
+        }
+        let mut bytes = Vec::new();
+        client.drain_output(&mut bytes);
+        let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(bytes.len() + 1)).collect();
+        cuts.push(0);
+        cuts.push(bytes.len());
+        cuts.sort_unstable();
+
+        let mut received = Vec::new();
+        for pair in cuts.windows(2) {
+            server.push(&bytes[pair[0]..pair[1]]);
+            while let Some(request) = server.next_request().unwrap() {
+                let Request::Append { path, append, .. } = request else {
+                    panic!("not an append");
+                };
+                received.push((path, append));
+            }
+        }
+        prop_assert_eq!(received, sent);
+    }
+}

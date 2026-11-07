@@ -1804,6 +1804,7 @@ dependencies = [
  "bytes",
  "proptest",
  "prost",
+ "taipe-core",
  "taipe-proto",
  "thiserror",
 ]
