@@ -989,7 +989,9 @@ ingest server's redaction rules did not recognise when it arrived.
   the registry marks deleted is refused even while its log remains.
 - A topic is deleted by marking its row, which is kept. The ACL server
   refuses the topic from that commit on; the ingest worker then removes
-  its log, and the indexer the index once the log is gone. A log is removed
+  its log, and the indexer the index once the log is gone. The query
+  worker closes a log or index it holds open as soon as a lookup finds the
+  file gone, so the removed files' space is freed without a restart. A log is removed
   only for a topic marked deleted, never for one the registry lacks: a
   registry that is missing, rolled back or another server's would
   otherwise empty the archive. A log whose topic has no row is reported as

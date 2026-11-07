@@ -9,7 +9,11 @@ use crate::layout::is_file;
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 
 /// Every topic's log and index under a data directory, opened read-only and
-/// kept open. Never creates either.
+/// kept open while their files are there. Never creates either.
+///
+/// Each lookup checks that the file is still in place and closes it once it
+/// is gone, so a topic's removed log or index does not stay open and keep
+/// its disk space.
 pub struct SqliteReaders {
     data: PathBuf,
     logs: HashMap<TopicId, SqliteReader>,
@@ -28,13 +32,14 @@ impl SqliteReaders {
 
 impl Readers for SqliteReaders {
     fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        let path = log_path(&self.data, topic);
+        if !is_file(&path)? {
+            self.logs.remove(&topic);
+            return Ok(None);
+        }
         let log = match self.logs.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let path = log_path(&self.data, topic);
-                if !is_file(&path)? {
-                    return Ok(None);
-                }
                 let log = SqliteReader::open(&path)?;
                 if log.topic() != topic {
                     return Err(StorageError::new(format!(
@@ -49,15 +54,14 @@ impl Readers for SqliteReaders {
     }
 
     fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError> {
+        let path = index_path(&self.data, topic);
+        if !is_file(&path)? {
+            self.indexes.remove(&topic);
+            return Ok(None);
+        }
         let index = match self.indexes.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let path = index_path(&self.data, topic);
-                if !is_file(&path)? {
-                    return Ok(None);
-                }
-                entry.insert(SqliteIndexReader::open(&path)?)
-            }
+            Entry::Vacant(entry) => entry.insert(SqliteIndexReader::open(&path)?),
         };
         Ok(started(&*index, topic)?.map(|index| index as &dyn Search))
     }
@@ -70,7 +74,7 @@ mod tests {
     use taipe_core::index::conformance::Lines;
     use taipe_core::index::{Header, IndexWrite, Indexer, Parsers, Step, Watch};
     use taipe_core::log::conformance::{push, stream};
-    use taipe_core::log::{Harness, Lsn, ReadLimit, TopicId};
+    use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
     use taipe_core::search::{Query, Readers};
     use tempfile::TempDir;
 
@@ -126,6 +130,23 @@ mod tests {
         assert!(readers.log(TOPIC).unwrap().is_none());
         assert!(readers.search(TOPIC).unwrap().is_none());
         assert_eq!(files(&data), 0);
+    }
+
+    #[test]
+    fn a_removed_log_and_index_are_closed_and_read_as_none() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        index(&data);
+        let mut readers = SqliteReaders::new(data.path());
+        assert_eq!(reads(&mut readers), 1);
+        assert!(readers.search(TOPIC).unwrap().is_some());
+
+        Logs::remove(&mut SqliteLogs::new(data.path()), TOPIC).unwrap();
+        assert!(readers.log(TOPIC).unwrap().is_none());
+        assert!(!readers.logs.contains_key(&TOPIC));
+        fs::remove_dir_all(index_path(data.path(), TOPIC).parent().unwrap()).unwrap();
+        assert!(readers.search(TOPIC).unwrap().is_none());
+        assert!(!readers.indexes.contains_key(&TOPIC));
     }
 
     #[test]
