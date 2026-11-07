@@ -38,6 +38,16 @@ impl Error {
                 if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY
         )
     }
+
+    /// Whether a statement stopped because its progress handler or
+    /// `sqlite3_interrupt` interrupted it.
+    pub(crate) fn interrupted(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        )
+    }
 }
 
 impl From<Error> for StorageError {

@@ -12,7 +12,7 @@ use taipe_core::index::{
     SessionId, Timestamp,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
-use taipe_core::search::{Page, Query, Search, SearchError};
+use taipe_core::search::{Interrupt, Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::error::Result;
@@ -182,8 +182,8 @@ impl IndexRead for SqliteIndexReader {
 }
 
 impl Search for SqliteIndexReader {
-    fn search(&self, query: &Query) -> Result<Page, SearchError> {
-        retry_recovery(|| self.db.search(query))
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+        retry_recovery(|| self.db.search(query, interrupt))
     }
 }
 
@@ -279,8 +279,8 @@ macro_rules! read_through_db {
         }
 
         impl Search for $type {
-            fn search(&self, query: &Query) -> Result<Page, SearchError> {
-                self.db.search(query)
+            fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+                self.db.search(query, interrupt)
             }
         }
     };

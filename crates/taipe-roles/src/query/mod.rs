@@ -103,6 +103,8 @@ pub enum SearchError {
     StaleCursor(Lsn),
     #[error("invalid query: {0}")]
     Invalid(String),
+    #[error("the search was stopped")]
+    Interrupted,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]

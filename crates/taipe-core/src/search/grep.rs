@@ -1,7 +1,7 @@
 use bumpalo::Bump;
 
 use super::backend::{DocView, Plan};
-use super::{Order, Page, Query, Search, SearchError, TimeKey};
+use super::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 use crate::index::{Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite};
 use crate::log::{Lsn, StorageError};
 
@@ -28,10 +28,11 @@ impl<I> GrepSearch<I> {
 }
 
 impl<I: IndexRead> Search for GrepSearch<I> {
-    fn search(&self, query: &Query) -> Result<Page, SearchError> {
-        let plan = Plan::new(&self.index, query)?;
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+        let plan = Plan::new(&self.index, query, interrupt)?;
         let mut docs = Vec::new();
         loop {
+            interrupt.check()?;
             let after = docs.last().map(|doc: &Doc| doc.id);
             let scanned = self.index.scan(after, plan.at(), SCAN)?;
             if scanned.is_empty() {
@@ -43,11 +44,11 @@ impl<I: IndexRead> Search for GrepSearch<I> {
         let chosen = if plan.order() == Order::Relevance {
             let mut ranked = plan.ranked(&bump);
             for doc in docs.iter().rev() {
-                if ranked.push(&DocView::from(doc)).is_break() {
+                if ranked.push(&DocView::from(doc))?.is_break() {
                     break;
                 }
             }
-            ranked.finish()
+            ranked.finish()?
         } else {
             let mut ordered: Vec<&Doc> = docs.iter().collect();
             ordered.sort_by_key(|doc| TimeKey::new(doc.ts, doc.id));

@@ -6,7 +6,7 @@ use taipe_core::index::conformance::{HEADER, apply, checkpoint};
 use taipe_core::index::{Doc, DocId, DocKey, IndexWrite, Kind, MemoryIndex, SessionId, Timestamp};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::search::{
-    Collapse, EntryRef, Filter, GrepSearch, Order, Page, Query, Search, SearchError,
+    Collapse, EntryRef, Filter, GrepSearch, Interrupt, Order, Page, Query, Search, SearchError,
 };
 use taipe_sqlite::SqliteIndex;
 
@@ -206,7 +206,7 @@ fn pages(index: &dyn Search, query: &Query) -> Result<Vec<Page>, String> {
     let mut query = query.clone();
     let mut pages = Vec::new();
     loop {
-        match index.search(&query) {
+        match index.search(&query, &Interrupt::NEVER) {
             Ok(page) => {
                 let next = page.next;
                 pages.push(page);

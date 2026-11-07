@@ -469,7 +469,7 @@ impl Indexer {
 
 ```rust
 pub trait Search {
-    fn search(&self, query: &Query) -> Result<Page, SearchError>;
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError>;
 }
 
 pub struct Query {
@@ -609,6 +609,17 @@ The query CLI's commands are all built from `search` and the log:
   entry, so it also refuses the reference unless the context still holds
   the entry it checked: a rollback between the two reads is reported, not
   answered.
+- A search stops with `Interrupted` once its `Interrupt` says so: its
+  deadline passed, or its caller cancelled it. The shared plan asks it for
+  every doc it considers, rejected ones included, since a selective filter
+  can walk the whole index, and before ranking and per hit; the SQLite
+  backend also asks it from a progress handler every 1000 VM
+  instructions, on the searching thread, so a statement stops between
+  rows. FTS5 runs no VM instructions and checks no interrupt while it reads
+  its own index, so neither that nor `sqlite3_interrupt` from another
+  thread reaches inside one `xNext`: a doc's worth of work, or an
+  expensive trigram intersection, runs past the deadline. `show` is
+  bounded by `MAX_CONTEXT` and is not interrupted.
 - A topic whose index does not exist yet, or has no header yet, before
   the indexer first reaches it, refuses `search` as not indexed rather than
   answering with no hits. The index's header is checked on every search,

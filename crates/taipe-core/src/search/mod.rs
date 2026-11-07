@@ -2,6 +2,7 @@
 pub mod conformance;
 mod fold;
 mod grep;
+mod interrupt;
 mod matcher;
 mod plan;
 mod rank;
@@ -13,6 +14,7 @@ use std::ops::Range;
 #[cfg(any(test, feature = "conformance"))]
 pub use fold::fold;
 pub use grep::GrepSearch;
+pub use interrupt::Interrupt;
 pub use readers::{MemoryReaders, Readers, started};
 
 use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
@@ -26,13 +28,15 @@ pub mod backend {
 
 pub trait Search {
     /// Returns the page of docs that `query` selects, as of the index's
-    /// position for a first page and as of the cursor's for later ones.
+    /// position for a first page and as of the cursor's for later ones,
+    /// unless `interrupt` stops it first.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError`] if the query is malformed, its cursor no
-    /// longer matches the index, or the store fails.
-    fn search(&self, query: &Query) -> Result<Page, SearchError>;
+    /// longer matches the index, the store fails, or `interrupt` stops the
+    /// search ([`SearchError::Interrupted`]).
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError>;
 }
 
 /// Most terms and excluded terms a query can hold, together.
@@ -222,6 +226,8 @@ pub enum SearchError {
     StaleCursor(Lsn),
     #[error("cursor is for another order")]
     CursorOrder,
+    #[error("the search was stopped: its deadline passed or it was cancelled")]
+    Interrupted,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

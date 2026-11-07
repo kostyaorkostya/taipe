@@ -86,7 +86,7 @@ mod tests {
     use taipe_core::index::{Header, IndexWrite, Indexer, Parsers, Step, Watch};
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
-    use taipe_core::search::{Query, Readers};
+    use taipe_core::search::{Interrupt, Query, Readers};
     use tempfile::TempDir;
 
     use super::SqliteReaders;
@@ -178,10 +178,13 @@ mod tests {
             .search(TOPIC)
             .unwrap()
             .unwrap()
-            .search(&Query {
-                terms: vec!["two".to_owned()],
-                ..Query::default()
-            })
+            .search(
+                &Query {
+                    terms: vec!["two".to_owned()],
+                    ..Query::default()
+                },
+                &Interrupt::NEVER,
+            )
             .unwrap();
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.at, Lsn(2));

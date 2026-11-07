@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 
 use taipe_core::log::{Entry, ReadLimit, StorageError, TopicId};
-use taipe_core::search::{self, Page, Readers};
+use taipe_core::search::{self, Interrupt, Page, Readers};
 use taipe_ipc::{BuildId, serve};
 use tracing::{debug, error};
 
@@ -74,7 +74,7 @@ impl Worker<'_> {
             .search(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
-        Ok(search.search(query)?)
+        Ok(search.search(query, &Interrupt::NEVER)?)
     }
 
     fn show_entry(
@@ -128,6 +128,7 @@ impl From<search::SearchError> for SearchError {
     fn from(error: search::SearchError) -> Self {
         match error {
             search::SearchError::StaleCursor(lsn) => Self::StaleCursor(lsn),
+            search::SearchError::Interrupted => Self::Interrupted,
             search::SearchError::Storage(error) => Self::Read(error.into()),
             invalid => Self::Invalid(invalid.to_string()),
         }

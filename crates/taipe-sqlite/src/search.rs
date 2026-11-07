@@ -1,15 +1,17 @@
 use std::cell::OnceCell;
+use std::ffi::c_int;
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
 use taipe_core::index::{Bump, Doc, DocId, Timestamp, match_expression};
 use taipe_core::log::{Digest, Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
-use taipe_core::search::{Order, Page, Query, Search, SearchError, TimeKey};
+use taipe_core::search::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
 use crate::error::Error;
 use crate::index::{IndexDb, KindCode, doc, doc_columns, time_key};
 use crate::sql::{RowExt, bound};
+use crate::wal::StorageFailure;
 
 /// The columns [`view`] reads.
 macro_rules! view_columns {
@@ -38,27 +40,72 @@ const HIT: &str = concat!(
 
 const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms";
 
+/// How many SQLite VM instructions run between asking a search's
+/// [`Interrupt`] from within a statement.
+const PROGRESS_OPS: c_int = 1000;
+
 impl Search for IndexDb {
-    fn search(&self, query: &Query) -> Result<Page, SearchError> {
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
         // One read transaction, so that the page sees one state of the index
         // even if the indexer rewinds it meanwhile.
         let tx = self.conn.unchecked_transaction().map_err(storage)?;
-        let plan = Plan::new(self, query)?;
-        let mut terms = String::new();
-        match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
-        let terms = (!terms.is_empty()).then_some(terms.as_str());
-        let bump = Bump::new();
-        let chosen = match (plan.order(), terms) {
-            (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
-            _ => Walk::new(self, &plan, terms).page(&bump),
-        }?;
-        let page = plan.page(chosen, |id| self.hit(id))?;
+        let page = self.interruptible(interrupt, || {
+            let plan = Plan::new(self, query, interrupt)?;
+            let mut terms = String::new();
+            match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
+            let terms = (!terms.is_empty()).then_some(terms.as_str());
+            let bump = Bump::new();
+            let chosen = match (plan.order(), terms) {
+                (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
+                _ => Walk::new(self, &plan, terms).page(&bump),
+            }?;
+            plan.page(chosen, |id| self.hit(id))
+        })?;
         tx.finish().map_err(storage)?;
         Ok(page)
     }
 }
 
+/// Keeps a progress handler on a connection while it lives.
+struct Progress<'c>(&'c rusqlite::Connection);
+
+impl Drop for Progress<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
 impl IndexDb {
+    /// Runs `search` with SQLite's statements stopping too once `interrupt`
+    /// does, and reports a failure while it does as
+    /// [`SearchError::Interrupted`].
+    ///
+    /// SQLite asks the handler only between VM instructions, from the thread
+    /// stepping the statement; FTS5 runs none while it reads its own index,
+    /// so the docs it yields are still checked one by one by the [`Plan`].
+    fn interruptible<T>(
+        &self,
+        interrupt: &Interrupt,
+        search: impl FnOnce() -> Result<T, SearchError>,
+    ) -> Result<T, SearchError> {
+        let watched = interrupt.clone();
+        self.conn
+            .progress_handler(PROGRESS_OPS, Some(move || watched.interrupted()))
+            .map_err(storage)?;
+        let progress = Progress(&self.conn);
+        let result = search();
+        drop(progress);
+        result.map_err(|error| {
+            let stopped = error.sqlite().is_some_and(Error::interrupted)
+                || (matches!(error, SearchError::Storage(_)) && interrupt.interrupted());
+            if stopped {
+                SearchError::Interrupted
+            } else {
+                error
+            }
+        })
+    }
+
     fn relevance(&self, plan: &Plan<'_>, bump: &Bump, terms: &str) -> Result<Chosen, SearchError> {
         let mut ranked = plan.ranked(bump);
         let mut stmt = self.conn.prepare_cached(RELEVANCE).map_err(storage)?;
@@ -66,11 +113,11 @@ impl IndexDb {
             .query(named_params! { ":terms": terms, ":at": bound(plan.at().0) })
             .map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
-            if ranked.push(&view(row).map_err(storage)?).is_break() {
+            if ranked.push(&view(row).map_err(storage)?)?.is_break() {
                 break;
             }
         }
-        Ok(ranked.finish())
+        ranked.finish()
     }
 
     fn hit(&self, id: DocId) -> Result<(Doc, Digest), SearchError> {
@@ -182,6 +229,7 @@ impl<'a> Walk<'a> {
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         let mut scratch = Scratch::default();
         while let Some(row) = rows.next().map_err(storage)? {
+            self.plan.interrupt().check()?;
             if self.is_candidate(row)?
                 && self.plan.admits(&view(row).map_err(storage)?, &mut scratch)
             {
@@ -321,12 +369,16 @@ fn storage(error: impl Into<Error>) -> SearchError {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{StatementStatus, named_params};
+    use std::sync::atomic::Ordering;
+
+    use rusqlite::{ErrorCode, StatementStatus, named_params};
     use taipe_core::index::conformance::{HEADER, apply, doc};
     use taipe_core::index::{Doc, IndexWrite, SessionId, Timestamp};
     use taipe_core::log::Lsn;
+    use taipe_core::search::conformance::interrupt_after;
+    use taipe_core::search::{Order, Query, Search, SearchError};
 
-    use super::{Direction, RELEVANCE, Select, walk_sql};
+    use super::{Direction, RELEVANCE, Select, storage, walk_sql};
     use crate::SqliteIndex;
 
     /// Binds whichever of the search statements' parameters `stmt` has.
@@ -474,5 +526,60 @@ mod tests {
             .unwrap();
         assert_eq!(ids.len(), 21);
         assert!(ids.windows(2).all(|w| (w[0].1, w[0].2) < (w[1].1, w[1].2)));
+    }
+
+    const COUNT: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < :upto)
+         SELECT count(*) FROM c";
+
+    #[test]
+    fn a_statement_the_interrupt_stops_fails_as_interrupted() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let (interrupt, asked) = interrupt_after(2);
+        let mut code = None;
+        let stopped = index.db.interruptible(&interrupt, || {
+            index
+                .db
+                .conn
+                .query_row(COUNT, named_params! { ":upto": 100_000_000 }, |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| {
+                    code = error.sqlite_error_code();
+                    storage(error)
+                })
+        });
+        assert!(matches!(stopped, Err(SearchError::Interrupted)));
+        assert_eq!(code, Some(ErrorCode::OperationInterrupted));
+        let stopped_at = asked.load(Ordering::Relaxed);
+        assert!(stopped_at >= 3, "{stopped_at} checks");
+        let count: i64 = index
+            .db
+            .conn
+            .query_row(COUNT, named_params! { ":upto": 100_000 }, |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 100_000);
+        assert_eq!(asked.load(Ordering::Relaxed), stopped_at);
+    }
+
+    /// The plan alone checks the interrupt four times for this page: once
+    /// as it starts, for each of the two docs it is fed, and for the hit.
+    #[test]
+    fn a_search_asks_its_interrupt_from_within_sqlite() {
+        let index = timeline(5000);
+        let query = Query {
+            terms: vec!["abc".to_owned()],
+            order: Order::Newest,
+            limit: 1,
+            ..Query::default()
+        };
+        let (counting, asked) = interrupt_after(usize::MAX);
+        let page = index.search(&query, &counting).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        let asked = asked.load(Ordering::Relaxed);
+        assert!(asked > 8, "{asked} checks");
+        assert!(matches!(
+            index.search(&query, &interrupt_after(4).0),
+            Err(SearchError::Interrupted)
+        ));
     }
 }

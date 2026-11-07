@@ -6,7 +6,13 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 #![allow(clippy::single_range_in_vec_init, reason = "expected match ranges")]
 
-use super::{After, Collapse, Cursor, EntryRef, Filter, Order, Page, Query, Search, SearchError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use super::{
+    After, Collapse, Cursor, EntryRef, Filter, Interrupt, Order, Page, Query, Search, SearchError,
+};
 use crate::index::conformance::{HEADER, apply, checkpoint, doc};
 use crate::index::{Doc, IndexWrite, Kind, SessionId, Timestamp};
 use crate::log::{Digest, Lsn};
@@ -37,6 +43,9 @@ macro_rules! search_conformance {
             later_pages_see_the_index_as_the_first,
             cursors_go_stale_with_the_index,
             cursors_belong_to_their_order,
+            an_interrupted_search_does_not_start,
+            a_search_stops_once_interrupted,
+            an_interrupted_search_leaves_nothing_behind,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -80,7 +89,7 @@ fn lsns(page: &Page) -> Vec<u64> {
 }
 
 fn found(index: &dyn Searchable, query: &Query) -> Vec<u64> {
-    let mut found = lsns(&index.search(query).expect("search"));
+    let mut found = lsns(&index.search(query, &Interrupt::NEVER).expect("search"));
     found.sort_unstable();
     found
 }
@@ -90,7 +99,7 @@ fn pages(index: &dyn Searchable, query: &Query) -> Vec<Vec<u64>> {
     let mut query = query.clone();
     let mut pages = Vec::new();
     loop {
-        let page = index.search(&query).expect("search");
+        let page = index.search(&query, &Interrupt::NEVER).expect("search");
         pages.push(lsns(&page));
         match page.next {
             Some(next) => query.after = Some(next),
@@ -158,7 +167,7 @@ pub fn short_terms_only_narrow(index: &mut dyn Searchable) {
 
 pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
     load(index, &[text(1, "abc")]);
-    let refused = |query: &Query| index.search(query).expect_err("refused");
+    let refused = |query: &Query| index.search(query, &Interrupt::NEVER).expect_err("refused");
     assert!(matches!(
         refused(&query(&["ab", "c"])),
         SearchError::ShortTerms
@@ -231,7 +240,7 @@ pub fn no_terms_lists_newest_first(index: &mut dyn Searchable) {
             dated(3, Some(20), None, "b"),
         ],
     );
-    let page = index.search(&Query::default()).unwrap();
+    let page = index.search(&Query::default(), &Interrupt::NEVER).unwrap();
     assert_eq!(lsns(&page), [1, 3, 2]);
     assert!(page.hits.iter().all(|hit| hit.score.is_none()));
 }
@@ -315,7 +324,7 @@ pub fn excluded_texts_and_sessions_are_left_out(index: &mut dyn Searchable) {
             dated(3, None, None, "other text"),
         ],
     );
-    let all = index.search(&query(&["text"])).unwrap();
+    let all = index.search(&query(&["text"]), &Interrupt::NEVER).unwrap();
     let same = all.hits.iter().find(|hit| hit.doc.lsn == Lsn(1)).unwrap();
     assert_eq!(same.text, Digest::of(b"same text"));
     let excluding = Query {
@@ -347,10 +356,13 @@ pub fn excluded_entries_are_left_out_or_reported(index: &mut dyn Searchable) {
         topic_chain: checkpoint(9).topic_chain,
     };
     let page = index
-        .search(&Query {
-            exclude_entries: vec![held, stale, past],
-            ..query(&["text"])
-        })
+        .search(
+            &Query {
+                exclude_entries: vec![held, stale, past],
+                ..query(&["text"])
+            },
+            &Interrupt::NEVER,
+        )
         .unwrap();
     let mut shown = lsns(&page);
     shown.sort_unstable();
@@ -419,7 +431,9 @@ pub fn relevance_ranks_and_pages(index: &mut dyn Searchable) {
             dated(5, Some(5), None, "needle, then another needle"),
         ],
     );
-    let all = index.search(&query(&["needle"])).unwrap();
+    let all = index
+        .search(&query(&["needle"]), &Interrupt::NEVER)
+        .unwrap();
     assert_eq!(lsns(&all)[0], 2);
     assert_eq!(all.hits.len(), 4);
     let scores: Vec<f32> = all.hits.iter().map(|hit| hit.score.unwrap()).collect();
@@ -477,7 +491,7 @@ pub fn collapse_keeps_one_hit_per_session(index: &mut dyn Searchable) {
             ][usize::try_from(lsn).unwrap() - 1]
         };
         let mut seen = Vec::new();
-        let best: Vec<u64> = lsns(&index.search(&query(&["word"])).unwrap())
+        let best: Vec<u64> = lsns(&index.search(&query(&["word"]), &Interrupt::NEVER).unwrap())
             .into_iter()
             .filter(|&lsn| {
                 session(lsn).is_none_or(|session| {
@@ -508,10 +522,13 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     apply(index, 3, [call]);
     apply(index, 5, [output]);
     let page = index
-        .search(&Query {
-            order: Order::Oldest,
-            ..query(&["TESTS"])
-        })
+        .search(
+            &Query {
+                order: Order::Oldest,
+                ..query(&["TESTS"])
+            },
+            &Interrupt::NEVER,
+        )
         .unwrap();
     assert_eq!(page.at, Lsn(5));
     let [first, second] = &page.hits[..] else {
@@ -548,11 +565,14 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
     load(index, &timeline());
     for order in [Order::Newest, Order::Relevance] {
         let first = index
-            .search(&Query {
-                order,
-                limit: 2,
-                ..query(&["event"])
-            })
+            .search(
+                &Query {
+                    order,
+                    limit: 2,
+                    ..query(&["event"])
+                },
+                &Interrupt::NEVER,
+            )
             .unwrap();
         let at = first.at.0;
         apply(index, at + 1, [dated(at + 1, Some(99), None, "event")]);
@@ -562,7 +582,7 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
             after: first.next,
             ..query(&["event"])
         };
-        let rest = index.search(&later).unwrap();
+        let rest = index.search(&later, &Interrupt::NEVER).unwrap();
         assert_eq!(rest.at, first.at);
         assert_eq!(
             first.hits.len() + rest.hits.len(),
@@ -571,18 +591,21 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
         );
         assert!(rest.hits.iter().all(|hit| hit.doc.lsn.0 <= at));
         later.after = None;
-        assert!(index.search(&later).unwrap().at > first.at);
+        assert!(index.search(&later, &Interrupt::NEVER).unwrap().at > first.at);
     }
 }
 
 pub fn cursors_go_stale_with_the_index(index: &mut dyn Searchable) {
     load(index, &timeline());
     let first = index
-        .search(&Query {
-            order: Order::Oldest,
-            limit: 2,
-            ..Query::default()
-        })
+        .search(
+            &Query {
+                order: Order::Oldest,
+                limit: 2,
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
         .unwrap();
     let next = first.next.expect("more pages");
     index.rewind(Lsn(5)).unwrap();
@@ -592,7 +615,7 @@ pub fn cursors_go_stale_with_the_index(index: &mut dyn Searchable) {
         ..Query::default()
     };
     assert!(matches!(
-        index.search(&stale),
+        index.search(&stale, &Interrupt::NEVER),
         Err(SearchError::StaleCursor(Lsn(7)))
     ));
     let forged = Query {
@@ -606,7 +629,7 @@ pub fn cursors_go_stale_with_the_index(index: &mut dyn Searchable) {
         ..stale
     };
     assert!(matches!(
-        index.search(&forged),
+        index.search(&forged, &Interrupt::NEVER),
         Err(SearchError::StaleCursor(Lsn(5)))
     ));
 }
@@ -614,11 +637,14 @@ pub fn cursors_go_stale_with_the_index(index: &mut dyn Searchable) {
 pub fn cursors_belong_to_their_order(index: &mut dyn Searchable) {
     load(index, &timeline());
     let first = index
-        .search(&Query {
-            order: Order::Oldest,
-            limit: 2,
-            ..Query::default()
-        })
+        .search(
+            &Query {
+                order: Order::Oldest,
+                limit: 2,
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
         .unwrap();
     let next = first.next.expect("more pages");
     assert!(matches!(next.after, After::Oldest(_)));
@@ -633,8 +659,99 @@ pub fn cursors_belong_to_their_order(index: &mut dyn Searchable) {
             ..query(terms)
         };
         assert!(
-            matches!(index.search(&query), Err(SearchError::CursorOrder)),
+            matches!(
+                index.search(&query, &Interrupt::NEVER),
+                Err(SearchError::CursorOrder)
+            ),
             "{order:?} {terms:?}"
+        );
+    }
+}
+
+const MANY: u64 = 300;
+
+/// [`MANY`] docs that all hold "needle".
+fn needles() -> Vec<Doc> {
+    (1..=MANY)
+        .map(|lsn| text(lsn, &format!("needle {lsn}")))
+        .collect()
+}
+
+/// Queries that ask about each of [`needles`]: one ranking them all, and one
+/// in a time order whose filter rejects them all.
+fn thorough() -> [Query; 2] {
+    [
+        query(&["needle"]),
+        Query {
+            order: Order::Newest,
+            filter: Filter {
+                tools: vec!["absent".to_owned()],
+                ..Filter::default()
+            },
+            ..Query::default()
+        },
+    ]
+}
+
+/// Returns an interrupt that stops a search from its `checks + 1`th check
+/// on, and the count of its checks.
+pub fn interrupt_after(checks: usize) -> (Interrupt, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let interrupt =
+        Interrupt::NEVER.or_when(move || counted.fetch_add(1, Ordering::Relaxed) >= checks);
+    (interrupt, asked)
+}
+
+pub fn an_interrupted_search_does_not_start(index: &mut dyn Searchable) {
+    load(index, &needles());
+    for interrupt in [
+        Interrupt::new(Some(Instant::now())),
+        Interrupt::NEVER.or_when(|| true),
+    ] {
+        for query in thorough() {
+            assert!(
+                matches!(
+                    index.search(&query, &interrupt),
+                    Err(SearchError::Interrupted)
+                ),
+                "{interrupt:?} {query:?}"
+            );
+        }
+    }
+}
+
+pub fn a_search_stops_once_interrupted(index: &mut dyn Searchable) {
+    load(index, &needles());
+    for query in thorough() {
+        let (interrupt, asked) = interrupt_after(10);
+        assert!(
+            matches!(
+                index.search(&query, &interrupt),
+                Err(SearchError::Interrupted)
+            ),
+            "{query:?}"
+        );
+        let asked = asked.load(Ordering::Relaxed);
+        assert!(
+            (11..usize::try_from(MANY).unwrap()).contains(&asked),
+            "{query:?}: {asked} checks"
+        );
+    }
+}
+
+pub fn an_interrupted_search_leaves_nothing_behind(index: &mut dyn Searchable) {
+    for query in thorough() {
+        load(index, &needles());
+        let whole = index.search(&query, &Interrupt::NEVER).expect("search");
+        assert!(matches!(
+            index.search(&query, &interrupt_after(10).0),
+            Err(SearchError::Interrupted)
+        ));
+        load(index, &needles());
+        assert_eq!(
+            index.search(&query, &Interrupt::NEVER).expect("search"),
+            whole
         );
     }
 }

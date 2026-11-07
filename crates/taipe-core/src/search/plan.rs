@@ -7,7 +7,7 @@ use super::matcher::Matcher;
 use super::rank::{Candidate, rank};
 use super::snippet::snippet;
 use super::{
-    After, Cursor, EntryRef, Hit, MAX_LIMIT, MAX_LISTED, MAX_TERMS, Order, Page, Query,
+    After, Cursor, EntryRef, Hit, Interrupt, MAX_LIMIT, MAX_LISTED, MAX_TERMS, Order, Page, Query,
     RELEVANCE_CAP, SearchError, TimeKey,
 };
 use crate::index::{Checkpoint, Doc, DocId, IndexRead, Kind, NulInTerm, Timestamp};
@@ -16,10 +16,13 @@ use crate::log::{Digest, Lsn};
 /// A query checked against the index it searches: where it reads the index,
 /// and how it decides doc by doc. Implementations of [`Search`] feed it docs
 /// through [`Ranked`] or [`Timeline`] and read back the docs it chooses.
+/// Both stop with [`SearchError::Interrupted`] once its [`Interrupt`] does,
+/// asking it once per doc fed and per hit read back.
 ///
 /// [`Search`]: super::Search
 pub struct Plan<'q> {
     query: &'q Query,
+    interrupt: &'q Interrupt,
     matcher: Matcher,
     order: Order,
     sessions: HashSet<&'q str>,
@@ -76,9 +79,15 @@ impl<'q> Plan<'q> {
     /// Returns [`SearchError`] if `query` breaks a limit, has an empty term
     /// or one holding a NUL byte, or has terms all too short to search for;
     /// if its cursor is from another order or names a checkpoint `index` no
-    /// longer holds; or if `index` fails.
-    pub fn new(index: &dyn IndexRead, query: &'q Query) -> Result<Self, SearchError> {
+    /// longer holds; if `index` fails; or if `interrupt` has already
+    /// stopped the search.
+    pub fn new(
+        index: &dyn IndexRead,
+        query: &'q Query,
+        interrupt: &'q Interrupt,
+    ) -> Result<Self, SearchError> {
         check_limits(query)?;
+        interrupt.check()?;
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
             order => order,
@@ -119,6 +128,7 @@ impl<'q> Plan<'q> {
         };
         Ok(Self {
             query,
+            interrupt,
             matcher: Matcher::new(&query.terms, &query.exclude),
             order,
             sessions: names(&filter.sessions),
@@ -136,6 +146,13 @@ impl<'q> Plan<'q> {
     #[must_use]
     pub fn query(&self) -> &'q Query {
         self.query
+    }
+
+    /// Returns what stops the search, for a backend to ask in loops of its
+    /// own.
+    #[must_use]
+    pub fn interrupt(&self) -> &'q Interrupt {
+        self.interrupt
     }
 
     /// Returns the order the query runs in: [`Order::Relevance`] without
@@ -204,7 +221,7 @@ impl<'q> Plan<'q> {
     ///
     /// # Errors
     ///
-    /// Returns the first error `read` does.
+    /// Returns the first error `read` does, or [`SearchError::Interrupted`].
     pub fn page(
         &self,
         chosen: Chosen,
@@ -214,6 +231,7 @@ impl<'q> Plan<'q> {
             .hits
             .into_iter()
             .map(|(id, score)| {
+                self.interrupt.check()?;
                 let (doc, topic_chain) = read(id)?;
                 Ok(Hit {
                     doc: doc.id,
@@ -322,7 +340,12 @@ pub struct Ranked<'a> {
 
 impl Ranked<'_> {
     /// Offers the next doc, and breaks once [`RELEVANCE_CAP`] docs matched.
-    pub fn push(&mut self, doc: &DocView<'_>) -> ControlFlow<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Interrupted`].
+    pub fn push(&mut self, doc: &DocView<'_>) -> Result<ControlFlow<()>, SearchError> {
+        self.plan.interrupt.check()?;
         if let Some(chars) = self.plan.check(doc, &mut self.scratch) {
             self.candidates.push(Candidate {
                 key: TimeKey::new(doc.ts, doc.id),
@@ -331,14 +354,17 @@ impl Ranked<'_> {
                 chars,
             });
             if self.candidates.len() == RELEVANCE_CAP {
-                return ControlFlow::Break(());
+                return Ok(ControlFlow::Break(()));
             }
         }
-        ControlFlow::Continue(())
+        Ok(ControlFlow::Continue(()))
     }
 
-    #[must_use]
-    pub fn finish(self) -> Chosen {
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Interrupted`].
+    pub fn finish(self) -> Result<Chosen, SearchError> {
+        self.plan.interrupt.check()?;
         let shown = match self.plan.after {
             Some(After::Rank(shown)) => shown,
             _ => 0,
@@ -357,10 +383,10 @@ impl Ranked<'_> {
             .map(|(i, score)| (self.candidates[i].key.doc, Some(score)))
             .collect();
         let more = ranked.next().is_some();
-        Chosen {
+        Ok(Chosen {
             next: more.then(|| After::Rank(shown + hits.len())),
             hits,
-        }
+        })
     }
 }
 
@@ -386,12 +412,13 @@ impl Timeline<'_> {
     ///
     /// # Errors
     ///
-    /// Returns the error of `shown_earlier`.
+    /// Returns the error of `shown_earlier`, or [`SearchError::Interrupted`].
     pub fn push(
         &mut self,
         doc: &DocView<'_>,
         shown_earlier: impl FnOnce(&str) -> Result<bool, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
+        self.plan.interrupt.check()?;
         if self.plan.check(doc, &mut self.scratch).is_none() {
             return Ok(ControlFlow::Continue(()));
         }

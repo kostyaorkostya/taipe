@@ -11,7 +11,7 @@ use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Timestamp, Watch};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Change, RegistryWrite};
-use taipe_core::search::{Query, Search};
+use taipe_core::search::{Interrupt, Query, Search};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
@@ -372,10 +372,13 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
 
     let index = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
     let page = index
-        .search(&Query {
-            terms: vec!["needle".to_owned()],
-            ..Query::default()
-        })
+        .search(
+            &Query {
+                terms: vec!["needle".to_owned()],
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
         .unwrap();
     assert_eq!(page.hits.len(), 1);
 }
