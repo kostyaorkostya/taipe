@@ -97,7 +97,13 @@ impl Indexes for SqliteIndexes {
         Ok(opened.data_version.replace(version) != Some(version))
     }
 
+    /// Lists no index while there is no `logs/` tree, so that a data
+    /// directory without its logs, as when misconfigured, has every index
+    /// kept rather than removed.
     fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        if !layout::logs(&self.data).is_dir() {
+            return Ok(Vec::new());
+        }
         layout::index_topics(&self.data)
     }
 
@@ -189,8 +195,34 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_log_is_listed_without_stopping_the_listing() {
+        let data = TempDir::new().unwrap();
+        SqliteLogs::new(data.path()).create(OTHER).unwrap();
+        fs::create_dir_all(log_path(data.path(), TOPIC)).unwrap();
+
+        let mut topics = SqliteIndexes::new(data.path());
+        assert_eq!(topics.topics().unwrap(), [TOPIC, OTHER]);
+        assert!(topics.open(TOPIC).is_err());
+        assert!(topics.open(OTHER).is_ok());
+    }
+
+    #[test]
+    fn without_a_logs_tree_no_index_is_listed_for_removal() {
+        let data = TempDir::new().unwrap();
+        SqliteLogs::new(data.path()).create(TOPIC).unwrap();
+        SqliteIndexes::new(data.path()).open(TOPIC).unwrap();
+        fs::remove_dir_all(data.path().join("logs")).unwrap();
+
+        let mut topics = SqliteIndexes::new(data.path());
+        assert_eq!(topics.topics().unwrap(), []);
+        assert_eq!(topics.indexed().unwrap(), []);
+        assert!(index_path(data.path(), TOPIC).is_file());
+    }
+
+    #[test]
     fn what_a_removal_cut_short_left_is_listed_and_removed() {
         let data = TempDir::new().unwrap();
+        fs::create_dir_all(data.path().join("logs")).unwrap();
         let staged = data
             .path()
             .join("indexes")

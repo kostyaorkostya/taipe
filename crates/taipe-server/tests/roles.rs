@@ -381,6 +381,24 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
 }
 
 #[test]
+fn ingest_refuses_a_sync_interval_of_zero() {
+    let data = TempDir::new().unwrap();
+    let config = IngestConfig {
+        data: data.path().to_owned(),
+        checkpoints: Checkpoints::default(),
+        ingest: taipe_roles::ingest::Config {
+            sync: Duration::ZERO,
+            ..ingest_config()
+        },
+    };
+    let (_ours, mut theirs) = net::UnixStream::pair().unwrap();
+    assert!(matches!(
+        ingest(config, &mut theirs, BUILD, MAX_FRAME),
+        Err(taipe_server::RunError::ZeroSync)
+    ));
+}
+
+#[test]
 fn configs_keep_storage_apart_from_each_role() {
     let ingest: IngestConfig = toml::from_str(
         r#"

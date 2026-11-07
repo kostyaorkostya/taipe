@@ -101,19 +101,11 @@ pub fn run(
         },
     );
     let mut scheduler = Scheduler::new(indexer);
-    let report = |round: Round| {
-        for (topic, error) in round.failed {
-            match topic {
-                Some(topic) => eprintln!("indexing {topic:?} failed: {error}"),
-                None => eprintln!("indexing failed: {error}"),
-            }
-        }
-    };
     while !stop() {
-        report(scheduler.discover(topics));
+        scheduler.discover(topics).report();
         let round = scheduler.round(topics, watchdog);
         let idle = !round.worked;
-        report(round);
+        round.report();
         if idle {
             watchdog.beat(None);
             thread::sleep(config.poll);
@@ -144,6 +136,20 @@ pub struct Round {
     pub failed: Vec<(Option<TopicId>, IndexError)>,
     /// The topics whose index was removed because their log is gone.
     pub removed: Vec<TopicId>,
+}
+
+impl Round {
+    fn report(&self) {
+        for topic in &self.removed {
+            eprintln!("removed the index of {topic:?}, whose log is gone");
+        }
+        for (topic, error) in &self.failed {
+            match topic {
+                Some(topic) => eprintln!("indexing {topic:?} failed: {error}"),
+                None => eprintln!("indexing failed: {error}"),
+            }
+        }
+    }
 }
 
 impl Scheduler {

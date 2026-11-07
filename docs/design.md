@@ -1018,7 +1018,10 @@ ingest server's redaction rules did not recognise when it arrived.
   work it beats `None` and waits a poll interval, 250 ms by default. Each
   time it lists `logs/` it stops indexing topics whose log is gone and
   removes their indexes, and what an index removal cut short left, since
-  an index can always be rebuilt.
+  an index can always be rebuilt. Without a `logs/` tree it removes none,
+  so a misconfigured data directory costs no rebuild. A topic directory
+  whose database is broken is still listed, and fails alone when opened,
+  rather than stopping the listing or passing for a topic without one.
 - It reaches the logs and indexes through `Indexes`, as the workers reach
   theirs through `Logs` and `Readers`, so the loop runs against in-memory
   logs and indexes in tests.

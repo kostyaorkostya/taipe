@@ -210,8 +210,10 @@ fn staged_under(tree: &Path) -> Result<Vec<TopicId>, StorageError> {
     Ok(topics)
 }
 
-/// Returns every topic named by a directory under `tree` that holds its
-/// database at `path`, in order.
+/// Returns every topic named by a directory under `tree` that holds
+/// something at `path`, in order. What is there is not checked: a topic
+/// whose database is broken is listed, so that it fails alone when opened
+/// rather than stopping the listing or passing for a topic without one.
 fn topics_under(
     tree: &Path,
     path: impl Fn(TopicId) -> PathBuf,
@@ -225,13 +227,19 @@ fn topics_under(
     for dir in dirs {
         let dir = dir.map_err(StorageError::new)?;
         if let Some(topic) = topic_of(&dir.file_name())
-            && is_file(&path(topic))?
+            && exists(&path(topic))
         {
             topics.push(topic);
         }
     }
     topics.sort_unstable();
     Ok(topics)
+}
+
+/// Returns whether anything is at `path`, counting what cannot be checked
+/// as there.
+fn exists(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
 /// Returns the topic a directory under `logs/` or `indexes/` is named for.

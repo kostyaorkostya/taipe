@@ -82,6 +82,8 @@ pub enum RunError {
     Checkpointer(io::Error),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
+    #[error("ingest.sync must be longer than zero, as a read timeout is")]
+    ZeroSync,
 }
 
 fn report_checkpoint(path: &Path, error: &StorageError) {
@@ -94,14 +96,17 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 ///
 /// # Errors
 ///
-/// Returns [`RunError`] if a redaction rule is refused, the checkpointer
-/// does not start, or the channel fails.
+/// Returns [`RunError`] if `config.ingest.sync` is zero, a redaction rule is
+/// refused, the checkpointer does not start, or the channel fails.
 pub fn ingest(
     config: IngestConfig,
     stream: &mut UnixStream,
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), RunError> {
+    if config.ingest.sync.is_zero() {
+        return Err(RunError::ZeroSync);
+    }
     stream
         .set_read_timeout(Some(config.ingest.sync))
         .map_err(taipe_ipc::Error::from)?;

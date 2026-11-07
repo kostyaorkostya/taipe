@@ -193,6 +193,12 @@ impl Topics<'_> {
 
 impl Synced {
     fn report(&self) {
+        for topic in &self.created {
+            eprintln!("created the log of {topic:?}");
+        }
+        for topic in &self.removed {
+            eprintln!("removed the log of deleted topic {topic:?}");
+        }
         for topic in &self.orphans {
             eprintln!("the log of {topic:?} belongs to no topic in the registry");
         }
