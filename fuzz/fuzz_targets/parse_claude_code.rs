@@ -8,7 +8,7 @@ use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 fn check(parsers: &Parsers, kept: Kept, input: usize) {
     let entry = Entry {
         lsn: Lsn(1),
-        stream: StreamId::new(IdentityId(1), "s.jsonl"),
+        stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
         harness: taipe_parsers::CLAUDE_CODE.into(),
         generation: 0,
         seq: 0,

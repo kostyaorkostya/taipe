@@ -43,7 +43,7 @@ impl Leaf<'_> {
         let path = self.stream.path.as_os_str().as_bytes();
         let harness = self.harness.0.as_bytes();
         let mut hasher = blake3::Hasher::new_derive_key(CONTEXT);
-        hasher.update(&self.stream.identity.0.to_le_bytes());
+        hasher.update(&self.stream.identity.0);
         hasher.update(&(path.len() as u64).to_le_bytes());
         hasher.update(path);
         hasher.update(&(harness.len() as u64).to_le_bytes());
@@ -83,16 +83,21 @@ mod tests {
 
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/design.md, not with this code.
-    const STUB_LEAF: &str = "6d7d0d2901976d117285f5eafd07ee8211d43d84616928fc8a2adeae21554f15";
-    const NEXT_LEAF: &str = "9b42348ce4731e523baa7ddabd817ccc3eb0b880b330cfafc8e0980284aa33b4";
+    const STUB_LEAF: &str = "e04ba73291b478c4ee5dd5d7fe96f68be254c2fa456b7a9e919d82b20ca3fb80";
+    const NEXT_LEAF: &str = "2949b9ae90d26690ecaf8fc84548a0073ded6625e4bb53098fe87b400d4ea07c";
     const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";
-    const CHAIN_1: &str = "f3256eae6503e4fecff7423d89472543780bff7729f381e010530ddc5ddbdbad";
-    const CHAIN_2: &str = "e434a5a2ededae7b514797d64903e3c1ae82bc38b11b6014fb05a08c05a34e10";
+    const CHAIN_1: &str = "ce06b7c0c04a88508d842836555000edb9839c0727c2261aad57aba1ed823765";
+    const CHAIN_2: &str = "31d133cc52c0ec37afc2691b42356b56097ded0da334e9bc4ffd6d22827ab02e";
     const GENERATION: &str = "a778de18eeb32aa405586a115f5372d0d683df1e71845120767bdcc97de8d7d7";
 
     #[test]
     fn leaf_and_chain_match_known_answers() {
-        let stream = StreamId::new(IdentityId(7), "/home/a/s.jsonl");
+        let stream = StreamId::new(
+            IdentityId([
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]),
+            "/home/a/s.jsonl",
+        );
         let harness = Harness::from("claude-code");
         let line: &[u8] = b"{\"type\":\"user\",\"text\":\"too long\"}\n";
         let next: &[u8] = b"next\n";

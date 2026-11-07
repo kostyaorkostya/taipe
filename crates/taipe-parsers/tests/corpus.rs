@@ -71,7 +71,7 @@ fn every_line_parses_within_limits() {
             lines += 1;
             let entry = Entry {
                 lsn: Lsn(lines),
-                stream: StreamId::new(IdentityId(1), file),
+                stream: StreamId::new(IdentityId([1; 16]), file),
                 harness: taipe_parsers::CLAUDE_CODE.into(),
                 generation: 0,
                 seq: 0,

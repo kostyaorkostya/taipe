@@ -175,7 +175,7 @@ CREATE TABLE harnesses (
 
 CREATE TABLE streams (
     id INTEGER PRIMARY KEY,
-    identity INTEGER NOT NULL,
+    identity BLOB NOT NULL CHECK (length(identity) = 16),
     path BLOB NOT NULL,
     UNIQUE (identity, path)
 ) STRICT;

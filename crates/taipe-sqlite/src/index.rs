@@ -539,7 +539,7 @@ impl<'k> From<&'k KeyRef<'k>> for StoredKey<'k> {
             },
             KeyRef::Line { stream, digest } => {
                 let mut bytes = Vec::new();
-                bytes.extend_from_slice(&stream.identity.0.to_le_bytes());
+                bytes.extend_from_slice(&stream.identity.0);
                 bytes.extend_from_slice(digest.as_bytes());
                 bytes.extend_from_slice(path_bytes(stream));
                 Self {
@@ -565,12 +565,12 @@ impl TryFrom<StoredKey<'_>> for DocKey {
                 .map(DocKey::Record),
             1 => key
                 .bytes
-                .split_first_chunk::<8>()
+                .split_first_chunk::<16>()
                 .and_then(|(identity, rest)| {
                     let (digest, path) = rest.split_first_chunk::<32>()?;
                     Some(DocKey::Line {
                         stream: StreamId::new(
-                            IdentityId(u64::from_le_bytes(*identity)),
+                            IdentityId(*identity),
                             OsString::from_vec(path.to_vec()),
                         ),
                         digest: Digest::from_bytes(*digest),

@@ -52,7 +52,7 @@ fn entries(dirs: &str) -> Vec<Entry> {
             };
             entries.push(Entry {
                 lsn: Lsn(entries.len() as u64 + 1),
-                stream: StreamId::new(IdentityId(1), file),
+                stream: StreamId::new(IdentityId([1; 16]), file),
                 harness: taipe_parsers::CLAUDE_CODE.into(),
                 generation: 0,
                 seq: 0,

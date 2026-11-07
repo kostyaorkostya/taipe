@@ -31,7 +31,7 @@ fn memory(topics: &[TopicId]) -> MemoryLogs {
 }
 
 fn stream(path: &str) -> StreamId {
-    StreamId::new(IdentityId(1), path)
+    StreamId::new(IdentityId([1; 16]), path)
 }
 
 fn after(head: log::Head, text: &[&str]) -> log::Append {
@@ -297,7 +297,7 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
     let driver = compio::runtime::spawn(driver);
 
     let path = OsString::from_vec(b"session-\xff.jsonl".to_vec());
-    let stream = StreamId::new(IdentityId(1), path);
+    let stream = StreamId::new(IdentityId([1; 16]), path);
     let unknown = client.call(head(OTHER, &stream));
     let appended = client.call(append(
         TOPIC,

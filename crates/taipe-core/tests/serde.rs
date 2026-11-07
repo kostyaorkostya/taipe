@@ -54,7 +54,7 @@ fn head() -> impl Strategy<Value = Head> {
 
 proptest! {
     #[test]
-    fn streams_keep_paths_that_are_not_utf8(identity: u64, path in vec(any::<u8>(), 0..64)) {
+    fn streams_keep_paths_that_are_not_utf8(identity: [u8; 16], path in vec(any::<u8>(), 0..64)) {
         let stream = StreamId::new(IdentityId(identity), OsString::from_vec(path));
         prop_assert_eq!(round_trip(&stream), stream);
     }
@@ -182,7 +182,7 @@ fn entries_survive_a_round_trip() {
     ] {
         let entry = Entry {
             lsn: Lsn(1),
-            stream: StreamId::new(IdentityId(2), OsString::from_vec(b"a-\xff".to_vec())),
+            stream: StreamId::new(IdentityId([2; 16]), OsString::from_vec(b"a-\xff".to_vec())),
             harness: Harness::from("claude-code"),
             generation: 3,
             seq: 4,

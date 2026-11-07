@@ -13,7 +13,7 @@ use taipe_core::log::{
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog};
 
-const STREAMS: [(u64, &str); 3] = [(1, "a"), (1, "b"), (2, "a")];
+const STREAMS: [(u8, &str); 3] = [(1, "a"), (1, "b"), (2, "a")];
 const HARNESSES: [&str; 2] = ["one", "two"];
 
 #[derive(Clone, Debug)]
@@ -89,7 +89,7 @@ fn log_op() -> impl Strategy<Value = LogOp> {
 
 fn stream(index: usize) -> StreamId {
     let (identity, path) = STREAMS[index];
-    StreamId::new(IdentityId(identity), path)
+    StreamId::new(IdentityId([identity; 16]), path)
 }
 
 fn whole(lines: &[Vec<u8>]) -> Vec<Line> {

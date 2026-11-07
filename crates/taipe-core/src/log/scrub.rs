@@ -235,7 +235,7 @@ mod tests {
     use crate::log::{Harness, IdentityId, Lsn, TopicId};
 
     fn stream() -> StreamId {
-        StreamId::new(IdentityId(1), "a")
+        StreamId::new(IdentityId([1; 16]), "a")
     }
 
     fn entries(lines: &[&str]) -> (Vec<Entry>, Head) {

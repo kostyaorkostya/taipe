@@ -139,9 +139,12 @@ impl ReadLimit {
     }
 }
 
+/// Identifies an identity for good: random, made when it is issued, so that
+/// a control database restored from an older backup never hands it out
+/// again.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct IdentityId(pub u64);
+pub struct IdentityId(pub [u8; 16]);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

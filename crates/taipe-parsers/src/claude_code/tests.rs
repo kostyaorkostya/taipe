@@ -9,7 +9,7 @@ use super::{ClaudeCode, MAX_DOCS};
 fn entry(kept: Kept) -> Entry {
     Entry {
         lsn: Lsn(7),
-        stream: StreamId::new(IdentityId(1), "s.jsonl"),
+        stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
         harness: "claude-code".into(),
         generation: 0,
         seq: 0,

@@ -78,7 +78,7 @@ fn streams(corpus: &Corpus) -> Vec<(StreamId, Vec<Append>)> {
                     append
                 })
                 .collect();
-            (StreamId::new(IdentityId(1), path), appends)
+            (StreamId::new(IdentityId([1; 16]), path), appends)
         })
         .collect()
 }
@@ -128,7 +128,7 @@ fn allocations_per_line() {
     }
     for (name, redact) in redacts {
         let mut log = SqliteLog::create_in_memory(TopicId([1; 16])).unwrap();
-        let warm_stream = StreamId::new(IdentityId(2), "warm");
+        let warm_stream = StreamId::new(IdentityId([2; 16]), "warm");
         black_box(log.append(&warm_stream, warm.clone(), redact).unwrap());
         let cloned: Vec<(StreamId, Append)> = streams
             .iter()

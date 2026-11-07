@@ -109,7 +109,7 @@ impl Corpus {
             for line in lines {
                 entries.push(Entry {
                     lsn: Lsn(entries.len() as u64 + 1),
-                    stream: StreamId::new(IdentityId(1), path),
+                    stream: StreamId::new(IdentityId([1; 16]), path),
                     harness: taipe_parsers::CLAUDE_CODE.into(),
                     generation: 0,
                     seq: 0,

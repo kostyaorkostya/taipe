@@ -265,7 +265,7 @@ pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
 
 pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
     reset(index);
-    let stream = StreamId::new(IdentityId(u64::MAX), "/home/ü/s.jsonl");
+    let stream = StreamId::new(IdentityId([u8::MAX; 16]), "/home/ü/s.jsonl");
     let full = Doc {
         id: id(1, 0),
         key: DocKey::Line {
@@ -323,7 +323,7 @@ pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
     reset(index);
     let line = |lsn, path: &str, text: &str| Doc {
         key: DocKey::Line {
-            stream: StreamId::new(IdentityId(1), path),
+            stream: StreamId::new(IdentityId([1; 16]), path),
             digest: Digest::of(b"same line"),
         },
         ..doc(lsn, 0, "", text)

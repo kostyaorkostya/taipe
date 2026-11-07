@@ -133,10 +133,11 @@ impl<L: LogWrite + LogRead + Scrub> Log for L {}
 const A: &[&str] = &["one\n", "two\n", "three\n"];
 const B: &[&str] = &["four\n", "five\n"];
 
-/// Returns the stream of `path` under `IdentityId(identity)`.
+/// Returns the stream of `path` under the identity whose id repeats the
+/// byte `identity`.
 #[must_use]
-pub fn stream(identity: u64, path: &str) -> StreamId {
-    StreamId::new(IdentityId(identity), path)
+pub fn stream(identity: u8, path: &str) -> StreamId {
+    StreamId::new(IdentityId([identity; 16]), path)
 }
 
 fn harness(name: &str) -> Harness {
