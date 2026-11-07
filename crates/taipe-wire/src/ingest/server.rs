@@ -105,7 +105,11 @@ impl IngestServer {
 
     /// Takes what is to be sent to the collector.
     pub fn drain_output(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.out);
+        if out.is_empty() {
+            std::mem::swap(out, &mut self.out);
+        } else {
+            out.append(&mut self.out);
+        }
     }
 
     /// Returns whether bytes pushed now would be read: false at the cap on

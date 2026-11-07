@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
-use bytes::Bytes;
+use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 use taipe_core::log::{self, Appended, Corrupt, Line};
 use taipe_proto::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
@@ -13,7 +13,7 @@ use super::{
     check_shapes, digest, digest_bytes, end_from_wire, end_to_wire, failure_from_wire,
     head_from_wire, path_bytes,
 };
-use crate::message::{self, MessageReader, write_message};
+use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
 /// The collector's end of one ingest connection.
 pub struct IngestClient {
@@ -86,7 +86,11 @@ impl IngestClient {
 
     /// Takes what is to be sent to the server.
     pub fn drain_output(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.out);
+        if out.is_empty() {
+            std::mem::swap(out, &mut self.out);
+        } else {
+            out.append(&mut self.out);
+        }
     }
 
     #[must_use]
@@ -277,31 +281,30 @@ impl IngestClient {
         write_message(&mut self.out, &message)
     }
 
+    /// Writes the lines' bytes as `AppendData` messages of up to [`MAX_DATA`]
+    /// bytes each, copying them straight into the output.
     fn send_data(&mut self, lines: &[Line]) {
-        let mut piece = Vec::with_capacity(MAX_DATA);
-        let slices = lines.iter().flat_map(|line| match line {
-            Line::Whole(bytes) => [bytes.as_ref(), &[]],
-            Line::Stub { prefix, suffix, .. } => [prefix.as_ref(), suffix.as_ref()],
-        });
-        for mut slice in slices {
+        let slices = || {
+            lines.iter().flat_map(|line| match line {
+                Line::Whole(bytes) => [bytes.as_ref(), &[]],
+                Line::Stub { prefix, suffix, .. } => [prefix.as_ref(), suffix.as_ref()],
+            })
+        };
+        let mut left: usize = slices().map(<[u8]>::len).sum();
+        let mut in_message = 0;
+        for mut slice in slices() {
             while !slice.is_empty() {
-                let (now, later) = slice.split_at(slice.len().min(MAX_DATA - piece.len()));
-                piece.extend_from_slice(now);
-                slice = later;
-                if piece.len() == MAX_DATA {
-                    self.send_piece(&mut piece);
+                if in_message == 0 {
+                    in_message = left.min(MAX_DATA);
+                    write_data_prefix(&mut self.out, in_message);
                 }
+                let (now, later) = slice.split_at(slice.len().min(in_message));
+                self.out.extend_from_slice(now);
+                slice = later;
+                in_message -= now.len();
+                left -= now.len();
             }
         }
-        if !piece.is_empty() {
-            self.send_piece(&mut piece);
-        }
-    }
-
-    fn send_piece(&mut self, piece: &mut Vec<u8>) {
-        let data = Bytes::copy_from_slice(piece);
-        piece.clear();
-        self.send(ingest_client_message::Body::Data(v1::AppendData { data }));
     }
 
     fn send(&mut self, body: ingest_client_message::Body) {
@@ -326,4 +329,51 @@ fn append_outcome(
             computed: digest(&corrupt.computed)?,
         })),
     })
+}
+
+/// Field of `AppendData` in `IngestClientMessage`, and of the bytes in
+/// `AppendData`, as `ingest.proto` numbers them.
+const DATA_FIELD: u32 = 2;
+const DATA_BYTES_FIELD: u32 = 1;
+
+/// Writes what precedes `len` bytes of data in an `IngestClientMessage`
+/// holding one `AppendData`: the message's length prefix and the two fields'
+/// keys and lengths.
+fn write_data_prefix(out: &mut Vec<u8>, len: usize) {
+    let inner = key_len(DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
+    let outer = key_len(DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
+    debug_assert!(outer <= MAX_MESSAGE);
+    encode_varint(outer as u64, out);
+    encode_key(DATA_FIELD, WireType::LengthDelimited, out);
+    encode_varint(inner as u64, out);
+    encode_key(DATA_BYTES_FIELD, WireType::LengthDelimited, out);
+    encode_varint(len as u64, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn data_framing_matches_prosts_encoding() {
+        for len in [1, 127, 128, 16_383, 16_384, MAX_DATA] {
+            let data = vec![7; len];
+            let mut expected = Vec::new();
+            write_message(
+                &mut expected,
+                &IngestClientMessage {
+                    body: Some(ingest_client_message::Body::Data(v1::AppendData {
+                        data: Bytes::from(data.clone()),
+                    })),
+                },
+            )
+            .unwrap();
+            let mut written = Vec::new();
+            write_data_prefix(&mut written, len);
+            written.extend_from_slice(&data);
+            assert_eq!(written, expected, "{len} bytes");
+        }
+    }
 }
