@@ -1202,11 +1202,11 @@ which Supervision handles.
 
 ## Storage
 
-- SQLite: one control database at `control/control.db` (topics, identities,
-  and an audit log of admin changes), and per topic a log database and an
-  index database. The topic boundary is a file boundary: each topic has its
-  own writer locks, is backed up, exported or deleted on its own, and no
-  query can reach another topic's data. The log and the index are separate
+- SQLite: one control database at `control/registry/control.db` (topics,
+  identities, and an audit log of admin changes), and per topic a log
+  database and an index database. The topic boundary is a file boundary:
+  each topic has its own writer locks, is backed up, exported or deleted
+  on its own, and no query can reach another topic's data. The log and the index are separate
   files so that indexing never holds the log's writer lock; Indexing
   describes how they are brought back in line after a power loss.
 - The log, immutable and the source of truth: the topic's id, streams
@@ -1235,7 +1235,9 @@ which Supervision handles.
   them.
 - A database is made in a staging directory beside its own, in WAL mode
   with its `-wal` and `-shm`, and the directory is then renamed into place,
-  so that a reader never finds it half made.
+  so that a reader never finds it half made. The control database sits one
+  level down in `control/` so that its staging directory is inside the
+  tree its writer may change.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, one per entry, docs (one
   per content block, with its key, kind, tool, call, session, agent,

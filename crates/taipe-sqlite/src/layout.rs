@@ -13,6 +13,7 @@ use crate::SqliteIndex;
 
 pub(crate) const LOG_FILE: &str = "log.db";
 pub(crate) const INDEX_FILE: &str = "index.db";
+pub(crate) const CONTROL_FILE: &str = "control.db";
 
 /// Returns the tree holding every topic's log.
 pub(crate) fn logs(data: &Path) -> PathBuf {
@@ -22,6 +23,12 @@ pub(crate) fn logs(data: &Path) -> PathBuf {
 /// Returns the tree holding every topic's index.
 pub(crate) fn indexes(data: &Path) -> PathBuf {
     data.join("indexes")
+}
+
+/// Returns where the control database lives under `data`, in a directory
+/// of its own under `control/` so that it can be made in place there.
+pub fn control_path(data: &Path) -> PathBuf {
+    data.join("control").join("registry").join(CONTROL_FILE)
 }
 
 /// Returns where the log of `topic` lives under `data`.

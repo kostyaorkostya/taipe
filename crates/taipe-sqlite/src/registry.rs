@@ -1,0 +1,506 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::types::FromSqlError;
+use rusqlite::{Connection, Row, TransactionBehavior, named_params};
+use taipe_core::index::Timestamp;
+use taipe_core::log::{IdentityId, StorageError, TopicId};
+use taipe_core::registry::{
+    Audited, Capabilities, Change, ChangeError, Identity, PublicKey, Registry, RegistryRead,
+    RegistryWrite, Topic,
+};
+
+use crate::error::{Error, Result};
+use crate::layout::{self, create_in_place};
+use crate::schema::Schema;
+use crate::sql::bound;
+use crate::wal::retry_recovery;
+
+const SCHEMA: Schema = Schema::new(
+    "control",
+    *b"tpct",
+    1,
+    "
+CREATE TABLE topics (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    name TEXT NOT NULL,
+    deleted INTEGER NOT NULL CHECK (deleted IN (0, 1))
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX live_topic_names ON topics (name) WHERE deleted = 0;
+
+CREATE TABLE identities (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    name TEXT NOT NULL,
+    public_key BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
+    can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
+    can_write INTEGER NOT NULL CHECK (can_write IN (0, 1)),
+    can_admin INTEGER NOT NULL CHECK (can_admin IN (0, 1)),
+    topic BLOB REFERENCES topics (id),
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1))
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX live_identity_names ON identities (name) WHERE revoked = 0;
+
+CREATE TABLE audit (
+    seq INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 5),
+    topic BLOB,
+    identity BLOB,
+    name TEXT,
+    public_key BLOB,
+    can_read INTEGER,
+    can_write INTEGER,
+    can_admin INTEGER
+) STRICT;
+",
+);
+
+/// [`RegistryWrite`] over the control database, the one connection that
+/// writes it.
+pub struct SqliteRegistry {
+    conn: Connection,
+}
+
+impl SqliteRegistry {
+    /// Opens the control database at `path`, creating it in place if there
+    /// is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database cannot be created or
+    /// opened, or has a schema other than the current one.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        if !layout::is_file(path)? {
+            create_in_place(path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
+        }
+        let conn = SCHEMA.open_existing(path)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(Error::from)?;
+        Ok(Self { conn })
+    }
+
+    fn audit_rows(&self, after: u64, limit: usize) -> Result<Vec<Audited>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at, kind, topic, identity, name, public_key, can_read, can_write,
+                    can_admin
+             FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
+        )?;
+        let audit = stmt
+            .query_map(
+                named_params! { ":after": bound(after), ":limit": bound(limit) },
+                audited,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(audit)
+    }
+}
+
+impl RegistryWrite for SqliteRegistry {
+    fn registry(&self) -> Result<Registry, StorageError> {
+        let tx = self.conn.unchecked_transaction().map_err(Error::from)?;
+        Ok(load(&tx)?)
+    }
+
+    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::from)?;
+        load(&tx)?.check(&change)?;
+        write(&tx, &change)?;
+        record(&tx, &change, at)?;
+        tx.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
+        Ok(self.audit_rows(after, limit)?)
+    }
+}
+
+/// [`RegistryRead`] over a read-only connection to the control database,
+/// opened once the database exists: until then the registry reads as
+/// empty.
+pub struct SqliteRegistryReader {
+    path: PathBuf,
+    conn: Option<Connection>,
+    seen: Option<u64>,
+    seen_missing: bool,
+}
+
+impl SqliteRegistryReader {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            conn: None,
+            seen: None,
+            seen_missing: false,
+        }
+    }
+
+    fn connection(&mut self) -> Result<Option<&Connection>, StorageError> {
+        if self.conn.is_none() && layout::is_file(&self.path)? {
+            self.conn = Some(retry_recovery(|| -> Result<_, StorageError> {
+                Ok(SCHEMA.open_read_only(&self.path)?)
+            })?);
+            self.seen = None;
+        }
+        Ok(self.conn.as_ref())
+    }
+}
+
+impl RegistryRead for SqliteRegistryReader {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
+        if self.connection()?.is_none() {
+            let first = !self.seen_missing;
+            self.seen_missing = true;
+            return Ok(first.then(Registry::default));
+        }
+        let (seen, Some(conn)) = (self.seen, &self.conn) else {
+            return Ok(None);
+        };
+        let (version, registry) = retry_recovery(|| -> Result<_, StorageError> {
+            let version: u64 = conn
+                .pragma_query_value(None, "data_version", |row| row.get(0))
+                .map_err(Error::from)?;
+            if seen == Some(version) {
+                return Ok((version, None));
+            }
+            let tx = conn.unchecked_transaction().map_err(Error::from)?;
+            Ok((version, Some(load(&tx)?)))
+        })?;
+        self.seen = Some(version);
+        Ok(registry)
+    }
+}
+
+fn load(conn: &Connection) -> Result<Registry> {
+    let topics = conn
+        .prepare_cached("SELECT id, name, deleted FROM topics")?
+        .query_map([], |row| {
+            Ok(Topic {
+                id: TopicId(row.get("id")?),
+                name: row.get("name")?,
+                deleted: row.get("deleted")?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let identities = conn
+        .prepare_cached(
+            "SELECT id, name, public_key, can_read, can_write, can_admin, topic, revoked
+             FROM identities",
+        )?
+        .query_map([], |row| {
+            Ok(Identity {
+                id: IdentityId(row.get("id")?),
+                name: row.get("name")?,
+                key: PublicKey(row.get("public_key")?),
+                capabilities: capabilities(row)?,
+                topic: row.get::<_, Option<_>>("topic")?.map(TopicId),
+                revoked: row.get("revoked")?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Registry::new(topics, identities))
+}
+
+fn capabilities(row: &Row<'_>) -> rusqlite::Result<Capabilities> {
+    Ok(Capabilities {
+        read: row.get("can_read")?,
+        write: row.get("can_write")?,
+        admin: row.get("can_admin")?,
+    })
+}
+
+/// Stores `change`, which the registry has admitted.
+fn write(conn: &Connection, change: &Change) -> Result<()> {
+    match change {
+        Change::CreateTopic { id, name } => {
+            conn.prepare_cached("INSERT INTO topics (id, name, deleted) VALUES (:id, :name, 0)")?
+                .execute(named_params! { ":id": id.0, ":name": name })?;
+        }
+        Change::RenameTopic { id, name } => {
+            conn.prepare_cached("UPDATE topics SET name = :name WHERE id = :id")?
+                .execute(named_params! { ":id": id.0, ":name": name })?;
+        }
+        Change::DeleteTopic { id } => {
+            conn.prepare_cached("UPDATE topics SET deleted = 1 WHERE id = :id")?
+                .execute(named_params! { ":id": id.0 })?;
+            conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
+                .execute(named_params! { ":id": id.0 })?;
+        }
+        Change::AddIdentity {
+            id,
+            name,
+            key,
+            capabilities,
+            topic,
+        } => {
+            conn.prepare_cached(
+                "INSERT INTO identities
+                     (id, name, public_key, can_read, can_write, can_admin, topic, revoked)
+                 VALUES (:id, :name, :key, :read, :write, :admin, :topic, 0)",
+            )?
+            .execute(named_params! {
+                ":id": id.0,
+                ":name": name,
+                ":key": key.0,
+                ":read": capabilities.read,
+                ":write": capabilities.write,
+                ":admin": capabilities.admin,
+                ":topic": topic.map(|topic| topic.0),
+            })?;
+        }
+        Change::SetCapabilities { id, capabilities } => {
+            conn.prepare_cached(
+                "UPDATE identities SET can_read = :read, can_write = :write, can_admin = :admin
+                 WHERE id = :id",
+            )?
+            .execute(named_params! {
+                ":id": id.0,
+                ":read": capabilities.read,
+                ":write": capabilities.write,
+                ":admin": capabilities.admin,
+            })?;
+        }
+        Change::RevokeIdentity { id } => {
+            conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE id = :id")?
+                .execute(named_params! { ":id": id.0 })?;
+        }
+    }
+    Ok(())
+}
+
+/// The audit columns that hold a change, those it does not use left null.
+#[derive(Default)]
+struct AuditRow {
+    kind: i64,
+    topic: Option<[u8; 16]>,
+    identity: Option<[u8; 16]>,
+    name: Option<String>,
+    key: Option<[u8; 32]>,
+    capabilities: Option<Capabilities>,
+}
+
+impl From<&Change> for AuditRow {
+    fn from(change: &Change) -> Self {
+        match change {
+            Change::CreateTopic { id, name } => Self {
+                kind: 0,
+                topic: Some(id.0),
+                name: Some(name.clone()),
+                ..Self::default()
+            },
+            Change::RenameTopic { id, name } => Self {
+                kind: 1,
+                topic: Some(id.0),
+                name: Some(name.clone()),
+                ..Self::default()
+            },
+            Change::DeleteTopic { id } => Self {
+                kind: 2,
+                topic: Some(id.0),
+                ..Self::default()
+            },
+            Change::AddIdentity {
+                id,
+                name,
+                key,
+                capabilities,
+                topic,
+            } => Self {
+                kind: 3,
+                topic: topic.map(|topic| topic.0),
+                identity: Some(id.0),
+                name: Some(name.clone()),
+                key: Some(key.0),
+                capabilities: Some(*capabilities),
+            },
+            Change::SetCapabilities { id, capabilities } => Self {
+                kind: 4,
+                identity: Some(id.0),
+                capabilities: Some(*capabilities),
+                ..Self::default()
+            },
+            Change::RevokeIdentity { id } => Self {
+                kind: 5,
+                identity: Some(id.0),
+                ..Self::default()
+            },
+        }
+    }
+}
+
+impl AuditRow {
+    fn into_change(self) -> Option<Change> {
+        let topic = self.topic.map(TopicId);
+        let identity = self.identity.map(IdentityId);
+        Some(match self.kind {
+            0 => Change::CreateTopic {
+                id: topic?,
+                name: self.name?,
+            },
+            1 => Change::RenameTopic {
+                id: topic?,
+                name: self.name?,
+            },
+            2 => Change::DeleteTopic { id: topic? },
+            3 => Change::AddIdentity {
+                id: identity?,
+                name: self.name?,
+                key: PublicKey(self.key?),
+                capabilities: self.capabilities?,
+                topic,
+            },
+            4 => Change::SetCapabilities {
+                id: identity?,
+                capabilities: self.capabilities?,
+            },
+            5 => Change::RevokeIdentity { id: identity? },
+            _ => return None,
+        })
+    }
+}
+
+fn record(conn: &Connection, change: &Change, at: Timestamp) -> Result<()> {
+    let row = AuditRow::from(change);
+    conn.prepare_cached(
+        "INSERT INTO audit
+             (at, kind, topic, identity, name, public_key, can_read, can_write, can_admin)
+         VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :write, :admin)",
+    )?
+    .execute(named_params! {
+        ":at": at.0,
+        ":kind": row.kind,
+        ":topic": row.topic,
+        ":identity": row.identity,
+        ":name": row.name,
+        ":key": row.key,
+        ":read": row.capabilities.map(|capabilities| capabilities.read),
+        ":write": row.capabilities.map(|capabilities| capabilities.write),
+        ":admin": row.capabilities.map(|capabilities| capabilities.admin),
+    })?;
+    Ok(())
+}
+
+fn audited(row: &Row<'_>) -> rusqlite::Result<Audited> {
+    let capabilities = row
+        .get::<_, Option<bool>>("can_read")?
+        .map(|_| capabilities(row))
+        .transpose()?;
+    let change = AuditRow {
+        kind: row.get("kind")?,
+        topic: row.get("topic")?,
+        identity: row.get("identity")?,
+        name: row.get("name")?,
+        key: row.get("public_key")?,
+        capabilities,
+    }
+    .into_change()
+    .ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Integer,
+            Box::new(FromSqlError::Other("bad audit row".into())),
+        )
+    })?;
+    Ok(Audited {
+        seq: row.get("seq")?,
+        at: Timestamp(row.get("at")?),
+        change,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use taipe_core::registry::conformance::{Registries, create_topic};
+    use taipe_core::registry::{Registry, RegistryRead, RegistryWrite};
+    use tempfile::TempDir;
+
+    use super::{SqliteRegistry, SqliteRegistryReader};
+    use crate::layout::control_path;
+
+    struct WriterAndReader {
+        writer: SqliteRegistry,
+        reader: SqliteRegistryReader,
+        _dir: TempDir,
+    }
+
+    impl Registries for WriterAndReader {
+        fn writer(&mut self) -> &mut dyn RegistryWrite {
+            &mut self.writer
+        }
+
+        fn reader(&mut self) -> &mut dyn RegistryRead {
+            &mut self.reader
+        }
+    }
+
+    fn writer_and_reader() -> WriterAndReader {
+        let dir = tempfile::tempdir().unwrap();
+        let path = control_path(dir.path());
+        WriterAndReader {
+            writer: SqliteRegistry::open(&path).unwrap(),
+            reader: SqliteRegistryReader::new(path),
+            _dir: dir,
+        }
+    }
+
+    taipe_core::registry_conformance!(writer_and_reader);
+
+    const AT: taipe_core::index::Timestamp = taipe_core::index::Timestamp(1);
+
+    #[test]
+    fn missing_database_reads_as_empty_until_it_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = control_path(dir.path());
+        let mut reader = SqliteRegistryReader::new(&path);
+        assert_eq!(reader.refresh().unwrap(), Some(Registry::default()));
+        assert_eq!(reader.refresh().unwrap(), None);
+
+        let mut writer = SqliteRegistry::open(&path).unwrap();
+        writer.apply(create_topic(1, "a"), AT).unwrap();
+        let registry = reader.refresh().unwrap().expect("changed");
+        assert_eq!(registry, writer.registry().unwrap());
+        assert_eq!(reader.refresh().unwrap(), None);
+    }
+
+    #[test]
+    fn reopened_database_keeps_the_registry_and_its_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = control_path(dir.path());
+        let mut writer = SqliteRegistry::open(&path).unwrap();
+        writer.apply(create_topic(1, "a"), AT).unwrap();
+        let (registry, audit) = (writer.registry().unwrap(), writer.audit(0, 10).unwrap());
+        drop(writer);
+
+        let writer = SqliteRegistry::open(&path).unwrap();
+        assert_eq!(writer.registry().unwrap(), registry);
+        assert_eq!(writer.audit(0, 10).unwrap(), audit);
+    }
+
+    #[test]
+    fn writer_syncs_every_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = SqliteRegistry::open(control_path(dir.path())).unwrap();
+        let synchronous: i64 = writer
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2);
+    }
+
+    #[test]
+    fn database_keeps_its_wal_files_for_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = control_path(dir.path());
+        drop(SqliteRegistry::open(&path).unwrap());
+        for suffix in ["-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            assert!(std::path::Path::new(&file).is_file(), "{suffix} is missing");
+        }
+    }
+}
