@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use taipe_core::log::{StorageError, TopicId};
@@ -108,7 +109,31 @@ pub(crate) fn create_in_place(
     }
     fs::create_dir(&staging).map_err(StorageError::new)?;
     create(&staging.join(file))?;
-    fs::rename(&staging, dir).map_err(StorageError::new)
+    sync_dir(&staging)?;
+    fs::rename(&staging, &dir).map_err(StorageError::new)?;
+    if let Some(root) = dir.parent() {
+        sync_dir(root)?;
+    }
+    Ok(())
+}
+
+/// Syncs the entries of the directory at `path`: a file's own sync does
+/// not make its name in a directory, or a rename, durable (fsync(2)).
+fn sync_dir(path: &Path) -> Result<(), StorageError> {
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| StorageError::new(format!("{}: {error}", path.display())))
+}
+
+/// Identifies the file at `path` by device and inode, or returns `None` if
+/// there is none, so that a reader can tell a replaced file from the one it
+/// opened.
+pub(crate) fn file_id(path: &Path) -> Result<Option<(u64, u64)>, StorageError> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StorageError::new(format!("{}: {error}", path.display()))),
+    }
 }
 
 /// Returns the directory holding the database at `path`, and the staging

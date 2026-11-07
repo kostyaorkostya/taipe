@@ -177,6 +177,15 @@ mod tests {
     }
 
     #[test]
+    fn a_created_log_holds_its_tables_in_its_main_file() {
+        let data = TempDir::new().unwrap();
+        SqliteLogs::new(data.path()).create(TOPIC).unwrap();
+        let mut wal = log_path(data.path(), TOPIC).into_os_string();
+        wal.push("-wal");
+        assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    }
+
+    #[test]
     fn creating_a_topic_twice_is_refused() {
         let data = TempDir::new().unwrap();
         SqliteLogs::new(data.path()).create(TOPIC).unwrap();

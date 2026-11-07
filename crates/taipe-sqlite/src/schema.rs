@@ -4,6 +4,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use taipe_core::log::TopicId;
 
+use crate::checkpoint::{CheckpointMode, checkpoint};
 use crate::error::{Error, Result};
 use crate::wal;
 
@@ -39,12 +40,16 @@ impl Schema {
     pub fn open(&self, path: &Path) -> Result<Connection> {
         let mut conn = configure(wal(writer(Connection::open(path)?)?)?)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if is_empty(&tx)? {
+        let filled = is_empty(&tx)?;
+        if filled {
             self.fill(&tx, |_| Ok(()))?;
         } else {
             self.expect(&tx)?;
         }
         tx.commit()?;
+        if filled {
+            settle(&conn)?;
+        }
         Ok(conn)
     }
 
@@ -96,6 +101,7 @@ impl Schema {
         }
         self.fill(&tx, init)?;
         tx.commit()?;
+        settle(&conn)?;
         Ok(conn)
     }
 
@@ -125,6 +131,14 @@ impl Schema {
         }
         Ok(())
     }
+}
+
+/// Checkpoints a database just filled, so that its tables are in its main
+/// file and synced there rather than only in a WAL that
+/// `synchronous=NORMAL` does not sync on commit.
+fn settle(conn: &Connection) -> Result<()> {
+    checkpoint(conn, CheckpointMode::Truncate)?;
+    Ok(())
 }
 
 fn configure(conn: Connection) -> Result<Connection> {

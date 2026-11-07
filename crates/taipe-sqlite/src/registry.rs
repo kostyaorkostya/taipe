@@ -1,3 +1,4 @@
+use std::cell::{RefCell, RefMut};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,10 +63,22 @@ CREATE TABLE audit (
 
 /// [`RegistryWrite`] over the control database under a data directory, at
 /// [`control_path`](crate::control_path): the one connection that writes it.
+///
+/// Each call first checks that the file is still the one it opened, and
+/// opens the one there if not, so a database restored over it while it runs
+/// is written rather than the replaced file.
 pub struct SqliteRegistry {
     data: PathBuf,
-    conn: Connection,
+    opened: RefCell<Opened>,
 }
+
+/// A connection to the control database, with the file it was opened on.
+struct Opened {
+    conn: Connection,
+    file: FileId,
+}
+
+type FileId = (u64, u64);
 
 impl SqliteRegistry {
     /// Opens the control database under `data`, creating it in place if
@@ -77,14 +90,33 @@ impl SqliteRegistry {
     /// opened, or has a schema other than the current one.
     pub fn open(data: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let data = data.into();
-        let path = layout::control_path(&data);
-        if !layout::is_file(&path)? {
-            create_in_place(&path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
+        let opened = Self::open_at(&layout::control_path(&data))?;
+        Ok(Self {
+            data,
+            opened: RefCell::new(opened),
+        })
+    }
+
+    fn open_at(path: &Path) -> Result<Opened, StorageError> {
+        if !layout::is_file(path)? {
+            create_in_place(path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
         }
-        let conn = SCHEMA.open_existing(&path)?;
+        let file = layout::file_id(path)?
+            .ok_or_else(|| StorageError::new(format!("{} vanished", path.display())))?;
+        let conn = SCHEMA.open_existing(path)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(Error::from)?;
-        Ok(Self { data, conn })
+        Ok(Opened { conn, file })
+    }
+
+    /// Returns the connection to the database now at the control path.
+    fn current(&self) -> Result<RefMut<'_, Opened>, StorageError> {
+        let path = layout::control_path(&self.data);
+        let mut opened = self.opened.borrow_mut();
+        if layout::file_id(&path)? != Some(opened.file) {
+            *opened = Self::open_at(&path)?;
+        }
+        Ok(opened)
     }
 
     /// Starts checkpointing the control database, see [`Checkpointer`].
@@ -110,12 +142,14 @@ impl SqliteRegistry {
 
 impl RegistryWrite for SqliteRegistry {
     fn registry(&self) -> Result<Registry, StorageError> {
-        let tx = self.conn.unchecked_transaction().map_err(Error::from)?;
+        let opened = self.current()?;
+        let tx = opened.conn.unchecked_transaction().map_err(Error::from)?;
         Ok(Tables(&tx).load()?)
     }
 
     fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
-        let tx = self
+        let mut opened = self.current()?;
+        let tx = opened
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
@@ -128,62 +162,76 @@ impl RegistryWrite for SqliteRegistry {
     }
 
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
-        Ok(Tables(&self.conn).audit(after, limit)?)
+        Ok(Tables(&self.current()?.conn).audit(after, limit)?)
     }
 }
 
-/// [`RegistryRead`] over a read-only connection to the control database,
-/// opened once the database exists under the data directory: until then the
-/// registry reads as empty.
+/// [`RegistryRead`] over a read-only connection to the control database
+/// under a data directory. Until the database exists the registry reads as
+/// empty; once the file at its path is another one than it opened, as after
+/// a restore, it opens that one and reads it in full.
 pub struct SqliteRegistryReader {
     path: PathBuf,
-    conn: Option<Connection>,
-    seen: Option<u64>,
+    opened: Option<ReadOpened>,
     seen_missing: bool,
+}
+
+/// A read-only connection, the file it was opened on, and the
+/// `data_version` last read through it.
+struct ReadOpened {
+    conn: Connection,
+    file: FileId,
+    seen: Option<u64>,
 }
 
 impl SqliteRegistryReader {
     pub fn new(data: impl AsRef<Path>) -> Self {
         Self {
             path: layout::control_path(data.as_ref()),
-            conn: None,
-            seen: None,
+            opened: None,
             seen_missing: false,
         }
-    }
-
-    fn connection(&mut self) -> Result<Option<&Connection>, StorageError> {
-        if self.conn.is_none() && layout::is_file(&self.path)? {
-            self.conn = Some(retry_recovery(|| -> Result<_, StorageError> {
-                Ok(SCHEMA.open_read_only(&self.path)?)
-            })?);
-            self.seen = None;
-        }
-        Ok(self.conn.as_ref())
     }
 }
 
 impl RegistryRead for SqliteRegistryReader {
     fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
-        if self.connection()?.is_none() {
+        let Some(file) = layout::file_id(&self.path)? else {
+            self.opened = None;
             let first = !self.seen_missing;
             self.seen_missing = true;
             return Ok(first.then(Registry::default));
+        };
+        self.seen_missing = false;
+        if self
+            .opened
+            .as_ref()
+            .is_none_or(|opened| opened.file != file)
+        {
+            let conn = retry_recovery(|| -> Result<_, StorageError> {
+                Ok(SCHEMA.open_read_only(&self.path)?)
+            })?;
+            self.opened = Some(ReadOpened {
+                conn,
+                file,
+                seen: None,
+            });
         }
-        let (seen, Some(conn)) = (self.seen, &self.conn) else {
+        let Some(opened) = &mut self.opened else {
             return Ok(None);
         };
         let (version, registry) = retry_recovery(|| -> Result<_, StorageError> {
-            let version: u64 = conn
+            let version: u64 = opened
+                .conn
                 .pragma_query_value(None, "data_version", |row| row.get(0))
                 .map_err(Error::from)?;
-            if seen == Some(version) {
+            if opened.seen == Some(version) {
                 return Ok((version, None));
             }
-            let tx = conn.unchecked_transaction().map_err(Error::from)?;
+            let tx = opened.conn.unchecked_transaction().map_err(Error::from)?;
             Ok((version, Some(Tables(&tx).load()?)))
         })?;
-        self.seen = Some(version);
+        opened.seen = Some(version);
         Ok(registry)
     }
 }
@@ -535,6 +583,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let writer = SqliteRegistry::open(dir.path()).unwrap();
         let synchronous: i64 = writer
+            .opened
+            .borrow()
             .conn
             .pragma_query_value(None, "synchronous", |row| row.get(0))
             .unwrap();
@@ -567,6 +617,45 @@ mod tests {
         drop(checkpointer);
         assert_eq!(wal_len(), 0);
         assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    }
+
+    // The writer opens the restored file before the reader: within one
+    // process SQLite shares a file's -shm mapping, and a read-only first
+    // opener would leave the writer unable to write (see Processes).
+    #[test]
+    fn a_database_restored_over_the_open_one_is_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
+        let mut reader = SqliteRegistryReader::new(dir.path());
+        writer.apply(create_topic(1, "live"), AT).unwrap();
+        SqliteRegistry::open(backup.path())
+            .unwrap()
+            .apply(create_topic(2, "restored"), AT)
+            .unwrap();
+        assert!(
+            reader
+                .refresh()
+                .unwrap()
+                .unwrap()
+                .live_topic("live")
+                .is_some()
+        );
+
+        let registry_dir = |data: &std::path::Path| control_path(data).parent().unwrap().to_owned();
+        std::fs::rename(
+            registry_dir(dir.path()),
+            dir.path().join("control/replaced"),
+        )
+        .unwrap();
+        std::fs::rename(registry_dir(backup.path()), registry_dir(dir.path())).unwrap();
+
+        writer.apply(create_topic(3, "after"), AT).unwrap();
+        let restored = reader.refresh().unwrap().expect("the restored database");
+        assert!(restored.live_topic("restored").is_some());
+        assert!(restored.live_topic("after").is_some());
+        assert!(restored.live_topic("live").is_none());
+        assert_eq!(writer.registry().unwrap(), restored);
     }
 
     #[test]

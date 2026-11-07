@@ -1243,7 +1243,11 @@ which Supervision handles.
   it refuses a log that holds another topic's id. A topic's index lives at
   `indexes/<topic id in hex>/index.db`, and the indexer creates it.
 - The control database keeps a row for every topic and identity it ever
-  held: deleting a topic or revoking an identity marks its row. Topics and
+  held: deleting a topic or revoking an identity marks its row. Its writer
+  and readers check before each use that the file at its path is still
+  the one they opened, by device and inode, and open the new one if not,
+  so a database restored from a backup while the server runs is read and
+  written at once. Topics and
   identities are one database because each identity names its topic, and
   a change to both, such as deleting a topic and revoking its identities,
   must be one transaction: SQLite does not keep a transaction over
@@ -1253,10 +1257,15 @@ which Supervision handles.
   with its `-wal` and `-shm`, and the directory is then renamed into place,
   so that a reader never finds it half made. The control database sits one
   level down in `control/` so that its staging directory is inside the
-  tree its writer may change. A database is removed the other way round:
-  its directory is renamed to the staging name, which every listing skips,
-  and then emptied, so a removal cut short leaves nothing that passes for
-  the database. The checkpointer drops its connection to a database that
+  tree its writer may change. Once its tables are made it is checkpointed,
+  so they are in its main file and synced there rather than only in a WAL
+  that `synchronous=NORMAL` does not sync, and the staging directory and
+  its parent are synced around the rename, since a file's own sync does not
+  make its name durable (fsync(2)). A database is removed the other way
+  round: its directory is renamed to the staging name, which every listing
+  skips, and then emptied, so a removal cut short leaves nothing that
+  passes for the database. A removal needs no sync: one that a power loss
+  undoes is done again by the next sync or discovery. The checkpointer drops its connection to a database that
   is gone, so a removed log's files are not kept open.
 - The index, rebuilt from the log at any time: its header (the topic's
   seed and the parsers' version), the checkpoints, one per entry, docs (one
