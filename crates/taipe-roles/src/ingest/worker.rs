@@ -93,7 +93,7 @@ impl<'a> Worker<'a> {
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve_with(stream, build, max_frame, self)
+        serve_with(stream, None, build, max_frame, self)
     }
 
     /// Reads the registry again and, if it changed or the last sync failed,

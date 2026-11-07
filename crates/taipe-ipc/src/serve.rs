@@ -2,10 +2,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::time::Instant;
 
-use tracing::debug_span;
+use tracing::{debug, debug_span};
 
 use crate::frame::{FrameReader, read_message, write_message};
-use crate::{BuildId, Envelope, Error, Hello, Method, Protocol};
+use crate::stop::{Cancels, Stop, Unanswered};
+use crate::{Answer, BuildId, Call, Envelope, Error, Hello, Method, Protocol};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -13,7 +14,14 @@ const READ_CHUNK: usize = 64 * 1024;
 /// arrive, until the client closes its end. Blocks the calling thread.
 ///
 /// `handle` answers each request through the [`Reply`] it is given; the
-/// [`Sent`] it must return can only come from that same reply.
+/// [`Sent`] it must return can only come from that same reply. A request
+/// whose deadline passed or that was cancelled before it ran is answered
+/// [`Unanswered`] without reaching `handle`, and so is one that `handle`
+/// answered after either happened, in place of its answer.
+///
+/// With `cancels`, the table the client marks the calls it cancels in, a
+/// request marked when it is read is skipped, and one marked while it runs
+/// is told to stop.
 ///
 /// # Errors
 ///
@@ -22,11 +30,12 @@ const READ_CHUNK: usize = 64 * 1024;
 /// `max_frame`, or `handle` fails. The channel is unusable afterwards.
 pub fn serve<P: Protocol>(
     stream: &mut (impl Read + Write),
+    cancels: Option<&Cancels>,
     build: BuildId,
     max_frame: usize,
     handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
-    serve_with(stream, build, max_frame, &mut Answer(handle))
+    serve_with(stream, cancels, build, max_frame, &mut Closure(handle))
 }
 
 /// What [`serve_with`] answers requests with, and tells the time.
@@ -52,9 +61,9 @@ pub trait Handler<P: Protocol> {
     }
 }
 
-struct Answer<F>(F);
+struct Closure<F>(F);
 
-impl<P, F> Handler<P> for Answer<F>
+impl<P, F> Handler<P> for Closure<F>
 where
     P: Protocol,
     F: FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
@@ -73,6 +82,7 @@ where
 /// Returns what [`serve`] returns, and the errors of `handler`.
 pub fn serve_with<P: Protocol>(
     stream: &mut (impl Read + Write),
+    cancels: Option<&Cancels>,
     build: BuildId,
     max_frame: usize,
     handler: &mut impl Handler<P>,
@@ -112,21 +122,49 @@ pub fn serve_with<P: Protocol>(
                 greeted = true;
                 continue;
             }
-            let request: Envelope<P::Request> = read_message(payload)?;
+            let request: Call<P::Request> = read_message(payload)?;
             let _span = debug_span!("request", protocol = P::NAME, id = request.id).entered();
+            let stop = Stop::new(request.id, request.deadline, cancels.cloned());
             out.clear();
-            let reply = Reply {
-                id: request.id,
-                out: &mut out,
-                max_frame,
-                protocol: PhantomData,
-                brand: PhantomData,
-            };
-            handler.handle(request.body, reply)?;
+            if let Some(reason) = stop.reason() {
+                debug!(%reason, "request not run");
+                unanswered(&mut out, max_frame, request.id, reason)?;
+            } else {
+                let reply = Reply {
+                    id: request.id,
+                    out: &mut out,
+                    max_frame,
+                    stop: &stop,
+                    protocol: PhantomData,
+                    brand: PhantomData,
+                };
+                handler.handle(request.body, reply)?;
+                if let Some(reason) = stop.reason() {
+                    debug!(%reason, "request stopped");
+                    out.clear();
+                    unanswered(&mut out, max_frame, request.id, reason)?;
+                }
+            }
             stream.write_all(&out)?;
             handler.tick(Instant::now())?;
         }
     }
+}
+
+fn unanswered(
+    out: &mut Vec<u8>,
+    max_frame: usize,
+    id: u64,
+    reason: Unanswered,
+) -> Result<(), Error> {
+    write_message(
+        out,
+        max_frame,
+        &Envelope {
+            id,
+            body: Answer::<()>::Unanswered(reason),
+        },
+    )
 }
 
 /// Where the response to one request goes.
@@ -134,6 +172,7 @@ pub struct Reply<'a, P> {
     id: u64,
     out: &'a mut Vec<u8>,
     max_frame: usize,
+    stop: &'a Stop,
     protocol: PhantomData<P>,
     brand: PhantomData<fn(&'a ()) -> &'a ()>,
 }
@@ -170,6 +209,13 @@ pub struct Reply<'a, P> {
 pub struct Sent<'a>(PhantomData<fn(&'a ()) -> &'a ()>);
 
 impl<'a, P: Protocol> Reply<'a, P> {
+    /// Tells whether the request should stop, for work that can give up
+    /// early: whatever it answers once it should is replaced with
+    /// [`Unanswered`].
+    pub fn stop(&self) -> &Stop {
+        self.stop
+    }
+
     /// Answers `request` with what `respond` makes of it, which has to be
     /// the response of the request's own method.
     ///
@@ -202,7 +248,7 @@ impl<'a, P: Protocol> Reply<'a, P> {
     ) -> Result<Sent<'a>, Error> {
         let response = Envelope {
             id: self.id,
-            body: respond(request),
+            body: Answer::Answered(respond(request)),
         };
         write_message(self.out, self.max_frame, &response)?;
         Ok(Sent(PhantomData))

@@ -2,11 +2,14 @@
 //! socketpairs, in postcard-encoded frames.
 
 mod client;
+mod deadline;
 pub mod frame;
 mod hello;
 mod serve;
+mod stop;
 
 use std::io;
+use std::time::Instant;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub use client::Client;
 pub use hello::{BuildId, Hello};
 pub use serve::{Handler, Reply, Sent, serve, serve_with};
+pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
 
 /// One kind of channel: the requests a client may send, as one enum whose
 /// variants are the protocol's [`Method`]s.
@@ -67,6 +71,8 @@ pub enum Error {
     },
     #[error("channel closed")]
     Closed,
+    #[error("the server did not answer: {0}")]
+    Unanswered(Unanswered),
 }
 
 impl Error {
@@ -95,8 +101,27 @@ enum Codec {
     TrailingBytes(usize),
 }
 
+/// A request as a client sends it.
+#[derive(Serialize, Deserialize)]
+struct Call<T> {
+    id: u64,
+    #[serde(with = "deadline")]
+    deadline: Option<Instant>,
+    body: T,
+}
+
+/// A response as a server sends it.
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
     id: u64,
-    body: T,
+    body: Answer<T>,
+}
+
+/// A server sends `Answer::<()>::Unanswered` for a request of any method:
+/// postcard encodes the variant's index alone, whatever `T` is, so the
+/// client decodes it as its method's `Answer`.
+#[derive(Serialize, Deserialize)]
+enum Answer<T> {
+    Answered(T),
+    Unanswered(Unanswered),
 }

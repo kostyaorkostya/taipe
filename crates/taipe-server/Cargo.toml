@@ -23,6 +23,7 @@ tracing.workspace = true
 [dev-dependencies]
 compio = { workspace = true, features = ["net", "time"] }
 taipe-core = { workspace = true, features = ["conformance"] }
+taipe-sys.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 

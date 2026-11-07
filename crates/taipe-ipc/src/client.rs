@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
+use std::time::Instant;
 
 use compio::BufResult;
 use compio::io::util::Splittable;
@@ -13,7 +14,7 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 
 use crate::frame::{FrameReader, read_message, read_prefix, write_message};
-use crate::{BuildId, Envelope, Error, Hello, Method, Protocol};
+use crate::{Answer, BuildId, Call, Cancels, Error, Hello, Method, Protocol};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -29,6 +30,7 @@ struct Shared<P: Protocol> {
     pending: RefCell<VecDeque<(u64, Decode)>>,
     outgoing: RefCell<Vec<u8>>,
     wake_writer: Signal,
+    cancels: Option<Cancels>,
     hung_up: Cell<bool>,
     closed: Cell<bool>,
     protocol: PhantomData<P>,
@@ -40,9 +42,10 @@ impl<P: Protocol> Client<P> {
     ///
     /// Calls complete only while the driver is polled, typically as a task of
     /// its own. It resolves once the channel closes: after every clone of the
-    /// client is dropped and the server has answered what was sent, or on the
-    /// first error, which it returns. Dropping it closes the channel, failing
-    /// every pending and later call with [`Error::Closed`].
+    /// client is dropped or [`close`](Self::close) is called, and the server
+    /// has answered what was sent, or on the first error, which it returns.
+    /// Dropping it closes the channel, failing every pending and later call
+    /// with [`Error::Closed`].
     ///
     /// The stream's halves must make progress independently, as those of
     /// `UnixStream` and `TcpStream` do: the driver keeps a read pending while
@@ -66,38 +69,57 @@ impl<P: Protocol> Client<P> {
         S::ReadHalf: AsyncRead + 'static,
         S::WriteHalf: AsyncWrite + 'static,
     {
+        Self::open(stream, None, build, max_frame).await
+    }
+
+    /// Connects as [`connect`](Self::connect) does, and marks in `cancels`,
+    /// the table the server reads too, every call dropped before its
+    /// response arrived, so that the server skips it or stops it. A cancel
+    /// is lost once a call as many ids later as the table has slots is
+    /// cancelled while it is still in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`connect`](Self::connect) returns.
+    pub async fn connect_cancellable<S>(
+        stream: S,
+        cancels: Cancels,
+        build: BuildId,
+        max_frame: usize,
+    ) -> Result<(Self, impl Future<Output = Result<(), Error>> + 'static), Error>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead + 'static,
+        S::WriteHalf: AsyncWrite + 'static,
+    {
+        Self::open(stream, Some(cancels), build, max_frame).await
+    }
+
+    async fn open<S>(
+        stream: S,
+        cancels: Option<Cancels>,
+        build: BuildId,
+        max_frame: usize,
+    ) -> Result<(Self, impl Future<Output = Result<(), Error>> + 'static), Error>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead + 'static,
+        S::WriteHalf: AsyncWrite + 'static,
+    {
         let hello = Hello {
             build,
             protocol: P::NAME.to_owned(),
         };
         let (mut reader, mut writer) = stream.split();
-        let mut out = Vec::new();
-        hello.write(&mut out, max_frame)?;
-        let BufResult(written, _) = writer.write_all(out).await;
-        written?;
-
-        let mut frames = FrameReader::new(max_frame);
-        let mut chunk = Vec::with_capacity(READ_CHUNK);
-        loop {
-            chunk.clear();
-            let BufResult(read, back) = reader.read(chunk).await;
-            chunk = back;
-            if read? == 0 {
-                return Err(Error::Closed);
-            }
-            frames.push(&chunk);
-            if let Some(payload) = frames.next_frame()? {
-                hello.check(payload)?;
-                break;
-            }
-        }
-
+        send_hello(&mut writer, &hello, max_frame).await?;
+        let (frames, chunk) = receive_hello(&mut reader, &hello, max_frame).await?;
         let shared = Rc::new(Shared {
             max_frame,
             next_id: Cell::new(0),
             pending: RefCell::default(),
             outgoing: RefCell::default(),
             wake_writer: Signal::default(),
+            cancels,
             hung_up: Cell::new(false),
             closed: Cell::new(false),
             protocol: PhantomData,
@@ -110,12 +132,52 @@ impl<P: Protocol> Client<P> {
     ///
     /// The request is queued before `call` returns, not when the future is
     /// first polled, so requests reach the server in the order of the calls.
+    /// Dropping the future before it resolves cancels the call, if the
+    /// client was connected with cancels.
     pub fn call<M: Method<P>>(
         &self,
         request: M,
     ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
-        let queued = self.queue(request);
-        async move { queued?.await.map_err(|_| Error::Closed) }
+        self.send(request, None)
+    }
+
+    /// Calls as [`call`](Self::call) does, giving the server until
+    /// `deadline` to answer, and resolves to
+    /// [`Error::Unanswered`]`(`[`Expired`](crate::Unanswered::Expired)`)` once
+    /// it passes. The server holds the call to the same deadline: it skips
+    /// the call if the deadline passed before it was read, and can stop it
+    /// while it runs.
+    pub fn call_by<M: Method<P>>(
+        &self,
+        request: M,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
+        self.send(request, Some(deadline))
+    }
+
+    fn send<M: Method<P>>(
+        &self,
+        request: M,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
+        let queued = self.queue(request, deadline);
+        async move {
+            let (receiver, mut cancel) = queued?;
+            let answer = match deadline {
+                None => receiver.await,
+                Some(deadline) => {
+                    match select(receiver, pin!(compio::time::sleep_until(deadline))).await {
+                        Either::Left((answer, _)) => answer,
+                        Either::Right(((), _)) => {
+                            cancel.disarm();
+                            return Err(Error::Unanswered(crate::Unanswered::Expired));
+                        }
+                    }
+                }
+            };
+            cancel.disarm();
+            answer.map_err(|_| Error::Closed)?.map_err(Error::Unanswered)
+        }
     }
 
     /// Returns how many requests await their response.
@@ -123,29 +185,79 @@ impl<P: Protocol> Client<P> {
         self.0.0.pending.borrow().len()
     }
 
-    fn queue<M: Method<P>>(&self, request: M) -> Result<oneshot::Receiver<M::Response>, Error> {
+    /// Hangs up as dropping every clone of the client does, while clones
+    /// remain: later calls fail with [`Error::Closed`], and the driver
+    /// resolves once the server has answered the calls made before.
+    pub fn close(&self) {
         let shared = &self.0.0;
-        if shared.closed.get() {
+        shared.hung_up.set(true);
+        shared.wake_writer.notify();
+    }
+
+    #[expect(clippy::type_complexity, reason = "one private use")]
+    fn queue<M: Method<P>>(
+        &self,
+        request: M,
+        deadline: Option<Instant>,
+    ) -> Result<(oneshot::Receiver<Result<M::Response, crate::Unanswered>>, CancelOnDrop<P>), Error>
+    {
+        let shared = &self.0.0;
+        if shared.closed.get() || shared.hung_up.get() {
             return Err(Error::Closed);
         }
         let id = shared.next_id.get();
         write_message(
             &mut shared.outgoing.borrow_mut(),
             shared.max_frame,
-            &Envelope {
+            &Call {
                 id,
+                deadline,
                 body: request.into(),
             },
         )?;
         shared.next_id.set(id.wrapping_add(1));
         let (sender, receiver) = oneshot::channel();
         let decode: Decode = Box::new(move |body| {
-            let _ = sender.send(read_message::<M::Response>(body)?);
+            let answer = match read_message::<Answer<M::Response>>(body)? {
+                Answer::Answered(response) => Ok(response),
+                Answer::Unanswered(reason) => Err(reason),
+            };
+            let _ = sender.send(answer);
             Ok(())
         });
         shared.pending.borrow_mut().push_back((id, decode));
         shared.wake_writer.notify();
-        Ok(receiver)
+        let cancel = CancelOnDrop {
+            shared: shared.cancels.is_some().then(|| Rc::clone(shared)),
+            id,
+        };
+        Ok((receiver, cancel))
+    }
+}
+
+/// Cancels its call if dropped while armed, as it is until the call
+/// resolves.
+struct CancelOnDrop<P: Protocol> {
+    shared: Option<Rc<Shared<P>>>,
+    id: u64,
+}
+
+impl<P: Protocol> CancelOnDrop<P> {
+    fn disarm(&mut self) {
+        self.shared = None;
+    }
+}
+
+impl<P: Protocol> Drop for CancelOnDrop<P> {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        if let Some(cancels) = &shared.cancels
+            && !shared.closed.get()
+        {
+            cancels.cancel(self.id);
+        }
     }
 }
 
@@ -269,6 +381,40 @@ async fn write_requests<P: Protocol>(
         if shared.hung_up.get() && shared.outgoing.borrow().is_empty() {
             writer.shutdown().await?;
             return Ok(());
+        }
+    }
+}
+
+async fn send_hello(
+    writer: &mut impl AsyncWrite,
+    hello: &Hello,
+    max_frame: usize,
+) -> Result<(), Error> {
+    let mut out = Vec::new();
+    hello.write(&mut out, max_frame)?;
+    let BufResult(written, _) = writer.write_all(out).await;
+    written?;
+    Ok(())
+}
+
+async fn receive_hello(
+    reader: &mut impl AsyncRead,
+    hello: &Hello,
+    max_frame: usize,
+) -> Result<(FrameReader, Vec<u8>), Error> {
+    let mut frames = FrameReader::new(max_frame);
+    let mut chunk = Vec::with_capacity(READ_CHUNK);
+    loop {
+        chunk.clear();
+        let BufResult(read, back) = reader.read(chunk).await;
+        chunk = back;
+        if read? == 0 {
+            return Err(Error::Closed);
+        }
+        frames.push(&chunk);
+        if let Some(payload) = frames.next_frame()? {
+            hello.check(payload)?;
+            return Ok((frames, chunk));
         }
     }
 }

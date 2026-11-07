@@ -5,8 +5,8 @@ mod worker;
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{Entry, Lsn, TopicId};
-use taipe_core::search::{self, EntryRef, Page};
-use taipe_ipc::{Method, Protocol, Reply, Sent};
+use taipe_core::search::{self, EntryRef, Interrupt, Page};
+use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
 
 pub use worker::Worker;
 
@@ -65,11 +65,14 @@ impl Method<Queries> for Show {
 
 /// What answers the query protocol's methods.
 pub trait Service {
-    fn search(&mut self, request: Search) -> Result<Page, SearchError>;
+    /// Searches as `request` asks, giving up with
+    /// [`SearchError::Interrupted`] once `interrupt` says to.
+    fn search(&mut self, request: Search, interrupt: &Interrupt) -> Result<Page, SearchError>;
     fn show(&mut self, request: Show) -> Result<Vec<Entry>, ShowError>;
 }
 
-/// Answers `request` with the `service` method it names.
+/// Answers `request` with the `service` method it names. A search stops
+/// once the request's deadline passes or its caller cancels it.
 ///
 /// # Errors
 ///
@@ -80,9 +83,17 @@ pub fn dispatch<'a>(
     reply: Reply<'a, Queries>,
 ) -> Result<Sent<'a>, taipe_ipc::Error> {
     match request {
-        Request::Search(request) => reply.answer(*request, |request| service.search(request)),
+        Request::Search(request) => {
+            let interrupt = interrupt(reply.stop());
+            reply.answer(*request, |request| service.search(request, &interrupt))
+        }
         Request::Show(request) => reply.answer(request, |request| service.show(request)),
     }
+}
+
+fn interrupt(stop: &Stop) -> Interrupt {
+    let stop = stop.clone();
+    Interrupt::new(stop.deadline()).or_when(move || stop.cancelled())
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]

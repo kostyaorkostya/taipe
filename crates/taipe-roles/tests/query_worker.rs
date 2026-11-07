@@ -3,6 +3,7 @@ use std::os::unix::net;
 
 use bytes::Bytes;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::index::conformance::Lines;
@@ -12,8 +13,8 @@ use taipe_core::log::{
     self, Digest, Entry, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog, ReadLimit,
     StorageError, StreamId, TopicId, Unredacted,
 };
-use taipe_core::search::{self, EntryRef, MemoryReaders, Query, Readers};
-use taipe_ipc::{BuildId, Client};
+use taipe_core::search::{self, EntryRef, Interrupt, MemoryReaders, Query, Readers};
+use taipe_ipc::{BuildId, Cancels, Client, Error, Unanswered};
 use taipe_roles::query::{
     Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker,
 };
@@ -85,7 +86,7 @@ fn texts(entries: &[Entry]) -> Vec<String> {
 }
 
 fn hit(worker: &mut Worker<'_>, term: &str) -> EntryRef {
-    let page = worker.search(search(&[term])).unwrap();
+    let page = worker.search(search(&[term]), &Interrupt::NEVER).unwrap();
     assert_eq!(page.hits.len(), 1, "{term}");
     page.hits[0].entry
 }
@@ -105,7 +106,7 @@ const STREAMS: &[(&str, &[&str])] = &[
 fn search_finds_what_the_index_holds() {
     let mut readers = readers(STREAMS, true);
     let mut worker = Worker::new(&mut readers);
-    let page = worker.search(search(&["alpha5"])).unwrap();
+    let page = worker.search(search(&["alpha5"]), &Interrupt::NEVER).unwrap();
     assert_eq!(page.hits.len(), 1);
     assert_eq!(page.hits[0].snippet.text, "alpha5");
     assert_eq!(page.at, Lsn(13));
@@ -120,7 +121,7 @@ fn a_topic_without_a_log_is_refused() {
     let entry = hit(&mut worker, "alpha5");
 
     assert_eq!(
-        worker.search(unknown),
+        worker.search(unknown, &Interrupt::NEVER),
         Err(SearchError::Read(ReadError::UnknownTopic))
     );
     let mut unknown = show(entry, 0, 0);
@@ -136,7 +137,7 @@ fn a_topic_not_indexed_yet_refuses_search_but_shows_entries() {
     let mut readers = readers(STREAMS, false);
     let mut worker = Worker::new(&mut readers);
     assert_eq!(
-        worker.search(search(&["alpha5"])),
+        worker.search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(SearchError::NotIndexed)
     );
 
@@ -148,7 +149,7 @@ fn a_topic_not_indexed_yet_refuses_search_but_shows_entries() {
 #[test]
 fn an_invalid_query_is_refused_with_its_reason() {
     let mut readers = readers(STREAMS, true);
-    let refused = Worker::new(&mut readers).search(search(&[""]));
+    let refused = Worker::new(&mut readers).search(search(&[""]), &Interrupt::NEVER);
     assert!(
         matches!(&refused, Err(SearchError::Invalid(reason)) if reason.contains("empty")),
         "{refused:?}"
@@ -296,7 +297,7 @@ fn an_index_of_another_topic_refuses_search_but_not_show() {
     let mut readers = worker_over(log, Some(index));
     let mut worker = Worker::new(&mut readers);
     assert!(matches!(
-        worker.search(search(&["alpha5"])),
+        worker.search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(SearchError::Read(ReadError::Storage(reason))) if reason.contains("another topic")
     ));
     assert_eq!(texts(&worker.show(show(alpha5, 0, 0)).unwrap()), ["alpha5"]);
@@ -370,7 +371,7 @@ fn an_index_without_a_header_is_not_searched_yet() {
 
     let mut readers = worker_over(log, Some(MemoryIndex::new()));
     assert_eq!(
-        Worker::new(&mut readers).search(search(&["alpha5"])),
+        Worker::new(&mut readers).search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(SearchError::NotIndexed)
     );
 }
@@ -395,7 +396,7 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers).serve(&mut theirs, BUILD, MAX_FRAME)
+        Worker::new(&mut readers).serve(&mut theirs, None, BUILD, MAX_FRAME)
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
@@ -410,6 +411,53 @@ async fn search_and_show_answer_over_the_channel() {
         .unwrap()
         .unwrap();
     assert_eq!(texts(&shown), ["beta1", "beta2"]);
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+fn an_interrupted_search_is_refused_as_interrupted() {
+    let mut readers = readers(STREAMS, true);
+    assert_eq!(
+        Worker::new(&mut readers).search(
+            search(&["alpha5"]),
+            &Interrupt::NEVER.or_when(|| true)
+        ),
+        Err(SearchError::Interrupted)
+    );
+}
+
+#[compio::test]
+async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let cancels = Cancels::local();
+    let server = thread::spawn({
+        let cancels = cancels.clone();
+        move || {
+            let mut readers = readers(STREAMS, true);
+            Worker::new(&mut readers).serve(&mut theirs, Some(&cancels), BUILD, MAX_FRAME)
+        }
+    });
+    let (client, driver) = Client::<Queries>::connect_cancellable(
+        UnixStream::from_std(ours).unwrap(),
+        cancels,
+        BUILD,
+        MAX_FRAME,
+    )
+    .await
+    .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let passed = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+    assert!(matches!(
+        client.call_by(search(&["beta2"]), passed).await,
+        Err(Error::Unanswered(Unanswered::Expired))
+    ));
+    let later = Instant::now() + Duration::from_secs(60);
+    let page = client.call_by(search(&["beta2"]), later).await.unwrap().unwrap();
+    assert_eq!(page.hits.len(), 1);
 
     drop(client);
     driver.await.unwrap().unwrap();

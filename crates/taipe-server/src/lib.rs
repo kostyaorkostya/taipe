@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::StorageError;
-use taipe_ipc::BuildId;
+use taipe_ipc::{BuildId, Cancels};
 use taipe_redact::RuleError;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::{indexer, ingest, query};
@@ -127,7 +127,8 @@ pub fn ingest(
 }
 
 /// Runs the query worker on the logs and indexes under `config.data` until
-/// the query front closes `stream`.
+/// the query front closes `stream`, stopping the requests it marks in
+/// `cancels`.
 ///
 /// # Errors
 ///
@@ -135,12 +136,13 @@ pub fn ingest(
 pub fn query(
     config: QueryConfig,
     stream: &mut (impl Read + Write),
+    cancels: &Cancels,
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("query").entered();
     let mut readers = SqliteReaders::new(config.data);
-    query::Worker::new(&mut readers).serve(stream, build, max_frame)
+    query::Worker::new(&mut readers).serve(stream, Some(cancels), build, max_frame)
 }
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the

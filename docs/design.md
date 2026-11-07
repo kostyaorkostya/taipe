@@ -867,6 +867,41 @@ ingest server's redaction rules did not recognise when it arrived.
   apart from the channel's. A client queues a request when it is called,
   not when its reply is awaited, so calls reach the server in their order;
   the server is blocking and single-threaded, the client runs on compio.
+- A call may carry a deadline. It travels as an absolute time, nanoseconds
+  of `CLOCK_MONOTONIC`, rather than as the time left, so that it counts the
+  time a request waits unread behind those the worker answers first; the
+  processes of one server share the clock, as the starter puts none of
+  them in a time namespace of its own (time_namespaces(7)). The client
+  fails the call with `Unanswered(Expired)` once the deadline passes, and
+  the server answers it so without running it if it had passed when the
+  request was read. A handler can ask whether its request should stop, and
+  whatever it answers once it should is replaced with the same answer, so
+  that no method needs an error of its own for it. Every request still
+  gets exactly one response, so responses stay in order.
+- A channel may have a cancels table: 1024 `AtomicU64` slots in a memfd
+  that the client and the server both map. A call dropped before its
+  response arrives stores `id + 1` in slot `id % 1024`, and the server
+  loads that slot with a relaxed load whenever it asks whether a request
+  should stop: a request marked when read is answered
+  `Unanswered(Cancelled)` without running, and one marked while it runs is
+  told to stop. A cancel is visible at once, never queues behind requests,
+  and needs neither a thread nor a syscall; an empty slot or a stale cancel
+  matches no request, so nothing is ever cleared. A cancel is lost only
+  when a call 1024 ids later is cancelled while it is still in flight, so
+  cancels are best-effort and the deadline is the bound. A table belongs
+  to one channel: one that outlived it would cancel the next channel's
+  calls of the same ids, which start again from zero.
+- The memfd is sealed against shrinking and growing (`F_SEAL_SHRINK`,
+  `F_SEAL_GROW`, `F_SEAL_SEAL`) before it is handed out, and a process
+  checks the seals and the size before it maps the table: a front that
+  shrank it would make the worker's next load fault with `SIGBUS`. Both
+  ends map it read-write; a slot holds whatever the front stored, and the
+  worker reads it only as an id to compare, so a compromised front can do
+  no more than cancel its own requests.
+- A client closes a channel by hanging up, when its last clone is dropped
+  or `close` is called: later calls fail, what was sent is still answered,
+  and the client then shuts its writing half, which the server reads as
+  the end. Deadlines bound that drain.
 - postcard decodes without a depth limit, and trusts the length of a
   sequence whose elements take no bytes, so internal message types are
   never recursive and never hold a sequence of zero-sized values: nesting
@@ -949,6 +984,7 @@ ingest server's redaction rules did not recognise when it arrived.
   topic the registry lists (see Topic registry); the query worker reaches
   each topic's log and index through `Readers`, read-only. Under `synchronous=NORMAL` an
   append costs CPU rather than an fsync, and a search is bounded by its
+  deadline and by its
   caps, so one thread serves both until measured otherwise; more workers
   would each get a channel of their own.
 - A front hands a request to its worker without awaiting anything first,
@@ -958,6 +994,16 @@ ingest server's redaction rules did not recognise when it arrived.
 - A full channel stops the front reading from its connections, and a cap on
   each connection's requests in flight keeps one collector's backfill from
   filling the channel.
+- The query front gives every search a deadline, from the budget the query
+  CLI sent, clamped to the server's maximum, or the server's default, and
+  connects to its worker with a cancels table, so a CLI that goes away
+  stops its search by the front dropping the call. The ingest front sets
+  no deadline and sends no cancels: a skipped append would turn every
+  pipelined append after it into a `Conflict` and a resynchronisation,
+  while one that runs late only costs time, and a collector that gave up
+  reconnects and resends, which conditional appends make safe.
+- A worker runs its requests on its main thread; a process that writes
+  databases has a `checkpointer` thread beside it.
 - When a worker exits, the requests in flight fail and its front restarts
   with it; a collector reconnects and resends, and conditional appends make
   that safe.
@@ -1073,9 +1119,14 @@ ingest server's redaction rules did not recognise when it arrived.
 - A process adopts each descriptor by name, checks its type and marks it
   close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
   dead starter takes it down. Adopting inherited descriptors, mapping the
-  heartbeat page and installing the seccomp filter are the starter's only
-  unsafe code, in one module; the SQLite crate's only unsafe code sets
+  heartbeat page and the cancels tables, and installing the seccomp filter
+  are the server's only unsafe code, in `taipe-sys`, behind safe types;
+  the SQLite crate's only other unsafe code sets
   `SQLITE_FCNTL_PERSIST_WAL`, which rusqlite does not wrap.
+- With the socketpair of each channel that has one, the starter creates
+  its cancels table, a fresh sealed memfd, and hands it to both ends; a
+  channel made again after a restart gets a new table with its new
+  socketpair.
 - Every process has a control channel to the starter, which carries its
   start signal and shutdown request.
 - The starter waits for its processes on pidfds, and for signals and

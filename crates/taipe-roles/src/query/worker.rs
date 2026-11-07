@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 use taipe_core::log::{Entry, ReadLimit, StorageError, TopicId};
 use taipe_core::search::{self, Interrupt, Page, Readers};
-use taipe_ipc::{BuildId, serve};
+use taipe_ipc::{BuildId, Cancels, serve};
 use tracing::{debug, error};
 
 use super::{
@@ -19,7 +19,8 @@ impl<'a> Worker<'a> {
         Self { readers }
     }
 
-    /// Answers the query front's requests on `stream` until it closes.
+    /// Answers the query front's requests on `stream` until it closes,
+    /// stopping those the front marks in `cancels`.
     ///
     /// # Errors
     ///
@@ -27,18 +28,23 @@ impl<'a> Worker<'a> {
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write),
+        cancels: Option<&Cancels>,
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Queries>(stream, build, max_frame, |request, reply| {
+        serve::<Queries>(stream, cancels, build, max_frame, |request, reply| {
             dispatch(self, request, reply)
         })
     }
 }
 
 impl Service for Worker<'_> {
-    fn search(&mut self, Search { topic, query }: Search) -> Result<Page, SearchError> {
-        let page = self.search_topic(topic, &query);
+    fn search(
+        &mut self,
+        Search { topic, query }: Search,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError> {
+        let page = self.search_topic(topic, &query, interrupt);
         match &page {
             Err(error @ SearchError::Read(ReadError::Storage(_))) => {
                 error!(?topic, %error, "search failed");
@@ -64,7 +70,12 @@ impl Service for Worker<'_> {
 }
 
 impl Worker<'_> {
-    fn search_topic(&mut self, topic: TopicId, query: &search::Query) -> Result<Page, SearchError> {
+    fn search_topic(
+        &mut self,
+        topic: TopicId,
+        query: &search::Query,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError> {
         self.readers
             .log(topic)
             .map_err(ReadError::from)?
@@ -74,7 +85,7 @@ impl Worker<'_> {
             .search(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
-        Ok(search.search(query, &Interrupt::NEVER)?)
+        Ok(search.search(query, interrupt)?)
     }
 
     fn show_entry(

@@ -12,7 +12,8 @@ use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Change, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search};
-use taipe_ipc::{BuildId, Client};
+use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
+use taipe_sys::SharedTable;
 use taipe_redact::Rule;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
@@ -209,11 +210,19 @@ async fn query_searches_and_shows_from_sqlite() {
         data: data.path().to_owned(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || taipe_server::query(config, &mut theirs, BUILD, MAX_FRAME));
-    let (client, driver) =
-        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
-            .await
-            .unwrap();
+    let table = SharedTable::create(CANCEL_SLOTS).unwrap();
+    let theirs_cancels = Cancels::new(SharedTable::map(&table, CANCEL_SLOTS).unwrap());
+    let server = thread::spawn(move || {
+        taipe_server::query(config, &mut theirs, &theirs_cancels, BUILD, MAX_FRAME)
+    });
+    let (client, driver) = Client::<Queries>::connect_cancellable(
+        UnixStream::from_std(ours).unwrap(),
+        Cancels::new(SharedTable::map(&table, CANCEL_SLOTS).unwrap()),
+        BUILD,
+        MAX_FRAME,
+    )
+    .await
+    .unwrap();
     let driver = compio::runtime::spawn(driver);
 
     let search = |topic| query::Search {
