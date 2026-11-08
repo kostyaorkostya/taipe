@@ -1165,7 +1165,7 @@ ingest server's redaction rules did not recognise when it arrived.
   hit kept, the server's default budget. An order, kind or collapse the
   server does not know, including an unset order, refuses the request as
   `INVALID`, rather than running a narrower or wider search than asked. A
-  client shows a kind it does not know as unknown, and reads a failure or
+  client reads a kind it does not know as `Other`, and a failure or
   end reason it does not know as one of unknown cause.
 - A request the server cannot answer gets a `Failure`, and the connection
   stays open, since `search` and `read` are separate capabilities: `DENIED`

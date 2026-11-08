@@ -1,0 +1,197 @@
+//! The query protocol between a query CLI and the query front, above the
+//! message layer.
+
+mod client;
+mod convert;
+mod cursor;
+mod server;
+
+use taipe_core::search::{EntryRef, TextPosition};
+use taipe_proto::query::v1::{self, end, failure};
+
+use crate::message;
+
+pub use client::{Event, QueryClient, SendError};
+pub use server::{QueryServer, Request, SearchReply, ShowReply};
+
+/// What the server announces when a connection opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hello {
+    pub max_in_flight: u32,
+}
+
+/// What a query CLI asks to be shown: an entry a hit named, with up to
+/// `before` and `after` entries around it, its text starting at `from`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShowArgs {
+    pub entry: EntryRef,
+    pub before: u32,
+    pub after: u32,
+    pub from: Option<TextPosition>,
+}
+
+/// Why a request was not answered as asked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Failure {
+    /// Reason of a newer server that this build does not know.
+    Unspecified,
+    Denied,
+    Unavailable,
+    Unsupported,
+    /// The request breaks the rule the text states.
+    Invalid(String),
+    NotIndexed,
+    Stale,
+    Deadline,
+    /// Refused before it ran; the client sends it again after
+    /// `retry_after_ms`.
+    Busy {
+        retry_after_ms: u32,
+    },
+}
+
+/// Why a side ended the connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    /// Reason of a newer peer that this build does not know.
+    Unspecified,
+    Done,
+    Shutdown,
+    Protocol,
+    /// The server has as many connections as it serves; the client connects
+    /// again after `retry_after_ms`.
+    Busy {
+        retry_after_ms: u32,
+    },
+    Idle,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Message(#[from] message::Error),
+    #[error("the stream ended without an end message")]
+    Truncated,
+    #[error("the peer broke the protocol: {0}")]
+    Violation(#[from] Violation),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Violation {
+    #[error("a message has no body this build knows")]
+    UnknownBody,
+    #[error("request {id} does not follow request {last}")]
+    IdNotIncreasing { id: u64, last: u64 },
+    #[error("a digest is not 32 bytes")]
+    DigestLength,
+    #[error("an identity is not 16 bytes")]
+    IdentityLength,
+    #[error("a required field is missing: {0}")]
+    Missing(&'static str),
+    #[error("a snippet's matches are not pairs of offsets in order")]
+    Matches,
+    #[error("the server sent a cursor it cannot have made")]
+    Cursor,
+    #[error("the server sent no hello first")]
+    NoHello,
+    #[error("the server sent a second hello")]
+    SecondHello,
+    #[error("the server announces a zero cap")]
+    EmptyHello,
+    #[error("response {id} answers no request in flight")]
+    Unsolicited { id: u64 },
+    #[error("response {id} does not fit its request's kind")]
+    WrongKind { id: u64 },
+}
+
+impl From<Hello> for v1::QueryHello {
+    fn from(hello: Hello) -> Self {
+        Self {
+            max_in_flight: hello.max_in_flight,
+        }
+    }
+}
+
+impl TryFrom<v1::QueryHello> for Hello {
+    type Error = Violation;
+
+    fn try_from(hello: v1::QueryHello) -> Result<Self, Violation> {
+        if hello.max_in_flight == 0 {
+            return Err(Violation::EmptyHello);
+        }
+        Ok(Self {
+            max_in_flight: hello.max_in_flight,
+        })
+    }
+}
+
+impl From<Failure> for v1::Failure {
+    fn from(failure: Failure) -> Self {
+        let (reason, detail, retry_after_ms) = match failure {
+            Failure::Unspecified => (failure::Reason::Unspecified, String::new(), 0),
+            Failure::Denied => (failure::Reason::Denied, String::new(), 0),
+            Failure::Unavailable => (failure::Reason::Unavailable, String::new(), 0),
+            Failure::Unsupported => (failure::Reason::Unsupported, String::new(), 0),
+            Failure::Invalid(detail) => (failure::Reason::Invalid, detail, 0),
+            Failure::NotIndexed => (failure::Reason::NotIndexed, String::new(), 0),
+            Failure::Stale => (failure::Reason::Stale, String::new(), 0),
+            Failure::Deadline => (failure::Reason::Deadline, String::new(), 0),
+            Failure::Busy { retry_after_ms } => (failure::Reason::Busy, String::new(), retry_after_ms),
+        };
+        Self {
+            reason: reason.into(),
+            detail,
+            retry_after_ms,
+        }
+    }
+}
+
+impl From<v1::Failure> for Failure {
+    fn from(failure: v1::Failure) -> Self {
+        match failure::Reason::try_from(failure.reason) {
+            Ok(failure::Reason::Denied) => Self::Denied,
+            Ok(failure::Reason::Unavailable) => Self::Unavailable,
+            Ok(failure::Reason::Unsupported) => Self::Unsupported,
+            Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
+            Ok(failure::Reason::NotIndexed) => Self::NotIndexed,
+            Ok(failure::Reason::Stale) => Self::Stale,
+            Ok(failure::Reason::Deadline) => Self::Deadline,
+            Ok(failure::Reason::Busy) => Self::Busy {
+                retry_after_ms: failure.retry_after_ms,
+            },
+            Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
+        }
+    }
+}
+
+impl From<Reason> for v1::End {
+    fn from(reason: Reason) -> Self {
+        let (reason, retry_after_ms) = match reason {
+            Reason::Unspecified => (end::Reason::Unspecified, 0),
+            Reason::Done => (end::Reason::Done, 0),
+            Reason::Shutdown => (end::Reason::Shutdown, 0),
+            Reason::Protocol => (end::Reason::Protocol, 0),
+            Reason::Busy { retry_after_ms } => (end::Reason::Busy, retry_after_ms),
+            Reason::Idle => (end::Reason::Idle, 0),
+        };
+        Self {
+            reason: reason.into(),
+            retry_after_ms,
+        }
+    }
+}
+
+impl From<v1::End> for Reason {
+    fn from(end: v1::End) -> Self {
+        match end::Reason::try_from(end.reason) {
+            Ok(end::Reason::Done) => Self::Done,
+            Ok(end::Reason::Shutdown) => Self::Shutdown,
+            Ok(end::Reason::Protocol) => Self::Protocol,
+            Ok(end::Reason::Busy) => Self::Busy {
+                retry_after_ms: end.retry_after_ms,
+            },
+            Ok(end::Reason::Idle) => Self::Idle,
+            Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
+        }
+    }
+}

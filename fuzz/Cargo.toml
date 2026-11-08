@@ -51,6 +51,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "wire_query_server"
+path = "fuzz_targets/wire_query_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "noise_server"
 path = "fuzz_targets/noise_server.rs"
 test = false

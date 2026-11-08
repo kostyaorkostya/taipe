@@ -634,3 +634,79 @@ fn show_refuses_a_place_outside_the_entrys_text() {
         .unwrap();
     assert_eq!(texts(&shown), ["llo"]);
 }
+
+/// Makes 256 docs of every line, each with ids of the longest kept.
+struct Many;
+
+impl Parser for Many {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        let id = arena.alloc_str(&"i".repeat(taipe_core::index::MAX_ID_BYTES));
+        let text = arena.alloc_str(&"é".repeat(150));
+        for n in 0..256 {
+            out.push(DocRef {
+                id: DocId { lsn: entry.lsn, n },
+                key: KeyRef::Record(arena.alloc_str(&format!("{}-{n}", entry.lsn.0))),
+                ts: Some(taipe_core::index::Timestamp(i64::MIN)),
+                session: Some(id),
+                agent: Some(id),
+                kind: Kind::ToolOutput,
+                tool: Some(id),
+                call: Some(id),
+                text,
+                truncated: false,
+            });
+        }
+    }
+}
+
+#[test]
+fn the_largest_show_fits_one_message() {
+    use taipe_wire::query::{Event, Hello, QueryClient, QueryServer, Request, ShowArgs};
+
+    let mut log = MemoryLog::new(TOPIC);
+    let path = "p".repeat(4096);
+    let lines: Vec<String> = (0..21).map(|n| format!("{n}\n")).collect();
+    push(&mut log, &stream(1, &path), "many", &lines);
+    let named = reference(&log, 11);
+    let mut index = MemoryIndex::new();
+    let indexer = Indexer::new(
+        Parsers::new(1).with(Harness::from("many"), Box::new(Many)),
+        ReadLimit::entries(4),
+    );
+    indexer.recover(&log, &mut index).unwrap();
+    while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
+    let mut readers = worker_over(log, Some(index));
+    let shown = Worker::new(&mut readers)
+        .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
+        .unwrap();
+    assert!(shown.entries.len() > 1);
+
+    let mut client = QueryClient::new();
+    let mut server = QueryServer::new(Hello { max_in_flight: 1 });
+    let mut bytes = Vec::new();
+    server.drain_output(&mut bytes);
+    client.push(&bytes);
+    client.next_event().unwrap();
+    client
+        .show(&ShowArgs {
+            entry: named,
+            before: MAX_CONTEXT,
+            after: MAX_CONTEXT,
+            from: None,
+        })
+        .unwrap();
+    bytes.clear();
+    client.drain_output(&mut bytes);
+    server.push(&bytes);
+    let Some(Request::Show { reply, .. }) = server.next_request().unwrap() else {
+        panic!("no show");
+    };
+    server.answer_show(reply, Ok(shown.clone()));
+    bytes.clear();
+    server.drain_output(&mut bytes);
+    client.push(&bytes);
+    assert!(matches!(
+        client.next_event().unwrap(),
+        Some(Event::Show { answer: Ok(read), .. }) if read == shown
+    ));
+}

@@ -3,17 +3,19 @@
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
 use taipe_proto::ingest::v1::{IngestClientMessage, IngestServerMessage};
+use taipe_proto::query::v1::{QueryClientMessage, QueryServerMessage};
 use taipe_wire::message::{MessageReader, write_message};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&control, stream)) = data.split_first() else {
         return;
     };
-    let piece = usize::from(control >> 1) + 1;
-    if control & 1 == 0 {
-        read::<IngestClientMessage>(stream, piece);
-    } else {
-        read::<IngestServerMessage>(stream, piece);
+    let piece = usize::from(control >> 2) + 1;
+    match control & 3 {
+        0 => read::<IngestClientMessage>(stream, piece),
+        1 => read::<IngestServerMessage>(stream, piece),
+        2 => read::<QueryClientMessage>(stream, piece),
+        _ => read::<QueryServerMessage>(stream, piece),
     }
 });
 
