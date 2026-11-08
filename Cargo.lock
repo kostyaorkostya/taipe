@@ -2334,6 +2334,8 @@ name = "taipe-server"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "curve25519-dalek 5.0.0",
+ "futures-channel",
  "jiff",
  "mimalloc",
  "serde",
@@ -2344,10 +2346,12 @@ dependencies = [
  "taipe-roles",
  "taipe-sqlite",
  "taipe-sys",
+ "taipe-wire",
  "tempfile",
  "thiserror",
  "toml",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

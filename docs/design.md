@@ -1230,7 +1230,10 @@ ingest server's redaction rules did not recognise when it arrived.
 - The handshake timestamps live in the ACL server's memory only, since a
   write per handshake would make them the control database's busiest
   table. After a restart it accepts only timestamps newer than its start,
-  so a handshake recorded before the restart still gets no reply.
+  so a handshake recorded before the restart still gets no reply. The cost
+  falls on clients whose clocks run behind the server's: one behind by a
+  second is refused for a second after every restart, until its clock
+  passes the restart.
 - A registry that cannot be read fails the request as unavailable rather
   than answering from the registry last read, which may predate a
   revocation.

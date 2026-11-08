@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::UnixStream;
+use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Timestamp, Watch};
 use taipe_core::log::conformance::{push, stream};
@@ -18,17 +21,22 @@ use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
+use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
-    AclConfig, Checkpoints, IndexerConfig, IngestConfig, QueryConfig, indexer, ingest,
+    AclConfig, Checkpoints, IndexerConfig, IngestConfig, IngestFrontChannels, IngestFrontConfig,
+    QueryConfig, indexer, ingest, ingest_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
     SqliteRegistryReader, create_index, index_path, log_path,
 };
 use taipe_sys::SharedTable;
+use taipe_wire::ingest::{Event, IngestClient, Reason};
+use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -501,4 +509,215 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     drop(client);
     driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
+}
+
+/// Connections handed to the front in place of a socket on the network.
+#[derive(Clone, Default)]
+struct Arrivals {
+    queue: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<UnixStream>>>,
+    waker: std::rc::Rc<std::cell::Cell<Option<std::task::Waker>>>,
+}
+
+impl Arrivals {
+    /// Resolves once the front waits for a connection: by then it has
+    /// connected its channels, so its ACL server has started.
+    async fn listening(&self) {
+        std::future::poll_fn(|cx| {
+            if let Some(waker) = self.waker.take() {
+                self.waker.set(Some(waker));
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn arrive(&self) -> UnixStream {
+        let (ours, theirs) = net::UnixStream::pair().unwrap();
+        self.queue
+            .borrow_mut()
+            .push_back(UnixStream::from_std(theirs).unwrap());
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+        UnixStream::from_std(ours).unwrap()
+    }
+}
+
+impl Listener for Arrivals {
+    type Stream = UnixStream;
+    type Peer = u8;
+
+    fn accept(&self) -> impl std::future::Future<Output = std::io::Result<(UnixStream, u8)>> {
+        std::future::poll_fn(|cx| {
+            if let Some(stream) = self.queue.borrow_mut().pop_front() {
+                std::task::Poll::Ready(Ok((stream, 0)))
+            } else {
+                self.waker.set(Some(cx.waker().clone()));
+                std::task::Poll::Pending
+            }
+        })
+    }
+}
+
+/// Moves bytes between a collector's `client` and the server over `stream`
+/// until the client has an event, and returns it.
+async fn event(
+    client: &mut IngestClient,
+    transport: &mut Transport,
+    stream: &mut UnixStream,
+) -> Option<Event> {
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    if !out.is_empty() {
+        let mut frames = Vec::new();
+        transport.seal(&out, &mut frames).unwrap();
+        let BufResult(written, _) = stream.write_all(frames).await;
+        written.unwrap();
+    }
+    loop {
+        let mut data = Vec::new();
+        transport.open(&mut data).unwrap();
+        client.push(&data);
+        if let Some(event) = client.next_event().unwrap() {
+            return Some(event);
+        }
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        if read.unwrap() == 0 {
+            return None;
+        }
+        transport.push(&chunk);
+    }
+}
+
+#[compio::test]
+async fn a_collector_appends_through_the_assembled_ingest_server() {
+    let data = TempDir::new().unwrap();
+    let mut registry = register(data.path(), TOPIC);
+    let writer = IdentityId([7; 16]);
+    let client_private = [7; 32];
+    registry
+        .apply(
+            Change::AddIdentity {
+                id: writer,
+                name: "collector".into(),
+                key: PublicKey(MontgomeryPoint::mul_base_clamped(client_private).to_bytes()),
+                capabilities: Capabilities {
+                    write: true,
+                    ..Capabilities::default()
+                },
+                topic: Some(TOPIC),
+            },
+            Timestamp(0),
+        )
+        .unwrap();
+
+    let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
+    let ingest_config = IngestConfig {
+        data: data.path().to_owned(),
+        checkpoints: Checkpoints::default(),
+        ingest: ingest_config(),
+    };
+    let worker = thread::spawn(move || ingest(ingest_config, &mut worker_theirs, BUILD, MAX_FRAME));
+    let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
+    let acl_config = AclConfig {
+        data: data.path().to_owned(),
+        acl: acl::Config {
+            accesses: vec![Access::Write],
+            freshness: Duration::from_secs(120),
+        },
+    };
+    let acl_server =
+        thread::spawn(move || taipe_server::acl(acl_config, &mut acl_theirs, BUILD, MAX_FRAME));
+
+    let key = ServerKey::new(Zeroizing::new([42; 32]));
+    let server_public = *key.public();
+    let arrivals = Arrivals::default();
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let channels = IngestFrontChannels {
+        worker: UnixStream::from_std(worker_ours).unwrap(),
+        acl: UnixStream::from_std(acl_ours).unwrap(),
+    };
+    let front = compio::runtime::spawn(ingest_front(
+        IngestFrontConfig {
+            ingest: front::Config::default(),
+        },
+        key,
+        arrivals.clone(),
+        channels,
+        BUILD,
+        MAX_FRAME,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    arrivals.listening().await;
+    let mut stream = arrivals.arrive();
+    let (mut handshake, hello) = ClientHandshake::start(
+        Front::SERVICE,
+        &client_private,
+        &server_public,
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let BufResult(written, _) = stream.write_all(hello).await;
+    written.unwrap();
+    let mut transport = loop {
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        assert_ne!(read.unwrap(), 0, "the server answered the hello");
+        handshake.push(&chunk);
+        if let Some(transport) = handshake.finish().unwrap() {
+            break transport;
+        }
+    };
+    let mut client = IngestClient::new();
+    assert!(matches!(
+        event(&mut client, &mut transport, &mut stream).await,
+        Some(Event::Hello(_))
+    ));
+    let append = log::Append::continuing(
+        log::Head::empty(0),
+        Harness::from("claude-code"),
+        vec![
+            log::Line::Whole("{\"first\":1}\n".into()),
+            log::Line::Whole("{\"second\":2}\n".into()),
+        ],
+    );
+    let path = Path::new("/logs/session.jsonl");
+    let id = client.append(path, &append).unwrap();
+    assert!(matches!(
+        event(&mut client, &mut transport, &mut stream).await,
+        Some(Event::Append {
+            id: answered,
+            answer: Ok(Appended::Committed(_))
+        }) if answered == id
+    ));
+    client.finish();
+    assert_eq!(
+        event(&mut client, &mut transport, &mut stream).await,
+        Some(Event::End(Reason::Done))
+    );
+
+    stop.send(()).unwrap();
+    front.await.unwrap().unwrap();
+    worker.join().unwrap().unwrap();
+    acl_server.join().unwrap().unwrap();
+    let stored = SqliteReader::open(log_path(data.path(), TOPIC))
+        .unwrap()
+        .read(Lsn(0), ReadLimit::UNLIMITED)
+        .unwrap();
+    let kept: Vec<Kept> = stored.iter().map(|entry| entry.kept.clone()).collect();
+    assert_eq!(
+        kept,
+        [
+            Kept::Whole("{\"first\":1}\n".into()),
+            Kept::Whole("{\"second\":2}\n".into())
+        ]
+    );
+    assert!(stored.iter().all(|entry| entry.stream.identity == writer
+        && entry.stream.path == path
+        && entry.harness == Harness::from("claude-code")));
 }

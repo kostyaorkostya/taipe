@@ -1,18 +1,25 @@
 //! The server's processes as they run: each role from `taipe-roles`
 //! assembled with SQLite storage and the agents' parsers.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::StorageError;
-use taipe_ipc::{BuildId, Cancels};
+use taipe_ipc::{BuildId, Cancels, Client};
 use taipe_redact::RuleError;
+use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
+use taipe_roles::ingest::Ingest;
+use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::{acl, indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
+use taipe_wire::ingest::Reason;
+use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
 
 /// How a process that writes databases checkpoints them.
@@ -169,6 +176,61 @@ pub fn acl(
     let mut registry = SqliteRegistryReader::new(&config.data);
     acl::Server::new(&mut registry, config.acl, jiff::Timestamp::now())
         .serve(stream, build, max_frame)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestFrontConfig {
+    #[serde(default)]
+    pub ingest: front::Config,
+}
+
+/// The ingest front's channels to its worker and its ACL server.
+pub struct IngestFrontChannels {
+    pub worker: compio::net::UnixStream,
+    pub acl: compio::net::UnixStream,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrontError {
+    #[error(transparent)]
+    Config(#[from] front::ConfigError),
+    #[error(transparent)]
+    Channel(#[from] taipe_ipc::Error),
+    #[error("a channel's driver stopped before the channel closed")]
+    Driver,
+}
+
+/// Runs the ingest front: accepts collectors on `listener` with the server's
+/// `key`, and passes their requests over `channels` to the ingest worker once
+/// the ACL server allows them, until `stop` resolves. Then it ends
+/// every connection as the server shuts down, and returns once they have
+/// drained and both channels have closed.
+///
+/// # Errors
+///
+/// Returns [`FrontError`] if the configuration is refused or a channel fails.
+pub async fn ingest_front(
+    config: IngestFrontConfig,
+    key: ServerKey,
+    listener: impl Listener,
+    channels: IngestFrontChannels,
+    build: BuildId,
+    max_frame: usize,
+    stop: impl Future<Output = ()>,
+) -> Result<(), FrontError> {
+    let (worker, worker_driver) =
+        Client::<Ingest>::connect(channels.worker, build, max_frame).await?;
+    let worker_driver = compio::runtime::spawn(worker_driver);
+    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
+    let acl_driver = compio::runtime::spawn(acl_driver);
+    let front = Rc::new(Front::new(config.ingest, key, acl, worker)?);
+    front.run(listener, stop).await;
+    front.close_all(Reason::Shutdown);
+    drop(front);
+    worker_driver.await.map_err(|_| FrontError::Driver)??;
+    acl_driver.await.map_err(|_| FrontError::Driver)??;
+    Ok(())
 }
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the
