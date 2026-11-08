@@ -26,7 +26,7 @@ use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
     AclConfig, Checkpoints, IndexerConfig, IngestConfig, IngestFrontChannels, IngestFrontConfig,
-    QueryConfig, indexer, ingest, ingest_front,
+    QueryConfig, QueryFrontChannels, QueryFrontConfig, indexer, ingest, ingest_front, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -35,6 +35,7 @@ use taipe_sqlite::{
 use taipe_sys::SharedTable;
 use taipe_wire::ingest::{Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
+use taipe_wire::query::{Event as QueryEvent, QueryClient, Reason as QueryReason, ShowArgs};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -222,21 +223,21 @@ async fn query_searches_and_shows_from_sqlite() {
     let config = QueryConfig {
         data: data.path().to_owned(),
     };
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let table = SharedTable::create(CANCEL_SLOTS).unwrap();
-    let theirs_cancels = Cancels::new(SharedTable::map(&table, CANCEL_SLOTS).unwrap());
-    let server = thread::spawn(move || {
-        taipe_server::query(config, &mut theirs, &theirs_cancels, BUILD, MAX_FRAME)
-    });
-    let (client, driver) = Client::<Queries>::connect_cancellable(
-        UnixStream::from_std(ours).unwrap(),
-        Cancels::new(SharedTable::map(&table, CANCEL_SLOTS).unwrap()),
-        BUILD,
-        MAX_FRAME,
-    )
-    .await
-    .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    let (ours, theirs) = query_channels(2);
+    let server = thread::spawn(move || taipe_server::query(&config, theirs, BUILD, MAX_FRAME));
+    let mut clients = Vec::new();
+    let mut drivers = Vec::new();
+    for (stream, cancels) in ours {
+        let (client, driver) =
+            Client::<Queries>::connect_cancellable(stream, cancels, BUILD, MAX_FRAME)
+                .await
+                .unwrap();
+        clients.push(client);
+        drivers.push(compio::runtime::spawn(driver));
+    }
+    let [client, other_lane] = &clients[..] else {
+        panic!("two channels");
+    };
 
     let search = |topic| query::Search {
         topic,
@@ -245,7 +246,7 @@ async fn query_searches_and_shows_from_sqlite() {
             ..Query::default()
         },
     };
-    let page = client.call(search(TOPIC)).await.unwrap().unwrap();
+    let page = other_lane.call(search(TOPIC)).await.unwrap().unwrap();
     let shown = client
         .call(Show {
             topic: TOPIC,
@@ -263,9 +264,28 @@ async fn query_searches_and_shows_from_sqlite() {
         Err(SearchError::Read(ReadError::UnknownTopic))
     );
 
-    drop(client);
-    driver.await.unwrap().unwrap();
+    drop(clients);
+    for driver in drivers {
+        driver.await.unwrap().unwrap();
+    }
     server.join().unwrap().unwrap();
+}
+
+/// Returns both ends of `n` channels to the query worker, each with a
+/// cancels table both ends map: the front's, then the worker's.
+#[expect(clippy::type_complexity, reason = "one test helper")]
+fn query_channels(n: usize) -> (Vec<(UnixStream, Cancels)>, Vec<(net::UnixStream, Cancels)>) {
+    (0..n)
+        .map(|_| {
+            let (ours, theirs) = net::UnixStream::pair().unwrap();
+            let table = SharedTable::create(CANCEL_SLOTS).unwrap();
+            let map = || Cancels::new(SharedTable::map(&table, CANCEL_SLOTS).unwrap());
+            (
+                (UnixStream::from_std(ours).unwrap(), map()),
+                (theirs, map()),
+            )
+        })
+        .unzip()
 }
 
 /// Runs rounds until no topic has work.
@@ -451,6 +471,13 @@ fn configs_keep_storage_apart_from_each_role() {
     let query: QueryConfig = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
     assert_eq!(query.data, PathBuf::from("/var/lib/taipe"));
     assert!(toml::from_str::<QueryConfig>("data = \"/x\"\n[checkpoints]\n").is_err());
+
+    let front: QueryFrontConfig =
+        toml::from_str("[query]\nsearch_budget = \"1s\"\nlag = \"100ms\"\n").unwrap();
+    assert_eq!(front.query.search_budget, Duration::from_secs(1));
+    assert_eq!(front.query.lag, Duration::from_millis(100));
+    assert_eq!(front.query.max_in_flight, 4);
+    assert!(toml::from_str::<QueryFrontConfig>("[query]\ndata = \"/x\"\n").is_err());
 }
 
 #[compio::test]
@@ -724,4 +751,175 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     assert!(stored.iter().all(|entry| entry.stream.identity == writer
         && entry.stream.path == path
         && entry.harness == Harness::from("claude-code")));
+}
+
+/// Moves bytes between a query CLI's `client` and the server over `stream`
+/// until the client has an event, and returns it.
+async fn query_event(
+    client: &mut QueryClient,
+    transport: &mut Transport,
+    stream: &mut UnixStream,
+) -> Option<QueryEvent> {
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    if !out.is_empty() {
+        let mut frames = Vec::new();
+        transport.seal(&out, &mut frames).unwrap();
+        let BufResult(written, _) = stream.write_all(frames).await;
+        written.unwrap();
+    }
+    loop {
+        let mut data = Vec::new();
+        transport.open(&mut data).unwrap();
+        client.push(&data);
+        if let Some(event) = client.next_event().unwrap() {
+            return Some(event);
+        }
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        if read.unwrap() == 0 {
+            return None;
+        }
+        transport.push(&chunk);
+    }
+}
+
+#[compio::test]
+async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
+    let data = TempDir::new().unwrap();
+    let mut registry = register(data.path(), TOPIC);
+    let reader = IdentityId([9; 16]);
+    let client_private = [9; 32];
+    registry
+        .apply(
+            Change::AddIdentity {
+                id: reader,
+                name: "cli".into(),
+                key: PublicKey(MontgomeryPoint::mul_base_clamped(client_private).to_bytes()),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                    ..Capabilities::default()
+                },
+                topic: Some(TOPIC),
+            },
+            Timestamp(0),
+        )
+        .unwrap();
+    lines(
+        SqliteLogs::new(data.path()).create(TOPIC).unwrap(),
+        "a",
+        &["alpha6", "alpha7", "alpha8"],
+    );
+    let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
+    let mut index = create_index(data.path(), TOPIC).unwrap();
+    let indexer = lines_indexer();
+    indexer.recover(&log, &mut index).unwrap();
+    while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
+    drop((log, index));
+
+    let (workers, worker_ends) = query_channels(2);
+    let config = QueryConfig {
+        data: data.path().to_owned(),
+    };
+    let worker = thread::spawn(move || taipe_server::query(&config, worker_ends, BUILD, MAX_FRAME));
+    let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
+    let acl_config = AclConfig {
+        data: data.path().to_owned(),
+        acl: acl::Config {
+            accesses: vec![Access::Read, Access::Search],
+            freshness: Duration::from_secs(120),
+            recorded: 256,
+        },
+    };
+    let acl_server =
+        thread::spawn(move || taipe_server::acl(acl_config, &mut acl_theirs, BUILD, MAX_FRAME));
+
+    let key = ServerKey::new(Zeroizing::new([42; 32]));
+    let server_public = *key.public();
+    let arrivals = Arrivals::default();
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let channels = QueryFrontChannels {
+        workers,
+        acl: UnixStream::from_std(acl_ours).unwrap(),
+    };
+    let front = compio::runtime::spawn(query_front(
+        QueryFrontConfig {
+            query: query::front::Config::default(),
+        },
+        key,
+        arrivals.clone(),
+        channels,
+        BUILD,
+        MAX_FRAME,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    arrivals.listening().await;
+    let mut stream = arrivals.arrive();
+    let (mut handshake, hello) = ClientHandshake::start(
+        query::front::Front::SERVICE,
+        &client_private,
+        &server_public,
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let BufResult(written, _) = stream.write_all(hello).await;
+    written.unwrap();
+    let mut transport = loop {
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        assert_ne!(read.unwrap(), 0, "the server answered the hello");
+        handshake.push(&chunk);
+        if let Some(transport) = handshake.finish().unwrap() {
+            break transport;
+        }
+    };
+    let mut client = QueryClient::new();
+    assert!(matches!(
+        query_event(&mut client, &mut transport, &mut stream).await,
+        Some(QueryEvent::Hello(_))
+    ));
+    let query = Query {
+        terms: vec!["alpha7".to_owned()],
+        ..Query::default()
+    };
+    client.search(&query, None).unwrap();
+    let Some(QueryEvent::Search {
+        answer: Ok(page), ..
+    }) = query_event(&mut client, &mut transport, &mut stream).await
+    else {
+        panic!("no page");
+    };
+    assert_eq!(page.hits.len(), 1);
+    client
+        .show(&ShowArgs {
+            entry: page.hits[0].entry,
+            before: 1,
+            after: 1,
+            from: None,
+        })
+        .unwrap();
+    let Some(QueryEvent::Show {
+        answer: Ok(shown), ..
+    }) = query_event(&mut client, &mut transport, &mut stream).await
+    else {
+        panic!("not shown");
+    };
+    let texts: Vec<_> = shown
+        .entries
+        .iter()
+        .map(|entry| entry.docs[0].text.as_str())
+        .collect();
+    assert_eq!(texts, ["alpha6", "alpha7", "alpha8"]);
+    client.finish();
+    assert_eq!(
+        query_event(&mut client, &mut transport, &mut stream).await,
+        Some(QueryEvent::End(QueryReason::Done))
+    );
+
+    stop.send(()).unwrap();
+    front.await.unwrap().unwrap();
+    worker.join().unwrap().unwrap();
+    acl_server.join().unwrap().unwrap();
 }

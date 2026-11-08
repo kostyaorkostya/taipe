@@ -1490,7 +1490,8 @@ ingest server's redaction rules did not recognise when it arrived.
 - The starter makes one cgroup per process beside its own, enables the
   memory, cpu and pids controllers, and sets each one's limits from its
   configuration, with `memory.oom.group` so that the out-of-memory killer
-  takes a process whole.
+  takes a process whole. The query worker's CPU limit allows a CPU for each of
+  its threads, or they would take turns rather than run side by side.
 - A process waits for a start signal on its control channel while the
   starter moves it into its cgroup. `CLONE_INTO_CGROUP` would spare the
   wait, but std does not expose `clone3`; memory a process charged before

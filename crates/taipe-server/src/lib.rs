@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::front::{self, Front, Listener};
+use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 use taipe_wire::noise::ServerKey;
@@ -140,23 +142,47 @@ pub fn ingest(
     Ok(())
 }
 
-/// Runs the query worker on the logs and indexes under `config.data` until
-/// the query front closes `stream`, stopping the requests it marks in
-/// `cancels`.
+/// Runs the query worker on the logs and indexes under `config.data`, a
+/// thread for each of `channels` with readers of its own, until the query
+/// front closes them all, stopping the requests it marks in each channel's
+/// cancels table.
 ///
 /// # Errors
 ///
-/// Returns the channel's error.
+/// Returns the first channel's error, once every thread has ended.
 pub fn query(
-    config: QueryConfig,
-    stream: &mut (impl Read + Write),
-    cancels: &Cancels,
+    config: &QueryConfig,
+    channels: Vec<(UnixStream, Cancels)>,
     build: BuildId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
-    let _span = info_span!("query").entered();
-    let mut readers = SqliteReaders::new(config.data);
-    query::Worker::new(&mut readers).serve(stream, Some(cancels), build, max_frame)
+    thread::scope(|scope| {
+        let threads: Vec<_> = channels
+            .into_iter()
+            .enumerate()
+            .map(|(lane, (mut stream, cancels))| {
+                scope.spawn(move || {
+                    let _span = info_span!("query", lane).entered();
+                    let mut readers = SqliteReaders::new(&config.data);
+                    query::Worker::new(&mut readers).serve(
+                        &mut stream,
+                        Some(&cancels),
+                        build,
+                        max_frame,
+                    )
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Result<Vec<()>, _>>()
+            .map(drop)
+    })
 }
 
 /// Runs an ACL server on the control database under `config.data`, read
@@ -190,10 +216,26 @@ pub struct IngestFrontChannels {
     pub acl: compio::net::UnixStream,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryFrontConfig {
+    #[serde(default)]
+    pub query: query::front::Config,
+}
+
+/// The query front's channels to its worker's threads, each with its cancels
+/// table, and to its ACL server.
+pub struct QueryFrontChannels {
+    pub workers: Vec<(compio::net::UnixStream, Cancels)>,
+    pub acl: compio::net::UnixStream,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FrontError {
     #[error(transparent)]
     Config(#[from] front::ConfigError),
+    #[error(transparent)]
+    QueryConfig(#[from] query::front::ConfigError),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
     #[error("a channel's driver stopped before the channel closed")]
@@ -228,6 +270,44 @@ pub async fn ingest_front(
     front.run(listener, stop).await;
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
+    acl_driver.await.map_err(|_| FrontError::Driver)??;
+    Ok(())
+}
+
+/// Runs the query front: accepts query CLIs on `listener` with the server's
+/// `key`, and passes their requests, once the ACL server allows them, to the
+/// worker's threads over `channels`, until `stop` resolves. Then it ends
+/// every connection as the server shuts down, and returns once they have
+/// drained, or the drain timeout dropped them, and every channel has closed.
+///
+/// # Errors
+///
+/// Returns [`FrontError`] if the configuration is refused or a channel fails.
+pub async fn query_front(
+    config: QueryFrontConfig,
+    key: ServerKey,
+    listener: impl Listener,
+    channels: QueryFrontChannels,
+    build: BuildId,
+    max_frame: usize,
+    stop: impl Future<Output = ()>,
+) -> Result<(), FrontError> {
+    let mut workers = Vec::new();
+    let mut drivers = Vec::new();
+    for (stream, cancels) in channels.workers {
+        let (worker, driver) =
+            Client::<Queries>::connect_cancellable(stream, cancels, build, max_frame).await?;
+        workers.push(worker);
+        drivers.push(compio::runtime::spawn(driver));
+    }
+    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
+    let acl_driver = compio::runtime::spawn(acl_driver);
+    let front = Rc::new(query::front::Front::new(config.query, key, acl, workers)?);
+    front.run(listener, stop).await;
+    drop(front);
+    for driver in drivers {
+        driver.await.map_err(|_| FrontError::Driver)??;
+    }
     acl_driver.await.map_err(|_| FrontError::Driver)??;
     Ok(())
 }
