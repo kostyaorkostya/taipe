@@ -194,6 +194,32 @@ mod tests {
     }
 
     #[test]
+    fn the_kem_agrees_on_a_secret_and_refuses_a_malformed_key() {
+        use snow::params::KemChoice;
+        use snow::resolvers::CryptoResolver;
+
+        let resolver = HiddenResolver::new(RepresentativeSlot::default());
+        let mut rng = resolver.resolve_rng().unwrap();
+        let mut ours = resolver.resolve_kem(&KemChoice::Kyber1024).unwrap();
+        ours.generate(&mut *rng);
+        let theirs = resolver.resolve_kem(&KemChoice::Kyber1024).unwrap();
+        let (mut sent, mut received) = ([0; 32], [0; 32]);
+        let mut ciphertext = vec![0; theirs.ciphertext_len()];
+        theirs
+            .encapsulate(ours.pubkey(), &mut sent, &mut ciphertext)
+            .unwrap();
+        ours.decapsulate(&ciphertext, &mut received).unwrap();
+        assert_eq!(sent, received);
+        assert_ne!(sent, [0; 32]);
+
+        let out_of_range = vec![0xff; theirs.pub_len()];
+        assert!(matches!(
+            theirs.encapsulate(&out_of_range, &mut sent, &mut ciphertext),
+            Err(snow::Error::Kem)
+        ));
+    }
+
+    #[test]
     fn an_exchange_with_a_small_order_key_fails() {
         let resolver = HiddenResolver::new(RepresentativeSlot::default());
         let mut dh = snow::resolvers::CryptoResolver::resolve_dh(

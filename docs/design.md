@@ -692,8 +692,21 @@ pub enum Access { Read, Search, Write }
 
 ### Transport
 
-- `Noise_IK_25519_ChaChaPoly_BLAKE2s` over TCP. Clients pin the server's
-  static public key; a client's static key pair is its credential.
+- `Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s` over TCP. Clients pin
+  the server's static public key; a client's static key pair is its
+  credential.
+- The `hfs` modifier adds a KEM to the handshake: the client sends a fresh
+  KEM public key in message 1 and the server an encapsulation to it in
+  message 2, so the session keys depend on the KEM as well as on X25519.
+  Traffic recorded today then stays private even if X25519 falls to a
+  quantum computer later. The KEM is ML-KEM-768 (FIPS 203), from
+  `libcrux-ml-kem`, whose implementation is formally verified. snow knows
+  one KEM, which it names `Kyber1024`, and sizes the KEM's messages by
+  what the resolver's KEM reports, so the resolver supplies ML-KEM-768
+  under that name: the protocol name says `Kyber1024`, the KEM is not.
+- Authentication and identity hiding stay classical: a future quantum
+  computer cannot impersonate anyone in a past session, but could learn
+  which identities connected, as a leak of the server key would.
 - In IK the client's static key travels encrypted in the first handshake
   message, so the server checks it against its identities before replying.
   Connections from unknown keys get no reply (see Unobservability).
@@ -703,16 +716,28 @@ pub enum Access { Read, Search, Write }
   identity, so a recorded handshake gets no reply. WireGuard does the same.
 - Session keys come from fresh ephemeral keys. Clients cannot read each
   other's traffic, and recorded traffic stays private if a static key leaks
-  later.
+  later. Each end ratchets its sending and receiving keys after every frame
+  (Noise §11.3), which TCP's ordering keeps in step without a signal, so a
+  front compromised during a long-lived connection cannot decrypt the
+  frames recorded before.
+- Any Noise error ends the connection: a failed frame leaves the two ends'
+  nonces, keys and masks out of step, so the session refuses every later
+  call. No session limit is needed: ChaCha20-Poly1305 has none on volume,
+  and snow fails, rather than wraps, at nonce 2⁶⁴ − 1.
 - Accepted cost: the client's identity is encrypted to the server's static
   key without forward secrecy (Noise §7.8, property 4). A later leak of the
   server key would reveal which identities connected, not what they sent.
+- Accepted cost: snow does not wipe its chaining key or cipher keys when
+  dropped, nor libcrux the ephemeral ML-KEM private key. The X25519 private
+  keys are wiped.
 - The prologue is `taipe/<service>/<major>`, such as `taipe/ingest/1`, so
   mismatched peers fail the handshake (Noise §6). Naming the service keeps a
   handshake recorded on one listener from being answered by the other: each
   front's ACL server keeps its own timestamps, and both listeners hold the
   same static key, but under another prologue message 1's encrypted static
-  key fails its AEAD.
+  key fails its AEAD. A client must not fall back to an older major version
+  after a silent server, or an attacker who drops its packets could force
+  the downgrade.
 
 ### Unobservability
 
@@ -737,33 +762,53 @@ prior art.
   leaves its representative in. After snow writes a handshake message, its
   first 32 bytes, the point, are replaced by the representative; before
   snow reads one, the representative is decoded back to the point.
+- The KEM's public key and ciphertext need no such encoding: `hfs` places
+  them after a DH, so snow encrypts them, and ML-KEM values that are not
+  uniform never reach the wire. Kemeleon (`draft-irtf-cfrg-kemeleon`) would
+  be needed only to send them in the clear.
 - A handshake message is its representative, then its remaining length as
   a big-endian `u16` XORed with a mask, then the rest of snow's message.
   The mask is the first two bytes of BLAKE3 in key derivation mode, with
   the context `taipe hello length v1`, over the server's static key and
   the representative.
   Message 1's payload is the client's clock as big-endian `u64` nanoseconds
-  since the epoch, then padding; message 2's is padding alone. Each has a
-  uniformly random 0 to 1023 bytes of padding, so neither handshake message
-  has a fixed size.
+  since the epoch, then padding. Message 2's is 32 random bytes, the seed
+  of the frame masks, then padding. Each has a uniformly random 0 to 1023
+  bytes of padding, so neither handshake message has a fixed size.
+- A hello whose length could not be a hello's, outside the shortest and
+  longest one the client sends, is discarded from its header, so a probe
+  makes the server hold at most a hello's worth of bytes. The server
+  builds its handshake state only once a whole hello has arrived.
 - A transport frame is its length as a big-endian `u16`, XORed with the
   next two bytes of its direction's mask stream, then a Noise transport
   message of at most 65535 bytes. A direction's mask stream is the
   extendable output of BLAKE3 in key derivation mode, with the context
-  `taipe frame length v1 <direction>`, over the handshake hash,
-  `<direction>` being `client` or `server`. The frame's plaintext is
-  the data's length as a big-endian `u16`, the data, a byte stream of
-  messages, and padding, so a frame can be padding alone. Each frame
+  `taipe frame length v1 <direction>`, over message 2's seed and the
+  handshake hash, `<direction>` being `client` or `server`. The handshake
+  hash is not secret (Noise §15.2): anyone with a recording and the
+  server's public key, which every credential holds, can compute it. The
+  seed travels encrypted under keys that need the ephemeral keys, so even
+  the server's private key does not reveal it; obfs4 likewise derives its
+  length masks from a secret of the handshake.
+- The frame's plaintext is the data, a byte stream of messages, then
+  padding, then the data's length as a big-endian `u16`. The length comes
+  last so that a frame decrypts straight into the stream's buffer, which
+  is then cut to the data, and a frame can be padding alone. Each frame
   carries a uniformly random 0 to 63 bytes of padding; frames of padding
   alone are not sent yet.
 - No length goes on the wire in the clear: without the server's public
-  key, an observer cannot tell where a message ends. BLAKE3 is a keyed
-  pseudorandom function here, as SipHash is in obfs4; a hash that is not one,
-  such as xxHash, would let an observer predict the masks.
+  key, an observer cannot tell where a handshake message ends, and without
+  the session's seed, where a frame does. BLAKE3 is a keyed pseudorandom
+  function here, as SipHash is in obfs4; a hash that is not one, such as
+  xxHash, would let an observer predict the masks.
 - The server never reacts to a bad hello at a protocol boundary. A hello
   that does not decode, fails its AEAD, names an unknown key or carries a
-  stale or replayed timestamp is read and discarded until the client gives
-  up or a randomized timeout passes, then the connection is closed.
+  stale or replayed timestamp is read and discarded, and the connection is
+  closed when the client gives up or at a deadline counted from accept.
+  The deadline is the same whether the server is still waiting for a hello
+  or already discarding one, and is drawn once per server, as obfs4 does,
+  so neither when a connection closes nor how that varies between
+  connections reveals how far its hello got.
 - Not addressed: timing and volume patterns, and the TCP and IP layers.
 
 ### Identities
@@ -1636,6 +1681,8 @@ session that keeps exclusions, perhaps in the MCP server.
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
 - Wire schema of the query protocol.
+- Rotating the server's static key. Trying an old and a new key on each
+  hello keeps the server silent; any fallback that replies would not.
 
 ## References
 
@@ -1643,6 +1690,15 @@ session that keeps exclusions, perhaps in the MCP server.
 - WireGuard handshake replay protection: wireguard-go,
   `device/noise-protocol.go`
 - Noise IK over a byte stream: tailscale, `control/controlbase`
+- Noise HFS, the hybrid forward secrecy modifier:
+  https://github.com/noiseprotocol/noise_hfs_spec, and snow's
+  `apply_hfs_modifier` in `src/params/patterns.rs`
+- ML-KEM, FIPS 203: https://csrc.nist.gov/pubs/fips/203/final
+- libcrux ML-KEM: https://github.com/cryspen/libcrux
+- Kemeleon, uniform encodings of ML-KEM values:
+  https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/
+- obfs4 length masks and close deadlines: obfs4, `obfs4.go` and
+  `framing.go`
 - Kafka KIP-618, exactly-once source connectors:
   https://cwiki.apache.org/confluence/display/KAFKA/KIP-618%3A+Exactly-Once+Support+for+Source+Connectors
 - Lobsters on SQLite:

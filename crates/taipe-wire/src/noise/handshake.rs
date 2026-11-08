@@ -1,28 +1,34 @@
+use std::ops::RangeInclusive;
+
 use blake3::Hasher;
 use snow::{Builder, HandshakeState};
 use zeroize::Zeroizing;
 
-use super::resolver::{HiddenResolver, RepresentativeSlot};
-use super::transport::Transport;
-use super::{KEY_LEN, MAX_NOISE_MESSAGE, TAG_LEN, random_below};
+use super::resolver::{HiddenResolver, MlKem, RepresentativeSlot};
+use super::transport::{MASK_SEED_LEN, Transport};
+use super::{KEY_LEN, TAG_LEN, random_below};
 
-const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+const PARAMS: &str = "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s";
 const MAJOR: u32 = 1;
 const LEN_FIELD: usize = 2;
+/// The representative and the masked length that open a handshake message.
+const HEADER: usize = KEY_LEN + LEN_FIELD;
 const TIMESTAMP_LEN: usize = 8;
 const PADDING_CHOICES: u32 = 1024;
-/// Shortest message 1 after its representative: the encrypted static key and
-/// the encrypted timestamp.
-const MIN_HELLO_REST: usize = KEY_LEN + TAG_LEN + TIMESTAMP_LEN + TAG_LEN;
-/// Shortest message 2 after its representative: an empty encrypted payload.
-const MIN_REPLY_REST: usize = TAG_LEN;
-const MAX_REST: usize = MAX_NOISE_MESSAGE - KEY_LEN;
+const MAX_PADDING: usize = PADDING_CHOICES as usize - 1;
+/// Message 1 after its representative, without padding: the KEM public key,
+/// the static key and the timestamp, each encrypted.
+const HELLO_REST: usize =
+    MlKem::PUBLIC_KEY_LEN + TAG_LEN + KEY_LEN + TAG_LEN + TIMESTAMP_LEN + TAG_LEN;
+/// Message 2 after its representative, without padding: the KEM ciphertext
+/// and the mask seed, each encrypted.
+const REPLY_REST: usize = MlKem::CIPHERTEXT_LEN + TAG_LEN + MASK_SEED_LEN + TAG_LEN;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
     #[error(transparent)]
     Noise(#[from] snow::Error),
-    #[error("cannot draw random padding: {0}")]
+    #[error("cannot draw randomness: {0}")]
     Random(getrandom::Error),
     #[error("the clock is outside what a handshake can carry")]
     Clock,
@@ -46,35 +52,44 @@ impl ServerPublic {
         [hash.as_bytes()[0], hash.as_bytes()[1]]
     }
 
-    /// Returns `noise`, a message snow wrote, as the wire carries it: its point
-    /// replaced by `representative`, then the rest's masked length.
-    fn seal(&self, representative: &[u8; KEY_LEN], noise: &[u8]) -> Vec<u8> {
-        let rest = &noise[KEY_LEN..];
-        let len = u16::try_from(rest.len()).expect("a Noise message fits 65535 bytes");
-        let mask = self.mask(representative);
-        let mut wire = Vec::with_capacity(KEY_LEN + LEN_FIELD + rest.len());
-        wire.extend_from_slice(representative);
-        wire.extend(
-            len.to_be_bytes()
-                .iter()
-                .zip(mask)
-                .map(|(byte, mask)| byte ^ mask),
-        );
-        wire.extend_from_slice(rest);
-        wire
+    /// Writes the next handshake message of `noise` with `payload` as the
+    /// wire carries it. snow writes after the length field, and the point it
+    /// writes first is then overwritten by the representative and the masked
+    /// length, so the message is built in place.
+    fn write(
+        &self,
+        noise: &mut HandshakeState,
+        slot: &RepresentativeSlot,
+        payload: &[u8],
+        longest_rest: usize,
+    ) -> Result<Vec<u8>, HandshakeError> {
+        let mut wire = vec![0; HEADER + longest_rest];
+        let len = noise.write_message(payload, &mut wire[LEN_FIELD..])?;
+        wire.truncate(LEN_FIELD + len);
+        let representative = slot.take().ok_or(snow::Error::Rng)?;
+        let rest = u16::try_from(len - KEY_LEN).map_err(|_| HandshakeError::Malformed)?;
+        let mask = self.mask(&representative);
+        wire[..KEY_LEN].copy_from_slice(&representative);
+        for (byte, (len, mask)) in wire[KEY_LEN..HEADER]
+            .iter_mut()
+            .zip(rest.to_be_bytes().into_iter().zip(mask))
+        {
+            *byte = len ^ mask;
+        }
+        Ok(wire)
     }
 
-    /// Returns the message at the front of `inbound` as snow reads it, with
-    /// the point restored, and the bytes it took, once all of it has arrived.
+    /// Returns the wire length of the message at the front of `inbound`, once
+    /// its header has arrived.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if its length is outside `min..=MAX_REST`.
-    fn open(&self, inbound: &[u8], min: usize) -> Result<Option<(Vec<u8>, usize)>, ()> {
-        let Some((representative, rest)) = inbound.split_first_chunk::<KEY_LEN>() else {
+    /// Returns `Err` if the rest of it would be outside `rest`.
+    fn wire_len(&self, inbound: &[u8], rest: RangeInclusive<usize>) -> Result<Option<usize>, ()> {
+        let Some((representative, after)) = inbound.split_first_chunk::<KEY_LEN>() else {
             return Ok(None);
         };
-        let Some((masked, rest)) = rest.split_first_chunk::<LEN_FIELD>() else {
+        let Some(masked) = after.first_chunk::<LEN_FIELD>() else {
             return Ok(None);
         };
         let mask = self.mask(representative);
@@ -82,16 +97,22 @@ impl ServerPublic {
             masked[0] ^ mask[0],
             masked[1] ^ mask[1],
         ]));
-        if !(min..=MAX_REST).contains(&len) {
-            return Err(());
+        if rest.contains(&len) {
+            Ok(Some(HEADER + len))
+        } else {
+            Err(())
         }
-        let Some(rest) = rest.get(..len) else {
-            return Ok(None);
-        };
-        let mut noise = Vec::with_capacity(KEY_LEN + len);
-        noise.extend_from_slice(&elligator2::from_representative(representative));
-        noise.extend_from_slice(rest);
-        Ok(Some((noise, KEY_LEN + LEN_FIELD + len)))
+    }
+
+    /// Turns the whole message at the front of `wire` back into what snow
+    /// wrote: the representative's point in place of the header's last 32
+    /// bytes. Returns that message.
+    fn restore(wire: &mut [u8], wire_len: usize) -> &[u8] {
+        let representative: [u8; KEY_LEN] = wire[..KEY_LEN]
+            .try_into()
+            .expect("a header holds a representative");
+        wire[LEN_FIELD..HEADER].copy_from_slice(&elligator2::from_representative(&representative));
+        &wire[LEN_FIELD..wire_len]
     }
 }
 
@@ -104,12 +125,8 @@ fn builder<'a>(prologue: &'a [u8], slot: &RepresentativeSlot) -> Result<Builder<
         .prologue(prologue)
 }
 
-/// Returns a payload of `prefix` and up to 1023 bytes of padding.
-fn padded(prefix: &[u8]) -> Result<Zeroizing<Vec<u8>>, HandshakeError> {
-    let padding = random_below(PADDING_CHOICES).map_err(HandshakeError::Random)?;
-    let mut payload = Zeroizing::new(vec![0; prefix.len() + padding]);
-    payload[..prefix.len()].copy_from_slice(prefix);
-    Ok(payload)
+fn padding() -> Result<usize, HandshakeError> {
+    random_below(PADDING_CHOICES).map_err(HandshakeError::Random)
 }
 
 /// The client's end of a handshake.
@@ -126,8 +143,8 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// Returns [`HandshakeError`] if a key is malformed, randomness fails, or
-    /// `now` is before the epoch.
+    /// Returns [`HandshakeError`] if snow or randomness fails, or `now` is
+    /// before the epoch.
     pub fn start(
         service: &str,
         private: &[u8; KEY_LEN],
@@ -141,12 +158,11 @@ impl ClientHandshake {
             .remote_public_key(server)?
             .build_initiator()?;
         let timestamp = u64::try_from(now.as_nanosecond()).map_err(|_| HandshakeError::Clock)?;
-        let payload = padded(&timestamp.to_be_bytes())?;
-        let mut message = vec![0; MAX_NOISE_MESSAGE];
-        let len = noise.write_message(&payload, &mut message)?;
-        let representative = slot.take().ok_or(snow::Error::Rng)?;
+        let mut payload = [0; TIMESTAMP_LEN + MAX_PADDING];
+        payload[..TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
+        let payload = &payload[..TIMESTAMP_LEN + padding()?];
         let server = ServerPublic(*server);
-        let hello = server.seal(&representative, &message[..len]);
+        let hello = server.write(&mut noise, &slot, payload, HELLO_REST + MAX_PADDING)?;
         Ok((
             Self {
                 noise: Some(noise),
@@ -170,18 +186,25 @@ impl ClientHandshake {
     /// decrypt, or the transport was returned already; the connection is then
     /// of no further use.
     pub fn finish(&mut self) -> Result<Option<Transport>, HandshakeError> {
-        let Some((reply, taken)) = self
+        let Some(wire_len) = self
             .server
-            .open(&self.inbound, MIN_REPLY_REST)
+            .wire_len(&self.inbound, REPLY_REST..=REPLY_REST + MAX_PADDING)
             .map_err(|()| HandshakeError::Malformed)?
         else {
             return Ok(None);
         };
+        if self.inbound.len() < wire_len {
+            return Ok(None);
+        }
         let mut noise = self.noise.take().ok_or(HandshakeError::Finished)?;
-        let mut payload = Zeroizing::new(vec![0; reply.len()]);
-        noise.read_message(&reply, &mut payload)?;
-        let mut transport = Transport::new(noise, true)?;
-        transport.push(&self.inbound[taken..]);
+        let reply = ServerPublic::restore(&mut self.inbound, wire_len);
+        let mut payload = Zeroizing::new([0; MASK_SEED_LEN + MAX_PADDING]);
+        let len = noise.read_message(reply, &mut payload[..])?;
+        let seed = payload[..len]
+            .first_chunk::<MASK_SEED_LEN>()
+            .ok_or(HandshakeError::Malformed)?;
+        let mut transport = Transport::new(noise, true, seed)?;
+        transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
         Ok(Some(transport))
     }
@@ -202,62 +225,68 @@ pub enum Hello {
     Discarding,
 }
 
+enum State {
+    Reading,
+    Arrived {
+        noise: Box<HandshakeState>,
+        slot: RepresentativeSlot,
+        key: [u8; KEY_LEN],
+        timestamp: jiff::Timestamp,
+    },
+    Discarding,
+}
+
 /// The server's end of a handshake. It never reacts to a bad hello: one that
 /// does not decode or decrypt, or that the ACL server refuses, leaves it
 /// discarding everything the client sends.
+///
+/// Until a whole hello has arrived it holds only the bytes so far, at most
+/// the longest hello, so a probe that never completes one costs no more.
 pub struct ServerHandshake {
-    noise: HandshakeState,
-    slot: RepresentativeSlot,
+    prologue: Vec<u8>,
+    private: Zeroizing<[u8; KEY_LEN]>,
     server: ServerPublic,
     inbound: Vec<u8>,
-    hello: Hello,
+    state: State,
 }
 
 impl ServerHandshake {
     /// Waits for a hello to the server of `service` with the static key pair
     /// `private`, `public`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HandshakeError`] if the key is malformed.
-    pub fn new(
-        service: &str,
-        private: &[u8; KEY_LEN],
-        public: &[u8; KEY_LEN],
-    ) -> Result<Self, HandshakeError> {
-        let slot = RepresentativeSlot::default();
-        let prologue = prologue(service);
-        let noise = builder(&prologue, &slot)?
-            .local_private_key(private)?
-            .build_responder()?;
-        Ok(Self {
-            noise,
-            slot,
+    #[must_use]
+    pub fn new(service: &str, private: &[u8; KEY_LEN], public: &[u8; KEY_LEN]) -> Self {
+        Self {
+            prologue: prologue(service),
+            private: Zeroizing::new(*private),
             server: ServerPublic(*public),
             inbound: Vec::new(),
-            hello: Hello::Pending,
-        })
+            state: State::Reading,
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        match self.hello {
-            Hello::Pending => {
+        match self.state {
+            State::Reading => {
                 self.inbound.extend_from_slice(bytes);
                 self.read();
             }
-            Hello::Arrived { .. } if !bytes.is_empty() => self.refuse(),
-            Hello::Arrived { .. } | Hello::Discarding => {}
+            State::Arrived { .. } if !bytes.is_empty() => self.refuse(),
+            State::Arrived { .. } | State::Discarding => {}
         }
     }
 
     #[must_use]
     pub fn hello(&self) -> Hello {
-        self.hello
+        match self.state {
+            State::Reading => Hello::Pending,
+            State::Arrived { key, timestamp, .. } => Hello::Arrived { key, timestamp },
+            State::Discarding => Hello::Discarding,
+        }
     }
 
     /// Discards everything from now on, as for a hello that did not decrypt.
     pub fn refuse(&mut self) {
-        self.hello = Hello::Discarding;
+        self.state = State::Discarding;
         self.inbound = Vec::new();
     }
 
@@ -268,45 +297,69 @@ impl ServerHandshake {
     ///
     /// Returns [`HandshakeError`] if no hello arrived, or snow or randomness
     /// fails.
-    pub fn accept(mut self) -> Result<(Transport, Vec<u8>), HandshakeError> {
-        if !matches!(self.hello, Hello::Arrived { .. }) {
+    pub fn accept(self) -> Result<(Transport, Vec<u8>), HandshakeError> {
+        let State::Arrived {
+            mut noise, slot, ..
+        } = self.state
+        else {
             return Err(HandshakeError::Finished);
-        }
-        let payload = padded(&[])?;
-        let mut message = vec![0; MAX_NOISE_MESSAGE];
-        let len = self.noise.write_message(&payload, &mut message)?;
-        let representative = self.slot.take().ok_or(snow::Error::Rng)?;
-        let reply = self.server.seal(&representative, &message[..len]);
-        Ok((Transport::new(self.noise, false)?, reply))
+        };
+        let mut seed = Zeroizing::new([0; MASK_SEED_LEN]);
+        getrandom::fill(&mut *seed).map_err(HandshakeError::Random)?;
+        let mut payload = Zeroizing::new([0; MASK_SEED_LEN + MAX_PADDING]);
+        payload[..MASK_SEED_LEN].copy_from_slice(&*seed);
+        let payload = &payload[..MASK_SEED_LEN + padding()?];
+        let reply = self
+            .server
+            .write(&mut noise, &slot, payload, REPLY_REST + MAX_PADDING)?;
+        Ok((Transport::new(*noise, false, &seed)?, reply))
     }
 
     fn read(&mut self) {
-        let hello = match self.server.open(&self.inbound, MIN_HELLO_REST) {
-            Ok(Some((hello, taken))) if taken == self.inbound.len() => hello,
+        let wire_len = match self
+            .server
+            .wire_len(&self.inbound, HELLO_REST..=HELLO_REST + MAX_PADDING)
+        {
+            Ok(Some(wire_len)) => wire_len,
             Ok(None) => return,
-            Ok(Some(_)) | Err(()) => return self.refuse(),
+            Err(()) => return self.refuse(),
         };
-        let mut payload = Zeroizing::new(vec![0; hello.len()]);
-        let arrived = self
-            .noise
-            .read_message(&hello, &mut payload)
-            .ok()
-            .and_then(|len| payload[..len].first_chunk::<TIMESTAMP_LEN>().copied())
-            .and_then(|timestamp| {
-                let nanos = i128::from(u64::from_be_bytes(timestamp));
-                jiff::Timestamp::from_nanosecond(nanos).ok()
-            })
-            .zip(
-                self.noise
-                    .get_remote_static()
-                    .and_then(|key| <[u8; KEY_LEN]>::try_from(key).ok()),
-            );
-        match arrived {
-            Some((timestamp, key)) => {
-                self.hello = Hello::Arrived { key, timestamp };
+        if self.inbound.len() < wire_len {
+            self.inbound.reserve_exact(wire_len - self.inbound.len());
+            return;
+        }
+        if self.inbound.len() > wire_len {
+            return self.refuse();
+        }
+        match self.decrypt(wire_len) {
+            Some(state) => {
+                self.state = state;
                 self.inbound = Vec::new();
             }
             None => self.refuse(),
         }
+    }
+
+    fn decrypt(&mut self, wire_len: usize) -> Option<State> {
+        let slot = RepresentativeSlot::default();
+        let mut noise = builder(&self.prologue, &slot)
+            .ok()?
+            .local_private_key(&*self.private)
+            .ok()?
+            .build_responder()
+            .ok()?;
+        let hello = ServerPublic::restore(&mut self.inbound, wire_len);
+        let mut payload = Zeroizing::new([0; TIMESTAMP_LEN + MAX_PADDING]);
+        let len = noise.read_message(hello, &mut payload[..]).ok()?;
+        let key = <[u8; KEY_LEN]>::try_from(noise.get_remote_static()?).ok()?;
+        let timestamp = payload[..len].first_chunk::<TIMESTAMP_LEN>()?;
+        let nanos = i128::from(u64::from_be_bytes(*timestamp));
+        let timestamp = jiff::Timestamp::from_nanosecond(nanos).ok()?;
+        Some(State::Arrived {
+            noise: Box::new(noise),
+            slot,
+            key,
+            timestamp,
+        })
     }
 }

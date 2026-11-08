@@ -2,12 +2,13 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use curve25519_dalek::MontgomeryPoint;
+use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768KeyPair, MlKem768PublicKey};
 use rand_core::{TryCryptoRng, TryRng};
 use snow::Error;
-use snow::params::{CipherChoice, DHChoice, HashChoice};
+use snow::params::{CipherChoice, DHChoice, HashChoice, KemChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
-use snow::types::{Cipher, Dh, Hash, Random};
-use zeroize::Zeroize;
+use snow::types::{Cipher, Dh, Hash, Kem, Random};
+use zeroize::{Zeroize, Zeroizing};
 
 const KEY_LEN: usize = 32;
 
@@ -58,6 +59,101 @@ impl CryptoResolver for HiddenResolver {
 
     fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
         DefaultResolver.resolve_cipher(choice)
+    }
+
+    fn resolve_kem(&self, choice: &KemChoice) -> Option<Box<dyn Kem>> {
+        match choice {
+            KemChoice::Kyber1024 => Some(Box::new(MlKem::default())),
+        }
+    }
+}
+
+/// ML-KEM-768 (FIPS 203), offered where snow names Kyber1024, the one KEM it
+/// knows; snow sizes the KEM's messages by what it reports.
+#[derive(Default)]
+pub(super) struct MlKem {
+    keys: Option<MlKem768KeyPair>,
+}
+
+impl MlKem {
+    pub(super) const PUBLIC_KEY_LEN: usize = 1184;
+    pub(super) const CIPHERTEXT_LEN: usize = 1088;
+    const SHARED_SECRET_LEN: usize = 32;
+    const SEED_LEN: usize = 64;
+}
+
+impl Kem for MlKem {
+    fn name(&self) -> &'static str {
+        "Kyber1024"
+    }
+
+    fn pub_len(&self) -> usize {
+        Self::PUBLIC_KEY_LEN
+    }
+
+    fn ciphertext_len(&self) -> usize {
+        Self::CIPHERTEXT_LEN
+    }
+
+    fn shared_secret_len(&self) -> usize {
+        Self::SHARED_SECRET_LEN
+    }
+
+    /// Generates a key pair. snow's `Kem` cannot report a failure, so a
+    /// random source that fails aborts rather than yield a key from zeros.
+    fn generate(&mut self, rng: &mut dyn Random) {
+        let mut seed = Zeroizing::new([0; Self::SEED_LEN]);
+        rng.try_fill_bytes(&mut *seed)
+            .expect("the system's random source works");
+        self.keys = Some(mlkem768::generate_key_pair(*seed));
+    }
+
+    fn pubkey(&self) -> &[u8] {
+        self.keys
+            .as_ref()
+            .map_or(&[], |keys| keys.public_key().as_slice())
+    }
+
+    fn encapsulate(
+        &self,
+        pubkey: &[u8],
+        shared_secret_out: &mut [u8],
+        ciphertext_out: &mut [u8],
+    ) -> Result<(usize, usize), Error> {
+        let pubkey = pubkey
+            .get(..Self::PUBLIC_KEY_LEN)
+            .and_then(|key| <[u8; Self::PUBLIC_KEY_LEN]>::try_from(key).ok())
+            .map(MlKem768PublicKey::from)
+            .filter(mlkem768::validate_public_key)
+            .ok_or(Error::Kem)?;
+        let mut randomness = Zeroizing::new([0; Self::SHARED_SECRET_LEN]);
+        getrandom::fill(&mut *randomness).map_err(|_| Error::Rng)?;
+        let (ciphertext, shared) = mlkem768::encapsulate(&pubkey, *randomness);
+        let shared = Zeroizing::new(shared);
+        shared_secret_out
+            .get_mut(..Self::SHARED_SECRET_LEN)
+            .ok_or(Error::Kem)?
+            .copy_from_slice(&*shared);
+        ciphertext_out
+            .get_mut(..Self::CIPHERTEXT_LEN)
+            .ok_or(Error::Kem)?
+            .copy_from_slice(ciphertext.as_slice());
+        Ok((Self::SHARED_SECRET_LEN, Self::CIPHERTEXT_LEN))
+    }
+
+    fn decapsulate(&self, ciphertext: &[u8], shared_secret_out: &mut [u8]) -> Result<usize, Error> {
+        let keys = self.keys.as_ref().ok_or(Error::Kem)?;
+        let ciphertext = ciphertext
+            .get(..Self::CIPHERTEXT_LEN)
+            .and_then(|bytes| <[u8; Self::CIPHERTEXT_LEN]>::try_from(bytes).ok())
+            .map(MlKem768Ciphertext::from)
+            .ok_or(Error::Kem)?;
+        let shared = Zeroizing::new(mlkem768::decapsulate(keys.private_key(), &ciphertext));
+        shared_secret_out
+            .get_mut(..Self::SHARED_SECRET_LEN)
+            .ok_or(Error::Kem)?
+            .copy_from_slice(&*shared);
+        Ok(Self::SHARED_SECRET_LEN)
     }
 }
 

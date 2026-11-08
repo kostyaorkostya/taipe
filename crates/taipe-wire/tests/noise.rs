@@ -37,7 +37,7 @@ fn hello_to(
 ) -> (ClientHandshake, ServerHandshake) {
     let (client, hello) =
         ClientHandshake::start(client_service, &client.private, pinned, now()).unwrap();
-    let mut server = ServerHandshake::new("ingest", &server.private, &server.public).unwrap();
+    let mut server = ServerHandshake::new("ingest", &server.private, &server.public);
     server.push(&hello);
     (client, server)
 }
@@ -170,6 +170,88 @@ fn a_stream_ending_inside_a_frame_is_truncated() {
     server.open(&mut data).unwrap();
     assert_eq!(data, b"");
     assert!(matches!(server.end(), Err(TransportError::Truncated)));
+}
+
+#[test]
+fn a_failed_session_refuses_everything_after() {
+    let (mut client, mut server, _) = established(b"");
+    let mut frames = Vec::new();
+    client.seal(b"first", &mut frames).unwrap();
+    let last = frames.len() - 1;
+    frames[last] ^= 1;
+    server.push(&frames);
+    let mut data = Vec::new();
+    assert!(server.open(&mut data).is_err());
+    assert_eq!(data, b"");
+
+    let mut good = Vec::new();
+    client.seal(b"second", &mut good).unwrap();
+    server.push(&good);
+    assert!(matches!(
+        server.open(&mut data),
+        Err(TransportError::Poisoned)
+    ));
+    let mut out = Vec::new();
+    assert!(matches!(
+        server.seal(b"reply", &mut out),
+        Err(TransportError::Poisoned)
+    ));
+    assert_eq!(out, b"");
+}
+
+#[test]
+fn a_frame_sent_again_fails_to_open() {
+    let (mut client, mut server, _) = established(b"");
+    let mut frame = Vec::new();
+    client.seal(b"once", &mut frame).unwrap();
+    server.push(&frame);
+    let mut data = Vec::new();
+    server.open(&mut data).unwrap();
+    assert_eq!(data, b"once");
+    server.push(&frame);
+    let opened = server.open(&mut data);
+    assert_eq!(data, b"once");
+    if opened.is_ok() {
+        assert!(matches!(server.end(), Err(TransportError::Truncated)));
+        server.push(&vec![0; usize::from(u16::MAX)]);
+        assert!(server.open(&mut data).is_err());
+    }
+    assert_eq!(data, b"once");
+}
+
+/// Returns a header whose length field unmasks to `len` at a server whose
+/// static public key is `server`.
+fn header(server: &[u8; KEY_LEN], len: u16) -> Vec<u8> {
+    let representative = [0x55; KEY_LEN];
+    let mask = blake3::Hasher::new_derive_key("taipe hello length v1")
+        .update(server)
+        .update(&representative)
+        .finalize();
+    let len = len.to_be_bytes();
+    let mut header = representative.to_vec();
+    header.push(len[0] ^ mask.as_bytes()[0]);
+    header.push(len[1] ^ mask.as_bytes()[1]);
+    header
+}
+
+#[test]
+fn a_hello_longer_than_any_is_discarded_from_its_header() {
+    let server_keys = keys();
+    let (_, longest) = (0..64)
+        .map(|_| {
+            ClientHandshake::start("ingest", &keys().private, &server_keys.public, now())
+                .unwrap()
+                .1
+                .len()
+        })
+        .fold((0, 0), |(_, longest), len| (0, longest.max(len)));
+    let mut server = ServerHandshake::new("ingest", &server_keys.private, &server_keys.public);
+    server.push(&header(&server_keys.public, u16::MAX));
+    assert_eq!(server.hello(), Hello::Discarding);
+    let mut server = ServerHandshake::new("ingest", &server_keys.private, &server_keys.public);
+    let fits = u16::try_from(longest - KEY_LEN - 2).unwrap();
+    server.push(&header(&server_keys.public, fits));
+    assert_eq!(server.hello(), Hello::Pending);
 }
 
 proptest! {

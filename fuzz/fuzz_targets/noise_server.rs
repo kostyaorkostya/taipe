@@ -32,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let piece = usize::from(control >> 1) + 1;
-    let mut server = ServerHandshake::new("ingest", &SERVER.private, &SERVER.public).unwrap();
+    let mut server = ServerHandshake::new("ingest", &SERVER.private, &SERVER.public);
     if control & 1 == 0 {
         for chunk in rest.chunks(piece) {
             server.push(chunk);
