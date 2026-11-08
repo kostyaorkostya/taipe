@@ -43,6 +43,7 @@ const CONFIG: Config = Config {
     memory_budget: 64 << 20,
     max_connections: 64,
     retry_after: Duration::from_secs(5),
+    drain_timeout: Duration::from_secs(10),
     max_handshakes: 64,
     max_handshakes_per_source: 16,
     handshake_timeout_min: Duration::from_secs(10),
@@ -673,4 +674,103 @@ fn an_ipv6_source_is_its_64_and_a_mapped_ipv4_one_its_address() {
     assert_ne!(source("192.0.2.7"), source("192.0.2.8"));
     assert_eq!(source("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
     assert_eq!(source("192.0.2.7").to_string(), "192.0.2.7");
+}
+
+/// Starts `front` accepting what the returned arrivals hand it, until the
+/// returned sender stops it; the handle resolves once its accept loop has
+/// returned.
+fn listen_until(
+    front: &Rc<Front>,
+) -> (
+    Arrivals,
+    futures_channel::oneshot::Sender<()>,
+    compio::runtime::JoinHandle<()>,
+) {
+    let arrivals = Arrivals::default();
+    let listener = arrivals.clone();
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let front = Rc::clone(front);
+    let running = compio::runtime::spawn(async move {
+        front
+            .run(listener, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    (arrivals, stop, running)
+}
+
+#[compio::test]
+async fn stopping_closes_handshakes_in_progress_at_once() {
+    let config = Config {
+        handshake_timeout_min: Duration::from_secs(60),
+        handshake_timeout_max: Duration::from_secs(60),
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let (arrivals, stop, running) = listen_until(&front);
+    let mut idle = arrivals.arrive(1);
+    settle().await;
+    let stopped = Instant::now();
+    stop.send(()).unwrap();
+    within_limit(running).await.unwrap();
+    assert!(stopped.elapsed() < Duration::from_secs(5));
+    assert_eq!(read_to_end(&mut idle).await, b"");
+}
+
+#[compio::test]
+async fn stopping_ends_each_connection_once_it_has_answered() {
+    let (front, _, _running) = front().await;
+    let (arrivals, stop, running) = listen_until(&front);
+    let mut collector = shake(arrivals.arrive(1), WRITER).await;
+    collector.hello().await;
+    stop.send(()).unwrap();
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
+    assert_eq!(collector.event().await, None);
+    within_limit(running).await.unwrap();
+}
+
+/// Returns a front whose worker reads requests but never answers them.
+async fn stalled_front(config: Config) -> Rc<Front> {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Ingest>(&mut theirs, None, BUILD, MAX_FRAME, |_, _| {
+            loop {
+                thread::park();
+            }
+        });
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    Rc::new(Front::new(config, key, acl, client).unwrap())
+}
+
+#[compio::test]
+async fn connections_still_open_past_the_drain_timeout_are_dropped() {
+    let config = Config {
+        drain_timeout: Duration::from_millis(300),
+        ..CONFIG
+    };
+    let front = stalled_front(config).await;
+    let (arrivals, stop, running) = listen_until(&front);
+    let mut collector = shake(arrivals.arrive(1), WRITER).await;
+    collector.hello().await;
+    collector.client.head(Path::new("/never")).unwrap();
+    collector.flush().await;
+    settle().await;
+    let stopped = Instant::now();
+    stop.send(()).unwrap();
+    within_limit(running).await.unwrap();
+    let took = stopped.elapsed();
+    assert!(
+        (Duration::from_millis(250)..Duration::from_secs(5)).contains(&took),
+        "took {took:?}"
+    );
+    assert_eq!(collector.event().await, None);
 }

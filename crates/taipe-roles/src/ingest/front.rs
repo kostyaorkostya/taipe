@@ -58,6 +58,13 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub retry_after: Duration,
+    /// How long a stopping front waits for its connections to finish what
+    /// they read before it drops them, such as `10s`.
+    #[serde(
+        default = "Config::default_drain_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub drain_timeout: Duration,
     /// Handshakes in progress at once, past which the front stops accepting.
     #[serde(default = "Config::default_max_handshakes")]
     pub max_handshakes: usize,
@@ -89,6 +96,7 @@ impl Default for Config {
             memory_budget: Self::default_memory_budget(),
             max_connections: Self::default_max_connections(),
             retry_after: Self::default_retry_after(),
+            drain_timeout: Self::default_drain_timeout(),
             max_handshakes: Self::default_max_handshakes(),
             max_handshakes_per_source: Self::default_max_handshakes_per_source(),
             handshake_timeout_min: Self::default_handshake_timeout_min(),
@@ -116,6 +124,10 @@ impl Config {
 
     fn default_retry_after() -> Duration {
         Duration::from_secs(5)
+    }
+
+    fn default_drain_timeout() -> Duration {
+        Duration::from_secs(10)
     }
 
     fn default_max_handshakes() -> usize {
@@ -177,6 +189,15 @@ pub struct Front {
     handshake_timeout: Duration,
     max_handshakes: usize,
     max_handshakes_per_source: usize,
+    drain_timeout: Duration,
+    /// Fired when the front stops: handshakes in progress end, and a
+    /// connection that completes one is closed at once.
+    stopping: Latch,
+    /// Fired when the drain times out: every connection ends where it is.
+    aborting: Latch,
+    /// Connections the accept loop serves, until each task ends.
+    tasks: Cell<usize>,
+    task_ended: Event,
 }
 
 impl Front {
@@ -229,6 +250,11 @@ impl Front {
             handshake_timeout: config.handshake_timeout(),
             max_handshakes: config.max_handshakes,
             max_handshakes_per_source: config.max_handshakes_per_source,
+            drain_timeout: config.drain_timeout,
+            stopping: Latch::default(),
+            aborting: Latch::default(),
+            tasks: Cell::new(0),
+            task_ended: Event::new(),
         })
     }
 
@@ -256,12 +282,12 @@ impl Front {
                     break;
                 }
                 if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
-                    return;
+                    return self.drain().await;
                 }
             }
             let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
                 Either::Left((accepted, _)) => accepted,
-                Either::Right(((), _)) => return,
+                Either::Right(((), _)) => return self.drain().await,
             };
             let (stream, source) = match accepted {
                 Ok(accepted) => accepted,
@@ -276,13 +302,43 @@ impl Front {
                 continue;
             };
             let deadline = Instant::now() + self.handshake_timeout;
-            let front = Rc::clone(self);
+            let task = TaskGuard::new(self);
             compio::runtime::spawn(async move {
-                if let Err(error) = front.serve_counted(stream, deadline, Some(slot)).await {
+                if let Err(error) = task.0.serve_counted(stream, deadline, Some(slot)).await {
                     debug!(%source, %error, "connection failed");
                 }
             })
             .detach();
+        }
+    }
+
+    /// Stops the accept loop's connections: those shaking hands close at once,
+    /// the others end once they have answered what they read. Those still
+    /// open after the drain timeout are dropped where they are. Returns once
+    /// none is left.
+    async fn drain(&self) {
+        self.stopping.fire();
+        self.close_all(Reason::Shutdown);
+        let mut drained = pin!(compio::time::sleep(self.drain_timeout));
+        loop {
+            let ended = self.task_ended.listen();
+            if self.tasks.get() == 0 {
+                return;
+            }
+            if let Either::Right(((), _)) = select(pin!(ended), drained.as_mut()).await {
+                break;
+            }
+        }
+        warn!(
+            connections = self.tasks.get(),
+            "dropping connections still open after the drain timeout"
+        );
+        self.aborting.fire();
+        while self.tasks.get() > 0 {
+            let ended = self.task_ended.listen();
+            if self.tasks.get() > 0 {
+                ended.await;
+            }
         }
     }
 
@@ -320,13 +376,33 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
+        let served = pin!(self.serve_until_aborted(stream, deadline, slot));
+        match select(served, pin!(self.aborting.fired())).await {
+            Either::Left((served, _)) => served,
+            Either::Right(((), _)) => Ok(()),
+        }
+    }
+
+    async fn serve_until_aborted<S, P: Hash + Eq>(
+        &self,
+        stream: S,
+        deadline: Instant,
+        slot: Option<HandshakeSlot<P>>,
+    ) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
         let (mut reader, writer) = stream.split();
         let established = {
             let handshake = pin!(self.handshake(&mut reader));
-            let deadline = pin!(compio::time::sleep_until(deadline));
-            match select(handshake, deadline).await {
+            let timeout = pin!(compio::time::sleep_until(deadline));
+            let stopped = pin!(self.stopping.fired());
+            let ends = pin!(select(timeout, stopped));
+            match select(handshake, ends).await {
                 Either::Left((established, _)) => established?,
-                Either::Right(((), _)) => None,
+                Either::Right(_) => None,
             }
         };
         drop(slot);
@@ -340,6 +416,10 @@ impl Front {
             readable: Event::new(),
             writable: Event::new(),
         });
+        if self.stopping.is_fired() {
+            connection.close(Reason::Shutdown);
+            return self.drive(identity, &connection, reader, writer).await;
+        }
         if self.open.get() >= self.max_connections {
             debug!(?identity, "connection turned away");
             connection.close(Reason::Busy {
@@ -681,6 +761,49 @@ impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
         }
         self.handshakes.count.set(self.handshakes.count.get() - 1);
         self.handshakes.ended.notify(usize::MAX);
+    }
+}
+
+/// A flag that, once fired, stays fired, and wakes whoever waits for it.
+#[derive(Default)]
+struct Latch {
+    fired: Cell<bool>,
+    event: Event,
+}
+
+impl Latch {
+    fn fire(&self) {
+        self.fired.set(true);
+        self.event.notify(usize::MAX);
+    }
+
+    fn is_fired(&self) -> bool {
+        self.fired.get()
+    }
+
+    async fn fired(&self) {
+        let fired = self.event.listen();
+        if !self.fired.get() {
+            fired.await;
+        }
+    }
+}
+
+/// Counts a connection task of the accept loop until the task ends, holding
+/// the front for it.
+struct TaskGuard(Rc<Front>);
+
+impl TaskGuard {
+    fn new(front: &Rc<Front>) -> Self {
+        front.tasks.set(front.tasks.get() + 1);
+        Self(Rc::clone(front))
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.tasks.set(self.0.tasks.get() - 1);
+        self.0.task_ended.notify(usize::MAX);
     }
 }
 

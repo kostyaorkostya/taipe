@@ -1372,6 +1372,15 @@ ingest server's redaction rules did not recognise when it arrived.
   stops the fronts first, which stop accepting and drain, then the workers,
   the ACL servers, the admin server and the indexer; systemd kills what
   remains after `TimeoutStopSec=`.
+- A stopping front stops accepting and closes the connections still
+  shaking hands at once, as the server is going away for everyone; a
+  connection whose handshake completes just then is told `SHUTDOWN` with its
+  hello. The others end with `SHUTDOWN` once they have answered what they
+  read. After a drain timeout, 10 s by default, it drops those still open,
+  such as one whose collector stopped reading or whose request the worker
+  has not answered, so a stopping front ends on its own rather than at
+  systemd's kill. It then closes its channels, and the worker and the ACL
+  server see them end.
 
 ## Ingestion
 

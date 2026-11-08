@@ -18,7 +18,6 @@ use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::{acl, indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
-use taipe_wire::ingest::Reason;
 use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
 
@@ -205,7 +204,8 @@ pub enum FrontError {
 /// `key`, and passes their requests over `channels` to the ingest worker once
 /// the ACL server allows them, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
-/// drained and both channels have closed.
+/// drained, or the drain timeout dropped them, and both channels have
+/// closed.
 ///
 /// # Errors
 ///
@@ -226,7 +226,6 @@ pub async fn ingest_front(
     let acl_driver = compio::runtime::spawn(acl_driver);
     let front = Rc::new(Front::new(config.ingest, key, acl, worker)?);
     front.run(listener, stop).await;
-    front.close_all(Reason::Shutdown);
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
     acl_driver.await.map_err(|_| FrontError::Driver)??;
