@@ -1,6 +1,8 @@
 //! Query: the query front passes query CLIs' requests to the query worker,
 //! which reads every topic's log and index.
 
+pub mod front;
+mod schedule;
 mod show;
 mod worker;
 
@@ -113,6 +115,8 @@ pub enum SearchError {
     NotIndexed,
     #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
     StaleCursor(Lsn),
+    #[error("cursor is for another order")]
+    CursorOrder,
     #[error("invalid query: {0}")]
     Invalid(String),
     #[error("the search was stopped")]

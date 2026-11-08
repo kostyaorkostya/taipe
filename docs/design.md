@@ -1171,8 +1171,10 @@ ingest server's redaction rules did not recognise when it arrived.
   stays open, since `search` and `read` are separate capabilities: `DENIED`
   without the capability, for a revoked identity or a deleted topic;
   `INVALID` with a `detail` the agent can act on, never the server's
-  storage errors; `NOT_INDEXED` before the indexer first reaches the topic;
-  `STALE` for a cursor or reference the log or index no longer holds;
+  storage errors; `NOT_INDEXED` before the indexer first reaches the topic,
+  or for a search of a topic nothing was written to yet; `STALE` for a
+  cursor or reference the log or index no longer holds, a cursor of
+  another order, or a reference into a topic nothing was written to;
   `DEADLINE` for a search that ran past its budget; `BUSY` with a wait for
   one refused before it ran; `UNAVAILABLE` when storage failed or the
   worker is restarting; `UNSUPPORTED` for a request kind the server does
@@ -1257,19 +1259,22 @@ ingest server's redaction rules did not recognise when it arrived.
   protocol and a worker that holds the databases, so the process reachable
   from the network holds no database, and the one holding the databases is
   not reachable from the network.
-- Each serves on one thread. A front runs compio and serves every
-  connection; a worker runs blocking SQLite and handles requests one at a
+- A front runs compio on one thread and serves every connection. A worker
+  runs blocking SQLite and handles the requests of one channel one at a
   time, in the order they arrive, for every topic. The ingest worker reaches
   each topic's log through `Logs`, and asks it to create a log only for a
-  topic the registry lists (see Topic registry); the query worker reaches
-  each topic's log and index through `Readers`, read-only. Under `synchronous=NORMAL` an
-  append costs CPU rather than an fsync, and a search is bounded by its
-  deadline and by its
-  caps, so one thread serves both until measured otherwise; more workers
-  would each get a channel of their own.
-- A front hands a connection's requests to its worker in the order it read
-  them, so a collector's pipelined appends reach the log in the order it
-  sent them. Out of order, every append after the first misplaced one would
+  topic the registry lists (see Topic registry); under `synchronous=NORMAL`
+  an append costs CPU rather than an fsync, so one thread serves it. The
+  query worker reaches each topic's log and index through `Readers`,
+  read-only, on two threads by default, each with a channel, a cancels
+  table and readers of its own; WAL lets their reads run side by side, so
+  one long search does not hold up every other.
+- The fronts share what precedes a protocol: accepting connections, the
+  caps and timeout on handshakes, answering a hello once the ACL server
+  allows it, frames, and the drain when the front stops.
+- The ingest front hands a connection's requests to its worker in the order
+  it read them, so a collector's pipelined appends reach the log in the
+  order it sent them. Out of order, every append after the first misplaced one would
   end in `Conflict` and a resynchronisation. It asks its ACL server about
   each request as it reads it, so the questions overlap, and calls the
   worker for a request only once its own answer and every earlier
@@ -1279,11 +1284,42 @@ ingest server's redaction rules did not recognise when it arrived.
   keeps one collector's backfill from filling the channel. The ingest
   front's memory budget bounds what all of them hold together (see Ingest
   messages).
-- The query front gives every search a deadline, from the budget the query
-  CLI sent, clamped to the server's maximum, or the server's default, and
-  connects to its worker with a cancels table, so a CLI that goes away
-  stops its search by the front dropping the call. The ingest front sets
-  no deadline and sends no cancels: a skipped append would turn every
+- The query front shares its worker's time fairly between topics, and
+  within a topic between identities. Each topic, and each identity within
+  it, has a virtual time: the worker time it has used. A free channel goes
+  to the topic with the least, and within it to the identity with the
+  least, whose oldest request runs (start-time fair queuing, as in Linux's
+  EEVDF). A request is charged an estimate of its cost when it starts, from
+  its identity's recent requests, so that one topic cannot take every free
+  channel before its first charge lands, and the estimate is corrected by
+  the worker time measured once it is answered: a search costs from
+  milliseconds to its whole budget, and its cost is known only afterwards.
+  A topic or identity that becomes busy again starts no more than 250 ms of
+  worker time behind the others, so a burst after a quiet spell runs next
+  without banking more, and one that ran over its share keeps that debt
+  while idle. With one topic busy, it gets every channel.
+- The front keeps one call in flight on each channel, so that it, not the
+  worker's queue, decides what runs next; the gap between calls is a
+  socketpair round trip. A call stays on its channel until the worker
+  answers, even past its deadline, so a search that overruns inside FTS5
+  is charged in full. Nothing is preempted: an interrupted search returns
+  nothing, so stopping one to make room would waste its work and could
+  starve an expensive query; two channels are what keep a long search from
+  holding up the rest.
+- Every search gets a deadline, from the budget the query CLI sent,
+  clamped to the server's maximum, 5 s, or the server's default, 2 s, and
+  every `show` one of 1 s, all counted from when the front read the
+  request, so that its wait for its turn counts. A request whose deadline
+  passes in the queue, or which would have less than 50 ms left when its
+  turn comes, is answered `BUSY` without running. Requests queue up to 64
+  per identity and 256 per topic; one past them is answered `BUSY` with a
+  jittered wait. A CLI that goes away has its queued requests skipped and
+  its running one cancelled through the cancels table. Connections are
+  capped at 1024 in all and 64 per identity, each with at most 4 requests
+  in flight, so a front holds about 512 MiB of requests and answers at
+  most, every one within a message; one with nothing in flight for 30 s
+  ends with `IDLE`.
+- The ingest front sets no deadline and sends no cancels: a skipped append would turn every
   pipelined append after it into a `Conflict` and a resynchronisation,
   while one that runs late only costs time, and a collector that gave up
   reconnects and resends, which conditional appends make safe.

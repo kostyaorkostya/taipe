@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 compio = { workspace = true, features = ["io", "net", "time"] }
 futures-channel.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 local-event.workspace = true
 getrandom.workspace = true
 jiff = { workspace = true, features = ["serde"] }

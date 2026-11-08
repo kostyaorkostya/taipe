@@ -1,0 +1,536 @@
+use std::os::unix::net;
+use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::net::UnixStream;
+use curve25519_dalek::MontgomeryPoint;
+use taipe_core::index::conformance::Lines;
+use taipe_core::index::{
+    Checkpoint, Doc, DocId, Header, IndexRead, Indexer, MemoryIndex, Parsers, Step, Timestamp,
+    Watch,
+};
+use taipe_core::log::conformance::{push, stream};
+use taipe_core::log::{
+    Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
+};
+use taipe_core::registry::{
+    Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
+};
+use taipe_core::search::{
+    GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
+};
+use taipe_ipc::{BuildId, Cancels, Client};
+use taipe_roles::acl::{self, Acl};
+use taipe_roles::query::front::{Config, Front};
+use taipe_roles::query::{Queries, Worker};
+use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
+use taipe_wire::query::{Event, Failure, Hello, QueryClient, Reason, ShowArgs};
+use zeroize::Zeroizing;
+
+const TOPIC: TopicId = TopicId([1; 16]);
+const READER: IdentityId = IdentityId([7; 16]);
+const SEARCHER: IdentityId = IdentityId([8; 16]);
+const OTHER: IdentityId = IdentityId([9; 16]);
+const SERVER: u8 = 42;
+const BUILD: BuildId = BuildId([3; 32]);
+const MAX_FRAME: usize = 1 << 21;
+
+fn config() -> Config {
+    Config {
+        handshake_timeout_min: Duration::from_secs(10),
+        handshake_timeout_max: Duration::from_secs(10),
+        ..Config::default()
+    }
+}
+
+fn public(n: u8) -> [u8; 32] {
+    MontgomeryPoint::mul_base_clamped([n; 32]).to_bytes()
+}
+
+fn apply(registry: &mut MemoryRegistry, change: Change) {
+    registry.apply(change, Timestamp(0)).unwrap();
+}
+
+/// Returns a registry where `READER` and `OTHER` read and search `TOPIC`, and
+/// `SEARCHER` only searches it.
+fn registry() -> MemoryRegistry {
+    let mut registry = MemoryRegistry::new();
+    apply(
+        &mut registry,
+        Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        },
+    );
+    for (id, read) in [(READER, true), (SEARCHER, false), (OTHER, true)] {
+        apply(
+            &mut registry,
+            Change::AddIdentity {
+                id,
+                name: format!("cli {}", id.0[0]),
+                key: PublicKey(public(id.0[0])),
+                capabilities: Capabilities {
+                    read,
+                    search: true,
+                    ..Capabilities::default()
+                },
+                topic: Some(TOPIC),
+            },
+        );
+    }
+    registry
+}
+
+async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let mut reader = registry.reader();
+    let started = jiff::Timestamp::now();
+    thread::spawn(move || {
+        let config = acl::Config {
+            accesses: vec![Access::Read, Access::Search],
+            freshness: Duration::from_secs(120),
+            recorded: 256,
+        };
+        acl::Server::new(&mut reader, config, started)
+            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .unwrap();
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, BUILD, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    client
+}
+
+/// An index that searches as [`GrepSearch`] does, except that a search for
+/// `slow` runs until it is told to stop.
+struct Slow(GrepSearch<MemoryIndex>);
+
+impl IndexRead for Slow {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.0.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.0.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.0.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.0.scan(after, upto, limit)
+    }
+}
+
+impl Search for Slow {
+    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+        if query.terms.iter().any(|term| term == "slow") {
+            loop {
+                interrupt.check()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.0.search(query, interrupt)
+    }
+}
+
+struct SlowReaders {
+    log: MemoryLog,
+    index: Slow,
+}
+
+impl Readers for SlowReaders {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok((topic == TOPIC).then_some(&self.log as &dyn LogRead))
+    }
+
+    fn index(&mut self, topic: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok((topic == TOPIC).then_some(&self.index as &dyn SearchIndex))
+    }
+}
+
+fn readers() -> SlowReaders {
+    let mut log = MemoryLog::new(TOPIC);
+    let lines: Vec<String> = ["alpha", "beta", "gamma"]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    push(&mut log, &stream(1, "a"), "lines", &lines);
+    let mut index = MemoryIndex::new();
+    let indexer = Indexer::new(
+        Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+        ReadLimit::entries(16),
+    );
+    indexer.recover(&log, &mut index).unwrap();
+    while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
+    SlowReaders {
+        log,
+        index: Slow(GrepSearch::new(index)),
+    }
+}
+
+/// Starts `lanes` query workers, each on a thread of its own with its own
+/// channel and cancels table.
+async fn workers(lanes: usize) -> Vec<Client<Queries>> {
+    let mut clients = Vec::new();
+    for _ in 0..lanes {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let cancels = Cancels::local();
+        let theirs_cancels = cancels.clone();
+        thread::spawn(move || {
+            let mut readers = readers();
+            Worker::new(&mut readers)
+                .serve(&mut theirs, Some(&theirs_cancels), BUILD, MAX_FRAME)
+                .unwrap();
+        });
+        let (client, driver) = Client::<Queries>::connect_cancellable(
+            UnixStream::from_std(ours).unwrap(),
+            cancels,
+            BUILD,
+            MAX_FRAME,
+        )
+        .await
+        .unwrap();
+        compio::runtime::spawn(driver).detach();
+        clients.push(client);
+    }
+    clients
+}
+
+async fn front_with(config: Config, lanes: usize) -> Rc<Front> {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    Rc::new(Front::new(config, key, acl, workers(lanes).await).unwrap())
+}
+
+fn open(front: &Rc<Front>) -> UnixStream {
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    let front = Rc::clone(front);
+    let theirs = UnixStream::from_std(theirs).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    compio::runtime::spawn(async move { front.serve(theirs, deadline).await.unwrap() }).detach();
+    UnixStream::from_std(ours).unwrap()
+}
+
+async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
+    compio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("the server answers or ends the connection")
+}
+
+/// Connects as `identity`, completing the handshake and reading the hello.
+async fn connect(front: &Rc<Front>, identity: IdentityId) -> Cli<UnixStream> {
+    let mut cli = shake(open(front), identity).await;
+    assert!(matches!(cli.event().await, Some(Event::Hello(_))));
+    cli
+}
+
+async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Cli<S> {
+    let (mut handshake, hello) = ClientHandshake::start(
+        Front::SERVICE,
+        &[identity.0[0]; 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let BufResult(written, _) = stream.write_all(hello).await;
+    written.unwrap();
+    let transport = loop {
+        let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
+        assert_ne!(read.unwrap(), 0, "the server answered the hello");
+        handshake.push(&chunk);
+        if let Some(transport) = handshake.finish().unwrap() {
+            break transport;
+        }
+    };
+    Cli {
+        client: QueryClient::new(),
+        transport,
+        stream,
+        data: Vec::new(),
+    }
+}
+
+struct Cli<S> {
+    client: QueryClient,
+    transport: Transport,
+    stream: S,
+    data: Vec<u8>,
+}
+
+impl<S: AsyncRead + AsyncWrite> Cli<S> {
+    async fn flush(&mut self) {
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        if out.is_empty() {
+            return;
+        }
+        let mut frames = Vec::new();
+        self.transport.seal(&out, &mut frames).unwrap();
+        let BufResult(written, _) = self.stream.write_all(frames).await;
+        written.unwrap();
+    }
+
+    async fn event(&mut self) -> Option<Event> {
+        loop {
+            self.transport.open(&mut self.data).unwrap();
+            self.client.push(&self.data);
+            self.data.clear();
+            if let Some(event) = self.client.next_event().unwrap() {
+                return Some(event);
+            }
+            let BufResult(read, chunk) =
+                within_limit(self.stream.read(Vec::with_capacity(1 << 16))).await;
+            if read.unwrap() == 0 {
+                return None;
+            }
+            self.transport.push(&chunk);
+        }
+    }
+
+    async fn search(&mut self, term: &str, budget: Option<Duration>) -> u64 {
+        let query = Query {
+            terms: vec![term.to_owned()],
+            ..Query::default()
+        };
+        let id = self.client.search(&query, budget).unwrap();
+        self.flush().await;
+        id
+    }
+
+    async fn page(&mut self, term: &str) -> Result<Page, Failure> {
+        self.search(term, None).await;
+        match self.event().await {
+            Some(Event::Search { answer, .. }) => answer,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[compio::test]
+async fn a_cli_searches_and_shows_through_the_front() {
+    let front = front_with(config(), 2).await;
+    let mut cli = connect(&front, READER).await;
+    let page = cli.page("beta").await.unwrap();
+    assert_eq!(page.hits.len(), 1);
+
+    cli.client
+        .show(&ShowArgs {
+            entry: page.hits[0].entry,
+            before: 1,
+            after: 1,
+            from: None,
+        })
+        .unwrap();
+    cli.flush().await;
+    let Some(Event::Show {
+        answer: Ok(shown), ..
+    }) = cli.event().await
+    else {
+        panic!("not shown");
+    };
+    let texts: Vec<_> = shown
+        .entries
+        .iter()
+        .map(|entry| entry.docs[0].text.as_str())
+        .collect();
+    assert_eq!(texts, ["alpha", "beta", "gamma"]);
+
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn a_request_without_its_capability_is_denied_and_the_next_answered() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, SEARCHER).await;
+    let page = cli.page("beta").await.unwrap();
+    cli.client
+        .show(&ShowArgs {
+            entry: page.hits[0].entry,
+            before: 0,
+            after: 0,
+            from: None,
+        })
+        .unwrap();
+    cli.flush().await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+    assert!(cli.page("gamma").await.is_ok());
+}
+
+#[compio::test]
+async fn an_invalid_query_is_answered_with_its_reason() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    let refused = cli.page("ab").await;
+    assert!(
+        matches!(&refused, Err(Failure::Invalid(detail)) if detail.contains("three characters")),
+        "{refused:?}"
+    );
+}
+
+#[compio::test]
+async fn clis_sharing_an_identity_connect_side_by_side() {
+    let front = front_with(config(), 1).await;
+    let mut clis = Vec::new();
+    for _ in 0..4 {
+        clis.push(connect(&front, READER).await);
+    }
+    for cli in &mut clis {
+        assert!(cli.page("alpha").await.is_ok());
+    }
+}
+
+#[compio::test]
+async fn an_identity_past_its_connections_is_told_to_come_back() {
+    let front = front_with(
+        Config {
+            max_connections_per_identity: 1,
+            ..config()
+        },
+        1,
+    )
+    .await;
+    let _first = connect(&front, READER).await;
+    let mut second = shake(open(&front), READER).await;
+    assert!(matches!(second.event().await, Some(Event::Hello(_))));
+    assert!(matches!(
+        second.event().await,
+        Some(Event::End(Reason::Busy { .. }))
+    ));
+    let mut other = connect(&front, OTHER).await;
+    assert!(other.page("alpha").await.is_ok());
+}
+
+#[compio::test]
+async fn an_idle_connection_is_ended() {
+    let front = front_with(
+        Config {
+            idle_timeout: Duration::from_millis(100),
+            ..config()
+        },
+        1,
+    )
+    .await;
+    let mut cli = connect(&front, READER).await;
+    assert!(cli.page("alpha").await.is_ok());
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Idle)));
+}
+
+#[compio::test]
+async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("slow", Some(Duration::from_millis(100))).await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Deadline),
+            ..
+        })
+    ));
+    assert!(cli.page("alpha").await.is_ok());
+}
+
+#[compio::test]
+async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
+    let front = front_with(config(), 1).await;
+    let mut slow = connect(&front, READER).await;
+    for _ in 0..4 {
+        slow.search("slow", Some(Duration::from_millis(300))).await;
+    }
+    compio::time::sleep(Duration::from_millis(50)).await;
+    let mut fast = connect(&front, OTHER).await;
+    let started = Instant::now();
+    assert!(fast.page("alpha").await.is_ok());
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[compio::test]
+async fn closing_every_connection_ends_each_once_it_has_answered() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("alpha", None).await;
+    compio::time::sleep(Duration::from_millis(50)).await;
+    front.close_all(Reason::Shutdown);
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Shutdown)));
+}
+
+#[compio::test]
+async fn the_hello_announces_the_cap_on_requests_in_flight() {
+    let front = front_with(config(), 1).await;
+    let mut cli = shake(open(&front), READER).await;
+    assert_eq!(
+        cli.event().await,
+        Some(Event::Hello(Hello {
+            max_in_flight: config().max_in_flight
+        }))
+    );
+}
+
+#[compio::test]
+async fn a_frame_that_fails_ends_the_connection() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    let mut frame = Vec::new();
+    cli.transport.seal(b"bytes", &mut frame).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    let BufResult(written, _) = cli.stream.write_all(frame).await;
+    written.unwrap();
+    loop {
+        let BufResult(read, _) = within_limit(cli.stream.read(Vec::with_capacity(1 << 16))).await;
+        if read.unwrap() == 0 {
+            break;
+        }
+    }
+}
+
+#[compio::test]
+async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("alpha", Some(Duration::from_millis(1))).await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+}
+
+#[compio::test]
+async fn budgets_too_short_to_run_are_refused() {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let config = Config {
+        show_budget: Duration::from_millis(40),
+        ..config()
+    };
+    assert!(Front::new(config, key, acl, workers(1).await).is_err());
+}

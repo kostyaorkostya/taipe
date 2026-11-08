@@ -150,6 +150,7 @@ impl From<search::SearchError> for SearchError {
     fn from(error: search::SearchError) -> Self {
         match error {
             search::SearchError::StaleCursor(lsn) => Self::StaleCursor(lsn),
+            search::SearchError::CursorOrder => Self::CursorOrder,
             search::SearchError::Interrupted => Self::Interrupted,
             search::SearchError::Storage(error) => Self::Read(error.into()),
             invalid => Self::Invalid(invalid.to_string()),

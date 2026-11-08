@@ -710,3 +710,38 @@ fn the_largest_show_fits_one_message() {
         Some(Event::Show { answer: Ok(read), .. }) if read == shown
     ));
 }
+
+#[test]
+fn a_cursor_of_another_order_is_refused() {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(&mut readers);
+    let newest = Query {
+        order: taipe_core::search::Order::Newest,
+        limit: 1,
+        ..Query::default()
+    };
+    let page = worker
+        .search(
+            Search {
+                topic: TOPIC,
+                query: newest.clone(),
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    let oldest = Query {
+        order: taipe_core::search::Order::Oldest,
+        after: page.next,
+        ..newest
+    };
+    assert_eq!(
+        worker.search(
+            Search {
+                topic: TOPIC,
+                query: oldest,
+            },
+            &Interrupt::NEVER,
+        ),
+        Err(SearchError::CursorOrder)
+    );
+}
