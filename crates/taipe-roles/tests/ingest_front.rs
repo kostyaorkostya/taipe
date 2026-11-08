@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
@@ -25,7 +25,7 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Config, Front, Listener};
+use taipe_roles::ingest::front::{Config, Front, Listener, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
@@ -44,7 +44,7 @@ const CONFIG: Config = Config {
     max_connections: 64,
     retry_after: Duration::from_secs(5),
     max_handshakes: 64,
-    max_handshakes_per_address: 16,
+    max_handshakes_per_source: 16,
     handshake_timeout_min: Duration::from_secs(10),
     handshake_timeout_max: Duration::from_secs(10),
 };
@@ -521,18 +521,18 @@ fn a_budget_too_small_for_one_window_is_refused() {
 /// in place of a socket on the network, and how many the front has taken.
 #[derive(Clone, Default)]
 struct Arrivals {
-    queue: Rc<RefCell<VecDeque<(UnixStream, IpAddr)>>>,
+    queue: Rc<RefCell<VecDeque<(UnixStream, u8)>>>,
     waker: Rc<Cell<Option<Waker>>>,
     taken: Rc<Cell<usize>>,
 }
 
 impl Arrivals {
-    /// Returns the collector's end of a connection arriving from `address`.
-    fn arrive(&self, address: IpAddr) -> UnixStream {
+    /// Returns the collector's end of a connection arriving from `source`.
+    fn arrive(&self, source: u8) -> UnixStream {
         let (ours, theirs) = net::UnixStream::pair().unwrap();
         self.queue
             .borrow_mut()
-            .push_back((UnixStream::from_std(theirs).unwrap(), address));
+            .push_back((UnixStream::from_std(theirs).unwrap(), source));
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
@@ -542,8 +542,9 @@ impl Arrivals {
 
 impl Listener for Arrivals {
     type Stream = UnixStream;
+    type Peer = u8;
 
-    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, IpAddr)>> {
+    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, u8)>> {
         poll_fn(|cx| {
             if let Some(arrived) = self.queue.borrow_mut().pop_front() {
                 self.taken.set(self.taken.get() + 1);
@@ -554,12 +555,6 @@ impl Listener for Arrivals {
             }
         })
     }
-}
-
-/// Returns an address of the range kept for documentation, which no network
-/// routes.
-fn address(n: u8) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
 }
 
 /// Starts `front` accepting what the returned arrivals hand it.
@@ -594,7 +589,7 @@ async fn settle() {
 async fn a_collector_appends_through_the_accept_loop() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
-    let mut collector = shake(arrivals.arrive(address(1)), WRITER).await;
+    let mut collector = shake(arrivals.arrive(1), WRITER).await;
     collector.hello().await;
     let path = Path::new("/a");
     let append = after(log::Head::empty(0), "accepted\n");
@@ -610,17 +605,17 @@ async fn a_collector_appends_through_the_accept_loop() {
 }
 
 #[compio::test]
-async fn an_address_past_its_handshakes_is_closed_unread() {
+async fn a_source_past_its_handshakes_is_closed_unread() {
     let config = Config {
-        max_handshakes_per_address: 2,
+        max_handshakes_per_source: 2,
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
-    let first = arrivals.arrive(address(1));
-    let second = arrivals.arrive(address(1));
-    let mut third = arrivals.arrive(address(1));
-    let elsewhere = arrivals.arrive(address(2));
+    let first = arrivals.arrive(1);
+    let second = arrivals.arrive(1);
+    let mut third = arrivals.arrive(1);
+    let elsewhere = arrivals.arrive(2);
     assert_eq!(read_to_end(&mut third).await, b"");
     for stream in [first, second, elsewhere] {
         shake(stream, WRITER).await.hello().await;
@@ -635,10 +630,10 @@ async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
     };
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
-    let first = arrivals.arrive(address(1));
+    let first = arrivals.arrive(1);
     settle().await;
     assert_eq!(arrivals.taken.get(), 1);
-    let second = arrivals.arrive(address(2));
+    let second = arrivals.arrive(2);
     settle().await;
     assert_eq!(
         arrivals.taken.get(),
@@ -660,11 +655,22 @@ async fn an_idle_connection_is_closed_at_the_handshake_timeout() {
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
     let opened = Instant::now();
-    let mut stream = arrivals.arrive(address(1));
+    let mut stream = arrivals.arrive(1);
     assert_eq!(read_to_end(&mut stream).await, b"");
     let held = opened.elapsed();
     assert!(
         (Duration::from_millis(250)..Duration::from_secs(2)).contains(&held),
         "held for {held:?}"
     );
+}
+
+#[test]
+fn an_ipv6_source_is_its_64_and_a_mapped_ipv4_one_its_address() {
+    let source = |address: &str| Source::from(address.parse::<IpAddr>().unwrap());
+    assert_eq!(source("2001:db8:1:2::1"), source("2001:db8:1:2:ffff::9"));
+    assert_ne!(source("2001:db8:1:2::1"), source("2001:db8:1:3::1"));
+    assert_eq!(source("::ffff:192.0.2.7"), source("192.0.2.7"));
+    assert_ne!(source("192.0.2.7"), source("192.0.2.8"));
+    assert_eq!(source("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
+    assert_eq!(source("192.0.2.7").to_string(), "192.0.2.7");
 }

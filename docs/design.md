@@ -827,11 +827,17 @@ prior art.
   connections reveals how far its hello got. It is drawn between 30 and 90
   seconds by default.
 - A front holds at most 1024 handshakes in progress, and 16 from one
-  address. At the first cap it stops accepting, so new connections wait in
+  source. At the first cap it stops accepting, so new connections wait in
   the listener's backlog, holding nothing of the server's; past the second
-  it closes a new connection from that address before reading anything
+  it closes a new connection from that source before reading anything
   from it, which tells a prober only that it opened too many. A connection
   leaves both counts when its handshake ends.
+- Over TCP a source is an IPv4 address or the /64 of an IPv6 one: a single
+  host is commonly given a whole /64, and counted by address it could pass
+  for countless sources. An IPv4 address that a dual-stack socket reports
+  mapped into IPv6 counts as itself, since all of them share one /64. What
+  a source is belongs to the listener, so the accept loop counts whatever
+  key its listener gives.
 - Not addressed: timing and volume patterns, and the TCP and IP layers.
 
 ### Identities

@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fmt::{self, Display};
 use std::future::{Future, poll_fn};
+use std::hash::Hash;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -59,10 +61,11 @@ pub struct Config {
     /// Handshakes in progress at once, past which the front stops accepting.
     #[serde(default = "Config::default_max_handshakes")]
     pub max_handshakes: usize,
-    /// Handshakes in progress at once from one address, past which a new
-    /// connection from it is closed unread.
-    #[serde(default = "Config::default_max_handshakes_per_address")]
-    pub max_handshakes_per_address: usize,
+    /// Handshakes in progress at once from one source, past which a new
+    /// connection from it is closed unread. Over TCP a source is an IPv4
+    /// address or an IPv6 /64.
+    #[serde(default = "Config::default_max_handshakes_per_source")]
+    pub max_handshakes_per_source: usize,
     /// The least time a connection is given for its handshake, such as `30s`.
     /// The time itself is drawn once per server, between this and the most.
     #[serde(
@@ -87,7 +90,7 @@ impl Default for Config {
             max_connections: Self::default_max_connections(),
             retry_after: Self::default_retry_after(),
             max_handshakes: Self::default_max_handshakes(),
-            max_handshakes_per_address: Self::default_max_handshakes_per_address(),
+            max_handshakes_per_source: Self::default_max_handshakes_per_source(),
             handshake_timeout_min: Self::default_handshake_timeout_min(),
             handshake_timeout_max: Self::default_handshake_timeout_max(),
         }
@@ -119,7 +122,7 @@ impl Config {
         1024
     }
 
-    fn default_max_handshakes_per_address() -> usize {
+    fn default_max_handshakes_per_source() -> usize {
         16
     }
 
@@ -148,7 +151,7 @@ impl Config {
 pub enum ConfigError {
     #[error(
         "ingest.line_ceiling, max_in_flight, max_connections, max_handshakes and \
-         max_handshakes_per_address must be more than zero"
+         max_handshakes_per_source must be more than zero"
     )]
     Zero,
     #[error("ingest.handshake_timeout_min must not be longer than handshake_timeout_max")]
@@ -173,12 +176,7 @@ pub struct Front {
     next_serial: Cell<u64>,
     handshake_timeout: Duration,
     max_handshakes: usize,
-    max_handshakes_per_address: usize,
-    /// Handshakes in progress, in all and by address.
-    handshakes: Cell<usize>,
-    handshakes_by_address: RefCell<HashMap<IpAddr, usize>>,
-    /// Notified when a handshake ends, so that the accept loop can go on.
-    handshake_ended: Signal,
+    max_handshakes_per_source: usize,
 }
 
 impl Front {
@@ -201,7 +199,7 @@ impl Front {
             || config.max_in_flight == 0
             || config.max_connections == 0
             || config.max_handshakes == 0
-            || config.max_handshakes_per_address == 0
+            || config.max_handshakes_per_source == 0
         {
             return Err(ConfigError::Zero);
         }
@@ -230,10 +228,7 @@ impl Front {
             next_serial: Cell::new(0),
             handshake_timeout: config.handshake_timeout(),
             max_handshakes: config.max_handshakes,
-            max_handshakes_per_address: config.max_handshakes_per_address,
-            handshakes: Cell::new(0),
-            handshakes_by_address: RefCell::default(),
-            handshake_ended: Signal::default(),
+            max_handshakes_per_source: config.max_handshakes_per_source,
         })
     }
 
@@ -243,14 +238,20 @@ impl Front {
     /// Each gets the server's handshake timeout from when it is accepted. At
     /// the cap on handshakes in progress the front stops accepting, so that
     /// new connections wait in the listener's backlog holding nothing; past
-    /// the cap for one address a new connection from it is closed before
+    /// the cap for one source a new connection from it is closed before
     /// anything is read from it, which tells a prober only that it opened too
     /// many.
-    pub async fn run(self: &Rc<Self>, listener: impl Listener, stop: impl Future<Output = ()>) {
+    pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
+        let handshakes = Rc::new(Handshakes::<L::Peer> {
+            max_per_source: self.max_handshakes_per_source,
+            count: Cell::new(0),
+            by_source: RefCell::default(),
+            ended: Signal::default(),
+        });
         let mut stop = pin!(stop);
         loop {
-            while self.handshakes.get() >= self.max_handshakes {
-                let ended = pin!(self.handshake_ended.wait());
+            while handshakes.count.get() >= self.max_handshakes {
+                let ended = pin!(handshakes.ended.wait());
                 if let Either::Right(((), _)) = select(ended, stop.as_mut()).await {
                     return;
                 }
@@ -259,7 +260,7 @@ impl Front {
                 Either::Left((accepted, _)) => accepted,
                 Either::Right(((), _)) => return,
             };
-            let (stream, address) = match accepted {
+            let (stream, source) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     warn!(%error, "cannot accept a connection");
@@ -267,15 +268,15 @@ impl Front {
                     continue;
                 }
             };
-            let Some(slot) = HandshakeSlot::take(self, address) else {
-                debug!(%address, "too many handshakes from one address");
+            let Some(slot) = HandshakeSlot::take(&handshakes, source.clone()) else {
+                debug!(%source, "too many handshakes from one source");
                 continue;
             };
             let deadline = Instant::now() + self.handshake_timeout;
             let front = Rc::clone(self);
             compio::runtime::spawn(async move {
                 if let Err(error) = front.serve_counted(stream, deadline, Some(slot)).await {
-                    debug!(%address, %error, "connection failed");
+                    debug!(%source, %error, "connection failed");
                 }
             })
             .detach();
@@ -300,16 +301,16 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
-        self.serve_counted(stream, deadline, None).await
+        self.serve_counted::<S, ()>(stream, deadline, None).await
     }
 
     /// Serves as [`serve`](Self::serve) does, counting the connection among
     /// the handshakes in progress through `slot` until its handshake ends.
-    async fn serve_counted<S>(
+    async fn serve_counted<S, P: Hash + Eq>(
         &self,
         stream: S,
         deadline: Instant,
-        slot: Option<HandshakeSlot>,
+        slot: Option<HandshakeSlot<P>>,
     ) -> io::Result<()>
     where
         S: Splittable,
@@ -574,56 +575,102 @@ impl Front {
 /// that needs no network.
 pub trait Listener {
     type Stream: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite> + 'static;
+    /// Who a connection comes from, as far as capping handshakes per source
+    /// goes.
+    type Peer: Hash + Eq + Clone + Display + 'static;
 
-    /// Returns the next connection, with the address it came from.
-    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, IpAddr)>>;
+    /// Returns the next connection, with where it came from.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Self::Peer)>>;
 }
 
 impl Listener for TcpListener {
     type Stream = TcpStream;
+    type Peer = Source;
 
-    async fn accept(&self) -> io::Result<(TcpStream, IpAddr)> {
+    async fn accept(&self) -> io::Result<(TcpStream, Source)> {
         let (stream, address) = Self::accept(self).await?;
-        Ok((stream, address.ip()))
+        Ok((stream, address.ip().into()))
     }
+}
+
+/// Where a TCP connection comes from: an IPv4 address, or the /64 an IPv6
+/// address is in, since one host is commonly given a whole /64 and could
+/// otherwise pass for countless sources.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Source {
+    V4(Ipv4Addr),
+    /// The upper 64 bits of the address.
+    V6(u64),
+}
+
+impl From<IpAddr> for Source {
+    /// An IPv4 address that a dual-stack socket reports mapped into IPv6 is
+    /// its IPv4 address, as every such address shares one /64.
+    fn from(address: IpAddr) -> Self {
+        match address {
+            IpAddr::V4(address) => Self::V4(address),
+            IpAddr::V6(address) => match address.to_ipv4_mapped() {
+                Some(address) => Self::V4(address),
+                None => Self::V6((address.to_bits() >> 64) as u64),
+            },
+        }
+    }
+}
+
+impl Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4(address) => address.fmt(f),
+            Self::V6(prefix) => write!(f, "{}/64", Ipv6Addr::from_bits(u128::from(*prefix) << 64)),
+        }
+    }
+}
+
+/// The handshakes in progress through one accept loop, in all and by source.
+struct Handshakes<P> {
+    max_per_source: usize,
+    count: Cell<usize>,
+    by_source: RefCell<HashMap<P, usize>>,
+    /// Notified when a handshake ends, so that the accept loop can go on.
+    ended: Signal,
 }
 
 /// Counts a connection among the handshakes in progress until it is
 /// dropped.
-struct HandshakeSlot {
-    front: Rc<Front>,
-    address: IpAddr,
+struct HandshakeSlot<P: Hash + Eq> {
+    handshakes: Rc<Handshakes<P>>,
+    source: P,
 }
 
-impl HandshakeSlot {
-    /// Counts a handshake from `address`, unless that address has as many in
+impl<P: Hash + Eq + Clone> HandshakeSlot<P> {
+    /// Counts a handshake from `source`, unless that source has as many in
     /// progress as it may.
-    fn take(front: &Rc<Front>, address: IpAddr) -> Option<Self> {
-        let mut by_address = front.handshakes_by_address.borrow_mut();
-        let count = by_address.entry(address).or_default();
-        if *count >= front.max_handshakes_per_address {
+    fn take(handshakes: &Rc<Handshakes<P>>, source: P) -> Option<Self> {
+        let mut by_source = handshakes.by_source.borrow_mut();
+        let count = by_source.entry(source.clone()).or_default();
+        if *count >= handshakes.max_per_source {
             return None;
         }
         *count += 1;
-        front.handshakes.set(front.handshakes.get() + 1);
+        handshakes.count.set(handshakes.count.get() + 1);
         Some(Self {
-            front: Rc::clone(front),
-            address,
+            handshakes: Rc::clone(handshakes),
+            source,
         })
     }
 }
 
-impl Drop for HandshakeSlot {
+impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
     fn drop(&mut self) {
-        let mut by_address = self.front.handshakes_by_address.borrow_mut();
-        if let Some(count) = by_address.get_mut(&self.address) {
+        let mut by_source = self.handshakes.by_source.borrow_mut();
+        if let Some(count) = by_source.get_mut(&self.source) {
             *count -= 1;
             if *count == 0 {
-                by_address.remove(&self.address);
+                by_source.remove(&self.source);
             }
         }
-        self.front.handshakes.set(self.front.handshakes.get() - 1);
-        self.front.handshake_ended.notify();
+        self.handshakes.count.set(self.handshakes.count.get() - 1);
+        self.handshakes.ended.notify();
     }
 }
 
