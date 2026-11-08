@@ -758,10 +758,13 @@ prior art.
   adds a random point of order dividing 8, which every clamped scalar
   annihilates in the exchange. A clean point always has prime order, and
   an observer who decodes a representative could test for that.
-- snow owns the `Dh` it resolves, so the resolver hands each one a slot it
-  leaves its representative in. After snow writes a handshake message, its
-  first 32 bytes, the point, are replaced by the representative; before
-  snow reads one, the representative is decoded back to the point.
+- After snow writes a handshake message, its first 32 bytes, the point,
+  are replaced by a representative of it; before snow reads one, the
+  representative is decoded back to the point. The representative is drawn
+  from the point when the message is written, with a random tweak that
+  picks the map's branch and fills its two high bits, as
+  `elligator2::generate` draws it: any tweak encodes the same point, so the
+  `Dh` that generated the key need not hand its own to the handshake.
 - The KEM's public key and ciphertext need no such encoding: `hfs` places
   them after a DH, so snow encrypts them, and ML-KEM values that are not
   uniform never reach the wire. Kemeleon (`draft-irtf-cfrg-kemeleon`) would

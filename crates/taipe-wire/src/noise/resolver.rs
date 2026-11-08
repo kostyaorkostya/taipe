@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
 
 use curve25519_dalek::MontgomeryPoint;
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768KeyPair, MlKem768PublicKey};
@@ -12,34 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::KEY_LEN;
 
-/// Where the ephemeral key of one handshake leaves its Elligator2
-/// representative when snow generates it.
-#[derive(Clone, Default)]
-pub(crate) struct RepresentativeSlot(Arc<Mutex<Option<[u8; KEY_LEN]>>>);
-
-impl RepresentativeSlot {
-    /// Returns the representative of the last ephemeral key generated, if one
-    /// was generated since the last call.
-    pub(crate) fn take(&self) -> Option<[u8; KEY_LEN]> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
-    }
-
-    fn put(&self, representative: [u8; KEY_LEN]) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(representative);
-    }
-}
-
 /// Resolves X25519 to keys whose generated public point has a representative,
 /// and everything else as snow's default resolver does.
-pub(crate) struct HiddenResolver {
-    slot: RepresentativeSlot,
-}
-
-impl HiddenResolver {
-    pub(crate) fn new(slot: RepresentativeSlot) -> Self {
-        Self { slot }
-    }
-}
+pub(crate) struct HiddenResolver;
 
 impl CryptoResolver for HiddenResolver {
     fn resolve_rng(&self) -> Option<Box<dyn Random>> {
@@ -48,7 +22,7 @@ impl CryptoResolver for HiddenResolver {
 
     fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
         match choice {
-            DHChoice::Curve25519 => Some(Box::new(HiddenDh::new(self.slot.clone()))),
+            DHChoice::Curve25519 => Some(Box::new(HiddenDh::default())),
             DHChoice::Curve448 => None,
         }
     }
@@ -158,22 +132,12 @@ impl Kem for MlKem {
 }
 
 /// X25519 whose generated keys are torsion-dirty and have a representative,
-/// which it leaves in its slot. A key that is set, such as a static one, is
-/// plain X25519.
+/// so that the handshake can send their point as one. A key that is set, such
+/// as a static one, is plain X25519.
+#[derive(Default)]
 struct HiddenDh {
     privkey: [u8; KEY_LEN],
     pubkey: [u8; KEY_LEN],
-    slot: RepresentativeSlot,
-}
-
-impl HiddenDh {
-    fn new(slot: RepresentativeSlot) -> Self {
-        Self {
-            privkey: [0; KEY_LEN],
-            pubkey: [0; KEY_LEN],
-            slot,
-        }
-    }
 }
 
 impl Drop for HiddenDh {
@@ -211,7 +175,6 @@ impl Dh for HiddenDh {
         let key = key.ok_or(Error::Rng)?;
         self.privkey = *key.secret_bytes();
         self.pubkey = *key.point();
-        self.slot.put(*key.representative());
         Ok(())
     }
 

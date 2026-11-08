@@ -4,7 +4,7 @@ use blake3::Hasher;
 use snow::{Builder, HandshakeState};
 use zeroize::Zeroizing;
 
-use super::resolver::{HiddenResolver, MlKem, RepresentativeSlot};
+use super::resolver::{HiddenResolver, MlKem};
 use super::transport::Transport;
 use super::{KEY_LEN, Padding, TAG_LEN};
 
@@ -20,6 +20,8 @@ pub enum HandshakeError {
     Malformed,
     #[error("no hello to answer, or the handshake finished already")]
     Finished,
+    #[error("an ephemeral key has no Elligator2 representative")]
+    Unrepresentable,
 }
 
 /// The Noise protocol one listener speaks, its prologue naming the service.
@@ -37,12 +39,9 @@ impl Protocol {
         }
     }
 
-    fn builder(&self, slot: &RepresentativeSlot) -> Result<Builder<'_>, snow::Error> {
-        Builder::with_resolver(
-            Self::PARAMS.parse()?,
-            Box::new(HiddenResolver::new(slot.clone())),
-        )
-        .prologue(&self.prologue)
+    fn builder(&self) -> Result<Builder<'_>, snow::Error> {
+        Builder::with_resolver(Self::PARAMS.parse()?, Box::new(HiddenResolver))
+            .prologue(&self.prologue)
     }
 }
 
@@ -84,17 +83,26 @@ impl HelloFraming {
     /// wire carries it. snow writes after the length field, and the point it
     /// writes first is then overwritten by the representative and the masked
     /// length, so the message is built in place.
+    ///
+    /// The representative is drawn afresh from the point, as
+    /// `elligator2::generate` draws it: a random tweak picks the map's branch
+    /// and fills the high bits, and any tweak encodes the same point.
     fn write(
         &self,
         noise: &mut HandshakeState,
-        slot: &RepresentativeSlot,
         payload: &[u8],
         longest_rest: usize,
     ) -> Result<Vec<u8>, HandshakeError> {
         let mut wire = vec![0; Self::HEADER + longest_rest];
         let len = noise.write_message(payload, &mut wire[Self::LEN_FIELD..])?;
         wire.truncate(Self::LEN_FIELD + len);
-        let representative = slot.take().ok_or(snow::Error::Rng)?;
+        let point = wire[Self::LEN_FIELD..Self::HEADER]
+            .try_into()
+            .map_err(|_| HandshakeError::Malformed)?;
+        let mut tweak = [0; 1];
+        getrandom::fill(&mut tweak).map_err(HandshakeError::Random)?;
+        let representative = elligator2::to_representative(&point, tweak[0])
+            .ok_or(HandshakeError::Unrepresentable)?;
         let rest = u16::try_from(len - KEY_LEN).map_err(|_| HandshakeError::Malformed)?;
         let mask = self.mask(&representative);
         wire[..KEY_LEN].copy_from_slice(&representative);
@@ -167,10 +175,9 @@ impl ClientHandshake {
         server: &[u8; KEY_LEN],
         now: jiff::Timestamp,
     ) -> Result<(Self, Vec<u8>), HandshakeError> {
-        let slot = RepresentativeSlot::default();
         let protocol = Protocol::new(service);
         let mut noise = protocol
-            .builder(&slot)?
+            .builder()?
             .local_private_key(private)?
             .remote_public_key(server)?
             .build_initiator()?;
@@ -181,7 +188,6 @@ impl ClientHandshake {
         let framing = HelloFraming { server: *server };
         let hello = framing.write(
             &mut noise,
-            &slot,
             payload,
             HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING,
         )?;
@@ -254,7 +260,6 @@ enum State {
     Reading,
     Arrived {
         noise: Box<HandshakeState>,
-        slot: RepresentativeSlot,
         key: [u8; KEY_LEN],
         timestamp: jiff::Timestamp,
     },
@@ -323,10 +328,7 @@ impl ServerHandshake {
     /// Returns [`HandshakeError`] if no hello arrived, or snow or randomness
     /// fails.
     pub fn accept(self) -> Result<(Transport, Vec<u8>), HandshakeError> {
-        let State::Arrived {
-            mut noise, slot, ..
-        } = self.state
-        else {
+        let State::Arrived { mut noise, .. } = self.state else {
             return Err(HandshakeError::Finished);
         };
         let mut seed = Zeroizing::new([0; Transport::MASK_SEED_LEN]);
@@ -336,7 +338,6 @@ impl ServerHandshake {
         let payload = &payload[..Transport::MASK_SEED_LEN + HelloFraming::padding()?];
         let reply = self.framing.write(
             &mut noise,
-            &slot,
             payload,
             HelloFraming::REPLY_REST + HelloFraming::MAX_PADDING,
         )?;
@@ -369,10 +370,9 @@ impl ServerHandshake {
     }
 
     fn decrypt(&mut self, wire_len: usize) -> Option<State> {
-        let slot = RepresentativeSlot::default();
         let mut noise = self
             .protocol
-            .builder(&slot)
+            .builder()
             .ok()?
             .local_private_key(&*self.private)
             .ok()?
@@ -388,7 +388,6 @@ impl ServerHandshake {
         let timestamp = jiff::Timestamp::from_nanosecond(nanos).ok()?;
         Some(State::Arrived {
             noise: Box::new(noise),
-            slot,
             key,
             timestamp,
         })
