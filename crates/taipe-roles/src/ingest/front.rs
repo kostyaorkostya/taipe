@@ -1,36 +1,30 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fmt::{self, Display};
 use std::future::Future;
-use std::hash::Hash;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use compio::BufResult;
 use compio::io::util::Splittable;
-use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use compio::net::{TcpListener, TcpStream};
+use compio::io::{AsyncRead, AsyncWrite};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
-use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
-use taipe_core::registry::{Access, PublicKey};
+use taipe_core::registry::Access;
 use taipe_ipc::Client;
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
+use taipe_wire::noise::{ServerKey, Transport};
 use tracing::{debug, warn};
 
 use super::{Append, AppendError, Head, Ingest, LogError};
-use crate::acl::{self, Acl, AclError, Authorize};
-
-const READ_CHUNK: usize = 64 * 1024;
+use crate::acl::{AclError, Authorize};
+use crate::front::{self as shared, Accepting, Connection, Gate, OpenGuard, Session};
+pub use crate::front::{Listener, Source};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,16 +140,14 @@ impl Config {
         Duration::from_secs(90)
     }
 
-    /// Draws the time a connection is given for its handshake, once per
-    /// server, so that how long a bad hello is held tells nothing about the
-    /// hello and does not vary between connections for a prober to sample.
-    fn handshake_timeout(&self) -> Duration {
-        let spread = self
-            .handshake_timeout_max
-            .saturating_sub(self.handshake_timeout_min);
-        let spread_ms = u64::try_from(spread.as_millis()).unwrap_or(u64::MAX);
-        let drawn = getrandom::u64().map_or(0, |random| random % spread_ms.saturating_add(1));
-        self.handshake_timeout_min + Duration::from_millis(drawn)
+    fn accepting(&self) -> Accepting {
+        Accepting {
+            max_handshakes: self.max_handshakes,
+            max_handshakes_per_source: self.max_handshakes_per_source,
+            handshake_timeout_min: self.handshake_timeout_min,
+            handshake_timeout_max: self.handshake_timeout_max,
+            drain_timeout: self.drain_timeout,
+        }
     }
 }
 
@@ -175,29 +167,16 @@ pub enum ConfigError {
 /// Serves collectors' connections, passing their requests to the ingest
 /// worker once its ACL server allows them.
 pub struct Front {
+    gate: Gate,
     hello: ingest::Hello,
-    key: ServerKey,
-    acl: Client<Acl>,
     worker: Client<Ingest>,
     budget: Rc<Budget>,
     max_connections: usize,
     /// Connections past their handshake, fenced ones still draining among
     /// them.
     open: Cell<usize>,
-    connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
+    connections: RefCell<HashMap<IdentityId, (u64, Rc<IngestConnection>)>>,
     next_serial: Cell<u64>,
-    handshake_timeout: Duration,
-    max_handshakes: usize,
-    max_handshakes_per_source: usize,
-    drain_timeout: Duration,
-    /// Fired when the front stops: handshakes in progress end, and a
-    /// connection that completes one is closed at once.
-    stopping: Latch,
-    /// Fired when the drain times out: every connection ends where it is.
-    aborting: Latch,
-    /// Connections the accept loop serves, until each task ends.
-    tasks: Cell<usize>,
-    task_ended: Event,
 }
 
 impl Front {
@@ -213,7 +192,7 @@ impl Front {
     pub fn new(
         config: Config,
         key: ServerKey,
-        acl: Client<Acl>,
+        acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
         if config.line_ceiling == 0
@@ -235,31 +214,24 @@ impl Front {
             return Err(ConfigError::BudgetTooSmall);
         }
         Ok(Self {
+            gate: Gate::new(Self::SERVICE, key, acl, config.accepting()),
             hello: ingest::Hello {
                 line_ceiling: config.line_ceiling,
                 max_in_flight: config.max_in_flight,
             },
-            key,
-            acl,
             worker,
             budget: Budget::new(config.memory_budget, config.retry_after),
             max_connections: config.max_connections,
             open: Cell::new(0),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
-            handshake_timeout: config.handshake_timeout(),
-            max_handshakes: config.max_handshakes,
-            max_handshakes_per_source: config.max_handshakes_per_source,
-            drain_timeout: config.drain_timeout,
-            stopping: Latch::default(),
-            aborting: Latch::default(),
-            tasks: Cell::new(0),
-            task_ended: Event::new(),
         })
     }
 
     /// Accepts connections on `listener` and serves each on a task of its own,
-    /// until `stop` resolves.
+    /// until `stop` resolves. Then it ends every connection as the server
+    /// shuts down, and returns once they have drained or the drain timeout
+    /// dropped them.
     ///
     /// Each gets the server's handshake timeout from when it is accepted. At
     /// the cap on handshakes in progress the front stops accepting, so that
@@ -268,78 +240,7 @@ impl Front {
     /// anything is read from it, which tells a prober only that it opened too
     /// many.
     pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
-        let handshakes = Rc::new(Handshakes::<L::Peer> {
-            max_per_source: self.max_handshakes_per_source,
-            count: Cell::new(0),
-            by_source: RefCell::default(),
-            ended: Event::new(),
-        });
-        let mut stop = pin!(stop);
-        loop {
-            while handshakes.count.get() >= self.max_handshakes {
-                let ended = handshakes.ended.listen();
-                if handshakes.count.get() < self.max_handshakes {
-                    break;
-                }
-                if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
-                    return self.drain().await;
-                }
-            }
-            let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
-                Either::Left((accepted, _)) => accepted,
-                Either::Right(((), _)) => return self.drain().await,
-            };
-            let (stream, source) = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    warn!(%error, "cannot accept a connection");
-                    compio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let Some(slot) = HandshakeSlot::take(&handshakes, source.clone()) else {
-                debug!(%source, "too many handshakes from one source");
-                continue;
-            };
-            let deadline = Instant::now() + self.handshake_timeout;
-            let task = TaskGuard::new(self);
-            compio::runtime::spawn(async move {
-                if let Err(error) = task.0.serve_counted(stream, deadline, Some(slot)).await {
-                    debug!(%source, %error, "connection failed");
-                }
-            })
-            .detach();
-        }
-    }
-
-    /// Stops the accept loop's connections: those shaking hands close at once,
-    /// the others end once they have answered what they read. Those still
-    /// open after the drain timeout are dropped where they are. Returns once
-    /// none is left.
-    async fn drain(&self) {
-        self.stopping.fire();
-        self.close_all(Reason::Shutdown);
-        let mut drained = pin!(compio::time::sleep(self.drain_timeout));
-        loop {
-            let ended = self.task_ended.listen();
-            if self.tasks.get() == 0 {
-                return;
-            }
-            if let Either::Right(((), _)) = select(pin!(ended), drained.as_mut()).await {
-                break;
-            }
-        }
-        warn!(
-            connections = self.tasks.get(),
-            "dropping connections still open after the drain timeout"
-        );
-        self.aborting.fire();
-        while self.tasks.get() > 0 {
-            let ended = self.task_ended.listen();
-            if self.tasks.get() > 0 {
-                ended.await;
-            }
-        }
+        shared::run(self, listener, stop).await;
     }
 
     /// Serves a connection on `stream` until it ends. Its handshake must
@@ -360,150 +261,21 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
-        self.serve_counted::<S, ()>(stream, deadline, None).await
-    }
-
-    /// Serves as [`serve`](Self::serve) does, counting the connection among
-    /// the handshakes in progress through `slot` until its handshake ends.
-    async fn serve_counted<S, P: Hash + Eq>(
-        &self,
-        stream: S,
-        deadline: Instant,
-        slot: Option<HandshakeSlot<P>>,
-    ) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        let served = pin!(self.serve_until_aborted(stream, deadline, slot));
-        match select(served, pin!(self.aborting.fired())).await {
-            Either::Left((served, _)) => served,
-            Either::Right(((), _)) => Ok(()),
-        }
-    }
-
-    async fn serve_until_aborted<S, P: Hash + Eq>(
-        &self,
-        stream: S,
-        deadline: Instant,
-        slot: Option<HandshakeSlot<P>>,
-    ) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        let (mut reader, writer) = stream.split();
-        let established = {
-            let handshake = pin!(self.handshake(&mut reader));
-            let timeout = pin!(compio::time::sleep_until(deadline));
-            let stopped = pin!(self.stopping.fired());
-            let ends = pin!(select(timeout, stopped));
-            match select(handshake, ends).await {
-                Either::Left((established, _)) => established?,
-                Either::Right(_) => None,
-            }
-        };
-        drop(slot);
-        let Some((identity, transport, reply)) = established else {
-            return Ok(());
-        };
-        let connection = Rc::new(Connection {
-            server: RefCell::new(IngestServer::new(self.hello, Rc::clone(&self.budget))),
-            transport: RefCell::new(transport),
-            reply: RefCell::new(Some(reply)),
-            readable: Event::new(),
-            writable: Event::new(),
-        });
-        if self.stopping.is_fired() {
-            connection.close(Reason::Shutdown);
-            return self.drive(identity, &connection, reader, writer).await;
-        }
-        if self.open.get() >= self.max_connections {
-            debug!(?identity, "connection turned away");
-            connection.close(Reason::Busy {
-                retry_after_ms: self.budget.retry_after_ms(),
-            });
-            return self.drive(identity, &connection, reader, writer).await;
-        }
-        self.open.set(self.open.get() + 1);
-        let _open = OpenGuard(&self.open);
-        let serial = self.next_serial.replace(self.next_serial.get() + 1);
-        let fenced = self
-            .connections
-            .borrow_mut()
-            .insert(identity, (serial, Rc::clone(&connection)));
-        if let Some((_, fenced)) = fenced {
-            debug!(?identity, "connection fenced");
-            fenced.close(Reason::Fenced);
-        }
-        let served = self.drive(identity, &connection, reader, writer).await;
-        let mut connections = self.connections.borrow_mut();
-        if connections
-            .get(&identity)
-            .is_some_and(|(open, _)| *open == serial)
-        {
-            connections.remove(&identity);
-        }
-        served
+        shared::serve(self, stream, deadline).await
     }
 
     /// Ends every open connection with `reason` once it has answered what it
     /// read.
     pub fn close_all(&self, reason: Reason) {
         for (_, connection) in self.connections.borrow().values() {
-            connection.close(reason);
-        }
-    }
-
-    /// Reads the client's hello and, if its ACL server allows the key and
-    /// clock, returns the identity with the transport and message 2. A hello
-    /// that is bad or refused gets no reply: everything after it is read and
-    /// discarded until the client hangs up, when this returns `None`.
-    async fn handshake(
-        &self,
-        reader: &mut impl AsyncRead,
-    ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-        let mut handshake = ServerHandshake::new(Self::SERVICE, &self.key);
-        let mut chunk = Vec::with_capacity(READ_CHUNK);
-        loop {
-            chunk.clear();
-            let BufResult(read, back) = reader.read(chunk).await;
-            chunk = back;
-            if read? == 0 {
-                return Ok(None);
-            }
-            handshake.push(&chunk);
-            let Hello::Arrived {
-                key,
-                timestamp,
-                hash,
-            } = handshake.hello()
-            else {
-                continue;
-            };
-            let hello = acl::Hello {
-                key: PublicKey(key),
-                timestamp,
-                hash,
-            };
-            match self.acl.call(hello).await {
-                Ok(Ok(identity)) => {
-                    let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
-                    return Ok(Some((identity, transport, reply)));
-                }
-                Ok(Err(refused)) => debug!(%refused, "handshake refused"),
-                Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
-            }
-            handshake.refuse();
+            close(connection, reason);
         }
     }
 
     async fn drive(
         &self,
         identity: IdentityId,
-        connection: &Connection,
+        connection: &Connection<IngestServer>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
@@ -511,10 +283,13 @@ impl Front {
         let (answering, answers) = mpsc::unbounded();
         connection.writable.notify(usize::MAX);
         let work = async {
+            let read = connection.read(identity, reader, move || {
+                self.take_requests(identity, connection, &authorizing);
+            });
             let (read, (), ()) = join3(
-                self.read(identity, connection, reader, authorizing),
+                read,
                 self.call_worker(identity, authorized, answering),
-                connection.answer(answers),
+                answer(connection, answers),
             )
             .await;
             read
@@ -527,79 +302,19 @@ impl Front {
         }
     }
 
-    /// Reads requests while the connection wants them, and asks the ACL server
-    /// about each as it arrives.
-    async fn read(
-        &self,
-        identity: IdentityId,
-        connection: &Connection,
-        mut reader: impl AsyncRead,
-        authorizing: mpsc::UnboundedSender<Authorizing>,
-    ) -> io::Result<()> {
-        let mut chunk = Vec::with_capacity(READ_CHUNK);
-        let mut data = Vec::new();
-        loop {
-            self.take_requests(identity, connection, &authorizing);
-            if connection.server.borrow().is_finished() {
-                return Ok(());
-            }
-            if !connection.server.borrow().wants_input() {
-                let readable = connection.readable.listen();
-                let waits = {
-                    let server = connection.server.borrow();
-                    !server.wants_input() && !server.is_finished()
-                };
-                if waits {
-                    readable.await;
-                }
-                continue;
-            }
-            chunk.clear();
-            let BufResult(read, back) = reader.read(chunk).await;
-            chunk = back;
-            if read? == 0 {
-                let ended = connection.transport.borrow().end();
-                if let Err(error) = ended.map_err(io::Error::other).and_then(|()| {
-                    connection
-                        .server
-                        .borrow_mut()
-                        .eof()
-                        .map_err(io::Error::other)
-                }) {
-                    debug!(?identity, %error, "connection cut short");
-                }
-                connection.writable.notify(usize::MAX);
-                return Ok(());
-            }
-            data.clear();
-            {
-                let mut transport = connection.transport.borrow_mut();
-                transport.push(&chunk);
-                if let Err(error) = transport.open(&mut data) {
-                    debug!(?identity, %error, "a frame failed");
-                    return Err(io::Error::other(error));
-                }
-            }
-            connection.server.borrow_mut().push(&data);
-        }
-    }
-
     /// Takes every request the server has read whole, asking the ACL server
-    /// about each. Requests arrive faster than the cap admits them, so some
-    /// stay buffered until answers make room; this runs before every read of
-    /// the socket, or a collector that sent its last requests and its `End`
-    /// would wait forever for answers to requests the server never took.
+    /// about each as it arrives, so the questions overlap.
     fn take_requests(
         &self,
         identity: IdentityId,
-        connection: &Connection,
+        connection: &Connection<IngestServer>,
         authorizing: &mpsc::UnboundedSender<Authorizing>,
     ) {
         let mut server = connection.server.borrow_mut();
         loop {
             match server.next_request(Instant::now()) {
                 Ok(Some(request)) => {
-                    let call = self.acl.call(Authorize {
+                    let call = self.gate.acl().call(Authorize {
                         identity,
                         access: Access::Write,
                     });
@@ -617,7 +332,6 @@ impl Front {
                 }
             }
         }
-        connection.writable.notify(usize::MAX);
     }
 
     /// Hands each request, once allowed, to the worker in the order it was
@@ -667,187 +381,96 @@ impl Front {
     }
 }
 
-/// Where a front's connections come from: a TCP listener, or in tests one
-/// that needs no network.
-pub trait Listener {
-    type Stream: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite> + 'static;
-    /// Who a connection comes from, as far as capping handshakes per source
-    /// goes.
-    type Peer: Hash + Eq + Clone + Display + 'static;
-
-    /// Returns the next connection, with where it came from.
-    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Self::Peer)>>;
-}
-
-impl Listener for TcpListener {
-    type Stream = TcpStream;
-    type Peer = Source;
-
-    async fn accept(&self) -> io::Result<(TcpStream, Source)> {
-        let (stream, address) = Self::accept(self).await?;
-        Ok((stream, address.ip().into()))
+impl shared::Front for Front {
+    fn gate(&self) -> &Gate {
+        &self.gate
     }
-}
 
-/// Where a TCP connection comes from: an IPv4 address, or the /64 an IPv6
-/// address is in, since one host is commonly given a whole /64 and could
-/// otherwise pass for countless sources.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Source {
-    V4(Ipv4Addr),
-    /// The upper 64 bits of the address.
-    V6(u64),
-}
-
-impl From<IpAddr> for Source {
-    /// An IPv4 address that a dual-stack socket reports mapped into IPv6 is
-    /// its IPv4 address, as every such address shares one /64.
-    fn from(address: IpAddr) -> Self {
-        match address {
-            IpAddr::V4(address) => Self::V4(address),
-            IpAddr::V6(address) => match address.to_ipv4_mapped() {
-                Some(address) => Self::V4(address),
-                None => Self::V6((address.to_bits() >> 64) as u64),
-            },
+    async fn established(
+        &self,
+        identity: IdentityId,
+        transport: Transport,
+        reply: Vec<u8>,
+        reader: impl AsyncRead,
+        writer: impl AsyncWrite,
+    ) -> io::Result<()> {
+        let session = IngestServer::new(self.hello, Rc::clone(&self.budget));
+        let connection = Rc::new(Connection::new(session, transport, reply));
+        if self.gate.is_stopping() {
+            close(&connection, Reason::Shutdown);
+            return self.drive(identity, &connection, reader, writer).await;
         }
-    }
-}
-
-impl Display for Source {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V4(address) => address.fmt(f),
-            Self::V6(prefix) => write!(f, "{}/64", Ipv6Addr::from_bits(u128::from(*prefix) << 64)),
+        if self.open.get() >= self.max_connections {
+            debug!(?identity, "connection turned away");
+            close(
+                &connection,
+                Reason::Busy {
+                    retry_after_ms: self.budget.retry_after_ms(),
+                },
+            );
+            return self.drive(identity, &connection, reader, writer).await;
         }
-    }
-}
-
-/// The handshakes in progress through one accept loop, in all and by source.
-struct Handshakes<P> {
-    max_per_source: usize,
-    count: Cell<usize>,
-    by_source: RefCell<HashMap<P, usize>>,
-    /// Notified when a handshake ends, so that the accept loop can go on.
-    ended: Event,
-}
-
-/// Counts a connection among the handshakes in progress until it is
-/// dropped.
-struct HandshakeSlot<P: Hash + Eq> {
-    handshakes: Rc<Handshakes<P>>,
-    source: P,
-}
-
-impl<P: Hash + Eq + Clone> HandshakeSlot<P> {
-    /// Counts a handshake from `source`, unless that source has as many in
-    /// progress as it may.
-    fn take(handshakes: &Rc<Handshakes<P>>, source: P) -> Option<Self> {
-        let mut by_source = handshakes.by_source.borrow_mut();
-        let count = by_source.entry(source.clone()).or_default();
-        if *count >= handshakes.max_per_source {
-            return None;
+        let _open = OpenGuard::new(&self.open);
+        let serial = self.next_serial.replace(self.next_serial.get() + 1);
+        let fenced = self
+            .connections
+            .borrow_mut()
+            .insert(identity, (serial, Rc::clone(&connection)));
+        if let Some((_, fenced)) = fenced {
+            debug!(?identity, "connection fenced");
+            close(&fenced, Reason::Fenced);
         }
-        *count += 1;
-        handshakes.count.set(handshakes.count.get() + 1);
-        Some(Self {
-            handshakes: Rc::clone(handshakes),
-            source,
-        })
-    }
-}
-
-impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
-    fn drop(&mut self) {
-        let mut by_source = self.handshakes.by_source.borrow_mut();
-        if let Some(count) = by_source.get_mut(&self.source) {
-            *count -= 1;
-            if *count == 0 {
-                by_source.remove(&self.source);
-            }
+        let served = self.drive(identity, &connection, reader, writer).await;
+        let mut connections = self.connections.borrow_mut();
+        if connections
+            .get(&identity)
+            .is_some_and(|(open, _)| *open == serial)
+        {
+            connections.remove(&identity);
         }
-        self.handshakes.count.set(self.handshakes.count.get() - 1);
-        self.handshakes.ended.notify(usize::MAX);
+        served
+    }
+
+    fn shut_down(&self) {
+        self.close_all(Reason::Shutdown);
     }
 }
 
-/// A flag that, once fired, stays fired, and wakes whoever waits for it.
-#[derive(Default)]
-struct Latch {
-    fired: Cell<bool>,
-    event: Event,
-}
-
-impl Latch {
-    fn fire(&self) {
-        self.fired.set(true);
-        self.event.notify(usize::MAX);
+impl Session for IngestServer {
+    fn push(&mut self, bytes: &[u8]) {
+        IngestServer::push(self, bytes);
     }
 
-    fn is_fired(&self) -> bool {
-        self.fired.get()
+    fn drain_output(&mut self, out: &mut Vec<u8>) {
+        IngestServer::drain_output(self, out);
     }
 
-    async fn fired(&self) {
-        let fired = self.event.listen();
-        if !self.fired.get() {
-            fired.await;
-        }
+    fn wants_input(&self) -> bool {
+        IngestServer::wants_input(self)
+    }
+
+    fn is_finished(&self) -> bool {
+        IngestServer::is_finished(self)
+    }
+
+    fn eof(&mut self) -> Result<(), String> {
+        IngestServer::eof(self).map_err(|error| error.to_string())
     }
 }
 
-/// Counts a connection task of the accept loop until the task ends, holding
-/// the front for it.
-struct TaskGuard(Rc<Front>);
+type IngestConnection = Connection<IngestServer>;
 
-impl TaskGuard {
-    fn new(front: &Rc<Front>) -> Self {
-        front.tasks.set(front.tasks.get() + 1);
-        Self(Rc::clone(front))
-    }
+fn close(connection: &Connection<IngestServer>, reason: Reason) {
+    connection.server.borrow_mut().close(reason);
+    connection.wake();
 }
 
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        self.0.tasks.set(self.0.tasks.get() - 1);
-        self.0.task_ended.notify(usize::MAX);
-    }
-}
-
-/// Counts a connection as open until it is dropped.
-struct OpenGuard<'a>(&'a Cell<usize>);
-
-impl Drop for OpenGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
-}
-
-/// One open connection, shared by the tasks that serve it and by the front,
-/// which may close it.
-struct Connection {
-    server: RefCell<IngestServer>,
-    transport: RefCell<Transport>,
-    /// Handshake message 2, until the first write sends it with the server's
-    /// first frame.
-    reply: RefCell<Option<Vec<u8>>>,
-    /// Notified when the server may want input again.
-    readable: Event,
-    /// Notified when the server may have output, or have finished.
-    writable: Event,
-}
-
-impl Connection {
-    fn close(&self, reason: Reason) {
-        self.server.borrow_mut().close(reason);
-        self.readable.notify(usize::MAX);
-        self.writable.notify(usize::MAX);
-    }
-
-    /// Gives the server each answer in the order of the requests.
-    async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
-        while let Some(pending) = answers.next().await {
-            let (answer, close) = pending.await;
-            let mut server = self.server.borrow_mut();
+/// Gives the server each answer in the order of the requests.
+async fn answer(connection: &Connection<IngestServer>, mut answers: mpsc::UnboundedReceiver<Pending>) {
+    while let Some(pending) = answers.next().await {
+        let (answer, close) = pending.await;
+        {
+            let mut server = connection.server.borrow_mut();
             match answer {
                 Answer::Head(reply, answer) => server.answer_head(reply, answer),
                 Answer::Append(reply, answer) => server.answer_append(reply, answer),
@@ -855,47 +478,8 @@ impl Connection {
             if let Some(reason) = close {
                 server.close(reason);
             }
-            self.readable.notify(usize::MAX);
-            self.writable.notify(usize::MAX);
         }
-    }
-
-    /// Writes the server's output, sealed into frames, until it finishes,
-    /// then shuts `writer`.
-    async fn write(&self, mut writer: impl AsyncWrite) -> io::Result<()> {
-        let mut plaintext = Vec::new();
-        let mut batch = Vec::new();
-        loop {
-            let writable = self.writable.listen();
-            if let Some(reply) = self.reply.borrow_mut().take() {
-                batch = reply;
-            }
-            let finished = {
-                let mut server = self.server.borrow_mut();
-                server.drain_output(&mut plaintext);
-                server.is_finished()
-            };
-            if !plaintext.is_empty() {
-                self.transport
-                    .borrow_mut()
-                    .seal(&plaintext, &mut batch)
-                    .map_err(io::Error::other)?;
-                plaintext.clear();
-            }
-            let wrote = !batch.is_empty();
-            if wrote {
-                let BufResult(written, back) = writer.write_all(batch).await;
-                batch = back;
-                written?;
-                batch.clear();
-            }
-            if finished {
-                return writer.shutdown().await;
-            }
-            if !wrote {
-                writable.await;
-            }
-        }
+        connection.wake();
     }
 }
 

@@ -4,6 +4,7 @@
 //! the server's to decide.
 
 pub mod acl;
+mod front;
 pub mod indexer;
 pub mod ingest;
 pub mod query;

@@ -448,6 +448,19 @@ async fn a_collector_that_breaks_the_protocol_is_ended() {
 }
 
 #[compio::test]
+async fn a_frame_that_fails_ends_the_connection() {
+    let (front, _, _running) = front().await;
+    let mut collector = connect(&front, WRITER).await;
+    collector.hello().await;
+    let mut frame = Vec::new();
+    collector.transport.seal(b"bytes", &mut frame).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    let BufResult(written, _) = collector.stream.write_all(frame).await;
+    written.unwrap();
+    read_to_end(&mut collector.stream).await;
+}
+
+#[compio::test]
 async fn an_end_behind_a_full_window_is_answered() {
     let (front, _, _running) = front().await;
     let mut collector = connect(&front, WRITER).await;
