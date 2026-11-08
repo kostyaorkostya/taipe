@@ -1052,6 +1052,25 @@ ingest server's redaction rules did not recognise when it arrived.
   that has that many requests read and unanswered, so a collector that
   exceeds it only stalls, and announcing it lets the collector size its own
   buffers.
+- Push-back is a memory budget shared by every connection of a front, 256
+  MiB by default. Each request takes what it costs when its header is read,
+  an append its bytes and the 256 per line, and gives it back when it is
+  answered. One that does not fit is answered `BUSY` with a wait in
+  `retry_after_ms`, about 5 s and jittered by half either way so that the
+  collectors refused together do not return together, and its data is read
+  and dropped. Every later request on the connection gets the same answer
+  until that wait has passed, as the server's clock counts it from the
+  refusal: the requests the collector pipelined before it saw the refusal
+  arrive within a round trip, and its retry after the wait, so the collector
+  sends again from the first request refused, without a `Conflict` from an
+  append admitted after a refused one. A budget that cannot hold one
+  connection's window of appends as long as the ceiling is refused at
+  start, as it would turn a lone collector away.
+- A front serves 4096 connections past their handshake by default; a
+  collector past them completes its handshake and gets `End` with `BUSY`
+  and a wait, the only answer the server can give before it knows who
+  connects. It fences nothing, so an identity's open connection keeps
+  working.
 - Either side ends with `End` and a reason. The collector sends `DONE` after
   its last request and reads on until the server's `End`; the server
   answers what it read, sends `DONE` and closes. The server also ends with
@@ -1154,7 +1173,9 @@ ingest server's redaction rules did not recognise when it arrived.
   request's call are in.
 - A full channel stops the front reading from its connections, and a cap on
   each connection's requests in flight, which the ingest front announces,
-  keeps one collector's backfill from filling the channel.
+  keeps one collector's backfill from filling the channel. The ingest
+  front's memory budget bounds what all of them hold together (see Ingest
+  messages).
 - The query front gives every search a deadline, from the budget the query
   CLI sent, clamped to the server's maximum, or the server's default, and
   connects to its worker with a cancels table, so a CLI that goes away

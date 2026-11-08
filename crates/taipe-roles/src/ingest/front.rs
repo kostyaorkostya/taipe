@@ -5,7 +5,7 @@ use std::io;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use compio::BufResult;
 use compio::io::util::Splittable;
@@ -18,7 +18,7 @@ use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
 use taipe_core::registry::{Access, PublicKey};
 use taipe_ipc::Client;
 use taipe_wire::ingest::{
-    self, AppendFailure, AppendReply, Failure, HeadReply, IngestServer, Reason, Request,
+    self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
 use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
 use tracing::{debug, warn};
@@ -39,6 +39,21 @@ pub struct Config {
     /// front stops reading it.
     #[serde(default = "Config::default_max_in_flight")]
     pub max_in_flight: u32,
+    /// Bytes the front holds for requests in flight on every connection
+    /// together; a request that would take more is refused as busy.
+    #[serde(default = "Config::default_memory_budget")]
+    pub memory_budget: u64,
+    /// Connections served at once; a collector past them is told to come back
+    /// once its handshake is done.
+    #[serde(default = "Config::default_max_connections")]
+    pub max_connections: usize,
+    /// About how long a collector refused as busy waits before trying again,
+    /// such as `5s`.
+    #[serde(
+        default = "Config::default_retry_after",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub retry_after: Duration,
 }
 
 impl Default for Config {
@@ -46,6 +61,9 @@ impl Default for Config {
         Self {
             line_ceiling: Self::default_line_ceiling(),
             max_in_flight: Self::default_max_in_flight(),
+            memory_budget: Self::default_memory_budget(),
+            max_connections: Self::default_max_connections(),
+            retry_after: Self::default_retry_after(),
         }
     }
 }
@@ -58,12 +76,26 @@ impl Config {
     fn default_max_in_flight() -> u32 {
         32
     }
+
+    fn default_memory_budget() -> u64 {
+        256 << 20
+    }
+
+    fn default_max_connections() -> usize {
+        4096
+    }
+
+    fn default_retry_after() -> Duration {
+        Duration::from_secs(5)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("ingest.line_ceiling and ingest.max_in_flight must be longer than zero")]
+    #[error("ingest.line_ceiling, max_in_flight and max_connections must be more than zero")]
     Zero,
+    #[error("ingest.memory_budget must hold at least a whole window of the largest appends")]
+    BudgetTooSmall,
 }
 
 /// Serves collectors' connections, passing their requests to the ingest
@@ -73,6 +105,11 @@ pub struct Front {
     key: ServerKey,
     acl: Client<Acl>,
     worker: Client<Ingest>,
+    budget: Rc<Budget>,
+    max_connections: usize,
+    /// Connections past their handshake, fenced ones still draining among
+    /// them.
+    open: Cell<usize>,
     connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
     next_serial: Cell<u64>,
 }
@@ -83,15 +120,25 @@ impl Front {
 
     /// # Errors
     ///
-    /// Returns [`ConfigError::Zero`] if the ceiling or the cap is zero.
+    /// Returns [`ConfigError::Zero`] if the ceiling or a cap is zero, and
+    /// [`ConfigError::BudgetTooSmall`] if the memory budget cannot hold one
+    /// connection's window of appends as long as the ceiling, which would turn
+    /// a lone collector away.
     pub fn new(
         config: Config,
         key: ServerKey,
         acl: Client<Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
-        if config.line_ceiling == 0 || config.max_in_flight == 0 {
+        if config.line_ceiling == 0 || config.max_in_flight == 0 || config.max_connections == 0 {
             return Err(ConfigError::Zero);
+        }
+        if config.memory_budget
+            < config
+                .line_ceiling
+                .saturating_mul(config.max_in_flight.into())
+        {
+            return Err(ConfigError::BudgetTooSmall);
         }
         Ok(Self {
             hello: ingest::Hello {
@@ -101,6 +148,9 @@ impl Front {
             key,
             acl,
             worker,
+            budget: Budget::new(config.memory_budget, config.retry_after),
+            max_connections: config.max_connections,
+            open: Cell::new(0),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
         })
@@ -137,12 +187,21 @@ impl Front {
             return Ok(());
         };
         let connection = Rc::new(Connection {
-            server: RefCell::new(IngestServer::new(self.hello)),
+            server: RefCell::new(IngestServer::new(self.hello, Rc::clone(&self.budget))),
             transport: RefCell::new(transport),
             reply: RefCell::new(Some(reply)),
             readable: Signal::default(),
             writable: Signal::default(),
         });
+        if self.open.get() >= self.max_connections {
+            debug!(?identity, "connection turned away");
+            connection.close(Reason::Busy {
+                retry_after_ms: self.budget.retry_after_ms(),
+            });
+            return self.drive(identity, &connection, reader, writer).await;
+        }
+        self.open.set(self.open.get() + 1);
+        let _open = OpenGuard(&self.open);
         let serial = self.next_serial.replace(self.next_serial.get() + 1);
         let fenced = self
             .connections
@@ -298,7 +357,7 @@ impl Front {
     ) {
         let mut server = connection.server.borrow_mut();
         loop {
-            match server.next_request() {
+            match server.next_request(Instant::now()) {
                 Ok(Some(request)) => {
                     let call = self.acl.call(Authorize {
                         identity,
@@ -365,6 +424,15 @@ impl Front {
             };
             let _ = answering.unbounded_send(pending);
         }
+    }
+}
+
+/// Counts a connection as open until it is dropped.
+struct OpenGuard<'a>(&'a Cell<usize>);
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
 }
 

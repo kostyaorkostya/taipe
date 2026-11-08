@@ -1,9 +1,11 @@
 #![no_main]
 
+use std::time::{Duration, Instant};
+
 use libfuzzer_sys::fuzz_target;
 use taipe_core::log::{Appended, Head, Line};
 use taipe_proto::v1::{IngestServerMessage, ingest_server_message};
-use taipe_wire::ingest::{AppendReply, HeadReply, Hello, IngestServer, Reason, Request};
+use taipe_wire::ingest::{AppendReply, Budget, HeadReply, Hello, IngestServer, Reason, Request};
 use taipe_wire::message::MessageReader;
 
 const HELLO: Hello = Hello {
@@ -40,7 +42,7 @@ impl Answering<'_> {
     /// closes as the next choices say, as the front would between reads.
     fn step(&mut self, server: &mut IngestServer) {
         loop {
-            match server.next_request() {
+            match server.next_request(Instant::now()) {
                 Ok(Some(Request::Head { reply, .. })) => self.pending.push(Reply::Head(reply)),
                 Ok(Some(Request::Append { append, reply, .. })) => {
                     check(&append.lines);
@@ -143,7 +145,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (choices, stream) = rest.split_at(usize::from(*choices).min(rest.len()));
-    let mut server = IngestServer::new(HELLO);
+    let mut server = IngestServer::new(HELLO, Budget::new(1 << 14, Duration::from_secs(1)));
     let mut answering = Answering {
         pending: Vec::new(),
         choices: choices.iter(),

@@ -1,6 +1,7 @@
 //! The ingest protocol between a collector and the ingest front, above the
 //! message layer.
 
+mod budget;
 mod client;
 mod server;
 
@@ -14,6 +15,7 @@ use taipe_proto::v1::{self, end, failure, line_header};
 
 use crate::message::{self, MAX_MESSAGE};
 
+pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
 pub use server::{AppendReply, HeadReply, IngestServer, Request};
 
@@ -35,6 +37,12 @@ pub enum Failure {
     Denied,
     Unavailable,
     Unsupported,
+    /// The server holds all it can; the collector sends nothing more on this
+    /// connection until it has every answer, and starts over after
+    /// `retry_after_ms`.
+    Busy {
+        retry_after_ms: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +67,11 @@ pub enum Reason {
     Denied,
     Shutdown,
     Protocol,
+    /// The server has as many connections as it serves; the collector
+    /// connects again after `retry_after_ms`.
+    Busy {
+        retry_after_ms: u32,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,6 +204,13 @@ impl Shape {
 
     /// Checks `shapes` against `ceiling` and returns the bytes of data they
     /// take.
+    /// Returns what an append of `shapes`, taking `total` bytes of data,
+    /// counts against the ceiling and against a [`Budget`].
+    fn cost(shapes: &[Self], total: u64) -> u64 {
+        let lines = u64::try_from(shapes.len()).unwrap_or(u64::MAX);
+        total.saturating_add(lines.saturating_mul(Self::LINE_COST))
+    }
+
     fn check_all(shapes: &[Self], ceiling: u64) -> Result<u64, ShapeError> {
         let mut total: u64 = 0;
         for &shape in shapes {
@@ -207,8 +227,7 @@ impl Shape {
             }
             total = total.saturating_add(shape.kept());
         }
-        let lines = u64::try_from(shapes.len()).unwrap_or(u64::MAX);
-        if total.saturating_add(lines.saturating_mul(Self::LINE_COST)) > ceiling {
+        if Self::cost(shapes, total) > ceiling {
             return Err(ShapeError::AppendTooLarge);
         }
         Ok(total)
@@ -326,14 +345,16 @@ impl TryFrom<v1::IngestHello> for Hello {
 
 impl From<Failure> for v1::Failure {
     fn from(failure: Failure) -> Self {
-        let reason = match failure {
-            Failure::Unspecified => failure::Reason::Unspecified,
-            Failure::Denied => failure::Reason::Denied,
-            Failure::Unavailable => failure::Reason::Unavailable,
-            Failure::Unsupported => failure::Reason::Unsupported,
+        let (reason, retry_after_ms) = match failure {
+            Failure::Unspecified => (failure::Reason::Unspecified, 0),
+            Failure::Denied => (failure::Reason::Denied, 0),
+            Failure::Unavailable => (failure::Reason::Unavailable, 0),
+            Failure::Unsupported => (failure::Reason::Unsupported, 0),
+            Failure::Busy { retry_after_ms } => (failure::Reason::Busy, retry_after_ms),
         };
         Self {
             reason: reason.into(),
+            retry_after_ms,
         }
     }
 }
@@ -344,6 +365,9 @@ impl From<v1::Failure> for Failure {
             Ok(failure::Reason::Denied) => Self::Denied,
             Ok(failure::Reason::Unavailable) => Self::Unavailable,
             Ok(failure::Reason::Unsupported) => Self::Unsupported,
+            Ok(failure::Reason::Busy) => Self::Busy {
+                retry_after_ms: failure.retry_after_ms,
+            },
             Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
         }
     }
@@ -351,16 +375,18 @@ impl From<v1::Failure> for Failure {
 
 impl From<Reason> for v1::End {
     fn from(reason: Reason) -> Self {
-        let reason = match reason {
-            Reason::Unspecified => end::Reason::Unspecified,
-            Reason::Done => end::Reason::Done,
-            Reason::Fenced => end::Reason::Fenced,
-            Reason::Denied => end::Reason::Denied,
-            Reason::Shutdown => end::Reason::Shutdown,
-            Reason::Protocol => end::Reason::Protocol,
+        let (reason, retry_after_ms) = match reason {
+            Reason::Unspecified => (end::Reason::Unspecified, 0),
+            Reason::Done => (end::Reason::Done, 0),
+            Reason::Fenced => (end::Reason::Fenced, 0),
+            Reason::Denied => (end::Reason::Denied, 0),
+            Reason::Shutdown => (end::Reason::Shutdown, 0),
+            Reason::Protocol => (end::Reason::Protocol, 0),
+            Reason::Busy { retry_after_ms } => (end::Reason::Busy, retry_after_ms),
         };
         Self {
             reason: reason.into(),
+            retry_after_ms,
         }
     }
 }
@@ -373,6 +399,9 @@ impl From<v1::End> for Reason {
             Ok(end::Reason::Denied) => Self::Denied,
             Ok(end::Reason::Shutdown) => Self::Shutdown,
             Ok(end::Reason::Protocol) => Self::Protocol,
+            Ok(end::Reason::Busy) => Self::Busy {
+                retry_after_ms: end.retry_after_ms,
+            },
             Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
         }
     }

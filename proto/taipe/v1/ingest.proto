@@ -132,8 +132,15 @@ message Failure {
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's kind.
     REASON_UNSUPPORTED = 3;
+    // The server holds all the requests it can: this one was dropped unread,
+    // as is every later one on this connection until `retry_after_ms` has
+    // passed. The collector waits that long, then sends again from the first
+    // request it was refused.
+    REASON_BUSY = 4;
   }
   Reason reason = 1;
+  // With `REASON_BUSY`, milliseconds to wait before sending again.
+  uint32 retry_after_ms = 2;
 }
 
 // Last message from either side; a connection that stops without one was
@@ -151,6 +158,10 @@ message End {
     REASON_SHUTDOWN = 4;
     // The collector broke the protocol.
     REASON_PROTOCOL = 5;
+    // The server has as many connections as it serves.
+    REASON_BUSY = 6;
   }
   Reason reason = 1;
+  // With `REASON_BUSY`, milliseconds to wait before connecting again.
+  uint32 retry_after_ms = 2;
 }

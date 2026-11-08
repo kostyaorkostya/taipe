@@ -34,6 +34,9 @@ const MAX_FRAME: usize = 1 << 21;
 const CONFIG: Config = Config {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
+    memory_budget: 64 << 20,
+    max_connections: 64,
+    retry_after: Duration::from_secs(5),
 };
 
 /// Returns the X25519 public key of the private key of `n` bytes.
@@ -140,6 +143,10 @@ fn worker() -> (UnixStream, Served) {
 /// A front on a worker and an ACL server reading `registry()`, and the
 /// registry, whose changes the ACL server sees.
 async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
+    front_with(CONFIG).await
+}
+
+async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
     let registry = registry();
     let acl = acl_server(&registry).await;
     let (stream, served) = worker();
@@ -148,7 +155,7 @@ async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
         .unwrap();
     let driver = compio::runtime::spawn(driver);
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Front::new(CONFIG, key, acl, client).unwrap();
+    let front = Front::new(config, key, acl, client).unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }
 
@@ -445,4 +452,53 @@ async fn an_end_behind_a_full_window_is_answered() {
     }
     assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
     assert_eq!(collector.event().await, None);
+}
+
+#[compio::test]
+async fn a_connection_past_the_cap_is_told_to_come_back() {
+    let config = Config {
+        max_connections: 1,
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let mut first = connect(&front, WRITER).await;
+    first.hello().await;
+    let mut second = connect(&front, WRITER).await;
+    second.hello().await;
+    let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
+        panic!("the second connection is not told to come back");
+    };
+    assert!((2500..7500).contains(&retry_after_ms));
+    assert_eq!(second.event().await, None);
+
+    let id = first.client.head(Path::new("/a")).unwrap();
+    first.flush().await;
+    assert_eq!(
+        first.event().await,
+        Some(Event::Head {
+            id,
+            answer: Ok(None)
+        })
+    );
+}
+
+#[test]
+fn a_budget_too_small_for_one_window_is_refused() {
+    let config = Config {
+        memory_budget: CONFIG.line_ceiling * u64::from(CONFIG.max_in_flight) - 1,
+        ..CONFIG
+    };
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (stream, _served) = worker();
+        let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+        compio::runtime::spawn(driver).detach();
+        let acl = acl_server(&registry()).await;
+        let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+        assert!(matches!(
+            Front::new(config, key, acl, client),
+            Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
+        ));
+    });
 }

@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use taipe_core::log::{self, Appended, Digest, Harness};
@@ -8,8 +10,9 @@ use taipe_proto::v1::{
     ingest_request, ingest_response, ingest_server_message,
 };
 
+use super::budget::Lease;
 use super::{
-    AppendFailure, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire, path,
+    AppendFailure, Budget, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -17,8 +20,21 @@ use crate::message::{MessageReader, write_message};
 ///
 /// Every request read gets exactly one answer, and answers leave in the
 /// order of their requests whatever order they are given in.
+///
+/// Each request takes what it costs from a [`Budget`] when its header is read,
+/// and gives it back when it is answered. One that does not fit is answered
+/// [`Failure::Busy`], its data read and dropped, and so is every later one
+/// until the wait it suggests has passed: the requests the collector sent
+/// before it saw the refusal arrive within a round trip, and its retry after
+/// the wait.
 pub struct IngestServer {
     hello: Hello,
+    budget: Rc<Budget>,
+    /// While refusing requests, the wait suggested to the collector and when
+    /// it ends.
+    busy: Option<(u32, Instant)>,
+    /// When the requests being read arrived, as the caller last said.
+    now: Instant,
     reader: MessageReader,
     out: Vec<u8>,
     last_id: Option<u64>,
@@ -41,6 +57,10 @@ struct Receiving {
     append: log::Append,
     shapes: Vec<Shape>,
     total: usize,
+    received: usize,
+    /// What the append holds of the budget; without one it was refused, and
+    /// its data is dropped as it arrives.
+    lease: Option<Lease>,
     data: BytesMut,
 }
 
@@ -61,25 +81,31 @@ pub enum Request {
 #[derive(Debug)]
 pub struct HeadReply {
     id: u64,
+    _lease: Lease,
 }
 
 #[must_use]
 #[derive(Debug)]
 pub struct AppendReply {
     id: u64,
+    _lease: Lease,
 }
 
 impl IngestServer {
-    /// Opens a connection whose first output is `hello`.
+    /// Opens a connection whose first output is `hello`, holding its requests
+    /// against `budget`.
     ///
     /// # Panics
     ///
     /// Panics if `hello` announces a zero ceiling or cap.
     #[must_use]
-    pub fn new(hello: Hello) -> Self {
+    pub fn new(hello: Hello, budget: Rc<Budget>) -> Self {
         assert!(hello.line_ceiling > 0 && hello.max_in_flight > 0);
         let mut server = Self {
             hello,
+            budget,
+            busy: None,
+            now: Instant::now(),
             reader: MessageReader::new(),
             out: Vec::new(),
             last_id: None,
@@ -123,13 +149,15 @@ impl IngestServer {
     }
 
     /// Returns the next request whose bytes have all arrived, unless the cap on
-    /// requests in flight is reached.
+    /// requests in flight is reached. `now` is when its bytes arrived, which
+    /// decides whether a refusal to take more is over.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Message`] or [`Error::Violation`] if the collector
     /// broke the protocol; the server has then queued its `End`.
-    pub fn next_request(&mut self) -> Result<Option<Request>, Error> {
+    pub fn next_request(&mut self, now: Instant) -> Result<Option<Request>, Error> {
+        self.now = now;
         while !self.ended && !self.client_ended && (self.receiving.is_some() || self.has_room()) {
             let message = match self.reader.next_message::<IngestClientMessage>() {
                 Ok(Some(message)) => message,
@@ -234,6 +262,9 @@ impl IngestServer {
             return Err(Violation::IdNotIncreasing { id, last });
         }
         self.last_id = Some(id);
+        if self.busy.is_some_and(|(_, until)| self.now >= until) {
+            self.busy = None;
+        }
         match request.body {
             None => {
                 self.pending.push_back(Slot {
@@ -244,10 +275,15 @@ impl IngestServer {
                 Ok(None)
             }
             Some(ingest_request::Body::Head(head)) => {
+                let cost = Shape::LINE_COST.saturating_add(head.path.len() as u64);
+                let Some(lease) = self.admit(id, cost) else {
+                    self.flush();
+                    return Ok(None);
+                };
                 self.pending.push_back(Slot { id, answer: None });
                 Ok(Some(Request::Head {
                     path: path(&head.path),
-                    reply: HeadReply { id },
+                    reply: HeadReply { id, _lease: lease },
                 }))
             }
             Some(ingest_request::Body::Append(append)) => {
@@ -257,8 +293,12 @@ impl IngestServer {
                     .map(Shape::from_wire)
                     .collect::<Result<Vec<_>, _>>()?;
                 let total = Shape::check_all(&shapes, self.hello.line_ceiling)?;
+                let lease = self.admit(id, Shape::cost(&shapes, total));
                 let total = usize::try_from(total).map_err(|_| ShapeError::AppendTooLarge)?;
-                self.pending.push_back(Slot { id, answer: None });
+                if lease.is_some() {
+                    self.pending.push_back(Slot { id, answer: None });
+                }
+                let capacity = if lease.is_some() { total } else { 0 };
                 self.receiving = Some(Receiving {
                     id,
                     path: path(&append.path),
@@ -272,8 +312,11 @@ impl IngestServer {
                     },
                     shapes,
                     total,
-                    data: BytesMut::with_capacity(total),
+                    received: 0,
+                    lease,
+                    data: BytesMut::with_capacity(capacity),
                 });
+                self.flush();
                 Ok(self.complete())
             }
         }
@@ -281,23 +324,29 @@ impl IngestServer {
 
     fn data(&mut self, data: &[u8]) -> Result<Option<Request>, Violation> {
         let receiving = self.receiving.as_mut().ok_or(Violation::UnexpectedData)?;
-        if data.len() > receiving.total - receiving.data.len() {
+        if data.len() > receiving.total - receiving.received {
             return Err(Violation::DataOverrun);
         }
-        receiving.data.extend_from_slice(data);
+        receiving.received += data.len();
+        if receiving.lease.is_some() {
+            receiving.data.extend_from_slice(data);
+        }
         Ok(self.complete())
     }
 
-    /// Returns the append being received once all of its data has arrived.
+    /// Returns the append being received once all of its data has arrived,
+    /// unless it was refused.
     fn complete(&mut self) -> Option<Request> {
         if self
             .receiving
             .as_ref()
-            .is_none_or(|receiving| receiving.data.len() < receiving.total)
+            .is_none_or(|receiving| receiving.received < receiving.total)
         {
             return None;
         }
         let mut receiving = self.receiving.take()?;
+        let lease = receiving.lease.take()?;
+        self.flush();
         let mut data = receiving.data.freeze();
         for shape in receiving.shapes {
             receiving.append.lines.push(shape.take_line(&mut data));
@@ -305,8 +354,37 @@ impl IngestServer {
         Some(Request::Append {
             path: receiving.path,
             append: receiving.append,
-            reply: AppendReply { id: receiving.id },
+            reply: AppendReply {
+                id: receiving.id,
+                _lease: lease,
+            },
         })
+    }
+
+    /// Takes `cost` from the budget for request `id`, or, while refusing or
+    /// once it does not fit, queues its answer as busy and returns `None`.
+    fn admit(&mut self, id: u64, cost: u64) -> Option<Lease> {
+        let lease = match self.busy {
+            Some(_) => None,
+            None => self.budget.take(cost),
+        };
+        if lease.is_none() {
+            let now = self.now;
+            let (retry_after_ms, _) = *self.busy.get_or_insert_with(|| {
+                let retry_after_ms = self.budget.retry_after_ms();
+                (
+                    retry_after_ms,
+                    now + Duration::from_millis(retry_after_ms.into()),
+                )
+            });
+            self.pending.push_back(Slot {
+                id,
+                answer: Some(ingest_response::Body::Failure(
+                    Failure::Busy { retry_after_ms }.into(),
+                )),
+            });
+        }
+        lease
     }
 
     fn answer(&mut self, id: u64, body: ingest_response::Body) {

@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proptest::collection::vec;
@@ -8,8 +9,8 @@ use proptest::prelude::*;
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
 use taipe_proto::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::ingest::{
-    AppendFailure, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA, Reason,
-    Request, SendError, ShapeError, Violation,
+    AppendFailure, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA,
+    Reason, Request, SendError, ShapeError, Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
 
@@ -17,6 +18,10 @@ const HELLO: Hello = Hello {
     line_ceiling: 1 << 20,
     max_in_flight: 4,
 };
+
+fn unlimited() -> std::rc::Rc<Budget> {
+    Budget::new(u64::MAX, Duration::from_secs(1))
+}
 
 fn head(n: u64) -> log::Head {
     log::Head {
@@ -52,7 +57,7 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         server.push(&bytes);
-        while let Some(request) = server.next_request().unwrap() {
+        while let Some(request) = server.next_request(Instant::now()).unwrap() {
             requests.push(request);
         }
         let mut back = Vec::new();
@@ -69,7 +74,7 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
 
 fn connected() -> (IngestClient, IngestServer) {
     let mut client = IngestClient::new();
-    let mut server = IngestServer::new(HELLO);
+    let mut server = IngestServer::new(HELLO, unlimited());
     let (requests, events) = pump(&mut client, &mut server);
     assert!(requests.is_empty());
     assert_eq!(events, [Event::Hello(HELLO)]);
@@ -78,7 +83,7 @@ fn connected() -> (IngestClient, IngestServer) {
 
 /// Returns what the server sends after the hello, given raw client messages.
 fn server_after(messages: &[IngestClientMessage]) -> (IngestServer, Result<Vec<Request>, Error>) {
-    let mut server = IngestServer::new(HELLO);
+    let mut server = IngestServer::new(HELLO, unlimited());
     let mut hello = Vec::new();
     server.drain_output(&mut hello);
     let mut bytes = Vec::new();
@@ -88,7 +93,7 @@ fn server_after(messages: &[IngestClientMessage]) -> (IngestServer, Result<Vec<R
     server.push(&bytes);
     let mut requests = Vec::new();
     loop {
-        match server.next_request() {
+        match server.next_request(Instant::now()) {
             Ok(Some(request)) => requests.push(request),
             Ok(None) => return (server, Ok(requests)),
             Err(error) => return (server, Err(error)),
@@ -164,6 +169,7 @@ fn end() -> IngestClientMessage {
     IngestClientMessage {
         body: Some(ingest_client_message::Body::End(v1::End {
             reason: v1::end::Reason::Done.into(),
+            retry_after_ms: 0,
         })),
     }
 }
@@ -296,7 +302,7 @@ fn an_append_spanning_messages_is_kept_in_one_buffer_of_its_size() {
 #[test]
 fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     let mut client = IngestClient::new();
-    let mut server = IngestServer::new(HELLO);
+    let mut server = IngestServer::new(HELLO, unlimited());
     pump(&mut client, &mut server);
     for _ in 0..HELLO.max_in_flight {
         client.head(Path::new("/a")).unwrap();
@@ -313,7 +319,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     server.push(&bytes);
     server.push(&extra);
     let mut replies = Vec::new();
-    while let Some(Request::Head { reply, .. }) = server.next_request().unwrap() {
+    while let Some(Request::Head { reply, .. }) = server.next_request(Instant::now()).unwrap() {
         replies.push(reply);
     }
     assert_eq!(replies.len(), HELLO.max_in_flight as usize);
@@ -322,10 +328,10 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     server.answer_head(replies.remove(0), Ok(None));
     assert!(server.wants_input());
     assert!(matches!(
-        server.next_request().unwrap(),
+        server.next_request(Instant::now()).unwrap(),
         Some(Request::Head { .. })
     ));
-    assert!(server.next_request().unwrap().is_none());
+    assert!(server.next_request(Instant::now()).unwrap().is_none());
 }
 
 #[test]
@@ -519,7 +525,7 @@ fn the_client_refuses_an_append_over_the_ceiling() {
 
 #[test]
 fn the_client_refuses_a_response_out_of_turn() {
-    let mut server = IngestServer::new(HELLO);
+    let mut server = IngestServer::new(HELLO, unlimited());
     let mut client = IngestClient::new();
     pump(&mut client, &mut server);
     client.head(Path::new("/a")).unwrap();
@@ -556,6 +562,7 @@ fn the_client_refuses_a_response_before_the_hello() {
         &v1::IngestServerMessage {
             body: Some(v1::ingest_server_message::Body::End(v1::End {
                 reason: v1::end::Reason::Done.into(),
+                retry_after_ms: 0,
             })),
         },
     )
@@ -613,7 +620,7 @@ proptest! {
         let mut received = Vec::new();
         for pair in cuts.windows(2) {
             server.push(&bytes[pair[0]..pair[1]]);
-            while let Some(request) = server.next_request().unwrap() {
+            while let Some(request) = server.next_request(Instant::now()).unwrap() {
                 let Request::Append { path, append, .. } = request else {
                     panic!("not an append");
                 };
@@ -648,10 +655,111 @@ fn the_client_is_done_after_a_message_it_cannot_decode() {
         &v1::IngestServerMessage {
             body: Some(v1::ingest_server_message::Body::End(v1::End {
                 reason: v1::end::Reason::Done.into(),
+                retry_after_ms: 0,
             })),
         },
     )
     .unwrap();
     client.push(&later);
     assert_eq!(client.next_event().unwrap(), None);
+}
+
+/// Returns a server whose budget holds `bytes` for requests in flight, and
+/// suggests waits of about a second.
+fn budgeted(bytes: u64) -> (IngestServer, std::rc::Rc<Budget>) {
+    let budget = Budget::new(bytes, Duration::from_secs(1));
+    let mut server = IngestServer::new(HELLO, std::rc::Rc::clone(&budget));
+    let mut hello = Vec::new();
+    server.drain_output(&mut hello);
+    (server, budget)
+}
+
+fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
+    match &message.body {
+        Some(v1::ingest_server_message::Body::Response(v1::IngestResponse {
+            body: Some(v1::ingest_response::Body::Failure(failure)),
+            ..
+        })) if failure.reason() == v1::failure::Reason::Busy => Some(failure.retry_after_ms),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
+    let cost = 3 + 256;
+    let (mut server, budget) = budgeted(cost);
+    let mut bytes = Vec::new();
+    for message in [
+        append_request(0, vec![line_header::Kind::Whole(3)]),
+        data(b"ab\n"),
+        append_request(1, vec![line_header::Kind::Whole(3)]),
+        data(b"cd\n"),
+        head_request(2),
+    ] {
+        write_message(&mut bytes, &message).unwrap();
+    }
+    let start = Instant::now();
+    server.push(&bytes);
+    let Some(Request::Append { reply, .. }) = server.next_request(start).unwrap() else {
+        panic!("the first append is taken");
+    };
+    assert!(server.next_request(start).unwrap().is_none());
+    assert_eq!(budget.used(), cost);
+    server.answer_append(reply, Ok(Appended::Committed(head(1))));
+    assert_eq!(budget.used(), 0);
+    let answers = sent(&mut server);
+    let waits: Vec<u32> = answers.iter().filter_map(busy_ms).collect();
+    assert_eq!(
+        waits.len(),
+        2,
+        "the append and the head behind it are refused"
+    );
+    assert!(waits.iter().all(|&wait| (500..1500).contains(&wait)));
+    assert_eq!(waits[0], waits[1]);
+
+    let mut retry = Vec::new();
+    write_message(&mut retry, &head_request(3)).unwrap();
+    server.push(&retry);
+    let within = start + Duration::from_millis(u64::from(waits[0]) - 1);
+    assert!(server.next_request(within).unwrap().is_none());
+    assert_eq!(sent(&mut server).iter().filter_map(busy_ms).count(), 1);
+
+    let mut later = Vec::new();
+    write_message(&mut later, &head_request(4)).unwrap();
+    server.push(&later);
+    let after = start + Duration::from_millis(u64::from(waits[0]));
+    assert!(matches!(
+        server.next_request(after).unwrap(),
+        Some(Request::Head { .. })
+    ));
+}
+
+#[test]
+fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
+    let (mut client, mut server) = connected();
+    let id = client.head(Path::new("/a")).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests).unwrap() else {
+        panic!("not a head");
+    };
+    let busy = Failure::Busy {
+        retry_after_ms: 1234,
+    };
+    server.answer_head(reply, Err(busy));
+    server.close(Reason::Busy {
+        retry_after_ms: 4321,
+    });
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(
+        events,
+        [
+            Event::Head {
+                id,
+                answer: Err(busy)
+            },
+            Event::End(Reason::Busy {
+                retry_after_ms: 4321
+            })
+        ]
+    );
 }
