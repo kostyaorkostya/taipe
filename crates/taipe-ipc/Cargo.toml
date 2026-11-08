@@ -10,6 +10,7 @@ publish.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 futures-channel.workspace = true
 futures-util.workspace = true
+local-event.workspace = true
 postcard.workspace = true
 rustix = { workspace = true, features = ["time"] }
 serde.workspace = true

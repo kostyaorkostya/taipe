@@ -159,7 +159,9 @@ mod tests {
 
     #[test]
     fn a_table_of_any_length_wraps_ids_around_it() {
-        let cancels = Cancels::new(vec![AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)].into_boxed_slice());
+        let cancels = Cancels::new(
+            vec![AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)].into_boxed_slice(),
+        );
         cancels.cancel(7);
         assert!(cancels.cancelled(7));
         assert!(!cancels.cancelled(4));

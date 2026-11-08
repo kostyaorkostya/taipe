@@ -266,7 +266,8 @@ async fn a_server_that_stops_fails_every_call() {
 #[test]
 fn a_client_that_stops_inside_a_frame_is_truncated() {
     let (mut ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || serve::<Echo>(&mut theirs, None, BUILD, MAX, dispatch(echo)));
+    let server =
+        thread::spawn(move || serve::<Echo>(&mut theirs, None, BUILD, MAX, dispatch(echo)));
 
     let mut out = hello_frame();
     out.extend_from_slice(&[10, 0, 0, 0, 1, 2]);
@@ -413,8 +414,9 @@ async fn a_server_that_ends_while_clients_remain_fails_the_driver() {
 #[test]
 fn a_hello_shorter_than_a_build_id_is_refused() {
     let (mut ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || serve::<Echo>(&mut theirs, None, BuildId([0; 32]), MAX, dispatch(echo)));
+    let server = thread::spawn(move || {
+        serve::<Echo>(&mut theirs, None, BuildId([0; 32]), MAX, dispatch(echo))
+    });
 
     let mut out = Vec::new();
     write_frame(&mut out, MAX, |out| {
@@ -465,21 +467,29 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
         let seen = Arc::clone(&seen);
         let waiting = Arc::clone(&waiting);
         move || {
-            serve::<Echo>(&mut theirs, Some(&theirs_cancels), BUILD, MAX, |request, reply| {
-                let Request::Say(Say(bytes)) = request else {
-                    unreachable!()
-                };
-                if bytes.first() == Some(&0) {
-                    waiting.store(true, Ordering::Relaxed);
-                    let started = Instant::now();
-                    while reply.stop().reason().is_none() {
-                        assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
-                        thread::sleep(Duration::from_millis(1));
+            serve::<Echo>(
+                &mut theirs,
+                Some(&theirs_cancels),
+                BUILD,
+                MAX,
+                |request, reply| {
+                    let Request::Say(Say(bytes)) = request else {
+                        unreachable!()
+                    };
+                    if bytes.first() == Some(&0) {
+                        waiting.store(true, Ordering::Relaxed);
+                        let started = Instant::now();
+                        while reply.stop().reason().is_none() {
+                            assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
-                }
-                seen.lock().unwrap().push((bytes.clone(), reply.stop().reason()));
-                reply.answer(Say(bytes), |Say(bytes)| bytes)
-            })
+                    seen.lock()
+                        .unwrap()
+                        .push((bytes.clone(), reply.stop().reason()));
+                    reply.answer(Say(bytes), |Say(bytes)| bytes)
+                },
+            )
         }
     });
     (
@@ -494,7 +504,10 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
 async fn eventually(flag: &AtomicBool) {
     let started = Instant::now();
     while !flag.load(Ordering::Relaxed) {
-        assert!(started.elapsed() < Duration::from_secs(10), "never happened");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never happened"
+        );
         compio::time::sleep(Duration::from_millis(1)).await;
     }
 }
@@ -507,7 +520,9 @@ async fn a_call_whose_deadline_passed_does_not_run() {
         .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let passed = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+    let passed = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
     assert!(matches!(
         client.call_by(Say(vec![1]), passed).await,
         Err(Error::Unanswered(Unanswered::Expired))

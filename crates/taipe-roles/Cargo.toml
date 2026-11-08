@@ -10,6 +10,7 @@ publish.workspace = true
 compio = { workspace = true, features = ["io", "net", "time"] }
 futures-channel.workspace = true
 futures-util.workspace = true
+local-event.workspace = true
 getrandom.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true

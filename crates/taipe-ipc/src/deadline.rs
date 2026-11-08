@@ -58,7 +58,9 @@ mod tests {
         let tolerance = Duration::from_millis(5);
         for deadline in [
             Instant::now() + Duration::from_secs(30),
-            Instant::now().checked_sub(Duration::from_millis(1)).unwrap(),
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
         ] {
             let back = from_wire(to_wire(deadline)).unwrap();
             let skew = back

@@ -1,10 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::pin;
 use std::rc::Rc;
-use std::task::{Poll, Waker};
 use std::time::Instant;
 
 use compio::BufResult;
@@ -12,6 +11,7 @@ use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
+use local_event::Event;
 
 use crate::frame::{FrameReader, read_message, read_prefix, write_message};
 use crate::{Answer, BuildId, Call, Cancels, Error, Hello, Method, Protocol};
@@ -29,7 +29,7 @@ struct Shared<P: Protocol> {
     next_id: Cell<u64>,
     pending: RefCell<VecDeque<(u64, Decode)>>,
     outgoing: RefCell<Vec<u8>>,
-    wake_writer: Signal,
+    wake_writer: Event,
     cancels: Option<Cancels>,
     hung_up: Cell<bool>,
     closed: Cell<bool>,
@@ -118,7 +118,7 @@ impl<P: Protocol> Client<P> {
             next_id: Cell::new(0),
             pending: RefCell::default(),
             outgoing: RefCell::default(),
-            wake_writer: Signal::default(),
+            wake_writer: Event::new(),
             cancels,
             hung_up: Cell::new(false),
             closed: Cell::new(false),
@@ -176,7 +176,9 @@ impl<P: Protocol> Client<P> {
                 }
             };
             cancel.disarm();
-            answer.map_err(|_| Error::Closed)?.map_err(Error::Unanswered)
+            answer
+                .map_err(|_| Error::Closed)?
+                .map_err(Error::Unanswered)
         }
     }
 
@@ -191,7 +193,7 @@ impl<P: Protocol> Client<P> {
     pub fn close(&self) {
         let shared = &self.0.0;
         shared.hung_up.set(true);
-        shared.wake_writer.notify();
+        shared.wake_writer.notify(usize::MAX);
     }
 
     #[expect(clippy::type_complexity, reason = "one private use")]
@@ -199,8 +201,13 @@ impl<P: Protocol> Client<P> {
         &self,
         request: M,
         deadline: Option<Instant>,
-    ) -> Result<(oneshot::Receiver<Result<M::Response, crate::Unanswered>>, CancelOnDrop<P>), Error>
-    {
+    ) -> Result<
+        (
+            oneshot::Receiver<Result<M::Response, crate::Unanswered>>,
+            CancelOnDrop<P>,
+        ),
+        Error,
+    > {
         let shared = &self.0.0;
         if shared.closed.get() || shared.hung_up.get() {
             return Err(Error::Closed);
@@ -226,7 +233,7 @@ impl<P: Protocol> Client<P> {
             Ok(())
         });
         shared.pending.borrow_mut().push_back((id, decode));
-        shared.wake_writer.notify();
+        shared.wake_writer.notify(usize::MAX);
         let cancel = CancelOnDrop {
             shared: shared.cancels.is_some().then(|| Rc::clone(shared)),
             id,
@@ -274,7 +281,7 @@ impl<P: Protocol> Clone for Client<P> {
 impl<P: Protocol> Drop for Handle<P> {
     fn drop(&mut self) {
         self.0.hung_up.set(true);
-        self.0.wake_writer.notify();
+        self.0.wake_writer.notify(usize::MAX);
     }
 }
 
@@ -283,7 +290,7 @@ impl<P: Protocol> Shared<P> {
         self.closed.set(true);
         self.pending.borrow_mut().clear();
         self.outgoing.borrow_mut().clear();
-        self.wake_writer.notify();
+        self.wake_writer.notify(usize::MAX);
     }
 }
 
@@ -370,9 +377,10 @@ async fn write_requests<P: Protocol>(
 ) -> Result<(), Error> {
     let mut batch = Vec::new();
     loop {
-        shared.wake_writer.wait().await;
+        let woken = shared.wake_writer.listen();
         std::mem::swap(&mut batch, &mut *shared.outgoing.borrow_mut());
-        if !batch.is_empty() {
+        let wrote = !batch.is_empty();
+        if wrote {
             let BufResult(written, back) = writer.write_all(batch).await;
             batch = back;
             written?;
@@ -381,6 +389,9 @@ async fn write_requests<P: Protocol>(
         if shared.hung_up.get() && shared.outgoing.borrow().is_empty() {
             writer.shutdown().await?;
             return Ok(());
+        }
+        if !wrote {
+            woken.await;
         }
     }
 }
@@ -416,32 +427,5 @@ async fn receive_hello(
             hello.check(payload)?;
             return Ok((frames, chunk));
         }
-    }
-}
-
-#[derive(Default)]
-struct Signal {
-    set: Cell<bool>,
-    waker: Cell<Option<Waker>>,
-}
-
-impl Signal {
-    fn notify(&self) {
-        self.set.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-
-    async fn wait(&self) {
-        poll_fn(|cx| {
-            if self.set.replace(false) {
-                Poll::Ready(())
-            } else {
-                self.waker.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-        })
-        .await;
     }
 }

@@ -1,13 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::{self, Display};
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use compio::BufResult;
@@ -17,6 +16,7 @@ use compio::net::{TcpListener, TcpStream};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
+use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
 use taipe_core::registry::{Access, PublicKey};
@@ -246,13 +246,16 @@ impl Front {
             max_per_source: self.max_handshakes_per_source,
             count: Cell::new(0),
             by_source: RefCell::default(),
-            ended: Signal::default(),
+            ended: Event::new(),
         });
         let mut stop = pin!(stop);
         loop {
             while handshakes.count.get() >= self.max_handshakes {
-                let ended = pin!(handshakes.ended.wait());
-                if let Either::Right(((), _)) = select(ended, stop.as_mut()).await {
+                let ended = handshakes.ended.listen();
+                if handshakes.count.get() < self.max_handshakes {
+                    break;
+                }
+                if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
                     return;
                 }
             }
@@ -334,8 +337,8 @@ impl Front {
             server: RefCell::new(IngestServer::new(self.hello, Rc::clone(&self.budget))),
             transport: RefCell::new(transport),
             reply: RefCell::new(Some(reply)),
-            readable: Signal::default(),
-            writable: Signal::default(),
+            readable: Event::new(),
+            writable: Event::new(),
         });
         if self.open.get() >= self.max_connections {
             debug!(?identity, "connection turned away");
@@ -420,7 +423,7 @@ impl Front {
     ) -> io::Result<()> {
         let (authorizing, authorized) = mpsc::unbounded();
         let (answering, answers) = mpsc::unbounded();
-        connection.writable.notify();
+        connection.writable.notify(usize::MAX);
         let work = async {
             let (read, (), ()) = join3(
                 self.read(identity, connection, reader, authorizing),
@@ -455,7 +458,14 @@ impl Front {
                 return Ok(());
             }
             if !connection.server.borrow().wants_input() {
-                connection.readable.wait().await;
+                let readable = connection.readable.listen();
+                let waits = {
+                    let server = connection.server.borrow();
+                    !server.wants_input() && !server.is_finished()
+                };
+                if waits {
+                    readable.await;
+                }
                 continue;
             }
             chunk.clear();
@@ -472,7 +482,7 @@ impl Front {
                 }) {
                     debug!(?identity, %error, "connection cut short");
                 }
-                connection.writable.notify();
+                connection.writable.notify(usize::MAX);
                 return Ok(());
             }
             data.clear();
@@ -521,7 +531,7 @@ impl Front {
                 }
             }
         }
-        connection.writable.notify();
+        connection.writable.notify(usize::MAX);
     }
 
     /// Hands each request, once allowed, to the worker in the order it was
@@ -632,7 +642,7 @@ struct Handshakes<P> {
     count: Cell<usize>,
     by_source: RefCell<HashMap<P, usize>>,
     /// Notified when a handshake ends, so that the accept loop can go on.
-    ended: Signal,
+    ended: Event,
 }
 
 /// Counts a connection among the handshakes in progress until it is
@@ -670,7 +680,7 @@ impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
             }
         }
         self.handshakes.count.set(self.handshakes.count.get() - 1);
-        self.handshakes.ended.notify();
+        self.handshakes.ended.notify(usize::MAX);
     }
 }
 
@@ -692,16 +702,16 @@ struct Connection {
     /// first frame.
     reply: RefCell<Option<Vec<u8>>>,
     /// Notified when the server may want input again.
-    readable: Signal,
+    readable: Event,
     /// Notified when the server may have output, or have finished.
-    writable: Signal,
+    writable: Event,
 }
 
 impl Connection {
     fn close(&self, reason: Reason) {
         self.server.borrow_mut().close(reason);
-        self.readable.notify();
-        self.writable.notify();
+        self.readable.notify(usize::MAX);
+        self.writable.notify(usize::MAX);
     }
 
     /// Gives the server each answer in the order of the requests.
@@ -716,8 +726,8 @@ impl Connection {
             if let Some(reason) = close {
                 server.close(reason);
             }
-            self.readable.notify();
-            self.writable.notify();
+            self.readable.notify(usize::MAX);
+            self.writable.notify(usize::MAX);
         }
     }
 
@@ -727,7 +737,7 @@ impl Connection {
         let mut plaintext = Vec::new();
         let mut batch = Vec::new();
         loop {
-            self.writable.wait().await;
+            let writable = self.writable.listen();
             if let Some(reply) = self.reply.borrow_mut().take() {
                 batch = reply;
             }
@@ -743,7 +753,8 @@ impl Connection {
                     .map_err(io::Error::other)?;
                 plaintext.clear();
             }
-            if !batch.is_empty() {
+            let wrote = !batch.is_empty();
+            if wrote {
                 let BufResult(written, back) = writer.write_all(batch).await;
                 batch = back;
                 written?;
@@ -751,6 +762,9 @@ impl Connection {
             }
             if finished {
                 return writer.shutdown().await;
+            }
+            if !wrote {
+                writable.await;
             }
         }
     }
@@ -853,32 +867,5 @@ impl Unauthorized {
                 (Failure::Unavailable, Some(Reason::Shutdown))
             }
         }
-    }
-}
-
-#[derive(Default)]
-struct Signal {
-    set: Cell<bool>,
-    waker: Cell<Option<Waker>>,
-}
-
-impl Signal {
-    fn notify(&self) {
-        self.set.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-
-    async fn wait(&self) {
-        poll_fn(|cx| {
-            if self.set.replace(false) {
-                Poll::Ready(())
-            } else {
-                self.waker.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-        })
-        .await;
     }
 }
