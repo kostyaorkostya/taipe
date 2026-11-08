@@ -16,15 +16,21 @@ pub trait Readers {
     /// opened.
     fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, StorageError>;
 
-    /// Returns the index of `topic` to search, or `None` until the indexer has
-    /// started it: while there is no index or it has no header yet.
+    /// Returns the index of `topic`, to search and to read docs from, or
+    /// `None` until the indexer has started it: while there is no index or it
+    /// has no header yet.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the index exists but cannot be opened or
     /// read, or belongs to another topic.
-    fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError>;
+    fn index(&mut self, topic: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError>;
 }
+
+/// An index as its readers reach it: searched, and read doc by doc.
+pub trait SearchIndex: IndexRead + Search {}
+
+impl<T: IndexRead + Search + ?Sized> SearchIndex for T {}
 
 /// Returns `index` if it has the header of `topic`'s index, `None` if it has
 /// none yet.
@@ -63,10 +69,10 @@ impl Readers for MemoryReaders {
         Ok(self.topics.get(&topic).map(|(log, _)| log as &dyn LogRead))
     }
 
-    fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError> {
+    fn index(&mut self, topic: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
         let Some((_, Some(index))) = self.topics.get(&topic) else {
             return Ok(None);
         };
-        Ok(started(index, topic)?.map(|index| index as &dyn Search))
+        Ok(started(index, topic)?.map(|index| index as &dyn SearchIndex))
     }
 }

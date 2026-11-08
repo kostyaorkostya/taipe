@@ -9,13 +9,13 @@ use rusqlite::{
 };
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, KeyRef, Kind,
-    SessionId, Timestamp,
+    SessionId, Timestamp, docs_of,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 use taipe_core::search::{Interrupt, Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::schema::Schema;
 use crate::sql::{RowExt, bound, path_bytes};
 use crate::wal::retry_recovery;
@@ -179,6 +179,10 @@ impl IndexRead for SqliteIndexReader {
     ) -> Result<Vec<Doc>, StorageError> {
         retry_recovery(|| self.db.scan(after, upto, limit))
     }
+
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+        retry_recovery(|| self.db.docs_of(entries))
+    }
 }
 
 impl Search for SqliteIndexReader {
@@ -251,6 +255,15 @@ impl IndexRead for IndexDb {
     ) -> Result<Vec<Doc>, StorageError> {
         Ok(self.docs(after, upto, limit)?)
     }
+
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+        // One read transaction, so that an indexer rewinding meanwhile cannot
+        // pair a checkpoint with the docs of the entry that replaced it.
+        let tx = self.conn.unchecked_transaction().map_err(Error::from)?;
+        let docs = docs_of(self, entries)?;
+        tx.finish().map_err(Error::from)?;
+        Ok(docs)
+    }
 }
 
 macro_rules! read_through_db {
@@ -275,6 +288,13 @@ macro_rules! read_through_db {
                 limit: usize,
             ) -> Result<Vec<Doc>, StorageError> {
                 self.db.scan(after, upto, limit)
+            }
+
+            fn docs_of(
+                &self,
+                entries: &[Checkpoint],
+            ) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+                self.db.docs_of(entries)
             }
         }
 

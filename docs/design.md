@@ -45,9 +45,9 @@ processes.
 - **Identity**: a static X25519 key pair with a name, an id of 16 random
   bytes made when it is issued, a set of capabilities and, if it can read,
   search or write, exactly one topic, which never changes. Capabilities:
-  `write` (append to its topic), `read` (read its topic's entries, as
-  `show` does), `search` (search its topic's index) and `admin` (manage
-  topics and identities). Neither of `read` and `search` implies the other.
+  `write` (append to its topic), `read` (read its topic's entries in
+  context, as `show` does), `search` (search its topic's index) and
+  `admin` (manage topics and identities). Neither of `read` and `search` implies the other.
   A collector holds `write` and a query CLI holds `read` and `search`;
   `admin` is for later network clients such as a web UI. Capabilities are
   always listed explicitly when an identity is issued. Clients never name
@@ -601,22 +601,42 @@ pub struct TimeKey { pub ts: Timestamp, pub doc: DocId } // no ts: i64::MIN
   an indexer rewinding meanwhile cannot tear a page.
 - Every hit carries its kind and tool, which is how it says what produced it.
 
-The query CLI's commands are all built from `search` and the log:
+The query CLI's commands are all built from `search`, the log and the
+index's docs:
 
 | Command | Built from |
 |---|---|
 | `search` | `search` |
-| `show` | the hit's LSN, then `read_stream` before and after it (`grep -C`) |
+| `show` | the hit's LSN, then `read_stream` before and after it (`grep -C`), then the docs the index holds for each entry |
 | `session X` | `search` with no terms, sessions `[X]`, oldest first |
 | `sessions` | `search` with no terms, collapsed by session, newest first |
 
 - The query worker answers two requests: `search`, and `show`, which reads
   the entry a hit names and up to 50 entries of its stream's generation on
-  either side. `show` refuses a reference whose LSN the log no longer
-  holds with that topic chain, as stale. The context is read after the
-  entry, so it also refuses the reference unless the context still holds
-  the entry it checked: a rollback between the two reads is reported, not
-  answered.
+  either side, then the docs the index holds for each, all in one read of
+  the index. It shows docs rather than the entries' bytes: the index
+  already parsed every entry once, a line it could not parse is a doc of
+  its raw text, and an entry that crashed the indexer is a doc saying so,
+  so the worker parses nothing. Raw lines would not fit one wire message
+  either: a window of ten lines on each side passes 64 KiB for a sixth of
+  the windows on the local transcripts and for nearly half on
+  claude-code-log's, mostly with `toolUseResult` copies, signatures and
+  images, which no doc holds.
+- `show` refuses a reference whose LSN the log no longer holds with that
+  topic chain, as stale. The context is read after the entry, so it also
+  refuses the reference unless the context still holds the entry it
+  checked: a rollback between the two reads is reported, not answered. An
+  entry the index does not hold with that topic chain has no docs to show:
+  the named one is refused as stale, and the context stops there.
+- Context counts entries with docs, at most 10 on each side; those
+  without, such as metadata records and copies indexed under another
+  stream, are passed over. The named entry gets up to 32 KiB, then the
+  entries around it nearest first, alternating before and after, up to 4
+  KiB each, until the whole would pass 56 KiB, every field counted at no
+  less than its encoded size; so the entries shown are contiguous and one
+  wire message holds them. Text cut short says where it continues, and
+  `show` can start the named entry's text there, so a doc of any length is
+  read in pages; each page moves on by at least one character.
 - A search stops with `Interrupted` once its `Interrupt` says so: its
   deadline passed, or its caller cancelled it. The shared plan asks it for
   every doc it considers, rejected ones included, since a selective filter
@@ -627,13 +647,12 @@ The query CLI's commands are all built from `search` and the log:
   its own index, so neither that nor `sqlite3_interrupt` from another
   thread reaches inside one `xNext`: a doc's worth of work, or an
   expensive trigram intersection, runs past the deadline. `show` is
-  bounded by `MAX_CONTEXT` and is not interrupted.
+  bounded by its caps and is not interrupted.
 - A topic whose index does not exist yet, or has no header yet, before
-  the indexer first reaches it, refuses `search` as not indexed rather than
-  answering with no hits. The index's header is checked on every search,
-  so an index of another topic is refused even if it changed after being
-  opened. `show` reads only the log, so a missing or broken index never
-  keeps it from working.
+  the indexer first reaches it, refuses `search` and `show` as not indexed
+  rather than answering with nothing. The index's header is checked on
+  every request, so an index of another topic is refused even if it
+  changed after being opened.
 
 The reference implementation, `GrepSearch`, has no index: it scans the docs
 up to the page's index position and applies the same rules with `str::contains`, after

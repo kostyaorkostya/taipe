@@ -23,6 +23,7 @@ macro_rules! index_conformance {
             every_entry_is_a_checkpoint,
             rewind_inside_a_batch_keeps_its_earlier_entries,
             scan_respects_after_upto_and_limit,
+            docs_of_gives_the_docs_of_each_entry_held_as_named,
             docs_keep_every_field,
             first_copy_of_a_record_wins,
             copies_differ_by_n,
@@ -261,6 +262,49 @@ pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
     assert_eq!(scan(Some(id(1, 0)), 2, 1), ["a1"]);
     assert_eq!(scan(None, 3, 0), Vec::<String>::new());
     assert_eq!(scan(Some(id(3, 0)), 3, usize::MAX), Vec::<String>::new());
+}
+
+pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        3,
+        vec![
+            doc(1, 0, "a", "a0"),
+            doc(1, 1, "a", "a1"),
+            doc(3, 0, "c", "c0"),
+        ],
+    );
+    let stale = Checkpoint {
+        lsn: Lsn(3),
+        topic_chain: chain(2),
+    };
+    let named = [
+        checkpoint(1),
+        checkpoint(2),
+        stale,
+        checkpoint(3),
+        checkpoint(4),
+        checkpoint(0),
+    ];
+    let texts: Vec<Option<Vec<String>>> = index
+        .docs_of(&named)
+        .unwrap()
+        .into_iter()
+        .map(|docs| docs.map(|docs| docs.into_iter().map(|doc| doc.text).collect()))
+        .collect();
+    let held = |texts: &[&str]| Some(texts.iter().map(|&text| text.to_owned()).collect());
+    assert_eq!(
+        texts,
+        [
+            held(&["a0", "a1"]),
+            held(&[]),
+            None,
+            held(&["c0"]),
+            None,
+            None
+        ]
+    );
 }
 
 pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {

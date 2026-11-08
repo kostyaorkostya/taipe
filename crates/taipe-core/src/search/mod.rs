@@ -7,6 +7,7 @@ mod matcher;
 mod plan;
 mod rank;
 mod readers;
+mod show;
 mod snippet;
 
 use std::ops::Range;
@@ -15,7 +16,11 @@ use std::ops::Range;
 pub use fold::fold;
 pub use grep::GrepSearch;
 pub use interrupt::Interrupt;
-pub use readers::{MemoryReaders, Readers, started};
+pub use readers::{MemoryReaders, Readers, SearchIndex, started};
+pub use show::{
+    CONTEXT_BYTES, ENTRY_BYTES, MAX_CONTEXT, MAX_READ_AROUND, SHOW_BYTES, Shown, ShownDoc,
+    ShownEntry, TextPosition,
+};
 
 use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
 use crate::log::{Digest, Lsn, StorageError};

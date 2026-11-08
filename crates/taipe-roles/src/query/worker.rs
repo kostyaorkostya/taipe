@@ -1,13 +1,13 @@
 use std::io::{Read, Write};
 
-use taipe_core::log::{Entry, ReadLimit, StorageError, TopicId};
-use taipe_core::search::{self, Interrupt, Page, Readers};
+use taipe_core::index::Checkpoint;
+use taipe_core::log::{ReadLimit, StorageError, TopicId};
+use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
 use taipe_ipc::{BuildId, Cancels, serve};
 use tracing::{debug, error};
 
-use super::{
-    MAX_CONTEXT, Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch,
-};
+use super::show::{Around, show};
+use super::{Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch};
 
 /// Searches and reads every topic in `readers`, one request at a time.
 pub struct Worker<'a> {
@@ -55,9 +55,9 @@ impl Service for Worker<'_> {
         page
     }
 
-    fn show(&mut self, show: Show) -> Result<Vec<Entry>, ShowError> {
+    fn show(&mut self, show: Show) -> Result<Shown, ShowError> {
         let topic = show.topic;
-        let shown = self.show_entry(show);
+        let shown = self.show_entry(&show);
         match &shown {
             Err(error @ ShowError::Read(ReadError::Storage(_))) => {
                 error!(?topic, %error, "show failed");
@@ -82,50 +82,61 @@ impl Worker<'_> {
             .ok_or(ReadError::UnknownTopic)?;
         let search = self
             .readers
-            .search(topic)
+            .index(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
         Ok(search.search(query, interrupt)?)
     }
 
-    fn show_entry(
-        &mut self,
-        Show {
-            topic,
-            entry,
-            before,
-            after,
-        }: Show,
-    ) -> Result<Vec<Entry>, ShowError> {
-        if before > MAX_CONTEXT || after > MAX_CONTEXT {
-            return Err(ShowError::Invalid(format!(
-                "context of {before} before and {after} after exceeds {MAX_CONTEXT} on a side"
-            )));
-        }
+    fn show_entry(&mut self, request: &Show) -> Result<Shown, ShowError> {
         let log = self
             .readers
-            .log(topic)
+            .log(request.topic)
             .map_err(ReadError::from)?
             .ok_or(ReadError::UnknownTopic)?;
-        let shown = log
-            .read(entry.lsn, ReadLimit::entries(1))
+        let named = log
+            .read(request.entry.lsn, ReadLimit::entries(1))
             .map_err(ReadError::from)?
             .into_iter()
             .next()
-            .filter(|shown| shown.lsn == entry.lsn && shown.topic_chain == entry.topic_chain)
+            .filter(|named| {
+                named.lsn == request.entry.lsn && named.topic_chain == request.entry.topic_chain
+            })
             .ok_or(ShowError::Stale)?;
-        let seqs =
-            shown.seq.saturating_sub(before)..shown.seq.saturating_add(after).saturating_add(1);
-        let context = log
-            .read_stream(&shown.stream, shown.generation, seqs)
+        let first = named.seq.saturating_sub(MAX_READ_AROUND);
+        let past = named.seq.saturating_add(MAX_READ_AROUND).saturating_add(1);
+        let entries = log
+            .read_stream(&named.stream, named.generation, first..past)
             .map_err(ReadError::from)?;
-        // The context is read apart from the entry, so a rollback in between
+        // The stream is read apart from the entry, so a rollback in between
         // could have replaced the entry itself.
-        if context.contains(&shown) {
-            Ok(context)
-        } else {
-            Err(ShowError::Stale)
-        }
+        let at = entries
+            .iter()
+            .position(|entry| *entry == named)
+            .ok_or(ShowError::Stale)?;
+        let ends = (
+            first == 0,
+            entries.last().is_none_or(|last| last.seq + 1 < past),
+        );
+        let index = self
+            .readers
+            .index(request.topic)
+            .map_err(ReadError::from)?
+            .ok_or(ShowError::NotIndexed)?;
+        let held: Vec<Checkpoint> = entries
+            .iter()
+            .map(|entry| Checkpoint {
+                lsn: entry.lsn,
+                topic_chain: entry.topic_chain,
+            })
+            .collect();
+        let docs = index.docs_of(&held).map_err(ReadError::from)?;
+        let around: Vec<Around> = entries
+            .into_iter()
+            .zip(docs)
+            .map(|(entry, docs)| Around { entry, docs })
+            .collect();
+        show(request, &around, at, ends)
     }
 }
 

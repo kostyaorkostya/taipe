@@ -36,6 +36,38 @@ pub trait IndexRead {
     /// `upto`, as stored: deduplicated and with tools filled in.
     fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
     -> Result<Vec<Doc>, StorageError>;
+
+    /// Returns the docs of each of `entries` as stored, or `None` for one the
+    /// index does not hold with that topic chain at that LSN. A store that
+    /// others write reads them all from one state of the index.
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+        docs_of(self, entries)
+    }
+}
+
+/// Reads what [`IndexRead::docs_of`] returns through `index`'s other
+/// methods.
+///
+/// # Errors
+///
+/// Returns the first error `index` does.
+pub fn docs_of<I: IndexRead + ?Sized>(
+    index: &I,
+    entries: &[Checkpoint],
+) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.lsn == Lsn(0) || index.checkpoint_at_or_before(entry.lsn)? != *entry {
+                return Ok(None);
+            }
+            let before = DocId {
+                lsn: Lsn(entry.lsn.0 - 1),
+                n: u32::MAX,
+            };
+            index.scan(Some(before), entry.lsn, usize::MAX).map(Some)
+        })
+        .collect()
 }
 
 pub trait IndexWrite: IndexRead {

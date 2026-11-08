@@ -252,11 +252,12 @@ async fn query_searches_and_shows_from_sqlite() {
             entry: page.hits[0].entry,
             before: 1,
             after: 1,
+            from: None,
         })
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(shown.len(), 3);
+    assert_eq!(shown.entries.len(), 3);
     assert_eq!(
         client.call(search(OTHER)).await.unwrap(),
         Err(SearchError::Read(ReadError::UnknownTopic))

@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, Entry, IdentityId, TopicId};
+use taipe_core::log::{self, Appended, IdentityId, TopicId};
 use taipe_core::registry::Denied;
 use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
@@ -54,7 +54,7 @@ impl query::Service for Refuse {
         Err(query::SearchError::NotIndexed)
     }
 
-    fn show(&mut self, _: query::Show) -> Result<Vec<Entry>, query::ShowError> {
+    fn show(&mut self, _: query::Show) -> Result<taipe_core::search::Shown, query::ShowError> {
         Err(query::ShowError::Stale)
     }
 }

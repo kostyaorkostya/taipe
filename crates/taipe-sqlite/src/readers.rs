@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use taipe_core::log::{LogRead, StorageError, TopicId};
-use taipe_core::search::{Readers, Search, started};
+use taipe_core::search::{Readers, SearchIndex, started};
 
 use crate::layout::is_file;
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
@@ -64,7 +64,7 @@ impl Readers for SqliteReaders {
         Ok(Some(log))
     }
 
-    fn search(&mut self, topic: TopicId) -> Result<Option<&dyn Search>, StorageError> {
+    fn index(&mut self, topic: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
         self.close_removed();
         let path = index_path(&self.data, topic);
         if !is_file(&path)? {
@@ -74,7 +74,7 @@ impl Readers for SqliteReaders {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(SqliteIndexReader::open(&path)?),
         };
-        Ok(started(&*index, topic)?.map(|index| index as &dyn Search))
+        Ok(started(&*index, topic)?.map(|index| index as &dyn SearchIndex))
     }
 }
 
@@ -140,7 +140,7 @@ mod tests {
         let data = TempDir::new().unwrap();
         let mut readers = SqliteReaders::new(data.path());
         assert!(readers.log(TOPIC).unwrap().is_none());
-        assert!(readers.search(TOPIC).unwrap().is_none());
+        assert!(readers.index(TOPIC).unwrap().is_none());
         assert_eq!(files(&data), 0);
     }
 
@@ -152,7 +152,7 @@ mod tests {
         SqliteLogs::new(data.path()).create(OTHER).unwrap();
         let mut readers = SqliteReaders::new(data.path());
         assert_eq!(reads(&mut readers), 1);
-        assert!(readers.search(TOPIC).unwrap().is_some());
+        assert!(readers.index(TOPIC).unwrap().is_some());
 
         Logs::remove(&mut SqliteLogs::new(data.path()), TOPIC).unwrap();
         fs::remove_dir_all(index_path(data.path(), TOPIC).parent().unwrap()).unwrap();
@@ -160,7 +160,7 @@ mod tests {
         assert!(!readers.logs.contains_key(&TOPIC));
         assert!(!readers.indexes.contains_key(&TOPIC));
         assert!(readers.log(TOPIC).unwrap().is_none());
-        assert!(readers.search(TOPIC).unwrap().is_none());
+        assert!(readers.index(TOPIC).unwrap().is_none());
     }
 
     #[test]
@@ -170,12 +170,12 @@ mod tests {
         let mut readers = SqliteReaders::new(data.path());
 
         assert_eq!(reads(&mut readers), 2);
-        assert!(readers.search(TOPIC).unwrap().is_none());
+        assert!(readers.index(TOPIC).unwrap().is_none());
         assert!(!index_path(data.path(), TOPIC).exists());
 
         index(&data);
         let page = readers
-            .search(TOPIC)
+            .index(TOPIC)
             .unwrap()
             .unwrap()
             .search(
@@ -198,14 +198,14 @@ mod tests {
 
         assert!(
             SqliteReaders::new(data.path())
-                .search(TOPIC)
+                .index(TOPIC)
                 .unwrap()
                 .is_none()
         );
         index(&data);
         assert!(
             SqliteReaders::new(data.path())
-                .search(TOPIC)
+                .index(TOPIC)
                 .unwrap()
                 .is_some()
         );
@@ -235,7 +235,7 @@ mod tests {
             .unwrap();
 
         let mut readers = SqliteReaders::new(data.path());
-        let refused = readers.search(TOPIC).err().unwrap();
+        let refused = readers.index(TOPIC).err().unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
         assert_eq!(reads(&mut readers), 1);
     }
@@ -249,7 +249,7 @@ mod tests {
         fs::write(&path, b"").unwrap();
 
         let mut readers = SqliteReaders::new(data.path());
-        assert!(readers.search(TOPIC).is_err());
+        assert!(readers.index(TOPIC).is_err());
         assert_eq!(reads(&mut readers), 1);
     }
 }

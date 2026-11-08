@@ -6,14 +6,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
-use taipe_core::index::conformance::Lines;
-use taipe_core::index::{Header, IndexWrite, Indexer, MemoryIndex, Parsers, Step, Watch};
+use taipe_core::index::{
+    Bump, DocId, DocRef, Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser,
+    Parsers, Step, Watch,
+};
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::{
     self, Digest, Entry, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog, ReadLimit,
     StorageError, StreamId, TopicId, Unredacted,
 };
-use taipe_core::search::{self, EntryRef, Interrupt, MemoryReaders, Query, Readers};
+use taipe_core::search::{
+    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, Interrupt, MAX_CONTEXT, MemoryReaders, Query, Readers,
+    SHOW_BYTES, SearchIndex, Shown, TextPosition,
+};
 use taipe_ipc::{BuildId, Cancels, Client, Error, Unanswered};
 use taipe_roles::query::{
     Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker,
@@ -24,33 +29,82 @@ const OTHER: TopicId = TopicId([2; 16]);
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
-fn fill(log: &mut dyn taipe_core::log::LogWrite, streams: &[(&str, &[&str])]) {
+/// Makes one doc of each line's text, none of a line that starts with
+/// `meta`, and one of both ends of a stub.
+struct Text;
+
+impl Parser for Text {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        let text = match &entry.kept {
+            Kept::Whole(bytes) => std::str::from_utf8(bytes).unwrap().trim_end(),
+            Kept::Stub { prefix, suffix } => {
+                let both = [&prefix[..], &suffix[..]].concat();
+                arena.alloc_str(std::str::from_utf8(&both).unwrap().trim_end())
+            }
+        };
+        if text.starts_with("meta") {
+            return;
+        }
+        out.push(DocRef {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Line {
+                stream: &entry.stream,
+                digest: entry.digest,
+            },
+            ts: None,
+            session: None,
+            agent: None,
+            kind: Kind::Other,
+            tool: None,
+            call: None,
+            text,
+            truncated: entry.is_stub(),
+        });
+    }
+}
+
+fn fill(log: &mut dyn LogWrite, streams: &[(&str, &[&str])]) {
     for (path, lines) in streams {
         let lines: Vec<String> = lines.iter().map(|line| format!("{line}\n")).collect();
         push(log, &stream(1, path), "lines", &lines);
     }
 }
 
-fn index_into(log: &dyn LogRead, index: &mut dyn IndexWrite) {
+/// Indexes `log` up to `upto`.
+fn index_of(log: &dyn LogRead, upto: Lsn) -> MemoryIndex {
+    let mut index = MemoryIndex::new();
     let indexer = Indexer::new(
-        Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
-        ReadLimit::entries(16),
+        Parsers::new(1).with(Harness::from("lines"), Box::new(Text)),
+        ReadLimit::entries(1),
     );
-    indexer.recover(log, index).unwrap();
-    while let Step::Indexed(_) = indexer.step(log, index, Watch::NONE).unwrap() {}
+    indexer.recover(log, &mut index).unwrap();
+    while index.position().unwrap().lsn < upto {
+        let Step::Indexed(_) = indexer.step(log, &mut index, Watch::NONE).unwrap() else {
+            break;
+        };
+    }
+    index
 }
 
 fn readers(streams: &[(&str, &[&str])], indexed: bool) -> MemoryReaders {
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, streams);
-    let index = indexed.then(|| {
-        let mut index = MemoryIndex::new();
-        index_into(&log, &mut index);
-        index
-    });
+    let index = indexed.then(|| index_of(&log, Lsn::MAX));
+    worker_over(log, index)
+}
+
+fn worker_over(log: MemoryLog, index: Option<MemoryIndex>) -> MemoryReaders {
     let mut readers = MemoryReaders::default();
     readers.insert(TOPIC, log, index);
     readers
+}
+
+fn indexed(log: MemoryLog) -> MemoryReaders {
+    let index = index_of(&log, Lsn::MAX);
+    worker_over(log, Some(index))
 }
 
 fn search(terms: &[&str]) -> Search {
@@ -63,25 +117,22 @@ fn search(terms: &[&str]) -> Search {
     }
 }
 
-fn show(entry: EntryRef, before: u64, after: u64) -> Show {
+fn show(entry: EntryRef, before: u32, after: u32) -> Show {
     Show {
         topic: TOPIC,
         entry,
         before,
         after,
+        from: None,
     }
 }
 
-fn texts(entries: &[Entry]) -> Vec<String> {
-    entries
+/// Returns the text shown of each entry.
+fn texts(shown: &Shown) -> Vec<String> {
+    shown
+        .entries
         .iter()
-        .map(|entry| match &entry.kept {
-            Kept::Whole(bytes) => String::from_utf8(bytes.to_vec())
-                .unwrap()
-                .trim_end()
-                .to_owned(),
-            Kept::Stub { .. } => panic!("test lines are whole"),
-        })
+        .map(|entry| entry.docs.iter().map(|doc| doc.text.as_str()).collect())
         .collect()
 }
 
@@ -89,6 +140,14 @@ fn hit(worker: &mut Worker<'_>, term: &str) -> EntryRef {
     let page = worker.search(search(&[term]), &Interrupt::NEVER).unwrap();
     assert_eq!(page.hits.len(), 1, "{term}");
     page.hits[0].entry
+}
+
+fn reference(log: &MemoryLog, lsn: u64) -> EntryRef {
+    let entry = &log.read(Lsn(lsn), ReadLimit::entries(1)).unwrap()[0];
+    EntryRef {
+        lsn: entry.lsn,
+        topic_chain: entry.topic_chain,
+    }
 }
 
 const STREAMS: &[(&str, &[&str])] = &[
@@ -135,7 +194,7 @@ fn a_topic_without_a_log_is_refused() {
 }
 
 #[test]
-fn a_topic_not_indexed_yet_refuses_search_but_shows_entries() {
+fn a_topic_not_indexed_yet_refuses_search_and_show() {
     let mut readers = readers(STREAMS, false);
     let mut worker = Worker::new(&mut readers);
     assert_eq!(
@@ -145,7 +204,7 @@ fn a_topic_not_indexed_yet_refuses_search_but_shows_entries() {
 
     let mut indexed = self::readers(STREAMS, true);
     let entry = hit(&mut Worker::new(&mut indexed), "alpha5");
-    assert_eq!(texts(&worker.show(show(entry, 0, 0)).unwrap()), ["alpha5"]);
+    assert_eq!(worker.show(show(entry, 0, 0)), Err(ShowError::NotIndexed));
 }
 
 #[test]
@@ -164,20 +223,21 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
     let mut worker = Worker::new(&mut readers);
 
     let a5 = hit(&mut worker, "alpha5");
+    let shown = worker.show(show(a5, 2, 3)).unwrap();
     assert_eq!(
-        texts(&worker.show(show(a5, 2, 3)).unwrap()),
+        texts(&shown),
         ["alpha3", "alpha4", "alpha5", "alpha6", "alpha7", "alpha8"]
     );
+    assert!(shown.more_before && shown.more_after);
+    assert_eq!(shown.stream, stream(1, "a"));
     let a1 = hit(&mut worker, "alpha1");
-    assert_eq!(
-        texts(&worker.show(show(a1, 5, 0)).unwrap()),
-        ["alpha0", "alpha1"]
-    );
+    let shown = worker.show(show(a1, 5, 0)).unwrap();
+    assert_eq!(texts(&shown), ["alpha0", "alpha1"]);
+    assert!(!shown.more_before && shown.more_after);
     let b1 = hit(&mut worker, "beta1");
-    assert_eq!(
-        texts(&worker.show(show(b1, 50, 50)).unwrap()),
-        ["beta0", "beta1", "beta2"]
-    );
+    let shown = worker.show(show(b1, MAX_CONTEXT, MAX_CONTEXT)).unwrap();
+    assert_eq!(texts(&shown), ["beta0", "beta1", "beta2"]);
+    assert!(!shown.more_before && !shown.more_after);
 }
 
 #[test]
@@ -204,20 +264,6 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
     }
 }
 
-fn reference(log: &MemoryLog, lsn: u64) -> EntryRef {
-    let entry = &log.read(Lsn(lsn), ReadLimit::entries(1)).unwrap()[0];
-    EntryRef {
-        lsn: entry.lsn,
-        topic_chain: entry.topic_chain,
-    }
-}
-
-fn worker_over(log: MemoryLog, index: Option<MemoryIndex>) -> MemoryReaders {
-    let mut readers = MemoryReaders::default();
-    readers.insert(TOPIC, log, index);
-    readers
-}
-
 #[test]
 fn show_context_skips_the_streams_in_between() {
     let mut log = MemoryLog::new(TOPIC);
@@ -227,7 +273,7 @@ fn show_context_skips_the_streams_in_between() {
     }
     let alpha2 = reference(&log, 5);
 
-    let mut readers = worker_over(log, None);
+    let mut readers = indexed(log);
     assert_eq!(
         texts(&Worker::new(&mut readers).show(show(alpha2, 1, 1)).unwrap()),
         ["alpha1", "alpha2", "alpha3"]
@@ -251,7 +297,7 @@ fn show_context_stays_within_its_generation() {
     );
     let alpha2 = reference(&log, 3);
 
-    let mut readers = worker_over(log, None);
+    let mut readers = indexed(log);
     assert_eq!(
         texts(&Worker::new(&mut readers).show(show(alpha2, 5, 5)).unwrap()),
         ["alpha2", "alpha3"]
@@ -259,7 +305,7 @@ fn show_context_stays_within_its_generation() {
 }
 
 #[test]
-fn show_gives_a_stub_as_kept() {
+fn show_marks_a_stub() {
     let mut log = MemoryLog::new(TOPIC);
     let line = b"{\"long\":\"................\"}\n";
     let stub = Line::Stub {
@@ -272,19 +318,14 @@ fn show_gives_a_stub_as_kept() {
     log.append(&stream(1, "a"), append, &Unredacted).unwrap();
     let entry = reference(&log, 1);
 
-    let mut readers = worker_over(log, None);
+    let mut readers = indexed(log);
     let shown = Worker::new(&mut readers).show(show(entry, 0, 0)).unwrap();
-    assert_eq!(
-        shown[0].kept,
-        Kept::Stub {
-            prefix: Bytes::from_static(b"{\"long\""),
-            suffix: Bytes::from_static(b"\"}\n"),
-        }
-    );
+    assert!(shown.entries[0].stub);
+    assert_eq!(texts(&shown), ["{\"long\"\"}"]);
 }
 
 #[test]
-fn an_index_of_another_topic_refuses_search_but_not_show() {
+fn an_index_of_another_topic_refuses_search_and_show() {
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, STREAMS);
     let mut index = MemoryIndex::new();
@@ -302,7 +343,10 @@ fn an_index_of_another_topic_refuses_search_but_not_show() {
         worker.search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(SearchError::Read(ReadError::Storage(reason))) if reason.contains("another topic")
     ));
-    assert_eq!(texts(&worker.show(show(alpha5, 0, 0)).unwrap()), ["alpha5"]);
+    assert!(matches!(
+        worker.show(show(alpha5, 0, 0)),
+        Err(ShowError::Read(ReadError::Storage(reason))) if reason.contains("another topic")
+    ));
 }
 
 /// A log rolled back between `show`'s two reads: entries read one by one come
@@ -336,7 +380,7 @@ impl Readers for RolledBack {
         Ok(Some(self))
     }
 
-    fn search(&mut self, _: TopicId) -> Result<Option<&dyn search::Search>, StorageError> {
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
         Ok(None)
     }
 }
@@ -384,11 +428,11 @@ fn show_refuses_more_context_than_the_cap() {
     let mut worker = Worker::new(&mut readers);
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
-        worker.show(show(a5, 51, 0)),
+        worker.show(show(a5, MAX_CONTEXT + 1, 0)),
         Err(ShowError::Invalid(_))
     ));
     assert!(matches!(
-        worker.show(show(a5, 0, 51)),
+        worker.show(show(a5, 0, MAX_CONTEXT + 1)),
         Err(ShowError::Invalid(_))
     ));
 }
@@ -467,4 +511,126 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
     drop(client);
     driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
+}
+
+#[test]
+fn entries_without_docs_are_passed_over_and_not_counted() {
+    let lines: &[&str] = &["alpha0", "meta", "alpha1", "meta", "meta", "alpha2", "meta"];
+    let mut readers = readers(&[("a", lines)], true);
+    let mut worker = Worker::new(&mut readers);
+    let a1 = hit(&mut worker, "alpha1");
+    let shown = worker.show(show(a1, 1, 1)).unwrap();
+    assert_eq!(texts(&shown), ["alpha0", "alpha1", "alpha2"]);
+    assert!(!shown.more_before && !shown.more_after);
+}
+
+#[test]
+fn context_stops_where_the_index_has_not_reached() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(
+        &mut log,
+        &[("a", &["alpha0", "alpha1", "alpha2", "alpha3"])],
+    );
+    let index = index_of(&log, Lsn(2));
+    let mut readers = worker_over(log, Some(index));
+    let mut worker = Worker::new(&mut readers);
+    let a1 = hit(&mut worker, "alpha1");
+    let shown = worker.show(show(a1, 3, 3)).unwrap();
+    assert_eq!(texts(&shown), ["alpha0", "alpha1"]);
+    assert!(!shown.more_before && shown.more_after);
+}
+
+#[test]
+fn paging_through_a_long_entry_reads_it_whole() {
+    let text = (0..20_000)
+        .map(|i| format!("é{i} "))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(text.len() > 3 * ENTRY_BYTES);
+    let lines = ["before", text.as_str(), "after"];
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, &[("a", &lines)]);
+    let named = reference(&log, 2);
+    let mut readers = indexed(log);
+    let mut worker = Worker::new(&mut readers);
+
+    let mut read = String::new();
+    let mut from = None;
+    loop {
+        let shown = worker
+            .show(Show {
+                from,
+                ..show(named, 1, 1)
+            })
+            .unwrap();
+        let entry = shown
+            .entries
+            .iter()
+            .find(|entry| entry.entry == named)
+            .unwrap();
+        let doc = &entry.docs[0];
+        assert_eq!(doc.start, read.len() as u64);
+        assert_ne!(doc.text, "");
+        read.push_str(&doc.text);
+        let size: usize = shown
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.docs)
+            .map(|doc| doc.text.len())
+            .sum();
+        assert!(size <= SHOW_BYTES);
+        match entry.more {
+            Some(more) => from = Some(more),
+            None => break,
+        }
+    }
+    assert_eq!(read, text.trim_end());
+}
+
+#[test]
+fn context_entries_are_cut_to_their_share() {
+    let (x, y) = ("x".repeat(3 * CONTEXT_BYTES), "y".repeat(3 * CONTEXT_BYTES));
+    let lines = [x.as_str(), "alpha", y.as_str()];
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, &[("a", &lines)]);
+    let mut readers = indexed(log);
+    let mut worker = Worker::new(&mut readers);
+    let alpha = hit(&mut worker, "alpha");
+    let shown = worker.show(show(alpha, 1, 1)).unwrap();
+    for entry in [&shown.entries[0], &shown.entries[2]] {
+        let doc = &entry.docs[0];
+        assert!(doc.text.len() < CONTEXT_BYTES);
+        assert_eq!(doc.len, x.len() as u64);
+        assert_eq!(
+            entry.more,
+            Some(TextPosition {
+                doc: 0,
+                offset: doc.text.len() as u64
+            })
+        );
+    }
+}
+
+#[test]
+fn show_refuses_a_place_outside_the_entrys_text() {
+    let mut readers = readers(&[("a", &["héllo"])], true);
+    let mut worker = Worker::new(&mut readers);
+    let named = hit(&mut worker, "héllo");
+    for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
+        let refused = worker.show(Show {
+            from: Some(TextPosition { doc, offset }),
+            ..show(named, 0, 0)
+        });
+        assert!(
+            matches!(refused, Err(ShowError::Invalid(_))),
+            "{doc} {offset}: {refused:?}"
+        );
+    }
+    let shown = worker
+        .show(Show {
+            from: Some(TextPosition { doc: 0, offset: 3 }),
+            ..show(named, 0, 0)
+        })
+        .unwrap();
+    assert_eq!(texts(&shown), ["llo"]);
 }
