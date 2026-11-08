@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::log::{self, Corrupt, Digest, Line};
+use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
 use crate::message::{self, MAX_MESSAGE};
@@ -21,6 +21,10 @@ pub use server::{AppendReply, HeadReply, IngestServer, Request};
 
 /// Most bytes of lines one `AppendData` message carries.
 pub const MAX_DATA: usize = MAX_MESSAGE - 8;
+/// Longest path a request may name, in bytes: Linux's `PATH_MAX`.
+pub const MAX_PATH: usize = 4096;
+/// Longest harness name an append may carry, in bytes.
+pub const MAX_HARNESS: usize = 64;
 
 /// What the server announces when a connection opens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +98,10 @@ pub enum Violation {
     Shape(#[from] ShapeError),
     #[error("a digest is not 32 bytes")]
     DigestLength,
+    #[error("a path of {0} bytes is longer than {MAX_PATH}")]
+    PathTooLong(usize),
+    #[error("a harness name of {0} bytes is longer than {MAX_HARNESS}")]
+    HarnessTooLong(usize),
     #[error("a message other than data arrived inside an append")]
     DataExpected,
     #[error("data arrived outside an append")]
@@ -407,8 +415,18 @@ impl From<v1::End> for Reason {
     }
 }
 
-fn path(bytes: &Bytes) -> PathBuf {
-    OsString::from_vec(bytes.to_vec()).into()
+fn path(bytes: &Bytes) -> Result<PathBuf, Violation> {
+    if bytes.len() > MAX_PATH {
+        return Err(Violation::PathTooLong(bytes.len()));
+    }
+    Ok(OsString::from_vec(bytes.to_vec()).into())
+}
+
+fn harness(name: String) -> Result<Harness, Violation> {
+    if name.len() > MAX_HARNESS {
+        return Err(Violation::HarnessTooLong(name.len()));
+    }
+    Ok(Harness(name))
 }
 
 fn path_bytes(path: &Path) -> Bytes {

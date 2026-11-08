@@ -10,7 +10,7 @@ use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::ingest::{
     AppendFailure, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA,
-    Reason, Request, SendError, ShapeError, Violation,
+    MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError, Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
 
@@ -478,6 +478,65 @@ fn data_must_match_its_append() {
         );
         ended_with_protocol(&mut server);
     }
+}
+
+#[test]
+fn a_path_or_harness_past_its_cap_is_refused() {
+    let long_path = Bytes::from(vec![b'p'; MAX_PATH + 1]);
+    let with_path = |mut message: IngestClientMessage| {
+        if let Some(ingest_client_message::Body::Request(request)) = &mut message.body {
+            match &mut request.body {
+                Some(v1::ingest_request::Body::Head(head)) => head.path = long_path.clone(),
+                Some(v1::ingest_request::Body::Append(append)) => append.path = long_path.clone(),
+                None => {}
+            }
+        }
+        message
+    };
+    let mut long_harness = append_request(0, vec![line_header::Kind::Whole(1)]);
+    if let Some(ingest_client_message::Body::Request(v1::IngestRequest {
+        body: Some(v1::ingest_request::Body::Append(append)),
+        ..
+    })) = &mut long_harness.body
+    {
+        append.harness = "h".repeat(MAX_HARNESS + 1);
+    }
+    for (message, expected) in [
+        (with_path(head_request(0)), "PathTooLong"),
+        (
+            with_path(append_request(0, vec![line_header::Kind::Whole(1)])),
+            "PathTooLong",
+        ),
+        (long_harness, "HarnessTooLong"),
+    ] {
+        let (mut server, result) = server_after(&[message]);
+        let violation = violation(result);
+        assert!(
+            format!("{violation:?}").starts_with(expected),
+            "{violation:?}"
+        );
+        ended_with_protocol(&mut server);
+    }
+}
+
+#[test]
+fn the_client_refuses_a_path_or_harness_past_its_cap() {
+    let (mut client, _server) = connected();
+    let long = PathBuf::from("p".repeat(MAX_PATH + 1));
+    assert!(matches!(client.head(&long), Err(SendError::PathTooLong)));
+    assert!(matches!(
+        client.append(&long, &append(vec![whole(b"{}\n")])),
+        Err(SendError::PathTooLong)
+    ));
+    let mut long_harness = append(vec![whole(b"{}\n")]);
+    long_harness.harness = Harness("h".repeat(MAX_HARNESS + 1));
+    assert!(matches!(
+        client.append(Path::new("/a"), &long_harness),
+        Err(SendError::HarnessTooLong)
+    ));
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    assert_eq!(out, []);
 }
 
 #[test]

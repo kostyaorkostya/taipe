@@ -9,8 +9,8 @@ use taipe_proto::ingest::v1::{
 };
 
 use super::{
-    AppendFailure, Error, Failure, Hello, MAX_DATA, Reason, Shape, ShapeError, Violation, Wire,
-    path_bytes,
+    AppendFailure, Error, Failure, Hello, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
+    ShapeError, Violation, Wire, path_bytes,
 };
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
@@ -55,6 +55,10 @@ pub enum SendError {
     Shape(#[from] ShapeError),
     #[error("the request does not fit one message")]
     TooLarge,
+    #[error("the path is longer than {MAX_PATH} bytes")]
+    PathTooLong,
+    #[error("the harness name is longer than {MAX_HARNESS} bytes")]
+    HarnessTooLong,
 }
 
 impl Default for IngestClient {
@@ -123,19 +127,15 @@ impl IngestClient {
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
-    /// [`SendError::TooLarge`] if the path does not fit one message.
+    /// [`SendError::PathTooLong`] past [`MAX_PATH`].
     pub fn head(&mut self, path: &Path) -> Result<u64, SendError> {
         if !self.can_send() {
             return Err(SendError::NotReady);
         }
+        let path = checked_path(path)?;
         let id = self.next_id;
-        self.send_request(
-            id,
-            ingest_request::Body::Head(v1::HeadRequest {
-                path: path_bytes(path),
-            }),
-        )
-        .map_err(|_| SendError::TooLarge)?;
+        self.send_request(id, ingest_request::Body::Head(v1::HeadRequest { path }))
+            .map_err(|_| SendError::TooLarge)?;
         self.sent(id, Kind::Head);
         Ok(id)
     }
@@ -146,20 +146,26 @@ impl IngestClient {
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`],
-    /// [`SendError::Shape`] if the lines do not fit the server's line ceiling,
-    /// and [`SendError::TooLarge`] if the request without its data does not
-    /// fit one message. Nothing is sent then.
+    /// [`SendError::PathTooLong`] or [`SendError::HarnessTooLong`] past
+    /// [`MAX_PATH`] or [`MAX_HARNESS`], [`SendError::Shape`] if the lines do
+    /// not fit the server's line ceiling, and [`SendError::TooLarge`] if the
+    /// request without its data does not fit one message. Nothing is sent
+    /// then.
     pub fn append(&mut self, path: &Path, append: &log::Append) -> Result<u64, SendError> {
         let Some(hello) = self.hello.filter(|_| self.can_send()) else {
             return Err(SendError::NotReady);
         };
+        let path = checked_path(path)?;
+        if append.harness.0.len() > MAX_HARNESS {
+            return Err(SendError::HarnessTooLong);
+        }
         let shapes: Vec<Shape> = append.lines.iter().map(Shape::of).collect();
         Shape::check_all(&shapes, hello.line_ceiling)?;
         let id = self.next_id;
         self.send_request(
             id,
             ingest_request::Body::Append(v1::AppendRequest {
-                path: path_bytes(path),
+                path,
                 harness: append.harness.0.clone(),
                 generation: append.generation,
                 start: append.start,
@@ -351,6 +357,14 @@ impl IngestClient {
         encode_key(Self::DATA_BYTES_FIELD, WireType::LengthDelimited, out);
         encode_varint(len as u64, out);
     }
+}
+
+fn checked_path(path: &Path) -> Result<bytes::Bytes, SendError> {
+    let bytes = path_bytes(path);
+    if bytes.len() > MAX_PATH {
+        return Err(SendError::PathTooLong);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

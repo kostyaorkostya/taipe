@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use taipe_core::log::{self, Appended, Digest, Harness};
+use taipe_core::log::{self, Appended, Digest};
 use taipe_proto::ingest::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
     ingest_request, ingest_response, ingest_server_message,
@@ -12,7 +12,8 @@ use taipe_proto::ingest::v1::{
 
 use super::budget::Lease;
 use super::{
-    AppendFailure, Budget, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire, path,
+    AppendFailure, Budget, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire,
+    harness, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -275,6 +276,7 @@ impl IngestServer {
                 Ok(None)
             }
             Some(ingest_request::Body::Head(head)) => {
+                let path = path(&head.path)?;
                 let cost = Shape::LINE_COST.saturating_add(head.path.len() as u64);
                 let Some(lease) = self.admit(id, cost) else {
                     self.flush();
@@ -282,11 +284,13 @@ impl IngestServer {
                 };
                 self.pending.push_back(Slot { id, answer: None });
                 Ok(Some(Request::Head {
-                    path: path(&head.path),
+                    path,
                     reply: HeadReply { id, _lease: lease },
                 }))
             }
             Some(ingest_request::Body::Append(append)) => {
+                let path = path(&append.path)?;
+                let harness = harness(append.harness)?;
                 let shapes = append
                     .lines
                     .iter()
@@ -301,9 +305,9 @@ impl IngestServer {
                 let capacity = if lease.is_some() { total } else { 0 };
                 self.receiving = Some(Receiving {
                     id,
-                    path: path(&append.path),
+                    path,
                     append: log::Append {
-                        harness: Harness(append.harness),
+                        harness,
                         generation: append.generation,
                         start: append.start,
                         before: Digest::from_wire(&append.before)?,

@@ -1036,7 +1036,9 @@ ingest server's redaction rules did not recognise when it arrived.
   it, waits no extra round trip.
 - `HeadRequest` names a stream by its path; clients never name an identity
   or a topic. Paths travel as bytes, since a Linux path need not be UTF-8,
-  and digests as 32 bytes.
+  and digests as 32 bytes. A path is at most 4096 bytes, Linux's `PATH_MAX`,
+  and a harness name at most 64, so that what a reader is shown of an entry
+  stays small.
 - `AppendRequest` carries an `Append`'s fields with a header per line: a
   whole line's length, or a stub's prefix and suffix lengths with the whole
   line's length and digest. The lines' bytes follow in `AppendData`
@@ -1098,7 +1100,8 @@ ingest server's redaction rules did not recognise when it arrived.
   `FENCED` when a newer connection of the same identity arrives, `DENIED`
   as above, `SHUTDOWN` when draining, and `PROTOCOL` when the collector
   broke a rule above: a message over the cap or without a known body,
-  `AppendData` that runs short or long, an append of the wrong shape. Past
+  `AppendData` that runs short or long, an append of the wrong shape, a
+  path or harness name past its cap. Past
   the handshake the client is authenticated, so naming its mistake reveals
   nothing to a prober.
 - A request still unanswered when the connection ends has an unknown
