@@ -5,6 +5,7 @@ use std::io;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
+use std::time::Instant;
 
 use compio::BufResult;
 use compio::io::util::Splittable;
@@ -14,15 +15,17 @@ use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
-use taipe_core::registry::Access;
+use taipe_core::registry::{Access, PublicKey};
 use taipe_ipc::Client;
 use taipe_wire::ingest::{
-    AppendFailure, AppendReply, Failure, HeadReply, Hello, IngestServer, Reason, Request,
+    self, AppendFailure, AppendReply, Failure, HeadReply, IngestServer, Reason, Request,
 };
+use taipe_wire::noise::{Hello, KEY_LEN, ServerHandshake, Transport};
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 use super::{Append, AppendError, Head, Ingest, LogError};
-use crate::acl::{Acl, AclError, Authorize};
+use crate::acl::{self, Acl, AclError, Authorize};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -64,10 +67,18 @@ pub enum ConfigError {
     Zero,
 }
 
+/// The server's static key pair, which every listener's handshake answers
+/// with.
+pub struct ServerKey {
+    pub private: Zeroizing<[u8; KEY_LEN]>,
+    pub public: [u8; KEY_LEN],
+}
+
 /// Serves collectors' connections, passing their requests to the ingest
 /// worker once its ACL server allows them.
 pub struct Front {
-    hello: Hello,
+    hello: ingest::Hello,
+    key: ServerKey,
     acl: Client<Acl>,
     worker: Client<Ingest>,
     connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
@@ -75,11 +86,15 @@ pub struct Front {
 }
 
 impl Front {
+    /// Names the listener in the Noise prologue.
+    pub const SERVICE: &str = "ingest";
+
     /// # Errors
     ///
     /// Returns [`ConfigError::Zero`] if the ceiling or the cap is zero.
     pub fn new(
         config: Config,
+        key: ServerKey,
         acl: Client<Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
@@ -87,10 +102,11 @@ impl Front {
             return Err(ConfigError::Zero);
         }
         Ok(Self {
-            hello: Hello {
+            hello: ingest::Hello {
                 line_ceiling: config.line_ceiling,
                 max_in_flight: config.max_in_flight,
             },
+            key,
             acl,
             worker,
             connections: RefCell::default(),
@@ -98,23 +114,40 @@ impl Front {
         })
     }
 
-    /// Serves the connection of `identity` on `stream` until it ends, and
-    /// fences the identity's older connection, if one is open.
+    /// Serves a connection on `stream` until it ends. Its handshake must
+    /// complete by `deadline`, or the connection closes as it would after a
+    /// bad hello; once it does, the identity's older connection, if one is
+    /// open, is fenced.
     ///
     /// The stream's halves must make progress independently, as those of
     /// `UnixStream` and `TcpStream` do.
     ///
     /// # Errors
     ///
-    /// Returns the stream's error if it fails.
-    pub async fn serve<S>(&self, identity: IdentityId, stream: S) -> io::Result<()>
+    /// Returns the stream's error if it fails, and an error if the session
+    /// fails after its handshake.
+    pub async fn serve<S>(&self, stream: S, deadline: Instant) -> io::Result<()>
     where
         S: Splittable,
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
+        let (mut reader, writer) = stream.split();
+        let established = {
+            let handshake = pin!(self.handshake(&mut reader));
+            let deadline = pin!(compio::time::sleep_until(deadline));
+            match select(handshake, deadline).await {
+                Either::Left((established, _)) => established?,
+                Either::Right(((), _)) => None,
+            }
+        };
+        let Some((identity, transport, reply)) = established else {
+            return Ok(());
+        };
         let connection = Rc::new(Connection {
             server: RefCell::new(IngestServer::new(self.hello)),
+            transport: RefCell::new(transport),
+            reply: RefCell::new(Some(reply)),
             readable: Signal::default(),
             writable: Signal::default(),
         });
@@ -127,7 +160,7 @@ impl Front {
             debug!(?identity, "connection fenced");
             fenced.close(Reason::Fenced);
         }
-        let served = self.drive(identity, &connection, stream).await;
+        let served = self.drive(identity, &connection, reader, writer).await;
         let mut connections = self.connections.borrow_mut();
         if connections
             .get(&identity)
@@ -146,18 +179,51 @@ impl Front {
         }
     }
 
-    async fn drive<S>(
+    /// Reads the client's hello and, if its ACL server allows the key and
+    /// clock, returns the identity with the transport and message 2. A hello
+    /// that is bad or refused gets no reply: everything after it is read and
+    /// discarded until the client hangs up, when this returns `None`.
+    async fn handshake(
+        &self,
+        reader: &mut impl AsyncRead,
+    ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
+        let mut handshake =
+            ServerHandshake::new(Self::SERVICE, &self.key.private, &self.key.public);
+        let mut chunk = Vec::with_capacity(READ_CHUNK);
+        loop {
+            chunk.clear();
+            let BufResult(read, back) = reader.read(chunk).await;
+            chunk = back;
+            if read? == 0 {
+                return Ok(None);
+            }
+            handshake.push(&chunk);
+            let Hello::Arrived { key, timestamp } = handshake.hello() else {
+                continue;
+            };
+            let hello = acl::Hello {
+                key: PublicKey(key),
+                timestamp,
+            };
+            match self.acl.call(hello).await {
+                Ok(Ok(identity)) => {
+                    let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
+                    return Ok(Some((identity, transport, reply)));
+                }
+                Ok(Err(refused)) => debug!(%refused, "handshake refused"),
+                Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
+            }
+            handshake.refuse();
+        }
+    }
+
+    async fn drive(
         &self,
         identity: IdentityId,
         connection: &Connection,
-        stream: S,
-    ) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        let (reader, writer) = stream.split();
+        reader: impl AsyncRead,
+        writer: impl AsyncWrite,
+    ) -> io::Result<()> {
         let (authorizing, authorized) = mpsc::unbounded();
         let (answering, answers) = mpsc::unbounded();
         connection.writable.notify();
@@ -188,48 +254,80 @@ impl Front {
         authorizing: mpsc::UnboundedSender<Authorizing>,
     ) -> io::Result<()> {
         let mut chunk = Vec::with_capacity(READ_CHUNK);
+        let mut data = Vec::new();
         loop {
-            while !connection.server.borrow().wants_input() {
-                if connection.server.borrow().is_finished() {
-                    return Ok(());
-                }
+            self.take_requests(identity, connection, &authorizing);
+            if connection.server.borrow().is_finished() {
+                return Ok(());
+            }
+            if !connection.server.borrow().wants_input() {
                 connection.readable.wait().await;
+                continue;
             }
             chunk.clear();
             let BufResult(read, back) = reader.read(chunk).await;
             chunk = back;
-            let mut server = connection.server.borrow_mut();
             if read? == 0 {
-                if let Err(error) = server.eof() {
+                let ended = connection.transport.borrow().end();
+                if let Err(error) = ended.map_err(io::Error::other).and_then(|()| {
+                    connection
+                        .server
+                        .borrow_mut()
+                        .eof()
+                        .map_err(io::Error::other)
+                }) {
                     debug!(?identity, %error, "connection cut short");
                 }
                 connection.writable.notify();
                 return Ok(());
             }
-            server.push(&chunk);
-            loop {
-                match server.next_request() {
-                    Ok(Some(request)) => {
-                        let call = self.acl.call(Authorize {
-                            identity,
-                            access: Access::Write,
-                        });
-                        let acl = Box::pin(async move {
-                            call.await
-                                .map_err(Unauthorized::Unanswered)?
-                                .map_err(Unauthorized::Refused)
-                        });
-                        let _ = authorizing.unbounded_send(Authorizing { acl, request });
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        debug!(?identity, %error, "collector broke the protocol");
-                        break;
-                    }
+            data.clear();
+            {
+                let mut transport = connection.transport.borrow_mut();
+                transport.push(&chunk);
+                if let Err(error) = transport.open(&mut data) {
+                    debug!(?identity, %error, "a frame failed");
+                    return Err(io::Error::other(error));
                 }
             }
-            connection.writable.notify();
+            connection.server.borrow_mut().push(&data);
         }
+    }
+
+    /// Takes every request the server has read whole, asking the ACL server
+    /// about each. Requests arrive faster than the cap admits them, so some
+    /// stay buffered until answers make room; this runs before every read of
+    /// the socket, or a collector that sent its last requests and its `End`
+    /// would wait forever for answers to requests the server never took.
+    fn take_requests(
+        &self,
+        identity: IdentityId,
+        connection: &Connection,
+        authorizing: &mpsc::UnboundedSender<Authorizing>,
+    ) {
+        let mut server = connection.server.borrow_mut();
+        loop {
+            match server.next_request() {
+                Ok(Some(request)) => {
+                    let call = self.acl.call(Authorize {
+                        identity,
+                        access: Access::Write,
+                    });
+                    let acl = Box::pin(async move {
+                        call.await
+                            .map_err(Unauthorized::Unanswered)?
+                            .map_err(Unauthorized::Refused)
+                    });
+                    let _ = authorizing.unbounded_send(Authorizing { acl, request });
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    debug!(?identity, %error, "collector broke the protocol");
+                    break;
+                }
+            }
+        }
+        connection.writable.notify();
     }
 
     /// Hands each request, once allowed, to the worker in the order it was
@@ -283,6 +381,10 @@ impl Front {
 /// which may close it.
 struct Connection {
     server: RefCell<IngestServer>,
+    transport: RefCell<Transport>,
+    /// Handshake message 2, until the first write sends it with the server's
+    /// first frame.
+    reply: RefCell<Option<Vec<u8>>>,
     /// Notified when the server may want input again.
     readable: Signal,
     /// Notified when the server may have output, or have finished.
@@ -313,16 +415,28 @@ impl Connection {
         }
     }
 
-    /// Writes the server's output until it finishes, then shuts `writer`.
+    /// Writes the server's output, sealed into frames, until it finishes,
+    /// then shuts `writer`.
     async fn write(&self, mut writer: impl AsyncWrite) -> io::Result<()> {
+        let mut plaintext = Vec::new();
         let mut batch = Vec::new();
         loop {
             self.writable.wait().await;
+            if let Some(reply) = self.reply.borrow_mut().take() {
+                batch = reply;
+            }
             let finished = {
                 let mut server = self.server.borrow_mut();
-                server.drain_output(&mut batch);
+                server.drain_output(&mut plaintext);
                 server.is_finished()
             };
+            if !plaintext.is_empty() {
+                self.transport
+                    .borrow_mut()
+                    .seal(&plaintext, &mut batch)
+                    .map_err(io::Error::other)?;
+                plaintext.clear();
+            }
             if !batch.is_empty() {
                 let BufResult(written, back) = writer.write_all(batch).await;
                 batch = back;

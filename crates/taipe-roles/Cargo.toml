@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-compio = { workspace = true, features = ["io"] }
+compio = { workspace = true, features = ["io", "time"] }
 futures-channel.workspace = true
 futures-util.workspace = true
 jiff = { workspace = true, features = ["serde"] }
@@ -18,9 +18,11 @@ taipe-redact.workspace = true
 taipe-wire.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+curve25519-dalek.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 taipe-core = { workspace = true, features = ["serde", "conformance"] }
 toml.workspace = true

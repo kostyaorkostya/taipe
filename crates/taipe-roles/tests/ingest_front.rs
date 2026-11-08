@@ -2,12 +2,13 @@ use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::UnixStream;
+use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
     self, Appended, Entry, Harness, IdentityId, Line, LogRead, Lsn, MemoryLogs, ReadLimit,
@@ -18,19 +19,32 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Config, Front};
+use taipe_roles::ingest::front::{Config, Front, ServerKey};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
+use taipe_wire::noise::{ClientHandshake, Transport};
+use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const REVOKED: IdentityId = IdentityId([8; 16]);
+const SERVER: u8 = 42;
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
 const CONFIG: Config = Config {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
 };
+
+/// Returns the X25519 public key of the private key of `n` bytes.
+fn public(n: u8) -> [u8; 32] {
+    MontgomeryPoint::mul_base_clamped([n; 32]).to_bytes()
+}
+
+/// Returns the private key byte of `identity`.
+fn private_of(identity: IdentityId) -> u8 {
+    identity.0[0]
+}
 
 fn apply(registry: &mut MemoryRegistry, change: Change) {
     registry.apply(change, Timestamp(0)).unwrap();
@@ -46,13 +60,13 @@ fn registry() -> MemoryRegistry {
             name: "topic".into(),
         },
     );
-    for (n, id) in [(7, WRITER), (8, REVOKED)] {
+    for id in [WRITER, REVOKED] {
         apply(
             &mut registry,
             Change::AddIdentity {
                 id,
-                name: format!("collector {n}"),
-                key: PublicKey([n; 32]),
+                name: format!("collector {}", private_of(id)),
+                key: PublicKey(public(private_of(id))),
                 capabilities: Capabilities {
                     write: true,
                     ..Capabilities::default()
@@ -69,12 +83,13 @@ fn registry() -> MemoryRegistry {
 async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let mut reader = registry.reader();
+    let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
             accesses: vec![Access::Write],
             freshness: Duration::from_secs(120),
         };
-        acl::Server::new(&mut reader, config, jiff::Timestamp::now())
+        acl::Server::new(&mut reader, config, started)
             .serve(&mut theirs, BUILD, MAX_FRAME)
             .unwrap();
     });
@@ -132,58 +147,114 @@ async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let front = Front::new(CONFIG, acl, client).unwrap();
+    let key = ServerKey {
+        private: Zeroizing::new([SERVER; 32]),
+        public: public(SERVER),
+    };
+    let front = Front::new(CONFIG, key, acl, client).unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }
 
-/// Opens a connection of `identity` to `front`, served by a task of its own.
-fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
+/// Opens a connection to `front`, served by a task of its own whose handshake
+/// must complete within `within`.
+fn open(front: &Rc<Front>, within: Duration) -> UnixStream {
     let (ours, theirs) = net::UnixStream::pair().unwrap();
     let front = Rc::clone(front);
     let theirs = UnixStream::from_std(theirs).unwrap();
-    compio::runtime::spawn(async move { front.serve(identity, theirs).await.unwrap() }).detach();
+    let deadline = Instant::now() + within;
+    compio::runtime::spawn(async move { front.serve(theirs, deadline).await.unwrap() }).detach();
+    UnixStream::from_std(ours).unwrap()
+}
+
+/// Waits for `future`, failing the test if it takes longer than any read
+/// should, so that a connection the server never ends fails rather than
+/// hangs.
+async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
+    compio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("the server answers or ends the connection")
+}
+
+/// Returns whatever `stream` receives until it ends.
+async fn read_to_end(stream: &mut UnixStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    loop {
+        let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
+        if read.unwrap() == 0 {
+            return received;
+        }
+        received.extend_from_slice(&chunk);
+    }
+}
+
+/// Connects as `identity`, completing the handshake.
+async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
+    let mut stream = open(front, Duration::from_secs(10));
+    let (mut handshake, hello) = ClientHandshake::start(
+        Front::SERVICE,
+        &[private_of(identity); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let BufResult(written, _) = stream.write_all(hello).await;
+    written.unwrap();
+    let transport = loop {
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        assert_ne!(read.unwrap(), 0, "the server answered the hello");
+        handshake.push(&chunk);
+        if let Some(transport) = handshake.finish().unwrap() {
+            break transport;
+        }
+    };
     Collector {
         client: IngestClient::new(),
-        stream: UnixStream::from_std(ours).unwrap(),
-        chunk: Vec::with_capacity(1 << 16),
+        transport,
+        stream,
+        data: Vec::new(),
     }
 }
 
 struct Collector {
     client: IngestClient,
+    transport: Transport,
     stream: UnixStream,
-    chunk: Vec<u8>,
+    data: Vec<u8>,
 }
 
 impl Collector {
     async fn flush(&mut self) {
         let mut out = Vec::new();
         self.client.drain_output(&mut out);
-        if !out.is_empty() {
-            let BufResult(written, _) = self.stream.write_all(out).await;
-            written.unwrap();
-        }
+        self.send(&out).await;
     }
 
-    async fn write_raw(&mut self, bytes: Vec<u8>) {
-        let BufResult(written, _) = self.stream.write_all(bytes).await;
+    /// Sends `bytes` as the message layer's byte stream, sealed into frames.
+    async fn send(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut frames = Vec::new();
+        self.transport.seal(bytes, &mut frames).unwrap();
+        let BufResult(written, _) = self.stream.write_all(frames).await;
         written.unwrap();
     }
 
     /// Returns the next event, reading as needed; `None` once the stream ends.
     async fn event(&mut self) -> Option<Event> {
         loop {
+            self.transport.open(&mut self.data).unwrap();
+            self.client.push(&self.data);
+            self.data.clear();
             if let Some(event) = self.client.next_event().unwrap() {
                 return Some(event);
             }
-            let chunk = std::mem::take(&mut self.chunk);
-            let BufResult(read, back) = self.stream.read(chunk).await;
-            self.chunk = back;
+            let BufResult(read, chunk) =
+                within_limit(self.stream.read(Vec::with_capacity(1 << 16))).await;
             if read.unwrap() == 0 {
                 return None;
             }
-            self.client.push(&self.chunk);
-            self.chunk.clear();
+            self.transport.push(&chunk);
         }
     }
 
@@ -213,7 +284,7 @@ fn entries(logs: &MemoryLogs) -> Vec<Entry> {
 #[compio::test]
 async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let (front, _, running) = front().await;
-    let mut collector = connect(&front, WRITER);
+    let mut collector = connect(&front, WRITER).await;
     collector.hello().await;
     let path = Path::new("/logs/a.jsonl");
 
@@ -261,27 +332,36 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 }
 
 #[compio::test]
-async fn a_denied_request_ends_the_connection() {
+async fn a_revoked_identity_gets_no_reply() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, REVOKED);
-    collector.hello().await;
-    let id = collector.client.head(Path::new("/a")).unwrap();
-    collector.flush().await;
-    assert_eq!(
-        collector.event().await,
-        Some(Event::Head {
-            id,
-            answer: Err(Failure::Denied)
-        })
-    );
-    assert_eq!(collector.event().await, Some(Event::End(Reason::Denied)));
-    assert_eq!(collector.event().await, None);
+    let mut stream = open(&front, Duration::from_millis(300));
+    let (_, hello) = ClientHandshake::start(
+        Front::SERVICE,
+        &[private_of(REVOKED); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let BufResult(written, _) = stream.write_all(hello).await;
+    written.unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+}
+
+#[compio::test]
+async fn garbage_gets_no_reply_until_the_deadline() {
+    let (front, _, _running) = front().await;
+    let mut stream = open(&front, Duration::from_millis(300));
+    let opened = Instant::now();
+    let BufResult(written, _) = stream.write_all(vec![0x5a; 4096]).await;
+    written.unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    assert!(opened.elapsed() >= Duration::from_millis(250));
 }
 
 #[compio::test]
 async fn a_revocation_reaches_an_open_connection() {
     let (front, mut registry, _running) = front().await;
-    let mut collector = connect(&front, WRITER);
+    let mut collector = connect(&front, WRITER).await;
     collector.hello().await;
     let first = collector.client.head(Path::new("/a")).unwrap();
     collector.flush().await;
@@ -309,9 +389,9 @@ async fn a_revocation_reaches_an_open_connection() {
 #[compio::test]
 async fn a_newer_connection_fences_the_older() {
     let (front, _, _running) = front().await;
-    let mut older = connect(&front, WRITER);
+    let mut older = connect(&front, WRITER).await;
     older.hello().await;
-    let mut newer = connect(&front, WRITER);
+    let mut newer = connect(&front, WRITER).await;
     newer.hello().await;
     assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
     assert_eq!(older.event().await, None);
@@ -330,7 +410,7 @@ async fn a_newer_connection_fences_the_older() {
 #[compio::test]
 async fn closing_every_connection_ends_each_with_its_reason() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER);
+    let mut collector = connect(&front, WRITER).await;
     collector.hello().await;
     front.close_all(Reason::Shutdown);
     assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
@@ -340,9 +420,32 @@ async fn closing_every_connection_ends_each_with_its_reason() {
 #[compio::test]
 async fn a_collector_that_breaks_the_protocol_is_ended() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER);
+    let mut collector = connect(&front, WRITER).await;
     collector.hello().await;
-    collector.write_raw(vec![0x01, 0x00]).await;
+    collector.send(&[0x01, 0x00]).await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+    assert_eq!(collector.event().await, None);
+}
+
+#[compio::test]
+async fn an_end_behind_a_full_window_is_answered() {
+    let (front, _, _running) = front().await;
+    let mut collector = connect(&front, WRITER).await;
+    collector.hello().await;
+    let ids: Vec<u64> = (0..CONFIG.max_in_flight)
+        .map(|n| collector.client.head(Path::new(&format!("/{n}"))).unwrap())
+        .collect();
+    collector.client.finish();
+    collector.flush().await;
+    for id in ids {
+        assert_eq!(
+            collector.event().await,
+            Some(Event::Head {
+                id,
+                answer: Ok(None)
+            })
+        );
+    }
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
     assert_eq!(collector.event().await, None);
 }

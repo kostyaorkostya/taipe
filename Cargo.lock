@@ -2313,6 +2313,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "compio",
+ "curve25519-dalek 5.0.0",
  "futures-channel",
  "futures-util",
  "jiff",
@@ -2324,6 +2325,7 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
