@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::BufResult;
-use compio::io::{AsyncRead, AsyncWriteExt};
-use compio::net::UnixStream;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::net::{TcpListener, TcpStream, UnixStream};
 use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
@@ -37,6 +37,10 @@ const CONFIG: Config = Config {
     memory_budget: 64 << 20,
     max_connections: 64,
     retry_after: Duration::from_secs(5),
+    max_handshakes: 64,
+    max_handshakes_per_address: 16,
+    handshake_timeout_min: Duration::from_secs(10),
+    handshake_timeout_max: Duration::from_secs(10),
 };
 
 /// Returns the X25519 public key of the private key of `n` bytes.
@@ -180,7 +184,7 @@ async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 /// Returns whatever `stream` receives until it ends.
-async fn read_to_end(stream: &mut UnixStream) -> Vec<u8> {
+async fn read_to_end(stream: &mut impl AsyncRead) -> Vec<u8> {
     let mut received = Vec::new();
     loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
@@ -192,8 +196,12 @@ async fn read_to_end(stream: &mut UnixStream) -> Vec<u8> {
 }
 
 /// Connects as `identity`, completing the handshake.
-async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
-    let mut stream = open(front, Duration::from_secs(10));
+async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector<UnixStream> {
+    shake(open(front, Duration::from_secs(10)), identity).await
+}
+
+/// Completes a handshake as `identity` on `stream`.
+async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Collector<S> {
     let (mut handshake, hello) = ClientHandshake::start(
         Front::SERVICE,
         &[private_of(identity); 32],
@@ -204,7 +212,7 @@ async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
     let transport = loop {
-        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
         if let Some(transport) = handshake.finish().unwrap() {
@@ -219,14 +227,14 @@ async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector {
     }
 }
 
-struct Collector {
+struct Collector<S> {
     client: IngestClient,
     transport: Transport,
-    stream: UnixStream,
+    stream: S,
     data: Vec<u8>,
 }
 
-impl Collector {
+impl<S: AsyncRead + AsyncWrite> Collector<S> {
     async fn flush(&mut self) {
         let mut out = Vec::new();
         self.client.drain_output(&mut out);
@@ -501,4 +509,100 @@ fn a_budget_too_small_for_one_window_is_refused() {
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
     });
+}
+
+/// Starts `front` accepting on a TCP port of the loopback address, and returns
+/// the port's address.
+fn listen(front: &Rc<Front>) -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
+    let front = Rc::clone(front);
+    compio::runtime::spawn(async move { front.run(listener, std::future::pending()).await })
+        .detach();
+    address
+}
+
+/// Returns whether `stream` stays open, sending nothing, for `long`.
+async fn stays_open(stream: &mut TcpStream, long: Duration) -> bool {
+    compio::time::timeout(long, stream.read(Vec::with_capacity(16)))
+        .await
+        .is_err()
+}
+
+#[compio::test]
+async fn a_collector_appends_over_tcp() {
+    let (front, _, _running) = front().await;
+    let address = listen(&front);
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut collector = shake(stream, WRITER).await;
+    collector.hello().await;
+    let path = Path::new("/a");
+    let append = after(log::Head::empty(0), "over tcp\n");
+    let id = collector.client.append(path, &append).unwrap();
+    collector.flush().await;
+    assert!(matches!(
+        collector.event().await,
+        Some(Event::Append {
+            id: answered,
+            answer: Ok(Appended::Committed(_))
+        }) if answered == id
+    ));
+}
+
+#[compio::test]
+async fn an_address_past_its_handshakes_is_closed_unread() {
+    let config = Config {
+        max_handshakes_per_address: 2,
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let address = listen(&front);
+    let mut first = TcpStream::connect(address).await.unwrap();
+    let mut second = TcpStream::connect(address).await.unwrap();
+    let mut third = TcpStream::connect(address).await.unwrap();
+    assert_eq!(read_to_end(&mut third).await, b"");
+    assert!(stays_open(&mut first, Duration::from_millis(200)).await);
+    assert!(stays_open(&mut second, Duration::from_millis(200)).await);
+}
+
+#[compio::test]
+async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
+    let config = Config {
+        max_handshakes: 1,
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let address = listen(&front);
+    let first = TcpStream::connect(address).await.unwrap();
+    compio::time::sleep(Duration::from_millis(100)).await;
+    let second = TcpStream::connect(address).await.unwrap();
+    let waiting = compio::runtime::spawn(shake(second, WRITER));
+    compio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the second is answered only once the first ends"
+    );
+    drop(first);
+    let mut collector = within_limit(waiting).await.unwrap();
+    collector.hello().await;
+}
+
+#[compio::test]
+async fn an_idle_connection_is_closed_at_the_handshake_timeout() {
+    let config = Config {
+        handshake_timeout_min: Duration::from_millis(300),
+        handshake_timeout_max: Duration::from_millis(300),
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let address = listen(&front);
+    let opened = Instant::now();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    let held = opened.elapsed();
+    assert!(
+        (Duration::from_millis(250)..Duration::from_secs(2)).contains(&held),
+        "held for {held:?}"
+    );
 }

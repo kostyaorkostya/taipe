@@ -824,7 +824,14 @@ prior art.
   The deadline is the same whether the server is still waiting for a hello
   or already discarding one, and is drawn once per server, as obfs4 does,
   so neither when a connection closes nor how that varies between
-  connections reveals how far its hello got.
+  connections reveals how far its hello got. It is drawn between 30 and 90
+  seconds by default.
+- A front holds at most 1024 handshakes in progress, and 16 from one
+  address. At the first cap it stops accepting, so new connections wait in
+  the listener's backlog, holding nothing of the server's; past the second
+  it closes a new connection from that address before reading anything
+  from it, which tells a prober only that it opened too many. A connection
+  leaves both counts when its handshake ends.
 - Not addressed: timing and volume patterns, and the TCP and IP layers.
 
 ### Identities

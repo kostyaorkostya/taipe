@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::net::IpAddr;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use compio::BufResult;
 use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::net::TcpListener;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
@@ -54,6 +56,26 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub retry_after: Duration,
+    /// Handshakes in progress at once, past which the front stops accepting.
+    #[serde(default = "Config::default_max_handshakes")]
+    pub max_handshakes: usize,
+    /// Handshakes in progress at once from one address, past which a new
+    /// connection from it is closed unread.
+    #[serde(default = "Config::default_max_handshakes_per_address")]
+    pub max_handshakes_per_address: usize,
+    /// The least time a connection is given for its handshake, such as `30s`.
+    /// The time itself is drawn once per server, between this and the most.
+    #[serde(
+        default = "Config::default_handshake_timeout_min",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub handshake_timeout_min: Duration,
+    /// The most time a connection is given for its handshake, such as `90s`.
+    #[serde(
+        default = "Config::default_handshake_timeout_max",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub handshake_timeout_max: Duration,
 }
 
 impl Default for Config {
@@ -64,6 +86,10 @@ impl Default for Config {
             memory_budget: Self::default_memory_budget(),
             max_connections: Self::default_max_connections(),
             retry_after: Self::default_retry_after(),
+            max_handshakes: Self::default_max_handshakes(),
+            max_handshakes_per_address: Self::default_max_handshakes_per_address(),
+            handshake_timeout_min: Self::default_handshake_timeout_min(),
+            handshake_timeout_max: Self::default_handshake_timeout_max(),
         }
     }
 }
@@ -88,12 +114,45 @@ impl Config {
     fn default_retry_after() -> Duration {
         Duration::from_secs(5)
     }
+
+    fn default_max_handshakes() -> usize {
+        1024
+    }
+
+    fn default_max_handshakes_per_address() -> usize {
+        16
+    }
+
+    fn default_handshake_timeout_min() -> Duration {
+        Duration::from_secs(30)
+    }
+
+    fn default_handshake_timeout_max() -> Duration {
+        Duration::from_secs(90)
+    }
+
+    /// Draws the time a connection is given for its handshake, once per
+    /// server, so that how long a bad hello is held tells nothing about the
+    /// hello and does not vary between connections for a prober to sample.
+    fn handshake_timeout(&self) -> Duration {
+        let spread = self
+            .handshake_timeout_max
+            .saturating_sub(self.handshake_timeout_min);
+        let spread_ms = u64::try_from(spread.as_millis()).unwrap_or(u64::MAX);
+        let drawn = getrandom::u64().map_or(0, |random| random % spread_ms.saturating_add(1));
+        self.handshake_timeout_min + Duration::from_millis(drawn)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("ingest.line_ceiling, max_in_flight and max_connections must be more than zero")]
+    #[error(
+        "ingest.line_ceiling, max_in_flight, max_connections, max_handshakes and \
+         max_handshakes_per_address must be more than zero"
+    )]
     Zero,
+    #[error("ingest.handshake_timeout_min must not be longer than handshake_timeout_max")]
+    HandshakeTimeout,
     #[error("ingest.memory_budget must hold at least a whole window of the largest appends")]
     BudgetTooSmall,
 }
@@ -112,6 +171,14 @@ pub struct Front {
     open: Cell<usize>,
     connections: RefCell<HashMap<IdentityId, (u64, Rc<Connection>)>>,
     next_serial: Cell<u64>,
+    handshake_timeout: Duration,
+    max_handshakes: usize,
+    max_handshakes_per_address: usize,
+    /// Handshakes in progress, in all and by address.
+    handshakes: Cell<usize>,
+    handshakes_by_address: RefCell<HashMap<IpAddr, usize>>,
+    /// Notified when a handshake ends, so that the accept loop can go on.
+    handshake_ended: Signal,
 }
 
 impl Front {
@@ -130,8 +197,16 @@ impl Front {
         acl: Client<Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
-        if config.line_ceiling == 0 || config.max_in_flight == 0 || config.max_connections == 0 {
+        if config.line_ceiling == 0
+            || config.max_in_flight == 0
+            || config.max_connections == 0
+            || config.max_handshakes == 0
+            || config.max_handshakes_per_address == 0
+        {
             return Err(ConfigError::Zero);
+        }
+        if config.handshake_timeout_min > config.handshake_timeout_max {
+            return Err(ConfigError::HandshakeTimeout);
         }
         if config.memory_budget
             < config
@@ -153,7 +228,58 @@ impl Front {
             open: Cell::new(0),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
+            handshake_timeout: config.handshake_timeout(),
+            max_handshakes: config.max_handshakes,
+            max_handshakes_per_address: config.max_handshakes_per_address,
+            handshakes: Cell::new(0),
+            handshakes_by_address: RefCell::default(),
+            handshake_ended: Signal::default(),
         })
+    }
+
+    /// Accepts connections on `listener` and serves each on a task of its own,
+    /// until `stop` resolves.
+    ///
+    /// Each gets the server's handshake timeout from when it is accepted. At
+    /// the cap on handshakes in progress the front stops accepting, so that
+    /// new connections wait in the listener's backlog holding nothing; past
+    /// the cap for one address a new connection from it is closed before
+    /// anything is read from it, which tells a prober only that it opened too
+    /// many.
+    pub async fn run(self: &Rc<Self>, listener: TcpListener, stop: impl Future<Output = ()>) {
+        let mut stop = pin!(stop);
+        loop {
+            while self.handshakes.get() >= self.max_handshakes {
+                let ended = pin!(self.handshake_ended.wait());
+                if let Either::Right(((), _)) = select(ended, stop.as_mut()).await {
+                    return;
+                }
+            }
+            let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
+                Either::Left((accepted, _)) => accepted,
+                Either::Right(((), _)) => return,
+            };
+            let (stream, address) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    warn!(%error, "cannot accept a connection");
+                    compio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Some(slot) = HandshakeSlot::take(self, address.ip()) else {
+                debug!(%address, "too many handshakes from one address");
+                continue;
+            };
+            let deadline = Instant::now() + self.handshake_timeout;
+            let front = Rc::clone(self);
+            compio::runtime::spawn(async move {
+                if let Err(error) = front.serve_counted(stream, deadline, Some(slot)).await {
+                    debug!(%address, %error, "connection failed");
+                }
+            })
+            .detach();
+        }
     }
 
     /// Serves a connection on `stream` until it ends. Its handshake must
@@ -174,6 +300,22 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
+        self.serve_counted(stream, deadline, None).await
+    }
+
+    /// Serves as [`serve`](Self::serve) does, counting the connection among
+    /// the handshakes in progress through `slot` until its handshake ends.
+    async fn serve_counted<S>(
+        &self,
+        stream: S,
+        deadline: Instant,
+        slot: Option<HandshakeSlot>,
+    ) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
         let (mut reader, writer) = stream.split();
         let established = {
             let handshake = pin!(self.handshake(&mut reader));
@@ -183,6 +325,7 @@ impl Front {
                 Either::Right(((), _)) => None,
             }
         };
+        drop(slot);
         let Some((identity, transport, reply)) = established else {
             return Ok(());
         };
@@ -424,6 +567,45 @@ impl Front {
             };
             let _ = answering.unbounded_send(pending);
         }
+    }
+}
+
+/// Counts a connection among the handshakes in progress until it is
+/// dropped.
+struct HandshakeSlot {
+    front: Rc<Front>,
+    address: IpAddr,
+}
+
+impl HandshakeSlot {
+    /// Counts a handshake from `address`, unless that address has as many in
+    /// progress as it may.
+    fn take(front: &Rc<Front>, address: IpAddr) -> Option<Self> {
+        let mut by_address = front.handshakes_by_address.borrow_mut();
+        let count = by_address.entry(address).or_default();
+        if *count >= front.max_handshakes_per_address {
+            return None;
+        }
+        *count += 1;
+        front.handshakes.set(front.handshakes.get() + 1);
+        Some(Self {
+            front: Rc::clone(front),
+            address,
+        })
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut by_address = self.front.handshakes_by_address.borrow_mut();
+        if let Some(count) = by_address.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                by_address.remove(&self.address);
+            }
+        }
+        self.front.handshakes.set(self.front.handshakes.get() - 1);
+        self.front.handshake_ended.notify();
     }
 }
 
