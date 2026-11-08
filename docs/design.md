@@ -707,8 +707,12 @@ pub enum Access { Read, Search, Write }
 - Accepted cost: the client's identity is encrypted to the server's static
   key without forward secrecy (Noise §7.8, property 4). A later leak of the
   server key would reveal which identities connected, not what they sent.
-- The prologue carries the protocol name and major version, so mismatched
-  peers fail the handshake (Noise §6).
+- The prologue is `taipe/<service>/<major>`, such as `taipe/ingest/1`, so
+  mismatched peers fail the handshake (Noise §6). Naming the service keeps a
+  handshake recorded on one listener from being answered by the other: each
+  front's ACL server keeps its own timestamps, and both listeners hold the
+  same static key, but under another prologue message 1's encrypted static
+  key fails its AEAD.
 
 ### Unobservability
 
@@ -725,14 +729,37 @@ prior art.
   transcript still uses the point, so snow's test vectors hold. Static keys
   are generated with the stock resolver, since snow's
   `Builder::generate_keypair` also goes through `Dh::generate`.
-- Every handshake payload carries random-length padding, so neither
-  handshake message has a fixed size. Transport messages may carry padding
-  too, and either side may send frames that are only padding.
-- No length goes on the wire in the clear. A handshake message's length is
-  masked with a key both sides derive from the server's static public key
-  and the message's representative; frame lengths are masked with a
-  keystream derived from the handshake hash. Without the server's public
-  key, an observer cannot tell where a message ends.
+- The published ephemeral point is torsion-dirty: `elligator2::generate`
+  adds a random point of order dividing 8, which every clamped scalar
+  annihilates in the exchange. A clean point always has prime order, and
+  an observer who decodes a representative could test for that.
+- snow owns the `Dh` it resolves, so the resolver hands each one a slot it
+  leaves its representative in. After snow writes a handshake message, its
+  first 32 bytes, the point, are replaced by the representative; before
+  snow reads one, the representative is decoded back to the point.
+- A handshake message is its representative, then its remaining length as
+  a big-endian `u16` XORed with a mask, then the rest of snow's message.
+  The mask is the first two bytes of BLAKE3 in key derivation mode, with
+  the context `taipe hello length v1`, over the server's static key and
+  the representative.
+  Message 1's payload is the client's clock as big-endian `u64` nanoseconds
+  since the epoch, then padding; message 2's is padding alone. Each has a
+  uniformly random 0 to 1023 bytes of padding, so neither handshake message
+  has a fixed size.
+- A transport frame is its length as a big-endian `u16`, XORed with the
+  next two bytes of its direction's mask stream, then a Noise transport
+  message of at most 65535 bytes. A direction's mask stream is the
+  extendable output of BLAKE3 in key derivation mode, with the context
+  `taipe frame length v1 <direction>`, over the handshake hash,
+  `<direction>` being `client` or `server`. The frame's plaintext is
+  the data's length as a big-endian `u16`, the data, a byte stream of
+  messages, and padding, so a frame can be padding alone. Each frame
+  carries a uniformly random 0 to 63 bytes of padding; frames of padding
+  alone are not sent yet.
+- No length goes on the wire in the clear: without the server's public
+  key, an observer cannot tell where a message ends. BLAKE3 is a keyed
+  pseudorandom function here, as SipHash is in obfs4; a hash that is not one,
+  such as xxHash, would let an observer predict the masks.
 - The server never reacts to a bad hello at a protocol boundary. A hello
   that does not decode, fails its AEAD, names an unknown key or carries a
   stale or replayed timestamp is read and discarded until the client gives
@@ -1581,12 +1608,13 @@ their layout.
 
 1. The core contracts with their in-memory references, then SQLite and FTS5
    behind the same tests, over real transcripts, locally, without a network.
-2. The ingest path: the wire's messages and RPC, the ingest front, the ACL
-   server over the control database, and the collector with server-side
-   progress, end to end in one process over a plain byte stream; then the
-   Noise transport, before anything listens on a socket, and the starter.
-3. The query front and the query CLI.
-4. Admin CLI, the admin server, and packaging.
+2. The ingest server: the wire's messages and RPC, the ingest front and the
+   ACL servers over the control database, in one process over a plain byte
+   stream; then the Noise transport, before anything listens on a socket,
+   the listeners, and the starter.
+3. The query front on the wire, and the admin server.
+4. The collector with server-side progress, the query CLI, the admin CLI,
+   and packaging.
 
 Later: word search (`unicode61` with BM25) as another kind of term, if
 substring ranking proves weak; semantic search (embeddings with hybrid

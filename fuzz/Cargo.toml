@@ -9,9 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 bytes = "1.12.1"
+jiff = "0.2.38"
 libfuzzer-sys = "0.4"
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }
+snow = { version = "0.10.0", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 taipe-core = { path = "../crates/taipe-core" }
 taipe-ipc = { path = "../crates/taipe-ipc" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
@@ -43,6 +45,13 @@ bench = false
 [[bin]]
 name = "wire_ingest_server"
 path = "fuzz_targets/wire_ingest_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_server"
+path = "fuzz_targets/noise_server.rs"
 test = false
 doc = false
 bench = false
