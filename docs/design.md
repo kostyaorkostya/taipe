@@ -1140,6 +1140,53 @@ ingest server's redaction rules did not recognise when it arrived.
   outcome. The collector reads the stream's head again after reconnecting,
   and conditional appends make the resend safe.
 
+### Query messages
+
+- The schema is `proto/taipe/query/v1/query.proto`: a query CLI sends
+  `QueryClientMessage`s, the server `QueryServerMessage`s. Query has its
+  own listener, prologue (`taipe/query/1`) and protobuf package, and shares
+  no message with ingest, so each evolves on its own.
+- The server opens with `QueryHello`, which announces the cap on requests
+  in flight, in the same flight as the second handshake message. Flow
+  control is that cap, as for ingest: the front stops reading a connection
+  that has that many requests read and unanswered.
+- A request is a `SearchRequest` or a `ShowRequest`. Request ids increase
+  within a connection, and responses come in the order of their requests.
+  Every request and every response fits one message, with no data
+  messages after it: the core's caps size a query and a page, and `show`'s
+  budget its answer, and tests encode the largest of each. A query carries
+  the core's `Query` structured, so the server never parses query syntax;
+  `ignored` names positions in the request's list.
+- A cursor travels as bytes the server makes and the client passes back,
+  at most 128 of them, so that paging can change without the schema. The
+  server reads it as any other input, and refuses one it cannot read as
+  invalid and one whose checkpoint the index no longer holds as stale.
+- Unset and zero values mean what the schema says: no time filter, every
+  hit kept, the server's default budget. An order, kind or collapse the
+  server does not know, including an unset order, refuses the request as
+  `INVALID`, rather than running a narrower or wider search than asked. A
+  client shows a kind it does not know as unknown, and reads a failure or
+  end reason it does not know as one of unknown cause.
+- A request the server cannot answer gets a `Failure`, and the connection
+  stays open, since `search` and `read` are separate capabilities: `DENIED`
+  without the capability, for a revoked identity or a deleted topic;
+  `INVALID` with a `detail` the agent can act on, never the server's
+  storage errors; `NOT_INDEXED` before the indexer first reaches the topic;
+  `STALE` for a cursor or reference the log or index no longer holds;
+  `DEADLINE` for a search that ran past its budget; `BUSY` with a wait for
+  one refused before it ran; `UNAVAILABLE` when storage failed or the
+  worker is restarting; `UNSUPPORTED` for a request kind the server does
+  not know.
+- A search's budget counts from when the front reads it, its wait for its
+  turn included, and the front clamps it to its maximum.
+- Either side ends with `End`: `DONE` after the last request and its
+  answer, `SHUTDOWN` when draining, `PROTOCOL` when the client broke a
+  rule (a message over the cap or without a known body, ids that do not
+  increase, a digest that is not 32 bytes), `BUSY` with a wait at a
+  connection cap, and `IDLE` after a connection had nothing in flight for
+  the idle timeout. Query connections are not fenced: several CLIs share
+  an identity.
+
 ## Processes
 
 | Process | Holds | Talks to |
@@ -1803,7 +1850,6 @@ session that keeps exclusions, perhaps in the MCP server.
 - Redaction beyond the ingest server's token formats and the indexer's
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
-- Wire schema of the query protocol.
 - Rotating the server's static key. Trying an old and a new key on each
   hello keeps the server silent; any fallback that replies would not.
 

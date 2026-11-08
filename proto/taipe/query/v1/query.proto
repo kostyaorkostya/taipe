@@ -1,0 +1,316 @@
+syntax = "proto3";
+
+package taipe.query.v1;
+
+message QueryClientMessage {
+  oneof body {
+    QueryRequest request = 1;
+    End end = 2;
+  }
+}
+
+message QueryServerMessage {
+  oneof body {
+    // Opens the connection; the client sends nothing until it arrives.
+    QueryHello hello = 1;
+    QueryResponse response = 2;
+    End end = 3;
+  }
+}
+
+message QueryHello {
+  // Requests the server reads before it waits to answer one, at least 1.
+  uint32 max_in_flight = 1;
+}
+
+message QueryRequest {
+  // Greater than the id of every earlier request on the connection.
+  uint64 id = 1;
+  oneof body {
+    // Needs the `search` capability.
+    SearchRequest search = 2;
+    // Needs the `read` capability.
+    ShowRequest show = 3;
+  }
+}
+
+message QueryResponse {
+  uint64 id = 1;
+  oneof body {
+    SearchResponse search = 2;
+    ShowResponse show = 3;
+    Failure failure = 4;
+  }
+}
+
+// Asks for one page of the docs of the identity's topic that match. Every
+// list is capped so that the largest request fits one message; a request
+// past a cap, or holding an enum value the server does not know, is refused
+// as `REASON_INVALID`.
+message SearchRequest {
+  // Each must appear in a doc's text as a substring, ignoring case. At most
+  // 16 terms and excluded terms together, each at most 256 bytes.
+  repeated string terms = 1;
+  // None may appear in a doc's text, ignoring case.
+  repeated string exclude = 2;
+  // Unset for no time filter. A time filter admits no doc without a time.
+  TimeRange time = 3;
+  // At most 32, each at most 128 bytes.
+  repeated string sessions = 4;
+  // At most 32, each at most 128 bytes.
+  repeated string exclude_sessions = 5;
+  // At most 6, none repeated.
+  repeated Kind kinds = 6;
+  // At most 32, each at most 128 bytes.
+  repeated string tools = 7;
+  Order order = 8;
+  Collapse collapse = 9;
+  // Hits per page, 1 to 40.
+  uint32 limit = 10;
+  // The previous page's `next`, passed back unchanged; unset for the first
+  // page.
+  bytes after = 11;
+  // At most 256.
+  repeated EntryRef exclude_entries = 12;
+  // Digests of texts to leave out, as `Hit.text` gives them, 32 bytes each.
+  // At most 256.
+  repeated bytes exclude_texts = 13;
+  // Milliseconds the search may take from when the server reads it, time
+  // spent waiting for its turn included; unset for the server's default.
+  // The server clamps it to its maximum.
+  uint32 budget_ms = 14;
+}
+
+// Half-open, in milliseconds since the Unix epoch; an unset end is
+// unbounded, so with both unset only docs without a time are left out. A
+// start after the end is refused.
+message TimeRange {
+  optional int64 from_ms = 1;
+  optional int64 until_ms = 2;
+}
+
+enum Order {
+  // Refused.
+  ORDER_UNSPECIFIED = 0;
+  // By BM25 over the terms, blended with recency at the top; without terms,
+  // as `ORDER_NEWEST`.
+  ORDER_RELEVANCE = 1;
+  // By when the event happened, a doc without a time as the earliest.
+  ORDER_NEWEST = 2;
+  ORDER_OLDEST = 3;
+}
+
+enum Collapse {
+  // Keeps every hit.
+  COLLAPSE_UNSPECIFIED = 0;
+  // Keeps one hit per session: the best under `ORDER_RELEVANCE`, the first
+  // under a time order. Docs without a session are kept each.
+  COLLAPSE_SESSION = 1;
+}
+
+// A value the client does not know is shown as unknown.
+enum Kind {
+  // Refused in `SearchRequest.kinds`.
+  KIND_UNSPECIFIED = 0;
+  KIND_PROMPT = 1;
+  KIND_RESPONSE = 2;
+  KIND_TOOL_CALL = 3;
+  KIND_TOOL_OUTPUT = 4;
+  KIND_THINKING = 5;
+  KIND_OTHER = 6;
+}
+
+// Names an entry by its LSN and the topic chain at it, which tells whether
+// the log or the index still holds the entry it was taken from.
+message EntryRef {
+  uint64 lsn = 1;
+  // 32 bytes.
+  bytes topic_chain = 2;
+}
+
+message SearchResponse {
+  repeated Hit hits = 1;
+  // Index position the page was computed at.
+  uint64 at = 2;
+  // Where the next page starts, at most 128 bytes, opaque to the client;
+  // empty when no hits are left.
+  bytes next = 3;
+  // Positions in the request's `exclude_entries` of references the index
+  // does not hold as named at `at`.
+  repeated uint32 ignored = 4;
+}
+
+message Hit {
+  EntryRef entry = 1;
+  // Which of the entry's docs, from 0, as `Doc.n` numbers them.
+  uint32 doc = 2;
+  // Digest of the doc's text, 32 bytes.
+  bytes text = 3;
+  // Length in bytes of the doc's text.
+  uint64 len = 4;
+  // The text comes from a stub and lacks the line's middle.
+  bool truncated = 5;
+  optional int64 ts_ms = 6;
+  optional string session = 7;
+  // The subagent that wrote it; its session is its parent's.
+  optional string agent = 8;
+  Kind kind = 9;
+  optional string tool = 10;
+  // The tool invocation it makes or answers.
+  optional string call = 11;
+  // Set under `ORDER_RELEVANCE` with terms only.
+  optional float score = 12;
+  Snippet snippet = 13;
+}
+
+// At most 240 bytes of a doc's text, cut at character boundaries.
+message Snippet {
+  string text = 1;
+  // Byte offset of `text` in the doc's text.
+  uint64 start = 2;
+  // Byte ranges of `text` that matched a term, as start and end offsets in
+  // pairs, in order and apart.
+  repeated uint32 matches = 3;
+}
+
+// Asks for an entry a hit named, with entries of its stream's generation
+// around it, each with the docs the index holds for it. Entries without
+// docs, such as metadata records and copies of records indexed under
+// another stream, are passed over and not counted; the context stops at an
+// entry the index has not reached, and after 50 entries read on a side.
+message ShowRequest {
+  EntryRef entry = 1;
+  // Entries before the named one, at most 10.
+  uint32 before = 2;
+  // Entries after the named one, at most 10.
+  uint32 after = 3;
+  // Where the named entry's text starts, from an earlier `ShownEntry.more`;
+  // unset for its first doc's start. A position past the entry's docs, past
+  // a doc's text or inside a character is refused.
+  TextPosition from = 4;
+}
+
+message TextPosition {
+  uint32 doc = 1;
+  // Byte offset in the doc's text, at a character boundary and before its
+  // end.
+  uint64 offset = 2;
+}
+
+// Gives the named entry up to 32 KiB, then the entries around it nearest
+// first, alternating before and after, each up to 4 KiB, until the whole
+// response would pass 56 KiB, so the entries shown are contiguous. Every
+// field counts against these sizes, not only text. The named entry always
+// gets at least one character of text, or a whole doc with none, so paging
+// through it with `more` makes progress.
+message ShowResponse {
+  // The identity that wrote the stream, 16 bytes.
+  bytes identity = 1;
+  // Path of the stream's source file, as raw bytes.
+  bytes path = 2;
+  uint32 generation = 3;
+  // In stream order, the named entry among them.
+  repeated ShownEntry entries = 4;
+  // The generation may hold entries with docs before the first shown, or
+  // after the last, that this response leaves out.
+  bool more_before = 5;
+  bool more_after = 6;
+}
+
+message ShownEntry {
+  EntryRef entry = 1;
+  uint64 seq = 2;
+  string harness = 3;
+  // Only the line's ends were kept; its docs lack the middle.
+  bool stub = 4;
+  // Secrets were replaced in what was kept.
+  bool redacted = 5;
+  // Docs the entry makes, of which `docs` holds those that fit, in order.
+  uint32 doc_count = 6;
+  repeated Doc docs = 7;
+  // Where the entry's text continues, unset if none of it was cut; never at
+  // the end of a doc's text.
+  TextPosition more = 8;
+}
+
+message Doc {
+  // Its place among the entry's docs, from 0.
+  uint32 n = 1;
+  Kind kind = 2;
+  // Digest of the doc's whole text, 32 bytes, as `Hit.text` gives it.
+  bytes digest = 3;
+  optional int64 ts_ms = 4;
+  optional string session = 5;
+  // The subagent that wrote it; its session is its parent's.
+  optional string agent = 6;
+  optional string tool = 7;
+  // The tool invocation it makes or answers.
+  optional string call = 8;
+  // Part of the doc's text, from `start`.
+  string text = 9;
+  uint64 start = 10;
+  // Length in bytes of the doc's whole text.
+  uint64 len = 11;
+}
+
+// Answers one request that the server cannot answer as asked. The
+// connection stays open. A value the client does not know is a failure of
+// unknown cause.
+message Failure {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // The identity may not make the request: it lacks the capability, is
+    // revoked, or its topic is gone.
+    REASON_DENIED = 1;
+    // Storage failed or the server is restarting; the request may succeed
+    // if sent again.
+    REASON_UNAVAILABLE = 2;
+    // The server does not know the request's kind.
+    REASON_UNSUPPORTED = 3;
+    // The request breaks a rule that `detail` states, such as a cap, an
+    // unknown enum value, or terms all too short to search for.
+    REASON_INVALID = 4;
+    // The topic is not indexed yet.
+    REASON_NOT_INDEXED = 5;
+    // The log or index no longer holds what the cursor or entry reference
+    // saw, after a rollback or a rebuild, or the log changed while the
+    // server read it.
+    REASON_STALE = 6;
+    // The request ran and did not finish within its budget; a narrower
+    // search may.
+    REASON_DEADLINE = 7;
+    // The request was refused before it ran, as its share of the server was
+    // taken or its turn would have come too late; it did no work. The
+    // client waits `retry_after_ms`, then sends it again.
+    REASON_BUSY = 8;
+  }
+  Reason reason = 1;
+  // With `REASON_INVALID`, what is wrong, for the agent to read. Never
+  // names the server's storage.
+  string detail = 2;
+  // With `REASON_BUSY`, milliseconds to wait before sending again.
+  uint32 retry_after_ms = 3;
+}
+
+// Last message from either side; a connection that stops without one was
+// cut short, as is one that ends with a reason the client does not know.
+message End {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // Sent by the client after its last request, and by the server after
+    // answering every request it read.
+    REASON_DONE = 1;
+    REASON_SHUTDOWN = 2;
+    // The client broke the protocol.
+    REASON_PROTOCOL = 3;
+    // The server has as many connections as it serves, in all, for the
+    // identity's topic or for the identity.
+    REASON_BUSY = 4;
+    // The connection had no request in flight for the server's idle
+    // timeout.
+    REASON_IDLE = 5;
+  }
+  Reason reason = 1;
+  // With `REASON_BUSY`, milliseconds to wait before connecting again.
+  uint32 retry_after_ms = 2;
+}
