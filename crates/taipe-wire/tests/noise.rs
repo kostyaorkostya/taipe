@@ -49,13 +49,10 @@ fn hello_to(
 fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (client_keys, server_keys) = (keys(), keys());
     let (mut client, server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
-    assert_eq!(
+    assert!(matches!(
         server.hello(),
-        Hello::Arrived {
-            key: client_keys.public,
-            timestamp: now()
-        }
-    );
+        Hello::Arrived { key, timestamp, .. } if key == client_keys.public && timestamp == now()
+    ));
     let (mut server, mut reply) = server.accept().unwrap();
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
@@ -345,11 +342,38 @@ fn a_hello_arriving_a_byte_at_a_time_arrives() {
         assert_eq!(server.hello(), Hello::Pending, "before byte {i}");
         server.push(std::slice::from_ref(byte));
     }
-    assert_eq!(
+    assert!(matches!(
         server.hello(),
-        Hello::Arrived {
-            key: client_keys.public,
-            timestamp: now()
-        }
-    );
+        Hello::Arrived { key, timestamp, .. } if key == client_keys.public && timestamp == now()
+    ));
+}
+
+fn hash_of(server: &ServerHandshake) -> [u8; 32] {
+    match server.hello() {
+        Hello::Arrived { hash, .. } => hash,
+        other => panic!("no hello arrived: {other:?}"),
+    }
+}
+
+#[test]
+fn hellos_differ_in_their_hash_and_a_replay_repeats_it() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let server = || {
+        ServerHandshake::new(
+            "ingest",
+            &ServerKey::new(Zeroizing::new(server_keys.private)),
+        )
+    };
+    let hello = || {
+        ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
+            .unwrap()
+            .1
+    };
+    let (first, second) = (hello(), hello());
+    let (mut a, mut b, mut replayed) = (server(), server(), server());
+    a.push(&first);
+    b.push(&second);
+    replayed.push(&first);
+    assert_ne!(hash_of(&a), hash_of(&b));
+    assert_eq!(hash_of(&a), hash_of(&replayed));
 }

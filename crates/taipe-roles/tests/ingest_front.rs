@@ -102,6 +102,7 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
         let config = acl::Config {
             accesses: vec![Access::Write],
             freshness: Duration::from_secs(120),
+            recorded: 256,
         };
         acl::Server::new(&mut reader, config, started)
             .serve(&mut theirs, BUILD, MAX_FRAME)

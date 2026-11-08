@@ -478,6 +478,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
         acl: acl::Config {
             accesses: vec![Access::Write],
             freshness: Duration::from_secs(120),
+            recorded: 256,
         },
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -491,6 +492,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     let hello = acl::Hello {
         key,
         timestamp: jiff::Timestamp::now(),
+        hash: [1; 32],
     };
     assert_eq!(client.call(hello).await.unwrap(), Ok(writer));
     let write = acl::Authorize {
@@ -627,6 +629,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         acl: acl::Config {
             accesses: vec![Access::Write],
             freshness: Duration::from_secs(120),
+            recorded: 256,
         },
     };
     let acl_server =

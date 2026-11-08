@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -22,11 +22,19 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub freshness: Duration,
+    /// Hellos recorded per identity within the freshness window. Past them
+    /// the oldest is forgotten, and no hello as old as it is accepted.
+    #[serde(default = "Config::default_recorded")]
+    pub recorded: usize,
 }
 
 impl Config {
     fn default_freshness() -> Duration {
         Duration::from_secs(120)
+    }
+
+    fn default_recorded() -> usize {
+        256
     }
 }
 
@@ -37,8 +45,40 @@ pub struct Server<'a> {
     seen: Registry,
     accesses: Vec<Access>,
     freshness: Duration,
+    recorded: usize,
     started: jiff::Timestamp,
-    accepted: HashMap<IdentityId, jiff::Timestamp>,
+    accepted: HashMap<IdentityId, Accepted>,
+}
+
+/// The hellos of one identity that were answered: those still in the
+/// freshness window, and a horizon at or below which every other one lies.
+struct Accepted {
+    horizon: jiff::Timestamp,
+    hellos: BTreeSet<(jiff::Timestamp, [u8; 32])>,
+}
+
+impl Accepted {
+    /// Records `hello`, unless it was answered before or lies at or below the
+    /// horizon. Hellos older than `oldest`, and the oldest past `cap`, are
+    /// forgotten, raising the horizon to each.
+    fn record(&mut self, hello: &Hello, oldest: jiff::Timestamp, cap: usize) -> bool {
+        while self.hellos.first().is_some_and(|&(at, _)| at < oldest) {
+            self.forget_oldest();
+        }
+        if hello.timestamp <= self.horizon || !self.hellos.insert((hello.timestamp, hello.hash)) {
+            return false;
+        }
+        while self.hellos.len() > cap {
+            self.forget_oldest();
+        }
+        true
+    }
+
+    fn forget_oldest(&mut self) {
+        if let Some((at, _)) = self.hellos.pop_first() {
+            self.horizon = self.horizon.max(at);
+        }
+    }
 }
 
 impl<'a> Server<'a> {
@@ -53,6 +93,7 @@ impl<'a> Server<'a> {
             seen: Registry::default(),
             accesses: config.accesses,
             freshness: config.freshness,
+            recorded: config.recorded,
             started,
             accepted: HashMap::new(),
         }
@@ -108,11 +149,17 @@ impl<'a> Server<'a> {
             return Err(Refused::Stale);
         }
         let id = identity.id;
-        let last = self.accepted.get(&id).copied().unwrap_or(self.started);
-        if hello.timestamp <= last {
+        let oldest = now
+            .checked_sub(self.freshness)
+            .unwrap_or(jiff::Timestamp::MIN);
+        let started = self.started;
+        let accepted = self.accepted.entry(id).or_insert_with(|| Accepted {
+            horizon: started,
+            hellos: BTreeSet::new(),
+        });
+        if !accepted.record(hello, oldest, self.recorded) {
             return Err(Refused::Replayed);
         }
-        self.accepted.insert(id, hello.timestamp);
         Ok(id)
     }
 

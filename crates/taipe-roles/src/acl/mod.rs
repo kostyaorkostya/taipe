@@ -25,11 +25,13 @@ pub enum Request {
 }
 
 /// Asks whether a handshake from `key`, made at `timestamp` by the client's
-/// clock, may be answered.
+/// clock, may be answered. `hash` is the handshake hash after the hello,
+/// which a replay repeats and no other hello shares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hello {
     pub key: PublicKey,
     pub timestamp: jiff::Timestamp,
+    pub hash: [u8; 32],
 }
 
 /// Asks for the topic `identity` may reach with `access`.
@@ -100,7 +102,7 @@ pub enum Refused {
     NoAccess,
     #[error("the timestamp is outside the freshness window")]
     Stale,
-    #[error("the timestamp is not newer than the last one accepted")]
+    #[error("the hello was answered before, or is older than those still recorded")]
     Replayed,
     #[error("cannot read the registry: {0}")]
     Storage(String),

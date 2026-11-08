@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use super::resolver::{HiddenResolver, MlKem};
 use super::transport::Transport;
-use super::{KEY_LEN, Padding, TAG_LEN};
+use super::{HASH_LEN, KEY_LEN, Padding, TAG_LEN};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
@@ -271,11 +271,13 @@ impl ServerKey {
 pub enum Hello {
     /// Not all of it has arrived.
     Pending,
-    /// It decrypted, naming the client's static key and its clock; the ACL
-    /// server decides whether to [`ServerHandshake::accept`] it.
+    /// It decrypted, naming the client's static key and its clock, with the
+    /// handshake hash so far, which no two hellos share; the ACL server
+    /// decides whether to [`ServerHandshake::accept`] it.
     Arrived {
         key: [u8; KEY_LEN],
         timestamp: jiff::Timestamp,
+        hash: [u8; HASH_LEN],
     },
     /// It cannot be answered, and everything the client sends is discarded.
     Discarding,
@@ -287,6 +289,7 @@ enum State {
         noise: Box<HandshakeState>,
         key: [u8; KEY_LEN],
         timestamp: jiff::Timestamp,
+        hash: [u8; HASH_LEN],
     },
     Discarding,
 }
@@ -334,7 +337,16 @@ impl ServerHandshake {
     pub fn hello(&self) -> Hello {
         match self.state {
             State::Reading => Hello::Pending,
-            State::Arrived { key, timestamp, .. } => Hello::Arrived { key, timestamp },
+            State::Arrived {
+                key,
+                timestamp,
+                hash,
+                ..
+            } => Hello::Arrived {
+                key,
+                timestamp,
+                hash,
+            },
             State::Discarding => Hello::Discarding,
         }
     }
@@ -411,10 +423,12 @@ impl ServerHandshake {
         let timestamp = payload[..len].first_chunk::<{ HelloFraming::TIMESTAMP_LEN }>()?;
         let nanos = i128::from(u64::from_be_bytes(*timestamp));
         let timestamp = jiff::Timestamp::from_nanosecond(nanos).ok()?;
+        let hash = <[u8; HASH_LEN]>::try_from(noise.get_handshake_hash()).ok()?;
         Some(State::Arrived {
             noise: Box::new(noise),
             key,
             timestamp,
+            hash,
         })
     }
 }

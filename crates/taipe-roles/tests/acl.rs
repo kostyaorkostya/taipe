@@ -27,6 +27,7 @@ fn ingest() -> Config {
     Config {
         accesses: vec![Access::Write],
         freshness: Duration::from_secs(120),
+        recorded: 256,
     }
 }
 
@@ -80,7 +81,20 @@ fn registry() -> MemoryRegistry {
 }
 
 fn hello(key: PublicKey, timestamp: Timestamp) -> Hello {
-    Hello { key, timestamp }
+    other_hello(key, timestamp, 0)
+}
+
+/// Returns the `n`-th of distinct hellos from `key` at `timestamp`; the same
+/// `n` is a replay.
+fn other_hello(key: PublicKey, timestamp: Timestamp, n: u8) -> Hello {
+    let mut hash = [n; 32];
+    hash[..8].copy_from_slice(&timestamp.as_nanosecond().to_le_bytes()[..8]);
+    hash[8..16].copy_from_slice(&key.0[..8]);
+    Hello {
+        key,
+        timestamp,
+        hash,
+    }
 }
 
 fn write(identity: IdentityId) -> Authorize {
@@ -139,7 +153,7 @@ fn a_handshake_outside_the_freshness_window_is_stale() {
 }
 
 #[test]
-fn a_handshake_not_newer_than_the_last_accepted_is_a_replay() {
+fn a_hello_answered_before_is_a_replay_whatever_the_order() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
@@ -154,13 +168,60 @@ fn a_handshake_not_newer_than_the_last_accepted_is_a_replay() {
         server.hello_at(hello(WRITER_KEY, first), now),
         Err(Refused::Replayed)
     );
+    for accepted in [
+        hello(WRITER_KEY, after_start(29)),
+        other_hello(WRITER_KEY, first, 1),
+        hello(READER_KEY, first),
+    ] {
+        assert!(server.hello_at(accepted, now).is_ok(), "{accepted:?}");
+    }
     assert_eq!(
         server.hello_at(hello(WRITER_KEY, after_start(29)), now),
         Err(Refused::Replayed)
     );
-    let next = first + SignedDuration::from_nanos(1);
-    assert_eq!(server.hello_at(hello(WRITER_KEY, next), now), Ok(WRITER));
-    assert_eq!(server.hello_at(hello(READER_KEY, first), now), Ok(READER));
+}
+
+#[test]
+fn a_full_record_refuses_hellos_as_old_as_those_it_forgot() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let config = Config {
+        recorded: 2,
+        ..ingest()
+    };
+    let mut server = Server::new(&mut reader, config, started());
+    let now = after_start(60);
+    for second in [10, 20, 30] {
+        let at = after_start(second);
+        assert_eq!(server.hello_at(hello(WRITER_KEY, at), now), Ok(WRITER));
+    }
+    assert_eq!(
+        server.hello_at(other_hello(WRITER_KEY, after_start(10), 1), now),
+        Err(Refused::Replayed)
+    );
+    assert_eq!(
+        server.hello_at(hello(WRITER_KEY, after_start(15)), now),
+        Ok(WRITER)
+    );
+    assert_eq!(
+        server.hello_at(hello(WRITER_KEY, after_start(20)), now),
+        Err(Refused::Replayed)
+    );
+}
+
+#[test]
+fn a_hello_forgotten_as_it_left_the_window_stays_refused_if_the_clock_steps_back() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = Server::new(&mut reader, ingest(), started());
+    let at = after_start(10);
+    assert_eq!(server.hello_at(hello(WRITER_KEY, at), at), Ok(WRITER));
+    let later = after_start(10 + 121);
+    assert_eq!(server.hello_at(hello(WRITER_KEY, later), later), Ok(WRITER));
+    assert_eq!(
+        server.hello_at(hello(WRITER_KEY, at), after_start(20)),
+        Err(Refused::Replayed)
+    );
 }
 
 #[test]

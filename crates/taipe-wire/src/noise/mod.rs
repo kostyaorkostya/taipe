@@ -10,6 +10,8 @@ pub use transport::{Transport, TransportError};
 
 /// Length of an X25519 key.
 pub const KEY_LEN: usize = 32;
+/// Length of a handshake hash, BLAKE2s's output.
+pub const HASH_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 /// Longest Noise message (Noise §3).
 const MAX_NOISE_MESSAGE: usize = 65535;

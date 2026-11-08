@@ -719,9 +719,16 @@ pub enum Access { Read, Search, Write }
   message, so the server checks it against its identities before replying.
   Connections from unknown keys get no reply (see Unobservability).
 - The first message's payload can be replayed (Noise §7.7, property 2), so
-  it carries only a timestamp. The server accepts it only if it falls within
-  a freshness window and is newer than the last one accepted for that
-  identity, so a recorded handshake gets no reply. WireGuard does the same.
+  it carries only a timestamp. The server answers a hello at most once: it
+  accepts one whose timestamp falls within a freshness window and which it
+  has not accepted before, so a recorded handshake gets no reply. Order does
+  not matter, so processes sharing a credential, and hosts whose clocks
+  differ by less than the window, may connect in any order. WireGuard keeps
+  the newest timestamp per peer instead, which fits one sender per key;
+  this records the hellos within the window, as TLS 1.3 records its
+  ClientHellos (RFC 8446 §8.2). Without it a replay would also fence the
+  live collector, and established connections, which leave the handshake
+  caps, could fill the server's.
 - Not addressed, as in WireGuard and obfs4: an attacker on the path who
   drops a client's hello and sends it from a connection of its own within
   the freshness window gets message 2 in reply, which tells it a taipe
@@ -747,7 +754,8 @@ pub enum Access { Read, Search, Write }
 - The prologue is `taipe/<service>/<major>`, such as `taipe/ingest/1`, so
   mismatched peers fail the handshake (Noise §6). Naming the service keeps a
   handshake recorded on one listener from being answered by the other: each
-  front's ACL server keeps its own timestamps, and both listeners hold the
+  front's ACL server keeps its own record of the hellos it accepted, and
+  both listeners hold the
   same static key, but under another prologue message 1's encrypted static
   key fails its AEAD. A client must not fall back to an older major version
   after a silent server, or an attacker who drops its packets could force
@@ -826,8 +834,8 @@ prior art.
   function here, as SipHash is in obfs4; a hash that is not one, such as
   xxHash, would let an observer predict the masks.
 - The server never reacts to a bad hello at a protocol boundary. A hello
-  that does not decode, fails its AEAD, names an unknown key or carries a
-  stale or replayed timestamp is read and discarded, and the connection is
+  that does not decode, fails its AEAD, names an unknown key, or is stale
+  or replayed is read and discarded, and the connection is
   closed when the client gives up or at a deadline counted from accept.
   The deadline is the same whether the server is still waiting for a hello
   or already discarding one, and is drawn once per server, as obfs4 does,
@@ -1231,20 +1239,31 @@ ingest server's redaction rules did not recognise when it arrived.
   accesses its front's requests take, `write` for ingest and `read` and
   `search` for query, and denies any other, so the two listeners never
   share an identity: a handshake is refused for an identity that holds
-  none of them. Nor do they share the per-identity handshake timestamps
-  that guard against replay.
-- A handshake is accepted when its key names a live identity and its
+  none of them. Nor do they share the hellos each accepted: message 1 sent
+  to one fails its AEAD under the other's prologue.
+- A handshake is accepted when its key names a live identity, its
   timestamp is within a freshness window of the server's clock, two minutes
-  by default, and newer than the last one accepted for that identity.
-  Timestamps have nanosecond resolution, so reconnects in quick succession
-  are not taken for replays.
-- The handshake timestamps live in the ACL server's memory only, since a
-  write per handshake would make them the control database's busiest
-  table. After a restart it accepts only timestamps newer than its start,
-  so a handshake recorded before the restart still gets no reply. The cost
+  by default, and its handshake hash after message 1 is not among the
+  hellos accepted. The hash covers only what message 1 binds: anyone who
+  holds the server's public key can encode the same hello's representative
+  and masked length differently, but not change its hash.
+- For each identity it keeps the timestamp and hash of each hello accepted
+  within the window, at most 256, and a horizon at or below which it
+  accepts nothing. A hello that leaves the window, or the oldest when the
+  record is full, is dropped and raises the horizon to its timestamp, so
+  every hello accepted before is either kept or at or below the horizon,
+  whatever the server's clock does. A full record refuses older hellos and
+  never answers a repeat: an identity that sends more than 256 hellos
+  within the window narrows only its own tolerance for reordering.
+- The record lives in the ACL server's memory only, since a write per
+  handshake would make it the control database's busiest table. After a
+  restart the horizon is its start, so a handshake recorded before the
+  restart gets no reply, unless its client's clock ran ahead of the
+  server's by more than the time from recording to restart; that hello is
+  answered at most once. Refusing every hello for a window after the
+  start, as RFC 8446 §8.2 advises, would silence every client. The cost
   falls on clients whose clocks run behind the server's: one behind by a
-  second is refused for a second after every restart, until its clock
-  passes the restart.
+  second is refused for a second after every restart.
 - A registry that cannot be read fails the request as unavailable rather
   than answering from the registry last read, which may predate a
   revocation.

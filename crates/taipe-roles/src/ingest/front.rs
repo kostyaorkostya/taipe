@@ -475,12 +475,18 @@ impl Front {
                 return Ok(None);
             }
             handshake.push(&chunk);
-            let Hello::Arrived { key, timestamp } = handshake.hello() else {
+            let Hello::Arrived {
+                key,
+                timestamp,
+                hash,
+            } = handshake.hello()
+            else {
                 continue;
             };
             let hello = acl::Hello {
                 key: PublicKey(key),
                 timestamp,
+                hash,
             };
             match self.acl.call(hello).await {
                 Ok(Ok(identity)) => {
