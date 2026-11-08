@@ -768,6 +768,10 @@ prior art.
 
 ### Identities
 
+- A public key of small order is refused, whether issued or granted: every
+  X25519 exchange with one yields zero, so anyone who knows the server's
+  public key could complete a handshake as its identity. The handshake also
+  fails any exchange that yields zero, as WireGuard's does.
 - The server stores public keys only. Revoking marks an identity revoked or
   takes a capability away from it; its row is kept, so the identity that
   wrote an entry can always be named.

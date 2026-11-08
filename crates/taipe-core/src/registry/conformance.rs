@@ -31,6 +31,7 @@ macro_rules! registry_conformance {
             added_identity_is_found_by_id_name_and_key,
             identity_ids_are_never_reused,
             identity_keys_are_never_reused,
+            small_order_keys_are_refused,
             live_identity_names_are_unique,
             revoked_identity_frees_its_name,
             identity_needs_a_capability,
@@ -366,6 +367,40 @@ pub fn identity_keys_are_never_reused(registries: &mut dyn Registries) {
     assert_eq!(refused(registries, again.clone()), Refusal::KeyTaken);
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
     assert_eq!(refused(registries, again), Refusal::KeyTaken);
+}
+
+pub fn small_order_keys_are_refused(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "topic"));
+    let p_minus_one = {
+        let mut bytes = [0xff; 32];
+        bytes[0] = 0xec;
+        bytes[31] = 0x7f;
+        bytes
+    };
+    let offset = |by: u8| {
+        let mut bytes = p_minus_one;
+        bytes[0] += by;
+        bytes
+    };
+    let mut one = [0; 32];
+    one[0] = 1;
+    for canonical in [[0; 32], one, p_minus_one, offset(1), offset(2)] {
+        let mut high_bit = canonical;
+        high_bit[31] |= 0x80;
+        for bytes in [canonical, high_bit] {
+            let key = PublicKey(bytes);
+            assert!(key.has_small_order(), "{bytes:02x?}");
+            let change = Change::AddIdentity {
+                id: identity_id(1),
+                name: "writer".into(),
+                key,
+                capabilities: Capabilities::WRITE,
+                topic: Some(topic_id(1)),
+            };
+            assert_eq!(refused(registries, change), Refusal::SmallOrderKey);
+        }
+    }
+    assert!(!key(1).has_small_order());
 }
 
 pub fn live_identity_names_are_unique(registries: &mut dyn Registries) {

@@ -44,6 +44,19 @@ pub trait RegistryRead {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PublicKey(pub [u8; 32]);
 
+impl PublicKey {
+    /// Returns whether the key is a point of small order. Every X25519
+    /// exchange with one yields zero, so anyone could complete a handshake as
+    /// the identity it names.
+    #[must_use]
+    pub fn has_small_order(&self) -> bool {
+        curve25519_dalek::MontgomeryPoint(self.0)
+            .mul_clamped([1; 32])
+            .to_bytes()
+            == [0; 32]
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Topic {
@@ -205,6 +218,8 @@ pub enum Refusal {
     IdentityNameTaken,
     #[error("an identity with this key exists or existed")]
     KeyTaken,
+    #[error("the key has small order, so anyone could pass for its identity")]
+    SmallOrderKey,
     #[error("no such identity")]
     UnknownIdentity,
     #[error("the identity is revoked")]
@@ -354,6 +369,9 @@ impl Registry {
                 }
                 if self.keys.contains_key(key) {
                     return Err(Refusal::KeyTaken);
+                }
+                if key.has_small_order() {
+                    return Err(Refusal::SmallOrderKey);
                 }
                 if self.live_identity(name).is_some() {
                     return Err(Refusal::IdentityNameTaken);

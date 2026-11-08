@@ -194,6 +194,24 @@ mod tests {
     }
 
     #[test]
+    fn an_exchange_with_a_small_order_key_fails() {
+        let resolver = HiddenResolver::new(RepresentativeSlot::default());
+        let mut dh = snow::resolvers::CryptoResolver::resolve_dh(
+            &resolver,
+            &snow::params::DHChoice::Curve25519,
+        )
+        .unwrap();
+        dh.set(&[7; 32]);
+        let mut one = [0; 32];
+        one[0] = 1;
+        for key in [[0; 32], one] {
+            assert!(matches!(dh.dh(&key, &mut [0; 32]), Err(snow::Error::Dh)));
+        }
+        let peer = MontgomeryPoint::mul_base_clamped([9; 32]).to_bytes();
+        dh.dh(&peer, &mut [0; 32]).unwrap();
+    }
+
+    #[test]
     fn a_failing_random_source_fails_generation() {
         let resolver = HiddenResolver::new(RepresentativeSlot::default());
         let mut dh = snow::resolvers::CryptoResolver::resolve_dh(

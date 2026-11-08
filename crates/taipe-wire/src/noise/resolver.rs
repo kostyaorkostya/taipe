@@ -133,6 +133,9 @@ impl Dh for HiddenDh {
             .and_then(|key| <[u8; KEY_LEN]>::try_from(key).ok())
             .ok_or(Error::Dh)?;
         let shared = MontgomeryPoint(pubkey).mul_clamped(self.privkey).to_bytes();
+        if shared == [0; KEY_LEN] {
+            return Err(Error::Dh);
+        }
         out.get_mut(..KEY_LEN)
             .ok_or(Error::Dh)?
             .copy_from_slice(&shared);

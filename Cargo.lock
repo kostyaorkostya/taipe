@@ -1952,6 +1952,7 @@ dependencies = [
  "blake3",
  "bumpalo",
  "bytes",
+ "curve25519-dalek 5.0.0",
  "postcard",
  "proptest",
  "serde",
