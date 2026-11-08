@@ -40,12 +40,16 @@ pub trait Search {
 }
 
 /// Most terms and excluded terms a query can hold, together.
-pub const MAX_TERMS: usize = 32;
-/// Most items in each of a query's lists of sessions, tools, entries and
-/// texts.
-pub const MAX_LISTED: usize = 1024;
+pub const MAX_TERMS: usize = 16;
+/// Longest term or excluded term, in bytes.
+pub const MAX_TERM_BYTES: usize = 256;
+/// Most items in each of a query's lists of sessions, excluded sessions and
+/// tools, each at most [`MAX_ID_BYTES`](crate::index::MAX_ID_BYTES) long.
+pub const MAX_LISTED: usize = 32;
+/// Most items in each of a query's lists of excluded entries and texts.
+pub const MAX_EXCLUDED: usize = 256;
 /// Largest [`Query::limit`].
-pub const MAX_LIMIT: u16 = 50;
+pub const MAX_LIMIT: u16 = 40;
 /// Most matches [`Order::Relevance`] ranks: the newest by [`DocId`].
 pub const RELEVANCE_CAP: usize = 2_000;
 /// Longest [`Snippet::text`], in bytes.
@@ -135,8 +139,9 @@ pub struct Page {
     pub at: Lsn,
     /// Where the next page starts, if there are more hits.
     pub next: Option<Cursor>,
-    /// The [`Query::exclude_entries`] that the index does not hold as named.
-    pub ignored: Vec<EntryRef>,
+    /// Positions in [`Query::exclude_entries`] of the entries that the index
+    /// does not hold as named at [`Page::at`].
+    pub ignored: Vec<usize>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -146,10 +151,16 @@ pub struct Hit {
     pub entry: EntryRef,
     /// Digest of the doc's text.
     pub text: Digest,
+    /// Length in bytes of the doc's text.
+    pub len: u64,
+    /// Whether the text comes from a stub and lacks the line's middle.
+    pub truncated: bool,
     pub ts: Option<Timestamp>,
     pub session: Option<SessionId>,
+    pub agent: Option<String>,
     pub kind: Kind,
     pub tool: Option<String>,
+    pub call: Option<String>,
     /// Under [`Order::Relevance`] with terms only.
     pub score: Option<f32>,
     pub snippet: Snippet,
@@ -216,6 +227,12 @@ pub enum SearchError {
     NulInTerm(#[from] NulInTerm),
     #[error("{list} holds {len} items, more than {max}")]
     TooMany {
+        list: &'static str,
+        len: usize,
+        max: usize,
+    },
+    #[error("an item of {list} is {len} bytes long, more than {max}")]
+    TooLong {
         list: &'static str,
         len: usize,
         max: usize,

@@ -159,7 +159,9 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 mod tests {
 
     use super::*;
-    use crate::index::{Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MemoryIndex, Parser, Skips};
+    use crate::index::{
+        Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MAX_ID_BYTES, MemoryIndex, Parser, Skips,
+    };
     use crate::log::conformance::{push, stream};
     use crate::log::{Entry, Harness, MemoryLog, TopicId};
 
@@ -377,6 +379,19 @@ mod tests {
                 "batch of {batch}"
             );
         }
+    }
+
+    #[test]
+    fn ids_are_cut_at_a_character_boundary() {
+        let long = format!("{}é{}", "a".repeat(MAX_ID_BYTES - 1), "b".repeat(10));
+        let line = format!("k1 call {long} {long} text");
+        let index = built(&indexer(1, 1), &log_of(&[&line]));
+        let [doc] = &docs(&index)[..] else {
+            panic!("one doc");
+        };
+        let cut = "a".repeat(MAX_ID_BYTES - 1);
+        assert_eq!(doc.call.as_deref(), Some(cut.as_str()));
+        assert_eq!(doc.tool.as_deref(), Some(cut.as_str()));
     }
 
     #[test]

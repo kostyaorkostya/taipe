@@ -17,6 +17,10 @@ pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};
 
+/// Longest session, agent, tool or call id a doc holds, in bytes; longer
+/// ones are cut at a character boundary.
+pub const MAX_ID_BYTES: usize = 128;
+
 pub trait IndexRead {
     /// Returns `None` until the first [`IndexWrite::reset`].
     fn header(&self) -> Result<Option<Header>, StorageError>;
@@ -164,6 +168,17 @@ pub enum Kind {
     ToolOutput,
     Thinking,
     Other,
+}
+
+impl Kind {
+    pub const ALL: [Self; 6] = [
+        Self::Prompt,
+        Self::Response,
+        Self::ToolCall,
+        Self::ToolOutput,
+        Self::Thinking,
+        Self::Other,
+    ];
 }
 
 /// What makes two docs copies of each other, together with their `n`.
@@ -324,10 +339,25 @@ impl Parsers {
     }
 
     /// Appends the docs of `entry` to `out`, as its harness's parser makes
-    /// them; none for a harness without one.
+    /// them with their ids cut to [`MAX_ID_BYTES`]; none for a harness
+    /// without one.
     pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
+            let start = out.len();
             parser.parse(entry, arena, out);
+            for doc in &mut out[start..] {
+                for id in [
+                    &mut doc.session,
+                    &mut doc.agent,
+                    &mut doc.tool,
+                    &mut doc.call,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
+                }
+            }
         }
     }
 }

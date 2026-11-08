@@ -502,17 +502,21 @@ pub struct Page {
     pub hits: Vec<Hit>,
     pub at: Lsn,
     pub next: Option<Cursor>,
-    pub ignored: Vec<EntryRef>, // exclude_entries the index does not hold
+    pub ignored: Vec<usize>,    // positions in exclude_entries the index does not hold
 }
 
 pub struct Hit {
     pub doc: DocId,
     pub entry: EntryRef,
     pub text: Digest,           // of the doc's text
+    pub len: u64,               // of the doc's text, in bytes
+    pub truncated: bool,
     pub ts: Option<Timestamp>,
     pub session: Option<SessionId>,
+    pub agent: Option<String>,
     pub kind: Kind,
     pub tool: Option<String>,
+    pub call: Option<String>,
     pub score: Option<f32>,     // Relevance only
     pub snippet: Snippet,
 }
@@ -551,11 +555,15 @@ pub struct TimeKey { pub ts: Timestamp, pub doc: DocId } // no ts: i64::MIN
   not want back what it already rejected: entries it names by LSN and topic
   chain, docs whose text has a digest it names, and whole sessions. The
   agent keeps that list itself, and the server stays stateless; an entry
-  reference the index does not hold, with that topic chain at that LSN, is
-  ignored and reported in `ignored`. The lists are capped (32 terms and
-  excluded terms together, 1024 items in each other list, `limit` up to
-  50, so a page fits an agent's context and paging gives the rest), and
-  they apply before `limit` and before the relevance cap.
+  reference the index does not hold at the page's position, with that topic
+  chain at that LSN, is ignored and reported in `ignored` by its place in
+  the list. The lists are capped so that the largest query and the largest
+  page each fit one wire message, and so that a page fits an agent's
+  context and paging gives the rest: 16 terms and excluded terms together,
+  each up to 256 bytes; 32 sessions, 32 excluded sessions and 32 tools,
+  each up to 128 bytes; one of each kind; 256 excluded entries and 256
+  excluded texts; `limit` up to 40. They apply before `limit` and before
+  the relevance cap.
 - `Relevance` ranks by BM25, computed in Rust over the checked matches:
   checking gives each match's term frequencies (non-overlapping occurrences
   in the folded text) and length (in characters), and the number of
@@ -1500,7 +1508,9 @@ which Supervision handles.
 - The parser's own walk over nested values stops at depth 64 and keeps a
   deeper value as one string of compact JSON. Local transcripts nest at
   most 14 deep. A line yields at most 256 docs; the rest of its strings join
-  the last.
+  the last. A doc's session, agent, tool and call are cut to 128 bytes, for
+  every harness alike, so that a hit stays small whatever a record claims;
+  real ones are UUIDs and tool names of a few dozen bytes.
 - NUL bytes are stripped from derived text. Text is cut only at character
   boundaries. Duplicate keys and other points where JSON parsers disagree
   make a record unparsable here even if the agent read it, which only

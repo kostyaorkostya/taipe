@@ -153,10 +153,14 @@ fn pages_survive_a_round_trip() {
             doc: DocId { lsn: Lsn(3), n: 0 },
             entry,
             text: Digest::of(b"text"),
+            len: 4,
+            truncated: true,
             ts: Some(Timestamp(-5)),
             session: Some(SessionId::from("s-1")),
+            agent: Some("a-1".to_owned()),
             kind: Kind::ToolCall,
             tool: Some("mcp__server__tool".to_owned()),
+            call: Some("toolu_01".to_owned()),
             score: Some(0.75),
             snippet: Snippet {
                 text: "a connection refused".to_owned(),
@@ -166,7 +170,7 @@ fn pages_survive_a_round_trip() {
         }],
         at: Lsn(12),
         next: Some(cursor(After::Rank(1))),
-        ignored: vec![entry],
+        ignored: vec![2],
     };
     assert_eq!(round_trip(&page), page);
 }

@@ -7,10 +7,12 @@ use super::matcher::Matcher;
 use super::rank::{Candidate, rank};
 use super::snippet::snippet;
 use super::{
-    After, Cursor, EntryRef, Hit, Interrupt, MAX_LIMIT, MAX_LISTED, MAX_TERMS, Order, Page, Query,
-    RELEVANCE_CAP, SearchError, TimeKey,
+    After, Cursor, EntryRef, Hit, Interrupt, MAX_EXCLUDED, MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES,
+    MAX_TERMS, Order, Page, Query, RELEVANCE_CAP, SearchError, TimeKey,
 };
-use crate::index::{Checkpoint, Doc, DocId, IndexRead, Kind, NulInTerm, Timestamp};
+use crate::index::{
+    Checkpoint, Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, NulInTerm, SessionId, Timestamp,
+};
 use crate::log::{Digest, Lsn};
 
 /// A query checked against the index it searches: where it reads the index,
@@ -33,7 +35,7 @@ pub struct Plan<'q> {
     at: Checkpoint,
     after: Option<After>,
     excluded: HashSet<Lsn>,
-    ignored: Vec<EntryRef>,
+    ignored: Vec<usize>,
 }
 
 /// What a search decides a doc by, borrowed from wherever it is stored.
@@ -108,7 +110,7 @@ impl<'q> Plan<'q> {
         };
         let mut excluded = HashSet::new();
         let mut ignored = Vec::new();
-        for entry in &query.exclude_entries {
+        for (position, entry) in query.exclude_entries.iter().enumerate() {
             let held = entry.lsn > Lsn(0)
                 && entry.lsn <= at.lsn
                 && index.checkpoint_at_or_before(entry.lsn)?
@@ -119,7 +121,7 @@ impl<'q> Plan<'q> {
             if held {
                 excluded.insert(entry.lsn);
             } else {
-                ignored.push(*entry);
+                ignored.push(position);
             }
         }
         let filter = &query.filter;
@@ -240,11 +242,15 @@ impl<'q> Plan<'q> {
                         topic_chain,
                     },
                     text: Digest::of(doc.text.as_bytes()),
+                    len: doc.text.len() as u64,
+                    truncated: doc.truncated,
                     snippet: snippet(&doc.text, &self.matcher),
                     ts: doc.ts,
                     session: doc.session,
+                    agent: doc.agent,
                     kind: doc.kind,
                     tool: doc.tool,
+                    call: doc.call,
                     score,
                 })
             })
@@ -307,14 +313,36 @@ fn check_limits(query: &Query) -> Result<(), SearchError> {
             filter.exclude_sessions.len(),
             MAX_LISTED,
         ),
+        ("kinds", filter.kinds.len(), Kind::ALL.len()),
         ("tools", filter.tools.len(), MAX_LISTED),
-        ("excluded entries", query.exclude_entries.len(), MAX_LISTED),
-        ("excluded texts", query.exclude_texts.len(), MAX_LISTED),
+        (
+            "excluded entries",
+            query.exclude_entries.len(),
+            MAX_EXCLUDED,
+        ),
+        ("excluded texts", query.exclude_texts.len(), MAX_EXCLUDED),
     ] {
         if len > max {
             return Err(SearchError::TooMany { list, len, max });
         }
     }
+    let session = |session: &SessionId| session.0.len();
+    check_lengths(
+        "terms",
+        query.terms.iter().chain(&query.exclude).map(String::len),
+        MAX_TERM_BYTES,
+    )?;
+    check_lengths(
+        "sessions",
+        filter.sessions.iter().map(session),
+        MAX_ID_BYTES,
+    )?;
+    check_lengths(
+        "excluded sessions",
+        filter.exclude_sessions.iter().map(session),
+        MAX_ID_BYTES,
+    )?;
+    check_lengths("tools", filter.tools.iter().map(String::len), MAX_ID_BYTES)?;
     for term in query.terms.iter().chain(&query.exclude) {
         if term.is_empty() {
             return Err(SearchError::EmptyTerm);
@@ -327,6 +355,17 @@ fn check_limits(query: &Query) -> Result<(), SearchError> {
         return Err(SearchError::ShortTerms);
     }
     Ok(())
+}
+
+fn check_lengths(
+    list: &'static str,
+    mut lens: impl Iterator<Item = usize>,
+    max: usize,
+) -> Result<(), SearchError> {
+    match lens.find(|&len| len > max) {
+        Some(len) => Err(SearchError::TooLong { list, len, max }),
+        None => Ok(()),
+    }
 }
 
 /// Builds a [`Order::Relevance`] page from the matches, fed newest

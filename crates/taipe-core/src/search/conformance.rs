@@ -14,7 +14,7 @@ use super::{
     After, Collapse, Cursor, EntryRef, Filter, Interrupt, Order, Page, Query, Search, SearchError,
 };
 use crate::index::conformance::{HEADER, apply, checkpoint, doc};
-use crate::index::{Doc, IndexWrite, Kind, SessionId, Timestamp};
+use crate::index::{Doc, IndexWrite, Kind, MAX_ID_BYTES, SessionId, Timestamp};
 use crate::log::{Digest, Lsn};
 
 /// An index that searches itself.
@@ -206,10 +206,40 @@ pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
     ));
     assert!(matches!(
         refused(&Query {
-            exclude_texts: vec![Digest::of(b""); super::MAX_LISTED + 1],
+            exclude_texts: vec![Digest::of(b""); super::MAX_EXCLUDED + 1],
             ..Query::default()
         }),
-        SearchError::TooMany { .. }
+        SearchError::TooMany {
+            list: "excluded texts",
+            ..
+        }
+    ));
+    assert!(matches!(
+        refused(&Query {
+            filter: Filter {
+                tools: vec!["Bash".to_owned(); super::MAX_LISTED + 1],
+                ..Filter::default()
+            },
+            ..Query::default()
+        }),
+        SearchError::TooMany { list: "tools", .. }
+    ));
+    assert!(matches!(
+        refused(&query(&[&"t".repeat(super::MAX_TERM_BYTES + 1)])),
+        SearchError::TooLong { list: "terms", .. }
+    ));
+    assert!(matches!(
+        refused(&Query {
+            filter: Filter {
+                sessions: vec![SessionId("s".repeat(MAX_ID_BYTES + 1))],
+                ..Filter::default()
+            },
+            ..Query::default()
+        }),
+        SearchError::TooLong {
+            list: "sessions",
+            ..
+        }
     ));
 }
 
@@ -367,7 +397,7 @@ pub fn excluded_entries_are_left_out_or_reported(index: &mut dyn Searchable) {
     let mut shown = lsns(&page);
     shown.sort_unstable();
     assert_eq!(shown, [1, 3]);
-    assert_eq!(page.ignored, [stale, past]);
+    assert_eq!(page.ignored, [1, 2]);
 }
 
 fn timeline() -> Vec<Doc> {
