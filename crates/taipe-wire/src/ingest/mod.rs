@@ -104,11 +104,13 @@ pub enum Violation {
 pub enum ShapeError {
     #[error("a line header has no kind")]
     NoKind,
+    #[error("a whole line is empty, though every line ends in a newline")]
+    EmptyLine,
     #[error("a whole line of {len} bytes is longer than the ceiling")]
     LineTooLong { len: u64 },
     #[error("a stub keeps {kept} bytes of a line of {len}, past the ceiling or not fewer")]
     StubTooLarge { kept: u64, len: u64 },
-    #[error("the append's lines total more bytes than the ceiling")]
+    #[error("the append's lines, and what each costs to hold, total more than the ceiling")]
     AppendTooLarge,
 }
 
@@ -125,6 +127,12 @@ enum Shape {
 }
 
 impl Shape {
+    /// Bytes each line counts against the ceiling beyond its own: about what
+    /// the server holds for it while the append is received, so that the
+    /// ceiling bounds a request's memory, however many lines it declares. A
+    /// constant of the protocol, the same on every platform.
+    const LINE_COST: u64 = 256;
+
     fn of(line: &Line) -> Self {
         match line {
             Line::Whole(bytes) => Self::Whole(bytes.len() as u64),
@@ -187,6 +195,7 @@ impl Shape {
         let mut total: u64 = 0;
         for &shape in shapes {
             match shape {
+                Self::Whole(0) => return Err(ShapeError::EmptyLine),
                 Self::Whole(len) if len > ceiling => return Err(ShapeError::LineTooLong { len }),
                 Self::Stub { len, .. } if shape.kept() > ceiling || shape.kept() >= len => {
                     return Err(ShapeError::StubTooLarge {
@@ -198,7 +207,8 @@ impl Shape {
             }
             total = total.saturating_add(shape.kept());
         }
-        if total > ceiling {
+        let lines = u64::try_from(shapes.len()).unwrap_or(u64::MAX);
+        if total.saturating_add(lines.saturating_mul(Self::LINE_COST)) > ceiling {
             return Err(ShapeError::AppendTooLarge);
         }
         Ok(total)

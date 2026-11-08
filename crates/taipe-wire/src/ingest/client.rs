@@ -193,11 +193,19 @@ impl IngestClient {
         if self.ended {
             return Ok(None);
         }
-        let Some(message) = self.reader.next_message::<IngestServerMessage>()? else {
-            return Ok(None);
-        };
-        let event = self.receive(message).inspect_err(|_| self.ended = true)?;
-        Ok(Some(event))
+        let event = self
+            .reader
+            .next_message::<IngestServerMessage>()
+            .map_err(Error::from)
+            .and_then(|message| {
+                message
+                    .map(|message| self.receive(message).map_err(Error::from))
+                    .transpose()
+            });
+        if event.is_err() {
+            self.ended = true;
+        }
+        event
     }
 
     /// Reads the end of the server's stream.

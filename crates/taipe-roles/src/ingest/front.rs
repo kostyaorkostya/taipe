@@ -20,9 +20,8 @@ use taipe_ipc::Client;
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Failure, HeadReply, IngestServer, Reason, Request,
 };
-use taipe_wire::noise::{Hello, KEY_LEN, ServerHandshake, Transport};
+use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
 use tracing::{debug, warn};
-use zeroize::Zeroizing;
 
 use super::{Append, AppendError, Head, Ingest, LogError};
 use crate::acl::{self, Acl, AclError, Authorize};
@@ -65,13 +64,6 @@ impl Config {
 pub enum ConfigError {
     #[error("ingest.line_ceiling and ingest.max_in_flight must be longer than zero")]
     Zero,
-}
-
-/// The server's static key pair, which every listener's handshake answers
-/// with.
-pub struct ServerKey {
-    pub private: Zeroizing<[u8; KEY_LEN]>,
-    pub public: [u8; KEY_LEN],
 }
 
 /// Serves collectors' connections, passing their requests to the ingest
@@ -187,8 +179,7 @@ impl Front {
         &self,
         reader: &mut impl AsyncRead,
     ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-        let mut handshake =
-            ServerHandshake::new(Self::SERVICE, &self.key.private, &self.key.public);
+        let mut handshake = ServerHandshake::new(Self::SERVICE, &self.key);
         let mut chunk = Vec::with_capacity(READ_CHUNK);
         loop {
             chunk.clear();

@@ -19,10 +19,10 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Config, Front, ServerKey};
+use taipe_roles::ingest::front::{Config, Front};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
-use taipe_wire::noise::{ClientHandshake, Transport};
+use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -147,10 +147,7 @@ async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let key = ServerKey {
-        private: Zeroizing::new([SERVER; 32]),
-        public: public(SERVER),
-    };
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
     let front = Front::new(CONFIG, key, acl, client).unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }

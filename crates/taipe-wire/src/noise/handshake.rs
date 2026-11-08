@@ -214,6 +214,9 @@ impl ClientHandshake {
     /// decrypt, or the transport was returned already; the connection is then
     /// of no further use.
     pub fn finish(&mut self) -> Result<Option<Transport>, HandshakeError> {
+        if self.noise.is_none() {
+            return Err(HandshakeError::Finished);
+        }
         let Some(wire_len) = self
             .framing
             .wire_len(
@@ -238,6 +241,28 @@ impl ClientHandshake {
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
         Ok(Some(transport))
+    }
+}
+
+/// The server's static key pair. The public key is derived from the private
+/// one, so that the two cannot disagree: a server holding a public key of
+/// another pair would discard every hello, since each is masked and
+/// encrypted to the key its clients pin.
+pub struct ServerKey {
+    private: Zeroizing<[u8; KEY_LEN]>,
+    public: [u8; KEY_LEN],
+}
+
+impl ServerKey {
+    #[must_use]
+    pub fn new(private: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(*private).to_bytes();
+        Self { private, public }
+    }
+
+    #[must_use]
+    pub fn public(&self) -> &[u8; KEY_LEN] {
+        &self.public
     }
 }
 
@@ -281,14 +306,14 @@ pub struct ServerHandshake {
 }
 
 impl ServerHandshake {
-    /// Waits for a hello to the server of `service` with the static key pair
-    /// `private`, `public`.
+    /// Waits for a hello to the server of `service` whose static key is
+    /// `key`.
     #[must_use]
-    pub fn new(service: &str, private: &[u8; KEY_LEN], public: &[u8; KEY_LEN]) -> Self {
+    pub fn new(service: &str, key: &ServerKey) -> Self {
         Self {
             protocol: Protocol::new(service),
-            private: Zeroizing::new(*private),
-            framing: HelloFraming { server: *public },
+            private: key.private.clone(),
+            framing: HelloFraming { server: key.public },
             inbound: Vec::new(),
             state: State::Reading,
         }

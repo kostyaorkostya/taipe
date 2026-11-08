@@ -714,6 +714,10 @@ pub enum Access { Read, Search, Write }
   it carries only a timestamp. The server accepts it only if it falls within
   a freshness window and is newer than the last one accepted for that
   identity, so a recorded handshake gets no reply. WireGuard does the same.
+- Not addressed, as in WireGuard and obfs4: an attacker on the path who
+  drops a client's hello and sends it from a connection of its own within
+  the freshness window gets message 2 in reply, which tells it a taipe
+  server listens there, though it cannot complete the handshake.
 - Session keys come from fresh ephemeral keys. Clients cannot read each
   other's traffic, and recorded traffic stays private if a static key leaks
   later. Each end ratchets its sending and receiving keys after every frame
@@ -728,8 +732,10 @@ pub enum Access { Read, Search, Write }
   key without forward secrecy (Noise §7.8, property 4). A later leak of the
   server key would reveal which identities connected, not what they sent.
 - Accepted cost: snow does not wipe its chaining key or cipher keys when
-  dropped, nor libcrux the ephemeral ML-KEM private key. The X25519 private
-  keys are wiped.
+  dropped, nor libcrux the ephemeral ML-KEM private key, nor BLAKE3 the
+  state of a frame mask stream; curve25519-dalek takes private keys by
+  value, so copies of them stay on the stack. The X25519 private keys taipe
+  holds are wiped.
 - The prologue is `taipe/<service>/<major>`, such as `taipe/ingest/1`, so
   mismatched peers fail the handshake (Noise §6). Naming the service keeps a
   handshake recorded on one listener from being answered by the other: each
@@ -781,10 +787,17 @@ prior art.
 - A hello whose length could not be a hello's, outside the shortest and
   longest one the client sends, is discarded from its header, so a probe
   makes the server hold at most a hello's worth of bytes. The server
-  builds its handshake state only once a whole hello has arrived.
+  builds its handshake state only once a whole hello has arrived. Bytes
+  after a whole hello are discarded with it, since a client sends nothing
+  before message 2. The client checks message 2's length the same way.
+- The server's public key is derived from its private key, never
+  configured beside it: a server holding a public key of another pair would
+  discard every hello, each being masked and encrypted to the key the
+  clients pin.
 - A transport frame is its length as a big-endian `u16`, XORed with the
   next two bytes of its direction's mask stream, then a Noise transport
-  message of at most 65535 bytes. A direction's mask stream is the
+  message of at most 65535 bytes, so a frame carries at most 65454 bytes
+  of data. A direction's mask stream is the
   extendable output of BLAKE3 in key derivation mode, with the context
   `taipe frame length v1 <direction>`, over message 2's seed and the
   handshake hash, `<direction>` being `client` or `server`. The handshake
@@ -1014,11 +1027,16 @@ ingest server's redaction rules did not recognise when it arrived.
 - `after` is in the request, ahead of the bytes it covers, so the collector
   reads an append through before sending it: a whole line is at most the
   ceiling, and a stub's prefix and suffix together too.
-- The front checks an append's shape from its header: no whole line longer
-  than the ceiling, every stub keeping fewer bytes than its line and at most
-  the ceiling, and at most the ceiling in all. A connection therefore buffers
-  at most the ceiling per request in flight, and the log's `InvalidStub` is
-  never reached from the wire.
+- The front checks an append's shape from its header: no whole line empty,
+  as every line ends in a newline, or longer than the ceiling, every stub
+  keeping fewer bytes than its line and at most the ceiling, and at most the
+  ceiling in all, each line counting 256 bytes beyond its own. Those 256
+  are about what the server holds for a line while the append is received,
+  so that an append of thousands of tiny lines, which a 64 KiB header can
+  declare, costs what the ceiling allows rather than many times it. They are
+  a constant of the protocol, the same on every platform, so collector and
+  server agree. A connection therefore holds at most the ceiling per request
+  in flight, and the log's `InvalidStub` is never reached from the wire.
 - Request ids increase within a connection. A `HeadResponse` holds the
   stream's head, unset if the stream does not exist; an `AppendResponse`
   the append's outcome, a head with `Committed`, `Duplicate` or

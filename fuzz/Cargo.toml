@@ -20,6 +20,7 @@ taipe-parsers = { path = "../crates/taipe-parsers" }
 taipe-proto = { path = "../crates/taipe-proto" }
 taipe-roles = { path = "../crates/taipe-roles" }
 taipe-wire = { path = "../crates/taipe-wire" }
+zeroize = "1.9.1"
 
 [[bin]]
 name = "parse_claude_code"

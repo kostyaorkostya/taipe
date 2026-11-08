@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
-use taipe_wire::noise::{ClientHandshake, Hello, KEY_LEN, ServerHandshake};
+use taipe_wire::noise::{ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey};
+use zeroize::Zeroizing;
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -32,7 +33,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let piece = usize::from(control >> 1) + 1;
-    let mut server = ServerHandshake::new("ingest", &SERVER.private, &SERVER.public);
+    let mut server =
+        ServerHandshake::new("ingest", &ServerKey::new(Zeroizing::new(SERVER.private)));
     if control & 1 == 0 {
         for chunk in rest.chunks(piece) {
             server.push(chunk);

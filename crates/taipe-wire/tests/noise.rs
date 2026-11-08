@@ -2,8 +2,9 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
 use taipe_wire::noise::{
-    ClientHandshake, Hello, KEY_LEN, ServerHandshake, Transport, TransportError,
+    ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey, Transport, TransportError,
 };
+use zeroize::Zeroizing;
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
@@ -37,7 +38,8 @@ fn hello_to(
 ) -> (ClientHandshake, ServerHandshake) {
     let (client, hello) =
         ClientHandshake::start(client_service, &client.private, pinned, now()).unwrap();
-    let mut server = ServerHandshake::new("ingest", &server.private, &server.public);
+    let mut server =
+        ServerHandshake::new("ingest", &ServerKey::new(Zeroizing::new(server.private)));
     server.push(&hello);
     (client, server)
 }
@@ -262,10 +264,16 @@ fn a_hello_longer_than_any_is_discarded_from_its_header() {
                 .len()
         })
         .fold((0, 0), |(_, longest), len| (0, longest.max(len)));
-    let mut server = ServerHandshake::new("ingest", &server_keys.private, &server_keys.public);
+    let mut server = ServerHandshake::new(
+        "ingest",
+        &ServerKey::new(Zeroizing::new(server_keys.private)),
+    );
     server.push(&header(&server_keys.public, u16::MAX));
     assert_eq!(server.hello(), Hello::Discarding);
-    let mut server = ServerHandshake::new("ingest", &server_keys.private, &server_keys.public);
+    let mut server = ServerHandshake::new(
+        "ingest",
+        &ServerKey::new(Zeroizing::new(server_keys.private)),
+    );
     let fits = u16::try_from(longest - KEY_LEN - 2).unwrap();
     server.push(&header(&server_keys.public, fits));
     assert_eq!(server.hello(), Hello::Pending);
@@ -296,4 +304,52 @@ proptest! {
         server.end().unwrap();
         prop_assert_eq!(data, writes.concat());
     }
+}
+
+#[test]
+fn a_finished_client_handshake_cannot_finish_again() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
+    let (_, reply) = server.accept().unwrap();
+    client.push(&reply);
+    assert!(client.finish().unwrap().is_some());
+    assert!(client.finish().is_err());
+}
+
+#[test]
+fn hello_lengths_are_bounded_by_the_shortest_and_longest_hello() {
+    let server_keys = keys();
+    let key = ServerKey::new(Zeroizing::new(server_keys.private));
+    for (rest, expected) in [
+        (1271, Hello::Discarding),
+        (1272, Hello::Pending),
+        (2295, Hello::Pending),
+        (2296, Hello::Discarding),
+    ] {
+        let mut server = ServerHandshake::new("ingest", &key);
+        server.push(&header(&server_keys.public, rest));
+        assert_eq!(server.hello(), expected, "a rest of {rest} bytes");
+    }
+}
+
+#[test]
+fn a_hello_arriving_a_byte_at_a_time_arrives() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) =
+        ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now()).unwrap();
+    let mut server = ServerHandshake::new(
+        "ingest",
+        &ServerKey::new(Zeroizing::new(server_keys.private)),
+    );
+    for (i, byte) in hello.iter().enumerate() {
+        assert_eq!(server.hello(), Hello::Pending, "before byte {i}");
+        server.push(std::slice::from_ref(byte));
+    }
+    assert_eq!(
+        server.hello(),
+        Hello::Arrived {
+            key: client_keys.public,
+            timestamp: now()
+        }
+    );
 }

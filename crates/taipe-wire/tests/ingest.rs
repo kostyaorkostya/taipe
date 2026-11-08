@@ -192,7 +192,6 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
         whole(b"{}\n"),
         stub(b"{\"a\":", b"}\n", 5_000_000),
         whole(&vec![b'x'; 3 * MAX_DATA + 17]),
-        whole(b""),
     ]);
     let id = client.append(path, &sent).unwrap();
 
@@ -441,6 +440,11 @@ fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
             ],
             ShapeError::AppendTooLarge,
         ),
+        (vec![line_header::Kind::Whole(0)], ShapeError::EmptyLine),
+        (
+            vec![line_header::Kind::Whole(1); 4081],
+            ShapeError::AppendTooLarge,
+        ),
     ] {
         let (mut server, result) = server_after(&[append_request(0, lines)]);
         assert!(matches!(violation(result), Violation::Shape(shape) if shape == expected));
@@ -618,4 +622,36 @@ proptest! {
         }
         prop_assert_eq!(received, sent);
     }
+}
+
+#[test]
+fn each_line_counts_what_holding_it_costs_against_the_ceiling() {
+    let (mut client, _server) = connected();
+    let fits = append(vec![whole(b"\n"); 4080]);
+    client.append(Path::new("/a"), &fits).unwrap();
+    let past = append(vec![whole(b"\n"); 4081]);
+    assert!(matches!(
+        client.append(Path::new("/a"), &past),
+        Err(SendError::Shape(ShapeError::AppendTooLarge))
+    ));
+}
+
+#[test]
+fn the_client_is_done_after_a_message_it_cannot_decode() {
+    let (mut client, _server) = connected();
+    client.push(&[0x01, 0x00]);
+    assert!(matches!(client.next_event(), Err(Error::Message(_))));
+    assert!(client.is_ended());
+    let mut later = Vec::new();
+    write_message(
+        &mut later,
+        &v1::IngestServerMessage {
+            body: Some(v1::ingest_server_message::Body::End(v1::End {
+                reason: v1::end::Reason::Done.into(),
+            })),
+        },
+    )
+    .unwrap();
+    client.push(&later);
+    assert_eq!(client.next_event().unwrap(), None);
 }

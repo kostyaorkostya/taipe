@@ -1935,6 +1935,7 @@ dependencies = [
  "taipe-proto",
  "taipe-roles",
  "taipe-wire",
+ "zeroize",
 ]
 
 [[package]]
@@ -1999,6 +2000,7 @@ dependencies = [
  "taipe-wire",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

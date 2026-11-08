@@ -23,6 +23,7 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+zeroize.workspace = true
 blake3.workspace = true
 proptest.workspace = true
 
