@@ -1,13 +1,19 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
+use std::task::{Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use compio::net::{TcpListener, TcpStream, UnixStream};
+use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
@@ -19,7 +25,7 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Config, Front};
+use taipe_roles::ingest::front::{Config, Front, Listener};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
@@ -511,34 +517,87 @@ fn a_budget_too_small_for_one_window_is_refused() {
     });
 }
 
-/// Starts `front` accepting on a TCP port of the loopback address, and returns
-/// the port's address.
-fn listen(front: &Rc<Front>) -> std::net::SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let listener = TcpListener::from_std(listener).unwrap();
+/// Connections a test hands the front, each with the address it comes from,
+/// in place of a socket on the network, and how many the front has taken.
+#[derive(Clone, Default)]
+struct Arrivals {
+    queue: Rc<RefCell<VecDeque<(UnixStream, IpAddr)>>>,
+    waker: Rc<Cell<Option<Waker>>>,
+    taken: Rc<Cell<usize>>,
+}
+
+impl Arrivals {
+    /// Returns the collector's end of a connection arriving from `address`.
+    fn arrive(&self, address: IpAddr) -> UnixStream {
+        let (ours, theirs) = net::UnixStream::pair().unwrap();
+        self.queue
+            .borrow_mut()
+            .push_back((UnixStream::from_std(theirs).unwrap(), address));
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+        UnixStream::from_std(ours).unwrap()
+    }
+}
+
+impl Listener for Arrivals {
+    type Stream = UnixStream;
+
+    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, IpAddr)>> {
+        poll_fn(|cx| {
+            if let Some(arrived) = self.queue.borrow_mut().pop_front() {
+                self.taken.set(self.taken.get() + 1);
+                Poll::Ready(Ok(arrived))
+            } else {
+                self.waker.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+    }
+}
+
+/// Returns an address of the range kept for documentation, which no network
+/// routes.
+fn address(n: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
+}
+
+/// Starts `front` accepting what the returned arrivals hand it.
+fn listen(front: &Rc<Front>) -> Arrivals {
+    let arrivals = Arrivals::default();
+    let listener = arrivals.clone();
     let front = Rc::clone(front);
     compio::runtime::spawn(async move { front.run(listener, std::future::pending()).await })
         .detach();
-    address
+    arrivals
 }
 
-/// Returns whether `stream` stays open, sending nothing, for `long`.
-async fn stays_open(stream: &mut TcpStream, long: Duration) -> bool {
-    compio::time::timeout(long, stream.read(Vec::with_capacity(16)))
-        .await
-        .is_err()
+/// Lets every other task run until it waits, so that what the front does with
+/// what has arrived is done.
+async fn settle() {
+    for _ in 0..64 {
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
 }
 
 #[compio::test]
-async fn a_collector_appends_over_tcp() {
+async fn a_collector_appends_through_the_accept_loop() {
     let (front, _, _running) = front().await;
-    let address = listen(&front);
-    let stream = TcpStream::connect(address).await.unwrap();
-    let mut collector = shake(stream, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = shake(arrivals.arrive(address(1)), WRITER).await;
     collector.hello().await;
     let path = Path::new("/a");
-    let append = after(log::Head::empty(0), "over tcp\n");
+    let append = after(log::Head::empty(0), "accepted\n");
     let id = collector.client.append(path, &append).unwrap();
     collector.flush().await;
     assert!(matches!(
@@ -557,13 +616,15 @@ async fn an_address_past_its_handshakes_is_closed_unread() {
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
-    let address = listen(&front);
-    let mut first = TcpStream::connect(address).await.unwrap();
-    let mut second = TcpStream::connect(address).await.unwrap();
-    let mut third = TcpStream::connect(address).await.unwrap();
+    let arrivals = listen(&front);
+    let first = arrivals.arrive(address(1));
+    let second = arrivals.arrive(address(1));
+    let mut third = arrivals.arrive(address(1));
+    let elsewhere = arrivals.arrive(address(2));
     assert_eq!(read_to_end(&mut third).await, b"");
-    assert!(stays_open(&mut first, Duration::from_millis(200)).await);
-    assert!(stays_open(&mut second, Duration::from_millis(200)).await);
+    for stream in [first, second, elsewhere] {
+        shake(stream, WRITER).await.hello().await;
+    }
 }
 
 #[compio::test]
@@ -573,19 +634,20 @@ async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
-    let address = listen(&front);
-    let first = TcpStream::connect(address).await.unwrap();
-    compio::time::sleep(Duration::from_millis(100)).await;
-    let second = TcpStream::connect(address).await.unwrap();
-    let waiting = compio::runtime::spawn(shake(second, WRITER));
-    compio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !waiting.is_finished(),
-        "the second is answered only once the first ends"
+    let arrivals = listen(&front);
+    let first = arrivals.arrive(address(1));
+    settle().await;
+    assert_eq!(arrivals.taken.get(), 1);
+    let second = arrivals.arrive(address(2));
+    settle().await;
+    assert_eq!(
+        arrivals.taken.get(),
+        1,
+        "the second waits while the first shakes hands"
     );
     drop(first);
-    let mut collector = within_limit(waiting).await.unwrap();
-    collector.hello().await;
+    shake(second, WRITER).await.hello().await;
+    assert_eq!(arrivals.taken.get(), 2);
 }
 
 #[compio::test]
@@ -596,9 +658,9 @@ async fn an_idle_connection_is_closed_at_the_handshake_timeout() {
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
-    let address = listen(&front);
+    let arrivals = listen(&front);
     let opened = Instant::now();
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    let mut stream = arrivals.arrive(address(1));
     assert_eq!(read_to_end(&mut stream).await, b"");
     let held = opened.elapsed();
     assert!(

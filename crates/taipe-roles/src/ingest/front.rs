@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use compio::BufResult;
 use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use compio::net::TcpListener;
+use compio::net::{TcpListener, TcpStream};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
@@ -246,7 +246,7 @@ impl Front {
     /// the cap for one address a new connection from it is closed before
     /// anything is read from it, which tells a prober only that it opened too
     /// many.
-    pub async fn run(self: &Rc<Self>, listener: TcpListener, stop: impl Future<Output = ()>) {
+    pub async fn run(self: &Rc<Self>, listener: impl Listener, stop: impl Future<Output = ()>) {
         let mut stop = pin!(stop);
         loop {
             while self.handshakes.get() >= self.max_handshakes {
@@ -267,7 +267,7 @@ impl Front {
                     continue;
                 }
             };
-            let Some(slot) = HandshakeSlot::take(self, address.ip()) else {
+            let Some(slot) = HandshakeSlot::take(self, address) else {
                 debug!(%address, "too many handshakes from one address");
                 continue;
             };
@@ -567,6 +567,24 @@ impl Front {
             };
             let _ = answering.unbounded_send(pending);
         }
+    }
+}
+
+/// Where a front's connections come from: a TCP listener, or in tests one
+/// that needs no network.
+pub trait Listener {
+    type Stream: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite> + 'static;
+
+    /// Returns the next connection, with the address it came from.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, IpAddr)>>;
+}
+
+impl Listener for TcpListener {
+    type Stream = TcpStream;
+
+    async fn accept(&self) -> io::Result<(TcpStream, IpAddr)> {
+        let (stream, address) = Self::accept(self).await?;
+        Ok((stream, address.ip()))
     }
 }
 
