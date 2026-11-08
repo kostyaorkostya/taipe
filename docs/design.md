@@ -1003,10 +1003,15 @@ ingest server's redaction rules did not recognise when it arrived.
   request was read. A handler can ask whether its request should stop, and
   whatever it answers once it should is replaced with the same answer, so
   that no method needs an error of its own for it. Every request still
-  gets exactly one response, so responses stay in order.
+  gets exactly one response, so responses stay in order. A caller that
+  must know when the server let go of a call, as a scheduler of the
+  server's time does, submits it instead: the call then resolves only with
+  the server's answer, however late, and can be cancelled without being
+  dropped.
 - A channel may have a cancels table: 1024 `AtomicU64` slots in a memfd
-  that the client and the server both map. A call dropped before its
-  response arrives stores `id + 1` in slot `id % 1024`, and the server
+  that the client and the server both map. A call dropped or cancelled
+  before its response arrives stores `id + 1` in slot `id % 1024`, and the
+  server
   loads that slot with a relaxed load whenever it asks whether a request
   should stop: a request marked when read is answered
   `Unanswered(Cancelled)` without running, and one marked while it runs is

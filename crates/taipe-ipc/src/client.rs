@@ -2,8 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use compio::BufResult;
@@ -14,7 +15,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 
 use crate::frame::{FrameReader, read_message, read_prefix, write_message};
-use crate::{Answer, BuildId, Call, Cancels, Error, Hello, Method, Protocol};
+use crate::{Answer, BuildId, Call, Cancels, Error, Hello, Method, Protocol, Unanswered};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -155,6 +156,19 @@ impl<P: Protocol> Client<P> {
         self.send(request, Some(deadline))
     }
 
+    /// Calls as [`call_by`](Self::call_by) does, but resolves only once the
+    /// server answers, however late, so that the caller knows when the
+    /// server let go of the call. The server still holds the call to
+    /// `deadline`, and [`Submitted::cancel`] marks it to stop without
+    /// dropping it.
+    pub fn submit<M: Method<P>>(
+        &self,
+        request: M,
+        deadline: Option<Instant>,
+    ) -> Submitted<P, M::Response> {
+        Submitted(self.queue(request, deadline).map_err(Some))
+    }
+
     fn send<M: Method<P>>(
         &self,
         request: M,
@@ -170,7 +184,7 @@ impl<P: Protocol> Client<P> {
                         Either::Left((answer, _)) => answer,
                         Either::Right(((), _)) => {
                             cancel.disarm();
-                            return Err(Error::Unanswered(crate::Unanswered::Expired));
+                            return Err(Error::Unanswered(Unanswered::Expired));
                         }
                     }
                 }
@@ -196,18 +210,11 @@ impl<P: Protocol> Client<P> {
         shared.wake_writer.notify(usize::MAX);
     }
 
-    #[expect(clippy::type_complexity, reason = "one private use")]
     fn queue<M: Method<P>>(
         &self,
         request: M,
         deadline: Option<Instant>,
-    ) -> Result<
-        (
-            oneshot::Receiver<Result<M::Response, crate::Unanswered>>,
-            CancelOnDrop<P>,
-        ),
-        Error,
-    > {
+    ) -> Result<Queued<P, M::Response>, Error> {
         let shared = &self.0.0;
         if shared.closed.get() || shared.hung_up.get() {
             return Err(Error::Closed);
@@ -253,17 +260,59 @@ impl<P: Protocol> CancelOnDrop<P> {
     fn disarm(&mut self) {
         self.shared = None;
     }
+
+    fn cancel(&self) {
+        if let Some(shared) = &self.shared
+            && let Some(cancels) = &shared.cancels
+            && !shared.closed.get()
+        {
+            cancels.cancel(self.id);
+        }
+    }
 }
 
 impl<P: Protocol> Drop for CancelOnDrop<P> {
     fn drop(&mut self) {
-        let Some(shared) = self.shared.take() else {
-            return;
-        };
-        if let Some(cancels) = &shared.cancels
-            && !shared.closed.get()
-        {
-            cancels.cancel(self.id);
+        self.cancel();
+    }
+}
+
+/// A call's slot for its answer, and the guard that cancels it if dropped.
+type Queued<P, R> = (oneshot::Receiver<Result<R, Unanswered>>, CancelOnDrop<P>);
+
+/// A call made with [`Client::submit`]: resolves to the server's answer, or
+/// to [`Error::Unanswered`] with the server's reason for not running it,
+/// never to a timeout of the client's own. Dropping it cancels the call, as
+/// dropping any call does.
+#[must_use = "dropping the call cancels it"]
+pub struct Submitted<P: Protocol, R>(Result<Queued<P, R>, Option<Error>>);
+
+impl<P: Protocol, R> Submitted<P, R> {
+    /// Marks the call in the cancels table, if the client has one, so that
+    /// the server skips or stops it; it still resolves once the server
+    /// answers.
+    pub fn cancel(&self) {
+        if let Ok((_, cancel)) = &self.0 {
+            cancel.cancel();
+        }
+    }
+}
+
+impl<P: Protocol, R> Future for Submitted<P, R> {
+    type Output = Result<R, Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.get_mut().0 {
+            Err(error) => Poll::Ready(Err(error.take().unwrap_or(Error::Closed))),
+            Ok((receiver, cancel)) => {
+                let answer = std::task::ready!(Pin::new(receiver).poll(cx));
+                cancel.disarm();
+                Poll::Ready(
+                    answer
+                        .map_err(|_| Error::Closed)?
+                        .map_err(Error::Unanswered),
+                )
+            }
         }
     }
 }

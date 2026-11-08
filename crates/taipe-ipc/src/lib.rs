@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use client::Client;
+pub use client::{Client, Submitted};
 pub use hello::{BuildId, Hello};
 pub use serve::{Handler, Reply, Sent, serve, serve_with};
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};

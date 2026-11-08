@@ -632,3 +632,59 @@ async fn closing_answers_the_calls_made_and_refuses_later_ones() {
     drop((client, clone));
     assert_eq!(*seen.lock().unwrap(), [(vec![1], None)]);
 }
+
+#[compio::test]
+async fn a_submitted_call_resolves_only_once_the_server_lets_go_of_it() {
+    let (stream, cancels, server, seen, _) = start_cancellable();
+    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, BUILD, MAX)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let slow = client.submit(Say(vec![0]), Some(deadline));
+    assert!(matches!(
+        slow.await,
+        Err(Error::Unanswered(Unanswered::Expired))
+    ));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(vec![0], Some(Unanswered::Expired))]
+    );
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[compio::test]
+async fn cancelling_a_submitted_call_stops_it_and_waits_for_its_answer() {
+    let (stream, cancels, server, seen, waiting) = start_cancellable();
+    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, BUILD, MAX)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    let running = client.submit(Say(vec![0]), None);
+    let queued = client.submit(Say(vec![1]), None);
+    eventually(&waiting).await;
+    queued.cancel();
+    running.cancel();
+    assert!(matches!(
+        running.await,
+        Err(Error::Unanswered(Unanswered::Cancelled))
+    ));
+    assert!(matches!(
+        queued.await,
+        Err(Error::Unanswered(Unanswered::Cancelled))
+    ));
+    assert_eq!(client.submit(Say(vec![2]), None).await.unwrap(), vec![2]);
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
+    );
+}
