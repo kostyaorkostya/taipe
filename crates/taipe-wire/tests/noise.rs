@@ -2,7 +2,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
 use taipe_wire::noise::{
-    ClientHandshake, Hello, KEY_LEN, MAX_FRAME_DATA, ServerHandshake, Transport, TransportError,
+    ClientHandshake, Hello, KEY_LEN, ServerHandshake, Transport, TransportError,
 };
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -259,7 +259,7 @@ proptest! {
 
     #[test]
     fn data_arrives_as_sent_whatever_the_stream_is_cut_into(
-        writes in vec(vec(any::<u8>(), 0..2 * MAX_FRAME_DATA), 1..4),
+        writes in vec(vec(any::<u8>(), 0..2 * Transport::MAX_FRAME_DATA), 1..4),
         cuts in vec(any::<prop::sample::Index>(), 0..16),
     ) {
         let (mut client, mut server, _) = established(b"");

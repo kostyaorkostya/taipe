@@ -10,7 +10,7 @@ use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash, Kem, Random};
 use zeroize::{Zeroize, Zeroizing};
 
-const KEY_LEN: usize = 32;
+use super::KEY_LEN;
 
 /// Where the ephemeral key of one handshake leaves its Elligator2
 /// representative when snow generates it.

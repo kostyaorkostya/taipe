@@ -64,6 +64,11 @@ impl Default for IngestClient {
 }
 
 impl IngestClient {
+    /// Field of `AppendData` in `IngestClientMessage`, and of the bytes in
+    /// `AppendData`, as `ingest.proto` numbers them.
+    const DATA_FIELD: u32 = 2;
+    const DATA_BYTES_FIELD: u32 = 1;
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -329,21 +334,16 @@ impl IngestClient {
     /// holding one `AppendData`: the message's length prefix and the two
     /// fields' keys and lengths.
     fn write_data_prefix(out: &mut Vec<u8>, len: usize) {
-        let inner = key_len(DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
-        let outer = key_len(DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
+        let inner = key_len(Self::DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
+        let outer = key_len(Self::DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
         debug_assert!(outer <= MAX_MESSAGE);
         encode_varint(outer as u64, out);
-        encode_key(DATA_FIELD, WireType::LengthDelimited, out);
+        encode_key(Self::DATA_FIELD, WireType::LengthDelimited, out);
         encode_varint(inner as u64, out);
-        encode_key(DATA_BYTES_FIELD, WireType::LengthDelimited, out);
+        encode_key(Self::DATA_BYTES_FIELD, WireType::LengthDelimited, out);
         encode_varint(len as u64, out);
     }
 }
-
-/// Field of `AppendData` in `IngestClientMessage`, and of the bytes in
-/// `AppendData`, as `ingest.proto` numbers them.
-const DATA_FIELD: u32 = 2;
-const DATA_BYTES_FIELD: u32 = 1;
 
 #[cfg(test)]
 mod tests {

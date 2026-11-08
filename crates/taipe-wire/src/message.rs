@@ -6,8 +6,6 @@ use prost::Message;
 /// Longest a message may be, prefix excluded.
 pub const MAX_MESSAGE: usize = 64 << 10;
 
-const MAX_PREFIX: usize = 3;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("a message is longer than {MAX_MESSAGE} bytes")]
@@ -29,6 +27,9 @@ pub struct MessageReader {
 }
 
 impl MessageReader {
+    /// Longest prefix of a message no longer than [`MAX_MESSAGE`].
+    const MAX_PREFIX: usize = 3;
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -74,7 +75,7 @@ impl MessageReader {
     /// has arrived.
     fn prefix(&self) -> Result<Option<(usize, usize)>, Error> {
         let mut len = 0;
-        for (i, &byte) in self.buf.iter().take(MAX_PREFIX).enumerate() {
+        for (i, &byte) in self.buf.iter().take(Self::MAX_PREFIX).enumerate() {
             len |= usize::from(byte & 0x7f) << (7 * i);
             if byte & 0x80 == 0 {
                 return if len > MAX_MESSAGE {
@@ -84,7 +85,7 @@ impl MessageReader {
                 };
             }
         }
-        if self.buf.len() >= MAX_PREFIX {
+        if self.buf.len() >= Self::MAX_PREFIX {
             Err(Error::TooLarge)
         } else {
             Ok(None)

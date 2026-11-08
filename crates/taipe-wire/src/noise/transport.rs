@@ -1,16 +1,7 @@
 use blake3::{Hasher, OutputReader};
 use snow::{HandshakeState, TransportState};
 
-use super::{MAX_NOISE_MESSAGE, TAG_LEN, random_below};
-
-const LEN_FIELD: usize = 2;
-const PADDING_CHOICES: u32 = 64;
-/// Length of the seed the server sends in message 2 for the frames' length
-/// masks.
-pub const MASK_SEED_LEN: usize = 32;
-/// Most data one frame carries, with its length and the most padding.
-pub const MAX_FRAME_DATA: usize =
-    MAX_NOISE_MESSAGE - TAG_LEN - LEN_FIELD - (PADDING_CHOICES as usize - 1);
+use super::{MAX_NOISE_MESSAGE, Padding, TAG_LEN};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -30,7 +21,7 @@ pub enum TransportError {
 struct Masks(OutputReader);
 
 impl Masks {
-    fn new(context: &str, seed: &[u8; MASK_SEED_LEN], handshake_hash: &[u8]) -> Self {
+    fn new(context: &str, seed: &[u8; Transport::MASK_SEED_LEN], handshake_hash: &[u8]) -> Self {
         Self(
             Hasher::new_derive_key(context)
                 .update(seed)
@@ -39,8 +30,8 @@ impl Masks {
         )
     }
 
-    fn apply(&mut self, len: [u8; LEN_FIELD]) -> [u8; LEN_FIELD] {
-        let mut mask = [0; LEN_FIELD];
+    fn apply(&mut self, len: [u8; Transport::LEN_FIELD]) -> [u8; Transport::LEN_FIELD] {
+        let mut mask = [0; Transport::LEN_FIELD];
         self.0.fill(&mut mask);
         [len[0] ^ mask[0], len[1] ^ mask[1]]
     }
@@ -64,10 +55,18 @@ pub struct Transport {
 }
 
 impl Transport {
+    const LEN_FIELD: usize = 2;
+    /// Length of the seed the server sends in message 2 for the frames'
+    /// length masks.
+    pub(super) const MASK_SEED_LEN: usize = 32;
+    /// Most data one frame carries, with its length and the most padding.
+    pub const MAX_FRAME_DATA: usize =
+        MAX_NOISE_MESSAGE - TAG_LEN - Self::LEN_FIELD - Padding::FRAME.max();
+
     pub(super) fn new(
         handshake: HandshakeState,
         initiator: bool,
-        seed: &[u8; MASK_SEED_LEN],
+        seed: &[u8; Transport::MASK_SEED_LEN],
     ) -> Result<Self, snow::Error> {
         let client = Masks::new(
             "taipe frame length v1 client",
@@ -105,7 +104,7 @@ impl Transport {
     pub fn seal(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), TransportError> {
         let at = out.len();
         let sealed = self.unpoisoned().and_then(|()| {
-            data.chunks(MAX_FRAME_DATA)
+            data.chunks(Self::MAX_FRAME_DATA)
                 .try_for_each(|chunk| self.seal_frame(chunk, out))
         });
         if sealed.is_err() {
@@ -165,18 +164,19 @@ impl Transport {
     /// Appends one frame of `chunk` to `out`, its plaintext staged in `out`'s
     /// own tail: data, padding, then the data's length.
     fn seal_frame(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), TransportError> {
-        let padding = random_below(PADDING_CHOICES).map_err(TransportError::Random)?;
-        let plaintext_len = chunk.len() + padding + LEN_FIELD;
+        let padding = Padding::FRAME.draw().map_err(TransportError::Random)?;
+        let plaintext_len = chunk.len() + padding + Self::LEN_FIELD;
         let frame_len = plaintext_len + TAG_LEN;
         let at = out.len();
-        let staged = at + LEN_FIELD + frame_len;
+        let staged = at + Self::LEN_FIELD + frame_len;
         out.resize(staged + plaintext_len, 0);
         let (frame, plaintext) = out.split_at_mut(staged);
         plaintext[..chunk.len()].copy_from_slice(chunk);
-        plaintext[plaintext_len - LEN_FIELD..].copy_from_slice(&Self::len_field(chunk.len()));
-        frame[at..at + LEN_FIELD].copy_from_slice(&self.sending.apply(Self::len_field(frame_len)));
+        plaintext[plaintext_len - Self::LEN_FIELD..].copy_from_slice(&Self::len_field(chunk.len()));
+        frame[at..at + Self::LEN_FIELD]
+            .copy_from_slice(&self.sending.apply(Self::len_field(frame_len)));
         self.noise
-            .write_message(plaintext, &mut frame[at + LEN_FIELD..])?;
+            .write_message(plaintext, &mut frame[at + Self::LEN_FIELD..])?;
         self.noise.rekey_outgoing();
         out.truncate(staged);
         Ok(())
@@ -187,14 +187,15 @@ impl Transport {
             let frame = if let Some(frame) = self.frame {
                 frame
             } else {
-                let Some(masked) = self.inbound[self.start..].first_chunk::<LEN_FIELD>() else {
+                let Some(masked) = self.inbound[self.start..].first_chunk::<{ Self::LEN_FIELD }>()
+                else {
                     return Ok(());
                 };
                 let frame = usize::from(u16::from_be_bytes(self.receiving.apply(*masked)));
-                if frame < TAG_LEN + LEN_FIELD {
+                if frame < TAG_LEN + Self::LEN_FIELD {
                     return Err(TransportError::Malformed);
                 }
-                self.start += LEN_FIELD;
+                self.start += Self::LEN_FIELD;
                 self.frame = Some(frame);
                 frame
             };
@@ -223,7 +224,7 @@ impl Transport {
     /// which its last two bytes give.
     fn data_len(plaintext: &[u8]) -> Result<usize, TransportError> {
         let (rest, len) = plaintext
-            .split_last_chunk::<LEN_FIELD>()
+            .split_last_chunk::<{ Self::LEN_FIELD }>()
             .ok_or(TransportError::Malformed)?;
         let len = usize::from(u16::from_be_bytes(*len));
         if len > rest.len() {
@@ -234,7 +235,7 @@ impl Transport {
 
     /// Encodes the length of part of a frame, which is never longer than a
     /// Noise message.
-    fn len_field(len: usize) -> [u8; LEN_FIELD] {
+    fn len_field(len: usize) -> [u8; Self::LEN_FIELD] {
         u16::try_from(len)
             .expect("a frame is at most 65535 bytes")
             .to_be_bytes()

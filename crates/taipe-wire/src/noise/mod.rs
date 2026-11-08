@@ -6,7 +6,7 @@ mod resolver;
 mod transport;
 
 pub use handshake::{ClientHandshake, HandshakeError, Hello, ServerHandshake};
-pub use transport::{MAX_FRAME_DATA, Transport, TransportError};
+pub use transport::{Transport, TransportError};
 
 /// Length of an X25519 key.
 pub const KEY_LEN: usize = 32;
@@ -14,10 +14,27 @@ const TAG_LEN: usize = 16;
 /// Longest Noise message (Noise §3).
 const MAX_NOISE_MESSAGE: usize = 65535;
 
-/// Returns a uniformly random number below `bound`, a power of two.
-fn random_below(bound: u32) -> Result<usize, getrandom::Error> {
-    debug_assert!(bound.is_power_of_two());
-    Ok(usize::try_from(getrandom::u32()? % bound).expect("a u32 fits usize"))
+/// How many bytes of padding a message carries: uniformly random below the
+/// number of choices, a power of two, so that drawing it has no bias.
+struct Padding(u32);
+
+impl Padding {
+    const HELLO: Self = Self::new(1024);
+    const FRAME: Self = Self::new(64);
+
+    const fn new(choices: u32) -> Self {
+        assert!(choices.is_power_of_two());
+        Self(choices)
+    }
+
+    /// Returns the most padding a message carries.
+    const fn max(&self) -> usize {
+        self.0 as usize - 1
+    }
+
+    fn draw(&self) -> Result<usize, getrandom::Error> {
+        Ok(usize::try_from(getrandom::u32()? % self.0).expect("a u32 fits usize"))
+    }
 }
 
 #[cfg(test)]
