@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
 use taipe_core::log::{Appended, Head, Line};
-use taipe_proto::v1::{IngestServerMessage, ingest_server_message};
+use taipe_proto::ingest::v1::{IngestServerMessage, ingest_server_message};
 use taipe_wire::ingest::{AppendReply, Budget, HeadReply, Hello, IngestServer, Reason, Request};
 use taipe_wire::message::MessageReader;
 

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use taipe_core::log::{self, Appended, Digest, Harness};
-use taipe_proto::v1::{
+use taipe_proto::ingest::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
     ingest_request, ingest_response, ingest_server_message,
 };

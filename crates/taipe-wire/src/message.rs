@@ -115,9 +115,9 @@ mod tests {
     use bytes::Bytes;
     use proptest::collection::vec;
     use proptest::prelude::*;
-    use taipe_proto::v1::ingest_client_message::Body;
-    use taipe_proto::v1::ingest_request;
-    use taipe_proto::v1::{AppendData, HeadRequest, IngestClientMessage, IngestRequest};
+    use taipe_proto::ingest::v1::ingest_client_message::Body;
+    use taipe_proto::ingest::v1::ingest_request;
+    use taipe_proto::ingest::v1::{AppendData, HeadRequest, IngestClientMessage, IngestRequest};
 
     use super::*;
 

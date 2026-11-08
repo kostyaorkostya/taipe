@@ -7,7 +7,7 @@ use bytes::Bytes;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
-use taipe_proto::v1::{self, IngestClientMessage, ingest_client_message, line_header};
+use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::ingest::{
     AppendFailure, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA,
     Reason, Request, SendError, ShapeError, Violation,

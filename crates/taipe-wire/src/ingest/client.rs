@@ -3,7 +3,7 @@ use std::path::Path;
 
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 use taipe_core::log::{self, Appended, Corrupt, Line};
-use taipe_proto::v1::{
+use taipe_proto::ingest::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
     ingest_request, ingest_response, ingest_server_message,
 };

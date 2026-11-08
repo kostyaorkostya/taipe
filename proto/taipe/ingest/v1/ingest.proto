@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package taipe.v1;
+package taipe.ingest.v1;
 
 message IngestClientMessage {
   oneof body {

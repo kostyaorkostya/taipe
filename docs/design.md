@@ -1020,7 +1020,7 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Ingest messages
 
-- The schema is `proto/taipe/v1/ingest.proto`: a collector sends
+- The schema is `proto/taipe/ingest/v1/ingest.proto`: a collector sends
   `IngestClientMessage`s, the server `IngestServerMessage`s.
 - The server opens with `IngestHello`, which announces the line ceiling
   and the cap on requests in flight. It leaves in the same flight as the

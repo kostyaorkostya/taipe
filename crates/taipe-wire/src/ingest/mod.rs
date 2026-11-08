@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use taipe_core::log::{self, Corrupt, Digest, Line};
-use taipe_proto::v1::{self, end, failure, line_header};
+use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
 use crate::message::{self, MAX_MESSAGE};
 
@@ -418,7 +418,7 @@ fn path_bytes(path: &Path) -> Bytes {
 #[cfg(test)]
 mod tests {
     use prost::Message;
-    use taipe_proto::v1::{AppendData, IngestClientMessage, ingest_client_message};
+    use taipe_proto::ingest::v1::{AppendData, IngestClientMessage, ingest_client_message};
 
     use super::*;
 

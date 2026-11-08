@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use taipe_proto::v1::{IngestClientMessage, IngestServerMessage};
+use taipe_proto::ingest::v1::{IngestClientMessage, IngestServerMessage};
 use taipe_wire::message::{MessageReader, write_message};
 
 fuzz_target!(|data: &[u8]| {
