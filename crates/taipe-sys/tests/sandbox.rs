@@ -60,7 +60,7 @@ const CASES: &[(&str, Case, Outcome)] = &[
         Outcome::KilledBySigsys,
     ),
     (
-        "rustix_reads_the_clock_through_the_vdso",
+        "the_clock_is_read_after_narrowing",
         monotonic_clock,
         Outcome::Exits,
     ),

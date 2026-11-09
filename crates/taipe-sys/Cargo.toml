@@ -9,13 +9,12 @@ publish.workspace = true
 [dependencies]
 landlock.workspace = true
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "mm", "net", "process"] }
+rustix = { workspace = true, features = ["fs", "mm", "net", "process", "time"] }
 seccompiler.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
-rustix = { workspace = true, features = ["time"] }
 tempfile.workspace = true
 
 [[test]]
