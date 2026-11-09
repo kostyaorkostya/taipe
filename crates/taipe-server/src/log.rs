@@ -4,10 +4,8 @@
 
 use std::env;
 use std::fmt;
-use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use serde::Deserialize;
 use tracing::level_filters::LevelFilter;
@@ -76,14 +74,22 @@ pub enum LogError {
 /// Where a process reports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sink {
-    /// To the journal, through [`JOURNAL_SOCKET`].
     Journal,
     Stderr,
 }
 
-/// The socket journald reads native messages from
-/// (<https://systemd.io/JOURNAL_NATIVE_PROTOCOL/>).
-pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+impl Sink {
+    /// Returns the socket the process sends its reports to, if any: for the
+    /// journal, the one journald reads native messages from
+    /// (<https://systemd.io/JOURNAL_NATIVE_PROTOCOL/>).
+    #[must_use]
+    pub fn socket(self) -> Option<&'static Path> {
+        match self {
+            Self::Journal => Some(Path::new("/run/systemd/journal/socket")),
+            Self::Stderr => None,
+        }
+    }
+}
 
 impl LogConfig {
     /// Makes this process report as `role`, at `level` and in `format`, and
@@ -97,25 +103,26 @@ impl LogConfig {
     /// [`LogError::Init`] if the process already reports elsewhere.
     pub fn init(self, role: Role) -> Result<Sink, LogError> {
         let filter = LevelFilter::from(self.level);
-        let journal = match self.format {
-            LogFormat::Journald => Some(Ok(Self::journald(role).map_err(LogError::Journald)?)),
-            LogFormat::Auto if stderr_is_journal() => Some(Self::journald(role)),
-            LogFormat::Auto | LogFormat::Json => None,
+        let (journal, unreachable) = match self.format {
+            LogFormat::Journald => (
+                Some(Self::journald(role).map_err(LogError::Journald)?),
+                None,
+            ),
+            LogFormat::Auto if stderr_is_journal() => match Self::journald(role) {
+                Ok(journal) => (Some(journal), None),
+                Err(error) => (None, Some(error)),
+            },
+            LogFormat::Auto | LogFormat::Json => (None, None),
         };
-        match journal {
-            Some(Ok(journal)) => {
-                registry().with(journal.with_filter(filter)).try_init()?;
-                return Ok(Sink::Journal);
-            }
-            Some(Err(error)) => {
-                registry()
-                    .with(Self::json(role).with_filter(filter))
-                    .try_init()?;
-                warn!(%error, "cannot reach the journal, reporting on standard error");
-            }
-            None => registry()
-                .with(Self::json(role).with_filter(filter))
-                .try_init()?,
+        if let Some(journal) = journal {
+            registry().with(journal.with_filter(filter)).try_init()?;
+            return Ok(Sink::Journal);
+        }
+        registry()
+            .with(Self::json(role).with_filter(filter))
+            .try_init()?;
+        if let Some(error) = unreachable {
+            warn!(%error, "cannot reach the journal, reporting on standard error");
         }
         Ok(Sink::Stderr)
     }
@@ -160,11 +167,7 @@ fn stderr_is_journal() -> bool {
     let Some(named) = stream.to_str().and_then(journal_stream) else {
         return false;
     };
-    io::stderr()
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(|fd| File::from(fd).metadata())
-        .is_ok_and(|stderr| (stderr.dev(), stderr.ino()) == named)
+    rustix::fs::fstat(io::stderr()).is_ok_and(|stderr| (stderr.st_dev, stderr.st_ino) == named)
 }
 
 /// Parses `$JOURNAL_STREAM`, the device and inode of the journal's stream

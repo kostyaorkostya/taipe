@@ -4,7 +4,7 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 use taipe_sqlite::Trees;
 use taipe_sys::{Sandbox, Syscalls, Tree};
 
-use crate::log::{JOURNAL_SOCKET, Sink};
+use crate::log::Sink;
 
 /// A process of the server, named as it is on the command line and in its
 /// reports.
@@ -59,9 +59,9 @@ impl Role {
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
         };
-        Some(match sink {
-            Sink::Journal => sandbox.socket(JOURNAL_SOCKET),
-            Sink::Stderr => sandbox,
+        Some(match sink.socket() {
+            Some(socket) => sandbox.socket(socket),
+            None => sandbox,
         })
     }
 }
