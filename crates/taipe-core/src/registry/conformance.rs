@@ -7,8 +7,8 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Access, Audited, Capabilities, Change, ChangeError, Denied, Identity, PublicKey, Refusal,
-    Registry, RegistryRead, RegistryWrite, Topic,
+    Access, Audited, Capabilities, Change, ChangeError, Denied, Identity, MAX_NAME_BYTES,
+    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic,
 };
 use crate::index::Timestamp;
 use crate::log::{IdentityId, TopicId};
@@ -26,6 +26,7 @@ macro_rules! registry_conformance {
             rename_to_its_own_name_is_admitted,
             rename_of_unknown_or_deleted_topic_is_refused,
             empty_names_are_refused,
+            names_past_the_cap_are_refused,
             deleted_topic_keeps_its_row_and_revokes_its_identities,
             deleted_topic_cannot_be_deleted_again,
             added_identity_is_found_by_id_name_and_key,
@@ -275,6 +276,37 @@ pub fn empty_names_are_refused(registries: &mut dyn Registries) {
             add_identity(1, "", Capabilities::WRITE, Some(topic_id(1)))
         ),
         Refusal::EmptyName
+    );
+}
+
+pub fn names_past_the_cap_are_refused(registries: &mut dyn Registries) {
+    let longest = "é".repeat(MAX_NAME_BYTES / 2);
+    let longer = format!("{longest}x");
+    assert_eq!(
+        refused(registries, create_topic(1, &longer)),
+        Refusal::NameTooLong
+    );
+    apply(registries, create_topic(1, &longest));
+    assert_eq!(
+        refused(
+            registries,
+            Change::RenameTopic {
+                id: topic_id(1),
+                name: longer.clone(),
+            }
+        ),
+        Refusal::NameTooLong
+    );
+    assert_eq!(
+        refused(
+            registries,
+            add_identity(1, &longer, Capabilities::WRITE, Some(topic_id(1)))
+        ),
+        Refusal::NameTooLong
+    );
+    apply(
+        registries,
+        add_identity(1, &longest, Capabilities::WRITE, Some(topic_id(1))),
     );
 }
 

@@ -12,6 +12,10 @@ use crate::log::{IdentityId, StorageError, TopicId};
 
 pub use memory::{MemoryRegistry, MemoryRegistryReader};
 
+/// Longest topic or identity name, in bytes, so that lists of them stay
+/// small.
+pub const MAX_NAME_BYTES: usize = 128;
+
 /// The registry as its writer reaches it.
 pub trait RegistryWrite {
     /// Returns the registry as of the last change applied.
@@ -221,6 +225,8 @@ pub struct Audited {
 pub enum Refusal {
     #[error("a name must not be empty")]
     EmptyName,
+    #[error("a name is at most {MAX_NAME_BYTES} bytes")]
+    NameTooLong,
     #[error("a topic with this id exists or existed")]
     TopicExists,
     #[error("another topic has this name")]
@@ -490,6 +496,9 @@ impl Registry {
     fn check_name(name: &str) -> Result<(), Refusal> {
         if name.is_empty() {
             return Err(Refusal::EmptyName);
+        }
+        if name.len() > MAX_NAME_BYTES {
+            return Err(Refusal::NameTooLong);
         }
         Ok(())
     }

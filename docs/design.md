@@ -757,7 +757,8 @@ pub enum Access { Read, Search, Write }
 - The caller makes the ids, from the operating system's random source, and
   `check` refuses one that the registry ever held, as it does a key. Names
   are unique among live topics and among live identities, so a deleted
-  topic's name can be given again.
+  topic's name can be given again, and at most 128 bytes, so that a page of
+  them fits one message.
 - An identity is issued a topic exactly when it can read, search or
   write, and keeps it: taking those away leaves the topic in place, and an
   identity issued none can never gain them.
