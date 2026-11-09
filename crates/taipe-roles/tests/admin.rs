@@ -5,7 +5,6 @@ use taipe_core::registry::{
 };
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Failure, Listed, PAGE};
-use taipe_wire::noise::public_key;
 
 const SERVER_KEY: [u8; 32] = [42; 32];
 const STAMP: Stamp = Stamp {
@@ -91,7 +90,7 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
     assert_eq!(issued.identity.topic, Some(topic));
     assert_eq!(
         issued.identity.key,
-        PublicKey(public_key(&issued.private_key))
+        PublicKey::of(&issued.private_key)
     );
     let snapshot = registry.registry().unwrap();
     assert_eq!(
@@ -148,7 +147,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
         },
         topic: Some("work".into()),
     };
-    let key = PublicKey(public_key(&[7; 32]));
+    let key = PublicKey::of(&[7; 32]);
     let granted = answer(&mut registry, grant("agent", key));
     assert!(matches!(granted, Ok(AdminAnswer::Identity(identity)) if identity.key == key));
     assert_eq!(
@@ -162,7 +161,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
     assert_eq!(
         answer(
             &mut registry,
-            grant("agent", PublicKey(public_key(&[8; 32])))
+            grant("agent", PublicKey::of(&[8; 32]))
         ),
         refused(Refusal::IdentityNameTaken)
     );
@@ -172,7 +171,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
 fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
     let mut registry = MemoryRegistry::new();
     create(&mut registry, "work");
-    let key = PublicKey(public_key(&[7; 32]));
+    let key = PublicKey::of(&[7; 32]);
     let granted = answer(
         &mut registry,
         AdminRequest::GrantIdentity {

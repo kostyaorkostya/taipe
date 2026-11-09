@@ -72,6 +72,13 @@ impl hex::FromHex for PublicKey {
 }
 
 impl PublicKey {
+    /// Returns the public key of the X25519 private key `private`, as a
+    /// Noise handshake derives it.
+    #[must_use]
+    pub fn of(private: &[u8; 32]) -> Self {
+        Self(curve25519_dalek::MontgomeryPoint::mul_base_clamped(*private).to_bytes())
+    }
+
     /// Returns whether the key is a point of small order. Every X25519
     /// exchange with one yields zero, so anyone could complete a handshake as
     /// the identity it names.

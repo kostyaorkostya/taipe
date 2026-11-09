@@ -7,7 +7,6 @@ use taipe_core::registry::{
     Capabilities, Change, ChangeError, Identity, PublicKey, Refusal, Registry, RegistryWrite, Topic,
 };
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Failure, Issued, Listed, PAGE};
-use taipe_wire::noise::public_key;
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
@@ -106,7 +105,7 @@ impl<'a> Admin<'a> {
                 topic,
             } => {
                 let private_key = Zeroizing::new(random()?);
-                let key = PublicKey(public_key(&private_key));
+                let key = PublicKey::of(&private_key);
                 let identity = self.add(registry, name, key, capabilities, topic, stamp)?;
                 info!(name = identity.name, "issued an identity");
                 Ok(AdminAnswer::Issued(Issued {

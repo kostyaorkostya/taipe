@@ -23,6 +23,7 @@ use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_sqlite::Trees;
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use tracing::{error, info, warn};
+use taipe_wire::noise::ServerKey;
 use zeroize::Zeroizing;
 
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
@@ -202,7 +203,7 @@ impl Starter {
         let public_key = {
             let mut private = Zeroizing::new([0; 32]);
             key.read_exact_at(private.as_mut_slice(), 0)?;
-            taipe_wire::noise::public_key(&private)
+            *ServerKey::new(private).public()
         };
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
