@@ -162,7 +162,8 @@ struct Member {
 struct Starter {
     shared: Shared,
     signals: SignalFd,
-    groups: Vec<Group>,
+    /// A group per kind, at the index of its kind in [`Kind::VARIANTS`].
+    groups: [Group; Kind::VARIANTS.len()],
     stopping: bool,
     /// While stopping, the time past which the processes left are killed,
     /// until they are.
@@ -215,10 +216,10 @@ impl Starter {
             build: BuildId(build),
         };
         let has_admin = shared.admin.is_some();
-        let groups = Kind::VARIANTS
-            .iter()
-            .map(|&kind| Group::new(kind, (kind != Kind::Admin || has_admin).then(Instant::now)))
-            .collect();
+        let groups = std::array::from_fn(|at| {
+            let kind = Kind::VARIANTS[at];
+            Group::new(kind, (kind != Kind::Admin || has_admin).then(Instant::now))
+        });
         Ok(Self {
             shared,
             signals,
@@ -354,10 +355,12 @@ impl Starter {
         Some(self.watchdog.deadline(now, timeout))
     }
 
-    /// Returns the indexer's group: the groups are in [`Kind::VARIANTS`]
-    /// order, which is their declaration's.
     fn indexer(&mut self) -> &mut Group {
-        &mut self.groups[Kind::Indexer as usize]
+        let at = Kind::VARIANTS
+            .iter()
+            .position(|&kind| kind == Kind::Indexer)
+            .expect("every kind is a variant");
+        &mut self.groups[at]
     }
 
     /// Records the exit of member `m` of group `g`, and when the group's
@@ -621,12 +624,8 @@ impl Starter {
             return;
         }
         self.indexer_stopped = true;
-        for group in &mut self.groups {
-            if group.kind == Kind::Indexer {
-                for member in &mut group.members {
-                    member.send_stop();
-                }
-            }
+        for member in &mut self.indexer().members {
+            member.send_stop();
         }
     }
 
