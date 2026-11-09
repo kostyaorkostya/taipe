@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 
 use crate::child::{BUILD_VAR, STARTER_VAR, fds, hex};
 use crate::control::Control;
+use crate::log::report_failure;
 use crate::watchdog::{Failures, Page};
 use crate::{ConfigError, Role, ServerConfig};
 
@@ -88,7 +89,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
-            eprintln!("taipe-server: cannot take signals: {error}");
+            report_failure(Role::Starter, "cannot take signals", &error);
             return ExitCode::FAILURE;
         }
     };
@@ -98,8 +99,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     {
         Ok(starter) => starter.run(),
         Err(error) => {
-            eprintln!("taipe-server: {error}");
-            error!(%error, "the server did not start");
+            report_failure(Role::Starter, "the server did not start", &error);
             ExitCode::FAILURE
         }
     }

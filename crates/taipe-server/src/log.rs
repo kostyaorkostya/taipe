@@ -125,6 +125,17 @@ impl LogConfig {
     }
 }
 
+/// Reports that this process failed with `error`, as its configured reports
+/// say once they are set up, or else as a line of text on standard error,
+/// since no format is known before the configuration is read.
+pub fn report_failure(role: Role, failed: &str, error: &dyn fmt::Display) {
+    if tracing::dispatcher::has_been_set() {
+        tracing::error!(%error, "{failed}");
+    } else {
+        eprintln!("taipe-server {}: {failed}: {error}", role.name());
+    }
+}
+
 /// Returns whether standard error is the stream `$JOURNAL_STREAM` names,
 /// which systemd.exec(5) says to check rather than that it is set.
 fn stderr_is_journal() -> bool {

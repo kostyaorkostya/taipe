@@ -17,10 +17,10 @@ use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
 use taipe_sys::{InheritError, Inherited, SharedTable};
 use taipe_wire::noise::ServerKey;
-use tracing::error;
 use zeroize::Zeroizing;
 
 use crate::control::Control;
+use crate::log::report_failure;
 use crate::watchdog::{Page, Watched};
 use crate::{FrontError, IngestFrontChannels, QueryFrontChannels, Role, RunError, ServerConfig};
 
@@ -78,14 +78,14 @@ pub fn run(role: Role, inherited: Result<Inherited, InheritError>) -> ExitCode {
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("taipe-server {}: {error}", role.name());
+            report_failure(role, "the process did not start", &error);
             return ExitCode::FAILURE;
         }
     };
     match child.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            error!(%error, "the process failed");
+            report_failure(role, "the process failed", &error);
             ExitCode::FAILURE
         }
     }

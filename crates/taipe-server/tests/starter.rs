@@ -527,9 +527,21 @@ fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
         .output()
         .unwrap();
     assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let reports: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect();
+    let failures: Vec<&serde_json::Value> = reports
+        .iter()
+        .filter(|report| report["fields"]["message"] == "the server did not start")
+        .collect();
+    assert_eq!(failures.len(), 1, "{stderr}");
     assert!(
-        String::from_utf8_lossy(&run.stderr).contains("ingest.worker.sync"),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
+        failures[0]["fields"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("ingest.worker.sync"),
+        "{stderr}"
     );
 }

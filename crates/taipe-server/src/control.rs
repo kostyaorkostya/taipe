@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 /// each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
-    /// Run: the process is in its cgroup.
+    /// Run, now that the starter has set the process up.
     Start,
     /// Stop as the server shuts down.
     Stop,

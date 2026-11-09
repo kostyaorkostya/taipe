@@ -504,7 +504,8 @@ impl Indexer {
   parse is killed rather than starving the other processes on the host,
   and the watchdog sees it as a failure. The `oom_kill` count in the
   cgroup's `memory.events` tells such a kill from a crash, so the
-  watchdog can report which it was.
+  watchdog can report which it was. Not built yet, with the cgroups (see
+  Resources): an out-of-memory kill is reported as a kill by `SIGKILL`.
 
 ### Search
 
@@ -967,6 +968,9 @@ prior art.
 
 ### Server processes
 
+Not built yet: the processes do not narrow themselves with Landlock or
+seccomp, so each runs with the whole unit's sandbox.
+
 - The unit's systemd sandbox is the union of what its processes need, so
   each child narrows itself as it starts, before it reads anything from a
   peer: Landlock to the paths its role needs, none for a front, and seccomp
@@ -1275,7 +1279,9 @@ ingest server's redaction rules did not recognise when it arrived.
   terminal, they write it to standard error as one JSON line led by its
   `role`, in one write, so lines from several processes on one pipe do not
   interleave (`PIPE_BUF`). The `log` section can force either, and sets the
-  least severe level reported. Keeping logs off the disk is the journal's
+  least severe level reported. A process that fails before it has read its
+  configuration, and so knows no format, says so in a line of text on
+  standard error. Keeping logs off the disk is the journal's
   configuration (`Storage=volatile`, or a `LogNamespace=` of its own). A role
   runs in a span named after it and the channel opens a `request` span per
   request, with its protocol and id. A storage failure answering a request
@@ -1591,6 +1597,9 @@ ingest server's redaction rules did not recognise when it arrived.
   or stop deadline.
 
 ### Resources
+
+Not built yet: the starter runs every process in its own cgroup, and the
+unit's limits cap the server as a whole.
 
 - The unit delegates its cgroup (`Delegate=memory cpu pids`), starts the
   starter in a subgroup of it (`DelegateSubgroup=supervisor`), since a
