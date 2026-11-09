@@ -391,3 +391,15 @@ fn an_answer_of_another_kind_breaks_the_protocol() {
     client.push(&out);
     assert!(client.next_event().is_err());
 }
+
+#[test]
+fn a_credential_shows_no_private_key_when_debugged() {
+    let issued = Issued {
+        identity: identity(4),
+        private_key: Zeroizing::new([0xab; 32]),
+        server_key: [6; 32],
+    };
+    let shown = format!("{issued:?} {:?}", AdminAnswer::Issued(issued.clone()));
+    assert!(!shown.contains("171"), "{shown}");
+    assert!(shown.contains("private_key"), "{shown}");
+}
