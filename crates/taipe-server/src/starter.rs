@@ -4,6 +4,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
+use std::iter;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
@@ -274,48 +275,34 @@ impl Starter {
             .chain(self.stop_deadline)
             .chain(heartbeat)
             .min();
-        let timeout = deadline.map(|deadline| {
-            let wait = deadline.saturating_duration_since(now);
-            Timespec {
-                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(wait.subsec_nanos()),
-            }
-        });
-        let running: Vec<(usize, usize)> = self
-            .groups
-            .iter()
-            .enumerate()
-            .flat_map(|(g, group)| {
-                group
-                    .members
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, member)| member.status.is_none())
-                    .map(move |(m, _)| (g, m))
-            })
-            .collect();
-        let ready = {
-            let mut polled = vec![PollFd::new(&self.signals, PollFlags::IN)];
-            polled.extend(
-                running
-                    .iter()
-                    .map(|&(g, m)| PollFd::new(&self.groups[g].members[m].pidfd, PollFlags::IN)),
-            );
+        let timeout = deadline
+            .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
+        let signalled = {
+            let running = self
+                .groups
+                .iter()
+                .flat_map(|group| &group.members)
+                .filter(|member| member.status.is_none())
+                .map(|member| PollFd::new(&member.pidfd, PollFlags::IN));
+            let mut polled: Vec<PollFd<'_>> = iter::once(PollFd::new(&self.signals, PollFlags::IN))
+                .chain(running)
+                .collect();
             match poll(&mut polled, timeout.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
-            polled
-                .iter()
-                .map(|polled| !polled.revents().is_empty())
-                .collect::<Vec<_>>()
+            !polled[0].revents().is_empty()
         };
-        if ready[0] && !self.signals.take()?.is_empty() {
+        if signalled && !self.signals.take()?.is_empty() {
             self.stop();
         }
-        for (&(g, m), _) in running.iter().zip(&ready[1..]).filter(|(_, ready)| **ready) {
-            self.reap(g, m)?;
+        for g in 0..self.groups.len() {
+            for m in 0..self.groups[g].members.len() {
+                if self.groups[g].members[m].status.is_none() {
+                    self.reap(g, m)?;
+                }
+            }
         }
         if self
             .stop_deadline
@@ -363,8 +350,9 @@ impl Starter {
         &mut self.groups[at]
     }
 
-    /// Records the exit of member `m` of group `g`, and when the group's
-    /// last member is down, schedules its restart unless the server stops.
+    /// Records the exit of member `m` of group `g`, if it exited, and when
+    /// the group's last member is down, schedules its restart unless the
+    /// server stops.
     fn reap(&mut self, g: usize, m: usize) -> io::Result<()> {
         let member = &mut self.groups[g].members[m];
         let Some(status) = member.child.try_wait()? else {
