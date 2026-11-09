@@ -13,7 +13,7 @@ use taipe_core::index::Timestamp;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::admin::{AdminServer, Reason};
-use tracing::{debug, info_span, warn};
+use tracing::{debug, info_span};
 
 /// How long a connection may take to complete its next request, or to take
 /// what the server sends, before the server ends it.
@@ -27,8 +27,10 @@ const READ_CHUNK: usize = 16 << 10;
 ///
 /// # Errors
 ///
-/// Returns the error of opening the control database, or of waiting on
-/// `listener` or `stop`.
+/// Returns the error of opening the control database, of waiting on
+/// `listener` or `stop`, or of accepting a connection other than one that
+/// passes, such as a client that gave up: running out of descriptors would
+/// fail every accept at once, so the starter restarts the process instead.
 pub fn admin(
     data: &Path,
     listener: &UnixListener,
@@ -53,11 +55,17 @@ pub fn admin(
         }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => {
-                warn!(%error, "cannot accept an admin connection");
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
                 continue;
             }
+            Err(error) => return Err(error),
         };
         if let Err(error) = serve(stream, &mut registry, server_key, stop.as_fd(), TIMEOUT) {
             debug!(%error, "admin connection failed");
@@ -258,6 +266,20 @@ mod tests {
         assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
         assert!(began.elapsed() < SHORT * 3, "{:?}", began.elapsed());
         assert_eq!(end_of(client), Reason::Idle);
+    }
+
+    #[test]
+    fn an_accept_that_keeps_failing_ends_the_server() {
+        let data = tempfile::TempDir::new().unwrap();
+        let (not_listening, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&[0]).unwrap();
+        let listener = UnixListener::from(std::os::fd::OwnedFd::from(not_listening));
+        let (_stopper, stop) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop));
+        });
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
     }
 
     #[test]
