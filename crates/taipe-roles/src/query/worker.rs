@@ -112,7 +112,7 @@ impl Worker<'_> {
         // could have replaced the entry itself.
         let at = entries
             .iter()
-            .position(|entry| *entry == named)
+            .position(|entry| entry.lsn == named.lsn && entry.topic_chain == named.topic_chain)
             .ok_or(ShowError::Stale)?;
         let ends = (
             first == 0,
@@ -136,7 +136,7 @@ impl Worker<'_> {
             .zip(docs)
             .map(|(entry, docs)| Around { entry, docs })
             .collect();
-        request.shown(&around, at, ends)
+        request.shown(named.stream, &around, at, ends, index)
     }
 }
 

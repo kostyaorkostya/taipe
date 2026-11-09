@@ -147,7 +147,10 @@ fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
             let resent = log
                 .read_stream(&s, head.generation, *from..from + count)
                 .unwrap();
-            let lines = resent.iter().map(stored_line).collect();
+            let lines = resent
+                .iter()
+                .map(|meta| stored_line(&log.read(meta.lsn, ReadLimit::entries(1)).unwrap()[0]))
+                .collect();
             let mut append = Append::continuing(base, harness(1), lines);
             append.start = append.start.saturating_sub(*shift);
             (s, append)

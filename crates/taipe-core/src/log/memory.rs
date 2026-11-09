@@ -3,8 +3,8 @@ use std::ops::Range;
 
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
-    Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit,
-    Redact, Report, Scrub, StorageError, StreamId, TopicId,
+    Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn,
+    ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -146,7 +146,7 @@ impl LogRead for MemoryLog {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<EntryMeta>, StorageError> {
         let Some(generation) = usize::try_from(generation)
             .ok()
             .and_then(|generation| self.generations(stream).get(generation))
@@ -158,7 +158,7 @@ impl LogRead for MemoryLog {
             .iter()
             .map(|&lsn| self.entries.get(lsn))
             .filter(|entry| seqs.contains(&entry.seq))
-            .cloned()
+            .map(Entry::meta)
             .collect())
     }
 

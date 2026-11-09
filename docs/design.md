@@ -132,7 +132,7 @@ pub trait Logs {
 pub trait LogRead {
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
     fn read_stream(&self, stream: &StreamId, generation: u32, seqs: Range<u64>)
-        -> Result<Vec<Entry>, StorageError>;
+        -> Result<Vec<EntryMeta>, StorageError>;
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
 }
 
@@ -172,6 +172,20 @@ pub struct Entry {
     len: u64,
     digest: Digest,
     kept: Kept,
+    redacted: bool,
+    stored_digest: Digest,
+    topic_chain: Digest,
+}
+
+pub struct EntryMeta {          // an Entry without its stream and kept bytes
+    lsn: Lsn,
+    harness: Harness,
+    generation: u32,
+    seq: u64,
+    offset: u64,
+    len: u64,
+    digest: Digest,
+    stub: bool,
     redacted: bool,
     stored_digest: Digest,
     topic_chain: Digest,
@@ -258,8 +272,10 @@ pub enum Kept {
   consumes. It stops at the limit's entry count or after the entry that
   brings the stored bytes to its byte budget, whichever comes first, and
   returns at least one entry, so a batch is bounded in memory by the
-  budget plus one line under the length ceiling. `read_stream` walks one generation of one stream; the context
-  around a hit (`grep -C`) is a lookup by LSN followed by a `read_stream`.
+  budget plus one line under the length ceiling. `read_stream` walks one generation of one stream,
+  returning each entry without the bytes it keeps, which it does not read;
+  the context around a hit (`grep -C`) is a lookup by LSN followed by a
+  `read_stream`.
   `topic_chain` answers the agreement check without decoding entries: the
   topic's seed for LSN 0, nothing past the last entry. An index records the
   seed too, so it also notices being paired with another topic's log.
@@ -306,6 +322,10 @@ pub trait IndexRead {
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError>;
     fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
         -> Result<Vec<Doc>, StorageError>;
+    fn docs_of(&self, entries: &[Checkpoint])
+        -> Result<Vec<Option<Vec<DocMeta>>>, StorageError>;
+    fn texts_of(&self, entry: Checkpoint, docs: Range<u32>)
+        -> Result<Option<Vec<String>>, StorageError>;
 }
 
 pub trait IndexWrite: IndexRead {
@@ -331,6 +351,17 @@ pub struct Doc {
     pub call: Option<String>,
     pub text: String,
     pub truncated: bool,
+}
+
+pub struct DocMeta {            // a Doc without its key, its text's bytes as len
+    pub id: DocId,
+    pub ts: Option<Timestamp>,
+    pub session: Option<SessionId>,
+    pub agent: Option<String>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub call: Option<String>,
+    pub len: usize,
 }
 
 pub enum DocKey {
@@ -607,14 +638,17 @@ index's docs:
 | Command | Built from |
 |---|---|
 | `search` | `search` |
-| `show` | the hit's LSN, then `read_stream` before and after it (`grep -C`), then the docs the index holds for each entry |
+| `show` | the hit's LSN, then `read_stream` before and after it (`grep -C`), then the docs the index holds for each entry (`docs_of`), then the texts of those it shows (`texts_of`) |
 | `session X` | `search` with no terms, sessions `[X]`, oldest first |
 | `sessions` | `search` with no terms, collapsed by session, newest first |
 
 - The query worker answers two requests: `search`, and `show`, which reads
   the entry a hit names and up to 50 entries of its stream's generation on
-  either side, then the docs the index holds for each, all in one read of
-  the index. It shows docs rather than the entries' bytes: the index
+  either side without their bytes, then the docs the index holds for each,
+  all in one read of the index and without their texts, then, entry by
+  entry, the texts of the docs it shows. So it reads little more than it
+  sends, however long the lines around the entry. It shows docs rather
+  than the entries' bytes: the index
   already parsed every entry once, a line it could not parse is a doc of
   its raw text, and an entry that crashed the indexer is a doc saying so,
   so the worker parses nothing. Raw lines would not fit one wire message
@@ -627,7 +661,9 @@ index's docs:
   refuses the reference unless the context still holds the entry it
   checked: a rollback between the two reads is reported, not answered. An
   entry the index does not hold with that topic chain has no docs to show:
-  the named one is refused as stale, and the context stops there.
+  the named one is refused as stale, and the context stops there. Each read
+  of texts checks the entry's checkpoint again, so an index rewound after
+  its docs were listed is reported as stale too.
 - Context counts entries with docs, at most 10 on each side; those
   without, such as metadata records and copies indexed under another
   stream, are passed over. The named entry gets up to 32 KiB, then the

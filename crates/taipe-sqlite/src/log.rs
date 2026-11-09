@@ -5,8 +5,8 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, Harness, Head, Kept, LogRead, LogWrite, Lsn,
-    ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
+    Append, AppendError, Appended, Digest, Entry, EntryMeta, Harness, Head, Kept, LogRead,
+    LogWrite, Lsn, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
 };
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -113,7 +113,7 @@ impl LogRead for SqliteLog {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<EntryMeta>, StorageError> {
         self.db.read_stream(stream, generation, seqs)
     }
 

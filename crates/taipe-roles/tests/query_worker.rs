@@ -7,17 +7,17 @@ use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::index::{
-    Bump, DocId, DocRef, Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser,
-    Parsers, Step, Watch,
+    Bump, Checkpoint, Doc, DocId, DocRef, Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind,
+    MemoryIndex, Parser, Parsers, Step, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::{
-    self, Digest, Entry, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog, ReadLimit,
-    StorageError, StreamId, TopicId, Unredacted,
+    self, Digest, Entry, EntryMeta, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog,
+    ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, Interrupt, MAX_CONTEXT, MemoryReaders, Query, Readers,
-    SHOW_BYTES, SearchIndex, Shown, TextPosition,
+    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Interrupt, MAX_CONTEXT, MemoryReaders, Page,
+    Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
 use taipe_ipc::{BuildId, Cancels, Client, Error, Unanswered};
 use taipe_roles::query::{
@@ -366,7 +366,7 @@ impl LogRead for RolledBack {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<EntryMeta>, StorageError> {
         self.after.read_stream(stream, generation, seqs)
     }
 
@@ -406,6 +406,73 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
     let mut rolled_back = RolledBack { before, after };
     assert_eq!(
         Worker::new(&mut rolled_back).show(show(x1, 1, 1)),
+        Err(ShowError::Stale)
+    );
+}
+
+/// An index rewound between `show`'s two reads of it: it lists an entry's
+/// docs, then no longer holds the entry when their texts are read.
+struct Rewinding {
+    log: MemoryLog,
+    index: GrepSearch<MemoryIndex>,
+}
+
+impl IndexRead for Rewinding {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.index.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.index.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.index.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.index.scan(after, upto, limit)
+    }
+
+    fn texts_of(&self, _: Checkpoint, _: Range<u32>) -> Result<Option<Vec<String>>, StorageError> {
+        Ok(None)
+    }
+}
+
+impl taipe_core::search::Search for Rewinding {
+    fn search(
+        &self,
+        query: &Query,
+        interrupt: &Interrupt,
+    ) -> Result<Page, taipe_core::search::SearchError> {
+        taipe_core::search::Search::search(&self.index, query, interrupt)
+    }
+}
+
+impl Readers for Rewinding {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(&self.log))
+    }
+
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok(Some(self))
+    }
+}
+
+#[test]
+fn show_refuses_an_entry_the_index_dropped_while_it_read() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let index = GrepSearch::new(index_of(&log, Lsn::MAX));
+    let alpha5 = reference(&log, 6);
+    let mut rewinding = Rewinding { log, index };
+    assert_eq!(
+        Worker::new(&mut rewinding).show(show(alpha5, 1, 1)),
         Err(ShowError::Stale)
     );
 }

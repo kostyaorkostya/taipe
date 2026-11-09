@@ -24,6 +24,7 @@ macro_rules! index_conformance {
             rewind_inside_a_batch_keeps_its_earlier_entries,
             scan_respects_after_upto_and_limit,
             docs_of_gives_the_docs_of_each_entry_held_as_named,
+            texts_of_gives_the_texts_of_an_entry_held_as_named,
             docs_keep_every_field,
             first_copy_of_a_record_wins,
             copies_differ_by_n,
@@ -264,47 +265,64 @@ pub fn scan_respects_after_upto_and_limit(index: &mut dyn IndexWrite) {
     assert_eq!(scan(Some(id(3, 0)), 3, usize::MAX), Vec::<String>::new());
 }
 
-pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexWrite) {
+/// A stale checkpoint at LSN 3, for [`held_docs`].
+const STALE: Checkpoint = Checkpoint {
+    lsn: Lsn(3),
+    topic_chain: Digest::EMPTY_CHAIN,
+};
+
+/// Applies docs to entries 1 and 3 of `index`, and returns them.
+fn held_docs(index: &mut dyn IndexWrite) -> [Doc; 3] {
     reset(index);
-    apply(
-        index,
-        3,
-        vec![
-            doc(1, 0, "a", "a0"),
-            doc(1, 1, "a", "a1"),
-            doc(3, 0, "c", "c0"),
-        ],
-    );
-    let stale = Checkpoint {
-        lsn: Lsn(3),
-        topic_chain: chain(2),
-    };
+    let docs = [
+        Doc {
+            session: Some(SessionId::from("s")),
+            tool: Some("t".to_owned()),
+            ..doc(1, 0, "a", "naïve a0")
+        },
+        doc(1, 1, "a", "a1"),
+        doc(3, 0, "c", "c0"),
+    ];
+    apply(index, 3, &docs);
+    docs
+}
+
+pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexWrite) {
+    let [a0, a1, c0] = held_docs(index);
     let named = [
         checkpoint(1),
         checkpoint(2),
-        stale,
+        STALE,
         checkpoint(3),
         checkpoint(4),
         checkpoint(0),
     ];
-    let texts: Vec<Option<Vec<String>>> = index
-        .docs_of(&named)
-        .unwrap()
-        .into_iter()
-        .map(|docs| docs.map(|docs| docs.into_iter().map(|doc| doc.text).collect()))
-        .collect();
-    let held = |texts: &[&str]| Some(texts.iter().map(|&text| text.to_owned()).collect());
+    assert_eq!(a0.meta().len, "naïve a0".len());
     assert_eq!(
-        texts,
+        index.docs_of(&named).unwrap(),
         [
-            held(&["a0", "a1"]),
-            held(&[]),
+            Some(vec![a0.meta(), a1.meta()]),
+            Some(Vec::new()),
             None,
-            held(&["c0"]),
+            Some(vec![c0.meta()]),
             None,
             None
         ]
     );
+}
+
+pub fn texts_of_gives_the_texts_of_an_entry_held_as_named(index: &mut dyn IndexWrite) {
+    held_docs(index);
+    let texts = |entry, docs| index.texts_of(entry, docs).unwrap();
+    let held = |texts: &[&str]| Some(texts.iter().map(|&text| text.to_owned()).collect());
+    assert_eq!(texts(checkpoint(1), 0..2), held(&["naïve a0", "a1"]));
+    assert_eq!(texts(checkpoint(1), 1..u32::MAX), held(&["a1"]));
+    assert_eq!(texts(checkpoint(1), 2..5), held(&[]));
+    assert_eq!(texts(checkpoint(2), 0..1), held(&[]));
+    assert_eq!(texts(checkpoint(3), 0..1), held(&["c0"]));
+    assert_eq!(texts(STALE, 0..1), None);
+    assert_eq!(texts(checkpoint(4), 0..1), None);
+    assert_eq!(texts(checkpoint(0), 0..1), None);
 }
 
 pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {

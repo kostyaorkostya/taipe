@@ -79,12 +79,14 @@ pub trait LogRead {
     /// admits.
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;
 
+    /// Returns the entries of `stream`'s `generation` whose seqs are in
+    /// `seqs`, in seq order, without the bytes they keep.
     fn read_stream(
         &self,
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError>;
+    ) -> Result<Vec<EntryMeta>, StorageError>;
 
     /// Returns the topic chain up to and including `lsn`: the empty chain for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
@@ -398,6 +400,40 @@ impl Entry {
     pub fn is_stub(&self) -> bool {
         self.kept.is_stub()
     }
+
+    #[must_use]
+    pub fn meta(&self) -> EntryMeta {
+        EntryMeta {
+            lsn: self.lsn,
+            harness: self.harness.clone(),
+            generation: self.generation,
+            seq: self.seq,
+            offset: self.offset,
+            len: self.len,
+            digest: self.digest,
+            stub: self.is_stub(),
+            redacted: self.redacted,
+            stored_digest: self.stored_digest,
+            topic_chain: self.topic_chain,
+        }
+    }
+}
+
+/// An [`Entry`] of a stream [`LogRead::read_stream`] read, without the
+/// stream and the bytes it keeps.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EntryMeta {
+    pub lsn: Lsn,
+    pub harness: Harness,
+    pub generation: u32,
+    pub seq: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub digest: Digest,
+    pub stub: bool,
+    pub redacted: bool,
+    pub stored_digest: Digest,
+    pub topic_chain: Digest,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]

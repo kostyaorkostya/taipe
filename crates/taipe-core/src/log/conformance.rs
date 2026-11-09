@@ -13,9 +13,9 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, Entry, Harness, Head, IdentityId, Kept, Line,
-    LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub, StreamId, TopicId,
-    Unredacted,
+    Append, AppendError, Appended, Corrupt, Digest, Entry, EntryMeta, Harness, Head, IdentityId,
+    Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub,
+    StreamId, TopicId, Unredacted,
 };
 
 #[macro_export]
@@ -215,7 +215,12 @@ fn all(log: &dyn Log) -> Vec<Entry> {
     read(log, Lsn(0), ReadLimit::UNLIMITED)
 }
 
-fn entries_of(log: &dyn Log, stream: &StreamId, generation: u32, seqs: Range<u64>) -> Vec<Entry> {
+fn entries_of(
+    log: &dyn Log,
+    stream: &StreamId,
+    generation: u32,
+    seqs: Range<u64>,
+) -> Vec<EntryMeta> {
     log.read_stream(stream, generation, seqs)
         .expect("read_stream")
 }
@@ -523,10 +528,19 @@ pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {
     seed(log, &other, B);
     commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B));
 
-    let bytes = |entries: Vec<Entry>| -> Vec<Bytes> { entries.iter().map(whole).collect() };
-    assert_eq!(bytes(entries_of(log, &s, 0, 1..3)), bytes_of(&A[1..3]));
-    assert_eq!(bytes(entries_of(log, &s, 0, 2..10)), bytes_of(&A[2..]));
-    assert_eq!(bytes(entries_of(log, &s, 1, 0..1)), bytes_of(&B[..1]));
+    let entries = all(log);
+    let metas = |generation: u32, bytes: &[&str]| -> Vec<EntryMeta> {
+        let bytes = bytes_of(bytes);
+        entries
+            .iter()
+            .filter(|entry| entry.stream == s && entry.generation == generation)
+            .filter(|entry| bytes.contains(&whole(entry)))
+            .map(Entry::meta)
+            .collect()
+    };
+    assert_eq!(entries_of(log, &s, 0, 1..3), metas(0, &A[1..3]));
+    assert_eq!(entries_of(log, &s, 0, 2..10), metas(0, &A[2..]));
+    assert_eq!(entries_of(log, &s, 1, 0..1), metas(1, &B[..1]));
     assert_eq!(entries_of(log, &s, 0, 3..5), Vec::new());
     assert_eq!(entries_of(log, &s, 2, 0..u64::MAX), Vec::new());
     assert_eq!(entries_of(log, &stream(2, "a"), 0, 0..u64::MAX), Vec::new());
@@ -600,7 +614,8 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
         }
     );
 
-    let entries = entries_of(log, &s, 0, head.seq..next.seq);
+    let entries = all(log);
+    let entries = &entries[A.len()..];
     let stubbed = &entries[1];
     assert!(stubbed.is_stub());
     assert_eq!(stubbed.kept, kept(LONG, 8, 6));
@@ -744,9 +759,9 @@ pub fn stub_is_redacted_at_both_ends(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let line = "s3cr3t, then a long middle that is cut out, then s3cr3t\n";
-    let next = commit(log, &s, append_lines(head, vec![stub(line, 10, 10)]));
-    let entries = entries_of(log, &s, 0, head.seq..next.seq);
-    let redacted = &entries[0];
+    commit(log, &s, append_lines(head, vec![stub(line, 10, 10)]));
+    let entries = all(log);
+    let redacted = &entries[A.len()];
     assert!(redacted.redacted && redacted.is_stub());
     assert_eq!(
         redacted.kept,

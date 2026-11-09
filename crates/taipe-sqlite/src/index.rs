@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
@@ -8,14 +9,14 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, KeyRef, Kind,
-    SessionId, Timestamp, docs_of,
+    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, Header, IndexRead, IndexWrite, KeyRef,
+    Kind, SessionId, Timestamp,
 };
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
 use taipe_core::search::{Interrupt, Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::schema::Schema;
 use crate::sql::{RowExt, bound, path_bytes};
 use crate::wal::retry_recovery;
@@ -180,8 +181,16 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| self.db.scan(after, upto, limit))
     }
 
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
         retry_recovery(|| self.db.docs_of(entries))
+    }
+
+    fn texts_of(
+        &self,
+        entry: Checkpoint,
+        docs: Range<u32>,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        retry_recovery(|| self.db.texts_of(entry, docs.clone()))
     }
 }
 
@@ -211,16 +220,14 @@ impl IndexDb {
 
     fn docs(&self, after: Option<DocId>, upto: Lsn, limit: usize) -> Result<Vec<Doc>> {
         let (lsn, n) = after.map_or((-1, 0), |after| (bound(after.lsn.0), i64::from(after.n)));
-        let mut stmt = self.conn.prepare_cached(
-            concat!(
-                "SELECT ",
-                doc_columns!(),
-                " FROM docs
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT ",
+            doc_columns!(),
+            " FROM docs
                  WHERE (lsn, n) > (:lsn, :n) AND lsn <= :upto
                  ORDER BY lsn, n
                  LIMIT :limit"
-            ),
-        )?;
+        ))?;
         let docs = stmt.query_map(
             named_params! {
                 ":lsn": lsn,
@@ -231,6 +238,49 @@ impl IndexDb {
             doc,
         )?;
         Ok(docs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs `read` in one read transaction, so that an indexer rewinding
+    /// meanwhile cannot pair a checkpoint with the docs of the entry that
+    /// replaced it.
+    fn in_one_read<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let read = read()?;
+        tx.finish()?;
+        Ok(read)
+    }
+
+    /// Returns whether the index holds `entry` with its topic chain.
+    fn holds(&self, entry: Checkpoint) -> Result<bool> {
+        Ok(entry.lsn != Lsn(0) && self.conn.checkpoint_at_or_before(entry.lsn)? == entry)
+    }
+
+    fn doc_metas(&self, lsn: Lsn) -> Result<Vec<DocMeta>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT lsn, n, ts, session, agent, kind, tool, call, octet_length(text) AS len
+             FROM docs
+             WHERE lsn = :lsn
+             ORDER BY n",
+        )?;
+        let docs = stmt.query_map(named_params! { ":lsn": bound(lsn.0) }, doc_meta)?;
+        Ok(docs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn texts(&self, lsn: Lsn, docs: Range<u32>) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT text FROM docs
+             WHERE lsn = :lsn AND n >= :start AND n < :end
+             ORDER BY n",
+        )?;
+        let texts = stmt.query_map(
+            named_params! {
+                ":lsn": bound(lsn.0),
+                ":start": docs.start,
+                ":end": docs.end,
+            },
+            |row| row.get("text"),
+        )?;
+        Ok(texts.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -256,13 +306,33 @@ impl IndexRead for IndexDb {
         Ok(self.docs(after, upto, limit)?)
     }
 
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
-        // One read transaction, so that an indexer rewinding meanwhile cannot
-        // pair a checkpoint with the docs of the entry that replaced it.
-        let tx = self.conn.unchecked_transaction().map_err(Error::from)?;
-        let docs = docs_of(self, entries)?;
-        tx.finish().map_err(Error::from)?;
-        Ok(docs)
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+        Ok(self.in_one_read(|| {
+            entries
+                .iter()
+                .map(|&entry| {
+                    if self.holds(entry)? {
+                        self.doc_metas(entry.lsn).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect()
+        })?)
+    }
+
+    fn texts_of(
+        &self,
+        entry: Checkpoint,
+        docs: Range<u32>,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        Ok(self.in_one_read(|| {
+            if self.holds(entry)? {
+                self.texts(entry.lsn, docs).map(Some)
+            } else {
+                Ok(None)
+            }
+        })?)
     }
 }
 
@@ -293,8 +363,16 @@ macro_rules! read_through_db {
             fn docs_of(
                 &self,
                 entries: &[Checkpoint],
-            ) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+            ) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
                 self.db.docs_of(entries)
+            }
+
+            fn texts_of(
+                &self,
+                entry: Checkpoint,
+                docs: Range<u32>,
+            ) -> Result<Option<Vec<String>>, StorageError> {
+                self.db.texts_of(entry, docs)
             }
         }
 
@@ -485,6 +563,22 @@ impl<'c> IndexTx<'c> {
         }
         Ok(())
     }
+}
+
+fn doc_meta(row: &Row<'_>) -> rusqlite::Result<DocMeta> {
+    Ok(DocMeta {
+        id: DocId {
+            lsn: Lsn(row.get("lsn")?),
+            n: row.get("n")?,
+        },
+        ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
+        session: row.get::<_, Option<String>>("session")?.map(SessionId),
+        agent: row.get("agent")?,
+        kind: row.get::<_, KindCode>("kind")?.0,
+        tool: row.get("tool")?,
+        call: row.get("call")?,
+        len: row.get("len")?,
+    })
 }
 
 pub(crate) fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {

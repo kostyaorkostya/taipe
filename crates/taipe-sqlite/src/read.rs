@@ -5,7 +5,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub,
+    Digest, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub,
     StorageError, StreamId, TopicId, TopicProblem,
 };
 
@@ -88,19 +88,19 @@ impl LogDb {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>> {
-        let mut decoder = self.decoder.borrow_mut();
-        let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT ",
-            entry_columns!(),
-            " FROM streams s
-              JOIN entries e ON e.stream = s.id
-              JOIN harnesses h ON h.id = e.harness
-              WHERE s.identity = :identity AND s.path = :path
-                AND e.generation = :generation
-                AND e.seq >= :start AND e.seq < :end
-              ORDER BY e.seq",
-        ))?;
+    ) -> Result<Vec<EntryMeta>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.lsn, h.name, e.generation, e.seq, e.offset, e.digest, e.suffix_len,
+                    e.redacted_len, e.len,
+                    coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain
+             FROM streams s
+             JOIN entries e ON e.stream = s.id
+             JOIN harnesses h ON h.id = e.harness
+             WHERE s.identity = :identity AND s.path = :path
+               AND e.generation = :generation
+               AND e.seq >= :start AND e.seq < :end
+             ORDER BY e.seq",
+        )?;
         let rows = stmt.query_map(
             named_params! {
                 ":identity": stream.identity.0,
@@ -109,7 +109,7 @@ impl LogDb {
                 ":start": bound(seqs.start),
                 ":end": bound(seqs.end),
             },
-            |row| entry(row, &mut decoder),
+            entry_meta,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -277,7 +277,7 @@ impl LogRead for LogDb {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<EntryMeta>, StorageError> {
         Ok(self.stream_entries(stream, generation, seqs)?)
     }
 
@@ -290,6 +290,23 @@ impl Scrub for LogDb {
     fn scrub(&self) -> Result<Report, StorageError> {
         Ok(self.check()?)
     }
+}
+
+fn entry_meta(row: &Row<'_>) -> rusqlite::Result<EntryMeta> {
+    let redacted_len: Option<u64> = row.get("redacted_len")?;
+    Ok(EntryMeta {
+        lsn: Lsn(row.get("lsn")?),
+        harness: Harness(row.get("name")?),
+        generation: row.get("generation")?,
+        seq: row.get("seq")?,
+        offset: row.get("offset")?,
+        len: row.get("len")?,
+        digest: row.digest("digest")?,
+        stub: row.get::<_, Option<u64>>("suffix_len")?.is_some(),
+        redacted: redacted_len.is_some(),
+        stored_digest: row.digest("stored_digest")?,
+        topic_chain: row.digest("topic_chain")?,
+    })
 }
 
 fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {

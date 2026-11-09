@@ -7,6 +7,7 @@ mod trigram;
 mod watch;
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub use bumpalo::Bump;
 pub use indexer::{IndexError, Indexer, Recovery, Step};
@@ -38,11 +39,22 @@ pub trait IndexRead {
     fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
     -> Result<Vec<Doc>, StorageError>;
 
-    /// Returns the docs of each of `entries` as stored, or `None` for one the
-    /// index does not hold with that topic chain at that LSN. A store that
-    /// others write reads them all from one state of the index.
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+    /// Returns the docs of each of `entries` as stored, without their texts,
+    /// or `None` for one the index does not hold with that topic chain at
+    /// that LSN. A store that others write reads them all from one state of
+    /// the index.
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
         docs_of(self, entries)
+    }
+
+    /// Returns the texts of the docs of `entry` numbered in `docs`, or `None`
+    /// if the index does not hold `entry` with that topic chain at that LSN.
+    fn texts_of(
+        &self,
+        entry: Checkpoint,
+        docs: Range<u32>,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        texts_of(self, entry, docs)
     }
 }
 
@@ -55,20 +67,45 @@ pub trait IndexRead {
 pub fn docs_of<I: IndexRead + ?Sized>(
     index: &I,
     entries: &[Checkpoint],
-) -> Result<Vec<Option<Vec<Doc>>>, StorageError> {
+) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
     entries
         .iter()
-        .map(|entry| {
-            if entry.lsn == Lsn(0) || index.checkpoint_at_or_before(entry.lsn)? != *entry {
-                return Ok(None);
-            }
-            let before = DocId {
-                lsn: Lsn(entry.lsn.0 - 1),
-                n: u32::MAX,
-            };
-            index.scan(Some(before), entry.lsn, usize::MAX).map(Some)
-        })
+        .map(|&entry| Ok(held(index, entry)?.map(|docs| docs.iter().map(Doc::meta).collect())))
         .collect()
+}
+
+/// Reads what [`IndexRead::texts_of`] returns through `index`'s other
+/// methods.
+///
+/// # Errors
+///
+/// Returns the first error `index` does.
+pub fn texts_of<I: IndexRead + ?Sized>(
+    index: &I,
+    entry: Checkpoint,
+    docs: Range<u32>,
+) -> Result<Option<Vec<String>>, StorageError> {
+    Ok(held(index, entry)?.map(|held| {
+        held.into_iter()
+            .filter(|doc| docs.contains(&doc.id.n))
+            .map(|doc| doc.text)
+            .collect()
+    }))
+}
+
+/// Returns the docs of `entry`, or `None` if `index` does not hold it.
+fn held<I: IndexRead + ?Sized>(
+    index: &I,
+    entry: Checkpoint,
+) -> Result<Option<Vec<Doc>>, StorageError> {
+    if entry.lsn == Lsn(0) || index.checkpoint_at_or_before(entry.lsn)? != entry {
+        return Ok(None);
+    }
+    let before = DocId {
+        lsn: Lsn(entry.lsn.0 - 1),
+        n: u32::MAX,
+    };
+    index.scan(Some(before), entry.lsn, usize::MAX).map(Some)
 }
 
 pub trait IndexWrite: IndexRead {
@@ -271,7 +308,35 @@ pub struct Doc {
     pub truncated: bool,
 }
 
+/// A [`Doc`] as [`IndexRead::docs_of`] returns it: without its key, and
+/// with the length of its text, in bytes, in place of the text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DocMeta {
+    pub id: DocId,
+    pub ts: Option<Timestamp>,
+    pub session: Option<SessionId>,
+    pub agent: Option<String>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub call: Option<String>,
+    pub len: usize,
+}
+
 impl Doc {
+    #[must_use]
+    pub fn meta(&self) -> DocMeta {
+        DocMeta {
+            id: self.id,
+            ts: self.ts,
+            session: self.session.clone(),
+            agent: self.agent.clone(),
+            kind: self.kind,
+            tool: self.tool.clone(),
+            call: self.call.clone(),
+            len: self.text.len(),
+        }
+    }
+
     #[must_use]
     pub fn view(&self) -> DocRef<'_> {
         DocRef {

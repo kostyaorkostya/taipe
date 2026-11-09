@@ -2,7 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, Entry, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId, TopicId,
+    Digest, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
+    TopicId,
 };
 
 use crate::read::LogDb;
@@ -62,7 +63,7 @@ impl LogRead for SqliteReader {
         stream: &StreamId,
         generation: u32,
         seqs: Range<u64>,
-    ) -> Result<Vec<Entry>, StorageError> {
+    ) -> Result<Vec<EntryMeta>, StorageError> {
         retry_recovery(|| self.db.read_stream(stream, generation, seqs.clone()))
     }
 
@@ -84,8 +85,9 @@ mod tests {
     use rusqlite::Connection;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Append, AppendError, Appended, Digest, Entry, Head, LogRead, LogWrite, Lsn, ProblemKind,
-        ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId, TopicProblem,
+        Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn,
+        ProblemKind, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
+        TopicProblem,
     };
     use tempfile::TempDir;
 
@@ -125,7 +127,7 @@ mod tests {
             stream: &StreamId,
             generation: u32,
             seqs: Range<u64>,
-        ) -> Result<Vec<Entry>, StorageError> {
+        ) -> Result<Vec<EntryMeta>, StorageError> {
             self.reader.read_stream(stream, generation, seqs)
         }
 
