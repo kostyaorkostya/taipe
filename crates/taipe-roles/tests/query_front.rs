@@ -571,6 +571,38 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
     }
 }
 
+#[compio::test]
+async fn a_cli_that_never_reads_is_dropped_and_frees_its_slot() {
+    let mut config = config();
+    config.accepting.write_timeout = Duration::from_millis(200);
+    config.max_connections_per_identity = std::num::NonZeroUsize::MIN;
+    let front = front_with(config, 1).await;
+    let mut probe = connect(&front, OTHER).await;
+    let page = probe.page("long").await.unwrap();
+    let show = ShowArgs {
+        entry: page.hits[0].entry,
+        before: 0,
+        after: 0,
+        from: None,
+    };
+    let mut cli = connect(&front, READER).await;
+    let mut hello = Vec::new();
+    QueryServer::new(Hello {
+        max_in_flight: 1000,
+    })
+    .drain_output(&mut hello);
+    cli.client = QueryClient::new();
+    cli.client.push(&hello);
+    cli.client.next_event().unwrap();
+    for _ in 0..60 {
+        cli.client.show(&show).unwrap();
+    }
+    cli.flush().await;
+    compio::time::sleep(Duration::from_secs(1)).await;
+    let mut second = connect(&front, READER).await;
+    assert!(second.page("alpha").await.is_ok());
+}
+
 /// Reads `stream` until the server closes it.
 async fn read_until_closed(stream: &mut UnixStream) {
     loop {

@@ -123,6 +123,14 @@ pub struct Accepting {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub drain_timeout: Duration,
+    /// How long one write to a client may take before the front drops the
+    /// connection, such as `30s`: a client that stops reading holds its
+    /// connection and buffers no longer.
+    #[serde(
+        default = "Accepting::default_write_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub write_timeout: Duration,
 }
 
 impl Default for Accepting {
@@ -133,6 +141,7 @@ impl Default for Accepting {
             handshake_timeout_min: Self::default_handshake_timeout_min(),
             handshake_timeout_max: Self::default_handshake_timeout_max(),
             drain_timeout: Self::default_drain_timeout(),
+            write_timeout: Self::default_write_timeout(),
         }
     }
 }
@@ -174,6 +183,10 @@ impl Accepting {
 
     fn default_drain_timeout() -> Duration {
         Duration::from_secs(10)
+    }
+
+    fn default_write_timeout() -> Duration {
+        Duration::from_secs(30)
     }
 
     /// Draws the time a connection is given for its handshake, once per
@@ -230,6 +243,11 @@ impl Gate {
 
     pub fn acl(&self) -> &Client<Acl> {
         &self.acl
+    }
+
+    /// Returns how long one write to a client may take.
+    pub fn write_timeout(&self) -> Duration {
+        self.accepting.write_timeout
     }
 
     /// Returns whether the front is stopping, so that a connection that
@@ -657,8 +675,9 @@ impl<S: Session> Connection<S> {
     }
 
     /// Writes the server's output, sealed into frames, until it finishes,
-    /// then shuts `writer`.
-    pub async fn write(&self, mut writer: impl AsyncWrite) -> io::Result<()> {
+    /// then shuts `writer`. Fails once one write takes longer than
+    /// `timeout`, as for a client that stopped reading.
+    pub async fn write(&self, mut writer: impl AsyncWrite, timeout: Duration) -> io::Result<()> {
         let mut plaintext = Vec::new();
         let mut batch = Vec::new();
         loop {
@@ -681,7 +700,10 @@ impl<S: Session> Connection<S> {
             }
             let wrote = !batch.is_empty();
             if wrote {
-                let BufResult(written, back) = writer.write_all(batch).await;
+                let BufResult(written, back) =
+                    compio::time::timeout(timeout, writer.write_all(batch))
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
                 batch = back;
                 written?;
                 batch.clear();

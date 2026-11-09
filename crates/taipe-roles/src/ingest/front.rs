@@ -233,7 +233,7 @@ impl Front {
             .await;
             read
         };
-        let writing = pin!(connection.write(writer));
+        let writing = pin!(connection.write(writer, self.gate.write_timeout()));
         match select(writing, pin!(work)).await {
             Either::Left((written, _)) => written,
             Either::Right((Err(error), _)) => Err(error),

@@ -52,6 +52,7 @@ const ACCEPTING: Accepting = Accepting {
     handshake_timeout_min: Duration::from_secs(10),
     handshake_timeout_max: Duration::from_secs(10),
     drain_timeout: Duration::from_secs(10),
+    write_timeout: Duration::from_secs(10),
 };
 
 /// Returns the X25519 public key of the private key of `n` bytes.

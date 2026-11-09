@@ -1318,7 +1318,9 @@ ingest server's redaction rules did not recognise when it arrived.
   per identity and 256 per topic; one past them is answered `BUSY` with a
   jittered wait. A CLI that goes away has its queued requests skipped and
   its running one cancelled through the cancels table. One with nothing
-  in flight for 30 s ends with `IDLE`.
+  in flight for 30 s ends with `IDLE`. Either front drops a connection
+  one of whose writes takes longer than 30 s, as `IDLE` cannot reach a
+  client that stopped reading.
 - The query front's memory is bounded by its caps, for a small host
   shared with other services. A connection has at most 2 requests read
   and unanswered, and is not read while more than a message of answers
