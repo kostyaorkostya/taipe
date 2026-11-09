@@ -3,11 +3,15 @@
 //! have changed; ingestion decides what that means for the server.
 
 mod config;
+mod discover;
 mod harness;
 mod read;
 mod root;
+mod upload;
 
 pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
+pub use discover::{Changed, Changes, Discover, Waiting};
 pub use harness::{FileKind, Harness};
 pub use read::{Batch, LineLimit, LineReader, Stop, read_whole};
 pub use root::{FileId, Found, Root, Walk};
+pub use upload::{Answer, Fault, Limits, MemoryUpload, Ticket, Upload, UploadError};
