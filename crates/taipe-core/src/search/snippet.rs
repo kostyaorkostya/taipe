@@ -33,7 +33,10 @@ mod tests {
     use crate::search::matcher::Matcher;
 
     fn matcher(terms: &[&str]) -> Matcher {
-        Matcher::new(&terms.iter().map(|&t| t.to_owned()).collect::<Vec<_>>(), &[])
+        Matcher::new(
+            &terms.iter().map(|&t| t.to_owned()).collect::<Vec<_>>(),
+            &[],
+        )
     }
 
     #[test]

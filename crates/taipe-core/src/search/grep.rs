@@ -57,7 +57,10 @@ impl<I: IndexRead> Search for GrepSearch<I> {
             }
             let mut timeline = plan.timeline(&bump);
             for doc in ordered {
-                if timeline.push(&DocView::from(doc), |_| Ok(false))?.is_break() {
+                if timeline
+                    .push(&DocView::from(doc), |_| Ok(false))?
+                    .is_break()
+                {
                     break;
                 }
             }

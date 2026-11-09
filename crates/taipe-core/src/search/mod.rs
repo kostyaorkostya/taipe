@@ -22,7 +22,10 @@ pub use show::{
     ShownEntry, TextPosition,
 };
 
-use crate::index::{Checkpoint, DocId, Kind, NulInTerm, SessionId, Timestamp};
+use crate::index::{
+    Checkpoint, DocId, Kind, MAX_ID_BYTES, NulInTerm, SessionId, Timestamp, UnknownName,
+    VariantArray,
+};
 use crate::log::{Digest, Lsn, StorageError};
 
 /// What implementations of [`Search`] share, so that they check, rank and
@@ -60,10 +63,10 @@ pub const RELEVANCE_CAP: usize = 2_000;
 /// Longest [`Snippet::text`], in bytes.
 pub const SNIPPET_BYTES: usize = 240;
 
+/// A search. `C` is its cursor: [`Cursor`] on the server, and the bytes
+/// the server made on a client, which does not read them.
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-/// A search, its cursor `C` being the core's [`Cursor`] except where it
-/// travels as the server made it.
 pub struct Query<C = Cursor> {
     /// Each must appear in a doc's text, ignoring case.
     pub terms: Vec<String>,
@@ -98,6 +101,79 @@ impl<C> Default for Query<C> {
     }
 }
 
+impl<C> Query<C> {
+    /// Checks the query against the caps, whatever its cursor: every list
+    /// short enough, every item of it short enough, no term empty or holding
+    /// NUL, and some term long enough to search for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SearchError`] of the first cap the query passes.
+    pub fn check(&self) -> Result<(), SearchError> {
+        if !(1..=MAX_LIMIT).contains(&self.limit) {
+            return Err(SearchError::Limit(self.limit));
+        }
+        let filter = &self.filter;
+        for (list, len, max) in [
+            ("terms", self.terms.len() + self.exclude.len(), MAX_TERMS),
+            ("sessions", filter.sessions.len(), MAX_LISTED),
+            (
+                "excluded sessions",
+                filter.exclude_sessions.len(),
+                MAX_LISTED,
+            ),
+            ("kinds", filter.kinds.len(), Kind::VARIANTS.len()),
+            ("tools", filter.tools.len(), MAX_LISTED),
+            ("excluded entries", self.exclude_entries.len(), MAX_EXCLUDED),
+            ("excluded texts", self.exclude_texts.len(), MAX_EXCLUDED),
+        ] {
+            if len > max {
+                return Err(SearchError::TooMany { list, len, max });
+            }
+        }
+        let session = |session: &SessionId| session.0.len();
+        check_lengths(
+            "terms",
+            self.terms.iter().chain(&self.exclude).map(String::len),
+            MAX_TERM_BYTES,
+        )?;
+        check_lengths(
+            "sessions",
+            filter.sessions.iter().map(session),
+            MAX_ID_BYTES,
+        )?;
+        check_lengths(
+            "excluded sessions",
+            filter.exclude_sessions.iter().map(session),
+            MAX_ID_BYTES,
+        )?;
+        check_lengths("tools", filter.tools.iter().map(String::len), MAX_ID_BYTES)?;
+        for term in self.terms.iter().chain(&self.exclude) {
+            if term.is_empty() {
+                return Err(SearchError::EmptyTerm);
+            }
+            if term.contains('\0') {
+                return Err(NulInTerm.into());
+            }
+        }
+        if !self.terms.is_empty() && self.terms.iter().all(|term| term.chars().nth(2).is_none()) {
+            return Err(SearchError::ShortTerms);
+        }
+        Ok(())
+    }
+}
+
+fn check_lengths(
+    list: &'static str,
+    mut lens: impl Iterator<Item = usize>,
+    max: usize,
+) -> Result<(), SearchError> {
+    match lens.find(|&len| len > max) {
+        Some(len) => Err(SearchError::TooLong { list, len, max }),
+        None => Ok(()),
+    }
+}
+
 /// An entry by its LSN and the topic chain at it, which tells whether the
 /// log or the index still holds the same entry there.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -120,7 +196,8 @@ pub struct Filter {
 }
 
 /// How a page is ordered. The time orders sort by [`TimeKey`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, strum::VariantArray, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Order {
     /// By BM25 over the terms, blended with recency at the top. Without
@@ -128,6 +205,22 @@ pub enum Order {
     Relevance,
     Newest,
     Oldest,
+}
+
+impl Order {
+    /// Returns the order's name, such as `newest`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+}
+
+impl std::str::FromStr for Order {
+    type Err = UnknownName;
+
+    fn from_str(name: &str) -> Result<Self, UnknownName> {
+        UnknownName::find(name, Self::VARIANTS, Self::name)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -7,13 +7,10 @@ use super::matcher::Matcher;
 use super::rank::{Candidate, rank};
 use super::snippet::snippet;
 use super::{
-    After, Cursor, EntryRef, Hit, Interrupt, MAX_EXCLUDED, MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES,
-    MAX_TERMS, Order, Page, Query, RELEVANCE_CAP, SearchError, TimeKey,
+    After, Cursor, EntryRef, Hit, Interrupt, Order, Page, Query, RELEVANCE_CAP, SearchError,
+    TimeKey,
 };
-use crate::index::{
-    Checkpoint, Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, NulInTerm, SessionId, Timestamp,
-    VariantArray,
-};
+use crate::index::{Checkpoint, Doc, DocId, IndexRead, Kind, Timestamp};
 use crate::log::{Digest, Lsn};
 
 /// A query checked against the index it searches: where it reads the index,
@@ -89,7 +86,7 @@ impl<'q> Plan<'q> {
         query: &'q Query,
         interrupt: &'q Interrupt,
     ) -> Result<Self, SearchError> {
-        check_limits(query)?;
+        query.check()?;
         interrupt.check()?;
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
@@ -298,74 +295,6 @@ impl<'q> Plan<'q> {
 
     fn collapses(&self) -> bool {
         self.query.collapse.is_some()
-    }
-}
-
-fn check_limits(query: &Query) -> Result<(), SearchError> {
-    if !(1..=MAX_LIMIT).contains(&query.limit) {
-        return Err(SearchError::Limit(query.limit));
-    }
-    let filter = &query.filter;
-    for (list, len, max) in [
-        ("terms", query.terms.len() + query.exclude.len(), MAX_TERMS),
-        ("sessions", filter.sessions.len(), MAX_LISTED),
-        (
-            "excluded sessions",
-            filter.exclude_sessions.len(),
-            MAX_LISTED,
-        ),
-        ("kinds", filter.kinds.len(), Kind::VARIANTS.len()),
-        ("tools", filter.tools.len(), MAX_LISTED),
-        (
-            "excluded entries",
-            query.exclude_entries.len(),
-            MAX_EXCLUDED,
-        ),
-        ("excluded texts", query.exclude_texts.len(), MAX_EXCLUDED),
-    ] {
-        if len > max {
-            return Err(SearchError::TooMany { list, len, max });
-        }
-    }
-    let session = |session: &SessionId| session.0.len();
-    check_lengths(
-        "terms",
-        query.terms.iter().chain(&query.exclude).map(String::len),
-        MAX_TERM_BYTES,
-    )?;
-    check_lengths(
-        "sessions",
-        filter.sessions.iter().map(session),
-        MAX_ID_BYTES,
-    )?;
-    check_lengths(
-        "excluded sessions",
-        filter.exclude_sessions.iter().map(session),
-        MAX_ID_BYTES,
-    )?;
-    check_lengths("tools", filter.tools.iter().map(String::len), MAX_ID_BYTES)?;
-    for term in query.terms.iter().chain(&query.exclude) {
-        if term.is_empty() {
-            return Err(SearchError::EmptyTerm);
-        }
-        if term.contains('\0') {
-            return Err(NulInTerm.into());
-        }
-    }
-    if !query.terms.is_empty() && query.terms.iter().all(|term| term.chars().nth(2).is_none()) {
-        return Err(SearchError::ShortTerms);
-    }
-    Ok(())
-}
-
-fn check_lengths(
-    list: &'static str,
-    mut lens: impl Iterator<Item = usize>,
-    max: usize,
-) -> Result<(), SearchError> {
-    match lens.find(|&len| len > max) {
-        Some(len) => Err(SearchError::TooLong { list, len, max }),
-        None => Ok(()),
     }
 }
 

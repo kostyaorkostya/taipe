@@ -229,7 +229,19 @@ impl From<&str> for SessionId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, strum::VariantArray)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    strum::VariantArray,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kind {
     Prompt,
@@ -238,6 +250,52 @@ pub enum Kind {
     ToolOutput,
     Thinking,
     Other,
+}
+
+impl Kind {
+    /// Returns the kind's name, such as `tool_output`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+}
+
+impl std::str::FromStr for Kind {
+    type Err = UnknownName;
+
+    fn from_str(name: &str) -> Result<Self, UnknownName> {
+        UnknownName::find(name, Self::VARIANTS, Self::name)
+    }
+}
+
+/// A name that no variant of an enum has.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{name:?} is not one of {}", known.join(", "))]
+pub struct UnknownName {
+    pub name: String,
+    pub known: Vec<&'static str>,
+}
+
+impl UnknownName {
+    /// Returns the variant of `variants` whose `name` is `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnknownName`], listing every name, if none is.
+    pub fn find<T: Copy>(
+        name: &str,
+        variants: &[T],
+        name_of: impl Fn(T) -> &'static str,
+    ) -> Result<T, Self> {
+        variants
+            .iter()
+            .copied()
+            .find(|&variant| name_of(variant) == name)
+            .ok_or_else(|| Self {
+                name: name.to_owned(),
+                known: variants.iter().copied().map(name_of).collect(),
+            })
+    }
 }
 
 /// What makes two docs copies of each other, together with their `n`.
