@@ -460,8 +460,11 @@ impl Indexer {
   recovers to the same position and reads the same entry again, so one bad
   entry would stop indexing for good (the poison pill of message queues).
 - The indexer beats a heartbeat it is given: with the LSN it is about to
-  parse before each entry, and with `None` between batches and while it
-  waits for the log to grow. It never knows who listens; tests record the
+  parse before each entry, and with `None` once a batch's entries are
+  parsed, before it applies them, and while it waits for the log to grow.
+  A failure while a batch is written, slow storage or an out-of-memory
+  kill, is then no entry's, and costs no entry a skip. It never knows who
+  listens; tests record the
   beats. One indexer process serves every topic and LSNs are per topic, so
   the heartbeat a topic's step is given records the topic with each LSN.
 - In deployment the starter (see Processes) is the indexer's watchdog: it

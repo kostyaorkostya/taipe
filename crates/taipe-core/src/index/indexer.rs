@@ -102,8 +102,9 @@ impl Indexer {
 
     /// Parses and applies the entries after the index's position, as many
     /// as the batch's [`ReadLimit`] admits. Beats `watch`'s heartbeat with
-    /// each entry's LSN before parsing it and with `None` once the batch is
-    /// applied, and puts the skipped doc in place of each entry `watch`
+    /// each entry's LSN before parsing it and with `None` once the entries
+    /// are parsed, so that a failure while the batch is applied is no
+    /// entry's, and puts the skipped doc in place of each entry `watch`
     /// skips. Relinks the topic chain over them on the way, so the
     /// index only ever holds what extends the chain it already covers.
     ///
@@ -141,12 +142,11 @@ impl Indexer {
                 self.parsers.parse(entry, &arena, &mut docs);
             }
         }
+        watch.heartbeat.beat(None);
         if chains.is_empty() {
-            watch.heartbeat.beat(None);
             return Ok(Step::CaughtUp(position.lsn));
         }
         index.apply(Batch { docs, chains })?;
-        watch.heartbeat.beat(None);
         Ok(Step::Indexed(upto.lsn))
     }
 }
@@ -526,6 +526,72 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    /// An index that records the heartbeat's last beat as each batch is
+    /// applied.
+    struct Applying<'a> {
+        index: MemoryIndex,
+        beats: &'a Beats,
+        during: Vec<Option<Lsn>>,
+    }
+
+    impl IndexRead for Applying<'_> {
+        fn header(&self) -> Result<Option<crate::index::Header>, StorageError> {
+            self.index.header()
+        }
+
+        fn position(&self) -> Result<Checkpoint, StorageError> {
+            self.index.position()
+        }
+
+        fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+            self.index.checkpoint_at_or_before(lsn)
+        }
+
+        fn scan(
+            &self,
+            after: Option<DocId>,
+            upto: Lsn,
+            limit: usize,
+        ) -> Result<Vec<Doc>, StorageError> {
+            self.index.scan(after, upto, limit)
+        }
+    }
+
+    impl IndexWrite for Applying<'_> {
+        fn reset(&mut self, header: crate::index::Header) -> Result<(), StorageError> {
+            self.index.reset(header)
+        }
+
+        fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
+            let last = self.beats.0.borrow().last().copied().flatten();
+            self.during.push(last);
+            self.index.apply(batch)
+        }
+
+        fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
+            self.index.rewind(to)
+        }
+    }
+
+    #[test]
+    fn no_entry_is_named_while_a_batch_is_applied() {
+        let log = log_of(&LINES);
+        let indexer = indexer(1, 2);
+        let beats = Beats::default();
+        let mut index = Applying {
+            index: MemoryIndex::new(),
+            beats: &beats,
+            during: Vec::new(),
+        };
+        indexer.recover(&log, &mut index).unwrap();
+        let watch = Watch {
+            heartbeat: &beats,
+            skips: &Skips::NONE,
+        };
+        while let Step::Indexed(_) = indexer.step(&log, &mut index, watch).unwrap() {}
+        assert_eq!(index.during, [None, None, None]);
     }
 
     #[test]
