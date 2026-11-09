@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
@@ -174,6 +175,78 @@ impl Failures {
     }
 }
 
+/// The starter's side: the page every indexer it starts beats, when it
+/// last saw the beats move, and the entries that crashed the indexer.
+pub struct Supervisor {
+    fd: OwnedFd,
+    page: Page,
+    /// The beats when the starter last saw them change, and when.
+    seen: (u64, Instant),
+    failures: Failures,
+}
+
+/// What the starter learns of an indexer that failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failed {
+    /// The entry it was parsing, if it was.
+    pub parsing: Option<Entry>,
+    /// The entry skipped from now on, having failed it twice.
+    pub skipped: Option<Entry>,
+}
+
+impl Supervisor {
+    /// # Errors
+    ///
+    /// Returns the error of creating or mapping the page.
+    pub fn new() -> io::Result<Self> {
+        let fd = Page::create()?;
+        let page = Page::map(&fd)?;
+        Ok(Self {
+            fd,
+            page,
+            seen: (0, Instant::now()),
+            failures: Failures::default(),
+        })
+    }
+
+    /// Readies the page for the next indexer, naming no entry and the
+    /// entries to skip so far, and returns it to hand over.
+    pub fn hand_over(&self) -> BorrowedFd<'_> {
+        self.page.clear();
+        self.page.set_skips(self.failures.skips());
+        self.fd.as_fd()
+    }
+
+    /// Counts the indexer started at `now` silent from then.
+    pub fn started(&mut self, now: Instant) {
+        self.seen = (self.page.beats(), now);
+    }
+
+    /// Returns when the indexer counts as hung unless it beats again, given
+    /// `timeout`, noting the beats it made by `now`.
+    pub fn deadline(&mut self, now: Instant, timeout: Duration) -> Instant {
+        let beats = self.page.beats();
+        if beats != self.seen.0 {
+            self.seen = (beats, now);
+        }
+        self.seen.1 + timeout
+    }
+
+    /// Returns the entry the indexer last said it was parsing, if it was.
+    pub fn parsing(&self) -> Option<Entry> {
+        self.page.parsing()
+    }
+
+    /// Records that the indexer failed.
+    pub fn failed(&mut self) -> Failed {
+        let parsing = self.page.parsing();
+        Failed {
+            parsing,
+            skipped: self.failures.failed(parsing),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +270,43 @@ mod tests {
         indexer.beat(Some((A, Lsn(u64::MAX))));
         starter.clear();
         assert_eq!(starter.parsing(), None);
+    }
+
+    #[test]
+    fn an_entry_an_indexer_fails_on_twice_is_skipped_by_the_next() {
+        let mut supervisor = Supervisor::new().unwrap();
+        let entry = (A, Lsn(5));
+        for failure in 0..2 {
+            let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+            assert!(!indexer.skips(A).contains(Lsn(5)), "failure {failure}");
+            indexer.beat(Some(entry));
+            let failed = supervisor.failed();
+            assert_eq!(failed.parsing, Some(entry));
+            assert_eq!(failed.skipped, (failure == 1).then_some(entry));
+        }
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        assert!(indexer.skips(A).contains(Lsn(5)));
+        assert_eq!(supervisor.parsing(), None);
+    }
+
+    #[test]
+    fn an_indexer_is_hung_once_silent_for_the_timeout() {
+        let mut supervisor = Supervisor::new().unwrap();
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        let start = Instant::now();
+        let timeout = Duration::from_secs(30);
+        supervisor.started(start);
+        assert_eq!(
+            supervisor.deadline(start + timeout / 2, timeout),
+            start + timeout
+        );
+        indexer.beat(None);
+        let later = start + timeout / 2;
+        assert_eq!(supervisor.deadline(later, timeout), later + timeout);
+        assert_eq!(
+            supervisor.deadline(later + timeout, timeout),
+            later + timeout
+        );
     }
 
     #[test]

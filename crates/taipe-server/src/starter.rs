@@ -22,14 +22,14 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_sqlite::Trees;
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
-use tracing::{error, info, warn};
 use taipe_wire::noise::ServerKey;
+use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::log::report_failure;
-use crate::watchdog::{Failures, Page};
+use crate::watchdog::Supervisor;
 use crate::{ConfigError, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
@@ -127,9 +127,6 @@ struct Shared {
     /// when it stops.
     admin: Option<(UnixListener, Option<PathBuf>)>,
     build: BuildId,
-    /// The indexer's heartbeat page, which outlives each indexer.
-    heartbeat: OwnedFd,
-    page: Page,
 }
 
 /// Processes that hold the two ends of each other's channels, and so start,
@@ -177,9 +174,8 @@ struct Starter {
     /// until they are.
     stop_deadline: Option<Instant>,
     indexer_stopped: bool,
-    failures: Failures,
-    /// The indexer's beats when the starter last saw them change, and when.
-    beat: (u64, Instant),
+    /// The indexer's watchdog, which outlives each indexer.
+    watchdog: Supervisor,
 }
 
 impl Starter {
@@ -214,8 +210,6 @@ impl Starter {
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
         getrandom::fill(&mut build).map_err(io::Error::other)?;
-        let heartbeat = Page::create()?;
-        let page = Page::map(&heartbeat)?;
         let shared = Shared {
             config,
             config_fd,
@@ -225,8 +219,6 @@ impl Starter {
             query,
             admin,
             build: BuildId(build),
-            heartbeat,
-            page,
         };
         let has_admin = shared.admin.is_some();
         let groups = Kind::VARIANTS
@@ -246,8 +238,7 @@ impl Starter {
             stopping: false,
             stop_deadline: None,
             indexer_stopped: false,
-            failures: Failures::default(),
-            beat: (0, Instant::now()),
+            watchdog: Supervisor::new()?,
         })
     }
 
@@ -348,7 +339,7 @@ impl Starter {
             .heartbeat_deadline(Instant::now())
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            let parsing = self.shared.page.parsing();
+            let parsing = self.watchdog.parsing();
             warn!(
                 topic = ?parsing.map(|(topic, _)| topic),
                 lsn = parsing.map(|(_, lsn)| lsn.0),
@@ -371,11 +362,8 @@ impl Starter {
         if !watched {
             return None;
         }
-        let beats = self.shared.page.beats();
-        if beats != self.beat.0 {
-            self.beat = (beats, now);
-        }
-        Some(self.beat.1 + self.shared.config.starter.heartbeat_timeout)
+        let timeout = self.shared.config.starter.heartbeat_timeout;
+        Some(self.watchdog.deadline(now, timeout))
     }
 
     /// Returns the indexer's group: the groups are in [`Kind::VARIANTS`]
@@ -411,11 +399,11 @@ impl Starter {
             return Ok(());
         }
         if self.groups[g].kind == Kind::Indexer && !status.success() {
-            let parsing = self.shared.page.parsing();
-            if let Some((topic, lsn)) = parsing {
+            let failed = self.watchdog.failed();
+            if let Some((topic, lsn)) = failed.parsing {
                 warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
             }
-            if let Some((topic, lsn)) = self.failures.failed(parsing) {
+            if let Some((topic, lsn)) = failed.skipped {
                 warn!(
                     ?topic,
                     lsn = lsn.0,
@@ -445,7 +433,7 @@ impl Starter {
                 Ok(members) => {
                     self.groups[g].members = members;
                     if self.groups[g].kind == Kind::Indexer {
-                        self.beat = (self.shared.page.beats(), now);
+                        self.watchdog.started(now);
                     }
                 }
                 Err(error) => {
@@ -514,11 +502,8 @@ impl Starter {
                     members.push(self.spawn(Role::QueryFront, &front_fds)?);
                 }
                 Kind::Indexer => {
-                    shared.page.clear();
-                    shared.page.set_skips(self.failures.skips());
-                    members.push(
-                        self.spawn(Role::Indexer, &[(fds::HEARTBEAT, shared.heartbeat.as_fd())])?,
-                    );
+                    let page = self.watchdog.hand_over();
+                    members.push(self.spawn(Role::Indexer, &[(fds::HEARTBEAT, page)])?);
                 }
                 Kind::Admin => {
                     if let Some((admin, _)) = &shared.admin {
