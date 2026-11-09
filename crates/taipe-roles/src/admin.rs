@@ -35,92 +35,29 @@ impl<'a> Admin<'a> {
 
     /// Carries out `request`, sent as `stamp` says, and returns its answer.
     pub fn answer(&mut self, request: AdminRequest, stamp: Stamp) -> Result<AdminAnswer, Failure> {
-        let registry = self.registry.registry().map_err(|error| {
-            error!(%error, "cannot read the registry");
-            Failure::Unavailable
-        })?;
         match request {
-            AdminRequest::CreateTopic { name } => {
-                let id = TopicId(random()?);
-                let created = Change::CreateTopic {
-                    id,
-                    name: name.clone(),
-                };
-                self.apply(created, stamp)?;
-                Ok(AdminAnswer::Topic(Topic {
-                    id,
-                    name,
-                    deleted: false,
-                }))
-            }
+            AdminRequest::CreateTopic { name } => self.create_topic(name, stamp),
             AdminRequest::RenameTopic { name, new_name } => {
-                let id = Self::topic(&registry, &name)?;
-                let renamed = Change::RenameTopic {
-                    id,
-                    name: new_name.clone(),
-                };
-                self.apply(renamed, stamp)?;
-                Ok(AdminAnswer::Topic(Topic {
-                    id,
-                    name: new_name,
-                    deleted: false,
-                }))
+                self.rename_topic(&name, new_name, stamp)
             }
-            AdminRequest::DeleteTopic { name } => {
-                let id = Self::topic(&registry, &name)?;
-                self.apply(Change::DeleteTopic { id }, stamp)?;
-                Ok(AdminAnswer::Topic(Topic {
-                    id,
-                    name,
-                    deleted: true,
-                }))
-            }
+            AdminRequest::DeleteTopic { name } => self.delete_topic(name, stamp),
             AdminRequest::ListTopics { after } => Ok(AdminAnswer::Topics(Listed::first(
-                registry
+                self.registry()?
                     .topics()
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
                     .cloned(),
             ))),
-            AdminRequest::ReadAudit { after } => {
-                let records = self.registry.audit(after, PAGE + 1).map_err(|error| {
-                    error!(%error, "cannot read the audit log");
-                    Failure::Unavailable
-                })?;
-                Ok(AdminAnswer::Audit(Listed::first(records)))
-            }
-            identity => self.answer_identity(identity, &registry, stamp),
-        }
-    }
-
-    fn answer_identity(
-        &mut self,
-        request: AdminRequest,
-        registry: &Registry,
-        stamp: Stamp,
-    ) -> Result<AdminAnswer, Failure> {
-        match request {
             AdminRequest::IssueIdentity {
                 name,
                 capabilities,
                 topic,
-            } => {
-                let private_key = Zeroizing::new(random()?);
-                let key = PublicKey::of(&private_key);
-                let identity = self.add(registry, name, key, capabilities, topic, stamp)?;
-                info!(name = identity.name, "issued an identity");
-                Ok(AdminAnswer::Issued(Issued {
-                    identity,
-                    private_key,
-                    server_key: self.server_key,
-                }))
-            }
+            } => self.issue(name, capabilities, topic, stamp),
             AdminRequest::GrantIdentity {
                 name,
                 key,
                 capabilities,
                 topic,
             } => Ok(AdminAnswer::Identity(self.add(
-                registry,
                 name,
                 key,
                 capabilities,
@@ -128,7 +65,7 @@ impl<'a> Admin<'a> {
                 stamp,
             )?)),
             AdminRequest::SetCapabilities { name, capabilities } => {
-                let identity = Self::identity(registry, &name)?;
+                let identity = self.identity(&name)?;
                 let set = Change::SetCapabilities {
                     id: identity.id,
                     capabilities,
@@ -140,7 +77,7 @@ impl<'a> Admin<'a> {
                 }))
             }
             AdminRequest::RevokeIdentity { name } => {
-                let identity = Self::identity(registry, &name)?;
+                let identity = self.identity(&name)?;
                 self.apply(Change::RevokeIdentity { id: identity.id }, stamp)?;
                 Ok(AdminAnswer::Identity(Identity {
                     revoked: true,
@@ -148,45 +85,95 @@ impl<'a> Admin<'a> {
                 }))
             }
             AdminRequest::ListIdentities { after } => Ok(AdminAnswer::Identities(Listed::first(
-                registry
+                self.registry()?
                     .identities()
                     .filter(|identity| after.is_none_or(|after| identity.id > after))
                     .cloned(),
             ))),
-            AdminRequest::CreateTopic { .. }
-            | AdminRequest::RenameTopic { .. }
-            | AdminRequest::DeleteTopic { .. }
-            | AdminRequest::ListTopics { .. }
-            | AdminRequest::ReadAudit { .. } => unreachable!("answered by `answer`"),
+            AdminRequest::ReadAudit { after } => {
+                let records = self.registry.audit(after, PAGE + 1).map_err(|error| {
+                    error!(%error, "cannot read the audit log");
+                    Failure::Unavailable
+                })?;
+                Ok(AdminAnswer::Audit(Listed::first(records)))
+            }
         }
     }
 
-    fn apply(&mut self, change: Change, stamp: Stamp) -> Result<(), Failure> {
-        self.registry
-            .apply_by(change, stamp.at, stamp.uid)
-            .map_err(|error| match error {
-                ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
-                ChangeError::Storage(error) => {
-                    error!(%error, "cannot change the registry");
-                    Failure::Unavailable
-                }
-            })
+    fn create_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        let id = TopicId(random()?);
+        let created = Change::CreateTopic {
+            id,
+            name: name.clone(),
+        };
+        self.apply(created, stamp)?;
+        Ok(AdminAnswer::Topic(Topic {
+            id,
+            name,
+            deleted: false,
+        }))
+    }
+
+    fn rename_topic(
+        &mut self,
+        name: &str,
+        new_name: String,
+        stamp: Stamp,
+    ) -> Result<AdminAnswer, Failure> {
+        let id = self.topic(name)?;
+        let renamed = Change::RenameTopic {
+            id,
+            name: new_name.clone(),
+        };
+        self.apply(renamed, stamp)?;
+        Ok(AdminAnswer::Topic(Topic {
+            id,
+            name: new_name,
+            deleted: false,
+        }))
+    }
+
+    fn delete_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        let id = self.topic(&name)?;
+        self.apply(Change::DeleteTopic { id }, stamp)?;
+        Ok(AdminAnswer::Topic(Topic {
+            id,
+            name,
+            deleted: true,
+        }))
+    }
+
+    /// Adds an identity under a fresh key pair, whose private key goes back
+    /// in the answer and is kept nowhere.
+    fn issue(
+        &mut self,
+        name: String,
+        capabilities: Capabilities,
+        topic: Option<String>,
+        stamp: Stamp,
+    ) -> Result<AdminAnswer, Failure> {
+        let private_key = Zeroizing::new(random()?);
+        let key = PublicKey::of(&private_key);
+        let identity = self.add(name, key, capabilities, topic, stamp)?;
+        info!(name = identity.name, "issued an identity");
+        Ok(AdminAnswer::Issued(Issued {
+            identity,
+            private_key,
+            server_key: self.server_key,
+        }))
     }
 
     /// Adds an identity holding `key` under a fresh id, issued the live
     /// topic named `topic` if any.
     fn add(
         &mut self,
-        registry: &Registry,
         name: String,
         key: PublicKey,
         capabilities: Capabilities,
         topic: Option<String>,
         stamp: Stamp,
     ) -> Result<Identity, Failure> {
-        let topic = topic
-            .map(|topic| Self::topic(registry, &topic))
-            .transpose()?;
+        let topic = topic.map(|topic| self.topic(&topic)).transpose()?;
         let id = IdentityId(random()?);
         let added = Change::AddIdentity {
             id,
@@ -206,15 +193,34 @@ impl<'a> Admin<'a> {
         })
     }
 
-    fn topic(registry: &Registry, name: &str) -> Result<TopicId, Failure> {
-        registry
+    fn apply(&mut self, change: Change, stamp: Stamp) -> Result<(), Failure> {
+        self.registry
+            .apply_by(change, stamp.at, stamp.uid)
+            .map_err(|error| match error {
+                ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
+                ChangeError::Storage(error) => {
+                    error!(%error, "cannot change the registry");
+                    Failure::Unavailable
+                }
+            })
+    }
+
+    fn registry(&self) -> Result<Registry, Failure> {
+        self.registry.registry().map_err(|error| {
+            error!(%error, "cannot read the registry");
+            Failure::Unavailable
+        })
+    }
+
+    fn topic(&self, name: &str) -> Result<TopicId, Failure> {
+        self.registry()?
             .live_topic(name)
             .map(|topic| topic.id)
             .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }
 
-    fn identity(registry: &Registry, name: &str) -> Result<Identity, Failure> {
-        registry
+    fn identity(&self, name: &str) -> Result<Identity, Failure> {
+        self.registry()?
             .live_identity(name)
             .cloned()
             .ok_or(Failure::Refused(Some(Refusal::UnknownIdentity)))
