@@ -405,7 +405,7 @@ async fn clis_sharing_an_identity_connect_side_by_side() {
 async fn an_identity_past_its_connections_is_told_to_come_back() {
     let front = front_with(
         Config {
-            max_connections_per_identity: 1,
+            max_connections_per_identity: std::num::NonZeroUsize::MIN,
             ..config()
         },
         1,
@@ -493,7 +493,7 @@ async fn the_hello_announces_the_cap_on_requests_in_flight() {
     assert_eq!(
         cli.event().await,
         Some(Event::Hello(Hello {
-            max_in_flight: config().max_in_flight
+            max_in_flight: config().max_in_flight.get()
         }))
     );
 }

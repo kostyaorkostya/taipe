@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -28,28 +29,32 @@ use crate::acl::{Acl, AclError, Authorize};
 use crate::front::{self as shared, Accepting, Connection, Gate, OpenGuard, Session};
 pub use crate::front::{Listener, Source};
 
+/// What a request is assumed to cost before its identity's requests were
+/// measured.
+const FIRST_ESTIMATE: Duration = Duration::from_millis(20);
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Requests of one connection read and not yet answered, past which the
     /// front stops reading it.
     #[serde(default = "Config::default_max_in_flight")]
-    pub max_in_flight: u32,
+    pub max_in_flight: NonZeroU32,
     /// Connections served at once; a CLI past them is told to come back once
     /// its handshake is done. Each holds at most `3 × max_in_flight + 2`
     /// messages of 64 KiB, so the defaults bound the front's messages at
     /// 128 MiB.
     #[serde(default = "Config::default_max_connections")]
-    pub max_connections: usize,
+    pub max_connections: NonZeroUsize,
     /// Connections served at once for one identity.
     #[serde(default = "Config::default_max_connections_per_identity")]
-    pub max_connections_per_identity: usize,
+    pub max_connections_per_identity: NonZeroUsize,
     /// Requests waiting for the worker from one identity, and from one
     /// topic; one past them is refused as busy.
     #[serde(default = "Config::default_max_queued_per_identity")]
-    pub max_queued_per_identity: usize,
+    pub max_queued_per_identity: NonZeroUsize,
     #[serde(default = "Config::default_max_queued_per_topic")]
-    pub max_queued_per_topic: usize,
+    pub max_queued_per_topic: NonZeroUsize,
     /// How long a search may take when its CLI names no budget, such as `2s`.
     #[serde(
         default = "Config::default_search_budget",
@@ -105,11 +110,11 @@ pub struct Config {
     pub drain_timeout: Duration,
     /// Handshakes in progress at once, past which the front stops accepting.
     #[serde(default = "Config::default_max_handshakes")]
-    pub max_handshakes: usize,
+    pub max_handshakes: NonZeroUsize,
     /// Handshakes in progress at once from one source, past which a new
     /// connection from it is closed unread.
     #[serde(default = "Config::default_max_handshakes_per_source")]
-    pub max_handshakes_per_source: usize,
+    pub max_handshakes_per_source: NonZeroUsize,
     /// The least time a connection is given for its handshake, such as `30s`.
     /// The time itself is drawn once per server, between this and the most.
     #[serde(
@@ -150,24 +155,75 @@ impl Default for Config {
 }
 
 impl Config {
-    fn default_max_in_flight() -> u32 {
-        2
+    /// Checks what the fields' types cannot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::HandshakeTimeout`] if the least handshake
+    /// timeout exceeds the most, and [`ConfigError::Budget`] if a budget is
+    /// shorter than [`Self::least_budget`] or the search budget longer than
+    /// its maximum.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.handshake_timeout_min > self.handshake_timeout_max {
+            return Err(ConfigError::HandshakeTimeout);
+        }
+        let least = self.least_budget();
+        if !(least..=self.max_search_budget).contains(&self.search_budget)
+            || self.show_budget < least
+        {
+            return Err(ConfigError::Budget);
+        }
+        Ok(())
     }
 
-    fn default_max_connections() -> usize {
-        256
+    /// Returns the least budget a request is given: one shorter would be
+    /// refused as late on an idle server, as it would have less than
+    /// `min_run` left by its turn.
+    #[must_use]
+    pub fn least_budget(&self) -> Duration {
+        self.min_run.saturating_mul(2)
     }
 
-    fn default_max_connections_per_identity() -> usize {
-        32
+    fn accepting(&self) -> Accepting {
+        Accepting {
+            max_handshakes: self.max_handshakes,
+            max_handshakes_per_source: self.max_handshakes_per_source,
+            handshake_timeout_min: self.handshake_timeout_min,
+            handshake_timeout_max: self.handshake_timeout_max,
+            drain_timeout: self.drain_timeout,
+        }
     }
 
-    fn default_max_queued_per_identity() -> usize {
-        64
+    fn schedule(&self, lanes: usize) -> schedule::Config {
+        schedule::Config {
+            lanes,
+            lag: self.lag,
+            max_queued_per_identity: self.max_queued_per_identity.get(),
+            max_queued_per_topic: self.max_queued_per_topic.get(),
+            min_run: self.min_run,
+            first_estimate: FIRST_ESTIMATE,
+            max_estimate: self.max_search_budget.max(self.show_budget),
+        }
     }
 
-    fn default_max_queued_per_topic() -> usize {
-        256
+    fn default_max_in_flight() -> NonZeroU32 {
+        const { NonZeroU32::new(2).unwrap() }
+    }
+
+    fn default_max_connections() -> NonZeroUsize {
+        const { NonZeroUsize::new(256).unwrap() }
+    }
+
+    fn default_max_connections_per_identity() -> NonZeroUsize {
+        const { NonZeroUsize::new(32).unwrap() }
+    }
+
+    fn default_max_queued_per_identity() -> NonZeroUsize {
+        const { NonZeroUsize::new(64).unwrap() }
+    }
+
+    fn default_max_queued_per_topic() -> NonZeroUsize {
+        const { NonZeroUsize::new(256).unwrap() }
     }
 
     fn default_search_budget() -> Duration {
@@ -202,12 +258,12 @@ impl Config {
         Duration::from_secs(10)
     }
 
-    fn default_max_handshakes() -> usize {
-        1024
+    fn default_max_handshakes() -> NonZeroUsize {
+        const { NonZeroUsize::new(1024).unwrap() }
     }
 
-    fn default_max_handshakes_per_source() -> usize {
-        16
+    fn default_max_handshakes_per_source() -> NonZeroUsize {
+        const { NonZeroUsize::new(16).unwrap() }
     }
 
     fn default_handshake_timeout_min() -> Duration {
@@ -221,12 +277,8 @@ impl Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error(
-        "query.max_in_flight, max_connections, max_connections_per_identity, \
-         max_queued_per_identity, max_queued_per_topic, max_handshakes and \
-         max_handshakes_per_source must be more than zero, and there must be a worker"
-    )]
-    Zero,
+    #[error("the query front needs at least one worker channel")]
+    NoWorker,
     #[error("query.handshake_timeout_min must not be longer than handshake_timeout_max")]
     HandshakeTimeout,
     #[error(
@@ -278,44 +330,19 @@ impl Front {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if a cap is zero, there is no worker, a
-    /// handshake timeout exceeds its maximum, or a budget is shorter than
-    /// [`Self::least_budget`] or longer than its maximum.
+    /// Returns [`ConfigError::NoWorker`] without workers, and what
+    /// [`Config::validate`] returns.
     pub fn new(
         config: Config,
         key: ServerKey,
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
     ) -> Result<Self, ConfigError> {
-        if config.max_in_flight == 0
-            || config.max_connections == 0
-            || config.max_connections_per_identity == 0
-            || config.max_queued_per_identity == 0
-            || config.max_queued_per_topic == 0
-            || config.max_handshakes == 0
-            || config.max_handshakes_per_source == 0
-            || workers.is_empty()
-        {
-            return Err(ConfigError::Zero);
+        if workers.is_empty() {
+            return Err(ConfigError::NoWorker);
         }
-        if config.handshake_timeout_min > config.handshake_timeout_max {
-            return Err(ConfigError::HandshakeTimeout);
-        }
-        let least = Self::least_budget(&config);
-        if !(least..=config.max_search_budget).contains(&config.search_budget)
-            || config.show_budget < least
-        {
-            return Err(ConfigError::Budget);
-        }
-        let scheduler = Scheduler::new(schedule::Config {
-            lanes: workers.len(),
-            lag: config.lag,
-            max_queued_per_identity: config.max_queued_per_identity,
-            max_queued_per_topic: config.max_queued_per_topic,
-            min_run: config.min_run,
-            first_estimate: Duration::from_millis(20),
-            max_estimate: config.max_search_budget.max(config.show_budget),
-        });
+        config.validate()?;
+        let scheduler = Scheduler::new(config.schedule(workers.len()));
         let work = Rc::new(Work {
             workers,
             retry_after: config.retry_after,
@@ -324,15 +351,8 @@ impl Front {
             closed: Cell::new(false),
         });
         compio::runtime::spawn(Rc::clone(&work).dispatch()).detach();
-        let accepting = Accepting {
-            max_handshakes: config.max_handshakes,
-            max_handshakes_per_source: config.max_handshakes_per_source,
-            handshake_timeout_min: config.handshake_timeout_min,
-            handshake_timeout_max: config.handshake_timeout_max,
-            drain_timeout: config.drain_timeout,
-        };
         Ok(Self {
-            gate: Gate::new(Self::SERVICE, key, acl, accepting),
+            gate: Gate::new(Self::SERVICE, key, acl, config.accepting()),
             config,
             work,
             open: Cell::new(0),
@@ -340,13 +360,6 @@ impl Front {
             connections: RefCell::default(),
             next_serial: Cell::new(0),
         })
-    }
-
-    /// Returns the least budget a request is given: one shorter would be
-    /// refused as late on an idle server, as it would have less than
-    /// `min_run` left by its turn.
-    fn least_budget(config: &Config) -> Duration {
-        config.min_run.saturating_mul(2)
     }
 
     /// Accepts connections on `listener` and serves each on a task of its own,
@@ -478,10 +491,9 @@ impl Front {
                 budget,
                 reply,
             } => {
-                let budget = budget.unwrap_or(self.config.search_budget).clamp(
-                    Self::least_budget(&self.config),
-                    self.config.max_search_budget,
-                );
+                let budget = budget
+                    .unwrap_or(self.config.search_budget)
+                    .clamp(self.config.least_budget(), self.config.max_search_budget);
                 let answer = match self.authorize(identity, Access::Search).await {
                     Ok(topic) => {
                         let (sender, receiver) = oneshot::channel();
@@ -623,7 +635,7 @@ impl shared::Front for Front {
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
         let hello = wire::Hello {
-            max_in_flight: self.config.max_in_flight,
+            max_in_flight: self.config.max_in_flight.get(),
         };
         let connection = Rc::new(Connection::new(QueryServer::new(hello), transport, reply));
         if self.gate.is_stopping() {
@@ -636,8 +648,8 @@ impl shared::Front for Front {
             .get(&identity)
             .copied()
             .unwrap_or(0);
-        if self.open.get() >= self.config.max_connections
-            || of_identity >= self.config.max_connections_per_identity
+        if self.open.get() >= self.config.max_connections.get()
+            || of_identity >= self.config.max_connections_per_identity.get()
         {
             debug!(?identity, "connection turned away");
             close(

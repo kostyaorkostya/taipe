@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::IpAddr;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
@@ -38,14 +39,14 @@ const SERVER: u8 = 42;
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
 const CONFIG: Config = Config {
-    line_ceiling: 1 << 20,
-    max_in_flight: 8,
+    line_ceiling: NonZeroU64::new(1 << 20).unwrap(),
+    max_in_flight: NonZeroU32::new(8).unwrap(),
     memory_budget: 64 << 20,
-    max_connections: 64,
+    max_connections: NonZeroUsize::new(64).unwrap(),
     retry_after: Duration::from_secs(5),
     drain_timeout: Duration::from_secs(10),
-    max_handshakes: 64,
-    max_handshakes_per_source: 16,
+    max_handshakes: NonZeroUsize::new(64).unwrap(),
+    max_handshakes_per_source: NonZeroUsize::new(16).unwrap(),
     handshake_timeout_min: Duration::from_secs(10),
     handshake_timeout_max: Duration::from_secs(10),
 };
@@ -282,8 +283,8 @@ impl<S: AsyncRead + AsyncWrite> Collector<S> {
         assert_eq!(
             self.event().await,
             Some(Event::Hello(Hello {
-                line_ceiling: CONFIG.line_ceiling,
-                max_in_flight: CONFIG.max_in_flight,
+                line_ceiling: CONFIG.line_ceiling.get(),
+                max_in_flight: CONFIG.max_in_flight.get(),
             }))
         );
     }
@@ -320,7 +321,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 
     let mut head = log::Head::empty(0);
     let mut sent = Vec::new();
-    for n in 0..CONFIG.max_in_flight {
+    for n in 0..CONFIG.max_in_flight.get() {
         let append = after(head, &format!("line {n}\n"));
         head.push(append.lines[0].len(), append.lines[0].digest());
         sent.push((collector.client.append(path, &append).unwrap(), head));
@@ -344,7 +345,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     drop(front);
     let logs = running.logs().await;
     let stored = entries(&logs);
-    assert_eq!(stored.len(), CONFIG.max_in_flight as usize);
+    assert_eq!(stored.len(), CONFIG.max_in_flight.get() as usize);
     for (n, entry) in stored.iter().enumerate() {
         assert_eq!(entry.stream, StreamId::new(WRITER, path));
         assert_eq!(entry.seq, n as u64);
@@ -465,7 +466,7 @@ async fn an_end_behind_a_full_window_is_answered() {
     let (front, _, _running) = front().await;
     let mut collector = connect(&front, WRITER).await;
     collector.hello().await;
-    let ids: Vec<u64> = (0..CONFIG.max_in_flight)
+    let ids: Vec<u64> = (0..CONFIG.max_in_flight.get())
         .map(|n| collector.client.head(Path::new(&format!("/{n}"))).unwrap())
         .collect();
     collector.client.finish();
@@ -486,7 +487,7 @@ async fn an_end_behind_a_full_window_is_answered() {
 #[compio::test]
 async fn a_connection_past_the_cap_is_told_to_come_back() {
     let config = Config {
-        max_connections: 1,
+        max_connections: NonZeroUsize::MIN,
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -514,7 +515,7 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
 #[test]
 fn a_budget_too_small_for_one_window_is_refused() {
     let config = Config {
-        memory_budget: CONFIG.line_ceiling * u64::from(CONFIG.max_in_flight) - 1,
+        memory_budget: CONFIG.line_ceiling.get() * u64::from(CONFIG.max_in_flight.get()) - 1,
         ..CONFIG
     };
     compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -622,7 +623,7 @@ async fn a_collector_appends_through_the_accept_loop() {
 #[compio::test]
 async fn a_source_past_its_handshakes_is_closed_unread() {
     let config = Config {
-        max_handshakes_per_source: 2,
+        max_handshakes_per_source: NonZeroUsize::new(2).unwrap(),
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -640,7 +641,7 @@ async fn a_source_past_its_handshakes_is_closed_unread() {
 #[compio::test]
 async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
     let config = Config {
-        max_handshakes: 1,
+        max_handshakes: NonZeroUsize::MIN,
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,11 +33,11 @@ pub struct Config {
     /// Longest line in bytes a collector may send whole; longer ones arrive as
     /// stubs.
     #[serde(default = "Config::default_line_ceiling")]
-    pub line_ceiling: u64,
+    pub line_ceiling: NonZeroU64,
     /// Requests of one connection read and not yet answered, past which the
     /// front stops reading it.
     #[serde(default = "Config::default_max_in_flight")]
-    pub max_in_flight: u32,
+    pub max_in_flight: NonZeroU32,
     /// Bytes the front holds for requests in flight on every connection
     /// together; a request that would take more is refused as busy.
     #[serde(default = "Config::default_memory_budget")]
@@ -44,7 +45,7 @@ pub struct Config {
     /// Connections served at once; a collector past them is told to come back
     /// once its handshake is done.
     #[serde(default = "Config::default_max_connections")]
-    pub max_connections: usize,
+    pub max_connections: NonZeroUsize,
     /// About how long a collector refused as busy waits before trying again,
     /// such as `5s`.
     #[serde(
@@ -61,12 +62,12 @@ pub struct Config {
     pub drain_timeout: Duration,
     /// Handshakes in progress at once, past which the front stops accepting.
     #[serde(default = "Config::default_max_handshakes")]
-    pub max_handshakes: usize,
+    pub max_handshakes: NonZeroUsize,
     /// Handshakes in progress at once from one source, past which a new
     /// connection from it is closed unread. Over TCP a source is an IPv4
     /// address or an IPv6 /64.
     #[serde(default = "Config::default_max_handshakes_per_source")]
-    pub max_handshakes_per_source: usize,
+    pub max_handshakes_per_source: NonZeroUsize,
     /// The least time a connection is given for its handshake, such as `30s`.
     /// The time itself is drawn once per server, between this and the most.
     #[serde(
@@ -100,20 +101,20 @@ impl Default for Config {
 }
 
 impl Config {
-    fn default_line_ceiling() -> u64 {
-        1 << 20
+    fn default_line_ceiling() -> NonZeroU64 {
+        const { NonZeroU64::new(1 << 20).unwrap() }
     }
 
-    fn default_max_in_flight() -> u32 {
-        32
+    fn default_max_in_flight() -> NonZeroU32 {
+        const { NonZeroU32::new(32).unwrap() }
     }
 
     fn default_memory_budget() -> u64 {
         256 << 20
     }
 
-    fn default_max_connections() -> usize {
-        4096
+    fn default_max_connections() -> NonZeroUsize {
+        const { NonZeroUsize::new(4096).unwrap() }
     }
 
     fn default_retry_after() -> Duration {
@@ -124,12 +125,12 @@ impl Config {
         Duration::from_secs(10)
     }
 
-    fn default_max_handshakes() -> usize {
-        1024
+    fn default_max_handshakes() -> NonZeroUsize {
+        const { NonZeroUsize::new(1024).unwrap() }
     }
 
-    fn default_max_handshakes_per_source() -> usize {
-        16
+    fn default_max_handshakes_per_source() -> NonZeroUsize {
+        const { NonZeroUsize::new(16).unwrap() }
     }
 
     fn default_handshake_timeout_min() -> Duration {
@@ -138,6 +139,29 @@ impl Config {
 
     fn default_handshake_timeout_max() -> Duration {
         Duration::from_secs(90)
+    }
+
+    /// Checks what the fields' types cannot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::HandshakeTimeout`] if the least handshake
+    /// timeout exceeds the most, and [`ConfigError::BudgetTooSmall`] if the
+    /// memory budget cannot hold one connection's window of appends as long
+    /// as the ceiling, which would turn a lone collector away.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.handshake_timeout_min > self.handshake_timeout_max {
+            return Err(ConfigError::HandshakeTimeout);
+        }
+        if self.memory_budget
+            < self
+                .line_ceiling
+                .get()
+                .saturating_mul(self.max_in_flight.get().into())
+        {
+            return Err(ConfigError::BudgetTooSmall);
+        }
+        Ok(())
     }
 
     fn accepting(&self) -> Accepting {
@@ -153,11 +177,6 @@ impl Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error(
-        "ingest.line_ceiling, max_in_flight, max_connections, max_handshakes and \
-         max_handshakes_per_source must be more than zero"
-    )]
-    Zero,
     #[error("ingest.handshake_timeout_min must not be longer than handshake_timeout_max")]
     HandshakeTimeout,
     #[error("ingest.memory_budget must hold at least a whole window of the largest appends")]
@@ -187,43 +206,23 @@ impl Front {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Zero`] if the ceiling or a cap is zero, and
-    /// [`ConfigError::BudgetTooSmall`] if the memory budget cannot hold one
-    /// connection's window of appends as long as the ceiling, which would turn
-    /// a lone collector away.
+    /// Returns what [`Config::validate`] returns.
     pub fn new(
         config: Config,
         key: ServerKey,
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
-        if config.line_ceiling == 0
-            || config.max_in_flight == 0
-            || config.max_connections == 0
-            || config.max_handshakes == 0
-            || config.max_handshakes_per_source == 0
-        {
-            return Err(ConfigError::Zero);
-        }
-        if config.handshake_timeout_min > config.handshake_timeout_max {
-            return Err(ConfigError::HandshakeTimeout);
-        }
-        if config.memory_budget
-            < config
-                .line_ceiling
-                .saturating_mul(config.max_in_flight.into())
-        {
-            return Err(ConfigError::BudgetTooSmall);
-        }
+        config.validate()?;
         Ok(Self {
             gate: Gate::new(Self::SERVICE, key, acl, config.accepting()),
             hello: ingest::Hello {
-                line_ceiling: config.line_ceiling,
-                max_in_flight: config.max_in_flight,
+                line_ceiling: config.line_ceiling.get(),
+                max_in_flight: config.max_in_flight.get(),
             },
             worker,
             budget: Budget::new(config.memory_budget, config.retry_after),
-            max_connections: config.max_connections,
+            max_connections: config.max_connections.get(),
             open: Cell::new(0),
             connections: RefCell::default(),
             next_serial: Cell::new(0),

@@ -9,6 +9,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -91,8 +92,8 @@ impl Display for Source {
 /// How a front accepts connections and lets them go.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Accepting {
-    pub max_handshakes: usize,
-    pub max_handshakes_per_source: usize,
+    pub max_handshakes: NonZeroUsize,
+    pub max_handshakes_per_source: NonZeroUsize,
     pub handshake_timeout_min: Duration,
     pub handshake_timeout_max: Duration,
     pub drain_timeout: Duration,
@@ -199,16 +200,16 @@ pub(crate) async fn run<F: Front, L: Listener>(
 ) {
     let gate = front.gate();
     let handshakes = Rc::new(Handshakes::<L::Peer> {
-        max_per_source: gate.accepting.max_handshakes_per_source,
+        max_per_source: gate.accepting.max_handshakes_per_source.get(),
         count: Cell::new(0),
         by_source: RefCell::default(),
         ended: Event::new(),
     });
     let mut stop = pin!(stop);
     loop {
-        while handshakes.count.get() >= gate.accepting.max_handshakes {
+        while handshakes.count.get() >= gate.accepting.max_handshakes.get() {
             let ended = handshakes.ended.listen();
-            if handshakes.count.get() < gate.accepting.max_handshakes {
+            if handshakes.count.get() < gate.accepting.max_handshakes.get() {
                 break;
             }
             if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
