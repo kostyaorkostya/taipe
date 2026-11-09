@@ -12,7 +12,6 @@ use compio::io::{AsyncRead, AsyncWrite};
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use futures_util::future::{Either, select, try_join};
-use futures_util::stream::FuturesUnordered;
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
@@ -364,7 +363,12 @@ impl Front {
                 }
             });
             let handle = async {
-                self.handle(identity, connection, received, active).await;
+                received
+                    .for_each_concurrent(None, |(request, read)| async move {
+                        self.answer(identity, connection, request, read).await;
+                        active.set(Instant::now());
+                    })
+                    .await;
                 Ok(())
             };
             let serving = pin!(try_join(read, handle));
@@ -381,42 +385,9 @@ impl Front {
         }
     }
 
-    /// Handles each request as it is read, side by side: asks the ACL server
-    /// about it, queues it for the worker, and gives the server its answer,
-    /// which the server sends in its turn.
-    async fn handle(
-        &self,
-        identity: IdentityId,
-        connection: &Connection<QueryServer>,
-        mut received: mpsc::UnboundedReceiver<(Request, Instant)>,
-        active: &Cell<Instant>,
-    ) {
-        enum Event {
-            Read(Option<(Request, Instant)>),
-            Answered(Option<()>),
-        }
-        let mut handling = FuturesUnordered::new();
-        loop {
-            let event = match select(received.next(), handling.next()).await {
-                Either::Left((read, _)) => Event::Read(read),
-                Either::Right((answered, _)) => Event::Answered(answered),
-            };
-            let read = match event {
-                Event::Read(read) => read,
-                Event::Answered(Some(())) => {
-                    active.set(Instant::now());
-                    continue;
-                }
-                Event::Answered(None) => received.next().await,
-            };
-            let Some((request, read)) = read else {
-                while handling.next().await.is_some() {}
-                return;
-            };
-            handling.push(self.answer(identity, connection, request, read));
-        }
-    }
-
+    /// Answers one request: asks the ACL server about it, queues it for the
+    /// worker, and gives the server its answer, which the server sends in
+    /// its turn.
     async fn answer(
         &self,
         identity: IdentityId,
