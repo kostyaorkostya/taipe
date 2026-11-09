@@ -25,8 +25,9 @@ use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
-    AclConfig, Checkpoints, IndexerConfig, IngestConfig, IngestFrontChannels, LogFormat, LogLevel,
-    QueryConfig, QueryFrontChannels, ServerConfig, indexer, ingest, ingest_front, query_front,
+    AclConfig, Checkpoints, ConfigError, IndexerConfig, IngestConfig, IngestFrontChannels,
+    LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig, indexer, ingest,
+    ingest_front, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -432,21 +433,9 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
 }
 
 #[test]
-fn ingest_refuses_a_sync_interval_of_zero() {
-    let data = TempDir::new().unwrap();
-    let config = IngestConfig {
-        data: data.path().to_owned(),
-        checkpoints: Checkpoints::default(),
-        ingest: taipe_roles::ingest::Config {
-            sync: Duration::ZERO,
-            ..ingest_config()
-        },
-    };
-    let (_ours, mut theirs) = net::UnixStream::pair().unwrap();
-    assert!(matches!(
-        ingest(config, &mut theirs, BUILD, MAX_FRAME),
-        Err(taipe_server::RunError::ZeroSync)
-    ));
+fn a_sync_interval_of_zero_is_refused() {
+    let config = server_config(&format!("{LEAST}sync = \"0s\"\n")).unwrap();
+    assert!(matches!(config.validate(), Err(ConfigError::ZeroSync)));
 }
 
 /// The least a configuration file holds.
