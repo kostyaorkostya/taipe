@@ -1324,11 +1324,14 @@ ingest server's redaction rules did not recognise when it arrived.
 - The query front's memory is bounded by its caps, for a small host
   shared with other services. A connection has at most 2 requests read
   and unanswered, and is not read while more than a message of answers
-  waits to be written, so a client that stops reading its answers is
-  paused rather than buffered for. It holds at most `3 × max_in_flight +
-  2` messages of 64 KiB: its requests, the answers waiting, and the frame
-  being written. Connections are capped at 256 in all and 32 per
-  identity, so the front holds at most 128 MiB of messages.
+  waits to be written or is being written, so a client that stops reading
+  its answers is paused rather than buffered for. It holds at most `4 ×
+  max_in_flight + 7` buffers of 64 KiB, under 1 MiB: its requests and
+  their answers, the answers waiting, the frames being written, and what
+  it read and has not decrypted or parsed. Buffers grown past a message
+  are given back once used. Connections are capped at 128 in all and 32
+  per identity, so the front holds at most 128 MiB for them; a handshake
+  reads 4 KiB at a time and holds little more.
 - The ingest front sets no deadline and sends no cancels: a skipped append would turn every
   pipelined append after it into a `Conflict` and a resynchronisation,
   while one that runs late only costs time, and a collector that gave up

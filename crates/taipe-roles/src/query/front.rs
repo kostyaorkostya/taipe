@@ -42,9 +42,9 @@ pub struct Config {
     #[serde(default = "Config::default_max_in_flight")]
     pub max_in_flight: NonZeroU32,
     /// Connections served at once; a CLI past them is told to come back once
-    /// its handshake is done. Each holds at most `3 × max_in_flight + 2`
-    /// messages of 64 KiB, so the defaults bound the front's messages at
-    /// 128 MiB.
+    /// its handshake is done. Each holds at most `4 × max_in_flight + 7`
+    /// buffers of 64 KiB, under 1 MiB with the defaults, which bound the
+    /// front's connections at 128 MiB.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: NonZeroUsize,
     /// Connections served at once for one identity.
@@ -170,7 +170,7 @@ impl Config {
     }
 
     fn default_max_connections() -> NonZeroUsize {
-        const { NonZeroUsize::new(256).unwrap() }
+        const { NonZeroUsize::new(128).unwrap() }
     }
 
     fn default_max_connections_per_identity() -> NonZeroUsize {

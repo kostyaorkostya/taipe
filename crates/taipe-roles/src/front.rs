@@ -25,12 +25,20 @@ use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::PublicKey;
 use taipe_ipc::Client;
+use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
 use tracing::{debug, warn};
 
 use crate::acl::{self, Acl};
 
-const READ_CHUNK: usize = 64 * 1024;
+/// Bytes read from an established connection at once.
+const READ_CHUNK: usize = 16 << 10;
+/// Bytes read from a connection still shaking hands at once: more than a
+/// hello's worth, which is about 2.5 KiB, so a handshake costs little.
+const HANDSHAKE_CHUNK: usize = 4 << 10;
+/// Capacity past which a connection's buffers are given back once used, so
+/// that a large answer leaves nothing behind.
+const KEPT_CAPACITY: usize = MAX_MESSAGE;
 /// How long the accept loop waits after the listener failed, as when the
 /// process is out of descriptors, before it accepts again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -445,7 +453,7 @@ impl Gate {
         reader: &mut impl AsyncRead,
     ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
         let mut handshake = ServerHandshake::new(self.service, &self.key);
-        let mut chunk = Vec::with_capacity(READ_CHUNK);
+        let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
         loop {
             chunk.clear();
             let BufResult(read, back) = reader.read(chunk).await;
@@ -589,6 +597,9 @@ pub(crate) struct Connection<S> {
     /// Handshake message 2, until the first write sends it with the server's
     /// first frame.
     reply: RefCell<Option<Vec<u8>>>,
+    /// Bytes of frames being written: reading pauses while they are more
+    /// than a message, as answers queued behind them would be.
+    sending: Cell<usize>,
     /// Notified when the server may want input again.
     pub readable: Event,
     /// Notified when the server may have output, or have finished.
@@ -601,6 +612,7 @@ impl<S: Session> Connection<S> {
             server: RefCell::new(server),
             transport: RefCell::new(transport),
             reply: RefCell::new(Some(reply)),
+            sending: Cell::new(0),
             readable: Event::new(),
             writable: Event::new(),
         }
@@ -616,6 +628,10 @@ impl<S: Session> Connection<S> {
     pub fn close(&self, reason: S::Reason) {
         self.server.borrow_mut().close(reason);
         self.wake();
+    }
+
+    fn wants_input(&self) -> bool {
+        self.sending.get() <= MAX_MESSAGE && self.server.borrow().wants_input()
     }
 
     /// Reads requests while the server wants them, calling `take` before
@@ -637,12 +653,9 @@ impl<S: Session> Connection<S> {
             if self.server.borrow().is_finished() {
                 return Ok(());
             }
-            if !self.server.borrow().wants_input() {
+            if !self.wants_input() {
                 let readable = self.readable.listen();
-                let waits = {
-                    let server = self.server.borrow();
-                    !server.wants_input() && !server.is_finished()
-                };
+                let waits = !self.wants_input() && !self.server.borrow().is_finished();
                 if waits {
                     readable.await;
                 }
@@ -697,9 +710,11 @@ impl<S: Session> Connection<S> {
                     .seal(&plaintext, &mut batch)
                     .map_err(io::Error::other)?;
                 plaintext.clear();
+                plaintext.shrink_to(KEPT_CAPACITY);
             }
             let wrote = !batch.is_empty();
             if wrote {
+                self.sending.set(batch.len());
                 let BufResult(written, back) =
                     compio::time::timeout(timeout, writer.write_all(batch))
                         .await
@@ -707,6 +722,9 @@ impl<S: Session> Connection<S> {
                 batch = back;
                 written?;
                 batch.clear();
+                batch.shrink_to(KEPT_CAPACITY);
+                self.sending.set(0);
+                self.readable.notify(usize::MAX);
             }
             if finished {
                 return writer.shutdown().await;
