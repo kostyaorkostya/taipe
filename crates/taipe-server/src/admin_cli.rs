@@ -185,10 +185,10 @@ enum CliError {
     Protocol(#[from] taipe_wire::admin::Error),
     #[error("the request does not fit one message")]
     TooLarge,
-    #[error("the admin server ended the connection: {0:?}")]
+    #[error("the admin server ended the connection: {0}")]
     Ended(Reason),
-    #[error("{0}")]
-    Failed(String),
+    #[error(transparent)]
+    Failed(#[from] Failure),
 }
 
 impl AdminArgs {
@@ -301,7 +301,7 @@ impl Connection {
                     id: answered,
                     answer,
                 } if answered == id => {
-                    return answer.map_err(|failure| CliError::Failed(describe(&failure)));
+                    return Ok(answer?);
                 }
                 Event::Answer { .. } => {}
                 Event::End(reason) => return Err(CliError::Ended(reason)),
@@ -419,17 +419,6 @@ impl Connection {
                 return Ok(records);
             }
         }
-    }
-}
-
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Refused(Some(refusal)) => format!("refused: {refusal}"),
-        Failure::Refused(None) => "refused for a reason this build does not know".to_owned(),
-        Failure::Invalid(detail) => format!("invalid request: {detail}"),
-        Failure::Unavailable => "the admin server cannot reach its database; try again".to_owned(),
-        Failure::Unsupported => "the admin server does not know this request".to_owned(),
-        Failure::Unspecified => "failed for a reason this build does not know".to_owned(),
     }
 }
 

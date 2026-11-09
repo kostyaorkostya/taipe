@@ -92,16 +92,21 @@ pub struct Issued {
 }
 
 /// Why a request was not carried out.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum Failure {
     /// Reason of a newer server that this build does not know.
+    #[error("failed for a reason this build does not know")]
     Unspecified,
+    #[error("the admin server cannot reach its database; try again")]
     Unavailable,
+    #[error("the admin server does not know this request")]
     Unsupported,
     /// The request is malformed as the text states.
+    #[error("invalid request: {0}")]
     Invalid(String),
     /// The registry refuses the change; `None` for a refusal this build does
     /// not know.
+    #[error("refused: {}", .0.map_or_else(|| "for a reason this build does not know".to_owned(), |refusal| refusal.to_string()))]
     Refused(Option<Refusal>),
 }
 
@@ -114,6 +119,18 @@ pub enum Reason {
     Shutdown,
     Protocol,
     Idle,
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unspecified => "for a reason this build does not know",
+            Self::Done => "done",
+            Self::Shutdown => "shutting down",
+            Self::Protocol => "the protocol was broken",
+            Self::Idle => "idle for too long",
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
