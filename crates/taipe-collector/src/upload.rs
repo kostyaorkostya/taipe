@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use taipe_core::log::{
     Unredacted,
 };
 
-use crate::Waiting;
+use crate::{LineLimit, Waiting};
 
 /// Where the collector's streams go: the ingest server, or in tests a log in
 /// memory. Requests are answered in the order they were made.
@@ -48,10 +49,22 @@ pub trait Upload {
 /// What a destination admits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// The line ceiling.
-    pub ceiling: u64,
+    pub line: LineLimit,
     /// Requests that may be in flight at once.
-    pub in_flight: usize,
+    pub in_flight: NonZeroUsize,
+}
+
+impl Limits {
+    /// Returns the limits a destination announcing the line ceiling
+    /// `ceiling` and `in_flight` requests in flight sets, or `None` if they
+    /// leave no room for a line or a request.
+    #[must_use]
+    pub fn new(ceiling: u64, in_flight: usize) -> Option<Self> {
+        Some(Self {
+            line: LineLimit::new(ceiling)?,
+            in_flight: NonZeroUsize::new(in_flight)?,
+        })
+    }
 }
 
 /// Names a request, as its answer repeats.
@@ -117,6 +130,10 @@ pub struct MemoryUpload {
     ended: bool,
     /// Whether reconnecting never completes.
     vanished: bool,
+    /// Whether requests go unanswered.
+    hung: bool,
+    /// The limits of the next connection, if they change.
+    next_limits: Option<Limits>,
 }
 
 /// Something a [`MemoryUpload`] does instead of carrying out a request.
@@ -131,6 +148,8 @@ pub enum Fault {
     Drop,
     /// As [`Fault::Drop`], and reconnecting never completes.
     Vanish,
+    /// Carries the request out, and answers neither it nor any after it.
+    Hang,
 }
 
 impl MemoryUpload {
@@ -145,12 +164,19 @@ impl MemoryUpload {
             faults: VecDeque::new(),
             ended: false,
             vanished: false,
+            hung: false,
+            next_limits: None,
         }
     }
 
     /// Makes the next request meet `fault`, after those already planned.
     pub fn fault(&mut self, fault: Fault) {
         self.faults.push_back(fault);
+    }
+
+    /// Makes the next connection announce `limits`.
+    pub fn reconnect_with(&mut self, limits: Limits) {
+        self.next_limits = Some(limits);
     }
 
     #[must_use]
@@ -189,10 +215,17 @@ impl MemoryUpload {
                 self.vanished = matches!(fault, Fault::Vanish);
                 None
             }
+            Some(Fault::Hang) => {
+                self.hung = true;
+                carry_out(self)?;
+                None
+            }
             Some(Fault::Pass) | None => Some(carry_out(self)?),
         };
-        self.answers
-            .push_back(answer.map(|answer| (ticket, answer)));
+        if !self.hung {
+            self.answers
+                .push_back(answer.map(|answer| (ticket, answer)));
+        }
         Ok(ticket)
     }
 }
@@ -246,6 +279,10 @@ impl Upload for MemoryUpload {
         }
         self.answers.clear();
         self.ended = false;
+        self.hung = false;
+        if let Some(limits) = self.next_limits.take() {
+            self.limits = limits;
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -263,10 +300,9 @@ mod tests {
 
     use super::*;
 
-    const LIMITS: Limits = Limits {
-        ceiling: 1 << 20,
-        in_flight: 8,
-    };
+    fn limits() -> Limits {
+        Limits::new(1 << 20, 8).unwrap()
+    }
 
     fn append_at(head: Head, line: &'static str) -> Append {
         Append::continuing(
@@ -278,7 +314,7 @@ mod tests {
 
     #[compio::test]
     async fn a_memory_upload_answers_as_its_log_does_in_order() {
-        let mut upload = MemoryUpload::new(LIMITS);
+        let mut upload = MemoryUpload::new(limits());
         let stream = Path::new("claude/p/s.jsonl");
         let asked = upload.head(stream).unwrap();
         let appended = upload
@@ -302,12 +338,12 @@ mod tests {
 
     #[compio::test]
     async fn a_memory_upload_is_an_upload() {
-        crate::conformance::run(&mut MemoryUpload::new(LIMITS)).await;
+        crate::conformance::run(&mut MemoryUpload::new(limits())).await;
     }
 
     #[compio::test]
     async fn a_memory_upload_refuses_or_drops_as_told() {
-        let mut upload = MemoryUpload::new(LIMITS);
+        let mut upload = MemoryUpload::new(limits());
         let stream = Path::new("claude/p/s.jsonl");
         upload.fault(Fault::Busy(Duration::from_secs(5)));
         upload.fault(Fault::Drop);

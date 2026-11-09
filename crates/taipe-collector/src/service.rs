@@ -14,11 +14,11 @@ use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
 use taipe_client::{Credential, CredentialError};
-use taipe_log::report_failure;
+use taipe_log::{LogError, report_failure};
 use taipe_sys::SignalFd;
 use tracing::{info, warn};
 
-use crate::{CollectorConfig, Ingestion, Roots, Server, Upload, UploadError, Waiting};
+use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
 
 const ROLE: &str = "collector";
 
@@ -58,15 +58,17 @@ pub enum RunError {
     #[error("cannot read the configuration {}: {source}", path.display())]
     ReadConfig { path: PathBuf, source: io::Error },
     #[error("the configuration is refused: {0}")]
-    Config(String),
+    Parse(#[from] toml::de::Error),
+    #[error("the configuration is refused: {0}")]
+    Config(#[from] ConfigError),
     #[error(transparent)]
     Credential(#[from] CredentialError),
+    #[error(transparent)]
+    Log(#[from] LogError),
     #[error("cannot resolve the server {0}: {1}")]
     Resolve(String, io::Error),
     #[error("cannot open the roots: {0}")]
     Roots(io::Error),
-    #[error("the server's line ceiling, {0} bytes, leaves no room for a line")]
-    Ceiling(u64),
     #[error(transparent)]
     Upload(#[from] UploadError),
     #[error(transparent)]
@@ -77,14 +79,14 @@ impl RunError {
     #[must_use]
     pub fn exit(&self) -> Exit {
         match self {
-            Self::ReadConfig { .. } | Self::Config(_) | Self::Credential(_) => Exit::Refused,
+            Self::ReadConfig { .. } | Self::Parse(_) | Self::Config(_) | Self::Credential(_) => {
+                Exit::Refused
+            }
             Self::Upload(UploadError::Denied) => Exit::Denied,
             Self::Upload(UploadError::Fenced) => Exit::Fenced,
-            Self::Resolve(..)
-            | Self::Roots(_)
-            | Self::Ceiling(_)
-            | Self::Upload(_)
-            | Self::Io(_) => Exit::Failed,
+            Self::Log(_) | Self::Resolve(..) | Self::Roots(_) | Self::Upload(_) | Self::Io(_) => {
+                Exit::Failed
+            }
         }
     }
 }
@@ -121,15 +123,9 @@ impl Service {
             path: path.to_owned(),
             source,
         })?;
-        let config: CollectorConfig =
-            toml::from_str(&text).map_err(|error| RunError::Config(error.to_string()))?;
-        config
-            .validate()
-            .map_err(|error| RunError::Config(error.to_string()))?;
-        config
-            .log
-            .init(ROLE)
-            .map_err(|error| RunError::Config(error.to_string()))?;
+        let config: CollectorConfig = toml::from_str(&text)?;
+        config.validate()?;
+        config.log.init(ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let credential = Credential::load(&config.credential_path(path, credentials.as_deref()))?;
         let addresses: Vec<_> = config
@@ -155,9 +151,9 @@ impl Service {
                 Either::Left((server, _)) => server?,
                 Either::Right(((), _)) => return Ok(()),
             };
-            let ceiling = server.limits().ceiling;
-            let mut ingestion = Ingestion::new(&mut server).ok_or(RunError::Ceiling(ceiling))?;
-            ingestion.run(Box::new(roots), stop).await?;
+            Ingestion::new(&mut server)
+                .run(Box::new(roots), stop)
+                .await?;
             Ok(())
         })
     }

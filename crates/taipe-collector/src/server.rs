@@ -17,10 +17,16 @@ use crate::{Answer, Limits, Ticket, Upload, UploadError, Waiting};
 /// An [`Upload`] to the ingest server, over Noise as the collector's
 /// identity, on the collector's own runtime.
 pub struct Server {
+    dialer: Dialer,
+    live: Option<Live>,
+    /// What the server announced on the last connection.
+    limits: Limits,
+}
+
+/// Connects to the server, backing off between attempts.
+struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
-    live: Option<Live>,
-    limits: Limits,
     /// Wait before the next attempt to connect.
     backoff: Duration,
 }
@@ -36,17 +42,8 @@ struct Live {
 impl Server {
     /// Bytes read from the socket at once.
     const READ_CHUNK: usize = 64 << 10;
-    /// How long connecting may take.
-    const CONNECT: Duration = Duration::from_secs(30);
-    /// How long the server may take to answer the hello: one it will not
-    /// answer, stale, unknown or not for its key, it never does, so the
-    /// collector tries again with a fresh one.
-    const HANDSHAKE: Duration = Duration::from_secs(2);
     /// How long an answer may take before the connection counts as lost.
     const ANSWER: Duration = Duration::from_secs(120);
-    /// What the backoff between attempts to connect starts at, and grows to.
-    const BACKOFF_FIRST: Duration = Duration::from_secs(1);
-    const BACKOFF_MAX: Duration = Duration::from_secs(60);
     /// How long to wait before sending again what storage could not take.
     const UNAVAILABLE: Duration = Duration::from_secs(5);
 
@@ -61,18 +58,61 @@ impl Server {
         addresses: Vec<SocketAddr>,
         credential: Credential,
     ) -> Result<Self, UploadError> {
-        let mut server = Self {
+        let mut dialer = Dialer {
             addresses,
             credential,
-            live: None,
-            limits: Limits {
-                ceiling: 0,
-                in_flight: 1,
-            },
             backoff: Duration::ZERO,
         };
-        server.reconnect().await?;
-        Ok(server)
+        let (live, limits) = dialer.dial().await?;
+        Ok(Self {
+            dialer,
+            live: Some(live),
+            limits,
+        })
+    }
+
+    fn live(&mut self) -> Result<&mut Live, UploadError> {
+        self.live
+            .as_mut()
+            .ok_or_else(|| UploadError::Ended("not connected".into()))
+    }
+}
+
+impl Dialer {
+    /// How long connecting may take.
+    const CONNECT: Duration = Duration::from_secs(30);
+    /// How long the server may take to answer the hello: one it will not
+    /// answer, stale, unknown or not for its key, it never does, so the
+    /// collector tries again with a fresh one.
+    const HANDSHAKE: Duration = Duration::from_secs(2);
+    /// What the backoff between attempts to connect starts at, and grows to.
+    const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+    const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+    /// Connects, after the backoff, trying again until an attempt succeeds
+    /// or meets a final error.
+    async fn dial(&mut self) -> Result<(Live, Limits), UploadError> {
+        loop {
+            if !self.backoff.is_zero() {
+                compio::time::sleep(Self::jittered(self.backoff)).await;
+            }
+            match self.connect_any().await {
+                Ok((live, limits)) => {
+                    info!(?limits, "connected");
+                    self.backoff = Self::BACKOFF_FIRST;
+                    return Ok((live, limits));
+                }
+                Err(error) if error.is_final() => return Err(error),
+                Err(UploadError::Busy(wait)) => {
+                    warn!(?wait, "the server serves as many connections as it can");
+                    self.backoff = wait;
+                }
+                Err(error) => {
+                    warn!(%error, "cannot connect");
+                    self.backoff = (self.backoff * 2).clamp(Self::BACKOFF_FIRST, Self::BACKOFF_MAX);
+                }
+            }
+        }
     }
 
     /// Makes one attempt at each address.
@@ -104,7 +144,7 @@ impl Server {
             written?;
             loop {
                 let BufResult(read, chunk) =
-                    stream.read(Vec::with_capacity(Self::READ_CHUNK)).await;
+                    stream.read(Vec::with_capacity(Server::READ_CHUNK)).await;
                 if read? == 0 {
                     return Err(UploadError::Ended(
                         "closed before the handshake ended".into(),
@@ -133,10 +173,12 @@ impl Server {
             match timeout(Self::HANDSHAKE, live.next_event()).await {
                 Err(_) => return Err(UploadError::Ended("no hello from the server".into())),
                 Ok(Ok(Event::Hello(hello))) => {
-                    let limits = Limits {
-                        ceiling: hello.line_ceiling,
-                        in_flight: usize::try_from(hello.max_in_flight).unwrap_or(usize::MAX),
-                    };
+                    let in_flight = usize::try_from(hello.max_in_flight).unwrap_or(usize::MAX);
+                    let limits = Limits::new(hello.line_ceiling, in_flight).ok_or_else(|| {
+                        UploadError::Ended(format!(
+                            "the server's hello leaves no room for a line or a request: {hello:?}"
+                        ))
+                    })?;
                     return Ok((live, limits));
                 }
                 Ok(Ok(Event::End(reason))) => return Err(ended_by(reason)),
@@ -152,12 +194,6 @@ impl Server {
         let mut byte = [0];
         let _ = getrandom::fill(&mut byte);
         wait.mul_f64(0.5 + f64::from(byte[0]) / 255.0)
-    }
-
-    fn live(&mut self) -> Result<&mut Live, UploadError> {
-        self.live
-            .as_mut()
-            .ok_or_else(|| UploadError::Ended("not connected".into()))
     }
 }
 
@@ -251,34 +287,10 @@ impl Upload for Server {
     fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
         Box::pin(async move {
             self.live = None;
-            loop {
-                if !self.backoff.is_zero() {
-                    compio::time::sleep(Self::jittered(self.backoff)).await;
-                }
-                match self.connect_any().await {
-                    Ok((live, limits)) => {
-                        info!(
-                            ceiling = limits.ceiling,
-                            in_flight = limits.in_flight,
-                            "connected"
-                        );
-                        self.live = Some(live);
-                        self.limits = limits;
-                        self.backoff = Self::BACKOFF_FIRST;
-                        return Ok(());
-                    }
-                    Err(error) if error.is_final() => return Err(error),
-                    Err(UploadError::Busy(wait)) => {
-                        warn!(?wait, "the server serves as many connections as it can");
-                        self.backoff = wait;
-                    }
-                    Err(error) => {
-                        warn!(%error, "cannot connect");
-                        self.backoff =
-                            (self.backoff * 2).clamp(Self::BACKOFF_FIRST, Self::BACKOFF_MAX);
-                    }
-                }
-            }
+            let (live, limits) = self.dialer.dial().await?;
+            self.live = Some(live);
+            self.limits = limits;
+            Ok(())
         })
     }
 

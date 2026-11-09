@@ -70,7 +70,7 @@ async fn collect(server: &Server, credential: Credential, tree: &Path, long: Dur
         Duration::from_secs(3600),
     )
     .unwrap();
-    let mut ingestion = Ingestion::new(&mut upload).unwrap();
+    let mut ingestion = Ingestion::new(&mut upload);
     ingestion
         .run(Box::new(roots), Box::pin(compio::time::sleep(long)))
         .await
