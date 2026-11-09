@@ -26,7 +26,7 @@ use tracing::{debug, error, warn};
 use super::schedule::{self, Next, Scheduler};
 use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
 use crate::acl::{Acl, AclError, Authorize};
-use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
+use crate::front::{self as shared, Connection, Front as _, Gate, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 
 /// What a request is assumed to cost before its identity's requests were
@@ -233,7 +233,6 @@ pub struct Front {
     gate: Gate,
     config: Config,
     work: Rc<Work>,
-    open: Cell<usize>,
     by_identity: RefCell<HashMap<IdentityId, usize>>,
     connections: RefCell<HashMap<u64, Rc<Connection<QueryServer>>>>,
     next_serial: Cell<u64>,
@@ -291,7 +290,6 @@ impl Front {
             gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
             config,
             work,
-            open: Cell::new(0),
             by_identity: RefCell::default(),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
@@ -529,7 +527,7 @@ impl shared::Front for Front {
             .get(&identity)
             .copied()
             .unwrap_or(0);
-        if self.open.get() >= self.config.max_connections.get()
+        if self.connections.borrow().len() >= self.config.max_connections.get()
             || of_identity >= self.config.max_connections_per_identity.get()
         {
             debug!(?identity, "connection turned away");
@@ -538,7 +536,6 @@ impl shared::Front for Front {
             });
             return self.drive(identity, &connection, reader, writer).await;
         }
-        let _open = OpenGuard::new(&self.open);
         let _counted = Counted::new(self, identity, &connection);
         self.drive(identity, &connection, reader, writer).await
     }
