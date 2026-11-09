@@ -215,13 +215,8 @@ impl Inherited {
     /// Returns what [`Self::take`] returns, and [`InheritError::Kind`] if it
     /// is not one.
     pub fn take_stream(&mut self, name: &str) -> Result<UnixStream, InheritError> {
-        let fd = self.take(name)?;
-        let unix = sockopt::socket_domain(&fd).is_ok_and(|domain| domain == AddressFamily::UNIX);
-        let stream = sockopt::socket_type(&fd).is_ok_and(|kind| kind == SocketType::STREAM);
-        if !unix || !stream {
-            return Err(kind(name, "a Unix stream socket"));
-        }
-        Ok(UnixStream::from(fd))
+        self.take_socket(name, &[AddressFamily::UNIX], false, "a Unix stream socket")
+            .map(UnixStream::from)
     }
 
     /// Takes the listening TCP socket named `name`.
@@ -231,15 +226,9 @@ impl Inherited {
     /// Returns what [`Self::take`] returns, and [`InheritError::Kind`] if it
     /// is not one.
     pub fn take_listener(&mut self, name: &str) -> Result<TcpListener, InheritError> {
-        let fd = self.take(name)?;
-        let inet = sockopt::socket_domain(&fd)
-            .is_ok_and(|domain| domain == AddressFamily::INET || domain == AddressFamily::INET6);
-        let stream = sockopt::socket_type(&fd).is_ok_and(|kind| kind == SocketType::STREAM);
-        let listening = sockopt::socket_acceptconn(&fd).unwrap_or(false);
-        if !inet || !stream || !listening {
-            return Err(kind(name, "a listening TCP socket"));
-        }
-        Ok(TcpListener::from(fd))
+        let inet = [AddressFamily::INET, AddressFamily::INET6];
+        self.take_socket(name, &inet, true, "a listening TCP socket")
+            .map(TcpListener::from)
     }
 
     /// Takes the listening Unix stream socket named `name`.
@@ -249,14 +238,28 @@ impl Inherited {
     /// Returns what [`Self::take`] returns, and [`InheritError::Kind`] if it
     /// is not one.
     pub fn take_unix_listener(&mut self, name: &str) -> Result<UnixListener, InheritError> {
+        let unix = [AddressFamily::UNIX];
+        self.take_socket(name, &unix, true, "a listening Unix stream socket")
+            .map(UnixListener::from)
+    }
+
+    /// Takes the stream socket named `name` of one of `families`, and
+    /// listening if `listening` says so, or fails as not `what`.
+    fn take_socket(
+        &mut self,
+        name: &str,
+        families: &[AddressFamily],
+        listening: bool,
+        what: &'static str,
+    ) -> Result<OwnedFd, InheritError> {
         let fd = self.take(name)?;
-        let unix = sockopt::socket_domain(&fd).is_ok_and(|domain| domain == AddressFamily::UNIX);
+        let family = sockopt::socket_domain(&fd).is_ok_and(|domain| families.contains(&domain));
         let stream = sockopt::socket_type(&fd).is_ok_and(|kind| kind == SocketType::STREAM);
-        let listening = sockopt::socket_acceptconn(&fd).unwrap_or(false);
-        if !unix || !stream || !listening {
-            return Err(kind(name, "a listening Unix stream socket"));
+        let listens = !listening || sockopt::socket_acceptconn(&fd).unwrap_or(false);
+        if !(family && stream && listens) {
+            return Err(kind(name, what));
         }
-        Ok(UnixListener::from(fd))
+        Ok(fd)
     }
 
     /// Takes the regular file named `name`, such as a memfd.
