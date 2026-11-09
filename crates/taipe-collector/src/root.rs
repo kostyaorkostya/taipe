@@ -20,6 +20,8 @@ use crate::{FileKind, Harness, RootConfig, RootName};
 pub struct Root {
     name: RootName,
     harness: Harness,
+    /// The path the root was opened at, as configured.
+    path: PathBuf,
     dir: OwnedFd,
     /// Whether `openat2` is there to try, until it answers `ENOSYS`.
     openat2: AtomicBool,
@@ -103,9 +105,17 @@ impl Root {
         Ok(Self {
             name: config.name.clone(),
             harness: config.harness,
+            path: config.path.clone(),
             dir,
             openat2: AtomicBool::new(true),
         })
+    }
+
+    /// Returns the path the root was opened at, which only names what to
+    /// watch: every file is opened beneath the root's descriptor.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     #[must_use]
@@ -135,8 +145,21 @@ impl Root {
     /// Returns the error of reading the root itself; a directory under it
     /// that cannot be read is reported in [`Walk::failed`].
     pub fn walk(&self) -> io::Result<Walk> {
+        self.walk_under(Path::new(""), &mut |_| {})
+    }
+
+    /// Finds, as [`Root::walk`] does, every file the harness collects under
+    /// the directory at `relative`, the root itself if empty, calling
+    /// `visit` with each directory's path before reading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of opening or reading the directory at `relative`.
+    pub fn walk_under(&self, relative: &Path, visit: &mut dyn FnMut(&Path)) -> io::Result<Walk> {
         let mut walk = Walk::default();
-        self.walk_dir(self.dir.as_fd(), Path::new(""), 0, &mut walk)?;
+        let dir = self.open_beneath(relative, Self::DIRECTORY)?;
+        let depth = relative.components().count();
+        self.walk_dir(dir, relative, depth, visit, &mut walk)?;
         Ok(walk)
     }
 
@@ -145,8 +168,10 @@ impl Root {
         dir: impl AsFd,
         relative: &Path,
         depth: usize,
+        visit: &mut dyn FnMut(&Path),
         walk: &mut Walk,
     ) -> io::Result<()> {
+        visit(relative);
         for entry in Dir::read_from(&dir)? {
             let entry = entry?;
             let name = OsStr::from_bytes(entry.file_name().to_bytes());
@@ -165,7 +190,7 @@ impl Root {
                 FileType::Directory if depth < Self::MAX_DEPTH => {
                     let walked = openat(&dir, name, Self::DIRECTORY, Mode::empty())
                         .map_err(io::Error::from)
-                        .and_then(|sub| self.walk_dir(sub, &path, depth + 1, walk));
+                        .and_then(|sub| self.walk_dir(sub, &path, depth + 1, visit, walk));
                     if let Err(error) = walked {
                         walk.failed.push((path, error));
                     }
@@ -203,37 +228,10 @@ impl Root {
     /// is, and [`io::ErrorKind::InvalidInput`] for a path that is not plainly
     /// under the root or a file that is not a regular one.
     pub fn open_file(&self, relative: &Path) -> io::Result<(File, FileId)> {
-        let names = relative
-            .components()
-            .map(|component| match component {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .filter(|names| !names.is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is not a path under the root", relative.display()),
-                )
-            })?;
-        let fd = if self.openat2.load(Ordering::Relaxed) {
-            match openat2(
-                &self.dir,
-                relative,
-                Self::FILE,
-                Mode::empty(),
-                Self::RESOLVE,
-            ) {
-                Err(Errno::NOSYS) => {
-                    self.openat2.store(false, Ordering::Relaxed);
-                    self.open_by_component(&names)?
-                }
-                opened => opened?,
-            }
-        } else {
-            self.open_by_component(&names)?
-        };
+        if relative.as_os_str().is_empty() {
+            return Err(Self::outside(relative));
+        }
+        let fd = self.open_beneath(relative, Self::FILE)?;
         let stat = fstat(&fd)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(io::Error::new(
@@ -244,16 +242,42 @@ impl Root {
         Ok((File::from(fd), FileId::from(&stat)))
     }
 
-    /// Opens the file the plain components `names` lead to, one at a time.
-    fn open_by_component(&self, names: &[&OsStr]) -> io::Result<OwnedFd> {
-        let (file, dirs) = names.split_last().expect("at least one component");
+    /// Opens what `relative` names under the root, the root itself if
+    /// empty, with `flags`: with `openat2` where it is there, else one
+    /// component at a time.
+    fn open_beneath(&self, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+        let names = relative
+            .components()
+            .map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Self::outside(relative))?;
+        if names.is_empty() {
+            return Ok(openat(&self.dir, ".", flags, Mode::empty())?);
+        }
+        if self.openat2.load(Ordering::Relaxed) {
+            match openat2(&self.dir, relative, flags, Mode::empty(), Self::RESOLVE) {
+                Err(Errno::NOSYS) => self.openat2.store(false, Ordering::Relaxed),
+                opened => return Ok(opened?),
+            }
+        }
+        let (last, dirs) = names.split_last().expect("at least one component");
         let mut dir = None;
         for name in dirs {
             let parent = dir.as_ref().map_or(self.dir.as_fd(), AsFd::as_fd);
             dir = Some(openat(parent, *name, Self::DIRECTORY, Mode::empty())?);
         }
         let parent = dir.as_ref().map_or(self.dir.as_fd(), AsFd::as_fd);
-        Ok(openat(parent, *file, Self::FILE, Mode::empty())?)
+        Ok(openat(parent, *last, flags, Mode::empty())?)
+    }
+
+    fn outside(relative: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a path under the root", relative.display()),
+        )
     }
 }
 
