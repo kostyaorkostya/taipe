@@ -2,6 +2,7 @@
 //! assembled with SQLite storage and the agents' parsers.
 
 mod admin;
+mod admin_cli;
 pub mod child;
 mod config;
 mod control;
@@ -33,6 +34,7 @@ use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
 
 pub use admin::admin;
+pub use admin_cli::AdminArgs;
 pub use config::{
     ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,

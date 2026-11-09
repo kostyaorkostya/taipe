@@ -246,11 +246,18 @@ struct Collector {
 }
 
 impl Collector {
-    /// Connects to `server`, retrying while it is not serving yet.
+    /// Connects to `server` as the identity of [`WRITER_KEY`], retrying
+    /// while it is not serving yet.
     async fn connect(server: &Server) -> Self {
+        Self::connect_as(server, &WRITER_KEY).await
+    }
+
+    /// Connects to `server` as the identity of `key`, retrying while it is
+    /// not serving yet.
+    async fn connect_as(server: &Server, key: &[u8; 32]) -> Self {
         let deadline = Instant::now() + WITHIN;
         loop {
-            if let Some(collector) = Self::try_connect(server).await {
+            if let Some(collector) = Self::try_connect(server, key).await {
                 return collector;
             }
             assert!(
@@ -265,18 +272,18 @@ impl Collector {
     /// Connects once. A hello the server does not answer, such as one an
     /// ACL server that started after it was made refuses, gets no reply at
     /// all, so a collector gives up on it after a while and sends a new one.
-    async fn try_connect(server: &Server) -> Option<Self> {
-        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server))
+    async fn try_connect(server: &Server, key: &[u8; 32]) -> Option<Self> {
+        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server, key))
             .await
             .ok()
             .flatten()
     }
 
-    async fn handshake(server: &Server) -> Option<Self> {
+    async fn handshake(server: &Server, key: &[u8; 32]) -> Option<Self> {
         let mut stream = TcpStream::connect(server.ingest).await.ok()?;
         let (mut handshake, hello) = ClientHandshake::start(
             Front::SERVICE,
-            &WRITER_KEY,
+            key,
             &server.public(),
             jiff::Timestamp::now(),
         )
@@ -692,6 +699,77 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
             .iter()
             .any(|line| line["fields"]["message"] == "exited" && line["fields"]["role"] == "admin")
     );
+}
+
+/// Runs `taipe-server admin` on the admin socket at `socket` with `args`,
+/// and returns its standard output, failing the test if it fails.
+fn cli(socket: &Path, args: &[&str]) -> String {
+    let run = Command::new(BIN)
+        .arg("admin")
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8(run.stdout).unwrap()
+}
+
+#[compio::test]
+async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = Instant::now() + WITHIN;
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cli(&socket, &["topic", "create", "work"]).contains("work"));
+    let credential = cli(
+        &socket,
+        &[
+            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
+        ],
+    );
+    let credential: toml::Table = toml::from_str(&credential).unwrap();
+    let key = |field: &str| {
+        let hex = credential[field].as_str().unwrap();
+        <[u8; 32]>::try_from(
+            (0..32)
+                .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(key("server_key"), server.public());
+
+    let private = key("private_key");
+    let mut collector = Collector::connect_as(&server, &private).await;
+    collector
+        .append(log::Head::empty(0), "{\"issued\":1}\n")
+        .await;
+    collector.finish().await;
+
+    cli(&socket, &["identity", "revoke", "laptop"]);
+    assert!(
+        Collector::try_connect(&server, &private).await.is_none(),
+        "a revoked identity gets no handshake"
+    );
+    let listed: serde_json::Value =
+        serde_json::from_str(&cli(&socket, &["--json", "identity", "list"])).unwrap();
+    assert_eq!(listed[0]["name"], "laptop");
+    assert_eq!(listed[0]["revoked"], true);
+    assert_eq!(listed[0]["topic_name"], "work");
+    let audit = cli(&socket, &["audit"]);
+    let uid = format!("uid={}", rustix::process::getuid().as_raw());
+    assert_eq!(audit.lines().count(), 3, "{audit}");
+    assert!(audit.lines().all(|line| line.contains(&uid)), "{audit}");
 }
 
 #[test]

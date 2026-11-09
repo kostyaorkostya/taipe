@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use taipe_server::{Role, child, starter};
+use taipe_server::{AdminArgs, Role, child, starter};
 use taipe_sys::Inherited;
 
 #[global_allocator]
@@ -19,6 +19,7 @@ struct Args {
 #[argh(subcommand)]
 enum Command {
     Run(Run),
+    Admin(AdminArgs),
     Process(Process),
 }
 
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
             let activated = unsafe { Inherited::from_activation(starter::ACTIVATED) };
             starter::run(&run.config, activated)
         }
+        Command::Admin(admin) => admin.run(),
         Command::Process(Process {
             role: Role::Starter,
         }) => {
