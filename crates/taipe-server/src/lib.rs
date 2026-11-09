@@ -1,6 +1,9 @@
 //! The server's processes as they run: each role from `taipe-roles`
 //! assembled with SQLite storage and the agents' parsers.
 
+mod log;
+mod role;
+
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -22,6 +25,9 @@ use taipe_roles::{acl, indexer, ingest, query};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
+
+pub use log::{LogConfig, LogError, LogFormat, LogLevel};
+pub use role::Role;
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]

@@ -11,6 +11,7 @@ compio = { workspace = true, features = ["net", "time"] }
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 serde.workspace = true
+strum.workspace = true
 taipe-core.workspace = true
 taipe-ipc.workspace = true
 taipe-parsers.workspace = true
@@ -20,11 +21,14 @@ taipe-sqlite.workspace = true
 taipe-wire.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-journald.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
 futures-channel.workspace = true
+serde_json.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
 taipe-sys.workspace = true
 tempfile.workspace = true

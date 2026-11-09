@@ -1251,7 +1251,16 @@ ingest server's redaction rules did not recognise when it arrived.
   indexer the indexes, the admin server the control database, the others
   nothing.
 - Processes report through `tracing`; each binary installs the subscriber
-  that decides where events go, and libraries and roles only emit. A role
+  that decides where events go, and libraries and roles only emit. The
+  server's processes send each event to the journal over its native
+  protocol, one datagram with the event's fields, `ROLE` and the
+  identifier `taipe-<role>`, when standard error is the stream
+  `$JOURNAL_STREAM` names; otherwise, under another supervisor or in a
+  terminal, they write it to standard error as one JSON line led by its
+  `role`, in one write, so lines from several processes on one pipe do not
+  interleave (`PIPE_BUF`). The `log` section can force either, and sets the
+  least severe level reported. Keeping logs off the disk is the journal's
+  configuration (`Storage=volatile`, or a `LogNamespace=` of its own). A role
   runs in a span named after it and the channel opens a `request` span per
   request, with its protocol and id. A storage failure answering a request
   is an error on the server as well as a reply to the client; refusals a

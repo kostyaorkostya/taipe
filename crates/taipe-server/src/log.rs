@@ -1,0 +1,242 @@
+//! Where the server's processes report: to the journal over its native
+//! protocol when standard error is the journal, as JSON lines on standard
+//! error otherwise.
+
+use std::env;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
+
+use serde::Deserialize;
+use tracing::level_filters::LevelFilter;
+use tracing::{Event, Subscriber, warn};
+use tracing_subscriber::fmt::format::{self, Writer};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
+use tracing_subscriber::{Layer, registry};
+
+use crate::Role;
+
+/// The `log` section of the configuration.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogConfig {
+    #[serde(default)]
+    pub format: LogFormat,
+    #[serde(default)]
+    pub level: LogLevel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// The journal if standard error is connected to it, else JSON.
+    #[default]
+    Auto,
+    Journald,
+    Json,
+}
+
+/// The least severe level reported.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevel> for LevelFilter {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::ERROR,
+            LogLevel::Warn => Self::WARN,
+            LogLevel::Info => Self::INFO,
+            LogLevel::Debug => Self::DEBUG,
+            LogLevel::Trace => Self::TRACE,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogError {
+    #[error("cannot reach the journal: {0}")]
+    Journald(io::Error),
+    #[error(transparent)]
+    Init(#[from] TryInitError),
+}
+
+impl LogConfig {
+    /// Makes this process report as `role`, at `level` and in `format`. With
+    /// [`LogFormat::Auto`], a journal that cannot be reached is reported, in
+    /// JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Journald`] if the format is
+    /// [`LogFormat::Journald`] and the journal cannot be reached, and
+    /// [`LogError::Init`] if the process already reports elsewhere.
+    pub fn init(self, role: Role) -> Result<(), LogError> {
+        let filter = LevelFilter::from(self.level);
+        let journal = match self.format {
+            LogFormat::Journald => Some(Ok(Self::journald(role).map_err(LogError::Journald)?)),
+            LogFormat::Auto if stderr_is_journal() => Some(Self::journald(role)),
+            LogFormat::Auto | LogFormat::Json => None,
+        };
+        match journal {
+            Some(Ok(journal)) => registry().with(journal.with_filter(filter)).try_init()?,
+            Some(Err(error)) => {
+                registry()
+                    .with(Self::json(role).with_filter(filter))
+                    .try_init()?;
+                warn!(%error, "cannot reach the journal, reporting on standard error");
+            }
+            None => registry()
+                .with(Self::json(role).with_filter(filter))
+                .try_init()?,
+        }
+        Ok(())
+    }
+
+    fn journald(role: Role) -> io::Result<tracing_journald::Layer> {
+        Ok(tracing_journald::layer()?
+            .with_syslog_identifier(format!("taipe-{}", role.name()))
+            .with_custom_fields([("ROLE", role.name())]))
+    }
+
+    fn json<S>(role: Role) -> impl Layer<S>
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        tracing_subscriber::fmt::layer()
+            .json()
+            .event_format(WithRole {
+                json: format::format().json(),
+                role,
+            })
+            .with_writer(io::stderr)
+    }
+}
+
+/// Returns whether standard error is the stream `$JOURNAL_STREAM` names,
+/// which systemd.exec(5) says to check rather than that it is set.
+fn stderr_is_journal() -> bool {
+    let Some(stream) = env::var_os("JOURNAL_STREAM") else {
+        return false;
+    };
+    let Some(named) = stream.to_str().and_then(journal_stream) else {
+        return false;
+    };
+    io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| File::from(fd).metadata())
+        .is_ok_and(|stderr| (stderr.dev(), stderr.ino()) == named)
+}
+
+/// Parses `$JOURNAL_STREAM`, the device and inode of the journal's stream
+/// separated by a colon.
+fn journal_stream(value: &str) -> Option<(u64, u64)> {
+    let (dev, ino) = value.split_once(':')?;
+    Some((dev.parse().ok()?, ino.parse().ok()?))
+}
+
+/// The JSON event format with the process's role as each line's first field.
+struct WithRole<F> {
+    json: F,
+    role: Role,
+}
+
+impl<S, N, F> FormatEvent<S, N> for WithRole<F>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+    F: FormatEvent<S, N>,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let mut line = String::new();
+        self.json.format_event(ctx, Writer::new(&mut line), event)?;
+        let fields = line.strip_prefix('{').ok_or(fmt::Error)?;
+        write!(writer, "{{\"role\":\"{}\",{fields}", self.role.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::info;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Lines {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn a_json_line_starts_with_the_role_and_keeps_the_event() {
+        let lines = Lines::default();
+        let subscriber = registry().with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .event_format(WithRole {
+                    json: format::format().json(),
+                    role: Role::QueryWorker,
+                })
+                .with_writer(lines.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            info!(topic = "t", lsn = 7, "indexed");
+        });
+        let written = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(written.ends_with('\n'), "{written}");
+        assert!(
+            written.starts_with("{\"role\":\"query-worker\","),
+            "{written}"
+        );
+        let line: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(line["fields"]["message"], "indexed");
+        assert_eq!(line["fields"]["lsn"], 7);
+    }
+
+    #[test]
+    fn journal_stream_is_a_device_and_an_inode() {
+        assert_eq!(journal_stream("8:12345"), Some((8, 12345)));
+        assert_eq!(journal_stream("8"), None);
+        assert_eq!(journal_stream("8:x"), None);
+        assert_eq!(journal_stream(""), None);
+    }
+}
