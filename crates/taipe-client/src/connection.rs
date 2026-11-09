@@ -4,57 +4,12 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
-use taipe_wire::query::{self, QueryClient};
+use taipe_wire::query::{self, Event, QueryClient};
 
 use crate::Credential;
 
 /// Most bytes one read takes from the socket.
 const READ_CHUNK: usize = 16 << 10;
-
-/// A protocol's client end above the message layer: bytes in, events out.
-pub trait Protocol {
-    type Event;
-    type Error: std::error::Error + 'static;
-
-    fn push(&mut self, bytes: &[u8]);
-
-    fn drain_output(&mut self, out: &mut Vec<u8>);
-
-    /// Returns the next event that has arrived whole.
-    ///
-    /// # Errors
-    ///
-    /// Returns the protocol's error if the server broke it.
-    fn next_event(&mut self) -> Result<Option<Self::Event>, Self::Error>;
-
-    /// Reads the end of the server's stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns the protocol's error if the stream was cut short.
-    fn eof(&mut self) -> Result<(), Self::Error>;
-}
-
-impl Protocol for QueryClient {
-    type Event = query::Event;
-    type Error = query::Error;
-
-    fn push(&mut self, bytes: &[u8]) {
-        self.push(bytes);
-    }
-
-    fn drain_output(&mut self, out: &mut Vec<u8>) {
-        self.drain_output(out);
-    }
-
-    fn next_event(&mut self) -> Result<Option<query::Event>, query::Error> {
-        self.next_event()
-    }
-
-    fn eof(&mut self) -> Result<(), query::Error> {
-        self.eof()
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
@@ -88,7 +43,7 @@ impl From<Wait> for ConnectError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error<E> {
+pub enum Error {
     #[error("the server did not answer in time")]
     Expired,
     #[error(transparent)]
@@ -96,10 +51,10 @@ pub enum Error<E> {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
-    Protocol(E),
+    Query(#[from] query::Error),
 }
 
-impl<E> From<Wait> for Error<E> {
+impl From<Wait> for Error {
     fn from(wait: Wait) -> Self {
         match wait {
             Wait::Expired => Self::Expired,
@@ -145,18 +100,18 @@ impl Stream for UnixStream {
     }
 }
 
-/// A Noise session with the server over `S`, carrying protocol `P`.
-pub struct Connection<S, P> {
+/// A Noise session with the query listener over `S`.
+pub struct Connection<S> {
     stream: S,
     transport: Transport,
-    protocol: P,
+    client: QueryClient,
     plain: Vec<u8>,
     chunk: Vec<u8>,
 }
 
-impl<P: Protocol> Connection<TcpStream, P> {
+impl Connection<TcpStream> {
     /// Connects to the first of `addresses` that accepts, and completes the
-    /// handshake with its `service` listener as `credential`, by `deadline`.
+    /// handshake with its query listener as `credential`, by `deadline`.
     ///
     /// # Errors
     ///
@@ -164,17 +119,15 @@ impl<P: Protocol> Connection<TcpStream, P> {
     /// fails, or the server does not answer by `deadline`.
     pub fn connect(
         addresses: &[SocketAddr],
-        service: &str,
         credential: &Credential,
-        protocol: P,
         deadline: Instant,
     ) -> Result<Self, ConnectError> {
         let stream = connect_any(addresses, deadline).map_err(ConnectError::Connect)?;
-        Self::handshake(stream, service, credential, protocol, deadline)
+        Self::handshake(stream, credential, deadline)
     }
 }
 
-impl<S: Stream, P: Protocol> Connection<S, P> {
+impl<S: Stream> Connection<S> {
     /// Completes the handshake over `stream` as [`Connection::connect`] does.
     ///
     /// # Errors
@@ -183,13 +136,11 @@ impl<S: Stream, P: Protocol> Connection<S, P> {
     /// not answer by `deadline`.
     pub fn handshake(
         mut stream: S,
-        service: &str,
         credential: &Credential,
-        protocol: P,
         deadline: Instant,
     ) -> Result<Self, ConnectError> {
         let (mut handshake, hello) = ClientHandshake::start(
-            service,
+            query::SERVICE,
             &credential.private_key,
             &credential.server_key,
             jiff::Timestamp::now(),
@@ -209,25 +160,25 @@ impl<S: Stream, P: Protocol> Connection<S, P> {
         Ok(Self {
             stream,
             transport,
-            protocol,
+            client: QueryClient::new(),
             plain: Vec::new(),
             chunk,
         })
     }
 
-    pub fn protocol(&mut self) -> &mut P {
-        &mut self.protocol
+    pub fn client(&mut self) -> &mut QueryClient {
+        &mut self.client
     }
 
-    /// Sends what the protocol has to send, by `deadline`.
+    /// Sends what the client has to send, by `deadline`.
     ///
     /// # Errors
     ///
     /// Returns [`Error`] if sealing or writing fails or `deadline` passes;
     /// the connection is then of no further use.
-    pub fn flush(&mut self, deadline: Instant) -> Result<(), Error<P::Error>> {
+    pub fn flush(&mut self, deadline: Instant) -> Result<(), Error> {
         self.plain.clear();
-        self.protocol.drain_output(&mut self.plain);
+        self.client.drain_output(&mut self.plain);
         if self.plain.is_empty() {
             return Ok(());
         }
@@ -237,8 +188,8 @@ impl<S: Stream, P: Protocol> Connection<S, P> {
         Ok(())
     }
 
-    /// Returns the protocol's next event, reading until one arrives by
-    /// `deadline`; `None` once the server's stream ended. What the protocol
+    /// Returns the client's next event, reading until one arrives by
+    /// `deadline`; `None` once the server's stream ended. What the client
     /// has to send is sent before the first read.
     ///
     /// # Errors
@@ -246,13 +197,13 @@ impl<S: Stream, P: Protocol> Connection<S, P> {
     /// Returns [`Error`] if the stream fails, a frame does not open, the
     /// server broke the protocol, its stream was cut short, or `deadline`
     /// passes; the connection is then of no further use.
-    pub fn next_event(&mut self, deadline: Instant) -> Result<Option<P::Event>, Error<P::Error>> {
+    pub fn next_event(&mut self, deadline: Instant) -> Result<Option<Event>, Error> {
         let mut unsent = None;
         loop {
             self.plain.clear();
             self.transport.open(&mut self.plain)?;
-            self.protocol.push(&self.plain);
-            if let Some(event) = self.protocol.next_event().map_err(Error::Protocol)? {
+            self.client.push(&self.plain);
+            if let Some(event) = self.client.next_event()? {
                 return Ok(Some(event));
             }
             // A server that ends a connection, such as at its cap, closes it
@@ -272,7 +223,7 @@ impl<S: Stream, P: Protocol> Connection<S, P> {
                     return Err(error);
                 }
                 self.transport.end()?;
-                self.protocol.eof().map_err(Error::Protocol)?;
+                self.client.eof()?;
                 return Ok(None);
             }
             self.transport.push(&self.chunk[..read]);
@@ -335,11 +286,12 @@ fn write_by(stream: &mut impl Stream, mut bytes: &[u8], deadline: Instant) -> Re
     Ok(())
 }
 
-/// Returns whether `error` only interrupted a wait, which a socket timeout
-/// reports as `EAGAIN`.
+/// Returns whether `error` only interrupted a wait: a signal, or a socket
+/// timeout, which Linux reports as `EAGAIN` (socket(7)). `ETIMEDOUT` is not
+/// one: TCP gave up on the connection (tcp(7)).
 fn waited(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
     )
 }

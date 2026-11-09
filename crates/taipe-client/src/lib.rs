@@ -3,6 +3,8 @@
 
 mod connection;
 mod credential;
+#[cfg(feature = "testing")]
+pub mod testing;
 
-pub use connection::{ConnectError, Connection, Error, Protocol, Stream};
+pub use connection::{ConnectError, Connection, Error, Stream};
 pub use credential::{Credential, CredentialError};

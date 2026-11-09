@@ -867,7 +867,7 @@ impl taipe::Dial for Polling {
         &mut self,
         deadline: Instant,
     ) -> Result<
-        taipe_client::Connection<std::net::TcpStream, taipe_wire::query::QueryClient>,
+        taipe_client::Connection<std::net::TcpStream>,
         taipe_client::ConnectError,
     > {
         self.0.dial(deadline.min(Instant::now() + HANDSHAKE_WAIT))

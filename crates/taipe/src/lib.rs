@@ -45,7 +45,7 @@ pub trait Dial {
     fn dial(
         &mut self,
         deadline: Instant,
-    ) -> Result<Connection<Self::Stream, QueryClient>, ConnectError>;
+    ) -> Result<Connection<Self::Stream>, ConnectError>;
 
     /// Waits `wait` before asking a busy server again.
     fn wait(&mut self, wait: Duration) {
@@ -69,14 +69,8 @@ impl Dial for TcpDial {
     fn dial(
         &mut self,
         deadline: Instant,
-    ) -> Result<Connection<std::net::TcpStream, QueryClient>, ConnectError> {
-        Connection::connect(
-            &self.addresses,
-            query::SERVICE,
-            &self.credential,
-            QueryClient::new(),
-            deadline,
-        )
+    ) -> Result<Connection<std::net::TcpStream>, ConnectError> {
+        Connection::connect(&self.addresses, &self.credential, deadline)
     }
 
     fn server(&self) -> &str {
@@ -225,7 +219,7 @@ fn once<T>(
         .dial(Instant::now() + CONNECT_WAIT)
         .map_err(|error| Failed(connect_message(&server, &error)))?;
     let deadline = Instant::now() + ANSWER_WAIT;
-    let lost = |error: taipe_client::Error<query::Error>| match error {
+    let lost = |error: taipe_client::Error| match error {
         taipe_client::Error::Expired => Failed(format!(
             "{server} did not answer within {} s",
             ANSWER_WAIT.as_secs()
@@ -243,7 +237,7 @@ fn once<T>(
             }
             Some(Event::End(reason)) => return Ok(Err(reason)),
             Some(Event::Hello(_)) if !requested => {
-                send(connection.protocol())
+                send(connection.client())
                     .map_err(|error| Failed(format!("the request cannot be sent: {error}")))?;
                 requested = true;
                 continue;
@@ -252,7 +246,7 @@ fn once<T>(
         };
         let answer = take(event)
             .map_err(|event| Failed(format!("{server} answered out of turn: {event:?}")))?;
-        connection.protocol().finish();
+        connection.client().finish();
         let _ = connection.next_event(Instant::now() + END_WAIT);
         return Ok(Ok(answer));
     }

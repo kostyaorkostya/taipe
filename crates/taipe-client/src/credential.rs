@@ -1,8 +1,10 @@
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
 use taipe_wire::noise::KEY_LEN;
 use zeroize::Zeroizing;
 
@@ -22,17 +24,41 @@ pub enum CredentialError {
         path: PathBuf,
         source: serde_json::Error,
     },
-    #[error("{}: {field} is not 64 hex digits", path.display())]
-    Key { path: PathBuf, field: &'static str },
 }
 
 /// The fields of what `taipe-server admin identity issue` prints that a
-/// client needs. Borrowed, so that the private key's digits stay in the
-/// buffer that is wiped.
+/// client needs.
 #[derive(Deserialize)]
-struct Issued<'a> {
-    private_key: &'a str,
-    server_key: &'a str,
+struct Issued {
+    private_key: Key,
+    server_key: Key,
+}
+
+/// A key as 64 hex digits. Its error never quotes the digits, which may be
+/// the private key's.
+struct Key(Zeroizing<[u8; KEY_LEN]>);
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Digits;
+
+        impl Visitor<'_> for Digits {
+            type Value = Key;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a key as 64 hex digits")
+            }
+
+            fn visit_str<E: de::Error>(self, digits: &str) -> Result<Key, E> {
+                let mut key = Zeroizing::new([0; KEY_LEN]);
+                hex::decode_to_slice(digits, key.as_mut_slice())
+                    .map_err(|_| E::custom("a key is not 64 hex digits"))?;
+                Ok(Key(key))
+            }
+        }
+
+        deserializer.deserialize_str(Digits)
+    }
 }
 
 impl Credential {
@@ -40,40 +66,23 @@ impl Credential {
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError`] if the file cannot be read, is not that
-    /// JSON, or holds a key that is not 64 hex digits.
+    /// Returns [`CredentialError`] if the file cannot be read, or is not that
+    /// JSON with each key as 64 hex digits.
     pub fn load(path: &Path) -> Result<Self, CredentialError> {
         let bytes = Zeroizing::new(fs::read(path).map_err(|source| CredentialError::Read {
             path: path.to_owned(),
             source,
         })?);
-        let issued: Issued<'_> =
+        let issued: Issued =
             serde_json::from_slice(&bytes).map_err(|source| CredentialError::Json {
                 path: path.to_owned(),
                 source,
             })?;
-        let key = |field, hex| {
-            parse_key(hex).ok_or_else(|| CredentialError::Key {
-                path: path.to_owned(),
-                field,
-            })
-        };
         Ok(Self {
-            private_key: Zeroizing::new(*key("private_key", issued.private_key)?),
-            server_key: *key("server_key", issued.server_key)?,
+            private_key: issued.private_key.0,
+            server_key: *issued.server_key.0,
         })
     }
-}
-
-fn parse_key(hex: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
-    if hex.len() != KEY_LEN * 2 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut key = Zeroizing::new([0; KEY_LEN]);
-    for (byte, at) in key.iter_mut().zip((0..hex.len()).step_by(2)) {
-        *byte = u8::from_str_radix(&hex[at..at + 2], 16).ok()?;
-    }
-    Some(key)
 }
 
 #[cfg(test)]
@@ -111,13 +120,7 @@ mod tests {
                 r#"{{"private_key":"{}","server_key":"{bad}"}}"#,
                 "0a".repeat(32)
             );
-            assert!(matches!(
-                load(&json),
-                Err(CredentialError::Key {
-                    field: "server_key",
-                    ..
-                })
-            ));
+            assert!(matches!(load(&json), Err(CredentialError::Json { .. })));
         }
     }
 
@@ -127,5 +130,19 @@ mod tests {
             load(r#"{"server_key":"00"}"#),
             Err(CredentialError::Json { .. })
         ));
+    }
+
+    #[test]
+    fn an_error_never_quotes_a_key() {
+        let digits = "0a".repeat(31);
+        for private_key in [
+            format!("{digits}zz"),
+            format!("{digits}\\u0030a"),
+            "0a".repeat(33),
+        ] {
+            let json = format!(r#"{{"private_key":"{private_key}","server_key":7}}"#);
+            let error = load(&json).err().unwrap().to_string();
+            assert!(!error.contains(&digits[..16]), "{error}");
+        }
     }
 }

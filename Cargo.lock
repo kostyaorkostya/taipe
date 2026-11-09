@@ -2312,6 +2312,7 @@ version = "0.1.0"
 dependencies = [
  "argh",
  "blake3",
+ "hex",
  "jiff",
  "mimalloc",
  "proptest",
@@ -2349,9 +2350,11 @@ dependencies = [
 name = "taipe-client"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "jiff",
  "serde",
  "serde_json",
+ "taipe-client",
  "taipe-core",
  "taipe-wire",
  "tempfile",

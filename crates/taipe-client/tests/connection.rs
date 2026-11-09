@@ -1,40 +1,33 @@
-//! A connection against a server made of the wire's own server ends, over
-//! TCP on the loopback.
+//! A connection against a query listener made of the wire's own server
+//! ends, mostly over in-process streams.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use taipe_client::testing::{self, Server};
 use taipe_client::{ConnectError, Connection, Credential, Error};
 use taipe_core::log::Lsn;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
+use taipe_wire::noise::ServerKey;
 use taipe_wire::query::{
-    self, CursorBytes, Event, Failure, QueryClient, QueryServer, Reason, Request, SearchArgs,
+    self, CursorBytes, Event, Failure, QueryServer, Reason, Request, SearchArgs,
 };
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
 const CLIENT: [u8; 32] = [7; 32];
-const WAIT: Duration = Duration::from_millis(200);
+/// Long enough that no answer the tests expect can miss it.
+const ANSWERED: Duration = Duration::from_secs(10);
+/// What the tests that wait out a deadline wait.
+const UNANSWERED: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Copy)]
-enum Behaviour {
-    /// Answers a search for `page` with an empty page, any other with a
-    /// failure naming its terms.
-    Answer,
-    /// Sends its hello, then reads and answers nothing.
-    Ignore,
-    /// Closes the connection as soon as the hello arrives.
-    Close,
-    /// Sends its hello and closes without an end.
-    Cut,
-    /// Sends its hello and its end at once, then closes, as at a cap on
-    /// connections.
-    Refuse,
+fn key() -> ServerKey {
+    ServerKey::new(SERVER.into())
 }
 
 fn credential(server_key: [u8; 32]) -> Credential {
@@ -44,118 +37,68 @@ fn credential(server_key: [u8; 32]) -> Credential {
     }
 }
 
-fn listen(behaviour: Behaviour) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        serve(stream, behaviour);
-    });
-    address
+/// Answers a search for `page` with an empty page, any other with a failure
+/// naming its terms.
+fn answer(request: Request, queries: &mut QueryServer) {
+    let Request::Search { search, reply } = request else {
+        panic!("only searches are sent");
+    };
+    let answer = if search.query.terms == ["page"] {
+        Ok(Page {
+            hits: Vec::new(),
+            at: Lsn(3),
+            next: None,
+            ignored: Vec::new(),
+        })
+    } else {
+        Err(Failure::Invalid(search.query.terms.join(" ")))
+    };
+    queries.answer_search(reply, answer);
 }
 
-/// Returns the client's end of a stream that `behaviour` serves, with no
-/// network between them.
-fn pair(behaviour: Behaviour) -> UnixStream {
+/// Returns the client's end of a stream that `serve` serves on a thread of
+/// its own.
+fn pair(serve: impl FnOnce(UnixStream) + Send + 'static) -> UnixStream {
     let (ours, theirs) = UnixStream::pair().unwrap();
-    thread::spawn(move || serve(theirs, behaviour));
+    thread::spawn(move || serve(theirs));
     ours
 }
 
-fn read(stream: &mut impl Read) -> Option<Vec<u8>> {
-    let mut chunk = vec![0; 1 << 16];
-    let read = stream.read(&mut chunk).ok()?;
-    chunk.truncate(read);
-    (read > 0).then_some(chunk)
+/// Accepts one TCP connection on the loopback and serves it with `serve`.
+fn listen(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || serve(listener.accept().unwrap().0));
+    address
 }
 
-fn send(stream: &mut impl Write, transport: &mut Transport, server: &mut QueryServer) {
-    let mut plain = Vec::new();
-    server.drain_output(&mut plain);
-    let mut sealed = Vec::new();
-    transport.seal(&plain, &mut sealed).unwrap();
-    stream.write_all(&sealed).unwrap();
-}
-
-/// Serves one connection; a hello it cannot answer leaves it reading and
-/// discarding until the client gives up.
-fn serve(mut stream: impl Read + Write, behaviour: Behaviour) {
-    let mut handshake = ServerHandshake::new(query::SERVICE, &ServerKey::new(SERVER.into()));
-    loop {
-        let Some(chunk) = read(&mut stream) else {
-            return;
-        };
-        handshake.push(&chunk);
-        if let Hello::Arrived { .. } = handshake.hello() {
-            break;
-        }
-    }
-    if let Behaviour::Close = behaviour {
-        return;
-    }
-    let (mut transport, reply) = handshake.accept().unwrap();
-    stream.write_all(&reply).unwrap();
-    let mut server = QueryServer::new(query::Hello { max_in_flight: 4 });
-    if let Behaviour::Refuse = behaviour {
-        server.close(Reason::Busy {
-            retry_after_ms: 5000,
-        });
-    }
-    send(&mut stream, &mut transport, &mut server);
-    match behaviour {
-        Behaviour::Cut | Behaviour::Refuse => return,
-        Behaviour::Ignore => while read(&mut stream).is_some() {},
-        Behaviour::Answer | Behaviour::Close => {}
-    }
-    while !server.is_finished() {
-        let Some(chunk) = read(&mut stream) else {
-            return;
-        };
-        transport.push(&chunk);
-        let mut plain = Vec::new();
-        transport.open(&mut plain).unwrap();
-        server.push(&plain);
-        while let Some(request) = server.next_request().unwrap() {
-            let Request::Search { search, reply } = request else {
-                panic!("only searches are sent");
-            };
-            let answer = if search.query.terms == ["page"] {
-                Ok(Page {
-                    hits: Vec::new(),
-                    at: Lsn(3),
-                    next: None,
-                    ignored: Vec::new(),
-                })
-            } else {
-                Err(Failure::Invalid(search.query.terms.join(" ")))
-            };
-            server.answer_search(reply, answer);
-        }
-        send(&mut stream, &mut transport, &mut server);
-    }
+fn answering(stream: impl Read + Write) {
+    testing::serve(stream, &key(), answer);
 }
 
 fn shake(
-    behaviour: Behaviour,
+    stream: UnixStream,
     server_key: [u8; 32],
     deadline: Instant,
-) -> Result<Connection<UnixStream, QueryClient>, ConnectError> {
-    Connection::handshake(
-        pair(behaviour),
-        query::SERVICE,
-        &credential(server_key),
-        QueryClient::new(),
-        deadline,
-    )
+) -> Result<Connection<UnixStream>, ConnectError> {
+    Connection::handshake(stream, &credential(server_key), deadline)
 }
 
-fn connected(behaviour: Behaviour) -> Connection<UnixStream, QueryClient> {
-    let deadline = Instant::now() + WAIT;
-    let mut connection = shake(behaviour, PublicKey::of(&SERVER).0, deadline).unwrap();
+fn hello<S: taipe_client::Stream>(connection: &mut Connection<S>) {
     assert!(matches!(
-        connection.next_event(deadline).unwrap(),
+        connection.next_event(Instant::now() + ANSWERED).unwrap(),
         Some(Event::Hello(_))
     ));
+}
+
+fn connected(serve: impl FnOnce(UnixStream) + Send + 'static) -> Connection<UnixStream> {
+    let mut connection = shake(
+        pair(serve),
+        PublicKey::of(&SERVER).0,
+        Instant::now() + ANSWERED,
+    )
+    .unwrap();
+    hello(&mut connection);
     connection
 }
 
@@ -171,10 +114,10 @@ fn search(term: &str) -> SearchArgs<CursorBytes> {
 
 #[test]
 fn searches_in_turn_and_ends() {
-    let mut connection = connected(Behaviour::Answer);
-    let deadline = Instant::now() + WAIT;
+    let mut connection = connected(answering);
+    let deadline = Instant::now() + ANSWERED;
 
-    connection.protocol().search(&search("page")).unwrap();
+    connection.client().search(&search("page")).unwrap();
     let Some(Event::Search {
         id: 0,
         answer: Ok(page),
@@ -184,7 +127,7 @@ fn searches_in_turn_and_ends() {
     };
     assert_eq!(page.at, Lsn(3));
 
-    connection.protocol().search(&search("other")).unwrap();
+    connection.client().search(&search("other")).unwrap();
     assert_eq!(
         connection.next_event(deadline).unwrap(),
         Some(Event::Search {
@@ -193,7 +136,7 @@ fn searches_in_turn_and_ends() {
         })
     );
 
-    connection.protocol().finish();
+    connection.client().finish();
     assert_eq!(
         connection.next_event(deadline).unwrap(),
         Some(Event::End(Reason::Done))
@@ -203,18 +146,18 @@ fn searches_in_turn_and_ends() {
 
 #[test]
 fn connects_over_tcp() {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWERED;
     let mut connection = Connection::connect(
-        &[listen(Behaviour::Answer)],
-        query::SERVICE,
+        &[listen(answering)],
         &credential(PublicKey::of(&SERVER).0),
-        QueryClient::new(),
         deadline,
     )
     .unwrap();
+    hello(&mut connection);
+    connection.client().search(&search("page")).unwrap();
     assert!(matches!(
         connection.next_event(deadline).unwrap(),
-        Some(Event::Hello(_))
+        Some(Event::Search { answer: Ok(_), .. })
     ));
 }
 
@@ -222,10 +165,8 @@ fn connects_over_tcp() {
 fn no_address_is_a_failure_to_connect() {
     let error = Connection::connect(
         &[],
-        query::SERVICE,
         &credential(PublicKey::of(&SERVER).0),
-        QueryClient::new(),
-        Instant::now() + WAIT,
+        Instant::now() + ANSWERED,
     )
     .err()
     .unwrap();
@@ -235,8 +176,8 @@ fn no_address_is_a_failure_to_connect() {
 
 #[test]
 fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() {
-    let deadline = Instant::now() + WAIT;
-    let error = shake(Behaviour::Answer, PublicKey::of(&[9; 32]).0, deadline)
+    let deadline = Instant::now() + UNANSWERED;
+    let error = shake(pair(answering), PublicKey::of(&[9; 32]).0, deadline)
         .err()
         .unwrap();
     assert!(matches!(error, ConnectError::Unanswered), "{error}");
@@ -246,10 +187,13 @@ fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() 
 
 #[test]
 fn a_server_that_closes_before_answering_is_silence() {
+    let closing = |mut stream: UnixStream| {
+        testing::hello(&mut stream, &key());
+    };
     let error = shake(
-        Behaviour::Close,
+        pair(closing),
         PublicKey::of(&SERVER).0,
-        Instant::now() + WAIT,
+        Instant::now() + ANSWERED,
     )
     .err()
     .unwrap();
@@ -259,9 +203,13 @@ fn a_server_that_closes_before_answering_is_silence() {
 
 #[test]
 fn an_answer_that_does_not_come_expires_at_the_deadline() {
-    let mut connection = connected(Behaviour::Ignore);
-    connection.protocol().search(&search("page")).unwrap();
-    let deadline = Instant::now() + WAIT;
+    let mut connection = connected(|mut stream| {
+        if let Some(handshake) = testing::hello(&mut stream, &key()) {
+            Server::accept(stream, handshake).drain();
+        }
+    });
+    connection.client().search(&search("page")).unwrap();
+    let deadline = Instant::now() + UNANSWERED;
     assert!(matches!(
         connection.next_event(deadline),
         Err(Error::Expired)
@@ -271,21 +219,78 @@ fn an_answer_that_does_not_come_expires_at_the_deadline() {
 
 #[test]
 fn a_stream_without_an_end_is_truncated() {
-    let mut connection = connected(Behaviour::Cut);
+    let mut connection = connected(|mut stream| {
+        if let Some(handshake) = testing::hello(&mut stream, &key()) {
+            drop(Server::accept(stream, handshake));
+        }
+    });
     assert!(matches!(
-        connection.next_event(Instant::now() + WAIT),
-        Err(Error::Protocol(query::Error::Truncated))
+        connection.next_event(Instant::now() + ANSWERED),
+        Err(Error::Query(query::Error::Truncated))
     ));
 }
 
-#[test]
-fn an_end_sent_before_the_request_is_read_explains_the_close() {
-    let mut connection = connected(Behaviour::Refuse);
-    connection.protocol().search(&search("page")).unwrap();
+/// Serves a connection that sends its hello, then, once `go` says the
+/// client has it, ends with `BUSY` and closes, as at a cap on connections,
+/// and says so on `closed`.
+fn refusing<S: Read + Write + Send + 'static>(
+    go: mpsc::Receiver<()>,
+    closed: mpsc::Sender<()>,
+) -> impl FnOnce(S) + Send + 'static {
+    move |mut stream| {
+        let handshake = testing::hello(&mut stream, &key()).unwrap();
+        let mut server = Server::accept(stream, handshake);
+        go.recv().unwrap();
+        server.queries.close(Reason::Busy {
+            retry_after_ms: 5000,
+        });
+        server.flush().unwrap();
+        drop(server);
+        closed.send(()).unwrap();
+    }
+}
+
+/// Sends a search on a connection whose server already ended and closed it,
+/// and checks that the server's `End` still explains why.
+fn refused<S: taipe_client::Stream>(
+    mut connection: Connection<S>,
+    go: &mpsc::Sender<()>,
+    closed: &mpsc::Receiver<()>,
+) {
+    hello(&mut connection);
+    go.send(()).unwrap();
+    closed.recv().unwrap();
+    connection.client().search(&search("page")).unwrap();
     assert_eq!(
-        connection.next_event(Instant::now() + WAIT).unwrap(),
+        connection.next_event(Instant::now() + ANSWERED).unwrap(),
         Some(Event::End(Reason::Busy {
             retry_after_ms: 5000
         }))
     );
+}
+
+#[test]
+fn an_end_sent_before_the_request_explains_the_close() {
+    let (go, going) = mpsc::channel();
+    let (closing, closed) = mpsc::channel();
+    let stream = pair(refusing(going, closing));
+    let connection = shake(stream, PublicKey::of(&SERVER).0, Instant::now() + ANSWERED).unwrap();
+    refused(connection, &go, &closed);
+}
+
+/// Over TCP the write after the server closed succeeds, into the kernel's
+/// buffer, and the server's reset comes after: the `End` is still read
+/// first.
+#[test]
+fn an_end_sent_before_the_request_explains_the_close_over_tcp() {
+    let (go, going) = mpsc::channel();
+    let (closing, closed) = mpsc::channel();
+    let address = listen(refusing(going, closing));
+    let connection = Connection::connect(
+        &[address],
+        &credential(PublicKey::of(&SERVER).0),
+        Instant::now() + ANSWERED,
+    )
+    .unwrap();
+    refused(connection, &go, &closed);
 }

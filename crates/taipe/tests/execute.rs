@@ -3,7 +3,6 @@
 //! waiting for a busy server.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -13,6 +12,7 @@ use std::time::{Duration, Instant};
 use taipe::args::parse;
 use taipe::token::Ref;
 use taipe::{Dial, execute};
+use taipe_client::testing::{self, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
@@ -20,10 +20,8 @@ use taipe_core::registry::PublicKey;
 use taipe_core::search::{
     After, Cursor, EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry, Snippet,
 };
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKey};
-use taipe_wire::query::{
-    self, Failure, QueryClient, QueryServer, Reason, Request, SearchArgs, ShowArgs,
-};
+use taipe_wire::noise::ServerKey;
+use taipe_wire::query::{Failure, Reason, Request, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -69,10 +67,7 @@ impl Fake {
 impl Dial for Fake {
     type Stream = UnixStream;
 
-    fn dial(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Connection<UnixStream, QueryClient>, ConnectError> {
+    fn dial(&mut self, deadline: Instant) -> Result<Connection<UnixStream>, ConnectError> {
         if self.silent {
             return Err(ConnectError::Unanswered);
         }
@@ -82,12 +77,10 @@ impl Dial for Fake {
         thread::spawn(move || serve(theirs, &script, &read));
         Connection::handshake(
             ours,
-            query::SERVICE,
             &Credential {
                 private_key: Zeroizing::new([7; 32]),
                 server_key: PublicKey::of(&SERVER).0,
             },
-            QueryClient::new(),
             deadline,
         )
     }
@@ -101,56 +94,27 @@ impl Dial for Fake {
     }
 }
 
-fn chunk(stream: &mut UnixStream) -> Option<Vec<u8>> {
-    let mut chunk = vec![0; 1 << 16];
-    let read = stream.read(&mut chunk).ok()?;
-    chunk.truncate(read);
-    (read > 0).then_some(chunk)
-}
-
 fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
-    let mut handshake = ServerHandshake::new(query::SERVICE, &ServerKey::new(SERVER.into()));
-    while !matches!(handshake.hello(), Hello::Arrived { .. }) {
-        let Some(chunk) = chunk(&mut stream) else {
-            return;
-        };
-        handshake.push(&chunk);
-    }
-    let (mut transport, reply) = handshake.accept().unwrap();
-    stream.write_all(&reply).unwrap();
-    let mut server = QueryServer::new(query::Hello { max_in_flight: 4 });
+    let key = ServerKey::new(SERVER.into());
     if let Script::End(reason) = script {
-        server.close(*reason);
-    }
-    loop {
-        let mut plain = Vec::new();
-        server.drain_output(&mut plain);
-        let mut sealed = Vec::new();
-        transport.seal(&plain, &mut sealed).unwrap();
-        if stream.write_all(&sealed).is_err() || server.is_finished() {
-            return;
+        if let Some(handshake) = testing::hello(&mut stream, &key) {
+            let mut server = Server::accept(stream, handshake);
+            server.queries.close(*reason);
+            let _ = server.flush();
         }
-        let Some(chunk) = chunk(&mut stream) else {
-            return;
-        };
-        transport.push(&chunk);
-        let mut plain = Vec::new();
-        transport.open(&mut plain).unwrap();
-        server.push(&plain);
-        while let Some(request) = server.next_request().unwrap() {
-            match (request, script) {
-                (Request::Search { search, reply }, Script::Search(answer)) => {
-                    read.lock().unwrap().push(Seen::Search(search));
-                    server.answer_search(reply, answer.clone());
-                }
-                (Request::Show { show, reply }, Script::Show(answer)) => {
-                    read.lock().unwrap().push(Seen::Show(show));
-                    server.answer_show(reply, answer.clone());
-                }
-                (request, _) => panic!("unscripted {request:?}"),
-            }
-        }
+        return;
     }
+    testing::serve(stream, &key, |request, queries| match (request, script) {
+        (Request::Search { search, reply }, Script::Search(answer)) => {
+            read.lock().unwrap().push(Seen::Search(search));
+            queries.answer_search(reply, answer.clone());
+        }
+        (Request::Show { show, reply }, Script::Show(answer)) => {
+            read.lock().unwrap().push(Seen::Show(show));
+            queries.answer_show(reply, answer.clone());
+        }
+        (request, _) => panic!("unscripted {request:?}"),
+    });
 }
 
 fn now() -> jiff::Timestamp {
