@@ -108,6 +108,16 @@ pub struct Listed<T> {
     pub more: bool,
 }
 
+impl<T> Listed<T> {
+    /// Returns the first [`PAGE`] of `items`, and whether more follow.
+    pub fn first(items: impl IntoIterator<Item = T>) -> Self {
+        let mut items: Vec<T> = items.into_iter().take(PAGE + 1).collect();
+        let more = items.len() > PAGE;
+        items.truncate(PAGE);
+        Self { items, more }
+    }
+}
+
 /// An identity the server made with its key pair, whose private key it did
 /// not keep.
 #[derive(Clone, PartialEq, Eq, Debug)]

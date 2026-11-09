@@ -75,7 +75,7 @@ impl<'a> Admin<'a> {
                     deleted: true,
                 }))
             }
-            AdminRequest::ListTopics { after } => Ok(AdminAnswer::Topics(page(
+            AdminRequest::ListTopics { after } => Ok(AdminAnswer::Topics(Listed::first(
                 registry
                     .topics()
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
@@ -86,7 +86,7 @@ impl<'a> Admin<'a> {
                     error!(%error, "cannot read the audit log");
                     Failure::Unavailable
                 })?;
-                Ok(AdminAnswer::Audit(page(records.into_iter())))
+                Ok(AdminAnswer::Audit(Listed::first(records)))
             }
             identity => self.answer_identity(identity, &registry, stamp),
         }
@@ -147,7 +147,7 @@ impl<'a> Admin<'a> {
                     ..identity
                 }))
             }
-            AdminRequest::ListIdentities { after } => Ok(AdminAnswer::Identities(page(
+            AdminRequest::ListIdentities { after } => Ok(AdminAnswer::Identities(Listed::first(
                 registry
                     .identities()
                     .filter(|identity| after.is_none_or(|after| identity.id > after))
@@ -219,14 +219,6 @@ impl<'a> Admin<'a> {
             .cloned()
             .ok_or(Failure::Refused(Some(Refusal::UnknownIdentity)))
     }
-}
-
-/// Returns the first [`PAGE`] of `items`, and whether more follow.
-fn page<T>(items: impl Iterator<Item = T>) -> Listed<T> {
-    let mut items: Vec<T> = items.take(PAGE + 1).collect();
-    let more = items.len() > PAGE;
-    items.truncate(PAGE);
-    Listed { items, more }
 }
 
 /// Returns random bytes from the operating system, for an id or a key.
