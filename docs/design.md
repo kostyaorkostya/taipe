@@ -1257,6 +1257,9 @@ ingest server's redaction rules did not recognise when it arrived.
   `query` and `admin` (`LISTEN_FDNAMES`), or unnamed in that order, as
   systemfd passes them; without either it binds the configuration's
   `listen` addresses, so it also runs under another supervisor or by hand.
+  Each name takes one socket: one listening on `[::]` takes IPv4 too, unless
+  `BindIPv6Only=ipv6-only`. Until the admin server exists, an `admin`
+  socket is held unserved, and a socket of another name is reported.
   It creates every other descriptor the processes share, runs each
   process, and restarts it when it exits. It parses its configuration and
   nothing a peer sends, opens no database and accepts no connection.

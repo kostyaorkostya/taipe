@@ -28,9 +28,10 @@ use crate::{ConfigError, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
 const QUERY: &str = "query";
+const ADMIN: &str = "admin";
 /// Names of the sockets socket activation hands the starter, in the order
 /// systemfd passes them when it names none.
-pub const ACTIVATED: &[&str] = &[INGEST, QUERY];
+pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN];
 
 /// Wait before restarting a group that failed, doubled on each failure that
 /// follows quickly, up to [`RESTART_MAX`].
@@ -190,6 +191,13 @@ impl Starter {
         let key = open_key(&key_path(path, &config.key))?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
+        for name in activated.names() {
+            if name == ADMIN {
+                info!("handed the admin socket, which nothing serves yet");
+            } else {
+                warn!(name, "handed a socket the server has no use for");
+            }
+        }
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
         getrandom::fill(&mut build).map_err(io::Error::other)?;

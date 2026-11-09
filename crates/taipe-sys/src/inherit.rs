@@ -44,7 +44,10 @@ pub enum InheritError {
     NotOpen(RawFd),
     #[error("descriptor {0} is named twice")]
     Repeated(RawFd),
-    #[error("the name {0} is given twice")]
+    #[error(
+        "the name {0} names two descriptors; a socket unit should listen once, on `[::]` to take \
+         IPv4 as well"
+    )]
     RepeatedName(String),
     #[error("no descriptor named {0} was inherited")]
     Missing(String),
@@ -187,6 +190,11 @@ impl Inherited {
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
         self.fds.contains_key(name)
+    }
+
+    /// Returns the names of the descriptors left to take.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.fds.keys().map(String::as_str)
     }
 
     /// Takes the descriptor named `name`.

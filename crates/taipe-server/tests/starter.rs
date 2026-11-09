@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
+use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
@@ -30,6 +32,8 @@ const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const WRITER_KEY: [u8; 32] = [7; 32];
 const WITHIN: Duration = Duration::from_secs(20);
+/// How long a collector waits for the reply to its hello.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 
 /// A server started from the binary, with what it reported so far.
 struct Server {
@@ -44,6 +48,13 @@ impl Server {
     /// Starts the server on `data`, with a fresh key, listening for
     /// collectors on a free port, configured with `extra` besides.
     fn start(data: &Path, extra: &str) -> Self {
+        Self::start_with(data, extra, None)
+    }
+
+    /// Starts the server as [`Self::start`] does, but handing it `activated`,
+    /// an ingest and a query listener, as systemfd hands sockets over,
+    /// rather than configuring where to listen.
+    fn start_with(data: &Path, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
         let key = data.join("server.key");
         let keygen = Command::new(BIN).arg("keygen").arg(&key).output().unwrap();
         assert!(keygen.status.success());
@@ -53,19 +64,44 @@ impl Server {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let (ingest, query) = (free_port(), free_port());
+        let mut command = Command::new(BIN);
+        let (ingest, query, listen) = match &activated {
+            None => {
+                let (ingest, query) = (free_port(), free_port());
+                let listen = format!("[listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\n");
+                (ingest, query, listen)
+            }
+            Some([ingest, query]) => {
+                let first = ingest.as_raw_fd();
+                assert_eq!(
+                    query.as_raw_fd(),
+                    first + 1,
+                    "systemfd passes them in a row"
+                );
+                for listener in [ingest, query] {
+                    fcntl_setfd(listener, FdFlags::empty()).unwrap();
+                }
+                command
+                    .env("LISTEN_FDS", "2")
+                    .env("LISTEN_FDS_FIRST_FD", first.to_string());
+                (
+                    ingest.local_addr().unwrap(),
+                    query.local_addr().unwrap(),
+                    String::new(),
+                )
+            }
+        };
         let config = data.join("server.toml");
         std::fs::write(
             &config,
             format!(
                 "data = \"{}\"\nkey = \"server.key\"\n\n[log]\nformat = \"json\"\n\n\
-                 [listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\n\n\
-                 [ingest.worker]\nrules = []\nsync = \"10ms\"\n{extra}",
+                 {listen}\n[ingest.worker]\nrules = []\nsync = \"10ms\"\n{extra}",
                 data.join("data").display()
             ),
         )
         .unwrap();
-        let mut starter = Command::new(BIN)
+        let mut starter = command
             .args(["run", "--config"])
             .arg(&config)
             .stdin(Stdio::null())
@@ -73,6 +109,7 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(activated);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let stderr = starter.stderr.take().unwrap();
         let collected = Arc::clone(&lines);
@@ -194,12 +231,26 @@ impl Collector {
             if let Some(collector) = Self::try_connect(server).await {
                 return collector;
             }
-            assert!(Instant::now() < deadline, "the server never answered");
+            assert!(
+                Instant::now() < deadline,
+                "the server never answered; it reported {:#?}",
+                server.lines.lock().unwrap()
+            );
             compio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
+    /// Connects once. A hello the server does not answer, such as one an
+    /// ACL server that started after it was made refuses, gets no reply at
+    /// all, so a collector gives up on it after a while and sends a new one.
     async fn try_connect(server: &Server) -> Option<Self> {
+        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn handshake(server: &Server) -> Option<Self> {
         let mut stream = TcpStream::connect(server.ingest).await.ok()?;
         let (mut handshake, hello) = ClientHandshake::start(
             Front::SERVICE,
@@ -355,6 +406,41 @@ fn listener_inode(address: SocketAddr) -> String {
         })
         .unwrap_or_else(|| panic!("no listener on {address}"));
     format!("socket:[{}]", line.split_whitespace().nth(9).unwrap())
+}
+
+/// Returns two listeners on free ports whose descriptors follow each other,
+/// as systemfd hands sockets over: copies of them high in the descriptor
+/// table, where the two numbers are free.
+fn consecutive_listeners() -> [TcpListener; 2] {
+    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    for base in (900..1000).step_by(2) {
+        let [first, second] = &listeners;
+        let first = fcntl_dupfd_cloexec(first, base).unwrap();
+        let second = fcntl_dupfd_cloexec(second, base + 1).unwrap();
+        if (first.as_raw_fd(), second.as_raw_fd()) == (base, base + 1) {
+            return [TcpListener::from(first), TcpListener::from(second)];
+        }
+    }
+    panic!("no two free descriptors in a row");
+}
+
+#[compio::test]
+async fn sockets_handed_over_as_systemfd_does_are_served() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start_with(dir.path(), "", Some(consecutive_listeners()));
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"handed\":1}\n")
+        .await;
+    collector.finish().await;
+    let starting = server.reported("starting", 1);
+    assert_eq!(
+        starting[0]["fields"]["ingest"],
+        server.ingest.to_string(),
+        "the starter serves the socket it was handed"
+    );
 }
 
 #[test]
