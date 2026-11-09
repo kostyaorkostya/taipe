@@ -1510,6 +1510,18 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Starting processes
 
+- One TOML file configures the server: `data`, the directory holding
+  `logs/`, `indexes/` and `control/`; `key`, the file of the server's
+  static key; and a section per process that has settings, named by
+  service and process: `ingest.worker` (its redaction `rules`, required,
+  since none are built in), `ingest.front`, `ingest.acl`, `query.worker`
+  (its `lanes`), `query.front`, `query.acl` and `indexer`, with `log`,
+  `listen` and `checkpoints` beside them. Every process reads the file
+  whole and takes its part, and unknown fields are refused, so a typo
+  fails at start rather than being ignored. An ACL server's accesses are
+  not configured: the server sets them per listener, which keeps the two
+  listeners' identities apart.
+
 - The starter is single-threaded and runs each process as
   `/proc/self/exe <role>`. Exec rather than a bare fork gives every process
   a fresh address space and layout, and nothing of the starter's heap.

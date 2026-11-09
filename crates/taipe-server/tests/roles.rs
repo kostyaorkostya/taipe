@@ -25,8 +25,8 @@ use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
-    AclConfig, Checkpoints, IndexerConfig, IngestConfig, IngestFrontChannels, IngestFrontConfig,
-    QueryConfig, QueryFrontChannels, QueryFrontConfig, indexer, ingest, ingest_front, query_front,
+    AclConfig, Checkpoints, IndexerConfig, IngestConfig, IngestFrontChannels, LogFormat, LogLevel,
+    QueryConfig, QueryFrontChannels, ServerConfig, indexer, ingest, ingest_front, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -403,11 +403,14 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
             "\n"
         )],
     );
-    let config: IndexerConfig = toml::from_str(&format!(
-        "data = {:?}\n[indexer]\npoll = \"1ms\"\n",
-        data.path()
-    ))
-    .unwrap();
+    let config = IndexerConfig {
+        data: data.path().to_owned(),
+        checkpoints: Checkpoints::default(),
+        indexer: taipe_roles::indexer::Config {
+            poll: Duration::from_millis(1),
+            ..taipe_roles::indexer::Config::default()
+        },
+    };
     let checks = Cell::new(0);
     indexer(&config, &Unwatched, &|| {
         checks.set(checks.get() + 1);
@@ -446,54 +449,114 @@ fn ingest_refuses_a_sync_interval_of_zero() {
     ));
 }
 
+/// The least a configuration file holds.
+const LEAST: &str = r#"
+data = "/var/lib/taipe"
+key = "server.key"
+
+[ingest.worker]
+rules = []
+"#;
+
+fn server_config(text: &str) -> Result<ServerConfig, toml::de::Error> {
+    toml::from_str(text)
+}
+
 #[test]
-fn configs_keep_storage_apart_from_each_role() {
-    let ingest: IngestConfig = toml::from_str(
-        r#"
-        data = "/var/lib/taipe"
-
-        [checkpoints]
-        every = "250ms"
-
-        [[ingest.rules]]
-        id = "test-token"
-        regex = "TOKEN[A-Z]{8,32}"
-        "#,
-    )
-    .unwrap();
-    assert_eq!(ingest.data, PathBuf::from("/var/lib/taipe"));
-    assert_eq!(ingest.checkpoints.every, Duration::from_millis(250));
-    assert_eq!(ingest.checkpoints.wal_limit, 64 << 20);
-    assert_eq!(ingest.ingest.rules.len(), 1);
-
-    let indexer: IndexerConfig = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
-    assert_eq!(indexer.checkpoints.every, Duration::from_secs(1));
+fn a_config_file_needs_only_the_data_the_key_and_the_rules() {
+    let config = server_config(LEAST).unwrap();
+    assert_eq!(config.key, PathBuf::from("server.key"));
+    assert_eq!(config.log.format, LogFormat::Auto);
+    assert!(config.listen.ingest.is_none() && config.listen.query.is_none());
+    assert_eq!(config.query.worker.lanes.get(), 2);
+    assert_eq!(config.query.front.max_in_flight.get(), 2);
+    assert_eq!(config.checkpoints.every, Duration::from_secs(1));
+    let indexer = config.into_indexer();
+    assert_eq!(indexer.data, PathBuf::from("/var/lib/taipe"));
     assert_eq!(indexer.indexer.poll, Duration::from_millis(250));
 
-    let query: QueryConfig = toml::from_str(r#"data = "/var/lib/taipe""#).unwrap();
-    assert_eq!(query.data, PathBuf::from("/var/lib/taipe"));
-    assert!(toml::from_str::<QueryConfig>("data = \"/x\"\n[checkpoints]\n").is_err());
+    for missing in ["data", "key", "rules"] {
+        let text = LEAST
+            .lines()
+            .filter(|line| !line.starts_with(missing))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(server_config(&text).is_err(), "{missing}");
+    }
+}
 
-    let front: QueryFrontConfig =
-        toml::from_str("[query]\nsearch_budget = \"1s\"\nlag = \"100ms\"\n").unwrap();
-    assert_eq!(front.query.search_budget, Duration::from_secs(1));
-    assert_eq!(front.query.lag, Duration::from_millis(100));
-    assert_eq!(front.query.max_in_flight.get(), 2);
-    assert!(toml::from_str::<QueryFrontConfig>("[query]\ndata = \"/x\"\n").is_err());
-    assert!(toml::from_str::<QueryFrontConfig>("[query]\nmax_in_flight = 0\n").is_err());
-    assert!(toml::from_str::<IngestFrontConfig>("[ingest]\nline_ceiling = 0\n").is_err());
-    let accepting: QueryFrontConfig =
-        toml::from_str("[query.accepting]\nmax_handshakes = 8\ndrain_timeout = \"3s\"\n").unwrap();
-    assert_eq!(accepting.query.accepting.max_handshakes.get(), 8);
+#[test]
+fn each_process_takes_its_section_of_the_config_file() {
+    let text = format!(
+        r#"{LEAST}
+[[ingest.worker.rules]]
+id = "test-token"
+regex = "TOKEN[A-Z]{{8,32}}"
+
+[log]
+format = "json"
+level = "debug"
+
+[listen]
+ingest = "127.0.0.1:7400"
+query = "[::1]:7401"
+
+[checkpoints]
+every = "250ms"
+
+[ingest.front.accepting]
+max_handshakes = 8
+drain_timeout = "3s"
+
+[query.worker]
+lanes = 3
+
+[query.front]
+search_budget = "1s"
+
+[query.acl]
+freshness = "30s"
+"#
+    )
+    .replace("rules = []\n", "");
+    let config = server_config(&text).unwrap();
+    assert_eq!(config.log.level, LogLevel::Debug);
+    assert_eq!(config.listen.query.unwrap().port(), 7401);
+    assert_eq!(config.ingest.front.accepting.max_handshakes.get(), 8);
     assert_eq!(
-        accepting.query.accepting.drain_timeout,
+        config.ingest.front.accepting.drain_timeout,
         Duration::from_secs(3)
     );
-    assert_eq!(
-        accepting.query.accepting.max_handshakes_per_source.get(),
-        16
-    );
-    assert!(toml::from_str::<IngestFrontConfig>("[ingest]\nmax_handshakes = 8\n").is_err());
+    assert_eq!(config.query.worker.lanes.get(), 3);
+    assert_eq!(config.query.front.search_budget, Duration::from_secs(1));
+
+    let worker = server_config(&text).unwrap().into_ingest_worker();
+    assert_eq!(worker.ingest.rules.len(), 1);
+    assert_eq!(worker.checkpoints.every, Duration::from_millis(250));
+    let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
+    assert_eq!(ingest_acl.acl.accesses, [Access::Write]);
+    let query_acl = server_config(&text).unwrap().into_query_acl();
+    assert_eq!(query_acl.acl.accesses, [Access::Read, Access::Search]);
+    assert_eq!(query_acl.acl.freshness, Duration::from_secs(30));
+}
+
+#[test]
+fn a_config_file_refuses_what_no_process_takes() {
+    for extra in [
+        "[query.front]\ndata = \"/x\"\n",
+        "[query.front]\nmax_in_flight = 0\n",
+        "[ingest.front]\nline_ceiling = 0\n",
+        "[ingest.front]\nmax_handshakes = 8\n",
+        "[ingest.acl]\naccesses = [\"read\"]\n",
+        "[query.worker]\nlanes = 0\n",
+        "[log]\nformat = \"syslog\"\n",
+        "[checkpoints]\nevery = \"soon\"\n",
+    ] {
+        assert!(
+            server_config(&format!("{LEAST}{extra}")).is_err(),
+            "{extra}"
+        );
+    }
 }
 
 #[compio::test]
@@ -688,9 +751,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         acl: UnixStream::from_std(acl_ours).unwrap(),
     };
     let front = compio::runtime::spawn(ingest_front(
-        IngestFrontConfig {
-            ingest: front::Config::default(),
-        },
+        front::Config::default(),
         key,
         arrivals.clone(),
         channels,
@@ -859,9 +920,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         acl: UnixStream::from_std(acl_ours).unwrap(),
     };
     let front = compio::runtime::spawn(query_front(
-        QueryFrontConfig {
-            query: query::front::Config::default(),
-        },
+        query::front::Config::default(),
         key,
         arrivals.clone(),
         channels,

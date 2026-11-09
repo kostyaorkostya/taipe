@@ -114,9 +114,9 @@ impl Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("ingest.{0}")]
+    #[error("ingest.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
-    #[error("ingest.memory_budget must hold at least a whole window of the largest appends")]
+    #[error("ingest.front.memory_budget must hold at least a whole window of the largest appends")]
     BudgetTooSmall,
 }
 

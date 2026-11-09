@@ -217,7 +217,7 @@ impl Config {
 pub enum ConfigError {
     #[error("the query front needs at least one worker channel")]
     NoWorker,
-    #[error("query.{0}")]
+    #[error("query.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
     #[error(
         "query.search_budget must lie between twice min_run and max_search_budget, \

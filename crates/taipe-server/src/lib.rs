@@ -1,6 +1,7 @@
 //! The server's processes as they run: each role from `taipe-roles`
 //! assembled with SQLite storage and the agents' parsers.
 
+mod config;
 mod log;
 mod role;
 
@@ -26,6 +27,7 @@ use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReade
 use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
 
+pub use config::{IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig};
 pub use log::{LogConfig, LogError, LogFormat, LogLevel};
 pub use role::Role;
 
@@ -61,39 +63,32 @@ fn default_every() -> Duration {
     Duration::from_secs(1)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct IngestConfig {
     /// Holds each topic's log under `logs/`.
     pub data: PathBuf,
-    #[serde(default)]
     pub checkpoints: Checkpoints,
     pub ingest: ingest::Config,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct QueryConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct AclConfig {
     /// Holds the control database under `control/`.
     pub data: PathBuf,
     pub acl: acl::Config,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct IndexerConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
-    #[serde(default)]
     pub checkpoints: Checkpoints,
-    #[serde(default)]
     pub indexer: indexer::Config,
 }
 
@@ -105,7 +100,7 @@ pub enum RunError {
     Checkpointer(io::Error),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
-    #[error("ingest.sync must be longer than zero, as a read timeout is")]
+    #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
     ZeroSync,
 }
 
@@ -209,24 +204,10 @@ pub fn acl(
         .serve(stream, build, max_frame)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestFrontConfig {
-    #[serde(default)]
-    pub ingest: front::Config,
-}
-
 /// The ingest front's channels to its worker and its ACL server.
 pub struct IngestFrontChannels {
     pub worker: compio::net::UnixStream,
     pub acl: compio::net::UnixStream,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueryFrontConfig {
-    #[serde(default)]
-    pub query: query::front::Config,
 }
 
 /// The query front's channels to its worker's threads, each with its cancels
@@ -259,7 +240,7 @@ pub enum FrontError {
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn ingest_front(
-    config: IngestFrontConfig,
+    config: front::Config,
     key: ServerKey,
     listener: impl Listener,
     channels: IngestFrontChannels,
@@ -272,7 +253,7 @@ pub async fn ingest_front(
     let worker_driver = compio::runtime::spawn(worker_driver);
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
-    let front = Rc::new(Front::new(config.ingest, key, acl, worker)?);
+    let front = Rc::new(Front::new(config, key, acl, worker)?);
     front.run(listener, stop).await;
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
@@ -290,7 +271,7 @@ pub async fn ingest_front(
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn query_front(
-    config: QueryFrontConfig,
+    config: query::front::Config,
     key: ServerKey,
     listener: impl Listener,
     channels: QueryFrontChannels,
@@ -308,7 +289,7 @@ pub async fn query_front(
     }
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
-    let front = Rc::new(query::front::Front::new(config.query, key, acl, workers)?);
+    let front = Rc::new(query::front::Front::new(config, key, acl, workers)?);
     front.run(listener, stop).await;
     drop(front);
     for driver in drivers {

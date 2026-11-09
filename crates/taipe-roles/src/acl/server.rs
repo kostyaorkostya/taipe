@@ -14,6 +14,9 @@ use super::{Acl, AclError, Authorize, Hello, Refused, Service, dispatch};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// What the front's requests may take; every other access is denied.
+    /// Set by the server for each listener rather than configured, as it
+    /// keeps the two listeners' identities apart.
+    #[serde(skip)]
     pub accesses: Vec<Access>,
     /// How far a handshake's timestamp may be from the server's clock, such
     /// as `2m`.
@@ -26,6 +29,16 @@ pub struct Config {
     /// the oldest is forgotten, and no hello as old as it is accepted.
     #[serde(default = "Config::default_recorded")]
     pub recorded: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            accesses: Vec::new(),
+            freshness: Self::default_freshness(),
+            recorded: Self::default_recorded(),
+        }
+    }
 }
 
 impl Config {
