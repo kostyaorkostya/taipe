@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::control::Control;
 use crate::log::report_failure;
 use crate::watchdog::{Page, Watched};
-use crate::{FrontError, IngestFrontChannels, QueryFrontChannels, Role, RunError, ServerConfig};
+use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
 
 /// Names the starter's pid, which a process checks is its parent's.
 pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
@@ -75,23 +75,23 @@ pub enum ChildError {
     Channel(#[from] taipe_ipc::Error),
 }
 
-/// Runs this process as `role`, as the starter started it, and returns how
-/// it ended.
-pub fn run(role: Role, inherited: Result<Inherited, InheritError>) -> ExitCode {
+/// Runs this process as `process`, as the starter started it, and returns
+/// how it ended.
+pub fn run(process: Process, inherited: Result<Inherited, InheritError>) -> ExitCode {
     let child = match inherited
         .map_err(ChildError::from)
-        .and_then(|fds| Child::start(role, fds))
+        .and_then(|fds| Child::start(process, fds))
     {
         Ok(child) => child,
         Err(error) => {
-            report_failure(role, "the process did not start", &error);
+            report_failure(process.into(), "the process did not start", &error);
             return ExitCode::FAILURE;
         }
     };
     match child.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report_failure(role, "the process failed", &error);
+            report_failure(process.into(), "the process failed", &error);
             ExitCode::FAILURE
         }
     }
@@ -99,7 +99,7 @@ pub fn run(role: Role, inherited: Result<Inherited, InheritError>) -> ExitCode {
 
 /// A process the starter started, adopted and configured, not yet running.
 struct Child {
-    role: Role,
+    process: Process,
     fds: Inherited,
     config: ServerConfig,
     build: BuildId,
@@ -109,7 +109,7 @@ struct Child {
 impl Child {
     /// Ties this process to the starter, reads the configuration from
     /// `fds`, what it handed over, and starts reporting.
-    fn start(role: Role, mut fds: Inherited) -> Result<Self, ChildError> {
+    fn start(process: Process, mut fds: Inherited) -> Result<Self, ChildError> {
         set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
         let starter = env::var(STARTER_VAR)
             .ok()
@@ -127,16 +127,13 @@ impl Child {
             .map_err(|error| ChildError::Config(error.to_string()))?;
         let sink = config
             .log
-            .init(role)
+            .init(process.into())
             .map_err(|error| ChildError::Config(error.to_string()))?;
-        let landlock = role
-            .sandbox(&config.data, sink)
-            .ok_or(ChildError::Environment("the starter's role"))?
-            .apply()?;
+        let landlock = process.sandbox(&config.data, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");
         let control = fds.take_stream(fds::CONTROL)?;
         Ok(Self {
-            role,
+            process,
             fds,
             config,
             build,
@@ -150,10 +147,9 @@ impl Child {
             Some(Control::Start) => {}
             Some(Control::Stop) | None => return Ok(()),
         }
-        let _span = tracing::info_span!("process", role = self.role.name()).entered();
-        match self.role {
-            Role::Starter => Err(ChildError::Environment("the starter's role")),
-            Role::IngestWorker => {
+        let _span = tracing::info_span!("process", role = self.process.name()).entered();
+        match self.process {
+            Process::IngestWorker => {
                 let frame = self.config.ingest_frame();
                 let mut front = self.fds.take_stream(fds::FRONT)?;
                 crate::ingest(
@@ -164,9 +160,9 @@ impl Child {
                 )?;
                 Ok(())
             }
-            Role::IngestAcl | Role::QueryAcl => {
+            Process::IngestAcl | Process::QueryAcl => {
                 let mut front = self.fds.take_stream(fds::FRONT)?;
-                let config = if self.role == Role::IngestAcl {
+                let config = if self.process == Process::IngestAcl {
                     self.config.into_ingest_acl()
                 } else {
                     self.config.into_query_acl()
@@ -174,7 +170,7 @@ impl Child {
                 crate::acl(config, &mut front, self.build, ServerConfig::CHANNEL_FRAME)?;
                 Ok(())
             }
-            Role::QueryWorker => {
+            Process::QueryWorker => {
                 let lanes = (0..self.config.query.worker.lanes.get())
                     .map(|lane| {
                         let front = self.fds.take_stream(&fds::lane(fds::FRONT, lane))?;
@@ -189,7 +185,7 @@ impl Child {
                 )?;
                 Ok(())
             }
-            Role::Indexer => {
+            Process::Indexer => {
                 let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
                 let stopped = self.watch_stop(|| {})?;
                 crate::indexer(&self.config.into_indexer(), &Watched::new(page), &|| {
@@ -197,8 +193,8 @@ impl Child {
                 })?;
                 Ok(())
             }
-            Role::IngestFront | Role::QueryFront => self.run_front(),
-            Role::Admin => {
+            Process::IngestFront | Process::QueryFront => self.run_front(),
+            Process::Admin => {
                 let listener = self.fds.take_unix_listener(fds::LISTENER)?;
                 let server_key = env::var(SERVER_KEY_VAR)
                     .ok()
@@ -226,7 +222,7 @@ impl Child {
             let _ = stopped.await;
         };
         let runtime = compio::runtime::Runtime::new()?;
-        if self.role == Role::IngestFront {
+        if self.process == Process::IngestFront {
             let worker = self.fds.take_stream(fds::WORKER)?;
             let frame = self.config.ingest_frame();
             runtime.block_on(async {

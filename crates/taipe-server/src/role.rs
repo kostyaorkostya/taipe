@@ -1,17 +1,40 @@
 use std::path::Path;
 
-use strum::{EnumString, IntoStaticStr, VariantArray};
+use strum::{EnumString, IntoStaticStr};
 use taipe_sqlite::Trees;
 use taipe_sys::{Sandbox, Syscalls, Tree};
 
 use crate::log::Sink;
 
-/// A process of the server, named as it is on the command line and in its
-/// reports.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, EnumString, IntoStaticStr, VariantArray)]
-#[strum(serialize_all = "kebab-case")]
+/// A process of the server, named as it is in its reports: the starter, or
+/// one it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Role {
     Starter,
+    Process(Process),
+}
+
+impl Role {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Starter => "starter",
+            Self::Process(process) => process.name(),
+        }
+    }
+}
+
+impl From<Process> for Role {
+    fn from(process: Process) -> Self {
+        Self::Process(process)
+    }
+}
+
+/// A process the starter runs, named as it is on the command line and in
+/// its reports.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Process {
     IngestFront,
     IngestWorker,
     IngestAcl,
@@ -22,7 +45,7 @@ pub enum Role {
     Admin,
 }
 
-impl Role {
+impl Process {
     #[must_use]
     pub fn name(self) -> &'static str {
         self.into()
@@ -30,12 +53,10 @@ impl Role {
 
     /// Returns what this process keeps of the data directory at `data` and
     /// of the system, reporting to `sink`: each tree has one writer, and
-    /// only the fronts and the admin server accept connections. The starter
-    /// keeps everything, so it has none.
-    pub(crate) fn sandbox(self, data: &Path, sink: Sink) -> Option<Sandbox> {
+    /// only the fronts and the admin server accept connections.
+    pub(crate) fn sandbox(self, data: &Path, sink: Sink) -> Sandbox {
         let trees = Trees::of(data);
         let sandbox = match self {
-            Self::Starter => return None,
             Self::IngestFront | Self::QueryFront => {
                 Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll)
             }
@@ -59,9 +80,9 @@ impl Role {
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
         };
-        Some(match sink.socket() {
+        match sink.socket() {
             Some(socket) => sandbox.socket(socket),
             None => sandbox,
-        })
+        }
     }
 }

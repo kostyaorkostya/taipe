@@ -40,7 +40,7 @@ pub use config::{
     StarterSection,
 };
 pub use log::{LogConfig, LogError, LogFormat, LogLevel};
-pub use role::Role;
+pub use role::{Process, Role};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use taipe_server::{AdminArgs, Role, child, starter};
+use taipe_server::{AdminArgs, Process, child, starter};
 use taipe_sys::Inherited;
 
 #[global_allocator]
@@ -20,7 +20,7 @@ struct Args {
 enum Command {
     Run(Run),
     Admin(AdminArgs),
-    Process(Process),
+    Process(ProcessArgs),
 }
 
 /// Runs the server: starts its processes and restarts them when they exit.
@@ -36,10 +36,10 @@ struct Run {
 /// started by hand.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "process")]
-struct Process {
-    /// the process's role, such as ingest-front
+struct ProcessArgs {
+    /// the process, such as ingest-front
     #[argh(positional)]
-    role: Role,
+    process: Process,
 }
 
 fn main() -> ExitCode {
@@ -53,17 +53,11 @@ fn main() -> ExitCode {
             starter::run(&run.config, activated)
         }
         Command::Admin(admin) => admin.run(),
-        Command::Process(Process {
-            role: Role::Starter,
-        }) => {
-            eprintln!("taipe-server: the starter is `taipe-server run`");
-            ExitCode::from(2)
-        }
         Command::Process(process) => {
             #[allow(unsafe_code)]
             // SAFETY: as for `run`.
             let inherited = unsafe { Inherited::from_starter() };
-            child::run(process.role, inherited)
+            child::run(process.process, inherited)
         }
     }
 }

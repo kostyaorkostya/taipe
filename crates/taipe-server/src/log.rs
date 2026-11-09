@@ -242,7 +242,7 @@ mod tests {
                 .json()
                 .event_format(WithRole {
                     json: format::format().json(),
-                    role: Role::QueryWorker,
+                    role: crate::Process::QueryWorker.into(),
                 })
                 .with_writer(lines.clone()),
         );

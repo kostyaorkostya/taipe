@@ -31,7 +31,7 @@ use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::log::report_failure;
 use crate::watchdog::Supervisor;
-use crate::{ConfigError, Role, ServerConfig};
+use crate::{ConfigError, Process, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
 const QUERY: &str = "query";
@@ -150,7 +150,7 @@ struct Group {
 }
 
 struct Member {
-    role: Role,
+    role: Process,
     child: Child,
     pidfd: OwnedFd,
     control: UnixStream,
@@ -433,10 +433,11 @@ impl Starter {
                 Kind::Ingest => {
                     let (front_worker, worker) = UnixStream::pair()?;
                     let (front_acl, acl) = UnixStream::pair()?;
-                    members.push(self.spawn(Role::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
-                    members.push(self.spawn(Role::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
+                    members
+                        .push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
+                    members.push(self.spawn(Process::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
                     members.push(self.spawn(
-                        Role::IngestFront,
+                        Process::IngestFront,
                         &[
                             (fds::LISTENER, shared.ingest.as_fd()),
                             (fds::KEY, shared.key.as_fd()),
@@ -476,17 +477,18 @@ impl Starter {
                     front_fds.push((fds::LISTENER, shared.query.as_fd()));
                     front_fds.push((fds::KEY, shared.key.as_fd()));
                     front_fds.push((fds::ACL, front_acl.as_fd()));
-                    members.push(self.spawn(Role::QueryWorker, &worker_fds)?);
-                    members.push(self.spawn(Role::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
-                    members.push(self.spawn(Role::QueryFront, &front_fds)?);
+                    members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
+                    members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
+                    members.push(self.spawn(Process::QueryFront, &front_fds)?);
                 }
                 Kind::Indexer => {
                     let page = self.watchdog.hand_over();
-                    members.push(self.spawn(Role::Indexer, &[(fds::HEARTBEAT, page)])?);
+                    members.push(self.spawn(Process::Indexer, &[(fds::HEARTBEAT, page)])?);
                 }
                 Kind::Admin => {
                     if let Some((admin, _)) = &shared.admin {
-                        members.push(self.spawn(Role::Admin, &[(fds::LISTENER, admin.as_fd())])?);
+                        members
+                            .push(self.spawn(Process::Admin, &[(fds::LISTENER, admin.as_fd())])?);
                     }
                 }
             }
@@ -511,7 +513,7 @@ impl Starter {
     /// and its control channel and configuration, cleared of
     /// close-on-exec for the spawn alone. The starter runs on one thread, so
     /// no other spawn inherits them meanwhile.
-    fn spawn(&self, role: Role, named: &[(&str, BorrowedFd<'_>)]) -> io::Result<Member> {
+    fn spawn(&self, role: Process, named: &[(&str, BorrowedFd<'_>)]) -> io::Result<Member> {
         let (control, theirs) = UnixStream::pair()?;
         let mut all: Vec<(&str, BorrowedFd<'_>)> = vec![
             (fds::CONTROL, theirs.as_fd()),
@@ -593,7 +595,7 @@ impl Starter {
             for member in &mut group.members {
                 if matches!(
                     member.role,
-                    Role::IngestFront | Role::QueryFront | Role::Admin
+                    Process::IngestFront | Process::QueryFront | Process::Admin
                 ) {
                     member.send_stop();
                 }
