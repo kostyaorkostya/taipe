@@ -7,7 +7,6 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite};
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
@@ -305,26 +304,6 @@ impl Front {
     /// dropped them.
     pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
         self.accept_until(listener, stop).await;
-    }
-
-    /// Serves a connection on `stream` until it ends. Its handshake must
-    /// complete by `deadline`, or the connection closes as it would after a
-    /// bad hello.
-    ///
-    /// The stream's halves must make progress independently, as those of
-    /// `UnixStream` and `TcpStream` do.
-    ///
-    /// # Errors
-    ///
-    /// Returns the stream's error if it fails, and an error if the session
-    /// fails after its handshake.
-    pub async fn serve<S>(&self, stream: S, deadline: Instant) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        self.serve_stream(stream, deadline).await
     }
 
     /// Ends every open connection with `reason` once it has answered what it

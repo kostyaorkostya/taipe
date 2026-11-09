@@ -1,13 +1,10 @@
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::future::{Future, poll_fn};
-use std::io;
+use std::future::poll_fn;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
 use std::path::Path;
 use std::rc::Rc;
-use std::task::{Poll, Waker};
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,11 +23,15 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Accepting, Config, Front, Listener, Source};
+use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use zeroize::Zeroizing;
+
+mod support;
+
+use support::Arrivals;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
@@ -53,6 +54,14 @@ const ACCEPTING: Accepting = Accepting {
     handshake_timeout_max: Duration::from_secs(10),
     drain_timeout: Duration::from_secs(10),
     write_timeout: Duration::from_secs(10),
+};
+const BRIEF_HANDSHAKES: Config = Config {
+    accepting: Accepting {
+        handshake_timeout_min: Duration::from_millis(300),
+        handshake_timeout_max: Duration::from_millis(300),
+        ..ACCEPTING
+    },
+    ..CONFIG
 };
 
 /// Returns the X25519 public key of the private key of `n` bytes.
@@ -176,17 +185,6 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
     (Rc::new(front), registry, Running { served, driver })
 }
 
-/// Opens a connection to `front`, served by a task of its own whose handshake
-/// must complete within `within`.
-fn open(front: &Rc<Front>, within: Duration) -> UnixStream {
-    let (ours, theirs) = net::UnixStream::pair().unwrap();
-    let front = Rc::clone(front);
-    let theirs = UnixStream::from_std(theirs).unwrap();
-    let deadline = Instant::now() + within;
-    compio::runtime::spawn(async move { front.serve(theirs, deadline).await.unwrap() }).detach();
-    UnixStream::from_std(ours).unwrap()
-}
-
 /// Waits for `future`, failing the test if it takes longer than any read
 /// should, so that a connection the server never ends fails rather than
 /// hangs.
@@ -208,9 +206,9 @@ async fn read_to_end(stream: &mut impl AsyncRead) -> Vec<u8> {
     }
 }
 
-/// Connects as `identity`, completing the handshake.
-async fn connect(front: &Rc<Front>, identity: IdentityId) -> Collector<UnixStream> {
-    shake(open(front, Duration::from_secs(10)), identity).await
+/// Connects as `identity` through `arrivals`, completing the handshake.
+async fn connect(arrivals: &Arrivals, identity: IdentityId) -> Collector<UnixStream> {
+    shake(arrivals.arrive(1), identity).await
 }
 
 /// Completes a handshake as `identity` on `stream`.
@@ -309,7 +307,8 @@ fn entries(logs: &MemoryLogs) -> Vec<Entry> {
 #[compio::test]
 async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let (front, _, running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     let path = Path::new("/logs/a.jsonl");
 
@@ -346,6 +345,8 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
     assert_eq!(collector.event().await, None);
 
+    stop.send(()).unwrap();
+    listening.await.unwrap();
     drop(front);
     let logs = running.logs().await;
     let stored = entries(&logs);
@@ -358,8 +359,8 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 
 #[compio::test]
 async fn a_revoked_identity_gets_no_reply() {
-    let (front, _, _running) = front().await;
-    let mut stream = open(&front, Duration::from_millis(300));
+    let (front, _, _running) = front_with(BRIEF_HANDSHAKES).await;
+    let mut stream = listen(&front).arrive(1);
     let (_, hello) = ClientHandshake::start(
         Front::SERVICE,
         &[private_of(REVOKED); 32],
@@ -374,8 +375,8 @@ async fn a_revoked_identity_gets_no_reply() {
 
 #[compio::test]
 async fn garbage_gets_no_reply_until_the_deadline() {
-    let (front, _, _running) = front().await;
-    let mut stream = open(&front, Duration::from_millis(300));
+    let (front, _, _running) = front_with(BRIEF_HANDSHAKES).await;
+    let mut stream = listen(&front).arrive(1);
     let opened = Instant::now();
     let BufResult(written, _) = stream.write_all(vec![0x5a; 4096]).await;
     written.unwrap();
@@ -386,7 +387,8 @@ async fn garbage_gets_no_reply_until_the_deadline() {
 #[compio::test]
 async fn a_revocation_reaches_an_open_connection() {
     let (front, mut registry, _running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     let first = collector.client.head(Path::new("/a")).unwrap();
     collector.flush().await;
@@ -414,9 +416,10 @@ async fn a_revocation_reaches_an_open_connection() {
 #[compio::test]
 async fn a_newer_connection_fences_the_older() {
     let (front, _, _running) = front().await;
-    let mut older = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut older = connect(&arrivals, WRITER).await;
     older.hello().await;
-    let mut newer = connect(&front, WRITER).await;
+    let mut newer = connect(&arrivals, WRITER).await;
     newer.hello().await;
     assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
     assert_eq!(older.event().await, None);
@@ -435,7 +438,8 @@ async fn a_newer_connection_fences_the_older() {
 #[compio::test]
 async fn closing_every_connection_ends_each_with_its_reason() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     front.close_all(Reason::Shutdown);
     assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
@@ -445,7 +449,8 @@ async fn closing_every_connection_ends_each_with_its_reason() {
 #[compio::test]
 async fn a_collector_that_breaks_the_protocol_is_ended() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     collector.send(&[0x01, 0x00]).await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
@@ -455,7 +460,8 @@ async fn a_collector_that_breaks_the_protocol_is_ended() {
 #[compio::test]
 async fn a_frame_that_fails_ends_the_connection() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     let mut frame = Vec::new();
     collector.transport.seal(b"bytes", &mut frame).unwrap();
@@ -468,7 +474,8 @@ async fn a_frame_that_fails_ends_the_connection() {
 #[compio::test]
 async fn an_end_behind_a_full_window_is_answered() {
     let (front, _, _running) = front().await;
-    let mut collector = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
     let ids: Vec<u64> = (0..CONFIG.max_in_flight.get())
         .map(|n| collector.client.head(Path::new(&format!("/{n}"))).unwrap())
@@ -495,9 +502,10 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
-    let mut first = connect(&front, WRITER).await;
+    let arrivals = listen(&front);
+    let mut first = connect(&arrivals, WRITER).await;
     first.hello().await;
-    let mut second = connect(&front, WRITER).await;
+    let mut second = connect(&arrivals, WRITER).await;
     second.hello().await;
     let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
         panic!("the second connection is not told to come back");
@@ -535,46 +543,6 @@ fn a_budget_too_small_for_one_window_is_refused() {
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
     });
-}
-
-/// Connections a test hands the front, each with the address it comes from,
-/// in place of a socket on the network, and how many the front has taken.
-#[derive(Clone, Default)]
-struct Arrivals {
-    queue: Rc<RefCell<VecDeque<(UnixStream, u8)>>>,
-    waker: Rc<Cell<Option<Waker>>>,
-    taken: Rc<Cell<usize>>,
-}
-
-impl Arrivals {
-    /// Returns the collector's end of a connection arriving from `source`.
-    fn arrive(&self, source: u8) -> UnixStream {
-        let (ours, theirs) = net::UnixStream::pair().unwrap();
-        self.queue
-            .borrow_mut()
-            .push_back((UnixStream::from_std(theirs).unwrap(), source));
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-        UnixStream::from_std(ours).unwrap()
-    }
-}
-
-impl Listener for Arrivals {
-    type Stream = UnixStream;
-    type Peer = u8;
-
-    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, u8)>> {
-        poll_fn(|cx| {
-            if let Some(arrived) = self.queue.borrow_mut().pop_front() {
-                self.taken.set(self.taken.get() + 1);
-                Poll::Ready(Ok(arrived))
-            } else {
-                self.waker.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-        })
-    }
 }
 
 /// Starts `front` accepting what the returned arrivals hand it.

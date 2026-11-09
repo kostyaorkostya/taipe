@@ -32,6 +32,10 @@ use taipe_wire::query::{
 };
 use zeroize::Zeroizing;
 
+mod support;
+
+use support::Arrivals;
+
 const TOPIC: TopicId = TopicId([1; 16]);
 const READER: IdentityId = IdentityId([7; 16]);
 const SEARCHER: IdentityId = IdentityId([8; 16]);
@@ -214,20 +218,27 @@ async fn workers(lanes: usize) -> Vec<Client<Queries>> {
     clients
 }
 
-async fn front_with(config: Config, lanes: usize) -> Rc<Front> {
+/// A front accepting what its arrivals hand it.
+struct Listening {
+    front: Rc<Front>,
+    arrivals: Arrivals,
+}
+
+async fn front_with(config: Config, lanes: usize) -> Listening {
     let registry = registry();
     let acl = acl_server(&registry).await;
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    Rc::new(Front::new(config, key, acl, workers(lanes).await).unwrap())
+    let front = Rc::new(Front::new(config, key, acl, workers(lanes).await).unwrap());
+    let arrivals = Arrivals::default();
+    let listener = arrivals.clone();
+    let running = Rc::clone(&front);
+    compio::runtime::spawn(async move { running.run(listener, std::future::pending()).await })
+        .detach();
+    Listening { front, arrivals }
 }
 
-fn open(front: &Rc<Front>) -> UnixStream {
-    let (ours, theirs) = net::UnixStream::pair().unwrap();
-    let front = Rc::clone(front);
-    let theirs = UnixStream::from_std(theirs).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    compio::runtime::spawn(async move { front.serve(theirs, deadline).await.unwrap() }).detach();
-    UnixStream::from_std(ours).unwrap()
+fn open(front: &Listening) -> UnixStream {
+    front.arrivals.arrive(1)
 }
 
 async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -237,7 +248,7 @@ async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 /// Connects as `identity`, completing the handshake and reading the hello.
-async fn connect(front: &Rc<Front>, identity: IdentityId) -> Cli<UnixStream> {
+async fn connect(front: &Listening, identity: IdentityId) -> Cli<UnixStream> {
     let mut cli = shake(open(front), identity).await;
     assert!(matches!(cli.event().await, Some(Event::Hello(_))));
     cli
@@ -483,7 +494,7 @@ async fn closing_every_connection_ends_each_once_it_has_answered() {
     let mut cli = connect(&front, READER).await;
     cli.search("alpha", None).await;
     compio::time::sleep(Duration::from_millis(50)).await;
-    front.close_all(Reason::Shutdown);
+    front.front.close_all(Reason::Shutdown);
     assert!(matches!(
         cli.event().await,
         Some(Event::Search { answer: Ok(_), .. })

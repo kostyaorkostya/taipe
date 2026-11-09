@@ -46,6 +46,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Where a front's connections come from: a TCP listener, or in tests one
 /// that needs no network.
 pub trait Listener {
+    /// A connection, whose halves must make progress independently, as
+    /// those of `UnixStream` and `TcpStream` do.
     type Stream: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite> + 'static;
     /// Who a connection comes from, as far as capping handshakes per source
     /// goes.
@@ -333,27 +335,12 @@ pub(crate) trait Front: 'static {
             let deadline = Instant::now() + gate.handshake_timeout;
             let task = TaskGuard::new(self);
             compio::runtime::spawn(async move {
-                if let Err(error) = task.0.serve_counted(stream, deadline, Some(slot)).await {
+                if let Err(error) = task.0.serve(stream, deadline, slot).await {
                     debug!(%source, %error, "connection failed");
                 }
             })
             .detach();
         }
-    }
-
-    /// Serves a connection on `stream` until it ends. Its handshake must
-    /// complete by `deadline`, or the connection closes as it would after a
-    /// bad hello.
-    ///
-    /// The stream's halves must make progress independently, as those of
-    /// `UnixStream` and `TcpStream` do.
-    async fn serve_stream<S>(&self, stream: S, deadline: Instant) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        self.serve_counted::<S, ()>(stream, deadline, None).await
     }
 
     /// Stops the accept loop's connections: those shaking hands close at
@@ -379,56 +366,35 @@ pub(crate) trait Front: 'static {
         until(&gate.task_ended, || gate.tasks.get() == 0).await;
     }
 
-    /// Serves as [`serve_stream`](Self::serve_stream) does, counting the
-    /// connection among the handshakes in progress through `slot` until its
-    /// handshake ends.
-    async fn serve_counted<S, P: Hash + Eq>(
+    /// Serves a connection on `stream` until it ends or the drain timeout
+    /// drops it, counting it among the handshakes in progress through `slot`
+    /// until its handshake ends. The handshake must complete by `deadline`,
+    /// or the connection closes as it would after a bad hello.
+    async fn serve<S: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>, P: Hash + Eq>(
         &self,
         stream: S,
         deadline: Instant,
-        slot: Option<HandshakeSlot<P>>,
-    ) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        let served = pin!(self.serve_until_aborted(stream, deadline, slot));
-        match select(served, self.gate().aborting.clone().wait()).await {
+        slot: HandshakeSlot<P>,
+    ) -> io::Result<()> {
+        let gate = self.gate();
+        let served = async {
+            let (mut reader, writer) = stream.split();
+            let handshake = compio::time::timeout_at(deadline, gate.handshake(&mut reader));
+            let established = match select(pin!(handshake), gate.stopping.clone().wait()).await {
+                Either::Left((Ok(established), _)) => established?,
+                Either::Left((Err(_), _)) | Either::Right(_) => None,
+            };
+            drop(slot);
+            let Some((identity, transport, reply)) = established else {
+                return Ok(());
+            };
+            self.established(identity, transport, reply, reader, writer)
+                .await
+        };
+        match select(pin!(served), gate.aborting.clone().wait()).await {
             Either::Left((served, _)) => served,
             Either::Right(((), _)) => Ok(()),
         }
-    }
-
-    async fn serve_until_aborted<S, P: Hash + Eq>(
-        &self,
-        stream: S,
-        deadline: Instant,
-        slot: Option<HandshakeSlot<P>>,
-    ) -> io::Result<()>
-    where
-        S: Splittable,
-        S::ReadHalf: AsyncRead,
-        S::WriteHalf: AsyncWrite,
-    {
-        let gate = self.gate();
-        let (mut reader, writer) = stream.split();
-        let established = {
-            let handshake = pin!(compio::time::timeout_at(
-                deadline,
-                gate.handshake(&mut reader)
-            ));
-            match select(handshake, gate.stopping.clone().wait()).await {
-                Either::Left((Ok(established), _)) => established?,
-                Either::Left((Err(_), _)) | Either::Right(_) => None,
-            }
-        };
-        drop(slot);
-        let Some((identity, transport, reply)) = established else {
-            return Ok(());
-        };
-        self.established(identity, transport, reply, reader, writer)
-            .await
     }
 }
 
