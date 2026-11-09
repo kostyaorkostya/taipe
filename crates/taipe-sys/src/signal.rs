@@ -21,13 +21,6 @@ impl SignalFd {
     /// Returns the error of blocking the signals or creating the descriptor.
     pub fn new(signals: &[i32]) -> io::Result<Self> {
         let set = sigset(signals)?;
-        // SAFETY: `set` is an initialised set, and the old mask is not asked
-        // for.
-        let blocked =
-            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) };
-        if blocked != 0 {
-            return Err(io::Error::from_raw_os_error(blocked));
-        }
         // SAFETY: -1 asks for a new descriptor for an initialised set.
         let fd =
             unsafe { libc::signalfd(-1, &raw const set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
@@ -35,9 +28,17 @@ impl SignalFd {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `signalfd` returned a new descriptor that nothing else owns.
-        Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        })
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Blocked once the descriptor exists, so that a failure leaves the
+        // signals to their default actions rather than blocked and unread.
+        // SAFETY: `set` is an initialised set, and the old mask is not asked
+        // for.
+        let blocked =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) };
+        if blocked != 0 {
+            return Err(io::Error::from_raw_os_error(blocked));
+        }
+        Ok(Self { fd })
     }
 
     /// Returns the signals pending, taking them, or none if none is.
