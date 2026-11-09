@@ -2005,7 +2005,10 @@ which Supervision handles.
   version of the protocol.
 - Every command prints its outcome as one line of JSON: the topic or
   identity it changed, a list as an array, ids and keys in hex. A failure
-  is a line of text on standard error and exit status 1.
+  is a line of text on standard error and exit status 1, with nothing on
+  standard output. Once the answer is printed the command succeeds: a
+  connection that then ends badly is a warning on standard error, since
+  the change is made and a printed credential is the only copy.
 - `identity issue` prints the credential: the identity, `private_key` and
   `server_key`, for the client's configuration; nothing else holds the
   private key. `identity grant` takes the public key of a pair made on the

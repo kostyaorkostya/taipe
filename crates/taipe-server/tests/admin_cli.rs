@@ -1,0 +1,70 @@
+//! The admin CLI against a stand-in admin server that answers as scripted.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::thread;
+
+use taipe_core::log::TopicId;
+use taipe_core::registry::Topic;
+use taipe_wire::admin::{AdminAnswer, AdminServer};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
+
+/// Serves one connection on `socket`, answering its first request with
+/// `answer`, then hangs up without ending the connection as the protocol
+/// does, as a server killed right after a change would.
+fn answer_then_vanish(socket: &Path, answer: AdminAnswer) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(socket).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut server = AdminServer::new();
+        let mut chunk = vec![0; 1 << 16];
+        let reply = loop {
+            if let Some((_, reply)) = server.next_request().unwrap() {
+                break reply;
+            }
+            let read = stream.read(&mut chunk).unwrap();
+            server.push(&chunk[..read]);
+        };
+        server.answer(reply, Ok(answer));
+        let mut out = Vec::new();
+        server.drain_output(&mut out);
+        stream.write_all(&out).unwrap();
+    })
+}
+
+fn admin(socket: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("admin")
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn an_answer_printed_stands_however_the_connection_ends() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let server = answer_then_vanish(
+        &socket,
+        AdminAnswer::Topic(Topic {
+            id: TopicId([3; 16]),
+            name: "work".into(),
+            deleted: false,
+        }),
+    );
+    let run = admin(&socket, &["topic", "create", "work"]);
+    server.join().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(printed["name"], "work");
+}

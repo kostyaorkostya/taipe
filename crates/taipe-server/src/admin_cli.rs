@@ -237,8 +237,8 @@ impl AdminArgs {
                     TopicCommand::Delete(delete) => AdminRequest::DeleteTopic { name: delete.name },
                     TopicCommand::List(TopicList {}) => {
                         let topics = admin.all_topics()?;
-                        print_json(&Value::Array(topics.iter().map(topic_json).collect()));
-                        return admin.finish();
+                        admin.print(&Value::Array(topics.iter().map(topic_json).collect()));
+                        return Ok(());
                     }
                 };
                 topic_json(&admin.topic(request)?)
@@ -253,8 +253,8 @@ impl AdminArgs {
                             capabilities: issue.caps,
                             topic: issue.topic,
                         })?;
-                        print_json(&issued_json(&issued, &names));
-                        return admin.finish();
+                        admin.print(&issued_json(&issued, &names));
+                        return Ok(());
                     }
                     IdentityCommand::Grant(grant) => AdminRequest::GrantIdentity {
                         name: grant.name,
@@ -275,8 +275,8 @@ impl AdminArgs {
                             .iter()
                             .map(|identity| identity_json(identity, &names))
                             .collect();
-                        print_json(&Value::Array(listed));
-                        return admin.finish();
+                        admin.print(&Value::Array(listed));
+                        return Ok(());
                     }
                 };
                 identity_json(&admin.identity(request)?, &names)
@@ -286,8 +286,8 @@ impl AdminArgs {
                 Value::Array(records.iter().map(audited_json).collect())
             }
         };
-        print_json(&printed);
-        admin.finish()
+        admin.print(&printed);
+        Ok(())
     }
 }
 
@@ -327,6 +327,16 @@ impl Connection {
                 Event::Answer { .. } => {}
                 Event::End(reason) => return Err(CliError::Ended(reason)),
             }
+        }
+    }
+
+    /// Prints `answer` and ends the connection. Once printed, the answer
+    /// stands: a change it reports is made, and a credential it holds is the
+    /// only copy, so a connection that ends badly is only warned of.
+    fn print(self, answer: &Value) {
+        println!("{answer}");
+        if let Err(error) = self.finish() {
+            eprintln!("taipe-server admin: the answer stands, but {error}");
         }
     }
 
@@ -442,10 +452,6 @@ fn describe(failure: &Failure) -> String {
         Failure::Unsupported => "the admin server does not know this request".to_owned(),
         Failure::Unspecified => "failed for a reason this build does not know".to_owned(),
     }
-}
-
-fn print_json(value: &Value) {
-    println!("{value}");
 }
 
 /// Returns the names of `topics` by id, to name an identity's topic.
