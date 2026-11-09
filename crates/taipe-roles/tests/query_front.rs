@@ -516,6 +516,26 @@ async fn a_frame_that_fails_ends_the_connection() {
 }
 
 #[compio::test]
+async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("slow", Some(Duration::from_secs(5))).await;
+    compio::time::sleep(Duration::from_millis(50)).await;
+    let mut frame = Vec::new();
+    cli.transport.seal(b"bytes", &mut frame).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    let BufResult(written, _) = cli.stream.write_all(frame).await;
+    written.unwrap();
+    let started = Instant::now();
+    read_until_closed(&mut cli.stream).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[compio::test]
 async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;

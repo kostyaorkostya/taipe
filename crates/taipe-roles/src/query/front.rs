@@ -11,7 +11,7 @@ use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite};
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
-use futures_util::future::{Either, join, select};
+use futures_util::future::{Either, select, try_join};
 use futures_util::stream::FuturesUnordered;
 use local_event::Event;
 use serde::Deserialize;
@@ -363,13 +363,14 @@ impl Front {
                     }
                 }
             });
-            let serving = pin!(join(
-                read,
-                self.handle(identity, connection, received, active),
-            ));
+            let handle = async {
+                self.handle(identity, connection, received, active).await;
+                Ok(())
+            };
+            let serving = pin!(try_join(read, handle));
             match select(serving, pin!(self.watch_idle(connection, active))).await {
-                Either::Left(((read, ()), _)) => read,
-                Either::Right(((), serving)) => serving.await.0,
+                Either::Left((served, _)) => served.map(drop),
+                Either::Right(((), serving)) => serving.await.map(drop),
             }
         };
         let writing = pin!(connection.write(writer, self.gate.write_timeout()));
