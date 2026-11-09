@@ -191,7 +191,7 @@ impl Child {
             }
             Role::Indexer => {
                 let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
-                let (_, stopped) = self.watch_stop(|| {})?;
+                let stopped = self.watch_stop(|| {})?;
                 crate::indexer(&self.config.into_indexer(), &Watched::new(page), &|| {
                     stopped.load(Ordering::Relaxed)
                 })?;
@@ -281,21 +281,18 @@ impl Child {
     }
 
     /// Reads the control channel on a thread of its own, calling `stop` once
-    /// the starter says to stop or goes away. Returns the thread and a flag
-    /// set as `stop` is called.
-    fn watch_stop(
-        &self,
-        mut stop: impl FnMut() + Send + 'static,
-    ) -> io::Result<(thread::JoinHandle<()>, Arc<AtomicBool>)> {
+    /// the starter says to stop or goes away. Returns a flag set as `stop`
+    /// is called.
+    fn watch_stop(&self, mut stop: impl FnMut() + Send + 'static) -> io::Result<Arc<AtomicBool>> {
         let stopped = Arc::new(AtomicBool::new(false));
         let control = self.control.try_clone()?;
         let flag = Arc::clone(&stopped);
-        let thread = thread::spawn(move || {
+        thread::spawn(move || {
             while let Ok(Some(Control::Start)) = Control::receive(&control) {}
             flag.store(true, Ordering::Relaxed);
             stop();
         });
-        Ok((thread, stopped))
+        Ok(stopped)
     }
 
     fn take_key(&mut self) -> Result<ServerKey, ChildError> {
