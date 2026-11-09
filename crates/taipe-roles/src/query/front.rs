@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::io::{AsyncRead, AsyncWrite};
+use compio::runtime::JoinHandle;
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use futures_util::future::{Either, select, try_join};
@@ -236,6 +237,7 @@ pub struct Front {
     by_identity: RefCell<HashMap<IdentityId, usize>>,
     connections: RefCell<HashMap<u64, Rc<Connection<QueryServer>>>>,
     next_serial: Cell<u64>,
+    _dispatching: JoinHandle<()>,
 }
 
 /// The worker's channels and the scheduler that shares them, held by the
@@ -244,9 +246,8 @@ struct Work {
     workers: Vec<Client<Queries>>,
     retry_after: RetryAfter,
     scheduler: RefCell<Scheduler<Job>>,
-    /// Notified when a request is queued or done, or the front goes away.
+    /// Notified when a request is queued or done.
     changed: Event,
-    closed: Cell<bool>,
 }
 
 /// A request waiting for the worker, with its deadline and where its answer
@@ -284,9 +285,8 @@ impl Front {
             retry_after: RetryAfter::new(config.retry_after),
             scheduler: RefCell::new(scheduler),
             changed: Event::new(),
-            closed: Cell::new(false),
         });
-        compio::runtime::spawn(Rc::clone(&work).dispatch()).detach();
+        let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
             gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
             config,
@@ -295,6 +295,7 @@ impl Front {
             by_identity: RefCell::default(),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
+            _dispatching: dispatching,
         })
     }
 
@@ -501,13 +502,6 @@ impl Front {
     }
 }
 
-impl Drop for Front {
-    fn drop(&mut self) {
-        self.work.closed.set(true);
-        self.work.changed.notify(usize::MAX);
-    }
-}
-
 impl shared::Front for Front {
     fn gate(&self) -> &Gate {
         &self.gate
@@ -602,9 +596,6 @@ impl Work {
     /// worker's queue, decides what runs next.
     async fn dispatch(self: Rc<Self>) {
         loop {
-            if self.closed.get() {
-                return;
-            }
             let changed = self.changed.listen();
             let next = self.scheduler.borrow_mut().next(Instant::now());
             match next {
