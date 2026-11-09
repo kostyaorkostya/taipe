@@ -81,12 +81,9 @@ impl From<IpAddr> for Source {
     /// An IPv4 address that a dual-stack socket reports mapped into IPv6 is
     /// its IPv4 address, as every such address shares one /64.
     fn from(address: IpAddr) -> Self {
-        match address {
+        match address.to_canonical() {
             IpAddr::V4(address) => Self::V4(address),
-            IpAddr::V6(address) => match address.to_ipv4_mapped() {
-                Some(address) => Self::V4(address),
-                None => Self::V6((address.to_bits() >> 64) as u64),
-            },
+            IpAddr::V6(address) => Self::V6((address.to_bits() >> 64) as u64),
         }
     }
 }
