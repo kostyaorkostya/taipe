@@ -15,6 +15,7 @@ blake3.workspace = true
 bumpalo.workspace = true
 bytes.workspace = true
 curve25519-dalek.workspace = true
+hex.workspace = true
 serde = { workspace = true, optional = true }
 strum.workspace = true
 thiserror.workspace = true

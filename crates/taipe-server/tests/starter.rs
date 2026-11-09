@@ -15,6 +15,7 @@ use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
+use hex::FromHex;
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
 use taipe_core::index::Timestamp;
@@ -62,7 +63,7 @@ impl Server {
             assert!(Instant::now() < deadline, "the ingest front never served");
             thread::sleep(Duration::from_millis(10));
         };
-        std::array::from_fn(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).unwrap())
+        <[u8; 32]>::from_hex(hex).unwrap()
     }
 
     /// Starts the server on `data`, with a fresh key, listening for
@@ -778,15 +779,7 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     ));
     assert_eq!(credential["identity"]["name"], "laptop");
     assert_eq!(credential["identity"]["topic_name"], "work");
-    let key = |field: &str| {
-        let hex = credential[field].as_str().unwrap();
-        <[u8; 32]>::try_from(
-            (0..32)
-                .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).unwrap())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap()
-    };
+    let key = |field: &str| <[u8; 32]>::from_hex(credential[field].as_str().unwrap()).unwrap();
     assert_eq!(key("server_key"), server.public());
 
     let private = key("private_key");

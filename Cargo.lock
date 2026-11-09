@@ -1121,6 +1121,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2342,6 +2348,7 @@ dependencies = [
  "bumpalo",
  "bytes",
  "curve25519-dalek 5.0.0",
+ "hex",
  "postcard",
  "proptest",
  "serde",
@@ -2356,6 +2363,7 @@ dependencies = [
  "compio",
  "futures-channel",
  "futures-util",
+ "hex",
  "local-event",
  "postcard",
  "proptest",
@@ -2433,6 +2441,7 @@ dependencies = [
  "curve25519-dalek 5.0.0",
  "futures-channel",
  "getrandom 0.4.3",
+ "hex",
  "jiff",
  "mimalloc",
  "rustix",
@@ -2461,6 +2470,7 @@ name = "taipe-sqlite"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "proptest",
  "rusqlite",
  "taipe-core",

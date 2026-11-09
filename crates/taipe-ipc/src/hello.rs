@@ -8,6 +8,14 @@ use crate::frame::write_frame;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BuildId(pub [u8; 32]);
 
+impl hex::FromHex for BuildId {
+    type Error = hex::FromHexError;
+
+    fn from_hex<T: AsRef<[u8]>>(hex: T) -> Result<Self, Self::Error> {
+        <[u8; 32]>::from_hex(hex).map(Self)
+    }
+}
+
 /// The first frame each end of a channel sends.
 ///
 /// Encoded by hand rather than with postcard, so that two builds always

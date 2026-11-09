@@ -9,14 +9,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use argh::FromArgs;
+use hex::FromHex;
 use serde_json::{Value, json};
 use taipe_core::log::TopicId;
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason,
 };
-
-use crate::child::{hex, parse_key};
 
 /// How long the CLI waits for the admin server's answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -191,9 +190,7 @@ fn capabilities(listed: &str) -> Result<Capabilities, String> {
 }
 
 fn public_key(hex: &str) -> Result<PublicKey, String> {
-    parse_key(hex)
-        .map(PublicKey)
-        .ok_or_else(|| "a public key is 64 hex digits".to_owned())
+    PublicKey::from_hex(hex).map_err(|error| format!("a public key is 64 hex digits: {error}"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -467,8 +464,8 @@ fn topic_names(topics: &[Topic]) -> HashMap<TopicId, &str> {
 fn issued_json(issued: &Issued, topics: &HashMap<TopicId, &str>) -> Value {
     json!({
         "identity": identity_json(&issued.identity, topics),
-        "private_key": hex(issued.private_key.as_slice()),
-        "server_key": hex(&issued.server_key),
+        "private_key": hex::encode(issued.private_key.as_slice()),
+        "server_key": hex::encode(issued.server_key),
     })
 }
 
@@ -482,16 +479,16 @@ fn caps_json(capabilities: Capabilities) -> Value {
 }
 
 fn topic_json(topic: &Topic) -> Value {
-    json!({ "id": hex(&topic.id.0), "name": topic.name, "deleted": topic.deleted })
+    json!({ "id": hex::encode(topic.id.0), "name": topic.name, "deleted": topic.deleted })
 }
 
 fn identity_json(identity: &Identity, topics: &HashMap<TopicId, &str>) -> Value {
     json!({
-        "id": hex(&identity.id.0),
+        "id": hex::encode(identity.id.0),
         "name": identity.name,
-        "public_key": hex(&identity.key.0),
+        "public_key": hex::encode(identity.key.0),
         "capabilities": caps_json(identity.capabilities),
-        "topic": identity.topic.map(|topic| hex(&topic.0)),
+        "topic": identity.topic.map(|topic| hex::encode(topic.0)),
         "topic_name": identity.topic.and_then(|topic| topics.get(&topic).copied()),
         "revoked": identity.revoked,
     })
@@ -500,12 +497,12 @@ fn identity_json(identity: &Identity, topics: &HashMap<TopicId, &str>) -> Value 
 fn audited_json(record: &Audited) -> Value {
     let change = match &record.change {
         Change::CreateTopic { id, name } => {
-            json!({ "kind": "create_topic", "topic": hex(&id.0), "name": name })
+            json!({ "kind": "create_topic", "topic": hex::encode(id.0), "name": name })
         }
         Change::RenameTopic { id, name } => {
-            json!({ "kind": "rename_topic", "topic": hex(&id.0), "name": name })
+            json!({ "kind": "rename_topic", "topic": hex::encode(id.0), "name": name })
         }
-        Change::DeleteTopic { id } => json!({ "kind": "delete_topic", "topic": hex(&id.0) }),
+        Change::DeleteTopic { id } => json!({ "kind": "delete_topic", "topic": hex::encode(id.0) }),
         Change::AddIdentity {
             id,
             name,
@@ -514,19 +511,19 @@ fn audited_json(record: &Audited) -> Value {
             topic,
         } => json!({
             "kind": "add_identity",
-            "identity": hex(&id.0),
+            "identity": hex::encode(id.0),
             "name": name,
-            "public_key": hex(&key.0),
+            "public_key": hex::encode(key.0),
             "capabilities": caps_json(*capabilities),
-            "topic": topic.map(|topic| hex(&topic.0)),
+            "topic": topic.map(|topic| hex::encode(topic.0)),
         }),
         Change::SetCapabilities { id, capabilities } => json!({
             "kind": "set_capabilities",
-            "identity": hex(&id.0),
+            "identity": hex::encode(id.0),
             "capabilities": caps_json(*capabilities),
         }),
         Change::RevokeIdentity { id } => {
-            json!({ "kind": "revoke_identity", "identity": hex(&id.0) })
+            json!({ "kind": "revoke_identity", "identity": hex::encode(id.0) })
         }
     };
     let at = jiff::Timestamp::from_millisecond(record.at.0)

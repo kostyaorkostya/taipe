@@ -20,6 +20,14 @@ impl TopicId {
     }
 }
 
+impl hex::FromHex for TopicId {
+    type Error = hex::FromHexError;
+
+    fn from_hex<T: AsRef<[u8]>>(hex: T) -> Result<Self, Self::Error> {
+        <[u8; 16]>::from_hex(hex).map(Self)
+    }
+}
+
 /// Everything a parser can observe about an entry, which the topic chain
 /// commits to. The LSN is left out: an entry's place in the chain gives it.
 #[derive(Clone, Copy, Debug)]

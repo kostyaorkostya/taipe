@@ -2,12 +2,12 @@
 //! indexes in trees of their own, so that each tree has one writer.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use hex::FromHex;
 use taipe_core::log::{StorageError, TopicId};
 
 use crate::SqliteIndex;
@@ -274,26 +274,14 @@ fn exists(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
-/// Returns the topic a directory under `logs/` or `indexes/` is named for.
+/// Returns the topic a directory under `logs/` or `indexes/` is named for:
+/// its id in lowercase hex, as [`hex`] names it, and nothing else.
 pub(crate) fn topic_of(name: &std::ffi::OsStr) -> Option<TopicId> {
     let name = name.to_str()?;
-    if name.len() != 32
-        || !name
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let mut id = [0; 16];
-    for (byte, pair) in id.iter_mut().zip(name.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(TopicId(id))
+    let topic = TopicId::from_hex(name).ok()?;
+    (hex(topic) == name).then_some(topic)
 }
 
 fn hex(topic: TopicId) -> String {
-    topic.0.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
+    hex::encode(topic.0)
 }

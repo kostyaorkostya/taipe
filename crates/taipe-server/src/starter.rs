@@ -25,7 +25,7 @@ use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds, hex};
+use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::log::report_failure;
 use crate::watchdog::{Failures, Page};
@@ -564,8 +564,8 @@ impl Starter {
             .args(["process", role.name()])
             .env("TAIPE_FDS", listed)
             .env(STARTER_VAR, getpid().as_raw_nonzero().get().to_string())
-            .env(BUILD_VAR, hex(&self.shared.build.0))
-            .env(SERVER_KEY_VAR, hex(&self.shared.public_key))
+            .env(BUILD_VAR, hex::encode(self.shared.build.0))
+            .env(SERVER_KEY_VAR, hex::encode(self.shared.public_key))
             .stdin(Stdio::null());
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
@@ -824,13 +824,6 @@ fn sealed_copy(bytes: &[u8]) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::child::parse_build;
-
-    #[test]
-    fn a_build_id_reads_back_as_written() {
-        let build = BuildId(std::array::from_fn(|n| u8::try_from(n * 7).unwrap()));
-        assert_eq!(parse_build(&hex(&build.0)), Some(build));
-    }
 
     #[test]
     fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {

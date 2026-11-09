@@ -23,6 +23,7 @@ elligator2 = "0.1.0"
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
+hex = "0.4.3"
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 landlock = "0.4.7"
 local-event = "0.1.3"

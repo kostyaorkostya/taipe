@@ -63,6 +63,14 @@ pub trait RegistryRead {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PublicKey(pub [u8; 32]);
 
+impl hex::FromHex for PublicKey {
+    type Error = hex::FromHexError;
+
+    fn from_hex<T: AsRef<[u8]>>(hex: T) -> Result<Self, Self::Error> {
+        <[u8; 32]>::from_hex(hex).map(Self)
+    }
+}
+
 impl PublicKey {
     /// Returns whether the key is a point of small order. Every X25519
     /// exchange with one yields zero, so anyone could complete a handshake as

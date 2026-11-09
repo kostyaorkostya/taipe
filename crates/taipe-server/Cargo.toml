@@ -11,6 +11,7 @@ argh.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 futures-channel.workspace = true
 getrandom.workspace = true
+hex.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }

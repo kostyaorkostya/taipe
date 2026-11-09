@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use futures_channel::oneshot;
+use hex::FromHex;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
@@ -119,7 +120,7 @@ impl Child {
         }
         let build = env::var(BUILD_VAR)
             .ok()
-            .and_then(|hex| parse_build(&hex))
+            .and_then(|hex| BuildId::from_hex(hex).ok())
             .ok_or(ChildError::Environment(BUILD_VAR))?;
         let config = read_all(&fds.take_file(fds::CONFIG)?)?;
         let config: ServerConfig = toml::from_str(&String::from_utf8_lossy(&config))
@@ -201,7 +202,7 @@ impl Child {
                 let listener = self.fds.take_unix_listener(fds::LISTENER)?;
                 let server_key = env::var(SERVER_KEY_VAR)
                     .ok()
-                    .and_then(|hex| parse_key(&hex))
+                    .and_then(|hex| <[u8; 32]>::from_hex(hex).ok())
                     .ok_or(ChildError::Environment(SERVER_KEY_VAR))?;
                 crate::admin(&self.config.data, &listener, server_key, &self.control)?;
                 Ok(())
@@ -211,7 +212,7 @@ impl Child {
 
     fn run_front(mut self) -> Result<(), ChildError> {
         let key = self.take_key()?;
-        tracing::info!(public_key = hex(key.public()), "serving");
+        tracing::info!(public_key = hex::encode(key.public()), "serving");
         let listener = self.fds.take_listener(fds::LISTENER)?;
         let acl = self.fds.take_stream(fds::ACL)?;
         let (stop, stopped) = oneshot::channel::<()>();
@@ -317,50 +318,4 @@ fn read_all(file: &File) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(vec![0; len]);
     file.read_exact_at(&mut bytes, 0)?;
     Ok(bytes)
-}
-
-/// Parses a build id from 64 hex digits.
-pub(crate) fn parse_build(hex: &str) -> Option<BuildId> {
-    parse_key(hex).map(BuildId)
-}
-
-/// Parses 32 bytes from 64 hex digits.
-pub(crate) fn parse_key(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (byte, at) in bytes.iter_mut().zip((0..64).step_by(2)) {
-        *byte = u8::from_str_radix(&hex[at..at + 2], 16).ok()?;
-    }
-    Some(bytes)
-}
-
-/// Writes `bytes` as lowercase hex digits.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_build_id_is_64_hex_digits() {
-        let mut build = [0xab; 32];
-        build[31] = 0x0f;
-        assert_eq!(
-            parse_build(&format!("{}0f", "AB".repeat(31))),
-            Some(BuildId(build))
-        );
-        assert_eq!(parse_build("00"), None);
-        assert_eq!(parse_build(&"g".repeat(64)), None);
-        assert_eq!(parse_build(&"+1".repeat(32)), None);
-    }
 }
