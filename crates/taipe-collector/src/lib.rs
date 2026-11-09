@@ -4,8 +4,10 @@
 
 mod config;
 mod harness;
+mod read;
 mod root;
 
 pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
 pub use harness::{FileKind, Harness};
+pub use read::{Batch, LineLimit, LineReader, Stop, read_whole};
 pub use root::{FileId, Found, Root, Walk};
