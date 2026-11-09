@@ -114,7 +114,7 @@ struct IdentityIssue {
     #[argh(positional)]
     name: String,
     /// capabilities, comma-separated: read, search, write, admin
-    #[argh(option, from_str_fn(capabilities))]
+    #[argh(option)]
     caps: Capabilities,
     /// the topic it reads, searches or writes
     #[argh(option)]
@@ -131,7 +131,7 @@ struct IdentityGrant {
     #[argh(option, from_str_fn(public_key))]
     key: PublicKey,
     /// capabilities, comma-separated: read, search, write, admin
-    #[argh(option, from_str_fn(capabilities))]
+    #[argh(option)]
     caps: Capabilities,
     /// the topic it reads, searches or writes
     #[argh(option)]
@@ -145,7 +145,7 @@ struct IdentityCaps {
     #[argh(positional)]
     name: String,
     /// capabilities, comma-separated: read, search, write, admin
-    #[argh(option, from_str_fn(capabilities))]
+    #[argh(option)]
     caps: Capabilities,
 }
 
@@ -169,24 +169,6 @@ struct AuditArgs {
     /// print only the records after this one
     #[argh(option, default = "0")]
     after: u64,
-}
-
-fn capabilities(listed: &str) -> Result<Capabilities, String> {
-    let mut capabilities = Capabilities::NONE;
-    for name in listed
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        match name {
-            "read" => capabilities.read = true,
-            "search" => capabilities.search = true,
-            "write" => capabilities.write = true,
-            "admin" => capabilities.admin = true,
-            other => return Err(format!("unknown capability {other:?}")),
-        }
-    }
-    Ok(capabilities)
 }
 
 fn public_key(hex: &str) -> Result<PublicKey, String> {
@@ -536,23 +518,4 @@ fn audited_json(record: &Audited) -> Value {
         "uid": record.uid,
         "change": change,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capabilities_are_listed_by_name() {
-        assert_eq!(
-            capabilities("read,search"),
-            Ok(Capabilities {
-                read: true,
-                search: true,
-                ..Capabilities::NONE
-            })
-        );
-        assert_eq!(capabilities(""), Ok(Capabilities::NONE));
-        assert!(capabilities("read,fly").is_err());
-    }
 }

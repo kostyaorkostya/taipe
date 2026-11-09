@@ -174,6 +174,35 @@ impl Capabilities {
     }
 }
 
+/// A capability name [`Capabilities`] does not know.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("unknown capability {0:?}: the capabilities are read, search, write and admin")]
+pub struct UnknownCapability(pub String);
+
+impl std::str::FromStr for Capabilities {
+    type Err = UnknownCapability;
+
+    /// Parses a comma-separated list of capability names, such as
+    /// `read,search`; an empty list holds none.
+    fn from_str(listed: &str) -> Result<Self, Self::Err> {
+        let mut capabilities = Self::NONE;
+        for name in listed
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            match name {
+                "read" => capabilities.read = true,
+                "search" => capabilities.search = true,
+                "write" => capabilities.write = true,
+                "admin" => capabilities.admin = true,
+                other => return Err(UnknownCapability(other.to_owned())),
+            }
+        }
+        Ok(capabilities)
+    }
+}
+
 /// What a request does to its identity's topic.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -516,5 +545,35 @@ impl Registry {
             Some(topic) if Some(topic.id) != renamed => Err(Refusal::TopicNameTaken),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_parse_from_a_comma_separated_list() {
+        assert_eq!("".parse(), Ok(Capabilities::NONE));
+        assert_eq!(
+            " read, search ,".parse(),
+            Ok(Capabilities {
+                read: true,
+                search: true,
+                ..Capabilities::NONE
+            })
+        );
+        assert_eq!(
+            "write,admin,write".parse(),
+            Ok(Capabilities {
+                write: true,
+                admin: true,
+                ..Capabilities::NONE
+            })
+        );
+        assert_eq!(
+            "read,own".parse::<Capabilities>(),
+            Err(UnknownCapability("own".into()))
+        );
     }
 }
