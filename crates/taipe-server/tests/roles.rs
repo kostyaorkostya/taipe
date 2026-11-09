@@ -21,7 +21,7 @@ use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
-use taipe_roles::ingest::front::{self, Front, Listener};
+use taipe_roles::ingest::front::{self, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
@@ -803,7 +803,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     arrivals.listening().await;
     let mut stream = arrivals.arrive();
     let (mut handshake, hello) = ClientHandshake::start(
-        Front::SERVICE,
+        taipe_wire::ingest::SERVICE,
         &client_private,
         &server_public,
         jiff::Timestamp::now(),
@@ -972,7 +972,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     arrivals.listening().await;
     let mut stream = arrivals.arrive();
     let (mut handshake, hello) = ClientHandshake::start(
-        query::front::Front::SERVICE,
+        taipe_wire::query::SERVICE,
         &client_private,
         &server_public,
         jiff::Timestamp::now(),

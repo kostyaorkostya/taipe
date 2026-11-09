@@ -19,6 +19,8 @@ pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
 pub use server::{AppendReply, HeadReply, IngestServer, Request};
 
+/// Names the ingest listener in the Noise prologue.
+pub const SERVICE: &str = "ingest";
 /// Most bytes of lines one `AppendData` message carries.
 pub const MAX_DATA: usize = MAX_MESSAGE - 8;
 /// Longest path a request may name, in bytes: Linux's `PATH_MAX`.

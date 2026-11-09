@@ -136,9 +136,6 @@ pub struct Front {
 }
 
 impl Front {
-    /// Names the listener in the Noise prologue.
-    pub const SERVICE: &str = "ingest";
-
     /// Must be called on a compio runtime.
     ///
     /// # Errors
@@ -152,7 +149,7 @@ impl Front {
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         Ok(Self {
-            gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
+            gate: Gate::new(taipe_wire::ingest::SERVICE, key, acl, config.accepting),
             hello: ingest::Hello {
                 line_ceiling: config.line_ceiling.get(),
                 max_in_flight: config.max_in_flight.get(),

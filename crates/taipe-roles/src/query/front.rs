@@ -257,9 +257,6 @@ enum Job {
 }
 
 impl Front {
-    /// Names the listener in the Noise prologue.
-    pub const SERVICE: &str = "query";
-
     /// Serves with `key`, asking `acl` about each hello and request, and
     /// running requests on `workers`, one at a time on each. Starts the task
     /// that dispatches requests, so it must be called on a compio runtime.
@@ -287,7 +284,7 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
+            gate: Gate::new(taipe_wire::query::SERVICE, key, acl, config.accepting),
             config,
             work,
             by_identity: RefCell::default(),

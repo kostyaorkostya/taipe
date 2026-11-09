@@ -23,7 +23,6 @@ use taipe_core::log::{
     self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
 };
 use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
-use taipe_roles::ingest::front::Front;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
@@ -274,7 +273,7 @@ impl Collector {
     async fn handshake(server: &Server, key: &[u8; 32]) -> Option<Self> {
         let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
         let (mut handshake, hello) = ClientHandshake::start(
-            Front::SERVICE,
+            taipe_wire::ingest::SERVICE,
             key,
             &server.public(),
             jiff::Timestamp::now(),

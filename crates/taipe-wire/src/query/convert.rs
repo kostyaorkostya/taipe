@@ -14,7 +14,7 @@ use taipe_core::search::{
 };
 use taipe_proto::query::v1;
 
-use super::{SearchArgs, ShowArgs, Violation};
+use super::{CursorBytes, SearchArgs, ShowArgs, Violation};
 
 /// Converts a core type to the message the query protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -134,7 +134,9 @@ impl SearchArgs {
             (request.budget_ms > 0).then(|| Duration::from_millis(request.budget_ms.into()));
         Ok(Self { query, budget })
     }
+}
 
+impl SearchArgs<CursorBytes> {
     pub(super) fn to_wire(&self) -> v1::SearchRequest {
         let query = &self.query;
         let time = query.filter.time.as_ref().map(|time| v1::TimeRange {
@@ -168,7 +170,7 @@ impl SearchArgs {
             }
             .into(),
             limit: query.limit.into(),
-            after: query.after.map_or_else(Bytes::new, Wire::into_wire),
+            after: query.after.clone().map_or_else(Bytes::new, Wire::into_wire),
             exclude_entries: query
                 .exclude_entries
                 .iter()
@@ -213,7 +215,7 @@ impl Wire for ShowArgs {
     }
 }
 
-impl Wire for Page {
+impl<C: Wire<Message = Bytes>> Wire for Page<C> {
     type Message = v1::SearchResponse;
 
     fn into_wire(self) -> v1::SearchResponse {
@@ -233,7 +235,7 @@ impl Wire for Page {
         let next = if page.next.is_empty() {
             None
         } else {
-            Some(Cursor::from_wire(page.next)?)
+            Some(C::from_wire(page.next)?)
         };
         Ok(Self {
             hits: page

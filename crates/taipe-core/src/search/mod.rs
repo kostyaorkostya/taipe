@@ -62,7 +62,9 @@ pub const SNIPPET_BYTES: usize = 240;
 
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Query {
+/// A search, its cursor `C` being the core's [`Cursor`] except where it
+/// travels as the server made it.
+pub struct Query<C = Cursor> {
     /// Each must appear in a doc's text, ignoring case.
     pub terms: Vec<String>,
     /// None may appear in a doc's text, ignoring case.
@@ -72,7 +74,7 @@ pub struct Query {
     pub collapse: Option<Collapse>,
     pub limit: u16,
     /// The [`Page::next`] of the previous page.
-    pub after: Option<Cursor>,
+    pub after: Option<C>,
     /// Entries whose docs to leave out; one the index no longer holds is
     /// reported in [`Page::ignored`].
     pub exclude_entries: Vec<EntryRef>,
@@ -80,7 +82,7 @@ pub struct Query {
     pub exclude_texts: Vec<Digest>,
 }
 
-impl Default for Query {
+impl<C> Default for Query<C> {
     fn default() -> Self {
         Self {
             terms: Vec::new(),
@@ -138,12 +140,12 @@ pub enum Collapse {
 
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Page {
+pub struct Page<C = Cursor> {
     pub hits: Vec<Hit>,
     /// The index position the page was computed at.
     pub at: Lsn,
     /// Where the next page starts, if there are more hits.
-    pub next: Option<Cursor>,
+    pub next: Option<C>,
     /// Positions in [`Query::exclude_entries`] of the entries that the index
     /// does not hold as named at [`Page::at`].
     pub ignored: Vec<usize>,

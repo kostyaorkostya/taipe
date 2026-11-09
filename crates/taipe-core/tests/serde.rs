@@ -139,7 +139,8 @@ fn queries_survive_a_round_trip() {
         };
         assert_eq!(round_trip(&query), query);
     }
-    assert_eq!(round_trip(&Query::default()), Query::default());
+    let query: Query = Query::default();
+    assert_eq!(round_trip(&query), query);
 }
 
 #[test]

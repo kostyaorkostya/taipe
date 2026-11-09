@@ -214,7 +214,7 @@ async fn connect(arrivals: &Arrivals, identity: IdentityId) -> Collector<UnixStr
 /// Completes a handshake as `identity` on `stream`.
 async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Collector<S> {
     let (mut handshake, hello) = ClientHandshake::start(
-        Front::SERVICE,
+        taipe_wire::ingest::SERVICE,
         &[private_of(identity); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
@@ -362,7 +362,7 @@ async fn a_revoked_identity_gets_no_reply() {
     let (front, _, _running) = front_with(BRIEF_HANDSHAKES).await;
     let mut stream = listen(&front).arrive(1);
     let (_, hello) = ClientHandshake::start(
-        Front::SERVICE,
+        taipe_wire::ingest::SERVICE,
         &[private_of(REVOKED); 32],
         &public(SERVER),
         jiff::Timestamp::now(),

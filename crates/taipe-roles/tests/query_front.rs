@@ -28,7 +28,7 @@ use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use taipe_wire::query::{
-    Event, Failure, Hello, QueryClient, QueryServer, Reason, SearchArgs, ShowArgs,
+    CursorBytes, Event, Failure, Hello, QueryClient, QueryServer, Reason, SearchArgs, ShowArgs,
 };
 use zeroize::Zeroizing;
 
@@ -256,7 +256,7 @@ async fn connect(front: &Listening, identity: IdentityId) -> Cli<UnixStream> {
 
 async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Cli<S> {
     let (mut handshake, hello) = ClientHandshake::start(
-        Front::SERVICE,
+        taipe_wire::query::SERVICE,
         &[identity.0[0]; 32],
         &public(SERVER),
         jiff::Timestamp::now(),
@@ -327,7 +327,7 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
         id
     }
 
-    async fn page(&mut self, term: &str) -> Result<Page, Failure> {
+    async fn page(&mut self, term: &str) -> Result<Page<CursorBytes>, Failure> {
         self.search(term, None).await;
         match self.event().await {
             Some(Event::Search { answer, .. }) => answer,

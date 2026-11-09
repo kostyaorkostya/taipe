@@ -7,7 +7,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
+use super::{CursorBytes, Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
 use crate::message::{MessageReader, write_message};
 
 /// The query CLI's end of one query connection.
@@ -32,7 +32,7 @@ pub enum Event {
     Hello(Hello),
     Search {
         id: u64,
-        answer: Result<Page, Failure>,
+        answer: Result<Page<CursorBytes>, Failure>,
     },
     Show {
         id: u64,
@@ -112,7 +112,7 @@ impl QueryClient {
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::TooLarge`] for a query past the core's caps that does not
     /// fit one message. Nothing is sent then.
-    pub fn search(&mut self, search: &SearchArgs) -> Result<u64, SendError> {
+    pub fn search(&mut self, search: &SearchArgs<CursorBytes>) -> Result<u64, SendError> {
         let body = query_request::Body::Search(search.to_wire());
         self.request(body, Kind::Search)
     }

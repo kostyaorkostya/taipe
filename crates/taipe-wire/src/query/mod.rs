@@ -8,13 +8,17 @@ mod server;
 
 use std::time::Duration;
 
-use taipe_core::search::{EntryRef, Query, TextPosition};
+use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
 use crate::message;
 
 pub use client::{Event, QueryClient, SendError};
+pub use cursor::{CursorBytes, MAX_CURSOR};
 pub use server::{QueryServer, Request, SearchReply, ShowReply};
+
+/// Names the query listener in the Noise prologue.
+pub const SERVICE: &str = "query";
 
 /// What the server announces when a connection opens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,10 +27,11 @@ pub struct Hello {
 }
 
 /// What a query CLI asks to search for: a query, and the time it allows the
-/// search, unset for the server's default.
+/// search, unset for the server's default. The client's cursor is
+/// [`CursorBytes`], the server's the core's [`Cursor`].
 #[derive(Clone, PartialEq, Debug)]
-pub struct SearchArgs {
-    pub query: Query,
+pub struct SearchArgs<C = Cursor> {
+    pub query: Query<C>,
     pub budget: Option<Duration>,
 }
 

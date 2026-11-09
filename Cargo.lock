@@ -2333,6 +2333,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-client"
+version = "0.1.0"
+dependencies = [
+ "compio",
+ "jiff",
+ "serde",
+ "serde_json",
+ "taipe-core",
+ "taipe-wire",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "taipe-collector"
 version = "0.1.0"
 dependencies = [

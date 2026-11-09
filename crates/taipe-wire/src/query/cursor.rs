@@ -10,7 +10,48 @@ use super::Violation;
 use super::convert::Wire;
 
 /// Most bytes a cursor takes, as the schema promises.
-const MAX_CURSOR: usize = 128;
+pub const MAX_CURSOR: usize = 128;
+
+/// A cursor as the server sent it: 1 to [`MAX_CURSOR`] bytes that the client
+/// passes back unchanged and does not read, so that a server can change how
+/// it pages without its clients.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CursorBytes(Bytes);
+
+impl CursorBytes {
+    /// Returns `bytes` as a cursor, or `None` if their length is not one a
+    /// cursor can have.
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Option<Self> {
+        (1..=MAX_CURSOR)
+            .contains(&bytes.len())
+            .then_some(Self(bytes))
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Cursor> for CursorBytes {
+    /// Encodes `cursor` as the server sends it.
+    fn from(cursor: Cursor) -> Self {
+        Self(cursor.into_wire())
+    }
+}
+
+impl Wire for CursorBytes {
+    type Message = Bytes;
+
+    fn into_wire(self) -> Bytes {
+        self.0
+    }
+
+    fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
+        Self::new(bytes).ok_or(Violation::Cursor)
+    }
+}
 
 const VERSION: u8 = 1;
 const RANK: u8 = 0;
