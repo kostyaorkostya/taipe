@@ -229,6 +229,21 @@ impl Head {
         self.seq += 1;
         self.chain = self.chain.link_line(digest);
     }
+
+    /// Returns the head once `lines` follow this one.
+    #[must_use]
+    pub fn extended(mut self, lines: &[Line]) -> Self {
+        for line in lines {
+            self.push(line.len(), line.digest());
+        }
+        self
+    }
+
+    /// Returns the empty head of the generation after this one's.
+    #[must_use]
+    pub fn next_generation(self) -> Self {
+        Self::empty(self.generation.saturating_add(1))
+    }
 }
 
 /// Agent harness that wrote an entry, such as `claude-code`.

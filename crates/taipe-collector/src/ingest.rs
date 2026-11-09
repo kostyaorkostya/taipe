@@ -1,21 +1,22 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
+use std::slice;
 use std::time::{Duration, Instant};
 
-use compio::time::timeout;
-use futures_util::future::{Either, select};
+use compio::time::{timeout, timeout_at};
+use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
 use local_event::Event;
-use taipe_core::log::{self, Append, Appended, Head, Line};
+use taipe_core::log::{self, Append, Appended, Head};
 use tracing::{error, warn};
 
 use crate::{
-    Answer, Changed, Discover, FileId, FileKind, Harness, Limits, LineLimit, LineReader, Stop,
-    Ticket, Upload, UploadError, Waiting, read_whole,
+    Answer, Changed, Discover, FileId, FileKind, Limits, LineLimit, LineReader, Stop, Upload,
+    UploadError, Waiting, read_whole,
 };
 
 /// Decides what the files discovery offers mean for their streams on the
@@ -26,10 +27,10 @@ pub struct Ingestion<'a> {
     /// The destination's limits as of the last connection.
     limits: Limits,
     streams: HashMap<PathBuf, Stream>,
-    /// Streams that may have something to send, in turn.
+    /// Streams that may have something to send, each once, in turn.
     turns: VecDeque<PathBuf>,
-    /// Requests in flight, oldest first, and the stream each is for.
-    in_flight: VecDeque<(Ticket, PathBuf)>,
+    /// The streams of the requests in flight, oldest first.
+    in_flight: VecDeque<PathBuf>,
     /// Until when the destination refused more.
     busy_until: Option<Instant>,
     /// How long a line with a NUL byte waits before it is read again.
@@ -47,33 +48,32 @@ struct Stream {
     file: Option<File>,
     id: FileId,
     state: State,
-    /// Whether a request of the stream is in flight; it has one at a time.
-    pending: bool,
+    /// The request in flight, if any; a stream has one at a time.
+    sent: Option<Sent>,
     /// Whether the file may hold what was not sent yet.
     stale: bool,
-    /// Whether the file changed other than by growing, so that what was
-    /// sent must be checked against it again.
-    rewritten: bool,
+    /// Whether the stream is among the turns.
+    queued: bool,
     nul: Nul,
 }
 
 enum State {
     /// The head is to be asked for.
     Unknown,
-    /// Read line by line from the end of `head`; `sending` is the head an
-    /// append in flight would leave.
-    Lines {
-        head: Head,
-        reader: LineReader,
-        sending: Option<Head>,
-    },
+    /// Read line by line from the end of `head`.
+    Lines { head: Head, reader: LineReader },
     /// Read whole; `head` is that of the generation stored, if any.
-    Written {
-        head: Option<Head>,
-        sending: Option<Head>,
-    },
+    Written { head: Option<Head> },
     /// The destination found an append corrupt; left alone until restart.
     Corrupt,
+}
+
+/// A request in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Head,
+    /// An append, which would leave this head.
+    Append(Head),
 }
 
 /// A line with a NUL byte holding a stream back: tried again a second
@@ -87,15 +87,6 @@ struct Nul {
 impl Nul {
     const TRIES: u8 = 3;
     const WAIT: Duration = Duration::from_secs(1);
-}
-
-/// What a turn of a stream did.
-enum Turn {
-    Sent(Ticket),
-    /// Nothing to send now.
-    Idle,
-    /// Something to send once a wait has passed.
-    Later,
 }
 
 impl<'a> Ingestion<'a> {
@@ -124,31 +115,56 @@ impl<'a> Ingestion<'a> {
                     self.streams.insert(
                         path.clone(),
                         Stream {
-                            harness: Harness::name(changed.harness).into(),
+                            harness: changed.harness.into(),
                             kind: changed.kind,
                             file: Some(changed.file),
                             id: changed.id,
                             state: State::Unknown,
-                            pending: false,
+                            sent: None,
                             stale: true,
-                            rewritten: false,
+                            queued: false,
                             nul: Nul::default(),
                         },
                     );
                 }
                 Some(stream) => {
-                    let grew = changed.id.dev == stream.id.dev
-                        && changed.id.ino == stream.id.ino
-                        && changed.id.size >= stream.id.size
-                        && (changed.id.size > stream.id.size
-                            || changed.id.ctime == stream.id.ctime);
-                    stream.rewritten |= !grew && stream.kind == FileKind::Lines;
+                    let rewritten = !changed.id.grew_from(&stream.id);
+                    if rewritten
+                        && stream.kind == FileKind::Lines
+                        && !matches!(stream.state, State::Corrupt)
+                    {
+                        stream.state = State::Unknown;
+                    }
                     stream.stale = true;
                     stream.file = Some(changed.file);
                     stream.id = changed.id;
                 }
             }
+            self.enqueue(path);
+        }
+    }
+
+    /// Gives `path`'s stream a turn, unless it has one coming.
+    fn enqueue(&mut self, path: PathBuf) {
+        if let Some(stream) = self.streams.get_mut(&path)
+            && !stream.queued
+        {
+            stream.queued = true;
             self.turns.push_back(path);
+        }
+    }
+
+    /// Gives a turn to each stream that may have something to send once a
+    /// wait has passed.
+    fn wake(&mut self) {
+        let ready: Vec<PathBuf> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.stale || matches!(stream.state, State::Unknown))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in ready {
+            self.enqueue(path);
         }
     }
 
@@ -171,28 +187,20 @@ impl<'a> Ingestion<'a> {
     ) -> Result<(), UploadError> {
         let found = Rc::new(Offers::default());
         let _discovery = compio::runtime::spawn(Rc::clone(&found).discover(discover));
-        let _stop = compio::runtime::spawn(Rc::clone(&found).stop_on(stop));
-        loop {
-            if found.stopped.get() {
-                match timeout(self.stop_wait, self.upload.finish()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => warn!(%error, "the connection did not end cleanly"),
-                    Err(_) => warn!("the destination did not end the connection in time"),
-                }
-                return Ok(());
-            }
+        let mut stop = stop.fuse();
+        while !stop.is_terminated() {
             self.offer(found.take());
             if let Err(error) = self.pump() {
-                self.lost_unless_stopped(error, &found).await?;
+                self.lost_unless(error, &mut stop).await?;
                 continue;
             }
             if !self.in_flight.is_empty() {
-                let answer = match select(
-                    pin!(self.upload.answer()),
-                    pin!(found.stopped_for(self.stop_wait)),
-                )
-                .await
-                {
+                let grace = self.stop_wait;
+                let stopped = async {
+                    (&mut stop).await;
+                    compio::time::sleep(grace).await;
+                };
+                let answer = match select(pin!(self.upload.answer()), pin!(stopped)).await {
                     Either::Left((answer, _)) => answer,
                     Either::Right(((), _)) => {
                         warn!("no answer in time to stop; dropping the connection");
@@ -200,32 +208,40 @@ impl<'a> Ingestion<'a> {
                     }
                 };
                 match answer {
-                    Ok((ticket, answer)) => self.answered(ticket, answer),
-                    Err(error) => self.lost_unless_stopped(error, &found).await?,
+                    Ok(answer) => self.answered(answer),
+                    Err(error) => self.lost_unless(error, &mut stop).await?,
                 }
                 continue;
             }
             let listener = found.ready.listen();
-            if found.any() || found.stopped.get() {
+            if found.any() {
                 continue;
             }
-            match self.next_wake() {
-                Some(at) => {
-                    let _ = compio::time::timeout_at(at, listener).await;
-                    self.turns.extend(self.streams.keys().cloned());
+            let wake = self.next_wake();
+            let woken = async move {
+                if let Some(at) = wake {
+                    timeout_at(at, listener).await.is_err()
+                } else {
+                    listener.await;
+                    false
                 }
-                None => listener.await,
+            };
+            if let Either::Left((true, _)) = select(pin!(woken), &mut stop).await {
+                self.wake();
             }
         }
+        match timeout(self.stop_wait, self.upload.finish()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "the connection did not end cleanly"),
+            Err(_) => warn!("the destination did not end the connection in time"),
+        }
+        Ok(())
     }
 
     /// Sends what the streams have, then waits for the answers, until no
     /// stream has anything to send.
-    ///
-    /// # Errors
-    ///
-    /// Returns a final [`UploadError`], or one reconnecting met.
-    pub async fn settle(&mut self) -> Result<(), UploadError> {
+    #[cfg(test)]
+    async fn settle(&mut self) -> Result<(), UploadError> {
         loop {
             if let Err(error) = self.pump() {
                 self.lost(error).await?;
@@ -236,11 +252,11 @@ impl<'a> Ingestion<'a> {
                     Some(at) => compio::time::sleep_until(at).await,
                     None => return Ok(()),
                 }
-                self.turns.extend(self.streams.keys().cloned());
+                self.wake();
                 continue;
             }
             match self.upload.answer().await {
-                Ok((ticket, answer)) => self.answered(ticket, answer),
+                Ok(answer) => self.answered(answer),
                 Err(error) => self.lost(error).await?,
             }
         }
@@ -253,59 +269,52 @@ impl<'a> Ingestion<'a> {
             return Ok(());
         }
         self.busy_until = None;
-        let mut later = Vec::new();
         while self.in_flight.len() < self.limits.in_flight.get() {
             let Some(path) = self.turns.pop_front() else {
                 break;
             };
+            let Some(stream) = self.streams.get_mut(&path) else {
+                continue;
+            };
+            stream.queued = false;
             match self.turn(&path) {
-                Ok(Turn::Sent(ticket)) => self.in_flight.push_back((ticket, path)),
-                Ok(Turn::Idle) => {
+                Ok(true) => self.in_flight.push_back(path),
+                Ok(false) => {
                     if let Some(stream) = self.streams.get_mut(&path) {
                         stream.rest();
                     }
                 }
-                Ok(Turn::Later) => later.push(path),
                 Err(Failed::Read(error)) => warn!(stream = %path.display(), %error, "cannot read"),
                 Err(Failed::Upload(error)) => {
-                    self.turns.push_front(path);
+                    self.enqueue(path);
                     return Err(error);
                 }
             }
         }
-        self.turns.extend(later);
         Ok(())
     }
 
-    /// Sends the stream's next request, if it has one.
-    fn turn(&mut self, path: &PathBuf) -> Result<Turn, Failed> {
+    /// Sends the stream's next request, if it has one now, and returns
+    /// whether it did.
+    fn turn(&mut self, path: &PathBuf) -> Result<bool, Failed> {
         let Some(stream) = self.streams.get_mut(path) else {
-            return Ok(Turn::Idle);
+            return Ok(false);
         };
-        if stream.pending {
-            return Ok(Turn::Idle);
+        if stream.sent.is_some() {
+            return Ok(false);
         }
         let Some(file) = &stream.file else {
-            return Ok(Turn::Idle);
+            return Ok(false);
         };
-        let ticket = match &mut stream.state {
-            State::Corrupt => return Ok(Turn::Idle),
-            State::Unknown => self.upload.head(path)?,
-            State::Lines {
-                head,
-                reader,
-                sending,
-            } => {
-                if stream.rewritten {
-                    stream.rewritten = false;
-                    *head = resume_lines(file, self.limits.line, Some(*head))?;
-                    *reader = LineReader::new(self.limits.line, head.end);
-                }
-                if !stream.stale {
-                    return Ok(Turn::Idle);
-                }
-                if stream.nul.until.is_some_and(|until| Instant::now() < until) {
-                    return Ok(Turn::Later);
+        let sent = match &mut stream.state {
+            State::Corrupt => return Ok(false),
+            State::Unknown => {
+                self.upload.head(path)?;
+                Sent::Head
+            }
+            State::Lines { head, reader } => {
+                if !stream.stale || stream.nul.until.is_some_and(|until| Instant::now() < until) {
+                    return Ok(false);
                 }
                 let admit = stream.nul.tries >= Nul::TRIES;
                 let offset = reader.offset();
@@ -318,76 +327,60 @@ impl<'a> Ingestion<'a> {
                     Stop::Nul if batch.lines.is_empty() => {
                         stream.nul.tries += 1;
                         stream.nul.until = Some(Instant::now() + self.nul_wait);
-                        return Ok(Turn::Later);
+                        return Ok(false);
                     }
                     Stop::Full | Stop::Nul => {}
                 }
                 if batch.lines.is_empty() {
-                    return Ok(Turn::Idle);
+                    return Ok(false);
                 }
-                let mut after = *head;
-                for line in &batch.lines {
-                    after.push(line.len(), line.digest());
-                }
+                let after = head.extended(&batch.lines);
                 let append = Append::continuing(*head, stream.harness.clone(), batch.lines);
-                let ticket = self.upload.append(path, &append)?;
-                *sending = Some(after);
-                ticket
+                self.upload.append(path, &append)?;
+                Sent::Append(after)
             }
-            State::Written { head, sending } => {
+            State::Written { head } => {
                 if !stream.stale {
-                    return Ok(Turn::Idle);
+                    return Ok(false);
                 }
                 let line = read_whole(file, self.limits.line)?;
                 stream.stale = false;
                 let Some(line) = line else {
-                    return Ok(Turn::Idle);
+                    return Ok(false);
                 };
-                if FileId::from(&rustix::fs::fstat(file).map_err(io::Error::from)?) != stream.id {
-                    return Ok(Turn::Idle);
+                if FileId::of(file)? != stream.id {
+                    return Ok(false);
                 }
-                if head.is_some_and(|head| holds_only(head, &line)) {
-                    return Ok(Turn::Idle);
+                let line = slice::from_ref(&line);
+                if head.is_some_and(|head| Head::empty(head.generation).extended(line) == head) {
+                    return Ok(false);
                 }
-                let generation = head.map_or(0, |head| head.generation.saturating_add(1));
-                let mut after = Head::empty(generation);
-                after.push(line.len(), line.digest());
-                let append =
-                    Append::continuing(Head::empty(generation), stream.harness.clone(), vec![line]);
-                let ticket = self.upload.append(path, &append)?;
-                *sending = Some(after);
-                ticket
+                let start = head.map_or(Head::empty(0), Head::next_generation);
+                let after = start.extended(line);
+                let append = Append::continuing(start, stream.harness.clone(), line.to_vec());
+                self.upload.append(path, &append)?;
+                Sent::Append(after)
             }
         };
-        stream.pending = true;
-        Ok(Turn::Sent(ticket))
+        stream.sent = Some(sent);
+        Ok(true)
     }
 
     /// Takes the answer to the oldest request in flight.
-    fn answered(&mut self, ticket: Ticket, answer: Answer) {
-        let Some((sent, path)) = self.in_flight.pop_front() else {
+    fn answered(&mut self, answer: Answer) {
+        let Some(path) = self.in_flight.pop_front() else {
             return;
         };
-        debug_assert_eq!(sent, ticket, "answers come in order");
         let Some(stream) = self.streams.get_mut(&path) else {
             return;
         };
-        stream.pending = false;
+        let sent = stream.sent.take();
         let resolved = match (answer, &mut stream.state) {
             (Answer::Busy { retry_after }, state) => {
                 let until = Instant::now() + retry_after;
                 self.busy_until = Some(self.busy_until.map_or(until, |busy| busy.max(until)));
-                match state {
-                    State::Lines {
-                        head,
-                        reader,
-                        sending,
-                    } => {
-                        *reader = LineReader::new(self.limits.line, head.end);
-                        *sending = None;
-                    }
-                    State::Written { sending, .. } => *sending = None,
-                    State::Unknown | State::Corrupt => {}
+                if let State::Lines { head, reader } = state {
+                    *reader = LineReader::new(self.limits.line, head.end);
                 }
                 stream.stale = true;
                 Ok(())
@@ -400,29 +393,16 @@ impl<'a> Ingestion<'a> {
             (Answer::Head(head), _) => stream.resolve(head, self.limits.line),
             (
                 Answer::Appended(Appended::Committed(head) | Appended::Duplicate(head)),
-                State::Lines {
-                    head: known,
-                    sending,
-                    ..
-                }
-                | State::Written {
-                    head: Some(known),
-                    sending,
-                },
-            ) if *sending == Some(head) => {
+                State::Lines { head: known, .. },
+            ) if sent == Some(Sent::Append(head)) => {
                 *known = head;
-                *sending = None;
                 Ok(())
             }
             (
                 Answer::Appended(Appended::Committed(head) | Appended::Duplicate(head)),
-                State::Written {
-                    head: known @ None,
-                    sending,
-                },
-            ) if *sending == Some(head) => {
+                State::Written { head: known },
+            ) if sent == Some(Sent::Append(head)) => {
                 *known = Some(head);
-                *sending = None;
                 Ok(())
             }
             (Answer::Appended(appended), _) => {
@@ -435,7 +415,7 @@ impl<'a> Ingestion<'a> {
         if let Err(error) = resolved {
             warn!(stream = %path.display(), %error, "cannot read");
         }
-        self.turns.push_back(path);
+        self.enqueue(path);
     }
 
     /// Reconnects after `error`, unless it is final; what was in flight
@@ -446,15 +426,16 @@ impl<'a> Ingestion<'a> {
             return Err(error);
         }
         warn!(%error, "lost the server; reconnecting");
-        for (_, path) in self.in_flight.drain(..) {
+        let unknown: Vec<PathBuf> = self.in_flight.drain(..).collect();
+        for path in unknown {
             if let Some(stream) = self.streams.get_mut(&path) {
-                stream.pending = false;
+                stream.sent = None;
                 stream.stale = true;
                 if !matches!(stream.state, State::Corrupt) {
                     stream.state = State::Unknown;
                 }
-                self.turns.push_back(path);
             }
+            self.enqueue(path);
         }
         self.upload.reconnect().await?;
         self.adopt(self.upload.limits());
@@ -474,13 +455,13 @@ impl<'a> Ingestion<'a> {
         self.limits = limits;
     }
 
-    /// As [`Self::lost`], but gives up reconnecting once `found` stops.
-    async fn lost_unless_stopped(
+    /// As [`Self::lost`], but gives up reconnecting once `stop` resolves.
+    async fn lost_unless(
         &mut self,
         error: UploadError,
-        found: &Offers,
+        stop: &mut Fuse<Waiting<'static, ()>>,
     ) -> Result<(), UploadError> {
-        match select(pin!(self.lost(error)), pin!(found.stopped())).await {
+        match select(pin!(self.lost(error)), stop).await {
             Either::Left((reconnected, _)) => reconnected,
             Either::Right(((), _)) => Ok(()),
         }
@@ -507,24 +488,15 @@ impl Stream {
     /// against the file.
     fn resolve(&mut self, head: Option<Head>, limit: LineLimit) -> io::Result<()> {
         self.stale = true;
-        self.rewritten = false;
         self.state = match self.kind {
             FileKind::Lines => {
                 let file = self
                     .file
                     .as_ref()
                     .ok_or_else(|| io::Error::other("the stream's file is closed"))?;
-                let head = resume_lines(file, limit, head)?;
-                State::Lines {
-                    head,
-                    reader: LineReader::new(limit, head.end),
-                    sending: None,
-                }
+                State::lines(file, limit, head)?
             }
-            FileKind::WriteOnce => State::Written {
-                head,
-                sending: None,
-            },
+            FileKind::WriteOnce => State::Written { head },
         };
         Ok(())
     }
@@ -533,9 +505,48 @@ impl Stream {
     /// the next offer opens it again.
     fn rest(&mut self) {
         let settled = !self.stale && !matches!(self.state, State::Unknown);
-        if !self.pending && (settled || matches!(self.state, State::Corrupt)) {
+        if self.sent.is_none() && (settled || matches!(self.state, State::Corrupt)) {
             self.file = None;
         }
+    }
+}
+
+impl State {
+    /// Returns where a stream read line by line resumes: at `head` if `file`
+    /// still holds what it covers, its chain recomputed from the file's
+    /// start, else at the start of the next generation.
+    fn lines(file: &File, limit: LineLimit, head: Option<Head>) -> io::Result<Self> {
+        let head = match head {
+            Some(head) if Self::holds(file, limit, head)? => head,
+            Some(head) => head.next_generation(),
+            None => Head::empty(0),
+        };
+        Ok(Self::Lines {
+            head,
+            reader: LineReader::new(limit, head.end),
+        })
+    }
+
+    /// Returns whether `file` starts with the lines `head` covers.
+    fn holds(file: &File, limit: LineLimit, head: Head) -> io::Result<bool> {
+        if file.metadata()?.len() < head.end {
+            return Ok(false);
+        }
+        let mut reader = LineReader::new(limit, 0);
+        let mut chain = Head::empty(head.generation);
+        while chain.end < head.end {
+            let batch = reader.next_batch(file, true)?;
+            if batch.lines.is_empty() {
+                break;
+            }
+            for line in &batch.lines {
+                chain.push(line.len(), line.digest());
+                if chain.end >= head.end {
+                    break;
+                }
+            }
+        }
+        Ok(chain == head)
     }
 }
 
@@ -545,7 +556,6 @@ impl Stream {
 #[derive(Default)]
 struct Offers {
     changed: RefCell<HashMap<PathBuf, Changed>>,
-    stopped: Cell<bool>,
     ready: Event,
 }
 
@@ -571,28 +581,6 @@ impl Offers {
                 }
             }
         }
-    }
-
-    async fn stop_on(self: Rc<Self>, stop: Waiting<'static, ()>) {
-        stop.await;
-        self.stopped.set(true);
-        self.ready.notify(usize::MAX);
-    }
-
-    async fn stopped(&self) {
-        loop {
-            let listener = self.ready.listen();
-            if self.stopped.get() {
-                return;
-            }
-            listener.await;
-        }
-    }
-
-    /// Returns `grace` after a stop.
-    async fn stopped_for(&self, grace: Duration) {
-        self.stopped().await;
-        compio::time::sleep(grace).await;
     }
 
     fn take(&self) -> Vec<Changed> {
@@ -626,52 +614,17 @@ impl From<UploadError> for Failed {
     }
 }
 
-/// Returns where a stream read line by line resumes: at `head` if `file`
-/// still holds what it covers, its chain recomputed from the file's start,
-/// else at the start of the next generation.
-fn resume_lines(file: &File, limit: LineLimit, head: Option<Head>) -> io::Result<Head> {
-    let Some(head) = head else {
-        return Ok(Head::empty(0));
-    };
-    let next = Head::empty(head.generation.saturating_add(1));
-    if file.metadata()?.len() < head.end {
-        return Ok(next);
-    }
-    let mut reader = LineReader::new(limit, 0);
-    let mut chain = Head::empty(head.generation);
-    'read: while chain.end < head.end {
-        let batch = reader.next_batch(file, true)?;
-        if batch.lines.is_empty() {
-            break;
-        }
-        for line in &batch.lines {
-            chain.push(line.len(), line.digest());
-            if chain.end >= head.end {
-                break 'read;
-            }
-        }
-    }
-    Ok(if chain == head { head } else { next })
-}
-
-/// Returns whether the generation `head` holds just `line`, as a write-once
-/// file's does.
-fn holds_only(head: Head, line: &Line) -> bool {
-    let mut only = Head::empty(head.generation);
-    only.push(line.len(), line.digest());
-    only == head
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::fs;
     use std::path::Path;
 
     use taipe_core::log::{Kept, LogRead, Lsn, ReadLimit};
 
     use super::*;
-    use crate::{Fault, Limits, MemoryUpload};
+    use crate::Harness;
+    use crate::memory::{Fault, MemoryUpload};
+    use crate::testing::{append, claude_root};
 
     fn limits() -> Limits {
         Limits::new(1 << 20, 4).unwrap()
@@ -680,7 +633,7 @@ mod tests {
     /// A file under a root, offered as discovery would offer it.
     fn changed(dir: &Path, relative: &str, kind: FileKind) -> Changed {
         let file = File::open(dir.join(relative)).unwrap();
-        let id = FileId::from(&rustix::fs::fstat(&file).unwrap());
+        let id = FileId::of(&file).unwrap();
         Changed {
             stream: Path::new("claude").join(relative),
             harness: Harness::ClaudeCode,
@@ -688,6 +641,18 @@ mod tests {
             file,
             id,
         }
+    }
+
+    /// The transcript at `relative`, offered.
+    fn lines(dir: &Path, relative: &str) -> Vec<Changed> {
+        vec![changed(dir, relative, FileKind::Lines)]
+    }
+
+    /// Returns the texts of the lines stored, sorted.
+    fn texts(upload: &MemoryUpload) -> Vec<String> {
+        let mut texts: Vec<String> = stored(upload).into_iter().map(|(.., text)| text).collect();
+        texts.sort();
+        texts
     }
 
     /// Returns the lines stored, as (generation, seq, text).
@@ -718,21 +683,12 @@ mod tests {
         ingestion.settle().await.unwrap();
     }
 
-    fn append_to(path: &Path, text: &str) {
-        let mut file = OpenOptions::new().append(true).open(path).unwrap();
-        file.write_all(text.as_bytes()).unwrap();
-    }
-
     #[compio::test]
     async fn complete_lines_are_stored_and_a_partial_one_waits() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\nb\nc").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
     }
 
@@ -742,17 +698,9 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         fs::write(&path, "a\nb\n").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
-        append_to(&path, "c\n");
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
+        append(&path, "c\n");
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         assert_eq!(
             stored(&upload),
             [line(0, 0, "a\n"), line(0, 1, "b\n"), line(0, 2, "c\n")]
@@ -765,23 +713,11 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         fs::write(&path, "a\nb\n").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         fs::write(&path, "x\ny\n").unwrap();
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         fs::write(&path, "z\n").unwrap();
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         assert_eq!(
             stored(&upload),
             [
@@ -801,11 +737,11 @@ mod tests {
         fs::write(&path, "a\nb\n").unwrap();
         let mut upload = MemoryUpload::new(limits());
         let mut ingestion = Ingestion::new(&mut upload);
-        ingestion.offer(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         std::thread::sleep(Duration::from_millis(10));
         fs::write(&path, "x\nb\n").unwrap();
-        ingestion.offer(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         assert_eq!(
             stored(&upload),
@@ -850,9 +786,7 @@ mod tests {
             changed(dir.path(), "b.jsonl", FileKind::Lines),
         ];
         ingest(&mut upload, changes).await;
-        let mut texts: Vec<String> = stored(&upload).into_iter().map(|(.., text)| text).collect();
-        texts.sort();
-        assert_eq!(texts, ["a\n", "b\n"]);
+        assert_eq!(texts(&upload), ["a\n", "b\n"]);
     }
 
     #[compio::test]
@@ -862,11 +796,7 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Pass);
         upload.fault(Fault::Drop);
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
     }
 
@@ -882,9 +812,7 @@ mod tests {
             changed(dir.path(), "b.jsonl", FileKind::Lines),
         ];
         ingest(&mut upload, changes).await;
-        let mut texts: Vec<String> = stored(&upload).into_iter().map(|(.., text)| text).collect();
-        texts.sort();
-        assert_eq!(texts, ["a\n", "b\n"]);
+        assert_eq!(texts(&upload), ["a\n", "b\n"]);
     }
 
     #[compio::test]
@@ -892,11 +820,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\nb\0\nc\n").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        ingest(
-            &mut upload,
-            vec![changed(dir.path(), "s.jsonl", FileKind::Lines)],
-        )
-        .await;
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
         assert_eq!(
             stored(&upload),
             [line(0, 0, "a\n"), line(0, 1, "b\0\n"), line(0, 2, "c\n")]
@@ -909,17 +833,15 @@ mod tests {
         fs::write(dir.path().join("a.jsonl"), "a\n").unwrap();
         fs::write(dir.path().join("b.jsonl"), "b\n").unwrap();
         let mut changes = crate::Changes::default();
-        changes.push(vec![changed(dir.path(), "a.jsonl", FileKind::Lines)]);
-        changes.push(vec![changed(dir.path(), "b.jsonl", FileKind::Lines)]);
+        changes.push(lines(dir.path(), "a.jsonl"));
+        changes.push(lines(dir.path(), "b.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         let mut ingestion = Ingestion::new(&mut upload);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(300)))
             .await
             .unwrap();
-        let mut texts: Vec<String> = stored(&upload).into_iter().map(|(.., text)| text).collect();
-        texts.sort();
-        assert_eq!(texts, ["a\n", "b\n"]);
+        assert_eq!(texts(&upload), ["a\n", "b\n"]);
         assert!(
             upload.head(Path::new("claude/a.jsonl")).is_err(),
             "a stop ends the connection"
@@ -931,7 +853,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
         let mut changes = crate::Changes::default();
-        changes.push(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Vanish);
         let mut ingestion = Ingestion::new(&mut upload);
@@ -948,7 +870,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
         let mut changes = crate::Changes::default();
-        changes.push(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Hang);
         let mut ingestion = Ingestion::new(&mut upload);
@@ -973,12 +895,12 @@ mod tests {
         }
         upload.reconnect_with(Limits::new(256 + 8, 4).unwrap());
         let mut ingestion = Ingestion::new(&mut upload);
-        ingestion.offer(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
-        ingestion.offer(vec![changed(dir.path(), "t.jsonl", FileKind::Lines)]);
+        ingestion.offer(lines(dir.path(), "t.jsonl"));
         ingestion.settle().await.unwrap();
-        append_to(&path, &format!("{}\n", "x".repeat(64)));
-        ingestion.offer(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        append(&path, &format!("{}\n", "x".repeat(64)));
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         drop(ingestion);
         let kept: Vec<_> = upload
@@ -1014,8 +936,8 @@ mod tests {
                 .values()
                 .all(|stream| stream.file.is_none())
         );
-        append_to(&dir.path().join("s.jsonl"), "\n");
-        ingestion.offer(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        append(&dir.path().join("s.jsonl"), "\n");
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(
@@ -1034,18 +956,11 @@ mod tests {
         let path = dir.path().join("p/s.jsonl");
         fs::create_dir(dir.path().join("p")).unwrap();
         fs::write(&path, "a\n").unwrap();
-        let roots = crate::Roots::open(
-            &[crate::RootConfig {
-                name: crate::RootName::try_from("claude".to_owned()).unwrap(),
-                path: dir.path().to_owned(),
-                harness: Harness::ClaudeCode,
-            }],
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let roots =
+            crate::Roots::open(&[claude_root(dir.path())], Duration::from_secs(3600)).unwrap();
         let writer = compio::runtime::spawn(async move {
             compio::time::sleep(Duration::from_millis(200)).await;
-            append_to(&path, "b\n");
+            append(&path, "b\n");
         });
         let mut upload = MemoryUpload::new(limits());
         let mut ingestion = Ingestion::new(&mut upload);

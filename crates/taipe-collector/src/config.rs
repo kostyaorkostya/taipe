@@ -80,7 +80,10 @@ impl fmt::Display for RootName {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("root name {0:?} must be 1 to 64 bytes, not `.` or `..`, without `/` or NUL")]
+    #[error(
+        "root name {0:?} must be 1 to {max} bytes, not `.` or `..`, without `/` or NUL",
+        max = RootName::MAX
+    )]
     RootName(String),
     #[error("no root to collect")]
     NoRoots,

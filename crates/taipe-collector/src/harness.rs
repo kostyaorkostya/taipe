@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
+use taipe_core::log;
 
 /// The agent program that writes a root's files, which decides how each of
 /// them is read.
@@ -21,6 +22,12 @@ pub enum FileKind {
     Lines,
     /// Written whole, and read so: one entry per version of the file.
     WriteOnce,
+}
+
+impl From<Harness> for log::Harness {
+    fn from(harness: Harness) -> Self {
+        Self::from(harness.name())
+    }
 }
 
 impl Harness {

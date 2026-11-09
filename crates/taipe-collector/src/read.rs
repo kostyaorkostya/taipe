@@ -6,9 +6,6 @@ use bytes::Bytes;
 use taipe_core::log::{Digest, Line};
 use taipe_wire::ingest::LINE_COST;
 
-/// Bytes read from a file at once.
-const CHUNK: usize = 64 << 10;
-
 /// The longest line an append carries whole, and how a longer one is cut,
 /// from the line ceiling the server announces.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,10 +95,11 @@ impl LineReader {
         let mut lines = Vec::new();
         let mut cost = 0;
         let mut end = self.offset;
+        let mut ahead = ReadAhead::new(file);
         let stop = loop {
             let next = match self.carried.take() {
                 Some((line, len)) => Some((Some(line), len)),
-                None => read_line(file, end, self.limit, nul)?,
+                None => self.read_line(&mut ahead, end, nul)?,
             };
             let Some((line, len)) = next else {
                 break Stop::End;
@@ -121,6 +119,35 @@ impl LineReader {
         self.offset = end;
         Ok(Batch { lines, end, stop })
     }
+
+    /// Reads the line starting at `at`, with its length, newline included:
+    /// `None` if no complete line starts there, and a line of `None` if it
+    /// holds a NUL byte that `nul` does not admit.
+    fn read_line(
+        &self,
+        ahead: &mut ReadAhead<'_>,
+        mut at: u64,
+        nul: bool,
+    ) -> io::Result<Option<(Option<Line>, u64)>> {
+        let mut line = Accumulator::new(self.limit);
+        loop {
+            let chunk = ahead.at(at)?;
+            if chunk.is_empty() {
+                return Ok(None);
+            }
+            let (taken, complete) = match chunk.iter().position(|&byte| byte == b'\n') {
+                Some(newline) => (&chunk[..=newline], true),
+                None => (chunk, false),
+            };
+            line.push(taken);
+            at += taken.len() as u64;
+            if complete {
+                let len = line.len;
+                let line = (nul || !line.nul).then(|| line.finish());
+                return Ok(Some((line, len)));
+            }
+        }
+    }
 }
 
 /// Reads all of `file` as one line, as a write-once file is sent, or `None`
@@ -131,47 +158,55 @@ impl LineReader {
 /// Returns the error of reading `file`.
 pub fn read_whole(file: &File, limit: LineLimit) -> io::Result<Option<Line>> {
     let mut line = Accumulator::new(limit);
-    let mut chunk = vec![0; CHUNK];
-    let mut at = 0;
+    let mut ahead = ReadAhead::new(file);
     loop {
-        let read = file.read_at(&mut chunk, at)?;
-        if read == 0 {
+        let chunk = ahead.at(line.len)?;
+        if chunk.is_empty() {
             break;
         }
-        line.push(&chunk[..read]);
-        at += read as u64;
+        line.push(chunk);
     }
     Ok((line.len > 0).then(|| line.finish()))
 }
 
-/// Reads the line starting at `at`, with its length, newline included:
-/// `None` if no complete line starts there, and a line of `None` if it
-/// holds a NUL byte that `nul` does not admit.
-fn read_line(
-    file: &File,
-    mut at: u64,
-    limit: LineLimit,
-    nul: bool,
-) -> io::Result<Option<(Option<Line>, u64)>> {
-    let mut line = Accumulator::new(limit);
-    let mut chunk = vec![0; CHUNK];
-    loop {
-        let read = file.read_at(&mut chunk, at)?;
-        if read == 0 {
-            return Ok(None);
+/// What was last read of a file, so that the lines in one chunk cost one
+/// read between them.
+struct ReadAhead<'a> {
+    file: &'a File,
+    buffer: Vec<u8>,
+    /// The file offset of the buffer's first byte.
+    start: u64,
+    filled: usize,
+}
+
+impl<'a> ReadAhead<'a> {
+    /// Bytes read from a file at once.
+    const CHUNK: usize = 64 << 10;
+
+    fn new(file: &'a File) -> Self {
+        Self {
+            file,
+            buffer: vec![0; Self::CHUNK],
+            start: 0,
+            filled: 0,
         }
-        let chunk = &chunk[..read];
-        let (taken, complete) = match chunk.iter().position(|&byte| byte == b'\n') {
-            Some(newline) => (&chunk[..=newline], true),
-            None => (chunk, false),
+    }
+
+    /// Returns bytes of the file from `at` on, reading them unless they were
+    /// read already: none at its end.
+    fn at(&mut self, at: u64) -> io::Result<&[u8]> {
+        let read_ahead = at
+            .checked_sub(self.start)
+            .and_then(|skip| usize::try_from(skip).ok())
+            .filter(|&skip| skip < self.filled);
+        let skip = if let Some(skip) = read_ahead {
+            skip
+        } else {
+            self.filled = self.file.read_at(&mut self.buffer, at)?;
+            self.start = at;
+            0
         };
-        line.push(taken);
-        at += taken.len() as u64;
-        if complete {
-            let len = line.len;
-            let line = (nul || !line.nul).then(|| line.finish());
-            return Ok(Some((line, len)));
-        }
+        Ok(&self.buffer[skip..self.filled])
     }
 }
 

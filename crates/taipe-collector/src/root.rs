@@ -33,7 +33,6 @@ pub struct Found {
     /// The file's path under its root.
     pub relative: PathBuf,
     pub kind: FileKind,
-    pub id: FileId,
 }
 
 /// What tells one state of a file from another without reading it.
@@ -54,6 +53,27 @@ impl From<&Stat> for FileId {
             size: u64::try_from(stat.st_size).unwrap_or(0),
             ctime: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
         }
+    }
+}
+
+impl FileId {
+    /// Returns the state of the open file `fd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `fstat`.
+    pub fn of(fd: impl AsFd) -> io::Result<Self> {
+        Ok(Self::from(&fstat(fd)?))
+    }
+
+    /// Returns whether this is the file `earlier` was, grown or unchanged,
+    /// rather than another file or one rewritten in place.
+    #[must_use]
+    pub fn grew_from(&self, earlier: &Self) -> bool {
+        self.dev == earlier.dev
+            && self.ino == earlier.ino
+            && self.size >= earlier.size
+            && (self.size > earlier.size || self.ctime == earlier.ctime)
     }
 }
 
@@ -137,20 +157,11 @@ impl Root {
         (path.as_os_str().len() <= MAX_PATH).then_some(path)
     }
 
-    /// Finds every file under the root that the harness collects, skipping
-    /// symlinks and what is neither a directory nor a regular file.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of reading the root itself; a directory under it
-    /// that cannot be read is reported in [`Walk::failed`].
-    pub fn walk(&self) -> io::Result<Walk> {
-        self.walk_under(Path::new(""), &mut |_| {})
-    }
-
-    /// Finds, as [`Root::walk`] does, every file the harness collects under
-    /// the directory at `relative`, the root itself if empty, calling
-    /// `visit` with each directory's path before reading it.
+    /// Finds every file the harness collects under the directory at
+    /// `relative`, the root itself if empty, skipping symlinks and what is
+    /// neither a directory nor a regular file, and calling `visit` with each
+    /// directory's path before reading it. A directory under it that cannot
+    /// be read is reported in [`Walk::failed`].
     ///
     /// # Errors
     ///
@@ -196,16 +207,10 @@ impl Root {
                     }
                 }
                 FileType::RegularFile => {
-                    let Some(kind) = self.harness.kind(&path) else {
-                        continue;
-                    };
-                    if let Ok(stat) = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
-                        && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                    {
+                    if let Some(kind) = self.harness.kind(&path) {
                         walk.found.push(Found {
                             relative: path,
                             kind,
-                            id: FileId::from(&stat),
                         });
                     }
                 }
@@ -283,24 +288,13 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::symlink;
 
     use super::*;
+    use crate::testing::{claude_root, write};
 
     fn root(dir: &Path) -> Root {
-        Root::open(&RootConfig {
-            name: RootName::try_from("claude".to_owned()).unwrap(),
-            path: dir.to_owned(),
-            harness: Harness::ClaudeCode,
-        })
-        .unwrap()
-    }
-
-    fn write(dir: &Path, relative: &str, text: &str) {
-        let path = dir.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
+        Root::open(&claude_root(dir)).unwrap()
     }
 
     #[test]
@@ -321,7 +315,7 @@ mod tests {
         symlink(outside.path().join("p"), dir.join("q")).unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("p/fifo.jsonl"), Mode::RUSR).unwrap();
 
-        let walk = root(dir).walk().unwrap();
+        let walk = root(dir).walk_under(Path::new(""), &mut |_| {}).unwrap();
         let mut found: Vec<(PathBuf, FileKind)> = walk
             .found
             .into_iter()

@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::fs::File;
 use std::future::Future;
@@ -36,9 +37,11 @@ pub struct Changed {
 
 /// A [`Discover`] that hands out changes given to it, in batches, and then
 /// waits for ever.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Changes(VecDeque<Vec<Changed>>);
 
+#[cfg(test)]
 impl Changes {
     /// Queues `changed` as one batch.
     pub fn push(&mut self, changed: Vec<Changed>) {
@@ -46,6 +49,7 @@ impl Changes {
     }
 }
 
+#[cfg(test)]
 impl Discover for Changes {
     fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
         match self.0.pop_front() {

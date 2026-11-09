@@ -7,20 +7,28 @@ pub mod conformance;
 mod discover;
 mod harness;
 mod ingest;
+#[cfg(test)]
+mod memory;
 mod read;
 mod root;
 mod roots;
 mod server;
 mod service;
+#[cfg(test)]
+mod testing;
 mod upload;
 
 pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
-pub use discover::{Changed, Changes, Discover, Waiting};
+#[cfg(test)]
+use discover::Changes;
+pub use discover::{Changed, Discover, Waiting};
 pub use harness::{FileKind, Harness};
 pub use ingest::Ingestion;
-pub use read::{Batch, LineLimit, LineReader, Stop, read_whole};
-pub use root::{FileId, Found, Root, Walk};
+pub use read::LineLimit;
+use read::{LineReader, Stop, read_whole};
+pub use root::FileId;
+use root::Root;
 pub use roots::Roots;
 pub use server::Server;
 pub use service::{Exit, RunError, run};
-pub use upload::{Answer, Fault, Limits, MemoryUpload, Ticket, Upload, UploadError};
+pub use upload::{Answer, Limits, Upload, UploadError};

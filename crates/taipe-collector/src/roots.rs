@@ -46,6 +46,8 @@ impl Roots {
     pub const SETTLE: Duration = Duration::from_secs(2);
     /// How often a root without watches is rescanned.
     pub const POLL: Duration = Duration::from_secs(2);
+    /// Bytes of inotify events read at once.
+    const EVENT_BUFFER: usize = 64 << 10;
 
     /// What a directory's watch reports: what changes a file or adds one,
     /// and what removes one; never through a symlink.
@@ -73,13 +75,11 @@ impl Roots {
             .collect::<io::Result<Vec<_>>>()?;
         let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
         Ok(Self {
-            to_walk: (0..roots.len())
-                .map(|root| (root, PathBuf::new()))
-                .collect(),
+            to_walk: Self::every_root(roots.len()),
             polling: vec![false; roots.len()],
             opened: roots,
             inotify: PollFd::new(inotify)?,
-            buffer: vec![MaybeUninit::uninit(); 64 << 10],
+            buffer: vec![MaybeUninit::uninit(); Self::EVENT_BUFFER],
             watches: HashMap::new(),
             rescan,
             next_rescan: Instant::now() + rescan,
@@ -102,9 +102,7 @@ impl Roots {
             let flags = event.events();
             if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
                 warn!("inotify's queue overflowed; rescanning every root");
-                self.to_walk = (0..self.opened.len())
-                    .map(|root| (root, PathBuf::new()))
-                    .collect();
+                self.to_walk = Self::every_root(self.opened.len());
                 continue;
             }
             if flags.contains(ReadFlags::IGNORED) {
@@ -225,14 +223,15 @@ impl Roots {
     /// Returns when something is due without an event: a rescan, or a
     /// write-once file having held still.
     fn next_wake(&self) -> Instant {
-        let settled = self
-            .settling
+        self.settling
             .values()
-            .map(|(_, since)| *since + self.settle);
-        settled
-            .chain([self.next_rescan])
-            .min()
-            .unwrap_or(self.next_rescan)
+            .map(|(_, since)| *since + self.settle)
+            .fold(self.next_rescan, Instant::min)
+    }
+
+    /// Returns the walks of each of `count` roots whole.
+    fn every_root(count: usize) -> Vec<(usize, PathBuf)> {
+        (0..count).map(|root| (root, PathBuf::new())).collect()
     }
 }
 
@@ -243,9 +242,7 @@ impl Discover for Roots {
                 self.read_events()?;
                 let now = Instant::now();
                 if now >= self.next_rescan {
-                    self.to_walk = (0..self.opened.len())
-                        .map(|root| (root, PathBuf::new()))
-                        .collect();
+                    self.to_walk = Self::every_root(self.opened.len());
                     let every = if self.polling.iter().any(|&polling| polling) {
                         self.rescan.min(Self::POLL)
                     } else {
@@ -298,26 +295,17 @@ impl Watches<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::{Harness, RootName};
+    use crate::testing::{append, claude_root, write};
 
     const HOUR: Duration = Duration::from_secs(3600);
     const WITHIN: Duration = Duration::from_secs(2);
 
     fn roots(dir: &Path, rescan: Duration) -> Roots {
-        let mut roots = Roots::open(
-            &[RootConfig {
-                name: RootName::try_from("claude".to_owned()).unwrap(),
-                path: dir.to_owned(),
-                harness: Harness::ClaudeCode,
-            }],
-            rescan,
-        )
-        .unwrap();
+        let mut roots = Roots::open(&[claude_root(dir)], rescan).unwrap();
         roots.settle = Duration::from_millis(50);
         roots
     }
@@ -335,20 +323,6 @@ mod tests {
             .collect();
         offered.sort_by(|a, b| a.0.cmp(&b.0));
         offered
-    }
-
-    fn write(dir: &Path, relative: &str, text: &str) {
-        let path = dir.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn append(dir: &Path, relative: &str, text: &str) {
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(dir.join(relative))
-            .unwrap();
-        file.write_all(text.as_bytes()).unwrap();
     }
 
     #[compio::test]
@@ -384,7 +358,7 @@ mod tests {
         write(dir, "p/s.jsonl", "a\n");
         let mut roots = roots(dir, HOUR);
         assert_eq!(next(&mut roots, WITHIN).await.len(), 1);
-        append(dir, "p/s.jsonl", "b\n");
+        append(&dir.join("p/s.jsonl"), "b\n");
         assert_eq!(
             next(&mut roots, WITHIN).await,
             [("claude/p/s.jsonl".to_owned(), FileKind::Lines)]
@@ -415,7 +389,7 @@ mod tests {
                 ),
             ]
         );
-        append(dir, "q/s/subagents/agent-a.jsonl", "b\n");
+        append(&dir.join("q/s/subagents/agent-a.jsonl"), "b\n");
         assert_eq!(
             next(&mut roots, WITHIN).await,
             [(
@@ -434,7 +408,7 @@ mod tests {
         roots.polling[0] = true;
         assert_eq!(next(&mut roots, WITHIN).await.len(), 1);
         assert!(roots.watches.is_empty());
-        append(dir, "p/s.jsonl", "b\n");
+        append(&dir.join("p/s.jsonl"), "b\n");
         assert_eq!(
             next(&mut roots, WITHIN).await,
             [("claude/p/s.jsonl".to_owned(), FileKind::Lines)]

@@ -20,8 +20,6 @@ use tracing::{info, warn};
 
 use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
 
-const ROLE: &str = "collector";
-
 /// How the collector ended, as its exit status. Those that starting it
 /// again would only repeat have statuses of their own, for systemd's
 /// `RestartPreventExitStatus=`.
@@ -97,14 +95,14 @@ pub fn run(path: &Path) -> ExitCode {
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
-            report_failure(ROLE, "cannot take signals", &error);
+            report_failure(Service::ROLE, "cannot take signals", &error);
             return Exit::Failed.into();
         }
     };
     match Service::start(path).and_then(|service| service.run(signals)) {
         Ok(()) => Exit::Stopped.into(),
         Err(error) => {
-            report_failure(ROLE, "the collector failed", &error);
+            report_failure(Service::ROLE, "the collector failed", &error);
             error.exit().into()
         }
     }
@@ -118,6 +116,9 @@ struct Service {
 }
 
 impl Service {
+    /// The name the collector reports by.
+    const ROLE: &str = "collector";
+
     fn start(path: &Path) -> Result<Self, RunError> {
         let text = fs::read_to_string(path).map_err(|source| RunError::ReadConfig {
             path: path.to_owned(),
@@ -125,7 +126,7 @@ impl Service {
         })?;
         let config: CollectorConfig = toml::from_str(&text)?;
         config.validate()?;
-        config.log.init(ROLE)?;
+        config.log.init(Self::ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let credential = Credential::load(&config.credential_path(path, credentials.as_deref()))?;
         let addresses: Vec<_> = config

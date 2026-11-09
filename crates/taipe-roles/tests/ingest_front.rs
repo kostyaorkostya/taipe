@@ -326,7 +326,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let mut sent = Vec::new();
     for n in 0..CONFIG.max_in_flight.get() {
         let append = after(head, &format!("line {n}\n"));
-        head.push(append.lines[0].len(), append.lines[0].digest());
+        head = head.extended(&append.lines);
         sent.push((collector.client.append(path, &append).unwrap(), head));
     }
     collector.flush().await;

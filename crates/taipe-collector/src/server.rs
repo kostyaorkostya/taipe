@@ -8,11 +8,13 @@ use compio::net::TcpStream;
 use compio::time::timeout;
 use taipe_client::Credential;
 use taipe_core::log::Append;
-use taipe_wire::ingest::{AppendFailure, Event, Failure, IngestClient, Reason, SERVICE, SendError};
-use taipe_wire::noise::{ClientHandshake, Transport};
+use taipe_wire::ingest::{
+    self, AppendFailure, Event, Failure, IngestClient, Reason, SERVICE, SendError,
+};
+use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
 use tracing::{info, warn};
 
-use crate::{Answer, Limits, Ticket, Upload, UploadError, Waiting};
+use crate::{Answer, Limits, Upload, UploadError, Waiting};
 
 /// An [`Upload`] to the ingest server, over Noise as the collector's
 /// identity, on the collector's own runtime.
@@ -137,8 +139,7 @@ impl Dialer {
             &self.credential.private_key,
             &self.credential.server_key,
             jiff::Timestamp::now(),
-        )
-        .map_err(ended)?;
+        )?;
         let shaken = async {
             let BufResult(written, _) = stream.write_all(hello).await;
             written?;
@@ -151,7 +152,7 @@ impl Dialer {
                     ));
                 }
                 handshake.push(&chunk);
-                if let Some(transport) = handshake.finish().map_err(ended)? {
+                if let Some(transport) = handshake.finish()? {
                     return Ok(transport);
                 }
             }
@@ -181,7 +182,7 @@ impl Dialer {
                     })?;
                     return Ok((live, limits));
                 }
-                Ok(Ok(Event::End(reason))) => return Err(ended_by(reason)),
+                Ok(Ok(Event::End(reason))) => return Err(reason.into()),
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => return Err(error),
             }
@@ -206,9 +207,7 @@ impl Live {
             return Ok(());
         }
         let mut sealed = Vec::new();
-        self.transport
-            .seal(&self.plain, &mut sealed)
-            .map_err(ended)?;
+        self.transport.seal(&self.plain, &mut sealed)?;
         let BufResult(written, _) = self.stream.write_all(sealed).await;
         written?;
         Ok(())
@@ -220,17 +219,17 @@ impl Live {
         self.flush().await?;
         loop {
             self.plain.clear();
-            self.transport.open(&mut self.plain).map_err(ended)?;
+            self.transport.open(&mut self.plain)?;
             self.client.push(&self.plain);
-            if let Some(event) = self.client.next_event().map_err(ended)? {
+            if let Some(event) = self.client.next_event()? {
                 return Ok(event);
             }
             let inbound = self.transport.inbound(Server::READ_CHUNK);
             let BufResult(read, inbound) = self.stream.append(inbound).await;
             self.transport.received(inbound);
             if read? == 0 {
-                self.transport.end().map_err(ended)?;
-                self.client.eof().map_err(ended)?;
+                self.transport.end()?;
+                self.client.eof()?;
                 return Err(UploadError::Ended(
                     "the server closed the connection".into(),
                 ));
@@ -244,21 +243,17 @@ impl Upload for Server {
         self.limits
     }
 
-    fn head(&mut self, stream: &Path) -> Result<Ticket, UploadError> {
-        let id = self.live()?.client.head(stream).map_err(not_sent)?;
-        Ok(Ticket(id))
+    fn head(&mut self, stream: &Path) -> Result<(), UploadError> {
+        self.live()?.client.head(stream)?;
+        Ok(())
     }
 
-    fn append(&mut self, stream: &Path, append: &Append) -> Result<Ticket, UploadError> {
-        let id = self
-            .live()?
-            .client
-            .append(stream, append)
-            .map_err(not_sent)?;
-        Ok(Ticket(id))
+    fn append(&mut self, stream: &Path, append: &Append) -> Result<(), UploadError> {
+        self.live()?.client.append(stream, append)?;
+        Ok(())
     }
 
-    fn answer(&mut self) -> Waiting<'_, Result<(Ticket, Answer), UploadError>> {
+    fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
         Box::pin(async move {
             let live = self.live()?;
             loop {
@@ -267,18 +262,16 @@ impl Upload for Server {
                     .map_err(|_| UploadError::Ended("no answer in time".into()))??;
                 return match event {
                     Event::Hello(_) => continue,
-                    Event::Head { id, answer } => match answer {
-                        Ok(head) => Ok((Ticket(id), Answer::Head(head))),
-                        Err(failure) => failed(failure).map(|answer| (Ticket(id), answer)),
+                    Event::Head { answer, .. } => match answer {
+                        Ok(head) => Ok(Answer::Head(head)),
+                        Err(failure) => failure.try_into(),
                     },
-                    Event::Append { id, answer } => match answer {
-                        Ok(appended) => Ok((Ticket(id), Answer::Appended(appended))),
-                        Err(AppendFailure::Corrupt(_)) => Ok((Ticket(id), Answer::Corrupt)),
-                        Err(AppendFailure::Failure(failure)) => {
-                            failed(failure).map(|answer| (Ticket(id), answer))
-                        }
+                    Event::Append { answer, .. } => match answer {
+                        Ok(appended) => Ok(Answer::Appended(appended)),
+                        Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
+                        Err(AppendFailure::Failure(failure)) => failure.try_into(),
                     },
-                    Event::End(reason) => Err(ended_by(reason)),
+                    Event::End(reason) => Err(reason.into()),
                 };
             }
         })
@@ -307,7 +300,7 @@ impl Upload for Server {
                 if let Event::End(reason) = event {
                     return match reason {
                         Reason::Done => Ok(()),
-                        other => Err(ended_by(other)),
+                        other => Err(other.into()),
                     };
                 }
             }
@@ -315,43 +308,61 @@ impl Upload for Server {
     }
 }
 
-/// Returns what a request's failure means for the collector.
-fn failed(failure: Failure) -> Result<Answer, UploadError> {
-    match failure {
-        Failure::Busy { retry_after_ms } => Ok(Answer::Busy {
-            retry_after: Duration::from_millis(retry_after_ms.into()),
-        }),
-        Failure::Unavailable => Ok(Answer::Busy {
-            retry_after: Server::UNAVAILABLE,
-        }),
-        Failure::Denied => Err(UploadError::Denied),
-        Failure::Unsupported => Err(UploadError::Ended(
-            "the server does not support a request".into(),
-        )),
-        Failure::Unspecified => Err(UploadError::Ended("the server failed a request".into())),
-    }
-}
+/// What a request's failure means for the collector: a wait, or an error.
+impl TryFrom<Failure> for Answer {
+    type Error = UploadError;
 
-/// Returns what the server's end means for the collector.
-fn ended_by(reason: Reason) -> UploadError {
-    match reason {
-        Reason::Fenced => UploadError::Fenced,
-        Reason::Denied => UploadError::Denied,
-        Reason::Busy { retry_after_ms } => {
-            UploadError::Busy(Duration::from_millis(retry_after_ms.into()))
+    fn try_from(failure: Failure) -> Result<Self, UploadError> {
+        match failure {
+            Failure::Busy { retry_after_ms } => Ok(Self::Busy {
+                retry_after: Duration::from_millis(retry_after_ms.into()),
+            }),
+            Failure::Unavailable => Ok(Self::Busy {
+                retry_after: Server::UNAVAILABLE,
+            }),
+            Failure::Denied => Err(UploadError::Denied),
+            Failure::Unsupported => Err(UploadError::Ended(
+                "the server does not support a request".into(),
+            )),
+            Failure::Unspecified => Err(UploadError::Ended("the server failed a request".into())),
         }
-        other => UploadError::Ended(format!("the server ended the connection: {other:?}")),
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "taken by value to serve as `map_err`'s function"
-)]
-fn not_sent(error: SendError) -> UploadError {
-    UploadError::Ended(format!("cannot send a request: {error}"))
+/// What the server's end means for the collector.
+impl From<Reason> for UploadError {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Fenced => Self::Fenced,
+            Reason::Denied => Self::Denied,
+            Reason::Busy { retry_after_ms } => {
+                Self::Busy(Duration::from_millis(retry_after_ms.into()))
+            }
+            other => Self::Ended(format!("the server ended the connection: {other:?}")),
+        }
+    }
 }
 
-fn ended(error: impl std::fmt::Display) -> UploadError {
-    UploadError::Ended(error.to_string())
+impl From<SendError> for UploadError {
+    fn from(error: SendError) -> Self {
+        Self::Ended(format!("cannot send a request: {error}"))
+    }
+}
+
+impl From<HandshakeError> for UploadError {
+    fn from(error: HandshakeError) -> Self {
+        Self::Ended(error.to_string())
+    }
+}
+
+impl From<TransportError> for UploadError {
+    fn from(error: TransportError) -> Self {
+        Self::Ended(error.to_string())
+    }
+}
+
+impl From<ingest::Error> for UploadError {
+    fn from(error: ingest::Error) -> Self {
+        Self::Ended(error.to_string())
+    }
 }
