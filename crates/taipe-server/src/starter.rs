@@ -761,16 +761,34 @@ fn admin_listener(
     let Some(path) = configured else {
         return Ok(None);
     };
-    let listen = |error| StartError::Listen { name: ADMIN, error };
-    if fs::symlink_metadata(path).is_ok_and(|stale| stale.file_type().is_socket()) {
-        fs::remove_file(path).map_err(listen)?;
+    let bound = bind_admin(path).map_err(|error| StartError::Listen { name: ADMIN, error })?;
+    Ok(Some((bound, Some(path.to_owned()))))
+}
+
+/// Binds the admin socket at `path`, readable and writable by its owner
+/// alone, in place of a stale one a server left there. A socket another
+/// server still listens on is left alone, and binding fails.
+fn bind_admin(path: &Path) -> io::Result<UnixListener> {
+    if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another server listens on it",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)?;
+            }
+            Err(_) => {}
+        }
     }
-    // Bound under a umask that leaves the socket to its owner alone, so that
-    // no one else can open it between the bind and a chmod.
+    // Bound under a umask that leaves the socket to its owner alone from the
+    // moment it exists, which a chmod after the bind would not.
     let umask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
     let bound = UnixListener::bind(path);
     rustix::process::umask(umask);
-    Ok(Some((bound.map_err(listen)?, Some(path.to_owned()))))
+    bound
 }
 
 /// Returns the listener for `name`: the socket activation handed over, or
@@ -879,6 +897,48 @@ mod tests {
             KeyFile::Path(dir.path().to_owned()).open(),
             Err(StartError::Key(_))
         ));
+    }
+
+    /// Runs the test named `name` alone in a fresh copy of the test binary,
+    /// and returns whether this is that copy: [`bind_admin`] sets the
+    /// process's umask, which would strip the files other tests make on
+    /// their threads meanwhile.
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "TAIPE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed alone");
+        false
+    }
+
+    #[test]
+    fn an_admin_socket_is_taken_over_only_when_stale() {
+        if !alone("starter::tests::an_admin_socket_is_taken_over_only_when_stale") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("admin.sock");
+        let live = bind_admin(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let refused = bind_admin(&path).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
+        UnixStream::connect(&path).unwrap();
+        drop(live);
+        let taken = bind_admin(&path).unwrap();
+        UnixStream::connect(&path).unwrap();
+        drop(taken);
+        fs::write(dir.path().join("file"), b"").unwrap();
+        assert!(bind_admin(&dir.path().join("file")).is_err());
+        assert!(dir.path().join("file").is_file());
     }
 
     #[test]

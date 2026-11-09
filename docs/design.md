@@ -1524,7 +1524,9 @@ ingest server's redaction rules did not recognise when it arrived.
 - Its socket is the `admin` one socket activation hands over, or else one
   the starter binds at `listen.admin` under a umask that leaves it to the
   starter's user alone, removing a stale socket there first and its own
-  once it stops; with neither, no admin server runs. Socket activation
+  once it stops. A socket is stale when connecting to it is refused; one
+  another server still listens on stops the start instead. With neither,
+  no admin server runs. Socket activation
   sets the mode itself (`SocketMode=0600`).
 - It serves one connection at a time, which the single writer serialises
   anyway, and ends one that sends nothing for 30 s, or takes 30 s to read
