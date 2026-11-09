@@ -13,6 +13,7 @@ pub enum Role {
     QueryWorker,
     QueryAcl,
     Indexer,
+    Admin,
 }
 
 impl Role {

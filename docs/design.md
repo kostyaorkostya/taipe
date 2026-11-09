@@ -1289,8 +1289,7 @@ ingest server's redaction rules did not recognise when it arrived.
   systemfd passes them; without either it binds the configuration's
   `listen` addresses, so it also runs under another supervisor or by hand.
   Each name takes one socket: one listening on `[::]` takes IPv4 too, unless
-  `BindIPv6Only=ipv6-only`. Until the admin server exists, an `admin`
-  socket is held unserved, and a socket of another name is reported.
+  `BindIPv6Only=ipv6-only`. A socket of another name is reported.
   It creates every other descriptor the processes share, runs each
   process, and restarts it when it exits. It parses its configuration and
   nothing a peer sends, opens no database and accepts no connection.
@@ -1489,6 +1488,20 @@ ingest server's redaction rules did not recognise when it arrived.
   no channel to any other process: the ACL servers and the ingest worker
   see its changes by reading the database, and it restarts alone.
 - Each change commits with its audit record in one transaction.
+- Its socket is the `admin` one socket activation hands over, or else one
+  the starter binds at `listen.admin` under a umask that leaves it to the
+  starter's user alone, removing a stale socket there first and its own
+  once it stops; with neither, no admin server runs. Socket activation
+  sets the mode itself (`SocketMode=0600`).
+- It serves one connection at a time, which the single writer serialises
+  anyway, and ends one that sends nothing for 30 s, or takes 30 s to read
+  what it is sent, with `IDLE`, so a stalled CLI cannot hold the socket.
+  It records with each change the uid the socket's peer credentials
+  (`SO_PEERCRED`) give.
+- It needs the server's public key only, for the credentials it issues:
+  the starter reads the key, derives the public half and hands it that,
+  so the admin server never holds the private key. The starter stops it
+  with the fronts.
 
 ### Topic registry
 

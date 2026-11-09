@@ -500,6 +500,7 @@ level = "debug"
 [listen]
 ingest = "127.0.0.1:7400"
 query = "[::1]:7401"
+admin = "/run/taipe/admin.sock"
 
 [checkpoints]
 every = "250ms"
@@ -522,6 +523,10 @@ freshness = "30s"
     let config = server_config(&text).unwrap();
     assert_eq!(config.log.level, LogLevel::Debug);
     assert_eq!(config.listen.query.unwrap().port(), 7401);
+    assert_eq!(
+        config.listen.admin.as_deref(),
+        Some(Path::new("/run/taipe/admin.sock"))
+    );
     assert_eq!(config.ingest.front.accepting.max_handshakes.get(), 8);
     assert_eq!(
         config.ingest.front.accepting.drain_timeout,

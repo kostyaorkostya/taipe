@@ -65,12 +65,15 @@ impl Default for StarterSection {
     }
 }
 
-/// Where the fronts listen when the server is not handed its sockets.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+/// Where the server listens when it is not handed its sockets.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listen {
     pub ingest: Option<SocketAddr>,
     pub query: Option<SocketAddr>,
+    /// The path of the admin socket, which the starter makes readable and
+    /// writable by its own user alone; unset for no admin server.
+    pub admin: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]

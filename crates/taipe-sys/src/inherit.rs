@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{FileType, fstat};
@@ -242,6 +242,23 @@ impl Inherited {
         Ok(TcpListener::from(fd))
     }
 
+    /// Takes the listening Unix stream socket named `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Self::take`] returns, and [`InheritError::Kind`] if it
+    /// is not one.
+    pub fn take_unix_listener(&mut self, name: &str) -> Result<UnixListener, InheritError> {
+        let fd = self.take(name)?;
+        let unix = sockopt::socket_domain(&fd).is_ok_and(|domain| domain == AddressFamily::UNIX);
+        let stream = sockopt::socket_type(&fd).is_ok_and(|kind| kind == SocketType::STREAM);
+        let listening = sockopt::socket_acceptconn(&fd).unwrap_or(false);
+        if !unix || !stream || !listening {
+            return Err(kind(name, "a listening Unix stream socket"));
+        }
+        Ok(UnixListener::from(fd))
+    }
+
     /// Takes the regular file named `name`, such as a memfd.
     ///
     /// # Errors
@@ -387,7 +404,12 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let theirs = theirs.into_raw_fd();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap().into_raw_fd();
-        // SAFETY: the test gave up ownership of both descriptors above, and
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap().into_raw_fd();
+        let path = std::env::temp_dir().join(format!("taipe-sys-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let admin = UnixListener::bind(&path).unwrap().into_raw_fd();
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: the test gave up ownership of the descriptors above, and
         // these adoptions fail before owning anything.
         let refused = unsafe {
             [
@@ -402,6 +424,8 @@ mod tests {
             Inherited::adopt(vec![
                 ("worker".into(), theirs),
                 ("listener".into(), listener),
+                ("tcp".into(), tcp),
+                ("admin".into(), admin),
             ])
         }
         .unwrap();
@@ -418,6 +442,12 @@ mod tests {
         ));
         let listener = inherited.take_listener("listener").unwrap();
         assert!(listener.local_addr().is_ok());
+        assert!(matches!(
+            inherited.take_unix_listener("tcp"),
+            Err(InheritError::Kind { .. })
+        ));
+        let admin = inherited.take_unix_listener("admin").unwrap();
+        assert!(admin.local_addr().is_ok());
         assert!(inherited.is_empty());
 
         let mut read = [0];

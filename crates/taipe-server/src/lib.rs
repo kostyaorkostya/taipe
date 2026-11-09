@@ -1,6 +1,7 @@
 //! The server's processes as they run: each role from `taipe-roles`
 //! assembled with SQLite storage and the agents' parsers.
 
+mod admin;
 pub mod child;
 mod config;
 mod control;
@@ -31,6 +32,7 @@ use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReade
 use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
 
+pub use admin::admin;
 pub use config::{
     ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,

@@ -6,8 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -21,8 +21,9 @@ use strum::{IntoStaticStr, VariantArray};
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use tracing::{error, info, warn};
+use zeroize::Zeroizing;
 
-use crate::child::{BUILD_VAR, STARTER_VAR, fds, hex};
+use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds, hex};
 use crate::control::Control;
 use crate::log::report_failure;
 use crate::watchdog::{Failures, Page};
@@ -112,8 +113,14 @@ struct Shared {
     config: ServerConfig,
     config_fd: OwnedFd,
     key: File,
+    /// The server's static public key, which the admin server puts in the
+    /// credentials it issues.
+    public_key: [u8; 32],
     ingest: TcpListener,
     query: TcpListener,
+    /// The admin socket, and its path if the starter bound it, to remove
+    /// when it stops.
+    admin: Option<(UnixListener, Option<PathBuf>)>,
     build: BuildId,
     /// The indexer's heartbeat page, which outlives each indexer.
     heartbeat: OwnedFd,
@@ -128,6 +135,7 @@ enum Kind {
     Ingest,
     Query,
     Indexer,
+    Admin,
 }
 
 impl Kind {
@@ -186,14 +194,16 @@ impl Starter {
         config.validate()?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = open_key(&key_path(path, &config.key, credentials.as_deref()))?;
+        let public_key = {
+            let mut private = Zeroizing::new([0; 32]);
+            key.read_exact_at(private.as_mut_slice(), 0)?;
+            taipe_wire::noise::public_key(&private)
+        };
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
+        let admin = admin_listener(&mut activated, config.listen.admin.as_deref())?;
         for name in activated.names() {
-            if name == ADMIN {
-                info!("handed the admin socket, which nothing serves yet");
-            } else {
-                warn!(name, "handed a socket the server has no use for");
-            }
+            warn!(name, "handed a socket the server has no use for");
         }
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
@@ -204,12 +214,15 @@ impl Starter {
             config,
             config_fd,
             key,
+            public_key,
             ingest,
             query,
+            admin,
             build: BuildId(build),
             heartbeat,
             page,
         };
+        let has_admin = shared.admin.is_some();
         let groups = Kind::VARIANTS
             .iter()
             .map(|&kind| Group {
@@ -217,7 +230,7 @@ impl Starter {
                 members: Vec::new(),
                 started: Instant::now(),
                 backoff: RESTART_FIRST,
-                restart_at: Some(Instant::now()),
+                restart_at: (kind != Kind::Admin || has_admin).then(Instant::now),
             })
             .collect();
         Ok(Self {
@@ -236,8 +249,19 @@ impl Starter {
         info!(
             ingest = %self.shared.ingest.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
             query = %self.shared.query.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
+            admin = self.shared.admin.is_some(),
             "starting"
         );
+        let ended = self.supervise();
+        if let Some((_, Some(path))) = &self.shared.admin
+            && let Err(error) = fs::remove_file(path)
+        {
+            warn!(%error, path = %path.display(), "cannot remove the admin socket");
+        }
+        ended
+    }
+
+    fn supervise(&mut self) -> ExitCode {
         loop {
             self.restart_due();
             if self.stopping && self.groups.iter().all(Group::is_down) {
@@ -485,6 +509,11 @@ impl Starter {
                         self.spawn(Role::Indexer, &[(fds::HEARTBEAT, shared.heartbeat.as_fd())])?,
                     );
                 }
+                Kind::Admin => {
+                    if let Some((admin, _)) = &shared.admin {
+                        members.push(self.spawn(Role::Admin, &[(fds::LISTENER, admin.as_fd())])?);
+                    }
+                }
             }
             Ok(())
         })();
@@ -526,6 +555,7 @@ impl Starter {
             .env("TAIPE_FDS", listed)
             .env(STARTER_VAR, getpid().as_raw_nonzero().get().to_string())
             .env(BUILD_VAR, hex(&self.shared.build.0))
+            .env(SERVER_KEY_VAR, hex(&self.shared.public_key))
             .stdin(Stdio::null());
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
@@ -586,7 +616,10 @@ impl Starter {
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
-                if matches!(member.role, Role::IngestFront | Role::QueryFront) {
+                if matches!(
+                    member.role,
+                    Role::IngestFront | Role::QueryFront | Role::Admin
+                ) {
                     member.send_stop();
                 }
             }
@@ -686,6 +719,31 @@ fn open_key(path: &Path) -> Result<File, StartError> {
         return Err(refused());
     }
     Ok(key)
+}
+
+/// Returns the admin socket: the one socket activation handed over, or else
+/// one bound at `configured`, and then its path, to remove once the server
+/// stops; `None` if neither gives one.
+fn admin_listener(
+    activated: &mut Inherited,
+    configured: Option<&Path>,
+) -> Result<Option<(UnixListener, Option<PathBuf>)>, StartError> {
+    if activated.has(ADMIN) {
+        return Ok(Some((activated.take_unix_listener(ADMIN)?, None)));
+    }
+    let Some(path) = configured else {
+        return Ok(None);
+    };
+    let listen = |error| StartError::Listen { name: ADMIN, error };
+    if fs::symlink_metadata(path).is_ok_and(|stale| stale.file_type().is_socket()) {
+        fs::remove_file(path).map_err(listen)?;
+    }
+    // Bound under a umask that leaves the socket to its owner alone, so that
+    // no one else can open it between the bind and a chmod.
+    let umask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
+    let bound = UnixListener::bind(path);
+    rustix::process::umask(umask);
+    Ok(Some((bound.map_err(listen)?, Some(path.to_owned()))))
 }
 
 /// Returns the listener for `name`: the socket activation handed over, or

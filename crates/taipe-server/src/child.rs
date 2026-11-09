@@ -28,6 +28,9 @@ use crate::{FrontError, IngestFrontChannels, QueryFrontChannels, Role, RunError,
 pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
 /// Holds the build id the starter drew, in hex.
 pub(crate) const BUILD_VAR: &str = "TAIPE_BUILD";
+/// Holds the server's static public key, in hex, for the admin server to
+/// put in the credentials it issues.
+pub(crate) const SERVER_KEY_VAR: &str = "TAIPE_SERVER_KEY";
 
 /// Names of the descriptors the starter hands its processes.
 pub(crate) mod fds {
@@ -187,6 +190,15 @@ impl Child {
                 Ok(())
             }
             Role::IngestFront | Role::QueryFront => self.run_front(),
+            Role::Admin => {
+                let listener = self.fds.take_unix_listener(fds::LISTENER)?;
+                let server_key = env::var(SERVER_KEY_VAR)
+                    .ok()
+                    .and_then(|hex| parse_key(&hex))
+                    .ok_or(ChildError::Environment(SERVER_KEY_VAR))?;
+                crate::admin(&self.config.data, &listener, server_key, &self.control)?;
+                Ok(())
+            }
         }
     }
 
@@ -302,14 +314,19 @@ fn read_all(file: &File) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// Parses a build id from 64 hex digits.
 pub(crate) fn parse_build(hex: &str) -> Option<BuildId> {
+    parse_key(hex).map(BuildId)
+}
+
+/// Parses 32 bytes from 64 hex digits.
+pub(crate) fn parse_key(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
-    let mut build = [0; 32];
-    for (byte, at) in build.iter_mut().zip((0..64).step_by(2)) {
+    let mut bytes = [0; 32];
+    for (byte, at) in bytes.iter_mut().zip((0..64).step_by(2)) {
         *byte = u8::from_str_radix(&hex[at..at + 2], 16).ok()?;
     }
-    Some(BuildId(build))
+    Some(bytes)
 }
 
 /// Writes `bytes` as lowercase hex digits.

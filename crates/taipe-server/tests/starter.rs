@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,10 @@ use taipe_core::log::{
 use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_roles::ingest::front::Front;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
+use taipe_wire::admin::{
+    AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
+    Reason as AdminReason,
+};
 use taipe_wire::ingest::{Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, Transport};
 use tempfile::TempDir;
@@ -78,7 +82,10 @@ impl Server {
         let (ingest, query, listen) = match &activated {
             None => {
                 let (ingest, query) = (free_port(), free_port());
-                let listen = format!("[listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\n");
+                let listen = format!(
+                    "[listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\nadmin = \"{}\"\n",
+                    data.join("admin.sock").display()
+                );
                 (ingest, query, listen)
             }
             Some([ingest, query]) => {
@@ -165,13 +172,19 @@ impl Server {
 
     /// Returns the pid of the latest process spawned as `role`.
     fn pid_of(&self, role: &str) -> i32 {
-        let spawned = self.reported("spawned", 7);
-        let latest = spawned
-            .iter()
-            .rev()
-            .find(|line| line["fields"]["role"] == role)
-            .unwrap();
-        i32::try_from(latest["fields"]["pid"].as_i64().unwrap()).unwrap()
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            let latest = self.lines.lock().unwrap().iter().rev().find_map(|line| {
+                let spawned =
+                    line["fields"]["message"] == "spawned" && line["fields"]["role"] == role;
+                spawned.then(|| line["fields"]["pid"].as_i64().unwrap())
+            });
+            if let Some(pid) = latest {
+                return i32::try_from(pid).unwrap();
+            }
+            assert!(Instant::now() < deadline, "no {role} was spawned");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn wait(mut self) -> ExitStatus {
@@ -355,7 +368,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     signal(worker, Signal::KILL);
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "ingest");
-    server.reported("spawned", 10);
+    server.reported("spawned", 11);
     assert_ne!(server.pid_of("ingest-worker"), worker);
 
     let mut collector = Collector::connect(&server).await;
@@ -373,7 +386,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
         .filter(|line| line["fields"]["message"] == "exited")
         .map(|line| line["fields"]["role"].as_str().unwrap())
         .collect();
-    assert_eq!(exits.len(), 7, "{exits:?}");
+    assert_eq!(exits.len(), 8, "{exits:?}");
     assert_eq!(exits.last(), Some(&"indexer"));
 
     let stored = SqliteReader::open(log_path(&dir.path().join("data"), TOPIC))
@@ -484,6 +497,7 @@ fn each_process_holds_only_what_it_was_handed() {
         "query-acl",
         "query-front",
         "indexer",
+        "admin",
     ] {
         let pid = server.pid_of(role);
         loop {
@@ -519,7 +533,7 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     assert!(frozen.elapsed() >= Duration::from_millis(900));
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "indexer");
-    server.reported("spawned", 8);
+    server.reported("spawned", 9);
     let kills = server.reported("the indexer stopped beating, killing it", 1);
     assert_eq!(kills.len(), 1, "killed once, then waited for");
     assert_ne!(server.pid_of("indexer"), indexer);
@@ -577,6 +591,107 @@ fn the_starter_kills_what_has_not_stopped_by_the_deadline() {
     assert_eq!(kills.len(), 1);
     assert!(stopped.elapsed() >= Duration::from_secs(10));
     assert!(server.wait().success());
+}
+
+/// Sends `request` on the admin socket at `socket` and returns its answer,
+/// connecting again while the admin server is not serving yet.
+fn admin(socket: &Path, request: AdminRequest) -> Result<AdminAnswer, AdminFailure> {
+    let deadline = Instant::now() + WITHIN;
+    let mut stream = loop {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "no admin socket: {error}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    stream.set_read_timeout(Some(WITHIN)).unwrap();
+    let mut client = AdminClient::new();
+    let id = client.send(request).unwrap();
+    client.finish();
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    stream.write_all(&out).unwrap();
+    let mut answer = None;
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        while let Some(event) = client.next_event().unwrap() {
+            match event {
+                AdminEvent::Answer {
+                    id: answered,
+                    answer: given,
+                } if answered == id => {
+                    answer = Some(given);
+                }
+                AdminEvent::End(AdminReason::Done) => return answer.unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+        let read = std::io::Read::read(&mut stream, &mut chunk).unwrap();
+        assert_ne!(read, 0, "the admin server ended without an end");
+        client.push(&chunk[..read]);
+    }
+}
+
+#[test]
+fn the_admin_socket_changes_the_registry_as_its_user() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let socket = dir.path().join("admin.sock");
+    let server = Server::start(dir.path(), "");
+    let created = admin(
+        &socket,
+        AdminRequest::CreateTopic {
+            name: "work".into(),
+        },
+    );
+    let Ok(AdminAnswer::Topic(topic)) = created else {
+        panic!("{created:?}");
+    };
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let issued = admin(
+        &socket,
+        AdminRequest::IssueIdentity {
+            name: "laptop".into(),
+            capabilities: Capabilities::WRITE,
+            topic: Some("work".into()),
+        },
+    );
+    let Ok(AdminAnswer::Issued(issued)) = issued else {
+        panic!("{issued:?}");
+    };
+    assert_eq!(issued.server_key, server.public());
+    assert_eq!(issued.identity.topic, Some(topic.id));
+
+    let audit = admin(&socket, AdminRequest::ReadAudit { after: 0 });
+    let Ok(AdminAnswer::Audit(audit)) = audit else {
+        panic!("{audit:?}");
+    };
+    let uid = rustix::process::getuid().as_raw();
+    assert_eq!(audit.items.len(), 2);
+    assert!(audit.items.iter().all(|record| record.uid == Some(uid)));
+    let stored = SqliteRegistry::open(dir.path().join("data"))
+        .unwrap()
+        .registry()
+        .unwrap();
+    assert_eq!(
+        stored.live_topic("work").map(|topic| topic.id),
+        Some(topic.id)
+    );
+
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    assert!(!socket.exists(), "the starter removes the socket it bound");
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line["fields"]["message"] == "exited" && line["fields"]["role"] == "admin")
+    );
 }
 
 #[test]
