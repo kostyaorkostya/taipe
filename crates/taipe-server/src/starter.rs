@@ -26,10 +26,11 @@ use crate::control::Control;
 use crate::watchdog::{Failures, Page};
 use crate::{ConfigError, Role, ServerConfig};
 
-/// Names of the sockets socket activation hands the starter, in the order
-/// systemfd passes them when it names none.
 const INGEST: &str = "ingest";
 const QUERY: &str = "query";
+/// Names of the sockets socket activation hands the starter, in the order
+/// systemfd passes them when it names none.
+pub const ACTIVATED: &[&str] = &[INGEST, QUERY];
 
 /// Wait before restarting a group that failed, doubled on each failure that
 /// follows quickly, up to [`RESTART_MAX`].
@@ -79,17 +80,21 @@ pub enum StartError {
     Io(#[from] io::Error),
 }
 
-/// Runs the server configured by the file at `path` until it is told to
-/// stop, and returns how it ended.
-pub fn run(path: &Path) -> ExitCode {
-    let signals = match SignalFd::new(&[libc_signal(Signal::TERM), libc_signal(Signal::INT)]) {
+/// Runs the server configured by the file at `path`, with the sockets
+/// socket activation handed it, until it is told to stop, and returns how
+/// it ended.
+pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode {
+    let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
             eprintln!("taipe-server: cannot take signals: {error}");
             return ExitCode::FAILURE;
         }
     };
-    match Starter::new(path, signals) {
+    match activated
+        .map_err(StartError::from)
+        .and_then(|activated| Starter::new(path, signals, activated))
+    {
         Ok(starter) => starter.run(),
         Err(error) => {
             eprintln!("taipe-server: {error}");
@@ -97,10 +102,6 @@ pub fn run(path: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn libc_signal(signal: Signal) -> i32 {
-    signal.as_raw()
 }
 
 /// What every process of a run shares: the configuration, the key, the
@@ -172,7 +173,7 @@ struct Starter {
 }
 
 impl Starter {
-    fn new(path: &Path, signals: SignalFd) -> Result<Self, StartError> {
+    fn new(path: &Path, signals: SignalFd, mut activated: Inherited) -> Result<Self, StartError> {
         let read = |path: &Path| {
             fs::read_to_string(path).map_err(|error| StartError::Read {
                 path: path.to_owned(),
@@ -187,7 +188,6 @@ impl Starter {
         config.log.init(Role::Starter)?;
         config.validate()?;
         let key = open_key(&key_path(path, &config.key))?;
-        let mut activated = Inherited::from_activation(&[INGEST, QUERY])?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
         let config_fd = sealed_copy(text.as_bytes())?;

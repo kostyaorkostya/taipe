@@ -71,8 +71,11 @@ pub enum ChildError {
 
 /// Runs this process as `role`, as the starter started it, and returns how
 /// it ended.
-pub fn run(role: Role) -> ExitCode {
-    let child = match Child::start(role) {
+pub fn run(role: Role, inherited: Result<Inherited, InheritError>) -> ExitCode {
+    let child = match inherited
+        .map_err(ChildError::from)
+        .and_then(|fds| Child::start(role, fds))
+    {
         Ok(child) => child,
         Err(error) => {
             eprintln!("taipe-server {}: {error}", role.name());
@@ -98,9 +101,9 @@ struct Child {
 }
 
 impl Child {
-    /// Ties this process to the starter, adopts what it handed over, reads
-    /// the configuration, and starts reporting.
-    fn start(role: Role) -> Result<Self, ChildError> {
+    /// Ties this process to the starter, reads the configuration from
+    /// `fds`, what it handed over, and starts reporting.
+    fn start(role: Role, mut fds: Inherited) -> Result<Self, ChildError> {
         set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
         let starter = env::var(STARTER_VAR)
             .ok()
@@ -113,7 +116,6 @@ impl Child {
             .ok()
             .and_then(|hex| parse_build(&hex))
             .ok_or(ChildError::Environment(BUILD_VAR))?;
-        let mut fds = Inherited::from_starter()?;
         let config = read_all(&fds.take_file(fds::CONFIG)?)?;
         let config: ServerConfig = toml::from_str(&String::from_utf8_lossy(&config))
             .map_err(|error| ChildError::Config(error.to_string()))?;

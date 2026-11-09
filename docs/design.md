@@ -1549,9 +1549,13 @@ ingest server's redaction rules did not recognise when it arrived.
 - A process adopts each descriptor by name, checks its type and marks it
   close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
   dead starter takes it down. Adopting inherited descriptors, mapping the
-  heartbeat page and the cancels tables, and installing the seccomp filter
-  are the server's only unsafe code, in `taipe-sys`, behind safe types;
-  the SQLite crate's only other unsafe code sets
+  heartbeat page and the cancels tables, taking signals and installing the
+  seccomp filter are the server's only unsafe code, in `taipe-sys`, behind
+  safe types but for adoption. Adoption is sound only before the process
+  opens a descriptor of its own, which no type can show, so it is an
+  `unsafe fn` that `main` calls first, in the server's one `unsafe` block
+  outside `taipe-sys`; it also unsets the variables it read. The SQLite
+  crate's only other unsafe code sets
   `SQLITE_FCNTL_PERSIST_WAL`, which rusqlite does not wrap.
 - With the socketpair of each channel that has one, the starter creates
   its cancels table, a fresh sealed memfd, and hands it to both ends; a

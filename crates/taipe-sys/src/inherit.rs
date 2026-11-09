@@ -3,12 +3,12 @@ use std::env;
 use std::fs::File;
 use std::io;
 use std::net::TcpListener;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{FileType, fstat};
-use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketType, sockopt};
 
 /// Set once a process adopted what it inherited, as two adoptions would own
@@ -17,6 +17,15 @@ static ADOPTED: AtomicBool = AtomicBool::new(false);
 
 /// The first descriptor socket activation passes, `SD_LISTEN_FDS_START`.
 const LISTEN_FDS_START: RawFd = 3;
+
+/// The variables of socket activation, systemd's and systemfd's.
+const ACTIVATION_VARS: [&str; 5] = [
+    "LISTEN_PID",
+    "LISTEN_PIDFDID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+    "LISTEN_FDS_FIRST_FD",
+];
 
 /// Descriptors this process inherited from the one that started it, by
 /// name, each closed when dropped untaken.
@@ -50,49 +59,77 @@ pub enum InheritError {
 
 impl Inherited {
     /// Adopts the descriptors `TAIPE_FDS` names, such as
-    /// `listener:5,worker:6`, as the starter passes them to its processes.
+    /// `listener:5,worker:6`, as the starter passes them to its processes,
+    /// and unsets it.
+    ///
+    /// # Safety
+    ///
+    /// Call it before this process opens a descriptor or starts a thread,
+    /// as the first thing `main` does: a descriptor the variable names
+    /// must have been handed to the process when it started, and nothing in
+    /// it may own one yet, or the adoption would own it a second time.
     ///
     /// # Errors
     ///
     /// Returns [`InheritError::Malformed`] if `TAIPE_FDS` is missing or not
     /// such a list, and what [`Self::adopt`] returns.
-    pub fn from_starter() -> Result<Self, InheritError> {
+    pub unsafe fn from_starter() -> Result<Self, InheritError> {
         let named = env::var("TAIPE_FDS").map_err(|_| InheritError::Malformed("TAIPE_FDS"))?;
-        Self::adopt(parse_named(&named)?)
+        // SAFETY: no other thread runs to read the environment meanwhile,
+        // as the caller promises.
+        unsafe { env::remove_var("TAIPE_FDS") };
+        // SAFETY: as the caller promises.
+        unsafe { Self::adopt(parse_named(&named)?) }
     }
 
     /// Adopts the sockets socket activation passed to this process: named
     /// by `LISTEN_FDNAMES` as systemd names them, or by `positional` in
     /// order when nothing names them, as systemfd passes them. Returns none
     /// unless `LISTEN_FDS` is set and `LISTEN_PID`, when set, is this
-    /// process.
+    /// process. Unsets the variables, as `sd_listen_fds` can.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::from_starter`].
     ///
     /// # Errors
     ///
     /// Returns [`InheritError::Malformed`] if the variables do not describe
     /// sockets, or name fewer than `positional` holds, and what
     /// [`Self::adopt`] returns.
-    pub fn from_activation(positional: &[&str]) -> Result<Self, InheritError> {
+    pub unsafe fn from_activation(positional: &[&str]) -> Result<Self, InheritError> {
         let var = |name| env::var(name).ok();
-        let Some(count) = var("LISTEN_FDS") else {
+        let (count, pid, first, fd_names) = (
+            var("LISTEN_FDS"),
+            var("LISTEN_PID"),
+            var("LISTEN_FDS_FIRST_FD"),
+            var("LISTEN_FDNAMES"),
+        );
+        for name in ACTIVATION_VARS {
+            // SAFETY: no other thread runs to read the environment meanwhile,
+            // as the caller promises.
+            unsafe { env::remove_var(name) };
+        }
+        let Some(count) = count else {
             return Ok(Self::empty());
         };
-        if var("LISTEN_PID").is_some_and(|pid| {
+        if pid.is_some_and(|pid| {
             pid.parse::<i32>().ok() != Some(rustix::process::getpid().as_raw_nonzero().get())
         }) {
             return Ok(Self::empty());
         }
-        let named = activated(
-            &count,
-            var("LISTEN_FDS_FIRST_FD").as_deref(),
-            var("LISTEN_FDNAMES").as_deref(),
-            positional,
-        )?;
-        Self::adopt(named)
+        let named = activated(&count, first.as_deref(), fd_names.as_deref(), positional)?;
+        // SAFETY: as the caller promises.
+        unsafe { Self::adopt(named) }
     }
 
     /// Owns `named`, descriptors this process was started with, marking
     /// each close-on-exec. Only one adoption succeeds in a process.
+    ///
+    /// # Safety
+    ///
+    /// Each descriptor of `named` that is open must be one nothing in the
+    /// process owns.
     ///
     /// # Errors
     ///
@@ -101,7 +138,7 @@ impl Inherited {
     /// output or error, or not open, and [`InheritError::Repeated`] or
     /// [`InheritError::RepeatedName`] if a descriptor or a name is given
     /// twice.
-    fn adopt(named: Vec<(String, RawFd)>) -> Result<Self, InheritError> {
+    unsafe fn adopt(named: Vec<(String, RawFd)>) -> Result<Self, InheritError> {
         let mut seen = Vec::with_capacity(named.len());
         for (name, fd) in &named {
             if *fd < LISTEN_FDS_START {
@@ -113,10 +150,11 @@ impl Inherited {
             if named.iter().filter(|(other, _)| other == name).count() > 1 {
                 return Err(InheritError::RepeatedName(name.clone()));
             }
-            // SAFETY: the borrow ends with this statement and only asks
-            // whether `fd` is open, which is sound for any number.
-            fcntl_getfd(unsafe { BorrowedFd::borrow_raw(*fd) })
-                .map_err(|_| InheritError::NotOpen(*fd))?;
+            // SAFETY: F_GETFD reads a descriptor's flags and fails with
+            // EBADF for one that is not open; it touches no memory.
+            if unsafe { libc::fcntl(*fd, libc::F_GETFD) } < 0 {
+                return Err(InheritError::NotOpen(*fd));
+            }
             seen.push(*fd);
         }
         if ADOPTED.swap(true, Ordering::SeqCst) {
@@ -124,9 +162,9 @@ impl Inherited {
         }
         let mut fds = HashMap::with_capacity(named.len());
         for (name, fd) in named {
-            // SAFETY: `fd` is open, was handed to this process at its start
-            // by number, and nothing in it owns it: this is the process's
-            // only adoption, and every number is adopted once.
+            // SAFETY: `fd` is open and nothing in the process owns it, as
+            // the caller promises; this is the process's only adoption, and
+            // every number is adopted once.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
             fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(io::Error::from)?;
             fds.insert(name, fd);
@@ -341,23 +379,27 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let theirs = theirs.into_raw_fd();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap().into_raw_fd();
-        assert!(matches!(
-            Inherited::adopt(vec![("a".into(), theirs), ("b".into(), theirs)]),
-            Err(InheritError::Repeated(_))
-        ));
-        assert!(matches!(
-            Inherited::adopt(vec![("a".into(), 2)]),
-            Err(InheritError::NotOpen(2))
-        ));
-        let mut inherited = Inherited::adopt(vec![
-            ("worker".into(), theirs),
-            ("listener".into(), listener),
-        ])
+        // SAFETY: the test gave up ownership of both descriptors above, and
+        // these adoptions fail before owning anything.
+        let refused = unsafe {
+            [
+                Inherited::adopt(vec![("a".into(), theirs), ("b".into(), theirs)]),
+                Inherited::adopt(vec![("a".into(), 2)]),
+            ]
+        };
+        assert!(matches!(refused[0], Err(InheritError::Repeated(_))));
+        assert!(matches!(refused[1], Err(InheritError::NotOpen(2))));
+        // SAFETY: as above; this adoption owns each once.
+        let mut inherited = unsafe {
+            Inherited::adopt(vec![
+                ("worker".into(), theirs),
+                ("listener".into(), listener),
+            ])
+        }
         .unwrap();
-        assert!(matches!(
-            Inherited::adopt(Vec::new()),
-            Err(InheritError::Twice)
-        ));
+        // SAFETY: an empty list owns nothing.
+        let twice = unsafe { Inherited::adopt(Vec::new()) };
+        assert!(matches!(twice, Err(InheritError::Twice)));
         assert!(matches!(
             inherited.take_listener("worker"),
             Err(InheritError::Kind { .. })

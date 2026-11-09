@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use argh::FromArgs;
 use taipe_server::{Role, child, keygen, starter};
+use taipe_sys::Inherited;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -54,7 +55,13 @@ struct Process {
 fn main() -> ExitCode {
     let args: Args = argh::from_env();
     match args.command {
-        Command::Run(run) => starter::run(&run.config),
+        Command::Run(run) => {
+            #[allow(unsafe_code)]
+            // SAFETY: nothing before this opened a descriptor or started a
+            // thread: parsing the arguments does neither.
+            let activated = unsafe { Inherited::from_activation(starter::ACTIVATED) };
+            starter::run(&run.config, activated)
+        }
         Command::Keygen(keygen_args) => keygen(&keygen_args.path),
         Command::Process(Process {
             role: Role::Starter,
@@ -62,6 +69,11 @@ fn main() -> ExitCode {
             eprintln!("taipe-server: the starter is `taipe-server run`");
             ExitCode::from(2)
         }
-        Command::Process(process) => child::run(process.role),
+        Command::Process(process) => {
+            #[allow(unsafe_code)]
+            // SAFETY: as for `run`.
+            let inherited = unsafe { Inherited::from_starter() };
+            child::run(process.role, inherited)
+        }
     }
 }
