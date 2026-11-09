@@ -44,8 +44,6 @@ const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 struct Server {
     starter: Child,
     lines: Arc<Mutex<Vec<serde_json::Value>>>,
-    ingest: SocketAddr,
-    query: SocketAddr,
 }
 
 impl Server {
@@ -79,15 +77,11 @@ impl Server {
     fn start_with(data: &Path, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
         write_key(&data.join("server.key"));
         let mut command = Command::new(BIN);
-        let (ingest, query, listen) = match &activated {
-            None => {
-                let (ingest, query) = (free_port(), free_port());
-                let listen = format!(
-                    "[listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\nadmin = \"{}\"\n",
-                    data.join("admin.sock").display()
-                );
-                (ingest, query, listen)
-            }
+        let listen = match &activated {
+            None => format!(
+                "[listen]\ningest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\nadmin = \"{}\"\n",
+                data.join("admin.sock").display()
+            ),
             Some([ingest, query]) => {
                 let first = ingest.as_raw_fd();
                 assert_eq!(
@@ -101,11 +95,7 @@ impl Server {
                 command
                     .env("LISTEN_FDS", "2")
                     .env("LISTEN_FDS_FIRST_FD", first.to_string());
-                (
-                    ingest.local_addr().unwrap(),
-                    query.local_addr().unwrap(),
-                    String::new(),
-                )
+                String::new()
             }
         };
         let config = data.join("server.toml");
@@ -141,12 +131,17 @@ impl Server {
                 collected.lock().unwrap().push(parsed);
             }
         });
-        Self {
-            starter,
-            lines,
-            ingest,
-            query,
-        }
+        Self { starter, lines }
+    }
+
+    /// Returns the address the server listens on for `service`, `ingest` or
+    /// `query`, as the starter reports it as it starts.
+    fn address(&self, service: &str) -> SocketAddr {
+        let starting = self.reported("starting", 1);
+        starting[0]["fields"][service]
+            .as_str()
+            .and_then(|at| at.parse().ok())
+            .unwrap_or_else(|| panic!("no {service} address in {}", starting[0]))
     }
 
     /// Returns the reports whose message is `message`, once there are at
@@ -214,13 +209,6 @@ fn signal(pid: i32, signal: Signal) {
     kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
 }
 
-fn free_port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 fn register(data: &Path) {
     let mut registry = SqliteRegistry::open(data.join("data")).unwrap();
     let created = Change::CreateTopic {
@@ -283,7 +271,7 @@ impl Collector {
     }
 
     async fn handshake(server: &Server, key: &[u8; 32]) -> Option<Self> {
-        let mut stream = TcpStream::connect(server.ingest).await.ok()?;
+        let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
         let (mut handshake, hello) = ClientHandshake::start(
             Front::SERVICE,
             key,
@@ -484,18 +472,19 @@ async fn sockets_handed_over_as_systemfd_does_are_served() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
-    let server = Server::start_with(dir.path(), "", Some(consecutive_listeners()));
+    let handed = consecutive_listeners();
+    let ingest = handed[0].local_addr().unwrap();
+    let server = Server::start_with(dir.path(), "", Some(handed));
+    assert_eq!(
+        server.address("ingest"),
+        ingest,
+        "the starter serves the socket it was handed"
+    );
     let mut collector = Collector::connect(&server).await;
     collector
         .append(log::Head::empty(0), "{\"handed\":1}\n")
         .await;
     collector.finish().await;
-    let starting = server.reported("starting", 1);
-    assert_eq!(
-        starting[0]["fields"]["ingest"],
-        server.ingest.to_string(),
-        "the starter serves the socket it was handed"
-    );
 }
 
 #[test]
@@ -505,8 +494,8 @@ fn each_process_holds_only_what_it_was_handed() {
     let server = Server::start(dir.path(), "");
     server.reported("spawned", 7);
     let key = dir.path().join("server.key").display().to_string();
-    let ingest = listener_inode(server.ingest);
-    let query = listener_inode(server.query);
+    let ingest = listener_inode(server.address("ingest"));
+    let query = listener_inode(server.address("query"));
     let deadline = Instant::now() + WITHIN;
     for role in [
         "ingest-worker",
