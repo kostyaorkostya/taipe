@@ -118,6 +118,9 @@ impl Server {
             ),
         )
         .unwrap();
+        // As on a host of two NUMA nodes, where mimalloc asks the kernel
+        // which CPU each new thread runs on, sandboxed or not.
+        command.env("MIMALLOC_USE_NUMA_NODES", "2");
         let mut starter = command
             .args(["run", "--config"])
             .arg(&config)

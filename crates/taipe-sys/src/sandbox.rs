@@ -270,6 +270,7 @@ impl Allowed {
             libc::SYS_rseq,
             libc::SYS_sched_yield,
             libc::SYS_sched_getaffinity,
+            libc::SYS_getcpu,
             libc::SYS_exit,
             libc::SYS_exit_group,
             libc::SYS_rt_sigaction,
@@ -365,7 +366,8 @@ impl Allowed {
 
 /// The system calls that test whether a path can be reached. A process
 /// without [`Syscalls::Files`] gets `ENOSYS` from them rather than dying:
-/// mimalloc counts NUMA nodes with `access`, taking a failure for none.
+/// mimalloc counts NUMA nodes with `access`, taking a failure for none
+/// beyond the first.
 #[cfg(target_arch = "x86_64")]
 const ACCESS: &[i64] = &[libc::SYS_access, libc::SYS_faccessat, libc::SYS_faccessat2];
 #[cfg(not(target_arch = "x86_64"))]
