@@ -2,6 +2,7 @@
 //! SIGTERM or SIGINT, and tells by its exit status whether starting it
 //! again could help.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -14,8 +15,8 @@ use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
 use taipe_client::{Credential, CredentialError};
-use taipe_log::{LogError, report_failure};
-use taipe_sys::SignalFd;
+use taipe_log::{LogError, Sink, report_failure};
+use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
 use tracing::{info, warn};
 
 use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
@@ -65,6 +66,8 @@ pub enum RunError {
     Log(#[from] LogError),
     #[error("cannot resolve the server {0}: {1}")]
     Resolve(String, io::Error),
+    #[error("cannot sandbox the collector: {0}")]
+    Sandbox(#[from] SandboxError),
     #[error("cannot open the roots: {0}")]
     Roots(io::Error),
     #[error(transparent)]
@@ -82,9 +85,12 @@ impl RunError {
             }
             Self::Upload(UploadError::Denied) => Exit::Denied,
             Self::Upload(UploadError::Fenced) => Exit::Fenced,
-            Self::Log(_) | Self::Resolve(..) | Self::Roots(_) | Self::Upload(_) | Self::Io(_) => {
-                Exit::Failed
-            }
+            Self::Log(_)
+            | Self::Resolve(..)
+            | Self::Sandbox(_)
+            | Self::Roots(_)
+            | Self::Upload(_)
+            | Self::Io(_) => Exit::Failed,
         }
     }
 }
@@ -111,6 +117,7 @@ pub fn run(path: &Path) -> ExitCode {
 /// The collector, configured, reporting, and with its server resolved.
 struct Service {
     config: CollectorConfig,
+    sink: Sink,
     credential: Credential,
     addresses: Vec<SocketAddr>,
 }
@@ -126,7 +133,7 @@ impl Service {
         })?;
         let config: CollectorConfig = toml::from_str(&text)?;
         config.validate()?;
-        config.log.init(Self::ROLE)?;
+        let sink = config.log.init(Self::ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let credential = Credential::load(&config.credential_path(path, credentials.as_deref()))?;
         let addresses: Vec<_> = config
@@ -137,12 +144,38 @@ impl Service {
         info!(server = config.server, ?addresses, "resolved the server");
         Ok(Self {
             config,
+            sink,
             credential,
             addresses,
         })
     }
 
+    /// Returns what the collector keeps of the system: reading its roots,
+    /// watching them, reporting, and connecting to the server's port.
+    fn sandbox(&self) -> Sandbox {
+        let ports: BTreeSet<u16> = self.addresses.iter().map(SocketAddr::port).collect();
+        let sandbox = self
+            .config
+            .roots
+            .iter()
+            .fold(Sandbox::new(), |sandbox, root| {
+                sandbox.tree(&root.path, Tree::Read)
+            });
+        let sandbox = ports
+            .into_iter()
+            .fold(sandbox, Sandbox::connect)
+            .allow(Syscalls::ReadFiles)
+            .allow(Syscalls::Watch)
+            .allow(Syscalls::Poll);
+        match self.sink.socket() {
+            Some(socket) => sandbox.socket(socket),
+            None => sandbox,
+        }
+    }
+
     fn run(self, signals: SignalFd) -> Result<(), RunError> {
+        let landlock = self.sandbox().apply()?;
+        info!(landlock = landlock.name(), "sandboxed");
         compio::runtime::Runtime::new()?.block_on(async {
             let mut stop: Waiting<'static, ()> = Box::pin(signalled(PollFd::new(signals)?));
             let roots =

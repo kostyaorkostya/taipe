@@ -31,6 +31,12 @@ pub enum Tree {
 pub enum Syscalls {
     /// Opening, creating, removing, renaming, syncing and locking files.
     Files,
+    /// Opening files and directories, beneath one with `openat2` too, and
+    /// listing directories: what reading needs, and nothing that changes a
+    /// tree.
+    ReadFiles,
+    /// Watching directories with inotify.
+    Watch,
     /// Accepting connections on a listener the process holds.
     Accept,
     /// Waiting on many descriptors at once, as compio's poll driver does.
@@ -251,6 +257,12 @@ impl Syscalls {
                 libc::SYS_fallocate,
                 libc::SYS_flock,
             ],
+            Self::ReadFiles => vec![libc::SYS_openat, libc::SYS_openat2, libc::SYS_getdents64],
+            Self::Watch => vec![
+                libc::SYS_inotify_init1,
+                libc::SYS_inotify_add_watch,
+                libc::SYS_inotify_rm_watch,
+            ],
             Self::Accept => vec![
                 libc::SYS_accept4,
                 libc::SYS_getsockname,
@@ -280,7 +292,8 @@ impl Syscalls {
                 libc::SYS_rename,
                 libc::SYS_renameat,
             ][..],
-            Self::Accept => &[],
+            Self::ReadFiles => &[libc::SYS_open],
+            Self::Watch | Self::Accept => &[],
             Self::Poll => &[libc::SYS_epoll_wait],
         });
         allowed
@@ -290,7 +303,7 @@ impl Syscalls {
     fn unsupported(self) -> &'static [i64] {
         match self {
             Self::Poll => &[libc::SYS_io_uring_setup],
-            Self::Files | Self::Accept => &[],
+            Self::Files | Self::ReadFiles | Self::Watch | Self::Accept => &[],
         }
     }
 }

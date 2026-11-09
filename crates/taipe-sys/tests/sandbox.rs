@@ -26,6 +26,16 @@ const CASES: &[(&str, Case, Outcome)] = &[
         thread_after_clone3,
         Outcome::Exits,
     ),
+    (
+        "a_read_tree_is_read_and_watched",
+        read_and_watch,
+        Outcome::Exits,
+    ),
+    (
+        "a_reading_process_cannot_remove",
+        remove_while_reading,
+        Outcome::KilledBySigsys,
+    ),
     ("a_process_cannot_be_made", process, Outcome::KilledBySigsys),
     (
         "a_call_outside_the_groups_kills",
@@ -145,6 +155,63 @@ fn trees(dir: &Path) {
     assert_denied(fs::remove_file(read.join("file")));
     assert_denied(fs::read("/etc/hostname"));
     assert_denied(fs::read_dir(dir).map(drop));
+}
+
+/// Reads and watches a tree as the collector does: beneath it with
+/// `openat2`, and with inotify, writing nothing.
+fn read_and_watch(dir: &Path) {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, inotify, openat2};
+
+    let read = dir.join("read");
+    fs::create_dir(&read).unwrap();
+    fs::write(read.join("file"), b"kept").unwrap();
+    let open_dir = || {
+        openat2(
+            CWD,
+            &read,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        )
+    };
+    let has_openat2 = open_dir().is_ok();
+    let enforced = Sandbox::new()
+        .tree(&read, Tree::Read)
+        .allow(Syscalls::ReadFiles)
+        .allow(Syscalls::Watch)
+        .apply()
+        .unwrap();
+    if has_openat2 {
+        openat2(
+            open_dir().unwrap(),
+            "file",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )
+        .unwrap();
+    } else {
+        eprintln!("openat2 fails before the sandbox; only the other calls were checked");
+    }
+    assert_eq!(fs::read(read.join("file")).unwrap(), b"kept");
+    assert_eq!(fs::read_dir(&read).unwrap().count(), 1);
+    let watches = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+    let watch = inotify::add_watch(&watches, &read, inotify::WatchFlags::CREATE).unwrap();
+    inotify::remove_watch(&watches, watch).unwrap();
+    if enforced != Enforced::Not {
+        assert_denied(fs::File::create(read.join("other")));
+        assert_denied(fs::read("/etc/hostname"));
+    }
+}
+
+fn remove_while_reading(dir: &Path) {
+    fs::write(dir.join("file"), b"kept").unwrap();
+    Sandbox::new()
+        .tree(dir, Tree::Read)
+        .allow(Syscalls::ReadFiles)
+        .apply()
+        .unwrap();
+    let _ = fs::remove_file(dir.join("file"));
 }
 
 fn assert_denied<T: std::fmt::Debug>(result: io::Result<T>) {
