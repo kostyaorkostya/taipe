@@ -253,10 +253,17 @@ pub struct ServerKey {
     public: [u8; KEY_LEN],
 }
 
+/// Returns the X25519 public key of the static private key `private`, as a
+/// handshake derives it.
+#[must_use]
+pub fn public_key(private: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    curve25519_dalek::MontgomeryPoint::mul_base_clamped(*private).to_bytes()
+}
+
 impl ServerKey {
     #[must_use]
     pub fn new(private: Zeroizing<[u8; KEY_LEN]>) -> Self {
-        let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(*private).to_bytes();
+        let public = public_key(&private);
         Self { private, public }
     }
 

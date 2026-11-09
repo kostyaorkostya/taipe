@@ -5,7 +5,9 @@ mod handshake;
 mod resolver;
 mod transport;
 
-pub use handshake::{ClientHandshake, HandshakeError, Hello, ServerHandshake, ServerKey};
+pub use handshake::{
+    ClientHandshake, HandshakeError, Hello, ServerHandshake, ServerKey, public_key,
+};
 pub use transport::{Transport, TransportError};
 
 /// Length of an X25519 key.
