@@ -164,7 +164,7 @@ impl QueryServer {
     )]
     pub fn answer_search(&mut self, reply: SearchReply, answer: Result<Page, Failure>) {
         let body = match answer {
-            Ok(page) => query_response::Body::Search(page.to_wire()),
+            Ok(page) => query_response::Body::Search(page.into_wire()),
             Err(failure) => query_response::Body::Failure(failure.into()),
         };
         self.answer(reply.id, body);
@@ -176,7 +176,7 @@ impl QueryServer {
     )]
     pub fn answer_show(&mut self, reply: ShowReply, answer: Result<Shown, Failure>) {
         let body = match answer {
-            Ok(shown) => query_response::Body::Show(shown.to_wire()),
+            Ok(shown) => query_response::Body::Show(shown.into_wire()),
             Err(failure) => query_response::Body::Failure(failure.into()),
         };
         self.answer(reply.id, body);

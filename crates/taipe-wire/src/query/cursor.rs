@@ -20,7 +20,7 @@ const OLDEST: u8 = 2;
 impl Wire for Cursor {
     type Message = Bytes;
 
-    fn to_wire(&self) -> Bytes {
+    fn into_wire(self) -> Bytes {
         let mut out = Vec::with_capacity(MAX_CURSOR);
         out.push(VERSION);
         out.extend_from_slice(&self.at.lsn.0.to_le_bytes());
@@ -41,7 +41,7 @@ impl Wire for Cursor {
         out.into()
     }
 
-    /// Reads a cursor [`to_wire`](Wire::to_wire) made, refusing bytes it could
+    /// Reads a cursor [`into_wire`](Wire::into_wire) made, refusing bytes it could
     /// not have made.
     fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
         Reader(&bytes).cursor().ok_or(Violation::Cursor)
@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn a_cursor_reads_back_as_made_and_fits_its_cap() {
         for cursor in cursors() {
-            let bytes = cursor.to_wire();
+            let bytes = cursor.into_wire();
             assert!(bytes.len() <= MAX_CURSOR);
             assert_eq!(Cursor::from_wire(bytes).ok(), Some(cursor));
         }
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn bytes_no_cursor_has_are_refused() {
         let decode = |bytes: &[u8]| Cursor::from_wire(Bytes::copy_from_slice(bytes)).ok();
-        let bytes = cursors()[1].to_wire().to_vec();
+        let bytes = cursors()[1].into_wire().to_vec();
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         let mut other = bytes.clone();

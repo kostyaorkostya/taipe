@@ -1,7 +1,7 @@
 //! The query protocol's messages to and from the core's types.
 
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use super::{SearchArgs, ShowArgs, Violation};
 pub(super) trait Wire: Sized {
     type Message;
 
-    fn to_wire(&self) -> Self::Message;
+    fn into_wire(self) -> Self::Message;
 
     fn from_wire(message: Self::Message) -> Result<Self, Violation>;
 }
@@ -153,7 +153,13 @@ impl SearchArgs {
             time,
             sessions: names(&query.filter.sessions),
             exclude_sessions: names(&query.filter.exclude_sessions),
-            kinds: query.filter.kinds.iter().map(Wire::to_wire).collect(),
+            kinds: query
+                .filter
+                .kinds
+                .iter()
+                .copied()
+                .map(Wire::into_wire)
+                .collect(),
             tools: query.filter.tools.clone(),
             order: order.into(),
             collapse: match query.collapse {
@@ -162,9 +168,19 @@ impl SearchArgs {
             }
             .into(),
             limit: query.limit.into(),
-            after: query.after.as_ref().map_or_else(Bytes::new, Wire::to_wire),
-            exclude_entries: query.exclude_entries.iter().map(Wire::to_wire).collect(),
-            exclude_texts: query.exclude_texts.iter().map(Wire::to_wire).collect(),
+            after: query.after.map_or_else(Bytes::new, Wire::into_wire),
+            exclude_entries: query
+                .exclude_entries
+                .iter()
+                .copied()
+                .map(Wire::into_wire)
+                .collect(),
+            exclude_texts: query
+                .exclude_texts
+                .iter()
+                .copied()
+                .map(Wire::into_wire)
+                .collect(),
             budget_ms: self.budget.map_or(0, |budget| {
                 u32::try_from(budget.as_millis()).unwrap_or(u32::MAX).max(1)
             }),
@@ -175,12 +191,12 @@ impl SearchArgs {
 impl Wire for ShowArgs {
     type Message = v1::ShowRequest;
 
-    fn to_wire(&self) -> v1::ShowRequest {
+    fn into_wire(self) -> v1::ShowRequest {
         v1::ShowRequest {
-            entry: Some(self.entry.to_wire()),
+            entry: Some(self.entry.into_wire()),
             before: self.before,
             after: self.after,
-            from: self.from.as_ref().map(Wire::to_wire),
+            from: self.from.map(Wire::into_wire),
         }
     }
 
@@ -200,11 +216,11 @@ impl Wire for ShowArgs {
 impl Wire for Page {
     type Message = v1::SearchResponse;
 
-    fn to_wire(&self) -> v1::SearchResponse {
+    fn into_wire(self) -> v1::SearchResponse {
         v1::SearchResponse {
-            hits: self.hits.iter().map(Wire::to_wire).collect(),
+            hits: self.hits.into_iter().map(Wire::into_wire).collect(),
             at: self.at.0,
-            next: self.next.as_ref().map_or_else(Bytes::new, Wire::to_wire),
+            next: self.next.map_or_else(Bytes::new, Wire::into_wire),
             ignored: self
                 .ignored
                 .iter()
@@ -235,27 +251,27 @@ impl Wire for Page {
 impl Wire for Hit {
     type Message = v1::Hit;
 
-    fn to_wire(&self) -> v1::Hit {
+    fn into_wire(self) -> v1::Hit {
         v1::Hit {
-            entry: Some(self.entry.to_wire()),
+            entry: Some(self.entry.into_wire()),
             doc: self.doc.n,
-            text: self.text.to_wire(),
+            text: self.text.into_wire(),
             len: self.len,
             truncated: self.truncated,
             ts_ms: self.ts.map(|ts| ts.0),
-            session: self.session.as_ref().map(|session| session.0.clone()),
-            agent: self.agent.clone(),
-            kind: self.kind.to_wire(),
-            tool: self.tool.clone(),
-            call: self.call.clone(),
+            session: self.session.map(|session| session.0),
+            agent: self.agent,
+            kind: self.kind.into_wire(),
+            tool: self.tool,
+            call: self.call,
             score: self.score,
             snippet: Some(v1::Snippet {
-                text: self.snippet.text.clone(),
+                text: self.snippet.text,
                 start: self.snippet.start as u64,
                 matches: self
                     .snippet
                     .matches
-                    .iter()
+                    .into_iter()
                     .flat_map(|range| [range.start, range.end])
                     .map(|at| u32::try_from(at).unwrap_or(u32::MAX))
                     .collect(),
@@ -301,12 +317,12 @@ impl Wire for Hit {
 impl Wire for Shown {
     type Message = v1::ShowResponse;
 
-    fn to_wire(&self) -> v1::ShowResponse {
+    fn into_wire(self) -> v1::ShowResponse {
         v1::ShowResponse {
             identity: Bytes::copy_from_slice(&self.stream.identity.0),
-            path: Bytes::copy_from_slice(self.stream.path.as_os_str().as_bytes()),
+            path: self.stream.path.into_os_string().into_vec().into(),
             generation: self.generation,
-            entries: self.entries.iter().map(Wire::to_wire).collect(),
+            entries: self.entries.into_iter().map(Wire::into_wire).collect(),
             more_before: self.more_before,
             more_after: self.more_after,
         }
@@ -333,16 +349,16 @@ impl Wire for Shown {
 impl Wire for ShownEntry {
     type Message = v1::ShownEntry;
 
-    fn to_wire(&self) -> v1::ShownEntry {
+    fn into_wire(self) -> v1::ShownEntry {
         v1::ShownEntry {
-            entry: Some(self.entry.to_wire()),
+            entry: Some(self.entry.into_wire()),
             seq: self.seq,
-            harness: self.harness.0.clone(),
+            harness: self.harness.0,
             stub: self.stub,
             redacted: self.redacted,
             doc_count: self.doc_count,
-            docs: self.docs.iter().map(Wire::to_wire).collect(),
-            more: self.more.as_ref().map(Wire::to_wire),
+            docs: self.docs.into_iter().map(Wire::into_wire).collect(),
+            more: self.more.map(Wire::into_wire),
         }
     }
 
@@ -367,17 +383,17 @@ impl Wire for ShownEntry {
 impl Wire for ShownDoc {
     type Message = v1::Doc;
 
-    fn to_wire(&self) -> v1::Doc {
+    fn into_wire(self) -> v1::Doc {
         v1::Doc {
             n: self.n,
-            kind: self.kind.to_wire(),
-            digest: self.digest.to_wire(),
+            kind: self.kind.into_wire(),
+            digest: self.digest.into_wire(),
             ts_ms: self.ts.map(|ts| ts.0),
-            session: self.session.as_ref().map(|session| session.0.clone()),
-            agent: self.agent.clone(),
-            tool: self.tool.clone(),
-            call: self.call.clone(),
-            text: self.text.clone(),
+            session: self.session.map(|session| session.0),
+            agent: self.agent,
+            tool: self.tool,
+            call: self.call,
+            text: self.text,
             start: self.start,
             len: self.len,
         }
@@ -403,10 +419,10 @@ impl Wire for ShownDoc {
 impl Wire for EntryRef {
     type Message = v1::EntryRef;
 
-    fn to_wire(&self) -> v1::EntryRef {
+    fn into_wire(self) -> v1::EntryRef {
         v1::EntryRef {
             lsn: self.lsn.0,
-            topic_chain: self.topic_chain.to_wire(),
+            topic_chain: self.topic_chain.into_wire(),
         }
     }
 
@@ -421,7 +437,7 @@ impl Wire for EntryRef {
 impl Wire for TextPosition {
     type Message = v1::TextPosition;
 
-    fn to_wire(&self) -> v1::TextPosition {
+    fn into_wire(self) -> v1::TextPosition {
         v1::TextPosition {
             doc: self.doc,
             offset: self.offset,
@@ -439,7 +455,7 @@ impl Wire for TextPosition {
 impl Wire for Digest {
     type Message = Bytes;
 
-    fn to_wire(&self) -> Bytes {
+    fn into_wire(self) -> Bytes {
         Bytes::copy_from_slice(self.as_bytes())
     }
 
@@ -456,7 +472,7 @@ impl Wire for Digest {
 impl Wire for Kind {
     type Message = i32;
 
-    fn to_wire(&self) -> i32 {
+    fn into_wire(self) -> i32 {
         let kind = match self {
             Self::Prompt => v1::Kind::Prompt,
             Self::Response => v1::Kind::Response,
