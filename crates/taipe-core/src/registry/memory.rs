@@ -42,12 +42,22 @@ impl RegistryWrite for MemoryRegistry {
         Ok(self.shared().registry.clone())
     }
 
-    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
+    fn apply_by(
+        &mut self,
+        change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
         let mut shared = self.shared();
         shared.registry.check(&change)?;
         shared.registry.apply(&change);
         let seq = shared.audit.len() as u64 + 1;
-        shared.audit.push(Audited { seq, at, change });
+        shared.audit.push(Audited {
+            seq,
+            at,
+            uid,
+            change,
+        });
         Ok(())
     }
 

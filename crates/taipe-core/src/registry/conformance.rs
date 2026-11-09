@@ -731,10 +731,14 @@ pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
         Change::RevokeIdentity { id: identity_id(2) },
         Change::DeleteTopic { id: topic_id(1) },
     ];
-    for (n, change) in (0i64..).zip(&changes) {
+    let uid = |n: u64| {
+        n.is_multiple_of(2)
+            .then_some(u32::MAX - u32::try_from(n).unwrap())
+    };
+    for (n, change) in (0u64..).zip(&changes) {
         registries
             .writer()
-            .apply(change.clone(), Timestamp(n * 10))
+            .apply_by(change.clone(), Timestamp(n.cast_signed() * 10), uid(n))
             .expect("apply");
     }
     refused(registries, create_topic(1, "c"));
@@ -743,6 +747,7 @@ pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
         .map(|(seq, change)| Audited {
             seq,
             at: Timestamp((seq.cast_signed() - 1) * 10),
+            uid: uid(seq - 1),
             change,
         })
         .collect();

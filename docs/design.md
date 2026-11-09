@@ -714,6 +714,8 @@ too; the ranking itself is tested separately.
 pub trait RegistryWrite {
     fn registry(&self) -> Result<Registry, StorageError>;
     fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError>;
+    fn apply_by(&mut self, change: Change, at: Timestamp, uid: Option<u32>)
+        -> Result<(), ChangeError>;
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
 }
 
@@ -736,14 +738,16 @@ pub enum Change {
     RevokeIdentity { id: IdentityId },
 }
 
-pub struct Audited { pub seq: u64, pub at: Timestamp, pub change: Change }
+pub struct Audited { pub seq: u64, pub at: Timestamp, pub uid: Option<u32>, pub change: Change }
 
 pub enum Access { Read, Search, Write }
 ```
 
 - The registry is a fold over changes, as the log is over appends: the
   admin server applies each change through `RegistryWrite`, and the audit
-  log is the list of changes applied, each with its time. `check` decides
+  log is the list of changes applied, each with its time and the Unix user
+  that made it, as the admin socket's peer credentials (`SO_PEERCRED`) give
+  it. `check` decides
   every change for every store, so they refuse alike; a refused change
   stores nothing.
 - A `Registry` is the whole registry at one point, deleted topics and

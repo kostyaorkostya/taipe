@@ -17,15 +17,30 @@ pub trait RegistryWrite {
     /// Returns the registry as of the last change applied.
     fn registry(&self) -> Result<Registry, StorageError>;
 
+    /// Applies `change` as [`Self::apply_by`] does, made by no user it knows.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::apply_by`].
+    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
+        self.apply_by(change, at, None)
+    }
+
     /// Applies `change` if [`Registry::check`] admits it, recording it in the
-    /// audit log at `at` in the same transaction.
+    /// audit log at `at`, made by the Unix user `uid` when it is known, in the
+    /// same transaction.
     ///
     /// # Errors
     ///
     /// Returns [`ChangeError::Refused`] if the registry refuses `change`, and
     /// [`ChangeError::Storage`] if the store fails. In both cases nothing is
     /// changed or recorded.
-    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError>;
+    fn apply_by(
+        &mut self,
+        change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError>;
 
     /// Returns the applied changes after `after`, oldest first, at most
     /// `limit` of them. The first change has `seq` 1.
@@ -195,6 +210,8 @@ pub enum Change {
 pub struct Audited {
     pub seq: u64,
     pub at: Timestamp,
+    /// The Unix user that made the change, when the writer knew it.
+    pub uid: Option<u32>,
     pub change: Change,
 }
 

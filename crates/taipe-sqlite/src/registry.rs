@@ -48,6 +48,7 @@ CREATE UNIQUE INDEX live_identity_names ON identities (name) WHERE revoked = 0;
 CREATE TABLE audit (
     seq INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
+    uid INTEGER CHECK (uid BETWEEN 0 AND 4294967295),
     kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 5),
     topic BLOB,
     identity BLOB,
@@ -147,7 +148,12 @@ impl RegistryWrite for SqliteRegistry {
         Ok(Tables(&tx).load()?)
     }
 
-    fn apply(&mut self, change: Change, at: Timestamp) -> Result<(), ChangeError> {
+    fn apply_by(
+        &mut self,
+        change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
         let mut opened = self.current()?;
         let tx = opened
             .conn
@@ -156,7 +162,7 @@ impl RegistryWrite for SqliteRegistry {
         let tables = Tables(&tx);
         tables.load()?.check(&change)?;
         tables.write(&change)?;
-        tables.record(&change, at)?;
+        tables.record(&change, at, uid)?;
         tx.commit().map_err(Error::from)?;
         Ok(())
     }
@@ -350,17 +356,19 @@ impl Tables<'_> {
         Ok(())
     }
 
-    fn record(self, change: &Change, at: Timestamp) -> Result<()> {
+    fn record(self, change: &Change, at: Timestamp, uid: Option<u32>) -> Result<()> {
         let Self(conn) = self;
         let row = AuditRow::from(change);
         conn.prepare_cached(
             "INSERT INTO audit
-                 (at, kind, topic, identity, name, public_key,
+                 (at, uid, kind, topic, identity, name, public_key,
                   can_read, can_search, can_write, can_admin)
-             VALUES (:at, :kind, :topic, :identity, :name, :key, :read, :search, :write, :admin)",
+             VALUES (:at, :uid, :kind, :topic, :identity, :name, :key,
+                     :read, :search, :write, :admin)",
         )?
         .execute(named_params! {
             ":at": at.0,
+            ":uid": uid,
             ":kind": row.kind,
             ":topic": row.topic,
             ":identity": row.identity,
@@ -376,7 +384,7 @@ impl Tables<'_> {
 
     fn audit(self, after: u64, limit: usize) -> Result<Vec<Audited>> {
         let mut stmt = self.0.prepare_cached(
-            "SELECT seq, at, kind, topic, identity, name, public_key,
+            "SELECT seq, at, uid, kind, topic, identity, name, public_key,
                     can_read, can_search, can_write, can_admin
              FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
         )?;
@@ -496,7 +504,7 @@ impl AuditRow {
         .into_change()
         .ok_or_else(|| {
             rusqlite::Error::FromSqlConversionFailure(
-                2,
+                row.as_ref().column_index("kind").unwrap_or_default(),
                 rusqlite::types::Type::Integer,
                 Box::new(FromSqlError::Other("bad audit row".into())),
             )
@@ -504,6 +512,7 @@ impl AuditRow {
         Ok(Audited {
             seq: row.get("seq")?,
             at: Timestamp(row.get("at")?),
+            uid: row.get("uid")?,
             change,
         })
     }
