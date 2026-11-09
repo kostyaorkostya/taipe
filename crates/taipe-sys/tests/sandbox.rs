@@ -54,6 +54,11 @@ const CASES: &[(&str, Case, Outcome)] = &[
         tcp_without_connect,
         Outcome::KilledBySigsys,
     ),
+    (
+        "rustix_reads_the_clock_through_the_vdso",
+        monotonic_clock,
+        Outcome::Exits,
+    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,4 +260,10 @@ fn tcp_without_connect(_: &Path) {
     let address = listener.local_addr().unwrap();
     Sandbox::new().connect(address.port()).apply().unwrap();
     let _ = TcpStream::connect(address);
+}
+
+fn monotonic_clock(_: &Path) {
+    Sandbox::new().apply().unwrap();
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    assert!(now.tv_sec > 0 || now.tv_nsec > 0);
 }

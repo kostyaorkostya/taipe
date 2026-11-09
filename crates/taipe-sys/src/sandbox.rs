@@ -310,6 +310,11 @@ impl Allowed {
         | libc::CLONE_NEWPID
         | libc::CLONE_NEWNET;
 
+    /// `PR_GET_AUXV` in the kernel's `include/uapi/linux/prctl.h`, which
+    /// `libc` defines only for Android. rustix reads the auxiliary vector
+    /// with it to find the vDSO the first time it reads a clock.
+    const PR_GET_AUXV: u32 = 0x4155_5856;
+
     /// The bits of `socket`'s type that name it, below its flags (`SOCK_TYPE_MASK` in
     /// the kernel's `include/linux/net.h`).
     const SOCK_TYPE_MASK: u64 = 0xf;
@@ -439,6 +444,7 @@ impl Allowed {
             &[
                 libc::PR_SET_NAME.cast_unsigned(),
                 libc::PR_SET_VMA.cast_unsigned(),
+                Self::PR_GET_AUXV,
             ],
         );
         self.when(libc::SYS_tgkill, 0, &[std::process::id()]);

@@ -1018,7 +1018,9 @@ prior art.
   read its flags and libc falls back to `clone`; so do `access` and
   `faccessat` in a process that opens no files, which mimalloc calls to
   count NUMA nodes. Every process may call `getcpu`, which mimalloc calls
-  as each thread starts on a host of more than one node.
+  as each thread starts on a host of more than one node, and
+  `prctl(PR_GET_AUXV)`, with which rustix finds the vDSO the first time it
+  reads a clock; without it, rustix would open `/proc/self/auxv`.
 - A filter cannot see the operations an io_uring ring carries, such as
   opening a file or a socket, so `io_uring_setup` fails with `ENOSYS` in the
   fronts and compio falls back to its poll driver. A ring's requests run
