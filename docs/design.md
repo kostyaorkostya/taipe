@@ -977,8 +977,26 @@ prior art.
   (`X-mount.idmap=` in mount(8)) that shows the files as owned by the
   collector's user is the clean option.
 - Never follows symlinks and opens regular files only, so a misconfigured or
-  hostile tree cannot make it read anything outside its roots.
+  hostile tree cannot make it read anything outside its roots. It opens
+  every path beneath its root's descriptor with `openat2` and
+  `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, or, where
+  that fails with `ENOSYS`, as before Linux 5.6 or under some seccomp
+  filters, one plain component at a time with `O_NOFOLLOW`. A walk skips
+  what is neither a directory nor a regular file, and a watch is added
+  with `IN_DONT_FOLLOW | IN_ONLYDIR`.
 - Ships bytes and does not parse them.
+- Once it has read its configuration and credential, set up its reporting
+  and resolved the server, it narrows itself as the server's processes do,
+  while it has one thread and before its runtime exists: Landlock to
+  reading its roots, to the journal's socket when it reports there, and to
+  TCP connections to the server's port; seccomp to what every process
+  needs, to opening files and directories and listing them (`openat`,
+  `openat2`, `getdents64`), to inotify, to waiting on many descriptors, and
+  to making TCP sockets and connecting them. It can create, change or
+  remove no file and make no process. `io_uring_setup` fails with `ENOSYS`,
+  so compio runs its poll driver, as in the fronts. It reports `sandboxed`
+  with how fully the kernel enforces Landlock; on the Raspberry Pi kernels,
+  which lack it, seccomp and the unit's sandbox are all there is.
 
 ### Server processes
 
@@ -1746,6 +1764,31 @@ unit's limits cap the server as a whole.
 
 ## Ingestion
 
+### Discovery and ingestion
+
+- The collector is two parts behind two traits, so that each is tested
+  against a double of the other. Discovery (`Discover`) finds the files
+  that may have changed and offers each open, with its state as opened:
+  `Roots` watches and walks the configured roots. Ingestion decides what an
+  offered file means for its stream and sends it through an `Upload`:
+  `Server`, a Noise connection to the ingest listener, or in tests a log in
+  memory. Both are trait objects, so ingestion is built once whatever it
+  runs against. One conformance suite runs against both uploads, the
+  server's against a running server.
+- Discovery runs on a task of its own and leaves what it finds, the newest
+  change per stream, for ingestion to take between answers, so ingestion
+  waits only for an answer, or with none in flight for discovery, and never
+  drops an answer half read to take a change.
+- A stream's path is its root's name followed by the file's path under the
+  root, such as `claude/<project>/<session>.jsonl`, so a root that moves
+  keeps its streams. A file whose path would pass the protocol's cap is
+  skipped.
+- Ingestion keeps as many requests in flight as the server's hello allows,
+  each stream one at a time and the streams in turn, and takes the limits
+  of each new connection's hello. It holds a stream's file open only while
+  the stream has something to send or a request in flight, so weeks of
+  quiet transcripts hold no descriptors; the next offer opens it again.
+
 ### Reading files
 
 - The collector is configured with a list of roots, each with a harness. The
@@ -1796,6 +1839,38 @@ unit's limits cap the server as a whole.
 - The newest connection of an identity fences older ones. Conditional
   appends already make a stale process harmless; fencing makes a
   misconfiguration, two live collectors sharing one identity, fail loudly.
+
+### Running the collector
+
+- `taipe-collector --config <file>` runs it. The TOML file holds `server`,
+  the ingest listener as `host:port`, resolved once as the collector
+  starts; `credential`, the file `identity issue` printed, as given if
+  absolute, else in `$CREDENTIALS_DIRECTORY` when systemd sets it, else
+  beside the configuration, as the server's key is found; `rescan`, how
+  often every root is walked whole however quiet its watches, 5 minutes by
+  default; `log`, as the server's; and a `[[root]]` table per root with its
+  `name`, its absolute `path` and its `harness`. A root's name is 1 to 64
+  bytes, not `.` or `..`, without `/` or NUL, and unique. Unknown fields are
+  refused.
+- It reconnects after a jittered backoff that starts at 1 s and doubles to
+  60 s, or after the wait a `BUSY` end named, and gives up only when
+  `FENCED` or `DENIED`.
+- SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
+  awaiting, sends `DONE`, waits up to 10 s more for the server's `End`,
+  and exits. Past either wait it drops the connection, which leaves what
+  was in flight of unknown outcome, as a crash would. It does not wait for
+  a reconnection.
+- Its exit status tells whether starting it again could help: 0 stopped by
+  a signal, 1 failed, 2 a command line, configuration or credential
+  refused, 3 its identity denied, 4 fenced by another collector holding
+  its identity. A unit sets `RestartPreventExitStatus=2 3 4` beside
+  `Restart=on-failure`.
+- A unit runs it as a user of its own, with its roots bound read-only
+  (`BindReadOnlyPaths=`, over an idmapped mount where the files are
+  another user's) into an otherwise empty tree (`TemporaryFileSystem=`),
+  its credential from `LoadCredential=`, and `IPAddressDeny=any` with
+  `IPAddressAllow=` the server's address. The roots' symlinks need not be
+  hidden, as the collector follows none.
 
 ## Parsing
 
