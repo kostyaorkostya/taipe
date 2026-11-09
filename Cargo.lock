@@ -2364,7 +2364,13 @@ name = "taipe-collector"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "jiff",
  "mimalloc",
+ "serde",
+ "taipe-core",
+ "taipe-wire",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
