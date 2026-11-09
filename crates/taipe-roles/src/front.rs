@@ -21,6 +21,7 @@ use compio::net::{TcpListener, TcpStream};
 use compio::runtime::CancelToken;
 use futures_util::future::{Either, select};
 use local_event::Event;
+use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::PublicKey;
 use taipe_ipc::Client;
@@ -89,17 +90,92 @@ impl Display for Source {
     }
 }
 
-/// How a front accepts connections and lets them go.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Accepting {
+/// How a front accepts connections and lets them go: the `accepting`
+/// section of either front's configuration.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accepting {
+    /// Handshakes in progress at once, past which the front stops accepting.
+    #[serde(default = "Accepting::default_max_handshakes")]
     pub max_handshakes: NonZeroUsize,
+    /// Handshakes in progress at once from one source, past which a new
+    /// connection from it is closed unread. Over TCP a source is an IPv4
+    /// address or an IPv6 /64.
+    #[serde(default = "Accepting::default_max_handshakes_per_source")]
     pub max_handshakes_per_source: NonZeroUsize,
+    /// The least time a connection is given for its handshake, such as `30s`.
+    /// The time itself is drawn once per server, between this and the most.
+    #[serde(
+        default = "Accepting::default_handshake_timeout_min",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
     pub handshake_timeout_min: Duration,
+    /// The most time a connection is given for its handshake, such as `90s`.
+    #[serde(
+        default = "Accepting::default_handshake_timeout_max",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
     pub handshake_timeout_max: Duration,
+    /// How long a stopping front waits for its connections to finish what
+    /// they read before it drops them, such as `10s`.
+    #[serde(
+        default = "Accepting::default_drain_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
     pub drain_timeout: Duration,
 }
 
+impl Default for Accepting {
+    fn default() -> Self {
+        Self {
+            max_handshakes: Self::default_max_handshakes(),
+            max_handshakes_per_source: Self::default_max_handshakes_per_source(),
+            handshake_timeout_min: Self::default_handshake_timeout_min(),
+            handshake_timeout_max: Self::default_handshake_timeout_max(),
+            drain_timeout: Self::default_drain_timeout(),
+        }
+    }
+}
+
+/// Why an [`Accepting`] section is refused.
+#[derive(Debug, thiserror::Error)]
+#[error("accepting.handshake_timeout_min must not be longer than handshake_timeout_max")]
+pub struct HandshakeTimeout;
+
 impl Accepting {
+    /// Checks what the fields' types cannot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandshakeTimeout`] if the least handshake timeout exceeds the
+    /// most.
+    pub fn validate(&self) -> Result<(), HandshakeTimeout> {
+        if self.handshake_timeout_min > self.handshake_timeout_max {
+            return Err(HandshakeTimeout);
+        }
+        Ok(())
+    }
+
+    fn default_max_handshakes() -> NonZeroUsize {
+        const { NonZeroUsize::new(128).unwrap() }
+    }
+
+    fn default_max_handshakes_per_source() -> NonZeroUsize {
+        const { NonZeroUsize::new(16).unwrap() }
+    }
+
+    fn default_handshake_timeout_min() -> Duration {
+        Duration::from_secs(30)
+    }
+
+    fn default_handshake_timeout_max() -> Duration {
+        Duration::from_secs(90)
+    }
+
+    fn default_drain_timeout() -> Duration {
+        Duration::from_secs(10)
+    }
+
     /// Draws the time a connection is given for its handshake, once per
     /// server, so that how long a bad hello is held tells nothing about the
     /// hello and does not vary between connections for a prober to sample.

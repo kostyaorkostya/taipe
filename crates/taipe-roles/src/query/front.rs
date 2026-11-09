@@ -27,8 +27,8 @@ use tracing::{debug, error, warn};
 use super::schedule::{self, Next, Scheduler};
 use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
 use crate::acl::{Acl, AclError, Authorize};
-use crate::front::{self as shared, Accepting, Connection, Front as _, Gate, OpenGuard, Session};
-pub use crate::front::{Listener, Source};
+use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
+pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 
 /// What a request is assumed to cost before its identity's requests were
 /// measured.
@@ -102,33 +102,8 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub idle_timeout: Duration,
-    /// How long a stopping front waits for its connections to finish what
-    /// they read before it drops them, such as `10s`.
-    #[serde(
-        default = "Config::default_drain_timeout",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub drain_timeout: Duration,
-    /// Handshakes in progress at once, past which the front stops accepting.
-    #[serde(default = "Config::default_max_handshakes")]
-    pub max_handshakes: NonZeroUsize,
-    /// Handshakes in progress at once from one source, past which a new
-    /// connection from it is closed unread.
-    #[serde(default = "Config::default_max_handshakes_per_source")]
-    pub max_handshakes_per_source: NonZeroUsize,
-    /// The least time a connection is given for its handshake, such as `30s`.
-    /// The time itself is drawn once per server, between this and the most.
-    #[serde(
-        default = "Config::default_handshake_timeout_min",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub handshake_timeout_min: Duration,
-    /// The most time a connection is given for its handshake, such as `90s`.
-    #[serde(
-        default = "Config::default_handshake_timeout_max",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub handshake_timeout_max: Duration,
+    #[serde(default)]
+    pub accepting: Accepting,
 }
 
 impl Default for Config {
@@ -146,11 +121,7 @@ impl Default for Config {
             min_run: Self::default_min_run(),
             retry_after: Self::default_retry_after(),
             idle_timeout: Self::default_idle_timeout(),
-            drain_timeout: Self::default_drain_timeout(),
-            max_handshakes: Self::default_max_handshakes(),
-            max_handshakes_per_source: Self::default_max_handshakes_per_source(),
-            handshake_timeout_min: Self::default_handshake_timeout_min(),
-            handshake_timeout_max: Self::default_handshake_timeout_max(),
+            accepting: Accepting::default(),
         }
     }
 }
@@ -160,14 +131,11 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::HandshakeTimeout`] if the least handshake
-    /// timeout exceeds the most, and [`ConfigError::Budget`] if a budget is
-    /// shorter than [`Self::least_budget`] or the search budget longer than
-    /// its maximum.
+    /// Returns [`ConfigError::Accepting`] if the `accepting` section is
+    /// refused, and [`ConfigError::Budget`] if a budget is shorter than
+    /// [`Self::least_budget`] or the search budget longer than its maximum.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.handshake_timeout_min > self.handshake_timeout_max {
-            return Err(ConfigError::HandshakeTimeout);
-        }
+        self.accepting.validate()?;
         let least = self.least_budget();
         if !(least..=self.max_search_budget).contains(&self.search_budget)
             || self.show_budget < least
@@ -183,16 +151,6 @@ impl Config {
     #[must_use]
     pub fn least_budget(&self) -> Duration {
         self.min_run.saturating_mul(2)
-    }
-
-    fn accepting(&self) -> Accepting {
-        Accepting {
-            max_handshakes: self.max_handshakes,
-            max_handshakes_per_source: self.max_handshakes_per_source,
-            handshake_timeout_min: self.handshake_timeout_min,
-            handshake_timeout_max: self.handshake_timeout_max,
-            drain_timeout: self.drain_timeout,
-        }
     }
 
     fn schedule(&self, lanes: usize) -> schedule::Config {
@@ -254,34 +212,14 @@ impl Config {
     fn default_idle_timeout() -> Duration {
         Duration::from_secs(30)
     }
-
-    fn default_drain_timeout() -> Duration {
-        Duration::from_secs(10)
-    }
-
-    fn default_max_handshakes() -> NonZeroUsize {
-        const { NonZeroUsize::new(1024).unwrap() }
-    }
-
-    fn default_max_handshakes_per_source() -> NonZeroUsize {
-        const { NonZeroUsize::new(16).unwrap() }
-    }
-
-    fn default_handshake_timeout_min() -> Duration {
-        Duration::from_secs(30)
-    }
-
-    fn default_handshake_timeout_max() -> Duration {
-        Duration::from_secs(90)
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("the query front needs at least one worker channel")]
     NoWorker,
-    #[error("query.handshake_timeout_min must not be longer than handshake_timeout_max")]
-    HandshakeTimeout,
+    #[error("query.{0}")]
+    Accepting(#[from] HandshakeTimeout),
     #[error(
         "query.search_budget must lie between twice min_run and max_search_budget, \
          and show_budget must be at least twice min_run"
@@ -352,7 +290,7 @@ impl Front {
         });
         compio::runtime::spawn(Rc::clone(&work).dispatch()).detach();
         Ok(Self {
-            gate: Gate::new(Self::SERVICE, key, acl, config.accepting()),
+            gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
             config,
             work,
             open: Cell::new(0),

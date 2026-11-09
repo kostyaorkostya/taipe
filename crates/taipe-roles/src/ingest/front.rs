@@ -24,8 +24,8 @@ use tracing::{debug, warn};
 
 use super::{Append, AppendError, Head, Ingest, LogError};
 use crate::acl::{AclError, Authorize};
-use crate::front::{self as shared, Accepting, Connection, Front as _, Gate, OpenGuard, Session};
-pub use crate::front::{Listener, Source};
+use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
+pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,34 +53,8 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub retry_after: Duration,
-    /// How long a stopping front waits for its connections to finish what
-    /// they read before it drops them, such as `10s`.
-    #[serde(
-        default = "Config::default_drain_timeout",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub drain_timeout: Duration,
-    /// Handshakes in progress at once, past which the front stops accepting.
-    #[serde(default = "Config::default_max_handshakes")]
-    pub max_handshakes: NonZeroUsize,
-    /// Handshakes in progress at once from one source, past which a new
-    /// connection from it is closed unread. Over TCP a source is an IPv4
-    /// address or an IPv6 /64.
-    #[serde(default = "Config::default_max_handshakes_per_source")]
-    pub max_handshakes_per_source: NonZeroUsize,
-    /// The least time a connection is given for its handshake, such as `30s`.
-    /// The time itself is drawn once per server, between this and the most.
-    #[serde(
-        default = "Config::default_handshake_timeout_min",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub handshake_timeout_min: Duration,
-    /// The most time a connection is given for its handshake, such as `90s`.
-    #[serde(
-        default = "Config::default_handshake_timeout_max",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub handshake_timeout_max: Duration,
+    #[serde(default)]
+    pub accepting: Accepting,
 }
 
 impl Default for Config {
@@ -91,11 +65,7 @@ impl Default for Config {
             memory_budget: Self::default_memory_budget(),
             max_connections: Self::default_max_connections(),
             retry_after: Self::default_retry_after(),
-            drain_timeout: Self::default_drain_timeout(),
-            max_handshakes: Self::default_max_handshakes(),
-            max_handshakes_per_source: Self::default_max_handshakes_per_source(),
-            handshake_timeout_min: Self::default_handshake_timeout_min(),
-            handshake_timeout_max: Self::default_handshake_timeout_max(),
+            accepting: Accepting::default(),
         }
     }
 }
@@ -121,38 +91,16 @@ impl Config {
         Duration::from_secs(5)
     }
 
-    fn default_drain_timeout() -> Duration {
-        Duration::from_secs(10)
-    }
-
-    fn default_max_handshakes() -> NonZeroUsize {
-        const { NonZeroUsize::new(1024).unwrap() }
-    }
-
-    fn default_max_handshakes_per_source() -> NonZeroUsize {
-        const { NonZeroUsize::new(16).unwrap() }
-    }
-
-    fn default_handshake_timeout_min() -> Duration {
-        Duration::from_secs(30)
-    }
-
-    fn default_handshake_timeout_max() -> Duration {
-        Duration::from_secs(90)
-    }
-
     /// Checks what the fields' types cannot.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::HandshakeTimeout`] if the least handshake
-    /// timeout exceeds the most, and [`ConfigError::BudgetTooSmall`] if the
-    /// memory budget cannot hold one connection's window of appends as long
-    /// as the ceiling, which would turn a lone collector away.
+    /// Returns [`ConfigError::Accepting`] if the `accepting` section is
+    /// refused, and [`ConfigError::BudgetTooSmall`] if the memory budget
+    /// cannot hold one connection's window of appends as long as the ceiling,
+    /// which would turn a lone collector away.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.handshake_timeout_min > self.handshake_timeout_max {
-            return Err(ConfigError::HandshakeTimeout);
-        }
+        self.accepting.validate()?;
         if self.memory_budget
             < self
                 .line_ceiling
@@ -163,22 +111,12 @@ impl Config {
         }
         Ok(())
     }
-
-    fn accepting(&self) -> Accepting {
-        Accepting {
-            max_handshakes: self.max_handshakes,
-            max_handshakes_per_source: self.max_handshakes_per_source,
-            handshake_timeout_min: self.handshake_timeout_min,
-            handshake_timeout_max: self.handshake_timeout_max,
-            drain_timeout: self.drain_timeout,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("ingest.handshake_timeout_min must not be longer than handshake_timeout_max")]
-    HandshakeTimeout,
+    #[error("ingest.{0}")]
+    Accepting(#[from] HandshakeTimeout),
     #[error("ingest.memory_budget must hold at least a whole window of the largest appends")]
     BudgetTooSmall,
 }
@@ -215,7 +153,7 @@ impl Front {
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         Ok(Self {
-            gate: Gate::new(Self::SERVICE, key, acl, config.accepting()),
+            gate: Gate::new(Self::SERVICE, key, acl, config.accepting),
             hello: ingest::Hello {
                 line_ceiling: config.line_ceiling.get(),
                 max_in_flight: config.max_in_flight.get(),

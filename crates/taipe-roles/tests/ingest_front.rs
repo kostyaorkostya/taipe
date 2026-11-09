@@ -26,7 +26,7 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::ingest::front::{Config, Front, Listener, Source};
+use taipe_roles::ingest::front::{Accepting, Config, Front, Listener, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
@@ -44,11 +44,14 @@ const CONFIG: Config = Config {
     memory_budget: 64 << 20,
     max_connections: NonZeroUsize::new(64).unwrap(),
     retry_after: Duration::from_secs(5),
-    drain_timeout: Duration::from_secs(10),
+    accepting: ACCEPTING,
+};
+const ACCEPTING: Accepting = Accepting {
     max_handshakes: NonZeroUsize::new(64).unwrap(),
     max_handshakes_per_source: NonZeroUsize::new(16).unwrap(),
     handshake_timeout_min: Duration::from_secs(10),
     handshake_timeout_max: Duration::from_secs(10),
+    drain_timeout: Duration::from_secs(10),
 };
 
 /// Returns the X25519 public key of the private key of `n` bytes.
@@ -623,7 +626,10 @@ async fn a_collector_appends_through_the_accept_loop() {
 #[compio::test]
 async fn a_source_past_its_handshakes_is_closed_unread() {
     let config = Config {
-        max_handshakes_per_source: NonZeroUsize::new(2).unwrap(),
+        accepting: Accepting {
+            max_handshakes_per_source: NonZeroUsize::new(2).unwrap(),
+            ..ACCEPTING
+        },
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -641,7 +647,10 @@ async fn a_source_past_its_handshakes_is_closed_unread() {
 #[compio::test]
 async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
     let config = Config {
-        max_handshakes: NonZeroUsize::MIN,
+        accepting: Accepting {
+            max_handshakes: NonZeroUsize::MIN,
+            ..ACCEPTING
+        },
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -664,8 +673,11 @@ async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
 #[compio::test]
 async fn an_idle_connection_is_closed_at_the_handshake_timeout() {
     let config = Config {
-        handshake_timeout_min: Duration::from_millis(300),
-        handshake_timeout_max: Duration::from_millis(300),
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_millis(300),
+            handshake_timeout_max: Duration::from_millis(300),
+            ..ACCEPTING
+        },
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -718,8 +730,11 @@ fn listen_until(
 #[compio::test]
 async fn stopping_closes_handshakes_in_progress_at_once() {
     let config = Config {
-        handshake_timeout_min: Duration::from_secs(60),
-        handshake_timeout_max: Duration::from_secs(60),
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(60),
+            handshake_timeout_max: Duration::from_secs(60),
+            ..ACCEPTING
+        },
         ..CONFIG
     };
     let (front, _, _running) = front_with(config).await;
@@ -769,7 +784,10 @@ async fn stalled_front(config: Config) -> Rc<Front> {
 #[compio::test]
 async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     let config = Config {
-        drain_timeout: Duration::from_millis(300),
+        accepting: Accepting {
+            drain_timeout: Duration::from_millis(300),
+            ..ACCEPTING
+        },
         ..CONFIG
     };
     let front = stalled_front(config).await;

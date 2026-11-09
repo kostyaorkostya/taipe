@@ -482,6 +482,18 @@ fn configs_keep_storage_apart_from_each_role() {
     assert!(toml::from_str::<QueryFrontConfig>("[query]\ndata = \"/x\"\n").is_err());
     assert!(toml::from_str::<QueryFrontConfig>("[query]\nmax_in_flight = 0\n").is_err());
     assert!(toml::from_str::<IngestFrontConfig>("[ingest]\nline_ceiling = 0\n").is_err());
+    let accepting: QueryFrontConfig =
+        toml::from_str("[query.accepting]\nmax_handshakes = 8\ndrain_timeout = \"3s\"\n").unwrap();
+    assert_eq!(accepting.query.accepting.max_handshakes.get(), 8);
+    assert_eq!(
+        accepting.query.accepting.drain_timeout,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        accepting.query.accepting.max_handshakes_per_source.get(),
+        16
+    );
+    assert!(toml::from_str::<IngestFrontConfig>("[ingest]\nmax_handshakes = 8\n").is_err());
 }
 
 #[compio::test]

@@ -24,7 +24,7 @@ use taipe_core::search::{
 };
 use taipe_ipc::{BuildId, Cancels, Client};
 use taipe_roles::acl::{self, Acl};
-use taipe_roles::query::front::{Config, Front};
+use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use taipe_wire::query::{
@@ -42,8 +42,11 @@ const MAX_FRAME: usize = 1 << 21;
 
 fn config() -> Config {
     Config {
-        handshake_timeout_min: Duration::from_secs(10),
-        handshake_timeout_max: Duration::from_secs(10),
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(10),
+            handshake_timeout_max: Duration::from_secs(10),
+            ..Accepting::default()
+        },
         ..Config::default()
     }
 }
