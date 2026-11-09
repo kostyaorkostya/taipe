@@ -854,3 +854,183 @@ fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
         "{stderr}"
     );
 }
+
+/// Connects as [`taipe::TcpDial`] does, but waits a second at most for each
+/// handshake: a hello from an identity the query ACL server has not loaded
+/// yet goes unanswered, and the next one is answered once it has.
+struct Polling(taipe::TcpDial);
+
+impl taipe::Dial for Polling {
+    type Stream = std::net::TcpStream;
+
+    fn dial(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<
+        taipe_client::Connection<std::net::TcpStream, taipe_wire::query::QueryClient>,
+        taipe_client::ConnectError,
+    > {
+        self.0.dial(deadline.min(Instant::now() + HANDSHAKE_WAIT))
+    }
+
+    fn server(&self) -> &str {
+        self.0.server()
+    }
+}
+
+/// Runs the query CLI with `args` and returns whether it succeeded, with
+/// what it printed.
+fn query_cli(dial: &mut Polling, args: &[&str]) -> (bool, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let parsed = taipe::args::parse("taipe", args).unwrap();
+    let code = taipe::execute(
+        parsed.command,
+        "taipe",
+        args,
+        jiff::Timestamp::now(),
+        dial,
+        &mut out,
+        &mut err,
+    );
+    (
+        code == std::process::ExitCode::SUCCESS,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn prompt(uuid: &str, ts: &str, text: &str) -> String {
+    format!(
+        r#"{{"type":"user","uuid":"{uuid}","sessionId":"s-1","timestamp":"{ts}","version":"2.1.285","message":{{"role":"user","content":"{text}"}}}}"#
+    ) + "\n"
+}
+
+#[compio::test]
+async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = Instant::now() + WITHIN;
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
+    cli(&socket, &["topic", "create", "work"]);
+    let writer = json(cli(
+        &socket,
+        &[
+            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
+        ],
+    ));
+    let reader = cli(
+        &socket,
+        &[
+            "identity",
+            "issue",
+            "agent",
+            "--caps",
+            "read,search",
+            "--topic",
+            "work",
+        ],
+    );
+    let credential = dir.path().join("agent.json");
+    std::fs::write(&credential, reader).unwrap();
+
+    let private = <[u8; 32]>::from_hex(writer["private_key"].as_str().unwrap()).unwrap();
+    let mut collector = Collector::connect_as(&server, &private).await;
+    let mut head = log::Head::empty(0);
+    for (uuid, ts, text) in [
+        ("u-1", "2026-11-09T10:00:00Z", "set up the build"),
+        (
+            "u-2",
+            "2026-11-09T10:01:00Z",
+            "zigbuild says connection refused",
+        ),
+        ("u-3", "2026-11-09T10:02:00Z", "try the other port"),
+    ] {
+        head = collector.append(head, &prompt(uuid, ts, text)).await;
+    }
+    collector.finish().await;
+
+    let address = server.address("query");
+    let mut dial = Polling(taipe::TcpDial {
+        server: address.to_string(),
+        addresses: vec![address],
+        credential: taipe_client::Credential::load(&credential).unwrap(),
+    });
+    let deadline = Instant::now() + WITHIN;
+    let found = loop {
+        let (ok, out, err) = query_cli(&mut dial, &["search", "zigbuild", "refused"]);
+        if ok && out.contains("zigbuild") {
+            break out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never found: {out}{err}; the server reported {:#?}",
+            server.lines.lock().unwrap()
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    let first = found.lines().next().unwrap();
+    assert!(
+        first.contains("prompt  2026-11-09T10:01:00Z  session s-1"),
+        "{found}"
+    );
+    assert!(
+        found.contains("[[zigbuild]] says connection [[refused]]"),
+        "{found}"
+    );
+    assert!(found.contains("-- 1 hit"), "{found}");
+
+    let named = first.split(' ').next().unwrap();
+    let (ok, shown, err) = query_cli(&mut dial, &["show", named, "-C", "1"]);
+    assert!(ok, "{err}");
+    let texts: Vec<&str> = shown
+        .lines()
+        .filter_map(|line| line.strip_prefix("        "))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "set up the build",
+            "zigbuild says connection refused",
+            "try the other port"
+        ],
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("> {named}")), "{shown}");
+
+    let (ok, session, err) = query_cli(&mut dial, &["session", "s-1", "--json"]);
+    assert!(ok, "{err}");
+    let session = json(session);
+    let listed: Vec<&str> = session["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["snippet"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "set up the build",
+            "zigbuild says connection refused",
+            "try the other port"
+        ]
+    );
+    let killed: Vec<_> = server
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("killed"))
+        })
+        .cloned()
+        .collect();
+    assert!(killed.is_empty(), "{killed:#?}");
+}

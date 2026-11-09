@@ -2310,8 +2310,21 @@ dependencies = [
 name = "taipe"
 version = "0.1.0"
 dependencies = [
- "compio",
+ "argh",
+ "blake3",
+ "jiff",
  "mimalloc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "taipe-client",
+ "taipe-core",
+ "taipe-sys",
+ "taipe-wire",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -2462,6 +2475,8 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
+ "taipe",
+ "taipe-client",
  "taipe-core",
  "taipe-ipc",
  "taipe-parsers",

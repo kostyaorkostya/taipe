@@ -1,0 +1,130 @@
+//! The CLI's configuration file: where the server listens for queries, and
+//! the credential to connect with.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, PartialEq)]
+pub struct Config {
+    /// The query listener, as `host:port`.
+    pub server: String,
+    /// The credential `taipe-server admin identity issue` printed.
+    pub credential: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    server: String,
+    credential: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("no configuration file given, and neither XDG_CONFIG_HOME nor HOME is set")]
+    NoPath,
+    #[error("cannot read the configuration {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("the configuration {} is not valid: {source}", path.display())]
+    Toml {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+}
+
+/// Returns `$XDG_CONFIG_HOME/taipe/query.toml`, or `~/.config` in its stead
+/// as the XDG Base Directory specification says, reading the environment
+/// through `var`.
+pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+    var("XDG_CONFIG_HOME")
+        .and_then(absolute)
+        .or_else(|| {
+            var("HOME")
+                .and_then(absolute)
+                .map(|home| home.join(".config"))
+        })
+        .map(|config| config.join("taipe").join("query.toml"))
+}
+
+impl Config {
+    /// Reads the configuration at `path`; a relative credential path is
+    /// taken from the file's directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the file cannot be read or is not a
+    /// configuration.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        let file: File = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.to_owned(),
+            source,
+        })?;
+        let directory = path.parent().unwrap_or(Path::new(""));
+        Ok(Self {
+            server: file.server,
+            credential: directory.join(file.credential),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_follows_xdg() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        assert_eq!(
+            default_path(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])),
+            Some(PathBuf::from("/x/taipe/query.toml"))
+        );
+        assert_eq!(
+            default_path(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.config/taipe/query.toml"))
+        );
+        assert_eq!(default_path(env(&[])), None);
+    }
+
+    #[test]
+    fn a_relative_credential_is_beside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        std::fs::write(
+            &path,
+            "server = \"archive:4434\"\ncredential = \"cli.json\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap(),
+            Config {
+                server: "archive:4434".to_owned(),
+                credential: dir.path().join("cli.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        std::fs::write(&path, "server = \"a:1\"\ncredential = \"c\"\nport = 1\n").unwrap();
+        assert!(matches!(Config::load(&path), Err(ConfigError::Toml { .. })));
+    }
+}

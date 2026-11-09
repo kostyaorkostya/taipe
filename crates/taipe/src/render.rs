@@ -1,0 +1,564 @@
+//! Pages and shown entries as an agent reads them: text by default, JSON on
+//! request. Their text is untrusted, so text output escapes whatever could
+//! steer a terminal or reorder what is shown.
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+
+use serde_json::{Value, json};
+use taipe_core::index::Timestamp;
+use taipe_core::search::{EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry};
+use taipe_wire::query::CursorBytes;
+
+use crate::args::kind_name;
+use crate::token::{Position, Ref, Text};
+
+/// Returns `text` with each character that is a control, other than tab
+/// and, in `lines`, newline, or that reorders text, written as `\u{…}`.
+pub fn escape(text: &str, lines: bool) -> Cow<'_, str> {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\t' && !(lines && c == '\n'))
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    };
+    if !text.contains(hidden) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if hidden(c) {
+            let _ = write!(escaped, "\\u{{{:x}}}", u32::from(c));
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn time(ts: Timestamp) -> String {
+    jiff::Timestamp::from_millisecond(ts.0).map_or_else(
+        |_| ts.0.to_string(),
+        |at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    )
+}
+
+fn time_json(ts: Option<Timestamp>) -> Value {
+    ts.map_or(Value::Null, |ts| Value::String(time(ts)))
+}
+
+/// Writes `text` indented by `indent`, each of its lines escaped.
+fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
+    for line in escape(text, true).split('\n') {
+        writeln!(out, "{indent}{line}")?;
+    }
+    Ok(())
+}
+
+/// What produced a doc, as its header line says it.
+fn origin(
+    kind: taipe_core::index::Kind,
+    tool: Option<&str>,
+    ts: Option<Timestamp>,
+    session: Option<&str>,
+    agent: Option<&str>,
+) -> String {
+    let mut line = kind_name(kind).to_owned();
+    if let Some(tool) = tool {
+        let _ = write!(line, " {}", escape(tool, false));
+    }
+    if let Some(ts) = ts {
+        let _ = write!(line, "  {}", time(ts));
+    }
+    if let Some(session) = session {
+        let _ = write!(line, "  session {}", escape(session, false));
+    }
+    if let Some(agent) = agent {
+        let _ = write!(line, "  agent {}", escape(agent, false));
+    }
+    line
+}
+
+/// A page of a search, with the command that gives the next one.
+pub struct Results<'a> {
+    pub page: &'a Page<CursorBytes>,
+    /// The search's `exclude_entries`, which `page.ignored` indexes.
+    pub excluded: &'a [EntryRef],
+    /// The cursor of the next page, if there is one.
+    pub next: Option<String>,
+    /// The command line that gives the next page.
+    pub next_command: Option<String>,
+}
+
+impl Results<'_> {
+    fn ignored(&self) -> impl Iterator<Item = Ref> {
+        self.page
+            .ignored
+            .iter()
+            .filter_map(|&at| self.excluded.get(at))
+            .map(|&entry| Ref(entry))
+    }
+
+    pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        for hit in &self.page.hits {
+            hit_text(out, hit)?;
+        }
+        let count = self.page.hits.len();
+        let noun = if count == 1 { "hit" } else { "hits" };
+        writeln!(out, "-- {count} {noun}, index at {}", self.page.at.0)?;
+        if let Some(command) = &self.next_command {
+            writeln!(out, "-- next page: {command}")?;
+        }
+        let ignored: Vec<String> = self.ignored().map(|entry| entry.to_string()).collect();
+        if !ignored.is_empty() {
+            writeln!(
+                out,
+                "-- not held by the index as named, so not excluded: {}",
+                ignored.join(" ")
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn json(&self, out: &mut impl Write) -> io::Result<()> {
+        let value = json!({
+            "hits": self.page.hits.iter().map(hit_json).collect::<Vec<_>>(),
+            "at": self.page.at.0,
+            "next_cursor": self.next,
+            "ignored": self.ignored().map(|entry| entry.to_string()).collect::<Vec<_>>(),
+        });
+        writeln!(out, "{value}")
+    }
+}
+
+fn hit_text(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
+    let mut header = format!(
+        "{}  {}",
+        Ref(hit.entry),
+        origin(
+            hit.kind,
+            hit.tool.as_deref(),
+            hit.ts,
+            hit.session.as_ref().map(|session| session.0.as_str()),
+            hit.agent.as_deref(),
+        )
+    );
+    if let Some(score) = hit.score {
+        let _ = write!(header, "  score {score:.2}");
+    }
+    let _ = write!(header, "  {} bytes  text {}", hit.len, Text(hit.text));
+    if hit.truncated {
+        header.push_str("  stub");
+    }
+    writeln!(out, "{header}")?;
+    let snippet = &hit.snippet;
+    let mut marked = String::new();
+    if snippet.start > 0 {
+        marked.push('…');
+    }
+    let mut at = 0;
+    for range in &snippet.matches {
+        let (Some(before), Some(matched)) = (
+            snippet.text.get(at..range.start),
+            snippet.text.get(range.clone()),
+        ) else {
+            break;
+        };
+        let _ = write!(marked, "{before}[[{matched}]]");
+        at = range.end;
+    }
+    marked.push_str(snippet.text.get(at..).unwrap_or_default());
+    if (snippet.start + snippet.text.len()) < usize::try_from(hit.len).unwrap_or(usize::MAX) {
+        marked.push('…');
+    }
+    block(out, "    ", &marked)
+}
+
+fn hit_json(hit: &Hit) -> Value {
+    json!({
+        "ref": Ref(hit.entry).to_string(),
+        "doc": hit.doc.n,
+        "text": Text(hit.text).to_string(),
+        "len": hit.len,
+        "stub": hit.truncated,
+        "time": time_json(hit.ts),
+        "session": hit.session.as_ref().map(|session| &session.0),
+        "agent": hit.agent,
+        "kind": kind_name(hit.kind),
+        "tool": hit.tool,
+        "call": hit.call,
+        "score": hit.score,
+        "snippet": {
+            "text": hit.snippet.text,
+            "start": hit.snippet.start,
+            "matches": hit.snippet.matches.iter().map(|range| [range.start, range.end]).collect::<Vec<_>>(),
+        },
+    })
+}
+
+/// An entry and the entries around it, with the commands that show more.
+pub struct Entries<'a> {
+    pub shown: &'a Shown,
+    pub named: EntryRef,
+    pub program: &'a str,
+}
+
+impl Entries<'_> {
+    pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        let shown = self.shown;
+        let path = String::from_utf8_lossy(shown.stream.path.as_os_str().as_bytes());
+        writeln!(
+            out,
+            "{}  generation {}  identity {}",
+            escape(&path, false),
+            shown.generation,
+            hex(&shown.stream.identity.0)
+        )?;
+        if let (true, Some(first)) = (shown.more_before, shown.entries.first()) {
+            writeln!(
+                out,
+                "-- earlier: {} show {} -B 10",
+                self.program,
+                Ref(first.entry)
+            )?;
+        }
+        for entry in &shown.entries {
+            self.entry_text(out, entry)?;
+        }
+        if let (true, Some(last)) = (shown.more_after, shown.entries.last()) {
+            writeln!(
+                out,
+                "-- later: {} show {} -A 10",
+                self.program,
+                Ref(last.entry)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn entry_text(&self, out: &mut impl Write, entry: &ShownEntry) -> io::Result<()> {
+        let marker = if entry.entry == self.named { '>' } else { ' ' };
+        let mut header = format!(
+            "{marker} {}  seq {}  {}",
+            Ref(entry.entry),
+            entry.seq,
+            escape(&entry.harness.0, false)
+        );
+        if entry.stub {
+            header.push_str("  stub");
+        }
+        if entry.redacted {
+            header.push_str("  redacted");
+        }
+        let left = (entry.doc_count as usize).saturating_sub(entry.docs.len());
+        if left > 0 {
+            let _ = write!(header, "  {left} more docs");
+        }
+        writeln!(out, "{header}")?;
+        for doc in &entry.docs {
+            doc_text(out, doc)?;
+        }
+        if let Some(more) = entry.more {
+            writeln!(
+                out,
+                "    -- continues: {} show {} --from {}",
+                self.program,
+                Ref(entry.entry),
+                Position(more)
+            )?;
+        } else if entry.entry != self.named && is_cut(entry) {
+            writeln!(
+                out,
+                "    -- cut short: {} show {}",
+                self.program,
+                Ref(entry.entry)
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn json(&self, out: &mut impl Write) -> io::Result<()> {
+        let shown = self.shown;
+        let value = json!({
+            "path": String::from_utf8_lossy(shown.stream.path.as_os_str().as_bytes()),
+            "identity": hex(&shown.stream.identity.0),
+            "generation": shown.generation,
+            "more_before": shown.more_before,
+            "more_after": shown.more_after,
+            "entries": shown.entries.iter().map(|entry| json!({
+                "ref": Ref(entry.entry).to_string(),
+                "named": entry.entry == self.named,
+                "seq": entry.seq,
+                "harness": entry.harness.0,
+                "stub": entry.stub,
+                "redacted": entry.redacted,
+                "doc_count": entry.doc_count,
+                "docs": entry.docs.iter().map(doc_json).collect::<Vec<_>>(),
+                "more_from": entry.more.map(|more| Position(more).to_string()),
+            })).collect::<Vec<_>>(),
+        });
+        writeln!(out, "{value}")
+    }
+}
+
+fn is_cut(entry: &ShownEntry) -> bool {
+    entry.docs.len() < entry.doc_count as usize
+        || entry
+            .docs
+            .iter()
+            .any(|doc| doc.start > 0 || doc.start + (doc.text.len() as u64) < doc.len)
+}
+
+fn doc_text(out: &mut impl Write, doc: &ShownDoc) -> io::Result<()> {
+    writeln!(
+        out,
+        "    [{}] {}",
+        doc.n,
+        origin(
+            doc.kind,
+            doc.tool.as_deref(),
+            doc.ts,
+            doc.session.as_ref().map(|session| session.0.as_str()),
+            doc.agent.as_deref(),
+        )
+    )?;
+    let mut text = String::new();
+    if doc.start > 0 {
+        text.push('…');
+    }
+    text.push_str(&doc.text);
+    let end = doc.start + doc.text.len() as u64;
+    if end < doc.len {
+        let _ = write!(text, "… ({} more bytes)", doc.len - end);
+    }
+    block(out, "        ", &text)
+}
+
+fn doc_json(doc: &ShownDoc) -> Value {
+    json!({
+        "n": doc.n,
+        "kind": kind_name(doc.kind),
+        "text_digest": Text(doc.digest).to_string(),
+        "time": time_json(doc.ts),
+        "session": doc.session.as_ref().map(|session| &session.0),
+        "agent": doc.agent,
+        "tool": doc.tool,
+        "call": doc.call,
+        "text": doc.text,
+        "start": doc.start,
+        "len": doc.len,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use proptest::prelude::*;
+    use taipe_core::index::{DocId, Kind, SessionId};
+    use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
+    use taipe_core::search::{Snippet, TextPosition};
+
+    use super::*;
+
+    fn entry(lsn: u64) -> EntryRef {
+        EntryRef {
+            lsn: Lsn(lsn),
+            topic_chain: Digest::of(&lsn.to_le_bytes()),
+        }
+    }
+
+    fn hit(text: &str) -> Hit {
+        Hit {
+            doc: DocId { lsn: Lsn(4), n: 0 },
+            entry: entry(4),
+            text: Digest::of(text.as_bytes()),
+            len: 1000,
+            truncated: false,
+            ts: Some(Timestamp(1_762_689_600_000)),
+            session: Some(SessionId::from("s-1")),
+            agent: None,
+            kind: Kind::ToolOutput,
+            tool: Some("Bash".to_owned()),
+            call: None,
+            score: Some(0.5),
+            snippet: Snippet {
+                text: text.to_owned(),
+                start: 10,
+                matches: vec![Range { start: 4, end: 9 }],
+            },
+        }
+    }
+
+    fn rendered(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
+        let mut out = Vec::new();
+        write(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn escapes_what_steers_a_terminal_or_reorders_text() {
+        assert_eq!(escape("plain\ttext", false), "plain\ttext");
+        assert_eq!(escape("a\x1b[2Jb", true), "a\\u{1b}[2Jb");
+        assert_eq!(escape("a\rb\nc", true), "a\\u{d}b\nc");
+        assert_eq!(escape("a\nb", false), "a\\u{a}b");
+        assert_eq!(
+            escape("\u{202e}evil\u{2066}", true),
+            "\\u{202e}evil\\u{2066}"
+        );
+        assert_eq!(escape("\u{9b}31m", true), "\\u{9b}31m");
+    }
+
+    proptest! {
+        #[test]
+        fn escaped_text_holds_no_control_but_newline_and_tab(text in any::<String>()) {
+            let escaped = escape(&text, true);
+            prop_assert!(escaped.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
+            let reordering = ['\u{202e}', '\u{2066}', '\u{200f}'];
+            prop_assert!(!escaped.contains(reordering), "{escaped:?}");
+        }
+    }
+
+    #[test]
+    fn a_hit_says_what_produced_it_and_marks_its_matches() {
+        let page = Page {
+            hits: vec![hit("the error\x1b[31m here\nnext")],
+            at: Lsn(9),
+            next: None,
+            ignored: vec![0],
+        };
+        let excluded = [entry(2)];
+        let text = rendered(|out| {
+            Results {
+                page: &page,
+                excluded: &excluded,
+                next: Some("TOKEN".to_owned()),
+                next_command: Some("taipe search error --cursor TOKEN".to_owned()),
+            }
+            .text(out)
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with(&format!(
+                "{}  tool_output Bash  2025-11-09T12:00:00Z  session s-1  score 0.50",
+                Ref(entry(4))
+            )),
+            "{text}"
+        );
+        assert_eq!(lines[1], "    …the [[error]]\\u{1b}[31m here");
+        assert_eq!(lines[2], "    next…");
+        assert_eq!(lines[3], "-- 1 hit, index at 9");
+        assert_eq!(lines[4], "-- next page: taipe search error --cursor TOKEN");
+        assert!(lines[5].ends_with(&Ref(entry(2)).to_string()));
+    }
+
+    #[test]
+    fn json_hits_carry_tokens_the_cli_takes_back() {
+        let page = Page {
+            hits: vec![hit("the error")],
+            at: Lsn(9),
+            next: None,
+            ignored: Vec::new(),
+        };
+        let text = rendered(|out| {
+            Results {
+                page: &page,
+                excluded: &[],
+                next: None,
+                next_command: None,
+            }
+            .json(out)
+        });
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["hits"][0]["ref"], Ref(entry(4)).to_string());
+        assert_eq!(value["hits"][0]["kind"], "tool_output");
+        assert_eq!(value["next_cursor"], Value::Null);
+        assert_eq!(value["hits"][0]["snippet"]["matches"], json!([[4, 9]]));
+    }
+
+    fn doc(n: u32, text: &str, start: u64, len: u64) -> ShownDoc {
+        ShownDoc {
+            n,
+            kind: Kind::Prompt,
+            digest: Digest::of(text.as_bytes()),
+            ts: None,
+            session: None,
+            agent: None,
+            tool: None,
+            call: None,
+            text: text.to_owned(),
+            start,
+            len,
+        }
+    }
+
+    fn shown_entry(lsn: u64, docs: Vec<ShownDoc>, more: Option<TextPosition>) -> ShownEntry {
+        ShownEntry {
+            entry: entry(lsn),
+            seq: lsn,
+            harness: Harness::from("claude-code"),
+            stub: false,
+            redacted: false,
+            doc_count: u32::try_from(docs.len()).unwrap(),
+            docs,
+            more,
+        }
+    }
+
+    #[test]
+    fn shown_entries_mark_the_named_one_and_say_how_to_read_on() {
+        let shown = Shown {
+            stream: StreamId::new(IdentityId([1; 16]), "/logs/a\u{202e}.jsonl"),
+            generation: 0,
+            entries: vec![
+                shown_entry(3, vec![doc(0, "before", 0, 6)], None),
+                shown_entry(
+                    4,
+                    vec![doc(0, "named", 0, 9000)],
+                    Some(TextPosition { doc: 0, offset: 5 }),
+                ),
+                shown_entry(5, vec![doc(0, "after", 0, 9000)], None),
+            ],
+            more_before: true,
+            more_after: false,
+        };
+        let text = rendered(|out| {
+            Entries {
+                shown: &shown,
+                named: entry(4),
+                program: "taipe",
+            }
+            .text(out)
+        });
+        assert!(
+            text.starts_with("/logs/a\\u{202e}.jsonl  generation 0"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("-- earlier: taipe show {} -B 10", Ref(entry(3)))));
+        assert!(text.contains(&format!("> {}  seq 4", Ref(entry(4)))));
+        assert!(text.contains(&format!("  {}  seq 3", Ref(entry(3)))));
+        assert!(text.contains("named… (8995 more bytes)"));
+        assert!(text.contains(&format!(
+            "-- continues: taipe show {} --from 0:5",
+            Ref(entry(4))
+        )));
+        assert!(text.contains(&format!("-- cut short: taipe show {}", Ref(entry(5)))));
+        assert!(!text.contains("-- later"));
+    }
+}

@@ -1071,7 +1071,9 @@ ingest server's redaction rules did not recognise when it arrived.
   compio runtime owns the sockets, timers and hand-off to the worker
   process. compio's QUIC support works the same way, driving the quinn-proto
   state machine (compio-quic, `src/connection.rs`). The protocol can then be
-  tested byte for byte and fuzzed without a network.
+  tested byte for byte and fuzzed without a network. The query CLI, which
+  makes one request at a time, drives the same state machines with
+  blocking I/O, so it runs on one thread.
 - Layers, bottom up, each its own state machine:
   1. Noise handshake and transport; snow already works on plain buffers.
   2. Frames: each Noise transport message is prefixed with a masked 16-bit
@@ -1994,9 +1996,49 @@ which Supervision handles.
   `show`, `session` and `sessions`, built as the Core's Search section
   describes.
 - The CLI turns an agent's command line, such as `taipe search zigbuild
-  "connection refused" -panic --kind tool_output --since 7d`, into a
+  "connection refused" --not panic --kind tool_output --since 7d`, into a
   `Query`. The wire carries the query structured, so the server never
   parses query syntax.
+- Terms are written as for `grep`, which agents know: positional
+  arguments, `-e TERM` for one that starts with a dash, and everything
+  after `--`. Excluded terms take `-x` or `--not`. A command line that
+  names an unknown option is told how to search for it instead, since
+  agents search for flags such as `--no-verify`. Filters are `--kind`,
+  `--tool`, `--session`, `--not-session`, and `--since` and `--until`,
+  which take a while ago (`90m`, `2h`, `7d`) or a time or date in UTC.
+  `show` takes the context as `grep` does, `-B`, `-A` and `-C`, 3 entries on
+  each side unless given. The CLI checks the core's caps before it
+  connects, and names the flag past one.
+- What an agent passes back is printed as one word: an entry as
+  `<lsn>.<topic chain>`, a text digest, a place in an entry's text as
+  `<doc>:<offset>`, and a page's cursor, all in unpadded base64url
+  (RFC 4648 §5). The cursor wraps the server's bytes with a fingerprint of
+  the search and the time range its first page resolved: a relative
+  `--since` then means the same on every page, and a cursor passed to
+  another search is refused rather than paging it wrongly. Each page
+  prints the command that gives the next one.
+- Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
+  (`~/.config` when that is unset): `server`, the query listener as
+  `host:port`, and `credential`, the file `identity issue` printed, taken
+  from the configuration's directory when relative. The agent can read the
+  key it holds; what keeps it in its topic is that the identity can only
+  read and search that topic.
+- It makes one request per connection. A handshake the server does not
+  answer within 10 seconds is reported with the causes it cannot tell
+  apart: a server key that is not this server's, an unknown or revoked
+  identity, a clock off by more than the freshness window, or an address
+  that is not the query listener. A `BUSY` request or connection is sent
+  again after the wait the server named, up to 30 seconds in all; an
+  `UNAVAILABLE` one once, after a second. Every other failure is a line on
+  standard error saying what to do, such as narrowing a search that ran
+  past its budget.
+- Once it has read its configuration and credential and resolved the
+  server's name, it narrows itself as the server's processes do, while it
+  has one thread: Landlock to no file and to TCP connections to the
+  server's port, and seccomp to what every process needs and to making TCP
+  sockets and connecting them.
+- It exits 0 with an answer, even one without hits, 1 when it got none,
+  and 2 for a command line it refuses before connecting.
 - Terms never reach FTS5 as syntax. Agents search for things like
   `error: ENOENT`, `/etc/hosts` and `--no-verify`: unquoted, FTS5 reads the
   first as a column filter and rejects the other two as syntax errors, and
@@ -2004,8 +2046,11 @@ which Supervision handles.
   into trigrams, quotes each, doubling embedded quotes, and joins them with
   `AND`.
 - Human-readable and JSON output. Human-readable output escapes control
-  characters: hits carry untrusted text, and terminal escape sequences in it
-  would reach whoever reads them.
+  characters but newline and tab, and the characters that reorder text
+  (bidirectional controls, line and paragraph separators), as `\u{…}`:
+  hits carry untrusted text, and terminal escape sequences in it would
+  reach whoever reads them. Each hit and doc first says what produced it:
+  its kind, tool, time, session and agent. Matches are marked `[[…]]`.
 - The hits are the answer; the calling agent does the synthesis. No LLM runs
   on the server.
 
