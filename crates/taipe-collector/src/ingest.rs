@@ -1,15 +1,18 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use local_event::Event;
 use taipe_core::log::{self, Append, Appended, Head, Line};
 use tracing::{error, warn};
 
 use crate::{
-    Answer, Changed, FileId, FileKind, Harness, LineLimit, LineReader, Stop, Ticket, Upload,
-    UploadError, read_whole,
+    Answer, Changed, Discover, FileId, FileKind, Harness, LineLimit, LineReader, Stop, Ticket,
+    Upload, UploadError, read_whole,
 };
 
 /// Decides what the files discovery offers mean for their streams on the
@@ -139,6 +142,45 @@ impl<'a> Ingestion<'a> {
                 }
             }
             self.turns.push_back(path);
+        }
+    }
+
+    /// Ingests what `discover` finds, for ever. Discovery runs on a task of
+    /// its own and leaves what it finds, the newest per stream, for
+    /// ingestion to take between answers: ingestion then waits only for an
+    /// answer, or with none in flight for discovery, and never drops an
+    /// answer half read to take a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns a final [`UploadError`], or one reconnecting met.
+    pub async fn run(&mut self, discover: Box<dyn Discover>) -> Result<(), UploadError> {
+        let found = Rc::new(Offers::default());
+        let _discovery = compio::runtime::spawn(Rc::clone(&found).discover(discover));
+        loop {
+            self.offer(found.take());
+            if let Err(error) = self.pump() {
+                self.lost(error).await?;
+                continue;
+            }
+            if !self.in_flight.is_empty() {
+                match self.upload.answer().await {
+                    Ok((ticket, answer)) => self.answered(ticket, answer),
+                    Err(error) => self.lost(error).await?,
+                }
+                continue;
+            }
+            let listener = found.ready.listen();
+            if found.any() {
+                continue;
+            }
+            match self.next_wake() {
+                Some(at) => {
+                    let _ = compio::time::timeout_at(at, listener).await;
+                    self.turns.extend(self.streams.keys().cloned());
+                }
+                None => listener.await,
+            }
         }
     }
 
@@ -413,6 +455,52 @@ impl Stream {
             },
         };
         Ok(())
+    }
+}
+
+/// What discovery found and ingestion has not taken yet: the newest change
+/// of each stream, so that a file changing faster than it is sent is
+/// offered once.
+#[derive(Default)]
+struct Offers {
+    changed: RefCell<HashMap<PathBuf, Changed>>,
+    ready: Event,
+}
+
+impl Offers {
+    /// How long discovery waits after an error before it looks again.
+    const RETRY: Duration = Duration::from_secs(1);
+
+    /// Leaves what `discover` finds, for ever.
+    async fn discover(self: Rc<Self>, mut discover: Box<dyn Discover>) {
+        loop {
+            match discover.changed().await {
+                Ok(changed) => {
+                    let mut offers = self.changed.borrow_mut();
+                    for changed in changed {
+                        offers.insert(changed.stream.clone(), changed);
+                    }
+                    drop(offers);
+                    self.ready.notify(1);
+                }
+                Err(error) => {
+                    warn!(%error, "discovery failed; looking again");
+                    compio::time::sleep(Self::RETRY).await;
+                }
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<Changed> {
+        self.changed
+            .borrow_mut()
+            .drain()
+            .map(|(_, changed)| changed)
+            .collect()
+    }
+
+    fn any(&self) -> bool {
+        !self.changed.borrow().is_empty()
     }
 }
 
@@ -710,6 +798,51 @@ mod tests {
             stored(&upload),
             [line(0, 0, "a\n"), line(0, 1, "b\0\n"), line(0, 2, "c\n")]
         );
+    }
+
+    #[compio::test]
+    async fn running_takes_what_discovery_finds_as_it_finds_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("a.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("b.jsonl"), "b\n").unwrap();
+        let mut changes = crate::Changes::default();
+        changes.push(vec![changed(dir.path(), "a.jsonl", FileKind::Lines)]);
+        changes.push(vec![changed(dir.path(), "b.jsonl", FileKind::Lines)]);
+        let mut upload = MemoryUpload::new(LIMITS);
+        let mut ingestion = Ingestion::new(&mut upload).unwrap();
+        let ran =
+            compio::time::timeout(Duration::from_millis(300), ingestion.run(Box::new(changes)))
+                .await;
+        assert!(ran.is_err(), "runs until stopped: {ran:?}");
+        let mut texts: Vec<String> = stored(&upload).into_iter().map(|(.., text)| text).collect();
+        texts.sort();
+        assert_eq!(texts, ["a\n", "b\n"]);
+    }
+
+    #[compio::test]
+    async fn running_over_roots_stores_lines_as_they_are_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p/s.jsonl");
+        fs::create_dir(dir.path().join("p")).unwrap();
+        fs::write(&path, "a\n").unwrap();
+        let roots = crate::Roots::open(
+            &[crate::RootConfig {
+                name: crate::RootName::try_from("claude".to_owned()).unwrap(),
+                path: dir.path().to_owned(),
+                harness: Harness::ClaudeCode,
+            }],
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let writer = compio::runtime::spawn(async move {
+            compio::time::sleep(Duration::from_millis(200)).await;
+            append_to(&path, "b\n");
+        });
+        let mut upload = MemoryUpload::new(LIMITS);
+        let mut ingestion = Ingestion::new(&mut upload).unwrap();
+        let _ = compio::time::timeout(Duration::from_secs(1), ingestion.run(Box::new(roots))).await;
+        let _ = writer.await;
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
     }
 
     #[compio::test]

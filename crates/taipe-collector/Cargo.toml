@@ -11,6 +11,7 @@ blake3.workspace = true
 bytes.workspace = true
 compio = { workspace = true, features = ["time"] }
 jiff = { workspace = true, features = ["serde"] }
+local-event.workspace = true
 mimalloc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
