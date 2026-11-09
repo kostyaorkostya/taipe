@@ -16,6 +16,7 @@ bumpalo.workspace = true
 bytes.workspace = true
 curve25519-dalek.workspace = true
 serde = { workspace = true, optional = true }
+strum.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

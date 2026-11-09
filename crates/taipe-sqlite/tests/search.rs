@@ -3,7 +3,9 @@
 
 use proptest::prelude::*;
 use taipe_core::index::conformance::{HEADER, apply, checkpoint};
-use taipe_core::index::{Doc, DocId, DocKey, IndexWrite, Kind, MemoryIndex, SessionId, Timestamp};
+use taipe_core::index::{
+    Doc, DocId, DocKey, IndexWrite, Kind, MemoryIndex, SessionId, Timestamp, VariantArray,
+};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::search::{
     Collapse, EntryRef, Filter, GrepSearch, Interrupt, Order, Page, Query, Search, SearchError,
@@ -27,14 +29,7 @@ const TERMS: [&str; 10] = [
 ];
 const SESSIONS: [&str; 3] = ["s0", "s1", "s2"];
 const TOOLS: [&str; 2] = ["Bash", "Read"];
-const KINDS: [Kind; 6] = [
-    Kind::Prompt,
-    Kind::Response,
-    Kind::ToolCall,
-    Kind::ToolOutput,
-    Kind::Thinking,
-    Kind::Other,
-];
+const KINDS: &[Kind] = Kind::VARIANTS;
 
 #[derive(Clone, Debug)]
 struct DocSpec {
@@ -108,7 +103,7 @@ fn query() -> impl Strategy<Value = Query> {
         prop::option::weighted(0.2, (-2..6i64, 0..5i64)),
         sometimes(&SESSIONS, 2),
         sometimes(&SESSIONS, 1),
-        sometimes(&KINDS, 3),
+        sometimes(KINDS, 3),
         sometimes(&TOOLS, 1),
     )
         .prop_map(|(time, sessions, exclude_sessions, kinds, tools)| Filter {

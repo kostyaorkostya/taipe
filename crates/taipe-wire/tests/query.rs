@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::Bytes;
-use taipe_core::index::{Checkpoint, DocId, Kind, MAX_ID_BYTES, SessionId, Timestamp};
+use taipe_core::index::{
+    Checkpoint, DocId, Kind, MAX_ID_BYTES, SessionId, Timestamp, VariantArray,
+};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::search::{
     After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_EXCLUDED, MAX_LIMIT, MAX_LISTED,
@@ -557,7 +559,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
             time: Some(Timestamp(i64::MIN + 1)..Timestamp(i64::MAX - 1)),
             sessions: vec![SessionId(id.clone()); MAX_LISTED],
             exclude_sessions: vec![SessionId(id.clone()); MAX_LISTED],
-            kinds: Kind::ALL.to_vec(),
+            kinds: Kind::VARIANTS.to_vec(),
             tools: vec![id.clone(); MAX_LISTED],
         },
         limit: MAX_LIMIT,

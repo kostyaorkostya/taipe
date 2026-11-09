@@ -12,6 +12,7 @@ use super::{
 };
 use crate::index::{
     Checkpoint, Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, NulInTerm, SessionId, Timestamp,
+    VariantArray,
 };
 use crate::log::{Digest, Lsn};
 
@@ -313,7 +314,7 @@ fn check_limits(query: &Query) -> Result<(), SearchError> {
             filter.exclude_sessions.len(),
             MAX_LISTED,
         ),
-        ("kinds", filter.kinds.len(), Kind::ALL.len()),
+        ("kinds", filter.kinds.len(), Kind::VARIANTS.len()),
         ("tools", filter.tools.len(), MAX_LISTED),
         (
             "excluded entries",

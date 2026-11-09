@@ -12,6 +12,7 @@ pub use bumpalo::Bump;
 pub use indexer::{IndexError, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
+pub use strum::VariantArray;
 pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use watch::{Heartbeat, Skips, Watch};
 
@@ -191,7 +192,7 @@ impl From<&str> for SessionId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, strum::VariantArray)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kind {
     Prompt,
@@ -200,17 +201,6 @@ pub enum Kind {
     ToolOutput,
     Thinking,
     Other,
-}
-
-impl Kind {
-    pub const ALL: [Self; 6] = [
-        Self::Prompt,
-        Self::Response,
-        Self::ToolCall,
-        Self::ToolOutput,
-        Self::Thinking,
-        Self::Other,
-    ];
 }
 
 /// What makes two docs copies of each other, together with their `n`.
