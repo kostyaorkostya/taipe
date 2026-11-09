@@ -36,7 +36,13 @@ impl Control {
     /// byte that names nothing.
     pub fn receive(mut channel: impl Read) -> io::Result<Option<Self>> {
         let mut byte = [0];
-        if channel.read(&mut byte)? == 0 {
+        let read = loop {
+            match channel.read(&mut byte) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
+        if read == 0 {
             return Ok(None);
         }
         match byte[0] {

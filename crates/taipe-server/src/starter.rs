@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
+use strum::{IntoStaticStr, VariantArray};
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use tracing::{error, info, warn};
@@ -121,7 +122,8 @@ struct Shared {
 
 /// Processes that hold the two ends of each other's channels, and so start,
 /// fail and restart together.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, IntoStaticStr, VariantArray)]
+#[strum(serialize_all = "lowercase")]
 enum Kind {
     Ingest,
     Query,
@@ -129,14 +131,8 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::Ingest, Self::Query, Self::Indexer];
-
     fn name(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Query => "query",
-            Self::Indexer => "indexer",
-        }
+        self.into()
     }
 }
 
@@ -188,7 +184,8 @@ impl Starter {
         })?;
         config.log.init(Role::Starter)?;
         config.validate()?;
-        let key = open_key(&key_path(path, &config.key))?;
+        let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        let key = open_key(&key_path(path, &config.key, credentials.as_deref()))?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
         for name in activated.names() {
@@ -213,9 +210,9 @@ impl Starter {
             heartbeat,
             page,
         };
-        let groups = Kind::ALL
-            .into_iter()
-            .map(|kind| Group {
+        let groups = Kind::VARIANTS
+            .iter()
+            .map(|&kind| Group {
                 kind,
                 members: Vec::new(),
                 started: Instant::now(),
@@ -351,11 +348,10 @@ impl Starter {
         Some(self.beat.1 + self.shared.config.starter.heartbeat_timeout)
     }
 
+    /// Returns the indexer's group: the groups are in [`Kind::VARIANTS`]
+    /// order, which is their declaration's.
     fn indexer(&mut self) -> &mut Group {
-        self.groups
-            .iter_mut()
-            .find(|group| group.kind == Kind::Indexer)
-            .expect("the starter runs an indexer")
+        &mut self.groups[Kind::Indexer as usize]
     }
 
     /// Records the exit of member `m` of group `g`, and when the group's
@@ -670,14 +666,14 @@ impl Member {
 }
 
 /// Returns where the key named `key` in the configuration file at `config`
-/// is: as given if absolute, else in systemd's credentials directory if it
-/// sets one, else beside the configuration file.
-fn key_path(config: &Path, key: &Path) -> PathBuf {
+/// is: as given if absolute, else in `credentials`, systemd's credentials
+/// directory, if it sets one, else beside the configuration file.
+fn key_path(config: &Path, key: &Path, credentials: Option<&Path>) -> PathBuf {
     if key.is_absolute() {
         return key.to_owned();
     }
-    match env::var_os("CREDENTIALS_DIRECTORY") {
-        Some(credentials) => Path::new(&credentials).join(key),
+    match credentials {
+        Some(credentials) => credentials.join(key),
         None => config.parent().unwrap_or(Path::new(".")).join(key),
     }
 }
@@ -758,17 +754,42 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_key_is_beside_the_configuration() {
-        if env::var_os("CREDENTIALS_DIRECTORY").is_some() {
-            return;
-        }
+    fn a_relative_key_is_among_the_credentials_or_else_beside_the_configuration() {
+        let config = Path::new("/etc/taipe/server.toml");
+        let credentials = Some(Path::new("/run/credentials/taipe.service"));
         assert_eq!(
-            key_path(Path::new("/etc/taipe/server.toml"), Path::new("server.key")),
+            key_path(config, Path::new("server.key"), None),
             PathBuf::from("/etc/taipe/server.key")
         );
         assert_eq!(
-            key_path(Path::new("/etc/taipe/server.toml"), Path::new("/k")),
+            key_path(config, Path::new("server.key"), credentials),
+            PathBuf::from("/run/credentials/taipe.service/server.key")
+        );
+        assert_eq!(
+            key_path(config, Path::new("/k"), credentials),
             PathBuf::from("/k")
         );
+    }
+
+    #[test]
+    fn a_key_is_32_bytes_only_its_owner_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = |name: &str, bytes: usize, mode: u32| {
+            let path = dir.path().join(name);
+            fs::write(&path, vec![7; bytes]).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            open_key(&path)
+        };
+        assert!(key("good", 32, 0o600).is_ok());
+        assert!(key("read-only", 32, 0o400).is_ok());
+        assert!(matches!(key("short", 31, 0o600), Err(StartError::Key(_))));
+        assert!(matches!(key("long", 33, 0o600), Err(StartError::Key(_))));
+        assert!(matches!(key("shared", 32, 0o640), Err(StartError::Key(_))));
+        assert!(matches!(key("public", 32, 0o644), Err(StartError::Key(_))));
+        assert!(matches!(
+            open_key(&dir.path().join("missing")),
+            Err(StartError::Key(_))
+        ));
+        assert!(matches!(open_key(dir.path()), Err(StartError::Key(_))));
     }
 }

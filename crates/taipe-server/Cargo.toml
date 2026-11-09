@@ -8,10 +8,10 @@ publish.workspace = true
 
 [dependencies]
 argh.workspace = true
-compio ={ workspace = true, features = ["net", "time"] }
+compio = { workspace = true, features = ["net", "time"] }
 futures-channel.workspace = true
 getrandom.workspace = true
-jiff ={ workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "process", "time"] }
 serde.workspace = true
