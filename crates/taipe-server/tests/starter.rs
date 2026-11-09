@@ -506,6 +506,57 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
 }
 
 #[test]
+fn a_second_stop_signal_kills_what_is_left_at_once() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let mut server = Server::start(dir.path(), "");
+    let front = server.pid_of("ingest-front");
+    signal(front, Signal::STOP);
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    server.reported("stopping", 1);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        server.starter.try_wait().unwrap().is_none(),
+        "a front that cannot drain holds the stop"
+    );
+    let asked = Instant::now();
+    signal(starter, Signal::TERM);
+    server.reported("asked again to stop, killing the processes", 1);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    let killed = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line["fields"]["message"] == "killed by a signal")
+        .count();
+    assert!(killed >= 1);
+}
+
+#[test]
+fn the_starter_kills_what_has_not_stopped_by_the_deadline() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(
+        dir.path(),
+        "\n[ingest.front.accepting]\ndrain_timeout = \"1s\"\n\
+         \n[query.front.accepting]\ndrain_timeout = \"1s\"\n",
+    );
+    signal(server.pid_of("ingest-front"), Signal::STOP);
+    let stopped = Instant::now();
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    let kills = server.reported(
+        "killing the processes still running past the stop timeout",
+        1,
+    );
+    assert_eq!(kills.len(), 1);
+    assert!(stopped.elapsed() >= Duration::from_secs(10));
+    assert!(server.wait().success());
+}
+
+#[test]
 fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
     let dir = TempDir::new().unwrap();
     Command::new(BIN)
