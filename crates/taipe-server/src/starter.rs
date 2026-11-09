@@ -191,7 +191,7 @@ impl Starter {
         config.validate()?;
         Trees::of(&config.data).create()?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        let key = key_path(path, &config.key, credentials.as_deref()).open()?;
+        let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
             let mut private = Zeroizing::new([0; 32]);
             key.read_exact_at(private.as_mut_slice(), 0)?;
@@ -686,19 +686,6 @@ impl Member {
     }
 }
 
-/// Returns where the key named `key` in the configuration file at `config`
-/// is: as given if absolute, else in `credentials`, systemd's credentials
-/// directory, if it sets one, else beside the configuration file.
-fn key_path(config: &Path, key: &Path, credentials: Option<&Path>) -> KeyFile {
-    if key.is_absolute() {
-        return KeyFile::Path(key.to_owned());
-    }
-    match credentials {
-        Some(credentials) => KeyFile::Credential(credentials.join(key)),
-        None => KeyFile::Path(config.parent().unwrap_or(Path::new(".")).join(key)),
-    }
-}
-
 /// The file of the server's key, and who answers for who can read it.
 #[derive(PartialEq, Eq, Debug)]
 enum KeyFile {
@@ -711,6 +698,20 @@ enum KeyFile {
 }
 
 impl KeyFile {
+    /// Returns where the key named `key` in the configuration file at
+    /// `config` is: as given if absolute, else in `credentials`, systemd's
+    /// credentials directory, if it sets one, else beside the configuration
+    /// file.
+    fn locate(config: &Path, key: &Path, credentials: Option<&Path>) -> Self {
+        if key.is_absolute() {
+            return Self::Path(key.to_owned());
+        }
+        match credentials {
+            Some(credentials) => Self::Credential(credentials.join(key)),
+            None => Self::Path(config.parent().unwrap_or(Path::new(".")).join(key)),
+        }
+    }
+
     fn open(&self) -> Result<File, StartError> {
         let path = match self {
             Self::Credential(path) | Self::Path(path) => path,
@@ -825,15 +826,15 @@ mod tests {
         let config = Path::new("/etc/taipe/server.toml");
         let credentials = Some(Path::new("/run/credentials/taipe.service"));
         assert_eq!(
-            key_path(config, Path::new("server.key"), None),
+            KeyFile::locate(config, Path::new("server.key"), None),
             KeyFile::Path("/etc/taipe/server.key".into())
         );
         assert_eq!(
-            key_path(config, Path::new("server.key"), credentials),
+            KeyFile::locate(config, Path::new("server.key"), credentials),
             KeyFile::Credential("/run/credentials/taipe.service/server.key".into())
         );
         assert_eq!(
-            key_path(config, Path::new("/k"), credentials),
+            KeyFile::locate(config, Path::new("/k"), credentials),
             KeyFile::Path("/k".into())
         );
     }
