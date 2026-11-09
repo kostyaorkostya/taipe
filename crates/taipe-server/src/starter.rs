@@ -39,12 +39,6 @@ const ADMIN: &str = "admin";
 /// systemfd passes them when it names none.
 pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN];
 
-/// Wait before restarting a group that failed, doubled on each failure that
-/// follows quickly, up to [`RESTART_MAX`].
-const RESTART_FIRST: Duration = Duration::from_secs(1);
-const RESTART_MAX: Duration = Duration::from_secs(30);
-/// How long a group runs before a failure counts as its first again.
-const STABLE: Duration = Duration::from_secs(60);
 /// Time the processes get to stop beyond the fronts' drain timeout, before
 /// the starter kills those left.
 const STOP_MARGIN: Duration = Duration::from_secs(10);
@@ -223,13 +217,7 @@ impl Starter {
         let has_admin = shared.admin.is_some();
         let groups = Kind::VARIANTS
             .iter()
-            .map(|&kind| Group {
-                kind,
-                members: Vec::new(),
-                started: Instant::now(),
-                backoff: RESTART_FIRST,
-                restart_at: (kind != Kind::Admin || has_admin).then(Instant::now),
-            })
+            .map(|&kind| Group::new(kind, (kind != Kind::Admin || has_admin).then(Instant::now)))
             .collect();
         Ok(Self {
             shared,
@@ -654,14 +642,31 @@ impl Starter {
 }
 
 impl Group {
-    /// Restarts the group after its backoff, from 1 s if it ran for a while,
-    /// and doubles the backoff for the next failure.
+    /// Wait before restarting a group that failed, doubled on each failure
+    /// that follows quickly, up to [`Self::RESTART_MAX`].
+    const RESTART_FIRST: Duration = Duration::from_secs(1);
+    const RESTART_MAX: Duration = Duration::from_secs(30);
+    /// How long a group runs before a failure counts as its first again.
+    const STABLE: Duration = Duration::from_secs(60);
+
+    fn new(kind: Kind, restart_at: Option<Instant>) -> Self {
+        Self {
+            kind,
+            members: Vec::new(),
+            started: Instant::now(),
+            backoff: Self::RESTART_FIRST,
+            restart_at,
+        }
+    }
+
+    /// Restarts the group after its backoff, from the first if it ran for a
+    /// while, and doubles the backoff for the next failure.
     fn schedule_restart(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.started) >= STABLE {
-            self.backoff = RESTART_FIRST;
+        if now.saturating_duration_since(self.started) >= Self::STABLE {
+            self.backoff = Self::RESTART_FIRST;
         }
         let wait = self.backoff;
-        self.backoff = (wait * 2).min(RESTART_MAX);
+        self.backoff = (wait * 2).min(Self::RESTART_MAX);
         warn!(group = self.kind.name(), after = ?wait, "restarting");
         self.restart_at = Some(now + wait);
     }
@@ -813,14 +818,7 @@ mod tests {
 
     #[test]
     fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
-        let start = Instant::now();
-        let mut group = Group {
-            kind: Kind::Indexer,
-            members: Vec::new(),
-            started: start,
-            backoff: RESTART_FIRST,
-            restart_at: None,
-        };
+        let mut group = Group::new(Kind::Indexer, None);
         let mut waits = Vec::new();
         for _ in 0..7 {
             let failed = group.started + Duration::from_secs(1);
@@ -830,9 +828,9 @@ mod tests {
             group.started = at;
         }
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
-        let failed = group.started + STABLE;
+        let failed = group.started + Group::STABLE;
         group.schedule_restart(failed);
-        assert_eq!(group.restart_at.unwrap() - failed, RESTART_FIRST);
+        assert_eq!(group.restart_at.unwrap() - failed, Group::RESTART_FIRST);
     }
 
     #[test]
