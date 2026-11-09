@@ -475,7 +475,8 @@ impl Indexer {
   indexer.
 - A child that exits abnormally, or whose heartbeat stops for longer than a
   timeout (`starter.heartbeat_timeout`, 30 s by default, long against the
-  milliseconds a line takes), has failed; the watchdog kills one that
+  milliseconds a line takes, and refused unless it is at least twice
+  `indexer.poll`, as an idle indexer beats once a poll), has failed; the watchdog kills one that
   stopped beating. If its last beat named an LSN, the failure is that
   entry's; otherwise the watchdog only restarts it. A heartbeat rather than
   progress alone tells an idle indexer, waiting for new sessions, from a

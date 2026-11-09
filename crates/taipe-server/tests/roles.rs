@@ -541,6 +541,22 @@ freshness = "30s"
 }
 
 #[test]
+fn a_heartbeat_timeout_must_leave_an_idle_indexer_time_to_beat() {
+    let config = |poll: &str, timeout: &str| {
+        server_config(&format!(
+            "{LEAST}[indexer]\npoll = \"{poll}\"\n[starter]\nheartbeat_timeout = \"{timeout}\"\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    assert!(config("500ms", "1s").is_ok());
+    assert!(config("3s", "1s").is_err());
+    assert!(config("600ms", "1s").is_err());
+    assert!(config("0s", "0s").is_err());
+    assert!(server_config(LEAST).unwrap().validate().is_ok());
+}
+
+#[test]
 fn a_config_file_refuses_what_no_process_takes() {
     for extra in [
         "[query.front]\ndata = \"/x\"\n",

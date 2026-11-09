@@ -127,8 +127,11 @@ pub enum ConfigError {
     Rule(#[from] RuleError),
     #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
     ZeroSync,
-    #[error("starter.heartbeat_timeout must be longer than zero")]
-    ZeroHeartbeat,
+    #[error(
+        "starter.heartbeat_timeout must be at least twice indexer.poll, as an idle indexer beats \
+         once a poll"
+    )]
+    HeartbeatShorterThanPoll,
 }
 
 impl ServerConfig {
@@ -144,8 +147,10 @@ impl ServerConfig {
         if self.ingest.worker.sync.is_zero() {
             return Err(ConfigError::ZeroSync);
         }
-        if self.starter.heartbeat_timeout.is_zero() {
-            return Err(ConfigError::ZeroHeartbeat);
+        if self.starter.heartbeat_timeout.is_zero()
+            || self.starter.heartbeat_timeout < self.indexer.poll.saturating_mul(2)
+        {
+            return Err(ConfigError::HeartbeatShorterThanPoll);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         Ok(())
