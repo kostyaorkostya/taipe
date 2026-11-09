@@ -183,6 +183,8 @@ impl Front {
     /// Names the listener in the Noise prologue.
     pub const SERVICE: &str = "ingest";
 
+    /// Must be called on a compio runtime.
+    ///
     /// # Errors
     ///
     /// Returns [`ConfigError::Zero`] if the ceiling or a cap is zero, and
@@ -466,7 +468,10 @@ fn close(connection: &Connection<IngestServer>, reason: Reason) {
 }
 
 /// Gives the server each answer in the order of the requests.
-async fn answer(connection: &Connection<IngestServer>, mut answers: mpsc::UnboundedReceiver<Pending>) {
+async fn answer(
+    connection: &Connection<IngestServer>,
+    mut answers: mpsc::UnboundedReceiver<Pending>,
+) {
     while let Some(pending) = answers.next().await {
         let (answer, close) = pending.await;
         {

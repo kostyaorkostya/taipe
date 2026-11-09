@@ -17,6 +17,7 @@ use compio::BufResult;
 use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
+use compio::runtime::CancelToken;
 use futures_util::future::{Either, select};
 use local_event::Event;
 use taipe_core::log::IdentityId;
@@ -28,6 +29,9 @@ use tracing::{debug, warn};
 use crate::acl::{self, Acl};
 
 const READ_CHUNK: usize = 64 * 1024;
+/// How long the accept loop waits after the listener failed, as when the
+/// process is out of descriptors, before it accepts again.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Where a front's connections come from: a TCP listener, or in tests one
 /// that needs no network.
@@ -118,9 +122,9 @@ pub(crate) struct Gate {
     handshake_timeout: Duration,
     /// Fired when the front stops: handshakes in progress end, and a
     /// connection that completes one is closed at once.
-    stopping: Latch,
+    stopping: CancelToken,
     /// Fired when the drain times out: every connection ends where it is.
-    aborting: Latch,
+    aborting: CancelToken,
     /// Connections the accept loop serves, until each task ends.
     tasks: Cell<usize>,
     task_ended: Event,
@@ -140,8 +144,8 @@ impl Gate {
             acl,
             accepting,
             handshake_timeout: accepting.handshake_timeout(),
-            stopping: Latch::default(),
-            aborting: Latch::default(),
+            stopping: CancelToken::new(),
+            aborting: CancelToken::new(),
             tasks: Cell::new(0),
             task_ended: Event::new(),
         }
@@ -154,7 +158,7 @@ impl Gate {
     /// Returns whether the front is stopping, so that a connection that
     /// completes its handshake now is closed at once.
     pub fn is_stopping(&self) -> bool {
-        self.stopping.is_fired()
+        self.stopping.is_cancelled()
     }
 }
 
@@ -219,7 +223,7 @@ pub(crate) async fn run<F: Front, L: Listener>(
             Ok(accepted) => accepted,
             Err(error) => {
                 warn!(%error, "cannot accept a connection");
-                compio::time::sleep(Duration::from_millis(100)).await;
+                compio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
@@ -259,7 +263,7 @@ where
 /// left.
 async fn drain<F: Front>(front: &F) {
     let gate = front.gate();
-    gate.stopping.fire();
+    gate.stopping.clone().cancel();
     front.shut_down();
     let mut drained = pin!(compio::time::sleep(gate.accepting.drain_timeout));
     loop {
@@ -275,7 +279,7 @@ async fn drain<F: Front>(front: &F) {
         connections = gate.tasks.get(),
         "dropping connections still open after the drain timeout"
     );
-    gate.aborting.fire();
+    gate.aborting.clone().cancel();
     while gate.tasks.get() > 0 {
         let ended = gate.task_ended.listen();
         if gate.tasks.get() > 0 {
@@ -298,7 +302,7 @@ where
     S::WriteHalf: AsyncWrite,
 {
     let served = pin!(serve_until_aborted(front, stream, deadline, slot));
-    match select(served, pin!(front.gate().aborting.fired())).await {
+    match select(served, front.gate().aborting.clone().wait()).await {
         Either::Left((served, _)) => served,
         Either::Right(((), _)) => Ok(()),
     }
@@ -320,7 +324,7 @@ where
     let established = {
         let handshake = pin!(handshake(gate, &mut reader));
         let timeout = pin!(compio::time::sleep_until(deadline));
-        let stopped = pin!(gate.stopping.fired());
+        let stopped = gate.stopping.clone().wait();
         let ends = pin!(select(timeout, stopped));
         match select(handshake, ends).await {
             Either::Left((established, _)) => established?,
@@ -424,31 +428,6 @@ impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
         }
         self.handshakes.count.set(self.handshakes.count.get() - 1);
         self.handshakes.ended.notify(usize::MAX);
-    }
-}
-
-/// A flag that, once fired, stays fired, and wakes whoever waits for it.
-#[derive(Default)]
-struct Latch {
-    fired: Cell<bool>,
-    event: Event,
-}
-
-impl Latch {
-    fn fire(&self) {
-        self.fired.set(true);
-        self.event.notify(usize::MAX);
-    }
-
-    fn is_fired(&self) -> bool {
-        self.fired.get()
-    }
-
-    async fn fired(&self) {
-        let fired = self.event.listen();
-        if !self.fired.get() {
-            fired.await;
-        }
     }
 }
 
