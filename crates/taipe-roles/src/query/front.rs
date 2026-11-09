@@ -503,23 +503,20 @@ impl Front {
     /// timeout, or returns once it is finished.
     async fn watch_idle(&self, connection: &Connection<QueryServer>, active: &Cell<Instant>) {
         loop {
-            let until = active.get() + self.config.idle_timeout;
-            let finished = connection.writable.listen();
-            if connection.server.borrow().is_finished() {
+            let finished = shared::until(&connection.writable, || {
+                connection.server.borrow().is_finished()
+            });
+            let idle_at = active.get() + self.config.idle_timeout;
+            if compio::time::timeout_at(idle_at, finished).await.is_ok() {
                 return;
             }
-            match select(pin!(compio::time::sleep_until(until)), finished).await {
-                Either::Left(((), _)) => {
-                    let idle = connection.server.borrow().in_flight() == 0;
-                    if idle && Instant::now() >= active.get() + self.config.idle_timeout {
-                        connection.close(Reason::Idle);
-                        return;
-                    }
-                    if !idle {
-                        active.set(Instant::now());
-                    }
-                }
-                Either::Right(((), _)) => {}
+            let idle = connection.server.borrow().in_flight() == 0;
+            if idle && Instant::now() >= active.get() + self.config.idle_timeout {
+                connection.close(Reason::Idle);
+                return;
+            }
+            if !idle {
+                active.set(Instant::now());
             }
         }
     }
@@ -653,12 +650,10 @@ impl Work {
                 Next::Late(job) => job.fail(Failure::Busy {
                     retry_after_ms: self.retry_after.draw_ms(),
                 }),
-                Next::Wait { until } => match until {
-                    None => changed.await,
-                    Some(until) => {
-                        let _ = select(changed, pin!(compio::time::sleep_until(until))).await;
-                    }
-                },
+                Next::Wait { until: None } => changed.await,
+                Next::Wait { until: Some(until) } => {
+                    let _ = compio::time::timeout_at(until, changed).await;
+                }
             }
         }
     }

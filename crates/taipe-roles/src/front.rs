@@ -308,14 +308,11 @@ pub(crate) trait Front: 'static {
         });
         let mut stop = pin!(stop);
         loop {
-            while handshakes.count.get() >= gate.accepting.max_handshakes.get() {
-                let ended = handshakes.ended.listen();
-                if handshakes.count.get() < gate.accepting.max_handshakes.get() {
-                    break;
-                }
-                if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
-                    return self.drain().await;
-                }
+            let room = until(&handshakes.ended, || {
+                handshakes.count.get() < gate.accepting.max_handshakes.get()
+            });
+            if let Either::Right(((), _)) = select(pin!(room), stop.as_mut()).await {
+                return self.drain().await;
             }
             let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
                 Either::Left((accepted, _)) => accepted,
@@ -367,27 +364,19 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         gate.stopping.clone().cancel();
         self.shut_down();
-        let mut drained = pin!(compio::time::sleep(gate.accepting.drain_timeout));
-        loop {
-            let ended = gate.task_ended.listen();
-            if gate.tasks.get() == 0 {
-                return;
-            }
-            if let Either::Right(((), _)) = select(pin!(ended), drained.as_mut()).await {
-                break;
-            }
+        let drained = until(&gate.task_ended, || gate.tasks.get() == 0);
+        if compio::time::timeout(gate.accepting.drain_timeout, drained)
+            .await
+            .is_ok()
+        {
+            return;
         }
         warn!(
             connections = gate.tasks.get(),
             "dropping connections still open after the drain timeout"
         );
         gate.aborting.clone().cancel();
-        while gate.tasks.get() > 0 {
-            let ended = gate.task_ended.listen();
-            if gate.tasks.get() > 0 {
-                ended.await;
-            }
-        }
+        until(&gate.task_ended, || gate.tasks.get() == 0).await;
     }
 
     /// Serves as [`serve_stream`](Self::serve_stream) does, counting the
@@ -425,13 +414,13 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         let (mut reader, writer) = stream.split();
         let established = {
-            let handshake = pin!(gate.handshake(&mut reader));
-            let timeout = pin!(compio::time::sleep_until(deadline));
-            let stopped = gate.stopping.clone().wait();
-            let ends = pin!(select(timeout, stopped));
-            match select(handshake, ends).await {
-                Either::Left((established, _)) => established?,
-                Either::Right(_) => None,
+            let handshake = pin!(compio::time::timeout_at(
+                deadline,
+                gate.handshake(&mut reader)
+            ));
+            match select(handshake, gate.stopping.clone().wait()).await {
+                Either::Left((Ok(established), _)) => established?,
+                Either::Left((Err(_), _)) | Either::Right(_) => None,
             }
         };
         drop(slot);
@@ -556,6 +545,17 @@ impl<F: Front> Drop for TaskGuard<F> {
     }
 }
 
+/// Returns once `ready` holds, checking it again each time `event` fires.
+pub(crate) async fn until(event: &Event, mut ready: impl FnMut() -> bool) {
+    loop {
+        let fired = event.listen();
+        if ready() {
+            return;
+        }
+        fired.await;
+    }
+}
+
 /// Counts a connection as open until it is dropped.
 pub(crate) struct OpenGuard<'a>(&'a Cell<usize>);
 
@@ -654,11 +654,10 @@ impl<S: Session> Connection<S> {
                 return Ok(());
             }
             if !self.wants_input() {
-                let readable = self.readable.listen();
-                let waits = !self.wants_input() && !self.server.borrow().is_finished();
-                if waits {
-                    readable.await;
-                }
+                until(&self.readable, || {
+                    self.wants_input() || self.server.borrow().is_finished()
+                })
+                .await;
                 continue;
             }
             chunk.clear();
