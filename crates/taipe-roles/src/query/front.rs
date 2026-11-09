@@ -17,7 +17,7 @@ use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
-use taipe_ipc::{Client, Unanswered};
+use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
 use taipe_wire::noise::{ServerKey, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
@@ -253,8 +253,8 @@ struct Work {
 /// A request waiting for the worker, with its deadline and where its answer
 /// goes.
 enum Job {
-    Search(Box<Search>, Instant, oneshot::Sender<Result<Page, Failure>>),
-    Show(Show, Instant, oneshot::Sender<Result<Shown, Failure>>),
+    Search(Box<Search>, oneshot::Sender<Result<Page, Failure>>),
+    Show(Show, oneshot::Sender<Result<Shown, Failure>>),
 }
 
 impl Front {
@@ -401,52 +401,62 @@ impl Front {
                     .budget
                     .unwrap_or(self.config.search_budget)
                     .clamp(self.config.least_budget(), self.config.max_search_budget);
-                let answer = match self.authorize(identity, Access::Search).await {
-                    Ok(topic) => {
-                        let (sender, receiver) = oneshot::channel();
-                        let search = Search {
-                            topic,
-                            query: search.query,
-                        };
-                        let job = Job::Search(Box::new(search), read + budget, sender);
-                        self.queue(topic, identity, read + budget, job);
-                        receiver.await.unwrap_or(Err(Failure::Unavailable))
-                    }
-                    Err((failure, close_with)) => {
-                        if let Some(reason) = close_with {
-                            connection.close(reason);
-                        }
-                        Err(failure)
-                    }
+                let job = |topic, sender| {
+                    let search = Search {
+                        topic,
+                        query: search.query,
+                    };
+                    Job::Search(Box::new(search), sender)
                 };
+                let answer = self
+                    .ask(identity, connection, Access::Search, read + budget, job)
+                    .await;
                 connection.server.borrow_mut().answer_search(reply, answer);
             }
             Request::Show { show, reply } => {
-                let answer = match self.authorize(identity, Access::Read).await {
-                    Ok(topic) => {
-                        let (sender, receiver) = oneshot::channel();
-                        let show = Show {
-                            topic,
-                            entry: show.entry,
-                            before: show.before,
-                            after: show.after,
-                            from: show.from,
-                        };
-                        let deadline = read + self.config.show_budget;
-                        self.queue(topic, identity, deadline, Job::Show(show, deadline, sender));
-                        receiver.await.unwrap_or(Err(Failure::Unavailable))
-                    }
-                    Err((failure, close_with)) => {
-                        if let Some(reason) = close_with {
-                            connection.close(reason);
-                        }
-                        Err(failure)
-                    }
+                let job = |topic, sender| {
+                    let show = Show {
+                        topic,
+                        entry: show.entry,
+                        before: show.before,
+                        after: show.after,
+                        from: show.from,
+                    };
+                    Job::Show(show, sender)
                 };
+                let deadline = read + self.config.show_budget;
+                let answer = self
+                    .ask(identity, connection, Access::Read, deadline, job)
+                    .await;
                 connection.server.borrow_mut().answer_show(reply, answer);
             }
         }
         connection.wake();
+    }
+
+    /// Queues the job `job` makes of the topic `identity` may reach with
+    /// `access`, and returns the worker's answer.
+    async fn ask<T>(
+        &self,
+        identity: IdentityId,
+        connection: &Connection<QueryServer>,
+        access: Access,
+        deadline: Instant,
+        job: impl FnOnce(TopicId, oneshot::Sender<Result<T, Failure>>) -> Job,
+    ) -> Result<T, Failure> {
+        match self.authorize(identity, access).await {
+            Ok(topic) => {
+                let (sender, receiver) = oneshot::channel();
+                self.queue(topic, identity, deadline, job(topic, sender));
+                receiver.await.unwrap_or(Err(Failure::Unavailable))
+            }
+            Err((failure, close_with)) => {
+                if let Some(reason) = close_with {
+                    connection.close(reason);
+                }
+                Err(failure)
+            }
+        }
     }
 
     /// Returns the topic `identity` may reach with `access`, or the failure
@@ -625,11 +635,16 @@ impl Work {
                 Next::Run { ticket, item, .. } if item.is_abandoned() => {
                     self.scheduler.borrow_mut().skipped(ticket);
                 }
-                Next::Run { ticket, lane, item } => {
+                Next::Run {
+                    ticket,
+                    lane,
+                    deadline,
+                    item,
+                } => {
                     let work = Rc::clone(&self);
                     compio::runtime::spawn(async move {
                         let started = Instant::now();
-                        item.run(&work.workers[lane]).await;
+                        item.run(&work.workers[lane], deadline).await;
                         work.scheduler.borrow_mut().done(ticket, started.elapsed());
                         work.changed.notify(usize::MAX);
                     })
@@ -653,55 +668,56 @@ impl Job {
     /// Returns whether no one waits for the answer any more.
     fn is_abandoned(&self) -> bool {
         match self {
-            Self::Search(_, _, answer) => answer.is_canceled(),
-            Self::Show(_, _, answer) => answer.is_canceled(),
+            Self::Search(_, answer) => answer.is_canceled(),
+            Self::Show(_, answer) => answer.is_canceled(),
         }
     }
 
     fn fail(self, failure: Failure) {
         match self {
-            Self::Search(_, _, answer) => {
+            Self::Search(_, answer) => {
                 let _ = answer.send(Err(failure));
             }
-            Self::Show(_, _, answer) => {
+            Self::Show(_, answer) => {
                 let _ = answer.send(Err(failure));
             }
         }
     }
 
-    /// Runs the job on `worker` and sends its answer, stopping it if its
-    /// client goes away meanwhile. Returns once the worker let go of it.
-    async fn run(self, worker: &Client<Queries>) {
+    /// Runs the job on `worker` by `deadline` and sends its answer.
+    async fn run(self, worker: &Client<Queries>, deadline: Instant) {
         match self {
-            Self::Search(search, deadline, mut answer) => {
-                let topic = search.topic;
-                let call = worker.submit(*search, Some(deadline));
-                let answered = Self::until_answered(call, &mut answer).await;
-                let _ = answer.send(Self::failed(topic, answered));
+            Self::Search(search, answer) => {
+                Self::submit(worker, search.topic, *search, deadline, answer).await;
             }
-            Self::Show(show, deadline, mut answer) => {
-                let topic = show.topic;
-                let call = worker.submit(show, Some(deadline));
-                let answered = Self::until_answered(call, &mut answer).await;
-                let _ = answer.send(Self::failed(topic, answered));
+            Self::Show(show, answer) => {
+                Self::submit(worker, show.topic, show, deadline, answer).await;
             }
         }
     }
 
-    /// Awaits `call`, cancelling it if the client waiting on `answer` goes
-    /// away first, and returns once the worker answered.
-    async fn until_answered<T, R>(
-        call: taipe_ipc::Submitted<Queries, R>,
-        answer: &mut oneshot::Sender<T>,
-    ) -> Result<R, taipe_ipc::Error> {
-        let mut call = pin!(call);
-        match select(call.as_mut(), answer.cancellation()).await {
+    /// Submits `request` of `topic` to `worker` and sends its answer,
+    /// cancelling it if the client waiting on `answer` goes away first.
+    /// Returns once the worker let go of it.
+    async fn submit<M, T, E>(
+        worker: &Client<Queries>,
+        topic: TopicId,
+        request: M,
+        deadline: Instant,
+        mut answer: oneshot::Sender<Result<T, Failure>>,
+    ) where
+        M: Method<Queries, Response = Result<T, E>>,
+        E: Into<Failure>,
+    {
+        let mut call = pin!(worker.submit(request, Some(deadline)));
+        let answered = match select(call.as_mut(), answer.cancellation()).await {
             Either::Left((answered, _)) => answered,
             Either::Right(((), _)) => {
                 call.cancel();
                 call.await
             }
-        }
+        };
+        let _ = answer.send(Self::failed(topic, answered));
     }
 
     /// Returns what answers the client from what the worker said about a

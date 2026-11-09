@@ -38,10 +38,12 @@ pub struct Ticket(u64);
 /// What the scheduler says to do next.
 #[derive(Debug, PartialEq)]
 pub enum Next<T> {
-    /// Run `item` on `lane`, then say [`Scheduler::done`] with its cost.
+    /// Run `item` on `lane` by `deadline`, then say [`Scheduler::done`] with
+    /// its cost.
     Run {
         ticket: Ticket,
         lane: usize,
+        deadline: Instant,
         item: T,
     },
     /// Answer `item` without running it: its time ran out, or would have
@@ -186,7 +188,12 @@ impl<T> Scheduler<T> {
                 charged,
             },
         );
-        Next::Run { ticket, lane, item }
+        Next::Run {
+            ticket,
+            lane,
+            deadline,
+            item,
+        }
     }
 
     /// Frees the lane of `ticket`, which the worker answered after `cost`, and
