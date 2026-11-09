@@ -96,8 +96,9 @@ impl Config {
     ///
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
     /// refused, and [`ConfigError::BudgetTooSmall`] if the memory budget
-    /// cannot hold one connection's window of appends as long as the ceiling,
-    /// which would turn a lone collector away.
+    /// cannot hold two connections' windows of appends as long as the
+    /// ceiling: alone, a connection's fair part is half the budget, so a lone
+    /// collector could not fill its window.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
         if self.memory_budget
@@ -105,6 +106,7 @@ impl Config {
                 .line_ceiling
                 .get()
                 .saturating_mul(self.max_in_flight.get().into())
+                .saturating_mul(2)
         {
             return Err(ConfigError::BudgetTooSmall);
         }
@@ -116,7 +118,9 @@ impl Config {
 pub enum ConfigError {
     #[error("ingest.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
-    #[error("ingest.front.memory_budget must hold at least a whole window of the largest appends")]
+    #[error(
+        "ingest.front.memory_budget must hold at least two whole windows of the largest appends"
+    )]
     BudgetTooSmall,
 }
 

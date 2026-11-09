@@ -1240,9 +1240,18 @@ ingest server's redaction rules did not recognise when it arrived.
   refusal: the requests the collector pipelined before it saw the refusal
   arrive within a round trip, and its retry after the wait, so the collector
   sends again from the first request refused, without a `Conflict` from an
-  append admitted after a refused one. A budget that cannot hold one
-  connection's window of appends as long as the ceiling is refused at
-  start, as it would turn a lone collector away.
+  append admitted after a refused one.
+- Each connection may hold a fair part of the budget: the budget split
+  evenly between the connections holding some of it and one more. A
+  connection holding its part is not read until an answer gives some back,
+  so collectors backfilling weeks of transcripts push back on themselves
+  rather than fill the budget, and a collector sending a live line, holding
+  none, finds room rather than `BUSY`. The one more leaves that room: alone,
+  a connection's part is half the budget. A refusal is left for when many
+  connections each hold a request past their shrinking parts. A budget
+  that cannot hold two connections' windows of appends as long as the
+  ceiling is refused at start, as a lone collector could not fill its
+  window.
 - A front serves 4096 connections past their handshake by default; a
   collector past them completes its handshake and gets `End` with `BUSY`
   and a wait, the only answer the server can give before it knows who

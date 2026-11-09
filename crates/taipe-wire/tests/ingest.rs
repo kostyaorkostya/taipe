@@ -723,14 +723,31 @@ fn the_client_is_done_after_a_message_it_cannot_decode() {
     assert_eq!(client.next_event().unwrap(), None);
 }
 
-/// Returns a server whose budget holds `bytes` for requests in flight, and
-/// suggests waits of about a second.
-fn budgeted(bytes: u64) -> (IngestServer, std::rc::Rc<Budget>) {
-    let budget = Budget::new(bytes, Duration::from_secs(1));
-    let mut server = IngestServer::new(HELLO, std::rc::Rc::clone(&budget));
+/// Returns a budget of `bytes` for requests in flight that suggests waits of
+/// about a second.
+fn budget(bytes: u64) -> std::rc::Rc<Budget> {
+    Budget::new(bytes, Duration::from_secs(1))
+}
+
+/// Returns a server holding its requests against `budget`, its hello taken.
+fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
+    let mut server = IngestServer::new(HELLO, std::rc::Rc::clone(budget));
     let mut hello = Vec::new();
     server.drain_output(&mut hello);
-    (server, budget)
+    server
+}
+
+/// Returns the bytes of an append of `id` with one whole line of `line`.
+fn one_line_append(id: u64, line: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let len = u64::try_from(line.len()).unwrap();
+    write_message(
+        &mut bytes,
+        &append_request(id, vec![line_header::Kind::Whole(len)]),
+    )
+    .unwrap();
+    write_message(&mut bytes, &data(line)).unwrap();
+    bytes
 }
 
 fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
@@ -746,25 +763,21 @@ fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
 #[test]
 fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     let cost = 3 + 256;
-    let (mut server, budget) = budgeted(cost);
-    let mut bytes = Vec::new();
-    for message in [
-        append_request(0, vec![line_header::Kind::Whole(3)]),
-        data(b"ab\n"),
-        append_request(1, vec![line_header::Kind::Whole(3)]),
-        data(b"cd\n"),
-        head_request(2),
-    ] {
-        write_message(&mut bytes, &message).unwrap();
-    }
+    let budget = budget(cost);
+    let mut other = sharing(&budget);
+    let mut server = sharing(&budget);
     let start = Instant::now();
-    server.push(&bytes);
-    let Some(Request::Append { reply, .. }) = server.next_request(start).unwrap() else {
-        panic!("the first append is taken");
+    other.push(&one_line_append(0, b"ab\n"));
+    let Some(Request::Append { reply, .. }) = other.next_request(start).unwrap() else {
+        panic!("the other connection's append is taken");
     };
-    assert!(server.next_request(start).unwrap().is_none());
     assert_eq!(budget.used(), cost);
-    server.answer_append(reply, Ok(Appended::Committed(head(1))));
+
+    let mut bytes = one_line_append(1, b"cd\n");
+    write_message(&mut bytes, &head_request(2)).unwrap();
+    server.push(&bytes);
+    assert!(server.next_request(start).unwrap().is_none());
+    other.answer_append(reply, Ok(Appended::Committed(head(1))));
     assert_eq!(budget.used(), 0);
     let answers = sent(&mut server);
     let waits: Vec<u32> = answers.iter().filter_map(busy_ms).collect();
@@ -790,6 +803,46 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     assert!(matches!(
         server.next_request(after).unwrap(),
         Some(Request::Head { .. })
+    ));
+}
+
+#[test]
+fn a_connection_holding_its_fair_part_is_read_once_it_holds_less() {
+    let cost = 3 + 256;
+    let budget = budget(4 * cost);
+    let mut server = sharing(&budget);
+    let mut bytes = Vec::new();
+    for (id, line) in [b"ab\n", b"cd\n", b"ef\n"].into_iter().enumerate() {
+        bytes.extend(one_line_append(id as u64, line));
+    }
+    server.push(&bytes);
+    let now = Instant::now();
+    let mut replies = Vec::new();
+    while let Some(Request::Append { reply, .. }) = server.next_request(now).unwrap() {
+        replies.push(reply);
+    }
+    assert_eq!(replies.len(), 2, "alone, a connection's part is half");
+    assert!(!server.wants_input());
+    assert!(
+        sent(&mut server)
+            .iter()
+            .all(|message| busy_ms(message).is_none())
+    );
+
+    let mut other = sharing(&budget);
+    other.push(&one_line_append(0, b"gh\n"));
+    assert!(
+        matches!(
+            other.next_request(now).unwrap(),
+            Some(Request::Append { .. })
+        ),
+        "a connection holding nothing finds room"
+    );
+
+    server.answer_append(replies.remove(0), Ok(Appended::Committed(head(1))));
+    assert!(matches!(
+        server.next_request(now).unwrap(),
+        Some(Request::Append { .. })
     ));
 }
 

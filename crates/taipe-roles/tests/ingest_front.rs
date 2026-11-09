@@ -525,9 +525,9 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
 }
 
 #[test]
-fn a_budget_too_small_for_one_window_is_refused() {
+fn a_budget_too_small_for_two_windows_is_refused() {
     let config = Config {
-        memory_budget: CONFIG.line_ceiling.get() * u64::from(CONFIG.max_in_flight.get()) - 1,
+        memory_budget: 2 * CONFIG.line_ceiling.get() * u64::from(CONFIG.max_in_flight.get()) - 1,
         ..CONFIG
     };
     compio::runtime::Runtime::new().unwrap().block_on(async {

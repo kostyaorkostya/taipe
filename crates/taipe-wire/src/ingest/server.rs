@@ -10,7 +10,7 @@ use taipe_proto::ingest::v1::{
     ingest_request, ingest_response, ingest_server_message,
 };
 
-use super::budget::Lease;
+use super::budget::{Lease, Share};
 use super::{
     AppendFailure, Budget, Error, Failure, Hello, LINE_COST, Reason, Shape, ShapeError, Violation,
     Wire, harness, path,
@@ -23,14 +23,16 @@ use crate::message::{MessageReader, write_message};
 /// order of their requests whatever order they are given in.
 ///
 /// Each request takes what it costs from a [`Budget`] when its header is read,
-/// and gives it back when it is answered. One that does not fit is answered
-/// [`Failure::Busy`], its data read and dropped, and so is every later one
-/// until the wait it suggests has passed: the requests the collector sent
-/// before it saw the refusal arrive within a round trip, and its retry after
-/// the wait.
+/// and gives it back when it is answered. A connection holding its fair part
+/// of the budget is not read until it holds less, so that collectors sending
+/// much leave room for those sending little. One that does not fit is
+/// answered [`Failure::Busy`], its data read and dropped, and so is every
+/// later one until the wait it suggests has passed: the requests the
+/// collector sent before it saw the refusal arrive within a round trip, and
+/// its retry after the wait.
 pub struct IngestServer {
     hello: Hello,
-    budget: Rc<Budget>,
+    share: Share,
     /// While refusing requests, the wait suggested to the collector and when
     /// it ends.
     busy: Option<(u32, Instant)>,
@@ -104,7 +106,7 @@ impl IngestServer {
         assert!(hello.line_ceiling > 0 && hello.max_in_flight > 0);
         let mut server = Self {
             hello,
-            budget,
+            share: Share::new(budget),
             busy: None,
             now: Instant::now(),
             reader: MessageReader::new(),
@@ -239,7 +241,9 @@ impl IngestServer {
     }
 
     fn has_room(&self) -> bool {
-        self.closing.is_none() && self.pending.len() < self.hello.max_in_flight as usize
+        self.closing.is_none()
+            && self.pending.len() < self.hello.max_in_flight as usize
+            && self.share.under_fair_part()
     }
 
     fn receive(&mut self, message: IngestClientMessage) -> Result<Option<Request>, Violation> {
@@ -370,12 +374,12 @@ impl IngestServer {
     fn admit(&mut self, id: u64, cost: u64) -> Option<Lease> {
         let lease = match self.busy {
             Some(_) => None,
-            None => self.budget.take(cost),
+            None => self.share.take(cost),
         };
         if lease.is_none() {
             let now = self.now;
             let (retry_after_ms, _) = *self.busy.get_or_insert_with(|| {
-                let retry_after_ms = self.budget.retry_after_ms();
+                let retry_after_ms = self.share.budget().retry_after_ms();
                 (
                     retry_after_ms,
                     now + Duration::from_millis(retry_after_ms.into()),
