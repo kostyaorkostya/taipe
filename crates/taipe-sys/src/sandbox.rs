@@ -17,11 +17,6 @@ use seccompiler::{
 
 const LANDLOCK: ABI = ABI::V9;
 
-const READ: BitFlags<AccessFs> = make_bitflags!(AccessFs::{ReadFile | ReadDir});
-const WRITE: BitFlags<AccessFs> = make_bitflags!(AccessFs::{
-    ReadFile | ReadDir | WriteFile | MakeReg | MakeDir | RemoveFile | RemoveDir | Truncate
-});
-
 /// What a process may do to the files under a directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tree {
@@ -146,12 +141,11 @@ impl Sandbox {
             .handle_access(AccessNet::from_all(LANDLOCK))?
             .scope(Scope::from_all(LANDLOCK))?
             .create()?;
+        let open = |path: &PathBuf| {
+            PathFd::new(path).map_err(|error| SandboxError::Path(path.clone(), error))
+        };
         for (path, tree) in &self.trees {
-            let access = match tree {
-                Tree::Read => READ,
-                Tree::Write => WRITE,
-            };
-            ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, access))?;
+            ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, tree.access()))?;
         }
         for path in &self.sockets {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, AccessFs::ResolveUnix))?;
@@ -174,17 +168,11 @@ impl Sandbox {
         allowed.base();
         let mut unsupported = vec![libc::SYS_clone3];
         for syscalls in &self.syscalls {
-            match syscalls {
-                Syscalls::Files => allowed.files(),
-                Syscalls::Accept => allowed.accept(),
-                Syscalls::Poll => {
-                    allowed.poll();
-                    unsupported.push(libc::SYS_io_uring_setup);
-                }
-            }
+            allowed.all(&syscalls.allowed());
+            unsupported.extend(syscalls.unsupported());
         }
         if !self.syscalls.contains(&Syscalls::Files) {
-            unsupported.extend(ACCESS);
+            unsupported.extend(Syscalls::ACCESS);
         }
         for &number in &unsupported {
             allowed.any(number);
@@ -208,8 +196,84 @@ impl Sandbox {
     }
 }
 
-fn open(path: &PathBuf) -> Result<PathFd, SandboxError> {
-    PathFd::new(path).map_err(|error| SandboxError::Path(path.clone(), error))
+impl Tree {
+    fn access(self) -> BitFlags<AccessFs> {
+        match self {
+            Self::Read => make_bitflags!(AccessFs::{ReadFile | ReadDir}),
+            Self::Write => make_bitflags!(AccessFs::{
+                ReadFile | ReadDir | WriteFile | MakeReg | MakeDir | RemoveFile | RemoveDir
+                    | Truncate
+            }),
+        }
+    }
+}
+
+impl Syscalls {
+    /// The system calls that test whether a path can be reached. A process
+    /// without [`Syscalls::Files`] gets `ENOSYS` from them rather than
+    /// dying: mimalloc counts NUMA nodes with `access`, taking a failure for
+    /// none beyond the first.
+    #[cfg(target_arch = "x86_64")]
+    const ACCESS: &[i64] = &[libc::SYS_access, libc::SYS_faccessat, libc::SYS_faccessat2];
+    #[cfg(not(target_arch = "x86_64"))]
+    const ACCESS: &[i64] = &[libc::SYS_faccessat, libc::SYS_faccessat2];
+
+    fn allowed(self) -> Vec<i64> {
+        let mut allowed = match self {
+            Self::Files => vec![
+                libc::SYS_openat,
+                libc::SYS_mkdirat,
+                libc::SYS_unlinkat,
+                libc::SYS_renameat2,
+                libc::SYS_getdents64,
+                libc::SYS_fsync,
+                libc::SYS_fdatasync,
+                libc::SYS_ftruncate,
+                libc::SYS_fallocate,
+                libc::SYS_flock,
+            ],
+            Self::Accept => vec![
+                libc::SYS_accept4,
+                libc::SYS_getsockname,
+                libc::SYS_getpeername,
+                libc::SYS_shutdown,
+            ],
+            Self::Poll => vec![
+                libc::SYS_epoll_create1,
+                libc::SYS_epoll_ctl,
+                libc::SYS_epoll_pwait,
+                libc::SYS_epoll_pwait2,
+                libc::SYS_eventfd2,
+                libc::SYS_timerfd_create,
+                libc::SYS_timerfd_settime,
+            ],
+        };
+        if self == Self::Files {
+            allowed.extend(Self::ACCESS);
+        }
+        #[cfg(target_arch = "x86_64")]
+        allowed.extend(match self {
+            Self::Files => &[
+                libc::SYS_open,
+                libc::SYS_mkdir,
+                libc::SYS_rmdir,
+                libc::SYS_unlink,
+                libc::SYS_rename,
+                libc::SYS_renameat,
+            ][..],
+            Self::Accept => &[],
+            Self::Poll => &[libc::SYS_epoll_wait],
+        });
+        allowed
+    }
+
+    /// The system calls the group fails with `ENOSYS`.
+    fn unsupported(self) -> &'static [i64] {
+        match self {
+            Self::Poll => &[libc::SYS_io_uring_setup],
+            Self::Files | Self::Accept => &[],
+        }
+    }
 }
 
 /// The system calls a filter allows, each unconditionally or when one of
@@ -218,6 +282,16 @@ fn open(path: &PathBuf) -> Result<PathFd, SandboxError> {
 struct Allowed(BTreeMap<i64, Vec<SeccompRule>>);
 
 impl Allowed {
+    /// The `clone` flags that make a namespace, which a thread of a
+    /// sandboxed process may not.
+    const NAMESPACES: libc::c_int = libc::CLONE_NEWNS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET;
+
     fn any(&mut self, number: i64) {
         self.0.insert(number, vec![]);
     }
@@ -232,11 +306,19 @@ impl Allowed {
     fn when(&mut self, number: i64, arg: u8, values: &[u32]) {
         let rules = values
             .iter()
-            .map(|&value| rule(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value.into()))
+            .map(|&value| Self::rule(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value.into()))
             .collect();
         self.0.insert(number, rules);
     }
 
+    fn rule(arg: u8, len: SeccompCmpArgLen, op: SeccompCmpOp, value: u64) -> SeccompRule {
+        SeccompCondition::new(arg, len, op, value)
+            .and_then(|condition| SeccompRule::new(vec![condition]))
+            .expect("a rule of one condition on an argument below six")
+    }
+
+    /// Allows what every process needs: memory, threads, signals, clocks,
+    /// and reading and writing the descriptors it holds.
     fn base(&mut self) {
         self.all(&[
             libc::SYS_read,
@@ -290,12 +372,13 @@ impl Allowed {
         ]);
         #[cfg(target_arch = "x86_64")]
         self.all(&[libc::SYS_poll, libc::SYS_stat, libc::SYS_lstat]);
+        let flags = |flags: libc::c_int| u64::from(flags.cast_unsigned());
         self.0.insert(
             libc::SYS_clone,
-            vec![rule(
+            vec![Self::rule(
                 0,
                 SeccompCmpArgLen::Qword,
-                SeccompCmpOp::MaskedEq(flags(libc::CLONE_THREAD | NAMESPACES)),
+                SeccompCmpOp::MaskedEq(flags(libc::CLONE_THREAD | Self::NAMESPACES)),
                 flags(libc::CLONE_THREAD),
             )],
         );
@@ -314,81 +397,4 @@ impl Allowed {
         );
         self.when(libc::SYS_tgkill, 0, &[std::process::id()]);
     }
-
-    fn files(&mut self) {
-        self.all(&[
-            libc::SYS_openat,
-            libc::SYS_mkdirat,
-            libc::SYS_unlinkat,
-            libc::SYS_renameat2,
-            libc::SYS_getdents64,
-            libc::SYS_fsync,
-            libc::SYS_fdatasync,
-            libc::SYS_ftruncate,
-            libc::SYS_fallocate,
-            libc::SYS_flock,
-        ]);
-        self.all(ACCESS);
-        #[cfg(target_arch = "x86_64")]
-        self.all(&[
-            libc::SYS_open,
-            libc::SYS_mkdir,
-            libc::SYS_rmdir,
-            libc::SYS_unlink,
-            libc::SYS_rename,
-            libc::SYS_renameat,
-        ]);
-    }
-
-    fn accept(&mut self) {
-        self.all(&[
-            libc::SYS_accept4,
-            libc::SYS_getsockname,
-            libc::SYS_getpeername,
-            libc::SYS_shutdown,
-        ]);
-    }
-
-    fn poll(&mut self) {
-        self.all(&[
-            libc::SYS_epoll_create1,
-            libc::SYS_epoll_ctl,
-            libc::SYS_epoll_pwait,
-            libc::SYS_epoll_pwait2,
-            libc::SYS_eventfd2,
-            libc::SYS_timerfd_create,
-            libc::SYS_timerfd_settime,
-        ]);
-        #[cfg(target_arch = "x86_64")]
-        self.all(&[libc::SYS_epoll_wait]);
-    }
-}
-
-/// The system calls that test whether a path can be reached. A process
-/// without [`Syscalls::Files`] gets `ENOSYS` from them rather than dying:
-/// mimalloc counts NUMA nodes with `access`, taking a failure for none
-/// beyond the first.
-#[cfg(target_arch = "x86_64")]
-const ACCESS: &[i64] = &[libc::SYS_access, libc::SYS_faccessat, libc::SYS_faccessat2];
-#[cfg(not(target_arch = "x86_64"))]
-const ACCESS: &[i64] = &[libc::SYS_faccessat, libc::SYS_faccessat2];
-
-/// The `clone` flags that make a namespace, which a thread of a sandboxed
-/// process may not.
-const NAMESPACES: libc::c_int = libc::CLONE_NEWNS
-    | libc::CLONE_NEWCGROUP
-    | libc::CLONE_NEWUTS
-    | libc::CLONE_NEWIPC
-    | libc::CLONE_NEWUSER
-    | libc::CLONE_NEWPID
-    | libc::CLONE_NEWNET;
-
-fn flags(flags: libc::c_int) -> u64 {
-    u64::from(flags.cast_unsigned())
-}
-
-fn rule(arg: u8, len: SeccompCmpArgLen, op: SeccompCmpOp, value: u64) -> SeccompRule {
-    SeccompCondition::new(arg, len, op, value)
-        .and_then(|condition| SeccompRule::new(vec![condition]))
-        .expect("a rule of one condition on an argument below six")
 }
