@@ -866,11 +866,12 @@ impl taipe::Dial for Polling {
     fn dial(
         &mut self,
         deadline: Instant,
-    ) -> Result<
-        taipe_client::Connection<std::net::TcpStream>,
-        taipe_client::ConnectError,
-    > {
+    ) -> Result<taipe_client::Connection<std::net::TcpStream>, taipe_client::ConnectError> {
         self.0.dial(deadline.min(Instant::now() + HANDSHAKE_WAIT))
+    }
+
+    fn wait(&mut self, wait: std::time::Duration) {
+        thread::sleep(wait.min(Duration::from_millis(100)));
     }
 
     fn server(&self) -> &str {
@@ -882,16 +883,16 @@ impl taipe::Dial for Polling {
 /// what it printed.
 fn query_cli(dial: &mut Polling, args: &[&str]) -> (bool, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let parsed = taipe::args::parse("taipe", args).unwrap();
-    let code = taipe::execute(
-        parsed.command,
-        "taipe",
-        args,
-        jiff::Timestamp::now(),
-        dial,
-        &mut out,
-        &mut err,
-    );
+    let request = taipe::args::parse("taipe", args)
+        .unwrap()
+        .command
+        .request(jiff::Timestamp::now())
+        .unwrap();
+    let invocation = taipe::Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+    };
+    let code = taipe::execute(request, &invocation, dial, &mut out, &mut err);
     (
         code == std::process::ExitCode::SUCCESS,
         String::from_utf8(out).unwrap(),
@@ -962,18 +963,20 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         credential: taipe_client::Credential::load(&credential).unwrap(),
     });
     let deadline = Instant::now() + WITHIN;
-    let found = loop {
-        let (ok, out, err) = query_cli(&mut dial, &["search", "zigbuild", "refused"]);
-        if ok && out.contains("zigbuild") {
-            break out;
+    loop {
+        let (ok, out, err) = query_cli(&mut dial, &["search", "other port"]);
+        if ok && out.contains("other port") {
+            break;
         }
         assert!(
             Instant::now() < deadline,
-            "never found: {out}{err}; the server reported {:#?}",
+            "the last line was never indexed: {out}{err}; the server reported {:#?}",
             server.lines.lock().unwrap()
         );
         thread::sleep(Duration::from_millis(100));
-    };
+    }
+    let (ok, found, err) = query_cli(&mut dial, &["search", "zigbuild", "refused"]);
+    assert!(ok, "{err}");
     let first = found.lines().next().unwrap();
     assert!(
         first.contains("prompt  2026-11-09T10:01:00Z  session s-1"),

@@ -7,15 +7,19 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use argh::FromArgs;
+use argh::{EarlyExit, FromArgs};
 use taipe_core::index::{Kind, SessionId, Timestamp};
-use taipe_core::search::{
-    Collapse, MAX_CONTEXT, MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Query,
-};
+use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
 use taipe_wire::query::{CursorBytes, SearchArgs, ShowArgs};
 
-use crate::time::{When, parse_duration};
-use crate::token::{Page, Position, Ref, Text};
+use crate::shell;
+use crate::time::{When, duration, parse_duration};
+use crate::token::{Fingerprint, Page, Position, Ref, Text};
+
+/// Hits per page unless given.
+pub const DEFAULT_LIMIT: u16 = 20;
+/// Entries `show` gives on each side of the named one unless given.
+pub const DEFAULT_CONTEXT: u32 = 3;
 
 /// Searches and reads the session logs archived in this identity's topic.
 #[derive(FromArgs, Debug)]
@@ -42,7 +46,7 @@ pub enum Command {
 /// `taipe search "connection refused" zigbuild --not panic --since 7d`. A
 /// term that starts with a dash goes after -e, or after --.
 #[derive(FromArgs, Debug)]
-#[argh(subcommand, name = "search")]
+#[argh(subcommand, name = "search", help_triggers("-h", "--help"))]
 pub struct Search {
     /// terms every doc must hold
     #[argh(positional)]
@@ -53,8 +57,8 @@ pub struct Search {
     /// leave out docs that hold this term
     #[argh(option, short = 'x', long = "not")]
     pub not: Vec<String>,
-    #[argh(option, default = "Order::Relevance", from_str_fn(order))]
     /// relevance (the default), newest or oldest
+    #[argh(option, default = "Order::Relevance")]
     pub order: Order,
     /// one hit per session
     #[argh(switch)]
@@ -63,105 +67,105 @@ pub struct Search {
     /// unless given, and at most its maximum
     #[argh(option, from_str_fn(parse_duration))]
     pub budget: Option<Duration>,
-    #[argh(option, from_str_fn(entry))]
     /// leave out this entry, as a hit names it
+    #[argh(option)]
     pub not_entry: Vec<Ref>,
-    #[argh(option, from_str_fn(text))]
     /// leave out docs with this text, as a hit's digest names it
+    #[argh(option)]
     pub not_text: Vec<Text>,
-    #[argh(option, long = "not-session")]
     /// leave out this session
+    #[argh(option)]
     pub not_session: Vec<String>,
-    #[argh(option)]
     /// only this session
-    pub session: Vec<String>,
     #[argh(option)]
+    pub session: Vec<String>,
     /// only docs this tool made or answered, such as Bash
+    #[argh(option)]
     pub tool: Vec<String>,
-    #[argh(option, from_str_fn(kind))]
     /// only this kind: prompt, response, tool_call, tool_output, thinking or
     /// other
+    #[argh(option)]
     pub kind: Vec<Kind>,
-    #[argh(option, from_str_fn(when))]
-    /// only docs from then on: 7d, 2h, 2026-11-09 or 2026-11-09T14:30:00Z
+    /// only docs from then on: 7d, 2h, 2026-11-09 or 2026-11-09T14:30Z
+    #[argh(option)]
     pub since: Option<When>,
-    #[argh(option, from_str_fn(when))]
     /// only docs from before then, as --since takes it
+    #[argh(option)]
     pub until: Option<When>,
-    #[argh(option, default = "20")]
     /// hits per page, at most 40
+    #[argh(option, default = "DEFAULT_LIMIT")]
     pub limit: u16,
-    #[argh(option, from_str_fn(page))]
     /// the cursor a page gave, for the next page of the same search
+    #[argh(option)]
     pub cursor: Option<Page>,
-    #[argh(switch)]
     /// print JSON
+    #[argh(switch)]
     pub json: bool,
 }
 
 /// Shows an entry a hit named, with the entries around it in its file.
 #[derive(FromArgs, Debug)]
-#[argh(subcommand, name = "show")]
+#[argh(subcommand, name = "show", help_triggers("-h", "--help"))]
 pub struct Show {
-    #[argh(positional, from_str_fn(entry))]
     /// the entry, as a hit names it
+    #[argh(positional)]
     pub entry: Ref,
-    #[argh(option, short = 'B', long = "before")]
     /// entries before it, at most 10; 3 unless given
+    #[argh(option, short = 'B', long = "before")]
     pub before: Option<u32>,
-    #[argh(option, short = 'A', long = "after")]
     /// entries after it, at most 10; 3 unless given
+    #[argh(option, short = 'A', long = "after")]
     pub after: Option<u32>,
-    #[argh(option, short = 'C', long = "context")]
     /// entries on each side, as -B and -A together
+    #[argh(option, short = 'C', long = "context")]
     pub context: Option<u32>,
-    #[argh(option, from_str_fn(position))]
     /// where the entry's text continues, as a cut entry gives it
+    #[argh(option)]
     pub from: Option<Position>,
-    #[argh(switch)]
     /// print JSON
+    #[argh(switch)]
     pub json: bool,
 }
 
 /// Lists one session's docs, oldest first.
 #[derive(FromArgs, Debug)]
-#[argh(subcommand, name = "session")]
+#[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
-    #[argh(positional)]
     /// the session's id
+    #[argh(positional)]
     pub id: String,
-    #[argh(option, from_str_fn(kind))]
     /// only this kind, as search takes it
+    #[argh(option)]
     pub kind: Vec<Kind>,
-    #[argh(option, default = "20")]
     /// docs per page, at most 40
+    #[argh(option, default = "DEFAULT_LIMIT")]
     pub limit: u16,
-    #[argh(option, from_str_fn(page))]
     /// the cursor a page gave, for the next page
+    #[argh(option)]
     pub cursor: Option<Page>,
-    #[argh(switch)]
     /// print JSON
+    #[argh(switch)]
     pub json: bool,
 }
 
 /// Lists sessions, newest first, each by its newest doc.
 #[derive(FromArgs, Debug)]
-#[argh(subcommand, name = "sessions")]
+#[argh(subcommand, name = "sessions", help_triggers("-h", "--help"))]
 pub struct Sessions {
-    #[argh(option, from_str_fn(when))]
     /// only sessions active from then on, as search takes it
+    #[argh(option)]
     pub since: Option<When>,
-    #[argh(option, from_str_fn(when))]
     /// only docs from before then, as search takes it
+    #[argh(option)]
     pub until: Option<When>,
-    #[argh(option, default = "20")]
     /// sessions per page, at most 40
+    #[argh(option, default = "DEFAULT_LIMIT")]
     pub limit: u16,
-    #[argh(option, from_str_fn(page))]
     /// the cursor a page gave, for the next page
+    #[argh(option)]
     pub cursor: Option<Page>,
-    #[argh(switch)]
     /// print JSON
+    #[argh(switch)]
     pub json: bool,
 }
 
@@ -171,71 +175,15 @@ pub struct Sessions {
 pub enum Request {
     Search {
         args: SearchArgs<CursorBytes>,
-        fingerprint: [u8; 8],
+        fingerprint: Fingerprint,
+        /// The command's words but its cursor, to give the next page.
+        words: Vec<String>,
         json: bool,
     },
     Show {
         args: ShowArgs,
         json: bool,
     },
-}
-
-fn order(text: &str) -> Result<Order, String> {
-    match text {
-        "relevance" => Ok(Order::Relevance),
-        "newest" => Ok(Order::Newest),
-        "oldest" => Ok(Order::Oldest),
-        _ => Err(format!("{text:?} is not relevance, newest or oldest")),
-    }
-}
-
-/// The name of each kind on the command line and in output.
-pub const KINDS: [(Kind, &str); 6] = [
-    (Kind::Prompt, "prompt"),
-    (Kind::Response, "response"),
-    (Kind::ToolCall, "tool_call"),
-    (Kind::ToolOutput, "tool_output"),
-    (Kind::Thinking, "thinking"),
-    (Kind::Other, "other"),
-];
-
-pub fn kind_name(kind: Kind) -> &'static str {
-    KINDS
-        .iter()
-        .find(|(known, _)| *known == kind)
-        .map_or("other", |(_, name)| name)
-}
-
-fn kind(text: &str) -> Result<Kind, String> {
-    KINDS
-        .iter()
-        .find(|(_, name)| *name == text)
-        .map(|(kind, _)| *kind)
-        .ok_or_else(|| {
-            format!(
-                "{text:?} is not one of prompt, response, tool_call, tool_output, thinking, other"
-            )
-        })
-}
-
-fn when(text: &str) -> Result<When, String> {
-    text.parse()
-}
-
-fn entry(text: &str) -> Result<Ref, String> {
-    text.parse()
-}
-
-fn text(text: &str) -> Result<Text, String> {
-    text.parse()
-}
-
-fn position(text: &str) -> Result<Position, String> {
-    text.parse()
-}
-
-fn page(text: &str) -> Result<Page, String> {
-    text.parse()
 }
 
 /// A command line the server would refuse, said in the CLI's own terms.
@@ -253,30 +201,54 @@ impl Command {
     /// cursor of another search.
     pub fn request(self, now: jiff::Timestamp) -> Result<Request, Usage> {
         match self {
-            Self::Search(search) => search.request(now),
+            Self::Search(search) => {
+                let words = search.words();
+                search.request(now, words)
+            }
             Self::Show(show) => show.request(),
-            Self::Session(session) => Search {
-                kind: session.kind,
-                session: vec![session.id],
-                order: Order::Oldest,
-                limit: session.limit,
-                cursor: session.cursor,
-                json: session.json,
-                ..Search::empty()
+            Self::Session(session) => {
+                let words = session.words();
+                Search {
+                    kind: session.kind,
+                    session: vec![session.id],
+                    order: Order::Oldest,
+                    limit: session.limit,
+                    cursor: session.cursor,
+                    json: session.json,
+                    ..Search::empty()
+                }
+                .request(now, words)
             }
-            .request(now),
-            Self::Sessions(sessions) => Search {
-                since: sessions.since,
-                until: sessions.until,
-                order: Order::Newest,
-                collapse: true,
-                limit: sessions.limit,
-                cursor: sessions.cursor,
-                json: sessions.json,
-                ..Search::empty()
+            Self::Sessions(sessions) => {
+                let words = sessions.words();
+                Search {
+                    since: sessions.since,
+                    until: sessions.until,
+                    order: Order::Newest,
+                    collapse: true,
+                    limit: sessions.limit,
+                    cursor: sessions.cursor,
+                    json: sessions.json,
+                    ..Search::empty()
+                }
+                .request(now, words)
             }
-            .request(now),
         }
+    }
+}
+
+/// Appends `--flag value` to `words` for each of `values`.
+fn each<T: ToString>(words: &mut Vec<String>, flag: &str, values: impl IntoIterator<Item = T>) {
+    for value in values {
+        words.extend([flag.to_owned(), value.to_string()]);
+    }
+}
+
+/// Appends the words every listing command ends with.
+fn paging(words: &mut Vec<String>, limit: u16, json: bool) {
+    each(words, "--limit", [limit]);
+    if json {
+        words.push("--json".to_owned());
     }
 }
 
@@ -297,30 +269,74 @@ impl Search {
             kind: Vec::new(),
             since: None,
             until: None,
-            limit: 20,
+            limit: DEFAULT_LIMIT,
             cursor: None,
             json: false,
         }
     }
 
-    fn request(self, now: jiff::Timestamp) -> Result<Request, Usage> {
-        let fingerprint = self.fingerprint();
-        let mut terms = self.terms;
-        terms.extend(self.term);
-        check_terms(&terms, &self.not)?;
-        for (list, flag) in [
-            (&self.session, "--session"),
-            (&self.not_session, "--not-session"),
-            (&self.tool, "--tool"),
-        ] {
-            check_listed(list, flag)?;
-        }
-        if !(1..=MAX_LIMIT).contains(&self.limit) {
-            return Err(Usage(format!("--limit is 1 to {MAX_LIMIT}")));
-        }
-        let mut kinds = self.kind;
-        kinds.sort_by_key(|&kind| kind_name(kind));
+    fn terms(&self) -> Vec<String> {
+        self.terms.iter().chain(&self.term).cloned().collect()
+    }
+
+    fn kinds(&self) -> Vec<Kind> {
+        let mut kinds = self.kind.clone();
+        kinds.sort();
         kinds.dedup();
+        kinds
+    }
+
+    /// Returns what names this search to the server, as words of the command
+    /// line in one order and spelling: every term after -e, so that one that
+    /// starts with a dash reads back, and times as they are written.
+    fn query_words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        each(&mut words, "-e", self.terms());
+        each(&mut words, "--not", &self.not);
+        each(&mut words, "--order", [self.order.name()]);
+        if self.collapse {
+            words.push("--collapse".to_owned());
+        }
+        each(
+            &mut words,
+            "--kind",
+            self.kinds().iter().map(|kind| kind.name()),
+        );
+        each(&mut words, "--tool", &self.tool);
+        each(&mut words, "--session", &self.session);
+        each(&mut words, "--not-session", &self.not_session);
+        each(&mut words, "--not-entry", &self.not_entry);
+        each(&mut words, "--not-text", &self.not_text);
+        each(&mut words, "--since", &self.since);
+        each(&mut words, "--until", &self.until);
+        words
+    }
+
+    fn words(&self) -> Vec<String> {
+        let mut words = vec!["search".to_owned()];
+        words.extend(self.query_words());
+        each(&mut words, "--budget", self.budget.map(duration));
+        paging(&mut words, self.limit, self.json);
+        words
+    }
+
+    /// Returns what the pages of this search share: everything but the
+    /// limit, the budget and the output.
+    fn fingerprint(&self) -> Fingerprint {
+        let mut hasher = blake3::Hasher::new_derive_key("taipe cli search fingerprint v2");
+        for word in self.query_words() {
+            hasher.update(&(word.len() as u64).to_le_bytes());
+            hasher.update(word.as_bytes());
+        }
+        let mut fingerprint = Fingerprint::default();
+        let len = fingerprint.len();
+        fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..len]);
+        fingerprint
+    }
+
+    fn request(self, now: jiff::Timestamp, words: Vec<String>) -> Result<Request, Usage> {
+        let fingerprint = self.fingerprint();
+        let (terms, kinds) = (self.terms(), self.kinds());
         let (time, after) = match self.cursor {
             Some(page) if page.fingerprint != fingerprint => {
                 return Err(Usage(
@@ -334,9 +350,11 @@ impl Search {
                 let time = (self.since.is_some() || self.until.is_some()).then(|| {
                     let start = self
                         .since
+                        .as_ref()
                         .map_or(Timestamp(i64::MIN), |since| since.resolve(now));
                     let end = self
                         .until
+                        .as_ref()
                         .map_or(Timestamp(i64::MAX), |until| until.resolve(now));
                     start..end
                 });
@@ -349,11 +367,11 @@ impl Search {
         let query = Query {
             terms,
             exclude: self.not,
-            filter: taipe_core::search::Filter {
+            filter: Filter {
                 time,
+                kinds,
                 sessions: self.session.into_iter().map(SessionId).collect(),
                 exclude_sessions: self.not_session.into_iter().map(SessionId).collect(),
-                kinds,
                 tools: self.tool,
             },
             order: self.order,
@@ -363,114 +381,67 @@ impl Search {
             exclude_entries: self.not_entry.into_iter().map(|entry| entry.0).collect(),
             exclude_texts: self.not_text.into_iter().map(|text| text.0).collect(),
         };
+        query.check().map_err(usage)?;
         Ok(Request::Search {
             args: SearchArgs {
                 query,
                 budget: self.budget,
             },
             fingerprint,
+            words,
             json: self.json,
         })
     }
+}
 
-    /// Returns what pages of one search share: everything but the limit,
-    /// the budget and the output, with times as written, so that a relative
-    /// `--since` names the same search on every page.
-    fn fingerprint(&self) -> [u8; 8] {
-        let mut hasher = blake3::Hasher::new_derive_key("taipe cli search fingerprint v1");
-        let mut field = |bytes: &[u8]| {
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        };
-        let mut list = |items: &[String]| {
-            field(&(items.len() as u64).to_le_bytes());
-            for item in items {
-                field(item.as_bytes());
-            }
-        };
-        let mut terms = self.terms.clone();
-        terms.extend(self.term.iter().cloned());
-        list(&terms);
-        list(&self.not);
-        list(&self.session);
-        list(&self.not_session);
-        list(&self.tool);
-        let mut kinds: Vec<String> = self
-            .kind
-            .iter()
-            .map(|&kind| kind_name(kind).to_owned())
-            .collect();
+/// Says a cap the query passes in terms of the flags that make it.
+fn usage(error: SearchError) -> Usage {
+    let flag = |list| match list {
+        "terms" => "terms and --not terms",
+        "sessions" => "--session",
+        "excluded sessions" => "--not-session",
+        "kinds" => "--kind",
+        "tools" => "--tool",
+        "excluded entries" => "--not-entry",
+        "excluded texts" => "--not-text",
+        other => other,
+    };
+    Usage(match error {
+        SearchError::TooMany { list, max, .. } => format!("at most {max} {}", flag(list)),
+        SearchError::TooLong { list, max, .. } => {
+            format!("each of {} is at most {max} bytes", flag(list))
+        }
+        SearchError::Limit(_) => format!("--limit is 1 to {MAX_LIMIT}"),
+        other => other.to_string(),
+    })
+}
+
+impl Session {
+    fn words(&self) -> Vec<String> {
+        let mut words = vec!["session".to_owned(), self.id.clone()];
+        let mut kinds = self.kind.clone();
         kinds.sort();
         kinds.dedup();
-        list(&kinds);
-        list(&[format!("{:?}", self.order), self.collapse.to_string()]);
-        list(&[format!("{:?}", self.since), format!("{:?}", self.until)]);
-        list(
-            &self
-                .not_entry
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-        );
-        list(
-            &self
-                .not_text
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-        );
-        let mut fingerprint = [0; 8];
-        fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
-        fingerprint
+        each(&mut words, "--kind", kinds.iter().map(|kind| kind.name()));
+        paging(&mut words, self.limit, self.json);
+        words
     }
 }
 
-fn check_terms(terms: &[String], not: &[String]) -> Result<(), Usage> {
-    if terms.len() + not.len() > MAX_TERMS {
-        return Err(Usage(format!(
-            "at most {MAX_TERMS} terms and --not terms together"
-        )));
+impl Sessions {
+    fn words(&self) -> Vec<String> {
+        let mut words = vec!["sessions".to_owned()];
+        each(&mut words, "--since", &self.since);
+        each(&mut words, "--until", &self.until);
+        paging(&mut words, self.limit, self.json);
+        words
     }
-    for term in terms.iter().chain(not) {
-        if term.is_empty() {
-            return Err(Usage("a term is empty".to_owned()));
-        }
-        if term.len() > MAX_TERM_BYTES {
-            return Err(Usage(format!(
-                "a term is longer than {MAX_TERM_BYTES} bytes"
-            )));
-        }
-    }
-    if !terms.is_empty() && terms.iter().all(|term| term.chars().count() < 3) {
-        return Err(Usage(
-            "every term is shorter than three characters, which the index cannot search for; \
-             add a longer one"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn check_listed(list: &[String], flag: &str) -> Result<(), Usage> {
-    if list.len() > MAX_LISTED {
-        return Err(Usage(format!("{flag} is given at most {MAX_LISTED} times")));
-    }
-    if list
-        .iter()
-        .any(|item| item.len() > taipe_core::index::MAX_ID_BYTES)
-    {
-        return Err(Usage(format!(
-            "a {flag} is longer than {} bytes",
-            taipe_core::index::MAX_ID_BYTES
-        )));
-    }
-    Ok(())
 }
 
 impl Show {
     fn request(self) -> Result<Request, Usage> {
         let side = |given: Option<u32>| {
-            let count = given.or(self.context).unwrap_or(3);
+            let count = given.or(self.context).unwrap_or(DEFAULT_CONTEXT);
             if count > MAX_CONTEXT {
                 return Err(Usage(format!("at most {MAX_CONTEXT} entries on each side")));
             }
@@ -493,11 +464,12 @@ impl Show {
 ///
 /// # Errors
 ///
-/// Returns the text to print and whether it is help rather than an error.
-pub fn parse(program: &str, args: &[&str]) -> Result<Args, (String, bool)> {
+/// Returns what argh would: help to print, or an error.
+pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
     Args::from_args(&[program], args).map_err(|exit| {
-        let help = exit.status.is_ok();
-        let searching = args.iter().position(|&arg| arg == "search");
+        let command = match args {
+            ["--config", _, rest @ ..] | rest => rest.first(),
+        };
         let unknown = exit
             .output
             .strip_prefix("Unrecognized argument: ")
@@ -505,15 +477,16 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, (String, bool)> {
                 Some(quoted) => quoted.split('"').next(),
                 None => rest.lines().next(),
             });
-        match (help, searching, unknown) {
-            (false, Some(_), Some(unknown)) if unknown.starts_with('-') => (
-                format!(
-                    "{unknown:?} is not an option; to search for it, write -e {unknown} \
-                     or put it after --\n"
+        match (exit.status, command, unknown) {
+            (Err(()), Some(&"search"), Some(unknown)) if unknown.starts_with('-') => EarlyExit {
+                output: format!(
+                    "{unknown:?} is not an option; to search for it, write -e {} or put it \
+                     after --\n",
+                    shell::quote(unknown)
                 ),
-                false,
-            ),
-            _ => (exit.output, help),
+                status: Err(()),
+            },
+            _ => exit,
         }
     })
 }
@@ -521,7 +494,7 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, (String, bool)> {
 #[cfg(test)]
 mod tests {
     use taipe_core::log::{Digest, Lsn};
-    use taipe_core::search::EntryRef;
+    use taipe_core::search::{EntryRef, MAX_EXCLUDED, MAX_TERMS};
 
     use super::*;
 
@@ -533,23 +506,37 @@ mod tests {
         parse("taipe", args).unwrap().command.request(now())
     }
 
-    fn query(args: &[&str]) -> Query<CursorBytes> {
+    fn search(args: &[&str]) -> (Query<CursorBytes>, Fingerprint, Vec<String>) {
         match request(args).unwrap() {
-            Request::Search { args, .. } => args.query,
+            Request::Search {
+                args,
+                fingerprint,
+                words,
+                ..
+            } => (args.query, fingerprint, words),
             Request::Show { .. } => panic!("not a search"),
         }
     }
 
-    fn page(args: &[&str], cursor: &[u8]) -> String {
-        let Request::Search { fingerprint, .. } = request(args).unwrap() else {
-            panic!("not a search");
-        };
+    fn query(args: &[&str]) -> Query<CursorBytes> {
+        search(args).0
+    }
+
+    fn cursor(fingerprint: Fingerprint, bytes: &[u8]) -> String {
         Page {
             fingerprint,
             time: None,
-            cursor: CursorBytes::new(cursor.to_vec().into()).unwrap(),
+            cursor: CursorBytes::new(bytes.to_vec().into()).unwrap(),
         }
         .to_string()
+    }
+
+    /// Returns the next page's command line for `args`, with `token` as its
+    /// cursor, as words.
+    fn next(args: &[&str], token: &str) -> Vec<String> {
+        let mut words = search(args).2;
+        words.extend(["--cursor".to_owned(), token.to_owned()]);
+        words
     }
 
     #[test]
@@ -572,10 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn help_is_a_term_like_any_other() {
+        assert_eq!(query(&["search", "help"]).terms, ["help"]);
+        assert_eq!(query(&["search", "error", "help"]).terms, ["error", "help"]);
+        assert!(parse("taipe", &["search", "--help"]).is_err());
+        let session = query(&["session", "help"]);
+        assert_eq!(session.filter.sessions, [SessionId::from("help")]);
+    }
+
+    #[test]
     fn a_dash_term_before_the_double_dash_is_explained() {
-        let (message, help) = parse("taipe", &["search", "--no-verify"]).unwrap_err();
-        assert!(!help);
-        assert!(message.contains("-e --no-verify"), "{message}");
+        let exit = parse("taipe", &["search", "--no-verify"]).unwrap_err();
+        assert!(exit.status.is_err());
+        assert!(exit.output.contains("-e --no-verify"), "{}", exit.output);
+        let exit = parse("taipe", &["--config", "c.toml", "search", "-rf"]).unwrap_err();
+        assert!(exit.output.contains("-e -rf"), "{}", exit.output);
+        let exit = parse("taipe", &["session", "x", "--no-verify"]).unwrap_err();
+        assert!(!exit.output.contains("-e"), "{}", exit.output);
     }
 
     #[test]
@@ -637,28 +637,42 @@ mod tests {
     }
 
     #[test]
-    fn caps_are_checked_before_sending() {
-        for args in [
-            &["search", "ab"][..],
-            &["search", "error", "--limit", "41"],
-            &["search", "error", "--limit", "0"],
-            &[
-                "search",
-                "error",
+    fn caps_are_checked_before_sending_and_name_the_flag() {
+        for (args, says) in [
+            (&["search", "ab"][..], "three characters"),
+            (&["search", "error", "--limit", "41"], "--limit"),
+            (&["search", "error", "--limit", "0"], "--limit"),
+            (
+                &[
+                    "search",
+                    "error",
+                    "--since",
+                    "2026-11-10",
+                    "--until",
+                    "2026-11-09",
+                ],
                 "--since",
-                "2026-11-10",
-                "--until",
-                "2026-11-09",
-            ],
-            &["search", "-e", ""],
+            ),
+            (&["search", "-e", ""], "empty"),
         ] {
-            assert!(request(args).is_err(), "{args:?}");
+            let Usage(message) = request(args).unwrap_err();
+            assert!(message.contains(says), "{args:?}: {message}");
         }
         let many: Vec<&str> = ["search"]
             .into_iter()
             .chain(std::iter::repeat_n("abc", MAX_TERMS + 1))
             .collect();
-        assert!(request(&many).is_err());
+        assert!(request(&many).unwrap_err().0.contains("terms"));
+        let entry = Ref(EntryRef {
+            lsn: Lsn(1),
+            topic_chain: Digest::of(b"c"),
+        })
+        .to_string();
+        let mut excluded = vec!["search", "error"];
+        for _ in 0..=MAX_EXCLUDED {
+            excluded.extend(["--not-entry", &entry]);
+        }
+        assert!(request(&excluded).unwrap_err().0.contains("--not-entry"));
     }
 
     #[test]
@@ -667,25 +681,34 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_pages_the_search_it_came_from() {
-        let token = page(
-            &["search", "error", "--since", "7d", "--limit", "5"],
-            b"server bytes",
-        );
-        let next = [
-            "search", "error", "--since", "7d", "--limit", "9", "--cursor", &token,
-        ];
-        let query = query(&next);
-        assert_eq!(query.after.unwrap().as_bytes(), b"server bytes");
-        assert_eq!(query.limit, 9);
-        assert_eq!(query.filter.time, None, "the cursor's time range");
+    fn the_next_page_is_the_same_search_from_its_cursor() {
+        for args in [
+            &["search", "error", "--since", "7 days", "--limit", "5"][..],
+            &[
+                "search", "foo", "-e", "--", "-e", "--cursor", "--not", "--x", "--json",
+            ],
+            &["search", "--", "-rf", "help"],
+            &["session", "s-1", "--kind", "prompt"],
+            &["sessions", "--since", "2026-11-01"],
+        ] {
+            let (first, fingerprint, _) = search(args);
+            let words = next(args, &cursor(fingerprint, b"server bytes"));
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let (query, ..) = search(&words);
+            assert_eq!(query.after.unwrap().as_bytes(), b"server bytes", "{args:?}");
+            assert_eq!(query.terms, first.terms, "{args:?}");
+            assert_eq!(query.exclude, first.exclude, "{args:?}");
+            assert_eq!(query.filter.time, None, "the cursor's time range: {args:?}");
+        }
     }
 
     #[test]
     fn a_cursor_of_another_search_is_refused() {
-        let token = page(&["search", "error"], b"server bytes");
+        let (_, fingerprint, _) = search(&["search", "error"]);
+        let token = cursor(fingerprint, b"server bytes");
         assert!(request(&["search", "errors", "--cursor", &token]).is_err());
         assert!(request(&["search", "error", "--order", "newest", "--cursor", &token]).is_err());
+        assert!(request(&["search", "error", "--limit", "9", "--cursor", &token]).is_ok());
     }
 
     #[test]

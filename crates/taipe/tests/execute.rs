@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use taipe::args::parse;
 use taipe::token::Ref;
-use taipe::{Dial, execute};
+use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
@@ -129,17 +129,21 @@ struct Ran {
 
 fn run(fake: &mut Fake, args: &[&str]) -> Ran {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = match parse("taipe", args) {
-        Ok(parsed) => execute(
-            parsed.command,
-            "taipe",
-            args,
-            now(),
-            fake,
-            &mut out,
-            &mut err,
-        ),
-        Err((text, _)) => {
+    let request = parse("taipe", args)
+        .map_err(|exit| exit.output)
+        .and_then(|parsed| {
+            parsed
+                .command
+                .request(now())
+                .map_err(|usage| usage.to_string())
+        });
+    let invocation = Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+    };
+    let code = match request {
+        Ok(request) => execute(request, &invocation, fake, &mut out, &mut err),
+        Err(text) => {
             err.extend_from_slice(text.as_bytes());
             ExitCode::from(2)
         }
@@ -226,9 +230,19 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
         .expect("a next page");
     let words: Vec<&str> = next.split(' ').collect();
     assert_eq!(
-        words[..7],
+        words[..11],
         [
-            "taipe", "search", "refused", "--since", "7d", "--limit", "1"
+            "taipe",
+            "search",
+            "-e",
+            "refused",
+            "--order",
+            "relevance",
+            "--since",
+            "7d",
+            "--limit",
+            "1",
+            "--cursor"
         ]
     );
 
@@ -410,4 +424,14 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         panic!("{read:?}");
     };
     assert_eq!((show.entry, show.before, show.after), (entry(4), 2, 2));
+}
+
+#[test]
+fn a_server_busy_without_a_wait_is_asked_a_bounded_number_of_times() {
+    let busy = || Script::Search(Err(Failure::Busy { retry_after_ms: 0 }));
+    let mut fake = Fake::new(std::iter::repeat_with(busy).take(1000));
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(ran.err.contains("busy"), "{}", ran.err);
+    assert!(fake.waited.len() <= 120, "{} attempts", fake.waited.len());
 }

@@ -2006,12 +2006,15 @@ which Supervision handles.
   arguments, `-e TERM` for one that starts with a dash, and everything
   after `--`. Excluded terms take `-x` or `--not`. A command line that
   names an unknown option is told how to search for it instead, since
-  agents search for flags such as `--no-verify`. Filters are `--kind`,
+  agents search for flags such as `--no-verify`; only `-h` and `--help`
+  ask for help, so `help` is a term like any other. Filters are `--kind`,
   `--tool`, `--session`, `--not-session`, and `--since` and `--until`,
-  which take a while ago (`90m`, `2h`, `7d`) or a time or date in UTC.
-  `show` takes the context as `grep` does, `-B`, `-A` and `-C`, 3 entries on
-  each side unless given. The CLI checks the core's caps before it
-  connects, and names the flag past one.
+  which take a while ago in jiff's spans (`90m`, `2h`, `7d`, `3 days
+  ago`) or a time or date, in UTC unless it names an offset. `--budget`
+  takes a duration as the server's configuration writes one. `show` takes
+  the context as `grep` does, `-B`, `-A` and `-C`, 3 entries on each side
+  unless given. The CLI checks the query with the core's own check before
+  it reads any file, and names the flag past a cap.
 - What an agent passes back is printed as one word: an entry as
   `<lsn>.<topic chain>`, a text digest, a place in an entry's text as
   `<doc>:<offset>`, and a page's cursor, all in unpadded base64url
@@ -2019,7 +2022,11 @@ which Supervision handles.
   the search and the time range its first page resolved: a relative
   `--since` then means the same on every page, and a cursor passed to
   another search is refused rather than paging it wrongly. Each page
-  prints the command that gives the next one.
+  prints the command that gives the next one, in JSON too: the search's
+  words in one order and spelling, every term after `-e` and times as
+  written, which the fingerprint is taken over, quoted for a POSIX shell,
+  with `$'…'` and each byte as `\xHH` for a word holding a character
+  output escapes.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
@@ -2041,9 +2048,10 @@ which Supervision handles.
   server's port, and seccomp to what every process needs and to making TCP
   sockets and connecting them. Landlock checks connecting for TCP sockets
   alone, so the filter refuses a stream socket of any other protocol, such
-  as MPTCP or SCTP, which could reach any port.
+  as MPTCP or SCTP, which could reach any port. On a kernel without
+  Landlock it says so on standard error and runs under seccomp alone.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
-  and 2 for a command line it refuses before connecting.
+  and 2 for a command line it refuses, before it reads any file.
 - Terms never reach FTS5 as syntax. Agents search for things like
   `error: ENOENT`, `/etc/hosts` and `--no-verify`: unquoted, FTS5 reads the
   first as a column filter and rejects the other two as syntax errors, and

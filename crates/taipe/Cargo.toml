@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 argh.workspace = true
+base64.workspace = true
 blake3.workspace = true
+hex.workspace = true
 jiff.workspace = true
 mimalloc.workspace = true
 serde.workspace = true
@@ -22,7 +24,6 @@ toml.workspace = true
 
 [dev-dependencies]
 taipe-client = { workspace = true, features = ["testing"] }
-hex.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true

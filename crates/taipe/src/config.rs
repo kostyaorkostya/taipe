@@ -6,19 +6,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// The query listener, as `host:port`.
     pub server: String,
     /// The credential `taipe-server admin identity issue` printed.
     pub credential: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    server: String,
-    credential: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -37,22 +31,29 @@ pub enum ConfigError {
     },
 }
 
-/// Returns `$XDG_CONFIG_HOME/taipe/query.toml`, or `~/.config` in its stead
-/// as the XDG Base Directory specification says, reading the environment
-/// through `var`.
-pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|path| path.is_absolute());
-    var("XDG_CONFIG_HOME")
-        .and_then(absolute)
-        .or_else(|| {
-            var("HOME")
-                .and_then(absolute)
-                .map(|home| home.join(".config"))
-        })
-        .map(|config| config.join("taipe").join("query.toml"))
-}
-
 impl Config {
+    /// Returns `$XDG_CONFIG_HOME/taipe/query.toml`, or `~/.config` in its
+    /// stead as the XDG Base Directory specification says, reading the
+    /// environment through `var`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::NoPath`] if neither variable holds an absolute
+    /// path.
+    pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, ConfigError> {
+        let absolute =
+            |value: OsString| Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+        var("XDG_CONFIG_HOME")
+            .and_then(absolute)
+            .or_else(|| {
+                var("HOME")
+                    .and_then(absolute)
+                    .map(|home| home.join(".config"))
+            })
+            .map(|config| config.join("taipe").join("query.toml"))
+            .ok_or(ConfigError::NoPath)
+    }
+
     /// Reads the configuration at `path`; a relative credential path is
     /// taken from the file's directory.
     ///
@@ -65,15 +66,13 @@ impl Config {
             path: path.to_owned(),
             source,
         })?;
-        let file: File = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+        let mut config: Self = toml::from_str(&text).map_err(|source| ConfigError::Toml {
             path: path.to_owned(),
             source,
         })?;
         let directory = path.parent().unwrap_or(Path::new(""));
-        Ok(Self {
-            server: file.server,
-            credential: directory.join(file.credential),
-        })
+        config.credential = directory.join(&config.credential);
+        Ok(config)
     }
 }
 
@@ -92,14 +91,17 @@ mod tests {
             }
         };
         assert_eq!(
-            default_path(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])),
-            Some(PathBuf::from("/x/taipe/query.toml"))
+            Config::default_path(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/x/taipe/query.toml")
         );
         assert_eq!(
-            default_path(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])),
-            Some(PathBuf::from("/h/.config/taipe/query.toml"))
+            Config::default_path(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/h/.config/taipe/query.toml")
         );
-        assert_eq!(default_path(env(&[])), None);
+        assert!(matches!(
+            Config::default_path(env(&[])),
+            Err(ConfigError::NoPath)
+        ));
     }
 
     #[test]

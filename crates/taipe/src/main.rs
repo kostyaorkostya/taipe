@@ -1,14 +1,14 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::net::ToSocketAddrs;
-use std::path::Path;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use taipe::args::{self, Args};
-use taipe::config::{self, Config};
-use taipe::{TcpDial, execute};
+use taipe::args;
+use taipe::config::Config;
+use taipe::{Invocation, TcpDial, execute};
 use taipe_client::Credential;
-use taipe_sys::Sandbox;
+use taipe_sys::{Enforced, Sandbox};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -27,30 +27,41 @@ fn main() -> ExitCode {
         .and_then(|name| name.to_str())
         .unwrap_or("taipe");
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
-    let args = match args::parse(program, &rest) {
-        Ok(args) => args,
-        Err((text, true)) => {
-            let _ = io::stdout().write_all(text.as_bytes());
+    let parsed = match args::parse(program, &rest) {
+        Ok(parsed) => parsed,
+        Err(exit) if exit.status.is_ok() => {
+            let _ = io::stdout().write_all(exit.output.as_bytes());
             return ExitCode::SUCCESS;
         }
-        Err((text, false)) => {
-            let _ = io::stderr().write_all(text.as_bytes());
+        Err(exit) => {
+            let _ = io::stderr().write_all(exit.output.as_bytes());
             return ExitCode::from(2);
         }
     };
-    let mut dial = match prepare(&args) {
+    let request = match parsed.command.request(jiff::Timestamp::now()) {
+        Ok(request) => request,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let invocation = Invocation {
+        program: program.to_owned(),
+        config: parsed
+            .config
+            .as_ref()
+            .map(|config| config.display().to_string()),
+    };
+    let mut dial = match prepare(parsed.config) {
         Ok(dial) => dial,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }
     };
-    let now = jiff::Timestamp::now();
     execute(
-        args.command,
-        program,
-        &rest,
-        now,
+        request,
+        &invocation,
         &mut dial,
         &mut io::stdout().lock(),
         &mut io::stderr(),
@@ -60,11 +71,11 @@ fn main() -> ExitCode {
 /// Reads the configuration and the credential and resolves the server's
 /// address, then narrows the process to connecting to that port: past
 /// here it reads no file and resolves no name.
-fn prepare(args: &Args) -> Result<TcpDial, String> {
-    let path = match &args.config {
-        Some(path) => path.clone(),
-        None => config::default_path(|name| std::env::var_os(name))
-            .ok_or_else(|| config::ConfigError::NoPath.to_string())?,
+fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
+    let path = match config {
+        Some(path) => path,
+        None => Config::default_path(|name| std::env::var_os(name))
+            .map_err(|error| error.to_string())?,
     };
     let config = Config::load(&path).map_err(|error| error.to_string())?;
     let credential = Credential::load(&config.credential).map_err(|error| error.to_string())?;
@@ -73,13 +84,16 @@ fn prepare(args: &Args) -> Result<TcpDial, String> {
         .to_socket_addrs()
         .map_err(|error| format!("cannot resolve {}: {error}", config.server))?
         .collect();
-    let Some(port) = addresses.first().map(std::net::SocketAddr::port) else {
+    let Some(port) = addresses.first().map(SocketAddr::port) else {
         return Err(format!("{} resolves to no address", config.server));
     };
-    Sandbox::new()
+    let enforced = Sandbox::new()
         .connect(port)
         .apply()
         .map_err(|error| format!("cannot sandbox the CLI: {error}"))?;
+    if enforced == Enforced::Not {
+        eprintln!("warning: this kernel enforces no Landlock; only seccomp narrows the CLI");
+    }
     Ok(TcpDial {
         server: config.server,
         addresses,

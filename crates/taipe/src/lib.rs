@@ -3,6 +3,7 @@
 pub mod args;
 pub mod config;
 mod render;
+mod shell;
 mod time;
 pub mod token;
 
@@ -13,22 +14,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
-use taipe_wire::query::{self, Event, Failure, QueryClient, Reason, SendError};
+use taipe_core::search::{Page, Shown};
+use taipe_wire::query::{
+    CursorBytes, Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs,
+};
 
-use crate::args::{Command, Request};
+use crate::args::Request;
 use crate::render::{Entries, Results};
-use crate::token::Page;
 
 /// How long connecting and the handshake may take.
-pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// How long the CLI waits for an answer once it has sent its request: the
 /// server bounds a search by a budget of a few seconds, and answers one it
 /// cannot run in time as busy.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long the CLI waits for the server's end after its answer.
 const END_WAIT: Duration = Duration::from_secs(2);
-/// The most the CLI waits in all, across retries, for a busy server.
-const MOST_BUSY_WAIT: Duration = Duration::from_secs(30);
+/// The most the CLI waits in all, across retries, for a busy or unavailable
+/// server.
+const MOST_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// The least each retry counts against [`MOST_RETRY_WAIT`], so that a
+/// server that names no wait cannot keep the CLI asking for ever.
+const LEAST_RETRY_WAIT: Duration = Duration::from_millis(250);
 /// How long the CLI waits before asking an unavailable server again, once.
 const UNAVAILABLE_WAIT: Duration = Duration::from_secs(1);
 
@@ -42,12 +49,9 @@ pub trait Dial {
     /// # Errors
     ///
     /// Returns [`ConnectError`] if none is made by `deadline`.
-    fn dial(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Connection<Self::Stream>, ConnectError>;
+    fn dial(&mut self, deadline: Instant) -> Result<Connection<Self::Stream>, ConnectError>;
 
-    /// Waits `wait` before asking a busy server again.
+    /// Waits `wait` before asking the server again.
     fn wait(&mut self, wait: Duration) {
         thread::sleep(wait);
     }
@@ -66,10 +70,7 @@ pub struct TcpDial {
 impl Dial for TcpDial {
     type Stream = std::net::TcpStream;
 
-    fn dial(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Connection<std::net::TcpStream>, ConnectError> {
+    fn dial(&mut self, deadline: Instant) -> Result<Connection<std::net::TcpStream>, ConnectError> {
         Connection::connect(&self.addresses, &self.credential, deadline)
     }
 
@@ -78,48 +79,61 @@ impl Dial for TcpDial {
     }
 }
 
+/// How the CLI was run, so that the commands it prints run it the same way.
+pub struct Invocation {
+    pub program: String,
+    pub config: Option<String>,
+}
+
+impl Invocation {
+    /// Returns the command line that runs the CLI with `words`.
+    pub fn command(&self, words: &[String]) -> String {
+        let mut all = vec![self.program.clone()];
+        if let Some(config) = &self.config {
+            all.extend(["--config".to_owned(), config.clone()]);
+        }
+        all.extend_from_slice(words);
+        shell::command(&all)
+    }
+}
+
 /// Why a command did not get its answer, as the agent is told.
 #[derive(Debug, PartialEq)]
 struct Failed(String);
 
-/// Runs `command`, which `argv` spelled after the program's name, writing
-/// its answer to `out` and any failure to `err`; times are resolved
-/// against `now`.
+/// Sends `request`, writing its answer to `out` and any failure to `err`.
 pub fn execute(
-    command: Command,
-    program: &str,
-    argv: &[&str],
-    now: jiff::Timestamp,
+    request: Request,
+    invocation: &Invocation,
     dial: &mut impl Dial,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let request = match command.request(now) {
-        Ok(request) => request,
-        Err(usage) => {
-            let _ = writeln!(err, "{usage}");
-            return ExitCode::from(2);
-        }
-    };
     let written = match request {
         Request::Search {
             args,
             fingerprint,
+            words,
             json,
-        } => ask(dial, |client| client.search(&args), take_page).map(|page| {
+        } => ask(dial, &args).map(|page| {
             let next = page.next.clone().map(|cursor| {
-                Page {
+                token::Page {
                     fingerprint,
                     time: args.query.filter.time.clone(),
                     cursor,
                 }
                 .to_string()
             });
+            let next_command = next.as_ref().map(|next| {
+                let mut words = words.clone();
+                words.extend(["--cursor".to_owned(), next.clone()]);
+                invocation.command(&words)
+            });
             let results = Results {
                 page: &page,
                 excluded: &args.query.exclude_entries,
-                next_command: next.as_ref().map(|next| next_command(program, argv, next)),
                 next,
+                next_command,
             };
             if json {
                 results.json(out)
@@ -127,20 +141,18 @@ pub fn execute(
                 results.text(out)
             }
         }),
-        Request::Show { args, json } => {
-            ask(dial, |client| client.show(&args), take_shown).map(|shown| {
-                let entries = Entries {
-                    shown: &shown,
-                    named: args.entry,
-                    program,
-                };
-                if json {
-                    entries.json(out)
-                } else {
-                    entries.text(out)
-                }
-            })
-        }
+        Request::Show { args, json } => ask(dial, &args).map(|shown| {
+            let entries = Entries {
+                shown: &shown,
+                named: args.entry,
+                invocation,
+            };
+            if json {
+                entries.json(out)
+            } else {
+                entries.text(out)
+            }
+        }),
     };
     match written.map(|written| written.and_then(|()| out.flush())) {
         Ok(Ok(())) => ExitCode::SUCCESS,
@@ -156,64 +168,86 @@ pub fn execute(
     }
 }
 
-fn take_page(
-    event: Event,
-) -> Result<Result<taipe_core::search::Page<query::CursorBytes>, Failure>, Event> {
-    match event {
-        Event::Search { answer, .. } => Ok(answer),
-        other => Err(other),
+/// A request the CLI sends, and how its answer arrives.
+trait Ask {
+    type Answer;
+
+    fn send(&self, client: &mut QueryClient) -> Result<u64, SendError>;
+
+    /// Returns the answer `event` carries, or the event if it carries none.
+    fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event>;
+}
+
+impl Ask for SearchArgs<CursorBytes> {
+    type Answer = Page<CursorBytes>;
+
+    fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
+        client.search(self)
+    }
+
+    fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
+        match event {
+            Event::Search { answer, .. } => Ok(answer),
+            other => Err(other),
+        }
     }
 }
 
-fn take_shown(event: Event) -> Result<Result<taipe_core::search::Shown, Failure>, Event> {
-    match event {
-        Event::Show { answer, .. } => Ok(answer),
-        other => Err(other),
+impl Ask for ShowArgs {
+    type Answer = Shown;
+
+    fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
+        client.show(self)
+    }
+
+    fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
+        match event {
+            Event::Show { answer, .. } => Ok(answer),
+            other => Err(other),
+        }
     }
 }
 
-/// Sends a request with `send` on a connection of its own and returns the
-/// answer `take` finds, asking again while the server is busy, and once if
-/// it is unavailable.
-fn ask<T>(
-    dial: &mut impl Dial,
-    mut send: impl FnMut(&mut QueryClient) -> Result<u64, SendError>,
-    take: impl Fn(Event) -> Result<Result<T, Failure>, Event>,
-) -> Result<T, Failed> {
-    let mut busy = Duration::ZERO;
+/// What one connection got for a request.
+enum Outcome<T> {
+    Answered(T),
+    Refused(Failure),
+    /// The server ended the connection before answering.
+    Ended(Reason),
+}
+
+/// Sends `request` on a connection of its own and returns its answer,
+/// asking again while the server is busy, and once if it is unavailable.
+fn ask<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<A::Answer, Failed> {
+    let mut waited = Duration::ZERO;
     let mut unavailable = false;
     loop {
-        let answer = once(dial, &mut send, &take)?;
-        let wait = match answer {
-            Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(Failure::Busy { retry_after_ms })) | Err(Reason::Busy { retry_after_ms }) => {
+        let wait = match once(dial, request)? {
+            Outcome::Answered(answer) => return Ok(answer),
+            Outcome::Refused(Failure::Busy { retry_after_ms })
+            | Outcome::Ended(Reason::Busy { retry_after_ms }) => {
                 Duration::from_millis(retry_after_ms.into())
             }
-            Ok(Err(Failure::Unavailable)) if !unavailable => {
+            Outcome::Refused(Failure::Unavailable) if !unavailable => {
                 unavailable = true;
                 UNAVAILABLE_WAIT
             }
-            Ok(Err(failure)) => return Err(Failed(failure_message(&failure))),
-            Err(reason) => return Err(Failed(end_message(reason))),
+            Outcome::Refused(failure) => return Err(Failed(failure_message(&failure))),
+            Outcome::Ended(reason) => return Err(Failed(end_message(reason))),
         };
-        busy += wait;
-        if busy > MOST_BUSY_WAIT {
+        waited += wait.max(LEAST_RETRY_WAIT);
+        if waited > MOST_RETRY_WAIT {
             return Err(Failed(format!(
-                "the server stayed busy; try again in {} s",
-                wait.as_secs().max(1)
+                "the server stayed busy or unavailable for {} s; try again later",
+                MOST_RETRY_WAIT.as_secs()
             )));
         }
         dial.wait(wait);
     }
 }
 
-/// Sends a request on a new connection, and returns its answer, or the
-/// reason the server ended the connection before answering.
-fn once<T>(
-    dial: &mut impl Dial,
-    send: &mut impl FnMut(&mut QueryClient) -> Result<u64, SendError>,
-    take: &impl Fn(Event) -> Result<Result<T, Failure>, Event>,
-) -> Result<Result<Result<T, Failure>, Reason>, Failed> {
+/// Sends `request` on a new connection, and returns what came of it.
+fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>, Failed> {
     let server = dial.server().to_owned();
     let mut connection = dial
         .dial(Instant::now() + CONNECT_WAIT)
@@ -228,27 +262,30 @@ fn once<T>(
     };
     let mut requested = false;
     loop {
-        let event = connection.next_event(deadline).map_err(lost)?;
-        let event = match event {
+        let event = match connection.next_event(deadline).map_err(lost)? {
             None => {
                 return Err(Failed(format!(
                     "{server} closed the connection without an answer"
                 )));
             }
-            Some(Event::End(reason)) => return Ok(Err(reason)),
+            Some(Event::End(reason)) => return Ok(Outcome::Ended(reason)),
             Some(Event::Hello(_)) if !requested => {
-                send(connection.client())
+                request
+                    .send(connection.client())
                     .map_err(|error| Failed(format!("the request cannot be sent: {error}")))?;
                 requested = true;
                 continue;
             }
             Some(event) => event,
         };
-        let answer = take(event)
+        let answer = A::take(event)
             .map_err(|event| Failed(format!("{server} answered out of turn: {event:?}")))?;
         connection.client().finish();
         let _ = connection.next_event(Instant::now() + END_WAIT);
-        return Ok(Ok(answer));
+        return Ok(match answer {
+            Ok(answer) => Outcome::Answered(answer),
+            Err(failure) => Outcome::Refused(failure),
+        });
     }
 }
 
@@ -303,67 +340,5 @@ fn end_message(reason: Reason) -> String {
         Reason::Done | Reason::Busy { .. } | Reason::Unspecified => {
             "the server ended the connection without an answer".to_owned()
         }
-    }
-}
-
-/// Returns the command line that gives the next page: `argv` with its
-/// `--cursor` replaced by `next`, quoted for a POSIX shell.
-fn next_command(program: &str, argv: &[&str], next: &str) -> String {
-    let mut words = vec![program.to_owned()];
-    let mut rest = argv.iter();
-    let mut ended = false;
-    let mut placed = false;
-    while let Some(&arg) = rest.next() {
-        if !ended && arg == "--cursor" {
-            rest.next();
-            continue;
-        }
-        if !ended && arg == "--" {
-            ended = true;
-            words.extend(["--cursor".to_owned(), next.to_owned()]);
-            placed = true;
-        }
-        words.push(arg.to_owned());
-    }
-    if !placed {
-        words.extend(["--cursor".to_owned(), next.to_owned()]);
-    }
-    words
-        .iter()
-        .map(|word| quote(word))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&byte));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", render::escape(word, false).replace('\'', r"'\''"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_next_page_replaces_the_cursor_before_the_double_dash() {
-        assert_eq!(
-            next_command("taipe", &["search", "error", "--cursor", "OLD"], "NEW"),
-            "taipe search error --cursor NEW"
-        );
-        assert_eq!(
-            next_command("taipe", &["search", "it's", "--", "--cursor", "-rf"], "NEW"),
-            r"taipe search 'it'\''s' --cursor NEW -- --cursor -rf"
-        );
-        assert_eq!(
-            next_command("taipe", &["sessions", "--since", "7d"], "NEW"),
-            "taipe sessions --since 7d --cursor NEW"
-        );
     }
 }
