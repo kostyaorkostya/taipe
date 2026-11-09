@@ -31,6 +31,38 @@ pub(crate) fn control(data: &Path) -> PathBuf {
     data.join("control")
 }
 
+/// The trees of a data directory, each with one writer.
+pub struct Trees {
+    pub logs: PathBuf,
+    pub indexes: PathBuf,
+    pub control: PathBuf,
+}
+
+impl Trees {
+    #[must_use]
+    pub fn of(data: &Path) -> Self {
+        Self {
+            logs: logs(data),
+            indexes: indexes(data),
+            control: control(data),
+        }
+    }
+
+    /// Makes each tree that does not exist yet, so that a process can be
+    /// granted it before anything is written there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of making a tree.
+    pub fn create(&self) -> Result<(), StorageError> {
+        for tree in [&self.logs, &self.indexes, &self.control] {
+            fs::create_dir_all(tree)
+                .map_err(|error| StorageError::new(format!("{}: {error}", tree.display())))?;
+        }
+        Ok(())
+    }
+}
+
 /// Returns where the control database lives under `data`, in a directory
 /// of its own under `control/` so that it can be made in place there.
 pub fn control_path(data: &Path) -> PathBuf {

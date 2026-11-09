@@ -1,11 +1,14 @@
 //! The server's unsafe code, behind safe types: memory its processes share,
-//! the descriptors they inherit, and the starter's signals.
+//! the descriptors they inherit, the starter's signals, and the sandbox each
+//! process narrows itself to.
 #![allow(unsafe_code)]
 
 mod inherit;
+mod sandbox;
 mod signal;
 
 pub use inherit::{InheritError, Inherited};
+pub use sandbox::{Enforced, Sandbox, SandboxError, Syscalls, Tree};
 pub use signal::SignalFd;
 
 use std::io;

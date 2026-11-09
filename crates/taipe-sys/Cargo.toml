@@ -7,9 +7,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+landlock.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs", "mm", "net", "process"] }
+seccompiler.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "sandbox"
+harness = false
 
 [lints]
 workspace = true

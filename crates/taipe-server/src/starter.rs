@@ -18,7 +18,9 @@ use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
 use strum::{IntoStaticStr, VariantArray};
+use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
+use taipe_sqlite::Trees;
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
@@ -80,6 +82,8 @@ pub enum StartError {
     },
     #[error(transparent)]
     Inherit(#[from] InheritError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -192,6 +196,7 @@ impl Starter {
         })?;
         config.log.init(Role::Starter)?;
         config.validate()?;
+        Trees::of(&config.data).create()?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = open_key(&key_path(path, &config.key, credentials.as_deref()))?;
         let public_key = {
@@ -390,6 +395,11 @@ impl Starter {
         let pid = member.child.id();
         if status.success() {
             info!(role, pid, "exited");
+        } else if status.signal() == Some(Signal::SYS.as_raw()) {
+            error!(
+                role,
+                pid, "killed for a system call its sandbox does not allow; the kernel log names it"
+            );
         } else if let Some(signal) = status.signal() {
             warn!(role, pid, signal, "killed by a signal");
         } else {

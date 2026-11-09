@@ -975,19 +975,51 @@ prior art.
 
 ### Server processes
 
-Not built yet: the processes do not narrow themselves with Landlock or
-seccomp, so each runs with the whole unit's sandbox.
-
 - The unit's systemd sandbox is the union of what its processes need, so
-  each child narrows itself as it starts, before it reads anything from a
-  peer: Landlock to the paths its role needs, none for a front, and seccomp
-  to the system calls it needs. Only the fronts open network sockets, and
-  only the starter creates processes.
+  each child narrows itself as it starts, once it has read its
+  configuration and set up its reporting, and before its start signal or
+  anything from a peer: Landlock to the paths its role needs, none for a
+  front, and seccomp to the system calls it needs. Neither covers threads
+  that already run, so a process narrows itself while it has one, and
+  refuses to start otherwise. It reports `sandboxed` with how fully the
+  kernel enforces its Landlock ruleset.
+- Landlock handles every filesystem right of ABI 9, TCP bind and connect,
+  and the abstract Unix socket and signal scopes, and grants only the trees
+  below, plus the journal's socket to a process that reports there (ABI 9
+  checks connecting to a Unix socket by path). Rights a kernel lacks go
+  unenforced rather than failing the start: the Raspberry Pi kernels do
+  not build Landlock at all (the `bcm2711` and `bcm2712` defconfigs), so
+  there seccomp and the unit's sandbox are all there is.
 - Landlock grants each writer its own tree and every other process read
   access only. A writer needs truncation (Landlock ABI 3), since SQLite
   truncates `-shm` and the checkpointer truncates `-wal`, and removal, since
   switching a new database to WAL passes through a rollback journal.
-  Rules attach to directories, so they cover topics created later.
+  Rules attach to directories, so they cover topics created later, and the
+  starter makes the three trees before it starts any process.
+- The seccomp filter allows what every process needs (memory, threads,
+  signals, clocks, and reading and writing what it holds) and, by role,
+  opening and changing files (workers, ACL servers, the indexer and the
+  admin server), accepting connections (fronts and the admin server) and
+  waiting on many descriptors (fronts). Any other system call kills the
+  process; the starter reports the kill, and the kernel logs the call
+  (`kill_process` is in `/proc/sys/kernel/seccomp/actions_logged` by
+  default). `clone` is allowed only to make a thread, so only the starter
+  creates processes, and no process makes a socket: the starter hands each
+  its listeners and channels, and the journal's socket is made before the
+  filter.
+- `clone3` fails with `ENOSYS` rather than killing, since a filter cannot
+  read its flags and libc falls back to `clone`; so do `access` and
+  `faccessat` in a process that opens no files, which mimalloc calls to
+  count NUMA nodes.
+- A filter cannot see the operations an io_uring ring carries, such as
+  opening a file or a socket, so `io_uring_setup` fails with `ENOSYS` in the
+  fronts and compio falls back to its poll driver. A ring's requests run
+  with their submitter's credentials, so Landlock would still hold on a
+  ring. Not built yet: since Linux 7.0 a process can restrict the
+  operations of every ring it later sets up (`IORING_REGISTER_RESTRICTIONS`
+  with no ring, inherited by its threads), which would let a front keep
+  io_uring with only the operations it uses; none of the kernels taipe
+  targets has it yet.
 
 | Process | `logs/` | `indexes/` | `control/` |
 |---|---|---|---|
@@ -1598,9 +1630,10 @@ ingest server's redaction rules did not recognise when it arrived.
 - A process adopts each descriptor by name, checks its type and marks it
   close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
   dead starter takes it down. Adopting inherited descriptors, mapping the
-  heartbeat page and the cancels tables, taking signals and installing the
-  seccomp filter are the server's only unsafe code, in `taipe-sys`, behind
-  safe types but for adoption. Adoption is sound only before the process
+  heartbeat page and the cancels tables and taking signals are the
+  server's only unsafe code, in `taipe-sys`, behind safe types but for
+  adoption; its sandbox is built on the `landlock` and `seccompiler`
+  crates. Adoption is sound only before the process
   opens a descriptor of its own, which no type can show, so it is an
   `unsafe fn` that `main` calls first, in the server's one `unsafe` block
   outside `taipe-sys`; it also unsets the variables it read. The SQLite
@@ -2115,4 +2148,9 @@ session that keeps exclusions, perhaps in the MCP server.
   `Delegate=`, `DelegateSubgroup=` in systemd.resource-control(5)
 - Control group v2: https://docs.kernel.org/admin-guide/cgroup-v2.html
 - Landlock: https://docs.kernel.org/userspace-api/landlock.html
+- Seccomp BPF: https://docs.kernel.org/userspace-api/seccomp_filter.html
+- io_uring restrictions and BPF filters (Linux 7.0):
+  io_uring_register_restrictions(3) and io_uring_register_bpf_filter(3)
+  in liburing
+- journald native protocol: https://systemd.io/JOURNAL_NATIVE_PROTOCOL/
 - postcard: https://docs.rs/postcard

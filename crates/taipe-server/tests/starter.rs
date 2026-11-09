@@ -395,6 +395,15 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
         .collect();
     assert_eq!(exits.len(), 8, "{exits:?}");
     assert_eq!(exits.last(), Some(&"indexer"));
+    let refused: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| {
+            line["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("killed for a system call"))
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
 
     let stored = SqliteReader::open(log_path(&dir.path().join("data"), TOPIC))
         .unwrap()
@@ -525,6 +534,36 @@ fn each_process_holds_only_what_it_was_handed() {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[test]
+fn every_process_narrows_itself_before_it_runs() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    let sandboxed = server.reported("sandboxed", 8);
+    let landlock = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"));
+    for line in &sandboxed {
+        let enforced = &line["fields"]["landlock"];
+        assert_eq!(enforced != "not", landlock, "{line}");
+    }
+    for role in [
+        "ingest-worker",
+        "ingest-acl",
+        "ingest-front",
+        "query-worker",
+        "query-acl",
+        "query-front",
+        "indexer",
+        "admin",
+    ] {
+        assert!(sandboxed.iter().any(|line| line["role"] == role), "{role}");
+        let status =
+            std::fs::read_to_string(format!("/proc/{}/status", server.pid_of(role))).unwrap();
+        assert!(status.contains("\nNoNewPrivs:\t1\n"), "{role}: {status}");
+        assert!(status.contains("\nSeccomp:\t2\n"), "{role}: {status}");
     }
 }
 

@@ -15,7 +15,7 @@ use std::thread;
 use futures_channel::oneshot;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
-use taipe_sys::{InheritError, Inherited, SharedTable};
+use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::noise::ServerKey;
 use zeroize::Zeroizing;
 
@@ -58,6 +58,8 @@ pub enum ChildError {
     Environment(&'static str),
     #[error(transparent)]
     Inherit(#[from] InheritError),
+    #[error("cannot sandbox the process: {0}")]
+    Sandbox(#[from] SandboxError),
     #[error("cannot read the configuration: {0}")]
     Config(String),
     #[error("the server's key is not 32 bytes")]
@@ -122,10 +124,15 @@ impl Child {
         let config = read_all(&fds.take_file(fds::CONFIG)?)?;
         let config: ServerConfig = toml::from_str(&String::from_utf8_lossy(&config))
             .map_err(|error| ChildError::Config(error.to_string()))?;
-        config
+        let sink = config
             .log
             .init(role)
             .map_err(|error| ChildError::Config(error.to_string()))?;
+        let landlock = role
+            .sandbox(&config.data, sink)
+            .ok_or(ChildError::Environment("the starter's role"))?
+            .apply()?;
+        tracing::info!(landlock = landlock.name(), "sandboxed");
         let control = fds.take_stream(fds::CONTROL)?;
         Ok(Self {
             role,

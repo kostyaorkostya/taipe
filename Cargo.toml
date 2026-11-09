@@ -24,6 +24,7 @@ futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+landlock = "0.4.7"
 local-event = "0.1.3"
 libc = "0.2.190"
 libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["mlkem768"] }
@@ -38,6 +39,7 @@ regex-automata = "0.4.18"
 regex-syntax = "0.8.11"
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint", "hooks"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std"] }
+seccompiler = "0.5.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 snow = { version = "0.10.0", default-features = false, features = ["std", "hfs", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }

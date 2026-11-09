@@ -1,0 +1,161 @@
+//! Each case runs in a fresh copy of this binary, since a sandbox is for
+//! good and covers only a process's one thread: the harness's threads would
+//! make `apply` refuse.
+#![allow(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitCode, ExitStatus};
+use std::thread;
+
+use taipe_sys::{Enforced, Sandbox, SandboxError, Syscalls, Tree};
+
+const CASE_VAR: &str = "TAIPE_SANDBOX_CASE";
+const DIR_VAR: &str = "TAIPE_SANDBOX_DIR";
+
+type Case = fn(&Path);
+
+const CASES: &[(&str, Case, Outcome)] = &[
+    ("a_tree_grants_what_its_access_names", trees, Outcome::Exits),
+    (
+        "a_thread_is_made_after_clone3_fails",
+        thread_after_clone3,
+        Outcome::Exits,
+    ),
+    ("a_process_cannot_be_made", process, Outcome::KilledBySigsys),
+    (
+        "a_call_outside_the_groups_kills",
+        open_without_files,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_ring_cannot_be_set_up_under_poll",
+        ring_under_poll,
+        Outcome::Exits,
+    ),
+    ("a_second_thread_is_refused", second_thread, Outcome::Exits),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    Exits,
+    KilledBySigsys,
+}
+
+impl Outcome {
+    fn of(status: ExitStatus) -> Option<Self> {
+        if status.success() {
+            Some(Self::Exits)
+        } else if status.signal() == Some(libc::SIGSYS) {
+            Some(Self::KilledBySigsys)
+        } else {
+            None
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    if let Ok(name) = env::var(CASE_VAR) {
+        let dir = env::var_os(DIR_VAR).expect("the case's directory");
+        let (_, case, _) = CASES.iter().find(|(case, ..)| *case == name).unwrap();
+        case(Path::new(&dir));
+        return ExitCode::SUCCESS;
+    }
+    let mut failed = 0;
+    for &(name, _, expected) in CASES {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .env(CASE_VAR, name)
+            .env(DIR_VAR, dir.path())
+            .status()
+            .unwrap();
+        let outcome = Outcome::of(status);
+        if outcome == Some(expected) {
+            println!("test {name} ... ok");
+        } else {
+            println!("test {name} ... FAILED: expected {expected:?}, {status}");
+            failed += 1;
+        }
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn trees(dir: &Path) {
+    let (written, read) = (dir.join("written"), dir.join("read"));
+    fs::create_dir(&written).unwrap();
+    fs::create_dir(&read).unwrap();
+    fs::write(read.join("file"), b"kept").unwrap();
+    let enforced = Sandbox::new()
+        .tree(&written, Tree::Write)
+        .tree(&read, Tree::Read)
+        .allow(Syscalls::Files)
+        .apply()
+        .unwrap();
+    fs::create_dir(written.join("made")).unwrap();
+    fs::write(written.join("made/file"), b"new").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(written.join("made/file"))
+        .unwrap();
+    fs::remove_dir_all(written.join("made")).unwrap();
+    assert_eq!(fs::read(read.join("file")).unwrap(), b"kept");
+    if enforced == Enforced::Not {
+        return;
+    }
+    assert_denied(fs::write(read.join("file"), b"lost"));
+    assert_denied(fs::write(read.join("other"), b"new"));
+    assert_denied(fs::remove_file(read.join("file")));
+    assert_denied(fs::read("/etc/hostname"));
+    assert_denied(fs::read_dir(dir).map(drop));
+}
+
+fn assert_denied<T: std::fmt::Debug>(result: io::Result<T>) {
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+fn thread_after_clone3(_: &Path) {
+    Sandbox::new().apply().unwrap();
+    assert_eq!(thread::spawn(|| 7).join().unwrap(), 7);
+}
+
+fn process(_: &Path) {
+    Sandbox::new().apply().unwrap();
+    let _ = Command::new("/bin/true").status();
+}
+
+fn open_without_files(dir: &Path) {
+    Sandbox::new().tree(dir, Tree::Write).apply().unwrap();
+    let _ = fs::File::create(dir.join("file"));
+}
+
+fn ring_under_poll(_: &Path) {
+    Sandbox::new().allow(Syscalls::Poll).apply().unwrap();
+    let mut params = [0u8; 120];
+    // SAFETY: `params` is a zeroed `io_uring_params`, which the kernel
+    // reads and writes only within its 120 bytes.
+    let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 8, params.as_mut_ptr()) };
+    assert_eq!(ring, -1);
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENOSYS)
+    );
+}
+
+fn second_thread(_: &Path) {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let thread = thread::spawn(move || stopped.recv());
+    assert!(matches!(
+        Sandbox::new().apply(),
+        Err(SandboxError::Threads(2))
+    ));
+    drop(stop);
+    let _ = thread.join();
+}

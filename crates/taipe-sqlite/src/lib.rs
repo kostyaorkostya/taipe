@@ -17,7 +17,7 @@ mod wal;
 
 pub use checkpoint::{CheckpointMode, Checkpointer, WalCheckpoint};
 pub use index::{SqliteIndex, SqliteIndexReader};
-pub use layout::{control_path, create_index, index_path, log_path};
+pub use layout::{Trees, control_path, create_index, index_path, log_path};
 pub use log::SqliteLog;
 pub use logs::SqliteLogs;
 pub use reader::SqliteReader;

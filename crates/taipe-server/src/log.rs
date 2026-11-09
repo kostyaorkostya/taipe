@@ -73,17 +73,29 @@ pub enum LogError {
     Init(#[from] TryInitError),
 }
 
+/// Where a process reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sink {
+    /// To the journal, through [`JOURNAL_SOCKET`].
+    Journal,
+    Stderr,
+}
+
+/// The socket journald reads native messages from
+/// (<https://systemd.io/JOURNAL_NATIVE_PROTOCOL/>).
+pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+
 impl LogConfig {
-    /// Makes this process report as `role`, at `level` and in `format`. With
-    /// [`LogFormat::Auto`], a journal that cannot be reached is reported, in
-    /// JSON.
+    /// Makes this process report as `role`, at `level` and in `format`, and
+    /// returns where. With [`LogFormat::Auto`], a journal that cannot be
+    /// reached is reported, in JSON.
     ///
     /// # Errors
     ///
     /// Returns [`LogError::Journald`] if the format is
     /// [`LogFormat::Journald`] and the journal cannot be reached, and
     /// [`LogError::Init`] if the process already reports elsewhere.
-    pub fn init(self, role: Role) -> Result<(), LogError> {
+    pub fn init(self, role: Role) -> Result<Sink, LogError> {
         let filter = LevelFilter::from(self.level);
         let journal = match self.format {
             LogFormat::Journald => Some(Ok(Self::journald(role).map_err(LogError::Journald)?)),
@@ -91,7 +103,10 @@ impl LogConfig {
             LogFormat::Auto | LogFormat::Json => None,
         };
         match journal {
-            Some(Ok(journal)) => registry().with(journal.with_filter(filter)).try_init()?,
+            Some(Ok(journal)) => {
+                registry().with(journal.with_filter(filter)).try_init()?;
+                return Ok(Sink::Journal);
+            }
             Some(Err(error)) => {
                 registry()
                     .with(Self::json(role).with_filter(filter))
@@ -102,7 +117,7 @@ impl LogConfig {
                 .with(Self::json(role).with_filter(filter))
                 .try_init()?,
         }
-        Ok(())
+        Ok(Sink::Stderr)
     }
 
     fn journald(role: Role) -> io::Result<tracing_journald::Layer> {
