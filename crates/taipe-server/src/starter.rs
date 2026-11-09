@@ -198,7 +198,7 @@ impl Starter {
         config.validate()?;
         Trees::of(&config.data).create()?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        let key = open_key(&key_path(path, &config.key, credentials.as_deref()))?;
+        let key = key_path(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
             let mut private = Zeroizing::new([0; 32]);
             key.read_exact_at(private.as_mut_slice(), 0)?;
@@ -711,24 +711,41 @@ impl Member {
 /// Returns where the key named `key` in the configuration file at `config`
 /// is: as given if absolute, else in `credentials`, systemd's credentials
 /// directory, if it sets one, else beside the configuration file.
-fn key_path(config: &Path, key: &Path, credentials: Option<&Path>) -> PathBuf {
+fn key_path(config: &Path, key: &Path, credentials: Option<&Path>) -> KeyFile {
     if key.is_absolute() {
-        return key.to_owned();
+        return KeyFile::Path(key.to_owned());
     }
     match credentials {
-        Some(credentials) => credentials.join(key),
-        None => config.parent().unwrap_or(Path::new(".")).join(key),
+        Some(credentials) => KeyFile::Credential(credentials.join(key)),
+        None => KeyFile::Path(config.parent().unwrap_or(Path::new(".")).join(key)),
     }
 }
 
-fn open_key(path: &Path) -> Result<File, StartError> {
-    let refused = || StartError::Key(path.to_owned());
-    let key = File::open(path).map_err(|_| refused())?;
-    let metadata = key.metadata()?;
-    if !metadata.is_file() || metadata.len() != 32 || metadata.permissions().mode() & 0o077 != 0 {
-        return Err(refused());
+/// The file of the server's key, and who answers for who can read it.
+#[derive(PartialEq, Eq, Debug)]
+enum KeyFile {
+    /// In systemd's credentials directory, which systemd makes readable by
+    /// the service alone, granting it an ACL where it can: the group bits
+    /// then show the ACL's mask, so the file's mode says nothing.
+    Credential(PathBuf),
+    /// Anywhere else, where only its owner may read it.
+    Path(PathBuf),
+}
+
+impl KeyFile {
+    fn open(&self) -> Result<File, StartError> {
+        let path = match self {
+            Self::Credential(path) | Self::Path(path) => path,
+        };
+        let refused = || StartError::Key(path.clone());
+        let key = File::open(path).map_err(|_| refused())?;
+        let metadata = key.metadata()?;
+        let shared = metadata.permissions().mode() & 0o077 != 0;
+        if !metadata.is_file() || metadata.len() != 32 || shared && matches!(self, Self::Path(_)) {
+            return Err(refused());
+        }
+        Ok(key)
     }
-    Ok(key)
 }
 
 /// Returns the admin socket: the one socket activation handed over, or else
@@ -827,15 +844,15 @@ mod tests {
         let credentials = Some(Path::new("/run/credentials/taipe.service"));
         assert_eq!(
             key_path(config, Path::new("server.key"), None),
-            PathBuf::from("/etc/taipe/server.key")
+            KeyFile::Path("/etc/taipe/server.key".into())
         );
         assert_eq!(
             key_path(config, Path::new("server.key"), credentials),
-            PathBuf::from("/run/credentials/taipe.service/server.key")
+            KeyFile::Credential("/run/credentials/taipe.service/server.key".into())
         );
         assert_eq!(
             key_path(config, Path::new("/k"), credentials),
-            PathBuf::from("/k")
+            KeyFile::Path("/k".into())
         );
     }
 
@@ -846,7 +863,7 @@ mod tests {
             let path = dir.path().join(name);
             fs::write(&path, vec![7; bytes]).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            open_key(&path)
+            KeyFile::Path(path).open()
         };
         assert!(key("good", 32, 0o600).is_ok());
         assert!(key("read-only", 32, 0o400).is_ok());
@@ -855,9 +872,30 @@ mod tests {
         assert!(matches!(key("shared", 32, 0o640), Err(StartError::Key(_))));
         assert!(matches!(key("public", 32, 0o644), Err(StartError::Key(_))));
         assert!(matches!(
-            open_key(&dir.path().join("missing")),
+            KeyFile::Path(dir.path().join("missing")).open(),
             Err(StartError::Key(_))
         ));
-        assert!(matches!(open_key(dir.path()), Err(StartError::Key(_))));
+        assert!(matches!(
+            KeyFile::Path(dir.path().to_owned()).open(),
+            Err(StartError::Key(_))
+        ));
+    }
+
+    #[test]
+    fn a_credential_is_read_whatever_its_mode_shows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.key");
+        fs::write(&path, [7; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(KeyFile::Credential(path.clone()).open().is_ok());
+        assert!(matches!(
+            KeyFile::Path(path.clone()).open(),
+            Err(StartError::Key(_))
+        ));
+        fs::write(dir.path().join("short"), [7; 31]).unwrap();
+        assert!(matches!(
+            KeyFile::Credential(dir.path().join("short")).open(),
+            Err(StartError::Key(_))
+        ));
     }
 }

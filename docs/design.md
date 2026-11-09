@@ -1653,7 +1653,11 @@ ingest server's redaction rules did not recognise when it arrived.
 - The key is the file `key` names: as given if absolute, else in
   `$CREDENTIALS_DIRECTORY` when systemd sets it (`LoadCredential=`), else
   beside the configuration file. The starter refuses one that is not 32
-  bytes or that anyone but its owner can read, and hands the fronts the
+  bytes, or, outside the credentials directory, that anyone but its owner
+  can read. systemd makes a credential readable by the service alone, by
+  an ACL where the file system has them, which shows in the mode as group
+  read (`write_credential` in systemd's `exec-credential.c`), so there the
+  mode is not checked. It hands the fronts the
   open file, so no front reaches the key's path. Any 32 random bytes are a
   key (`head -c32 /dev/urandom`); each front reports the public key, which
   clients pin, as it starts serving.
