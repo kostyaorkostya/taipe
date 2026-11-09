@@ -115,14 +115,25 @@ impl Transport {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.start == self.inbound.len() {
-            self.inbound = Vec::new();
-            self.start = 0;
-        } else if self.start >= self.inbound.len() / 2 {
-            self.inbound.drain(..self.start);
-            self.start = 0;
-        }
-        self.inbound.extend_from_slice(bytes);
+        let mut inbound = self.inbound(bytes.len());
+        inbound.extend_from_slice(bytes);
+        self.received(inbound);
+    }
+
+    /// Takes the bytes that arrived and are not yet opened, with spare
+    /// capacity for at least `min` more to be read into before they are
+    /// given back with [`Self::received`].
+    #[must_use]
+    pub fn inbound(&mut self, min: usize) -> Vec<u8> {
+        self.inbound.drain(..self.start);
+        self.start = 0;
+        self.inbound.reserve(min);
+        std::mem::take(&mut self.inbound)
+    }
+
+    /// Gives back what [`Self::inbound`] took, with the bytes read into it.
+    pub fn received(&mut self, inbound: Vec<u8>) {
+        self.inbound = inbound;
     }
 
     /// Opens every frame that has arrived whole, appending its data to

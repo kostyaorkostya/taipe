@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use compio::BufResult;
 use compio::io::util::Splittable;
-use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
 use compio::runtime::CancelToken;
 use futures_util::future::{Either, select};
@@ -608,7 +608,6 @@ impl<S: Session> Connection<S> {
         mut reader: impl AsyncRead,
         mut take: impl FnMut(),
     ) -> io::Result<()> {
-        let mut chunk = Vec::with_capacity(READ_CHUNK);
         let mut data = Vec::new();
         loop {
             take();
@@ -623,9 +622,9 @@ impl<S: Session> Connection<S> {
                 .await;
                 continue;
             }
-            chunk.clear();
-            let BufResult(read, back) = reader.read(chunk).await;
-            chunk = back;
+            let inbound = self.transport.borrow_mut().inbound(READ_CHUNK);
+            let BufResult(read, inbound) = reader.append(inbound).await;
+            self.transport.borrow_mut().received(inbound);
             if read? == 0 {
                 if let Err(error) = self.transport.borrow().end() {
                     debug!(?identity, %error, "connection cut inside a frame");
@@ -637,13 +636,9 @@ impl<S: Session> Connection<S> {
                 return Ok(());
             }
             data.clear();
-            {
-                let mut transport = self.transport.borrow_mut();
-                transport.push(&chunk);
-                if let Err(error) = transport.open(&mut data) {
-                    debug!(?identity, %error, "a frame failed");
-                    return Err(io::Error::other(error));
-                }
+            if let Err(error) = self.transport.borrow_mut().open(&mut data) {
+                debug!(?identity, %error, "a frame failed");
+                return Err(io::Error::other(error));
             }
             self.server.borrow_mut().push(&data);
         }
