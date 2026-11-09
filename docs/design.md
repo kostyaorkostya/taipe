@@ -1529,8 +1529,11 @@ ingest server's redaction rules did not recognise when it arrived.
   no admin server runs. Socket activation
   sets the mode itself (`SocketMode=0600`).
 - It serves one connection at a time, which the single writer serialises
-  anyway, and ends one that sends nothing for 30 s, or takes 30 s to read
-  what it is sent, with `IDLE`, so a stalled CLI cannot hold the socket.
+  anyway, and ends one that has not completed its next request 30 s after
+  it connected or was last answered, however it trickles the bytes in, or
+  that takes 30 s to read what it is sent, with `IDLE`, so a stalled CLI
+  cannot hold the socket. Told to stop, it ends the connection in progress
+  with `SHUTDOWN`.
   It records with each change the uid the socket's peer credentials
   (`SO_PEERCRED`) give.
 - It needs the server's public key only, for the credentials it issues:
