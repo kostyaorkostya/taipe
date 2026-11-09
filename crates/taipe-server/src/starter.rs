@@ -152,14 +152,19 @@ struct Member {
     pidfd: OwnedFd,
     control: UnixStream,
     status: Option<ExitStatus>,
+    /// Whether the starter sent it SIGKILL, so that it waits for it to go
+    /// rather than kill it again.
+    killed: bool,
 }
 
 struct Starter {
     shared: Shared,
     signals: SignalFd,
     groups: Vec<Group>,
-    /// When stopping, the time past which the processes left are killed.
-    stopping: Option<Instant>,
+    stopping: bool,
+    /// While stopping, the time past which the processes left are killed,
+    /// until they are.
+    stop_deadline: Option<Instant>,
     indexer_stopped: bool,
     failures: Failures,
     /// The indexer's beats when the starter last saw them change, and when.
@@ -214,7 +219,8 @@ impl Starter {
             shared,
             signals,
             groups,
-            stopping: None,
+            stopping: false,
+            stop_deadline: None,
             indexer_stopped: false,
             failures: Failures::default(),
             beat: (0, Instant::now()),
@@ -229,7 +235,7 @@ impl Starter {
         );
         loop {
             self.restart_due();
-            if self.stopping.is_some() && self.groups.iter().all(Group::is_down) {
+            if self.stopping && self.groups.iter().all(Group::is_down) {
                 info!("stopped");
                 return ExitCode::SUCCESS;
             }
@@ -250,7 +256,7 @@ impl Starter {
             .groups
             .iter()
             .filter_map(|group| group.restart_at)
-            .chain(self.stopping)
+            .chain(self.stop_deadline)
             .chain(heartbeat)
             .min();
         let timeout = deadline.map(|deadline| {
@@ -296,8 +302,9 @@ impl Starter {
         for (&(g, m), _) in running.iter().zip(&ready[1..]).filter(|(_, ready)| **ready) {
             self.reap(g, m)?;
         }
-        if let Some(deadline) = self.stopping
-            && Instant::now() >= deadline
+        if self
+            .stop_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
             warn!("killing the processes still running past the stop timeout");
             self.kill_all();
@@ -318,14 +325,15 @@ impl Starter {
     }
 
     /// Returns when the indexer counts as hung unless it beats again, while
-    /// one runs, noting the beats it made since the last look.
+    /// one runs and is not being killed, noting the beats it made since the
+    /// last look.
     fn heartbeat_deadline(&mut self, now: Instant) -> Option<Instant> {
-        let running = self
+        let watched = self
             .indexer()
             .members
             .iter()
-            .any(|member| member.status.is_none());
-        if !running {
+            .any(|member| member.status.is_none() && !member.killed);
+        if !watched {
             return None;
         }
         let beats = self.shared.page.beats();
@@ -359,7 +367,7 @@ impl Starter {
         } else {
             warn!(role, pid, code = status.code(), "exited with a failure");
         }
-        if self.stopping.is_some() {
+        if self.stopping {
             self.stop_indexer_once_others_are_down();
             return Ok(());
         }
@@ -395,7 +403,7 @@ impl Starter {
         let now = Instant::now();
         for g in 0..self.groups.len() {
             let due = self.groups[g].restart_at.is_some_and(|at| at <= now);
-            if !due || self.stopping.is_some() {
+            if !due || self.stopping {
                 continue;
             }
             self.groups[g].restart_at = None;
@@ -542,6 +550,7 @@ impl Starter {
             pidfd,
             control,
             status: None,
+            killed: false,
         })
     }
 
@@ -549,7 +558,7 @@ impl Starter {
     /// channels, so that the workers and ACL servers end; the indexer once
     /// they are down. A second request kills every process at once.
     fn stop(&mut self) {
-        if self.stopping.is_some() {
+        if self.stopping {
             warn!("asked again to stop, killing the processes");
             self.kill_all();
             return;
@@ -562,7 +571,8 @@ impl Starter {
             .accepting
             .drain_timeout
             .max(self.shared.config.query.front.accepting.drain_timeout);
-        self.stopping = Some(Instant::now() + drain + STOP_MARGIN);
+        self.stopping = true;
+        self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
         for group in &mut self.groups {
             group.restart_at = None;
@@ -595,6 +605,7 @@ impl Starter {
     }
 
     fn kill_all(&mut self) {
+        self.stop_deadline = None;
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
@@ -626,7 +637,8 @@ impl Member {
     }
 
     fn kill(&mut self) {
-        if self.status.is_none() {
+        if self.status.is_none() && !self.killed {
+            self.killed = true;
             let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
         }
     }

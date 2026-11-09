@@ -341,6 +341,8 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "indexer");
     server.reported("spawned", 8);
+    let kills = server.reported("the indexer stopped beating, killing it", 1);
+    assert_eq!(kills.len(), 1, "killed once, then waited for");
     assert_ne!(server.pid_of("indexer"), indexer);
 
     signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
