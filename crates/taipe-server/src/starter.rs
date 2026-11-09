@@ -387,13 +387,7 @@ impl Starter {
         let group = &mut self.groups[g];
         group.kill_rest();
         if group.is_down() {
-            if group.started.elapsed() >= STABLE {
-                group.backoff = RESTART_FIRST;
-            }
-            let wait = group.backoff;
-            group.backoff = (wait * 2).min(RESTART_MAX);
-            warn!(group = group.kind.name(), after = ?wait, "restarting");
-            group.restart_at = Some(Instant::now() + wait);
+            group.schedule_restart(Instant::now());
         }
         Ok(())
     }
@@ -418,8 +412,7 @@ impl Starter {
                 Err(error) => {
                     let group = &mut self.groups[g];
                     error!(group = group.kind.name(), %error, "cannot start");
-                    group.backoff = (group.backoff * 2).min(RESTART_MAX);
-                    group.restart_at = Some(now + group.backoff);
+                    group.schedule_restart(now);
                 }
             }
         }
@@ -628,6 +621,18 @@ impl Starter {
 }
 
 impl Group {
+    /// Restarts the group after its backoff, from 1 s if it ran for a while,
+    /// and doubles the backoff for the next failure.
+    fn schedule_restart(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.started) >= STABLE {
+            self.backoff = RESTART_FIRST;
+        }
+        let wait = self.backoff;
+        self.backoff = (wait * 2).min(RESTART_MAX);
+        warn!(group = self.kind.name(), after = ?wait, "restarting");
+        self.restart_at = Some(now + wait);
+    }
+
     fn is_down(&self) -> bool {
         self.restart_at.is_none() && self.members.iter().all(|member| member.status.is_some())
     }
@@ -718,6 +723,30 @@ mod tests {
     fn a_build_id_reads_back_as_written() {
         let build = BuildId(std::array::from_fn(|n| u8::try_from(n * 7).unwrap()));
         assert_eq!(parse_build(&hex(&build.0)), Some(build));
+    }
+
+    #[test]
+    fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
+        let start = Instant::now();
+        let mut group = Group {
+            kind: Kind::Indexer,
+            members: Vec::new(),
+            started: start,
+            backoff: RESTART_FIRST,
+            restart_at: None,
+        };
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let failed = group.started + Duration::from_secs(1);
+            group.schedule_restart(failed);
+            let at = group.restart_at.unwrap();
+            waits.push((at - failed).as_secs());
+            group.started = at;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        let failed = group.started + STABLE;
+        group.schedule_restart(failed);
+        assert_eq!(group.restart_at.unwrap() - failed, RESTART_FIRST);
     }
 
     #[test]
