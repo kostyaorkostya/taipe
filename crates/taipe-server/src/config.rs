@@ -16,7 +16,7 @@ use crate::{AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, Quer
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`, and
-    /// the control database under `control/`.
+    /// the control database under `control/`. An absolute path.
     pub data: PathBuf,
     /// The file holding the server's static private key, 32 bytes. A
     /// relative path is looked up in `$CREDENTIALS_DIRECTORY` when systemd
@@ -128,6 +128,11 @@ pub enum ConfigError {
     QueryFront(#[from] query::front::ConfigError),
     #[error("ingest.worker.rules: {0}")]
     Rule(#[from] RuleError),
+    #[error(
+        "data must be an absolute path: each process resolves it alone, and a sandboxed one \
+         cannot look up its working directory"
+    )]
+    RelativeData,
     #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
     ZeroSync,
     #[error(
@@ -145,6 +150,9 @@ impl ServerConfig {
     ///
     /// Returns the first setting a process would refuse.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.data.is_relative() {
+            return Err(ConfigError::RelativeData);
+        }
         self.ingest.front.validate()?;
         self.query.front.validate()?;
         if self.ingest.worker.sync.is_zero() {

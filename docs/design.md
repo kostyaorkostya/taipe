@@ -1604,8 +1604,10 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Starting processes
 
-- One TOML file configures the server: `data`, the directory holding
-  `logs/`, `indexes/` and `control/`; `key`, the file of the server's
+- One TOML file configures the server: `data`, the absolute path of the
+  directory holding `logs/`, `indexes/` and `control/` (SQLite would look
+  up a sandboxed process's working directory to resolve a relative one);
+  `key`, the file of the server's
   static key; and a section per process that has settings, named by
   service and process: `ingest.worker` (its redaction `rules`, required,
   since none are built in), `ingest.front`, `ingest.acl`, `query.worker`

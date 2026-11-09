@@ -562,6 +562,12 @@ fn a_heartbeat_timeout_must_leave_an_idle_indexer_time_to_beat() {
 }
 
 #[test]
+fn the_data_directory_is_absolute() {
+    let relative = LEAST.replace("/var/lib/taipe", "var/lib/taipe");
+    assert!(server_config(&relative).unwrap().validate().is_err());
+}
+
+#[test]
 fn a_config_file_refuses_what_no_process_takes() {
     for extra in [
         "[query.front]\ndata = \"/x\"\n",
