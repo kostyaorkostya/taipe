@@ -2,7 +2,6 @@
 //! talks to the admin server over its Unix socket.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -11,7 +10,7 @@ use std::time::Duration;
 
 use argh::FromArgs;
 use serde_json::{Value, json};
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::TopicId;
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason,
@@ -22,16 +21,14 @@ use crate::child::{hex, parse_key};
 /// How long the CLI waits for the admin server's answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Manages topics and identities through the admin server, on its host.
+/// Manages topics and identities through the admin server, on its host, and
+/// prints the outcome as JSON.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "admin")]
 pub struct AdminArgs {
     /// the admin socket, /run/taipe/admin.sock unless given
     #[argh(option, default = "PathBuf::from(\"/run/taipe/admin.sock\")")]
     socket: PathBuf,
-    /// print JSON rather than text
-    #[argh(switch)]
-    json: bool,
     #[argh(subcommand)]
     command: AdminCommand,
 }
@@ -229,63 +226,67 @@ impl AdminArgs {
 
     fn carry_out(self) -> Result<(), CliError> {
         let mut admin = Connection::open(&self.socket)?;
-        let output = Output { json: self.json };
-        match self.command {
-            AdminCommand::Topic(topic) => match topic.command {
-                TopicCommand::Create(create) => {
-                    output.topic(&admin.topic(AdminRequest::CreateTopic { name: create.name })?);
-                }
-                TopicCommand::Rename(rename) => {
-                    output.topic(&admin.topic(AdminRequest::RenameTopic {
+        let printed = match self.command {
+            AdminCommand::Topic(topic) => {
+                let request = match topic.command {
+                    TopicCommand::Create(create) => AdminRequest::CreateTopic { name: create.name },
+                    TopicCommand::Rename(rename) => AdminRequest::RenameTopic {
                         name: rename.name,
                         new_name: rename.new_name,
-                    })?);
-                }
-                TopicCommand::Delete(delete) => {
-                    output.topic(&admin.topic(AdminRequest::DeleteTopic { name: delete.name })?);
-                }
-                TopicCommand::List(TopicList {}) => output.topics(&admin.all_topics()?),
-            },
-            AdminCommand::Identity(identity) => match identity.command {
-                IdentityCommand::Issue(issue) => {
-                    let issued = admin.issued(AdminRequest::IssueIdentity {
-                        name: issue.name,
-                        capabilities: issue.caps,
-                        topic: issue.topic,
-                    })?;
-                    output.issued(&issued);
-                }
-                IdentityCommand::Grant(grant) => {
-                    let topics = admin.all_topics()?;
-                    let identity = admin.identity(AdminRequest::GrantIdentity {
+                    },
+                    TopicCommand::Delete(delete) => AdminRequest::DeleteTopic { name: delete.name },
+                    TopicCommand::List(TopicList {}) => {
+                        let topics = admin.all_topics()?;
+                        print_json(&Value::Array(topics.iter().map(topic_json).collect()));
+                        return admin.finish();
+                    }
+                };
+                topic_json(&admin.topic(request)?)
+            }
+            AdminCommand::Identity(identity) => {
+                let topics = admin.all_topics()?;
+                let names = topic_names(&topics);
+                let request = match identity.command {
+                    IdentityCommand::Issue(issue) => {
+                        let issued = admin.issued(AdminRequest::IssueIdentity {
+                            name: issue.name,
+                            capabilities: issue.caps,
+                            topic: issue.topic,
+                        })?;
+                        print_json(&issued_json(&issued, &names));
+                        return admin.finish();
+                    }
+                    IdentityCommand::Grant(grant) => AdminRequest::GrantIdentity {
                         name: grant.name,
                         key: grant.key,
                         capabilities: grant.caps,
                         topic: grant.topic,
-                    })?;
-                    output.identities(&[identity], &topics);
-                }
-                IdentityCommand::Caps(caps) => {
-                    let topics = admin.all_topics()?;
-                    let identity = admin.identity(AdminRequest::SetCapabilities {
+                    },
+                    IdentityCommand::Caps(caps) => AdminRequest::SetCapabilities {
                         name: caps.name,
                         capabilities: caps.caps,
-                    })?;
-                    output.identities(&[identity], &topics);
-                }
-                IdentityCommand::Revoke(revoke) => {
-                    let topics = admin.all_topics()?;
-                    let identity =
-                        admin.identity(AdminRequest::RevokeIdentity { name: revoke.name })?;
-                    output.identities(&[identity], &topics);
-                }
-                IdentityCommand::List(IdentityList {}) => {
-                    let topics = admin.all_topics()?;
-                    output.identities(&admin.all_identities()?, &topics);
-                }
-            },
-            AdminCommand::Audit(audit) => output.audit(&admin.audit(audit.after)?),
-        }
+                    },
+                    IdentityCommand::Revoke(revoke) => {
+                        AdminRequest::RevokeIdentity { name: revoke.name }
+                    }
+                    IdentityCommand::List(IdentityList {}) => {
+                        let identities = admin.all_identities()?;
+                        let listed = identities
+                            .iter()
+                            .map(|identity| identity_json(identity, &names))
+                            .collect();
+                        print_json(&Value::Array(listed));
+                        return admin.finish();
+                    }
+                };
+                identity_json(&admin.identity(request)?, &names)
+            }
+            AdminCommand::Audit(audit) => {
+                let records = admin.audit(audit.after)?;
+                Value::Array(records.iter().map(audited_json).collect())
+            }
+        };
+        print_json(&printed);
         admin.finish()
     }
 }
@@ -443,115 +444,26 @@ fn describe(failure: &Failure) -> String {
     }
 }
 
-/// Prints outcomes as text or as JSON.
-struct Output {
-    json: bool,
-}
-
-impl Output {
-    fn topic(&self, topic: &Topic) {
-        self.topics(std::slice::from_ref(topic));
-    }
-
-    fn topics(&self, topics: &[Topic]) {
-        if self.json {
-            print_json(&Value::Array(topics.iter().map(topic_json).collect()));
-            return;
-        }
-        for topic in topics {
-            let deleted = if topic.deleted { "  deleted" } else { "" };
-            println!("{}  {}{deleted}", hex(&topic.id.0), printable(&topic.name));
-        }
-    }
-
-    fn identities(&self, identities: &[Identity], topics: &[Topic]) {
-        let names: HashMap<TopicId, &str> = topics
-            .iter()
-            .map(|topic| (topic.id, topic.name.as_str()))
-            .collect();
-        if self.json {
-            let listed = identities
-                .iter()
-                .map(|identity| identity_json(identity, &names))
-                .collect();
-            print_json(&Value::Array(listed));
-            return;
-        }
-        for identity in identities {
-            let mut line = format!(
-                "{}  {}  {}",
-                hex(&identity.id.0),
-                printable(&identity.name),
-                caps_text(identity.capabilities)
-            );
-            if let Some(topic) = identity.topic {
-                let name = names
-                    .get(&topic)
-                    .map_or_else(|| hex(&topic.0), |name| printable(name));
-                let _ = write!(line, "  topic={name}");
-            }
-            if identity.revoked {
-                line.push_str("  revoked");
-            }
-            println!("{line}");
-        }
-    }
-
-    /// Prints the credential as TOML, the private key included, for the
-    /// client's configuration.
-    fn issued(&self, issued: &Issued) {
-        if self.json {
-            print_json(&json!({
-                "identity": identity_json(&issued.identity, &HashMap::new()),
-                "private_key": hex(issued.private_key.as_slice()),
-                "server_key": hex(&issued.server_key),
-            }));
-            return;
-        }
-        println!("# taipe credential of {}", printable(&issued.identity.name));
-        println!("private_key = \"{}\"", hex(issued.private_key.as_slice()));
-        println!("server_key = \"{}\"", hex(&issued.server_key));
-    }
-
-    fn audit(&self, records: &[Audited]) {
-        if self.json {
-            print_json(&Value::Array(records.iter().map(audited_json).collect()));
-            return;
-        }
-        for record in records {
-            let at = jiff::Timestamp::from_millisecond(record.at.0)
-                .map_or_else(|_| record.at.0.to_string(), |at| at.to_string());
-            let uid = record
-                .uid
-                .map_or_else(|| "-".to_owned(), |uid| uid.to_string());
-            println!(
-                "{}  {at}  uid={uid}  {}",
-                record.seq,
-                change_text(&record.change)
-            );
-        }
-    }
-}
-
 fn print_json(value: &Value) {
     println!("{value}");
 }
 
-fn caps_text(capabilities: Capabilities) -> String {
-    let listed: Vec<&str> = [
-        (capabilities.read, "read"),
-        (capabilities.search, "search"),
-        (capabilities.write, "write"),
-        (capabilities.admin, "admin"),
-    ]
-    .into_iter()
-    .filter_map(|(held, name)| held.then_some(name))
-    .collect();
-    if listed.is_empty() {
-        "none".to_owned()
-    } else {
-        listed.join(",")
-    }
+/// Returns the names of `topics` by id, to name an identity's topic.
+fn topic_names(topics: &[Topic]) -> HashMap<TopicId, &str> {
+    topics
+        .iter()
+        .map(|topic| (topic.id, topic.name.as_str()))
+        .collect()
+}
+
+/// Returns the credential `issue` prints: the private key, held nowhere
+/// else, and the server's public key, which the client pins.
+fn issued_json(issued: &Issued, topics: &HashMap<TopicId, &str>) -> Value {
+    json!({
+        "identity": identity_json(&issued.identity, topics),
+        "private_key": hex(issued.private_key.as_slice()),
+        "server_key": hex(&issued.server_key),
+    })
 }
 
 fn caps_json(capabilities: Capabilities) -> Value {
@@ -611,57 +523,16 @@ fn audited_json(record: &Audited) -> Value {
             json!({ "kind": "revoke_identity", "identity": hex(&id.0) })
         }
     };
-    json!({ "seq": record.seq, "at_ms": record.at.0, "uid": record.uid, "change": change })
-}
-
-fn change_text(change: &Change) -> String {
-    let id = |id: &IdentityId| hex(&id.0);
-    match change {
-        Change::CreateTopic { id, name } => {
-            format!("create topic {} {}", hex(&id.0), printable(name))
-        }
-        Change::RenameTopic { id, name } => {
-            format!("rename topic {} to {}", hex(&id.0), printable(name))
-        }
-        Change::DeleteTopic { id } => format!("delete topic {}", hex(&id.0)),
-        Change::AddIdentity {
-            id: added,
-            name,
-            capabilities,
-            topic,
-            ..
-        } => format!(
-            "add identity {} {} {}{}",
-            id(added),
-            printable(name),
-            caps_text(*capabilities),
-            topic.map_or_else(String::new, |topic| format!(" topic={}", hex(&topic.0)))
-        ),
-        Change::SetCapabilities {
-            id: set,
-            capabilities,
-        } => format!(
-            "set capabilities of {} to {}",
-            id(set),
-            caps_text(*capabilities)
-        ),
-        Change::RevokeIdentity { id: revoked } => format!("revoke identity {}", id(revoked)),
-    }
-}
-
-/// Returns `name` with control characters escaped, so that a name cannot
-/// reach the terminal as an escape sequence.
-fn printable(name: &str) -> String {
-    name.chars()
-        .flat_map(|character| {
-            let escaped: Vec<char> = if character.is_control() {
-                character.escape_default().collect()
-            } else {
-                vec![character]
-            };
-            escaped
-        })
-        .collect()
+    let at = jiff::Timestamp::from_millisecond(record.at.0)
+        .ok()
+        .map(|at| at.to_string());
+    json!({
+        "seq": record.seq,
+        "at": at,
+        "at_ms": record.at.0,
+        "uid": record.uid,
+        "change": change,
+    })
 }
 
 #[cfg(test)]
@@ -680,13 +551,5 @@ mod tests {
         );
         assert_eq!(capabilities(""), Ok(Capabilities::NONE));
         assert!(capabilities("read,fly").is_err());
-        assert_eq!(caps_text(Capabilities::WRITE), "write");
-        assert_eq!(caps_text(Capabilities::NONE), "none");
-    }
-
-    #[test]
-    fn control_characters_in_a_name_are_escaped() {
-        assert_eq!(printable("work\x1b[2J\n"), "work\\u{1b}[2J\\n");
-        assert_eq!(printable("naïve"), "naïve");
     }
 }

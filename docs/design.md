@@ -1963,12 +1963,13 @@ which Supervision handles.
   comma-separated list. `--socket` names the socket, `/run/taipe/admin.sock`
   unless given. It is the server's own binary, so it speaks the server's
   version of the protocol.
-- `identity issue` prints the credential as TOML, `private_key` and
-  `server_key` in hex, for the client's configuration; nothing else holds
-  the private key. `identity grant` takes the public key of a pair made on
-  the client host, so no secret passes through the server.
-- Human-readable and JSON (`--json`) output; text escapes control
-  characters in names. A refusal is printed and exits with status 1.
+- Every command prints its outcome as one line of JSON: the topic or
+  identity it changed, a list as an array, ids and keys in hex. A failure
+  is a line of text on standard error and exit status 1.
+- `identity issue` prints the credential: the identity, `private_key` and
+  `server_key`, for the client's configuration; nothing else holds the
+  private key. `identity grant` takes the public key of a pair made on the
+  client host, so no secret passes through the server.
 
 ## Source formats
 

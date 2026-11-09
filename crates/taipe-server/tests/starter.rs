@@ -730,14 +730,18 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
         assert!(Instant::now() < deadline, "no admin socket");
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(cli(&socket, &["topic", "create", "work"]).contains("work"));
-    let credential = cli(
+    let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
+    let created = json(cli(&socket, &["topic", "create", "work"]));
+    assert_eq!(created["name"], "work");
+    assert_eq!(created["deleted"], false);
+    let credential = json(cli(
         &socket,
         &[
             "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
         ],
-    );
-    let credential: toml::Table = toml::from_str(&credential).unwrap();
+    ));
+    assert_eq!(credential["identity"]["name"], "laptop");
+    assert_eq!(credential["identity"]["topic_name"], "work");
     let key = |field: &str| {
         let hex = credential[field].as_str().unwrap();
         <[u8; 32]>::try_from(
@@ -761,15 +765,26 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
         Collector::try_connect(&server, &private).await.is_none(),
         "a revoked identity gets no handshake"
     );
-    let listed: serde_json::Value =
-        serde_json::from_str(&cli(&socket, &["--json", "identity", "list"])).unwrap();
+    let listed = json(cli(&socket, &["identity", "list"]));
     assert_eq!(listed[0]["name"], "laptop");
     assert_eq!(listed[0]["revoked"], true);
     assert_eq!(listed[0]["topic_name"], "work");
-    let audit = cli(&socket, &["audit"]);
-    let uid = format!("uid={}", rustix::process::getuid().as_raw());
-    assert_eq!(audit.lines().count(), 3, "{audit}");
-    assert!(audit.lines().all(|line| line.contains(&uid)), "{audit}");
+    let audit = json(cli(&socket, &["audit"]));
+    let kinds: Vec<&str> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["change"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["create_topic", "add_identity", "revoke_identity"]);
+    let uid = rustix::process::getuid().as_raw();
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| record["uid"] == uid)
+    );
 }
 
 #[test]
