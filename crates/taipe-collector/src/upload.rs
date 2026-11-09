@@ -111,6 +111,8 @@ pub struct MemoryUpload {
 /// Something a [`MemoryUpload`] does instead of carrying out a request.
 #[derive(Clone, Copy, Debug)]
 pub enum Fault {
+    /// Carries the request out as usual, so that a later one meets a fault.
+    Pass,
     /// Answers the request [`Answer::Busy`].
     Busy(Duration),
     /// Carries the request out, then ends the connection before answering
@@ -172,7 +174,7 @@ impl MemoryUpload {
                 self.ended = true;
                 None
             }
-            None => Some(carry_out(self)?),
+            Some(Fault::Pass) | None => Some(carry_out(self)?),
         };
         self.answers
             .push_back(answer.map(|answer| (ticket, answer)));
