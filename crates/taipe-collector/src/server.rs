@@ -281,6 +281,26 @@ impl Upload for Server {
             }
         })
     }
+
+    fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+        Box::pin(async move {
+            let Some(mut live) = self.live.take() else {
+                return Ok(());
+            };
+            live.client.finish();
+            loop {
+                let event = timeout(Self::ANSWER, live.next_event())
+                    .await
+                    .map_err(|_| UploadError::Ended("no end in time".into()))??;
+                if let Event::End(reason) = event {
+                    return match reason {
+                        Reason::Done => Ok(()),
+                        other => Err(ended_by(other)),
+                    };
+                }
+            }
+        })
+    }
 }
 
 /// Returns what a request's failure means for the collector.

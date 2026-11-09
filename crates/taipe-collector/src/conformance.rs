@@ -20,6 +20,7 @@ pub async fn run(upload: &mut dyn Upload) {
     an_append_sent_again_is_a_duplicate(upload).await;
     an_append_off_the_head_conflicts(upload).await;
     answers_come_in_the_order_of_their_requests(upload).await;
+    finishing_carries_out_what_was_sent_and_takes_no_more(upload).await;
 }
 
 fn stream(check: &str) -> PathBuf {
@@ -98,4 +99,18 @@ async fn answers_come_in_the_order_of_their_requests(upload: &mut dyn Upload) {
         panic!("not committed");
     };
     assert_eq!(answer(upload, again).await, Answer::Head(Some(head)));
+}
+
+async fn finishing_carries_out_what_was_sent_and_takes_no_more(upload: &mut dyn Upload) {
+    let stream = stream("finish");
+    let first = append(Head::empty(0), "a\n");
+    upload.append(&stream, &first).unwrap();
+    upload.finish().await.expect("a clean end");
+    assert!(upload.head(&stream).is_err(), "a request after finishing");
+    upload.reconnect().await.expect("reconnected");
+    let ticket = upload.head(&stream).unwrap();
+    let Answer::Head(Some(head)) = answer(upload, ticket).await else {
+        panic!("the append sent before finishing was dropped");
+    };
+    assert_eq!(head.chain, first.after);
 }

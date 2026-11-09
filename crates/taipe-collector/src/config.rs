@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_log::LogConfig;
 
 use crate::Harness;
 
@@ -24,6 +25,8 @@ pub struct CollectorConfig {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub rescan: Duration,
+    #[serde(default)]
+    pub log: LogConfig,
     #[serde(rename = "root")]
     pub roots: Vec<RootConfig>,
 }
@@ -94,6 +97,20 @@ impl CollectorConfig {
         Duration::from_mins(5)
     }
 
+    /// Returns where the credential is, this configuration having been read
+    /// from `path`: as given if absolute, else in `credentials`, systemd's
+    /// credentials directory, if it sets one, else beside `path`.
+    #[must_use]
+    pub fn credential_path(&self, path: &Path, credentials: Option<&Path>) -> PathBuf {
+        if self.credential.is_absolute() {
+            return self.credential.clone();
+        }
+        credentials
+            .or(path.parent())
+            .unwrap_or(Path::new("."))
+            .join(&self.credential)
+    }
+
     /// Checks what the collector would refuse once running.
     ///
     /// # Errors
@@ -144,6 +161,26 @@ harness = "claude-code"
         assert_eq!(config.rescan, Duration::from_mins(5));
         assert_eq!(config.roots[0].name.as_str(), "claude");
         assert_eq!(config.roots[0].harness, Harness::ClaudeCode);
+    }
+
+    #[test]
+    fn a_relative_credential_is_among_the_credentials_or_else_beside_the_configuration() {
+        let mut config = config(ONE_ROOT).unwrap();
+        let path = Path::new("/etc/taipe/collector.toml");
+        let credentials = Some(Path::new("/run/credentials/taipe-collector.service"));
+        assert_eq!(
+            config.credential_path(path, None),
+            Path::new("/etc/taipe/collector.json")
+        );
+        assert_eq!(
+            config.credential_path(path, credentials),
+            Path::new("/run/credentials/taipe-collector.service/collector.json")
+        );
+        config.credential = "/c.json".into();
+        assert_eq!(
+            config.credential_path(path, credentials),
+            Path::new("/c.json")
+        );
     }
 
     #[test]

@@ -38,6 +38,11 @@ pub trait Upload {
     /// Reaches the destination again after an error other than a final
     /// one; what was in flight then has an unknown outcome.
     fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>>;
+
+    /// Ends the connection as the collector stops: the destination answers
+    /// what it was sent, and those answers are dropped. Requests made after
+    /// it fail until [`Upload::reconnect`].
+    fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>>;
 }
 
 /// What a destination admits.
@@ -110,6 +115,8 @@ pub struct MemoryUpload {
     faults: VecDeque<Fault>,
     /// Whether the connection ended, until [`Upload::reconnect`].
     ended: bool,
+    /// Whether reconnecting never completes.
+    vanished: bool,
 }
 
 /// Something a [`MemoryUpload`] does instead of carrying out a request.
@@ -122,6 +129,8 @@ pub enum Fault {
     /// Carries the request out, then ends the connection before answering
     /// it, so that its outcome is unknown to the sender.
     Drop,
+    /// As [`Fault::Drop`], and reconnecting never completes.
+    Vanish,
 }
 
 impl MemoryUpload {
@@ -135,6 +144,7 @@ impl MemoryUpload {
             answers: VecDeque::new(),
             faults: VecDeque::new(),
             ended: false,
+            vanished: false,
         }
     }
 
@@ -173,9 +183,10 @@ impl MemoryUpload {
         self.next += 1;
         let answer = match self.faults.pop_front() {
             Some(Fault::Busy(retry_after)) => Some(Answer::Busy { retry_after }),
-            Some(Fault::Drop) => {
+            Some(fault @ (Fault::Drop | Fault::Vanish)) => {
                 carry_out(self)?;
                 self.ended = true;
+                self.vanished = matches!(fault, Fault::Vanish);
                 None
             }
             Some(Fault::Pass) | None => Some(carry_out(self)?),
@@ -230,8 +241,17 @@ impl Upload for MemoryUpload {
     }
 
     fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+        if self.vanished {
+            return Box::pin(std::future::pending());
+        }
         self.answers.clear();
         self.ended = false;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+        self.answers.clear();
+        self.ended = true;
         Box::pin(async { Ok(()) })
     }
 }

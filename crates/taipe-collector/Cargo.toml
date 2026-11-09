@@ -7,17 +7,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+argh.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
+futures-util.workspace = true
 getrandom.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 local-event.workspace = true
 mimalloc.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 taipe-client.workspace = true
 taipe-core.workspace = true
+taipe-log.workspace = true
+taipe-sys.workspace = true
 taipe-wire.workspace = true
 thiserror.workspace = true
 toml.workspace = true

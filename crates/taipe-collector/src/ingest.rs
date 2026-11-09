@@ -1,18 +1,20 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::{Either, select};
 use local_event::Event;
 use taipe_core::log::{self, Append, Appended, Head, Line};
 use tracing::{error, warn};
 
 use crate::{
     Answer, Changed, Discover, FileId, FileKind, Harness, LineLimit, LineReader, Stop, Ticket,
-    Upload, UploadError, read_whole,
+    Upload, UploadError, Waiting, read_whole,
 };
 
 /// Decides what the files discovery offers mean for their streams on the
@@ -145,33 +147,46 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Ingests what `discover` finds, for ever. Discovery runs on a task of
-    /// its own and leaves what it finds, the newest per stream, for
-    /// ingestion to take between answers: ingestion then waits only for an
-    /// answer, or with none in flight for discovery, and never drops an
-    /// answer half read to take a change.
+    /// Ingests what `discover` finds until `stop` resolves, then ends the
+    /// connection. Discovery runs on a task of its own and leaves what it
+    /// finds, the newest per stream, for ingestion to take between answers:
+    /// ingestion then waits only for an answer, or with none in flight for
+    /// discovery, and never drops an answer half read to take a change. So
+    /// too a stop waits for the answer awaited, if any, though not for a
+    /// reconnection.
     ///
     /// # Errors
     ///
-    /// Returns a final [`UploadError`], or one reconnecting met.
-    pub async fn run(&mut self, discover: Box<dyn Discover>) -> Result<(), UploadError> {
+    /// Returns a final [`UploadError`].
+    pub async fn run(
+        &mut self,
+        discover: Box<dyn Discover>,
+        stop: Waiting<'static, ()>,
+    ) -> Result<(), UploadError> {
         let found = Rc::new(Offers::default());
         let _discovery = compio::runtime::spawn(Rc::clone(&found).discover(discover));
+        let _stop = compio::runtime::spawn(Rc::clone(&found).stop_on(stop));
         loop {
+            if found.stopped.get() {
+                if let Err(error) = self.upload.finish().await {
+                    warn!(%error, "the connection did not end cleanly");
+                }
+                return Ok(());
+            }
             self.offer(found.take());
             if let Err(error) = self.pump() {
-                self.lost(error).await?;
+                self.lost_unless_stopped(error, &found).await?;
                 continue;
             }
             if !self.in_flight.is_empty() {
                 match self.upload.answer().await {
                     Ok((ticket, answer)) => self.answered(ticket, answer),
-                    Err(error) => self.lost(error).await?,
+                    Err(error) => self.lost_unless_stopped(error, &found).await?,
                 }
                 continue;
             }
             let listener = found.ready.listen();
-            if found.any() {
+            if found.any() || found.stopped.get() {
                 continue;
             }
             match self.next_wake() {
@@ -418,6 +433,18 @@ impl<'a> Ingestion<'a> {
         self.upload.reconnect().await
     }
 
+    /// As [`Self::lost`], but gives up reconnecting once `found` stops.
+    async fn lost_unless_stopped(
+        &mut self,
+        error: UploadError,
+        found: &Offers,
+    ) -> Result<(), UploadError> {
+        match select(pin!(self.lost(error)), pin!(found.stopped())).await {
+            Either::Left((reconnected, _)) => reconnected,
+            Either::Right(((), _)) => Ok(()),
+        }
+    }
+
     /// Returns when a stream held back for a while may have something to
     /// send.
     fn next_wake(&self) -> Option<Instant> {
@@ -464,6 +491,7 @@ impl Stream {
 #[derive(Default)]
 struct Offers {
     changed: RefCell<HashMap<PathBuf, Changed>>,
+    stopped: Cell<bool>,
     ready: Event,
 }
 
@@ -488,6 +516,22 @@ impl Offers {
                     compio::time::sleep(Self::RETRY).await;
                 }
             }
+        }
+    }
+
+    async fn stop_on(self: Rc<Self>, stop: Waiting<'static, ()>) {
+        stop.await;
+        self.stopped.set(true);
+        self.ready.notify(usize::MAX);
+    }
+
+    async fn stopped(&self) {
+        loop {
+            let listener = self.ready.listen();
+            if self.stopped.get() {
+                return;
+            }
+            listener.await;
         }
     }
 
@@ -810,13 +854,38 @@ mod tests {
         changes.push(vec![changed(dir.path(), "b.jsonl", FileKind::Lines)]);
         let mut upload = MemoryUpload::new(LIMITS);
         let mut ingestion = Ingestion::new(&mut upload).unwrap();
-        let ran =
-            compio::time::timeout(Duration::from_millis(300), ingestion.run(Box::new(changes)))
-                .await;
-        assert!(ran.is_err(), "runs until stopped: {ran:?}");
+        ingestion
+            .run(Box::new(changes), stop_after(Duration::from_millis(300)))
+            .await
+            .unwrap();
         let mut texts: Vec<String> = stored(&upload).into_iter().map(|(.., text)| text).collect();
         texts.sort();
         assert_eq!(texts, ["a\n", "b\n"]);
+        assert!(
+            upload.head(Path::new("claude/a.jsonl")).is_err(),
+            "a stop ends the connection"
+        );
+    }
+
+    #[compio::test]
+    async fn a_stop_does_not_wait_for_a_server_out_of_reach() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut changes = crate::Changes::default();
+        changes.push(vec![changed(dir.path(), "s.jsonl", FileKind::Lines)]);
+        let mut upload = MemoryUpload::new(LIMITS);
+        upload.fault(Fault::Vanish);
+        let mut ingestion = Ingestion::new(&mut upload).unwrap();
+        let ran = compio::time::timeout(
+            Duration::from_secs(2),
+            ingestion.run(Box::new(changes), stop_after(Duration::from_millis(100))),
+        )
+        .await;
+        assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+    }
+
+    fn stop_after(wait: Duration) -> Waiting<'static, ()> {
+        Box::pin(compio::time::sleep(wait))
     }
 
     #[compio::test]
@@ -840,7 +909,10 @@ mod tests {
         });
         let mut upload = MemoryUpload::new(LIMITS);
         let mut ingestion = Ingestion::new(&mut upload).unwrap();
-        let _ = compio::time::timeout(Duration::from_secs(1), ingestion.run(Box::new(roots))).await;
+        ingestion
+            .run(Box::new(roots), stop_after(Duration::from_secs(1)))
+            .await
+            .unwrap();
         let _ = writer.await;
         assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
     }

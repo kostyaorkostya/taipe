@@ -71,8 +71,10 @@ async fn collect(server: &Server, credential: Credential, tree: &Path, long: Dur
     )
     .unwrap();
     let mut ingestion = Ingestion::new(&mut upload).unwrap();
-    let ran = compio::time::timeout(long, ingestion.run(Box::new(roots))).await;
-    assert!(ran.is_err(), "the collector stopped: {ran:?}");
+    ingestion
+        .run(Box::new(roots), Box::pin(compio::time::sleep(long)))
+        .await
+        .unwrap();
 }
 
 #[compio::test]

@@ -1,0 +1,97 @@
+//! The collector's binary as systemd runs it: what it refuses, and how it
+//! stops.
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use taipe_collector::Exit;
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taipe-collector");
+const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+
+/// Writes a configuration for a collector of the root `projects` that sends
+/// to `server`, and its credential, into `dir`, and returns its path.
+fn configure(dir: &Path, server: &str) -> PathBuf {
+    fs::create_dir(dir.join("projects")).unwrap();
+    fs::write(
+        dir.join("collector.json"),
+        format!(r#"{{"private_key":"{KEY}","server_key":"{KEY}"}}"#),
+    )
+    .unwrap();
+    let config = dir.join("collector.toml");
+    fs::write(
+        &config,
+        format!(
+            "server = \"{server}\"\ncredential = \"collector.json\"\n\n[log]\nformat = \"json\"\n\n\
+             [[root]]\nname = \"claude\"\npath = \"{}\"\nharness = \"claude-code\"\n",
+            dir.join("projects").display()
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn start(config: &Path) -> Child {
+    Command::new(BIN)
+        .arg("--config")
+        .arg(config)
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .spawn()
+        .unwrap()
+}
+
+fn exited(mut child: Child, within: Duration) -> ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the collector did not exit within {within:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_exit(status: ExitStatus, exit: Exit) {
+    assert_eq!(status.code(), Some(exit.status().into()), "{status}");
+}
+
+#[test]
+fn a_configuration_refused_exits_with_its_own_status() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("[[root]]", "[[roots]]")).unwrap();
+    let status = exited(start(&config), Duration::from_secs(10));
+    assert_exit(status, Exit::Refused);
+}
+
+#[test]
+fn a_credential_missing_exits_as_a_configuration_refused() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    fs::remove_file(dir.path().join("collector.json")).unwrap();
+    let status = exited(start(&config), Duration::from_secs(10));
+    assert_exit(status, Exit::Refused);
+}
+
+#[test]
+fn a_signal_stops_a_collector_still_reaching_for_its_server() {
+    let dir = TempDir::new().unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = configure(dir.path(), &silent.local_addr().unwrap().to_string());
+    let child = start(&config);
+    thread::sleep(Duration::from_millis(500));
+    let pid = Pid::from_child(&child);
+    kill_process(pid, Signal::TERM).unwrap();
+    let status = exited(child, Duration::from_secs(5));
+    assert_exit(status, Exit::Stopped);
+}
