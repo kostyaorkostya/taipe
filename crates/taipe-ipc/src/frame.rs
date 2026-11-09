@@ -10,8 +10,10 @@ const HEADER: usize = 4;
 /// Splits a byte stream into frame payloads, refusing any frame longer than
 /// its limit as soon as the frame's header arrives.
 pub struct FrameReader {
+    /// Bytes read from `start` to `end`; past `end`, room to read into.
     buf: Vec<u8>,
     start: usize,
+    end: usize,
     taken: usize,
     max: usize,
 }
@@ -22,18 +24,46 @@ impl FrameReader {
         Self {
             buf: Vec::new(),
             start: 0,
+            end: 0,
             taken: 0,
             max,
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        self.spare(bytes.len())[..bytes.len()].copy_from_slice(bytes);
+        self.filled(bytes.len());
+    }
+
+    /// Returns room for at least `min` bytes past those buffered, to read
+    /// into before saying how many with [`Self::filled`].
+    pub fn spare(&mut self, min: usize) -> &mut [u8] {
         self.release();
-        if self.start > 0 && self.start >= self.buf.len() / 2 {
-            self.buf.drain(..self.start);
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        } else if self.start > 0 && self.start >= self.end / 2 {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
             self.start = 0;
         }
-        self.buf.extend_from_slice(bytes);
+        if self.buf.len() < self.end + min {
+            self.buf.resize(self.end + min, 0);
+        }
+        &mut self.buf[self.end..]
+    }
+
+    /// Counts `read` bytes read into the room [`Self::spare`] returned.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `read` is more than that room.
+    pub fn filled(&mut self, read: usize) {
+        assert!(
+            self.end + read <= self.buf.len(),
+            "read past the spare room"
+        );
+        self.end += read;
     }
 
     /// Returns the next whole frame's payload, if one has arrived.
@@ -44,7 +74,7 @@ impl FrameReader {
     /// than the limit.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>, Error> {
         self.release();
-        let Some(header) = self.buf[self.start..].first_chunk::<HEADER>() else {
+        let Some(header) = self.buf[self.start..self.end].first_chunk::<HEADER>() else {
             return Ok(None);
         };
         let len = usize::try_from(u32::from_le_bytes(*header)).unwrap_or(usize::MAX);
@@ -52,7 +82,7 @@ impl FrameReader {
             return Err(Error::TooLarge { len, max: self.max });
         }
         let from = self.start + HEADER;
-        if self.buf.len() - from < len {
+        if self.end - from < len {
             return Ok(None);
         }
         self.taken = HEADER + len;
@@ -66,7 +96,7 @@ impl FrameReader {
     /// Returns [`Error::Truncated`] if part of a frame is buffered.
     pub fn end(&mut self) -> Result<(), Error> {
         self.release();
-        if self.start == self.buf.len() {
+        if self.start == self.end {
             Ok(())
         } else {
             Err(Error::Truncated)

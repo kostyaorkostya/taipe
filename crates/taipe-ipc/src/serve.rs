@@ -96,10 +96,9 @@ pub fn serve_with<P: Protocol>(
     stream.write_all(&out)?;
 
     let mut frames = FrameReader::new(max_frame);
-    let mut chunk = vec![0; READ_CHUNK];
     let mut greeted = false;
     loop {
-        let read = match stream.read(&mut chunk) {
+        let read = match stream.read(frames.spare(READ_CHUNK)) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -115,7 +114,7 @@ pub fn serve_with<P: Protocol>(
                 Err(Error::Closed)
             };
         }
-        frames.push(&chunk[..read]);
+        frames.filled(read);
         while let Some(payload) = frames.next_frame()? {
             if !greeted {
                 hello.check(payload)?;
