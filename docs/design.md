@@ -943,8 +943,10 @@ prior art.
   connections.
 - `issue`: the server generates a key pair and the identity's id, records
   the public key with the identity's name, capabilities and topic, and
-  prints a credential holding the private key, the server's public key and
-  its address. The private key is not kept.
+  prints a credential holding the private key and the server's public key,
+  which the client pins. The private key is not kept. Where to connect is
+  the client's own configuration, not the credential's: the server knows
+  only the address it listens on, not the one each client dials.
 - `grant`: the key pair is generated on the client host, and only the public
   key reaches the server, which makes the id.
 - An identity's id is random rather than counted, because the control
@@ -1246,6 +1248,26 @@ ingest server's redaction rules did not recognise when it arrived.
   connection cap, and `IDLE` after a connection had nothing in flight for
   the idle timeout. Query connections are not fenced: several CLIs share
   an identity.
+
+### Admin messages
+
+- `taipe.admin.v1` carries the admin CLI's requests over the admin socket:
+  creating, renaming, deleting and listing topics; issuing, granting,
+  setting the capabilities of, revoking and listing identities; and
+  reading the audit log. Requests name topics and identities by name,
+  which the server resolves among the live ones; lists and the audit log
+  come a page of at most 200 at a time, in id or sequence order, which the
+  128-byte cap on names keeps within one message.
+- There is no hello: the server reads a request only once it has answered
+  the one before, so it has no cap to announce, and the client may send
+  at once.
+- A request the registry refuses is answered with the refusal, one per
+  `Refusal` of the registry, and changes nothing. One the server cannot
+  decode as sent, such as a key that is not 32 bytes, is answered as
+  invalid and never carried out.
+- `IssueIdentity` answers with the identity, its private key and the
+  server's public key: all a client needs to make itself known, besides
+  where to connect, which the client is configured with.
 
 ## Processes
 

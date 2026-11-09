@@ -1,6 +1,7 @@
 //! The wire protocol's layers, as state machines that never touch sockets,
 //! clocks or threads.
 
+pub mod admin;
 pub mod ingest;
 pub mod message;
 pub mod noise;

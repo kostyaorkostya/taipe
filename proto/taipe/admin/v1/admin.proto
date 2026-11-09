@@ -1,0 +1,300 @@
+syntax = "proto3";
+
+package taipe.admin.v1;
+
+// Carried over the admin Unix socket without Noise: whoever can open the
+// socket holds every capability, so its file permissions are the access
+// control. The server answers one request at a time, in order.
+message AdminClientMessage {
+  oneof body {
+    AdminRequest request = 1;
+    End end = 2;
+  }
+}
+
+message AdminServerMessage {
+  oneof body {
+    AdminResponse response = 1;
+    End end = 2;
+  }
+}
+
+message AdminRequest {
+  // Greater than the id of every earlier request on the connection.
+  uint64 id = 1;
+  oneof body {
+    CreateTopic create_topic = 2;
+    RenameTopic rename_topic = 3;
+    DeleteTopic delete_topic = 4;
+    ListTopics list_topics = 5;
+    IssueIdentity issue_identity = 6;
+    GrantIdentity grant_identity = 7;
+    SetCapabilities set_capabilities = 8;
+    RevokeIdentity revoke_identity = 9;
+    ListIdentities list_identities = 10;
+    ReadAudit read_audit = 11;
+  }
+}
+
+message AdminResponse {
+  uint64 id = 1;
+  oneof body {
+    // Answers `create_topic`, `rename_topic` and `delete_topic` with the
+    // topic as it is now.
+    Topic topic = 2;
+    TopicPage topics = 3;
+    IssuedIdentity issued = 4;
+    // Answers `grant_identity`, `set_capabilities` and `revoke_identity`
+    // with the identity as it is now.
+    Identity identity = 5;
+    IdentityPage identities = 6;
+    AuditPage audit = 7;
+    Failure failure = 8;
+  }
+}
+
+// Names are those of live topics and identities, at most 128 bytes and
+// unique among them.
+message CreateTopic {
+  string name = 1;
+}
+
+message RenameTopic {
+  string name = 1;
+  string new_name = 2;
+}
+
+// Marks the topic deleted: its log and index are removed, its identities
+// refused, and its row kept.
+message DeleteTopic {
+  string name = 1;
+}
+
+// Lists every topic, deleted ones included, in id order, a page at a time.
+message ListTopics {
+  // The id of the last topic of the previous page, 16 bytes; empty for the
+  // first page.
+  bytes after = 1;
+}
+
+message Topic {
+  // 16 bytes.
+  bytes id = 1;
+  string name = 2;
+  bool deleted = 3;
+}
+
+// Holds at most 200 topics.
+message TopicPage {
+  repeated Topic topics = 1;
+  // More topics follow the last one.
+  bool more = 2;
+}
+
+// Always listed explicitly; none implies another.
+message Capabilities {
+  bool read = 1;
+  bool search = 2;
+  bool write = 3;
+  bool admin = 4;
+}
+
+// Makes a key pair on the server and an identity holding its public key,
+// and returns the private key, which the server does not keep.
+message IssueIdentity {
+  string name = 1;
+  Capabilities capabilities = 2;
+  // The live topic it reads, searches or writes, by name; empty for an
+  // identity that does none of these.
+  string topic = 3;
+}
+
+// Makes an identity holding a public key made on the client host.
+message GrantIdentity {
+  string name = 1;
+  // 32 bytes, an X25519 public key not of small order.
+  bytes public_key = 2;
+  Capabilities capabilities = 3;
+  // As for `IssueIdentity.topic`.
+  string topic = 4;
+}
+
+message SetCapabilities {
+  string name = 1;
+  Capabilities capabilities = 2;
+}
+
+// Revokes an identity for good; its row is kept.
+message RevokeIdentity {
+  string name = 1;
+}
+
+// Lists every identity, revoked ones included, in id order, a page at a
+// time.
+message ListIdentities {
+  // The id of the last identity of the previous page, 16 bytes; empty for
+  // the first page.
+  bytes after = 1;
+}
+
+message Identity {
+  // 16 bytes.
+  bytes id = 1;
+  string name = 2;
+  // 32 bytes.
+  bytes public_key = 3;
+  Capabilities capabilities = 4;
+  // The id of its topic, 16 bytes; empty if it has none.
+  bytes topic = 5;
+  bool revoked = 6;
+}
+
+// Holds at most 200 identities.
+message IdentityPage {
+  repeated Identity identities = 1;
+  // More identities follow the last one.
+  bool more = 2;
+}
+
+message IssuedIdentity {
+  Identity identity = 1;
+  // The identity's X25519 private key, 32 bytes, held nowhere else.
+  bytes private_key = 2;
+  // The server's static public key, 32 bytes, which the client pins.
+  bytes server_key = 3;
+}
+
+// Reads the audit log, a page at a time.
+message ReadAudit {
+  // The `seq` of the last record of the previous page; 0 for the first.
+  uint64 after = 1;
+}
+
+// Holds at most 200 records, oldest first.
+message AuditPage {
+  repeated AuditRecord records = 1;
+  // More records follow the last one.
+  bool more = 2;
+}
+
+message AuditRecord {
+  // From 1, one per change applied.
+  uint64 seq = 1;
+  // Milliseconds since the Unix epoch.
+  int64 at_ms = 2;
+  // The Unix user that made the change, when the server knew it.
+  optional uint32 uid = 3;
+  Change change = 4;
+}
+
+// A change as applied, by ids rather than names.
+message Change {
+  oneof body {
+    TopicCreated topic_created = 1;
+    TopicRenamed topic_renamed = 2;
+    TopicDeleted topic_deleted = 3;
+    IdentityAdded identity_added = 4;
+    CapabilitiesSet capabilities_set = 5;
+    IdentityRevoked identity_revoked = 6;
+  }
+}
+
+message TopicCreated {
+  bytes id = 1;
+  string name = 2;
+}
+
+message TopicRenamed {
+  bytes id = 1;
+  string name = 2;
+}
+
+message TopicDeleted {
+  bytes id = 1;
+}
+
+message IdentityAdded {
+  bytes id = 1;
+  string name = 2;
+  bytes public_key = 3;
+  Capabilities capabilities = 4;
+  // Empty if it has none.
+  bytes topic = 5;
+}
+
+message CapabilitiesSet {
+  bytes id = 1;
+  Capabilities capabilities = 2;
+}
+
+message IdentityRevoked {
+  bytes id = 1;
+}
+
+// Answers one request that the server did not carry out. The connection
+// stays open. A value the client does not know is a failure of unknown
+// cause.
+message Failure {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // Storage failed or the server is restarting; the request may succeed
+    // if sent again.
+    REASON_UNAVAILABLE = 1;
+    // The server does not know the request's kind.
+    REASON_UNSUPPORTED = 2;
+    // The request is malformed as `detail` states, such as a key of the
+    // wrong length.
+    REASON_INVALID = 3;
+    // The registry refuses the change for `refusal`; nothing changed.
+    REASON_REFUSED = 4;
+  }
+  Reason reason = 1;
+  Refusal refusal = 2;
+  string detail = 3;
+}
+
+// Why the registry refuses a change. A value the client does not know is a
+// refusal of unknown cause.
+enum Refusal {
+  REFUSAL_UNSPECIFIED = 0;
+  REFUSAL_EMPTY_NAME = 1;
+  REFUSAL_NAME_TOO_LONG = 2;
+  REFUSAL_TOPIC_NAME_TAKEN = 3;
+  // No live topic has the name.
+  REFUSAL_UNKNOWN_TOPIC = 4;
+  REFUSAL_TOPIC_DELETED = 5;
+  REFUSAL_IDENTITY_NAME_TAKEN = 6;
+  // Another identity has, or had, the key.
+  REFUSAL_KEY_TAKEN = 7;
+  // The key has small order, so anyone could pass for its identity.
+  REFUSAL_SMALL_ORDER_KEY = 8;
+  // No live identity has the name.
+  REFUSAL_UNKNOWN_IDENTITY = 9;
+  REFUSAL_IDENTITY_REVOKED = 10;
+  REFUSAL_NO_CAPABILITIES = 11;
+  // Reading, searching or writing takes a topic.
+  REFUSAL_TOPIC_REQUIRED = 12;
+  // Only an identity that reads, searches or writes is issued a topic.
+  REFUSAL_TOPIC_NOT_ALLOWED = 13;
+  // The id the server drew is, or was, another topic's.
+  REFUSAL_TOPIC_EXISTS = 14;
+  // The id the server drew is, or was, another identity's.
+  REFUSAL_IDENTITY_EXISTS = 15;
+}
+
+// Last message from either side; a connection that stops without one was
+// cut short, as is one that ends with a reason the client does not know.
+message End {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // Sent by the client after its last request, and by the server after
+    // answering every request it read.
+    REASON_DONE = 1;
+    REASON_SHUTDOWN = 2;
+    // The client broke the protocol.
+    REASON_PROTOCOL = 3;
+    // The connection sent no request for the server's idle timeout.
+    REASON_IDLE = 4;
+  }
+  Reason reason = 1;
+}
