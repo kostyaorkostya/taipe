@@ -79,6 +79,10 @@ pub enum UploadError {
     Denied,
     #[error("the destination cannot store anything now")]
     Unavailable,
+    /// The destination serves as many connections as it can; reaching it
+    /// again may succeed after the wait.
+    #[error("the destination is busy for {0:?}")]
+    Busy(Duration),
     #[error("the connection ended: {0}")]
     Ended(String),
     #[error(transparent)]
@@ -274,6 +278,11 @@ mod tests {
             upload.answer().await.unwrap(),
             (again, Answer::Appended(Appended::Duplicate(head)))
         );
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_is_an_upload() {
+        crate::conformance::run(&mut MemoryUpload::new(LIMITS)).await;
     }
 
     #[compio::test]

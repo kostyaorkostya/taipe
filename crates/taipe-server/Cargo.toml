@@ -38,6 +38,7 @@ compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
 taipe.workspace = true
 taipe-client.workspace = true
+taipe-collector.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true
 
