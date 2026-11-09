@@ -7,7 +7,7 @@ use std::io;
 use std::path::PathBuf;
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    ABI, Access, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
 };
 use seccompiler::{
@@ -37,6 +37,9 @@ pub enum Syscalls {
     /// `io_uring_setup` fails with `ENOSYS`, so compio falls back to it: a
     /// filter cannot see the operations a ring carries.
     Poll,
+    /// Making TCP sockets over IPv4 or IPv6 and connecting them, to the
+    /// ports [`Sandbox::connect`] names.
+    Connect,
 }
 
 /// How much of its Landlock ruleset the kernel enforces.
@@ -80,6 +83,7 @@ pub enum SandboxError {
 pub struct Sandbox {
     trees: Vec<(PathBuf, Tree)>,
     sockets: Vec<PathBuf>,
+    ports: Vec<u16>,
     syscalls: Vec<Syscalls>,
 }
 
@@ -101,6 +105,13 @@ impl Sandbox {
     #[must_use]
     pub fn socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.sockets.push(path.into());
+        self
+    }
+
+    /// Grants connecting over TCP to `port`, on any host.
+    #[must_use]
+    pub fn connect(mut self, port: u16) -> Self {
+        self.ports.push(port);
         self
     }
 
@@ -150,6 +161,9 @@ impl Sandbox {
         for path in &self.sockets {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, AccessFs::ResolveUnix))?;
         }
+        for &port in &self.ports {
+            ruleset = ruleset.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+        }
         Ok(match ruleset.restrict_self()?.ruleset {
             RulesetStatus::FullyEnforced => Enforced::Fully,
             RulesetStatus::PartiallyEnforced => Enforced::Partially,
@@ -170,6 +184,9 @@ impl Sandbox {
         for syscalls in &self.syscalls {
             allowed.all(&syscalls.allowed());
             unsupported.extend(syscalls.unsupported());
+        }
+        if self.syscalls.contains(&Syscalls::Connect) {
+            allowed.tcp_sockets();
         }
         if !self.syscalls.contains(&Syscalls::Files) {
             unsupported.extend(Syscalls::ACCESS);
@@ -238,6 +255,7 @@ impl Syscalls {
                 libc::SYS_getpeername,
                 libc::SYS_shutdown,
             ],
+            Self::Connect => vec![libc::SYS_connect],
             Self::Poll => vec![
                 libc::SYS_epoll_create1,
                 libc::SYS_epoll_ctl,
@@ -261,7 +279,7 @@ impl Syscalls {
                 libc::SYS_rename,
                 libc::SYS_renameat,
             ][..],
-            Self::Accept => &[],
+            Self::Accept | Self::Connect => &[],
             Self::Poll => &[libc::SYS_epoll_wait],
         });
         allowed
@@ -271,7 +289,7 @@ impl Syscalls {
     fn unsupported(self) -> &'static [i64] {
         match self {
             Self::Poll => &[libc::SYS_io_uring_setup],
-            Self::Files | Self::Accept => &[],
+            Self::Files | Self::Accept | Self::Connect => &[],
         }
     }
 }
@@ -292,6 +310,10 @@ impl Allowed {
         | libc::CLONE_NEWPID
         | libc::CLONE_NEWNET;
 
+    /// The bits of `socket`'s type that name it, below its flags (`SOCK_TYPE_MASK` in
+    /// the kernel's `include/linux/net.h`).
+    const SOCK_TYPE_MASK: u64 = 0xf;
+
     fn any(&mut self, number: i64) {
         self.0.insert(number, vec![]);
     }
@@ -309,6 +331,30 @@ impl Allowed {
             .map(|&value| Self::rule(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value.into()))
             .collect();
         self.0.insert(number, rules);
+    }
+
+    /// Allows `socket` for a TCP socket over IPv4 or IPv6, whatever its
+    /// flags.
+    fn tcp_sockets(&mut self) {
+        let condition = |arg, op, value| {
+            SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value)
+                .expect("a condition on an argument below six")
+        };
+        let stream = || {
+            condition(
+                1,
+                SeccompCmpOp::MaskedEq(Self::SOCK_TYPE_MASK),
+                libc::SOCK_STREAM.cast_unsigned().into(),
+            )
+        };
+        let rules = [libc::AF_INET, libc::AF_INET6]
+            .into_iter()
+            .map(|domain| {
+                let domain = condition(0, SeccompCmpOp::Eq, domain.cast_unsigned().into());
+                SeccompRule::new(vec![domain, stream()]).expect("a rule of two conditions")
+            })
+            .collect();
+        self.0.insert(libc::SYS_socket, rules);
     }
 
     fn rule(arg: u8, len: SeccompCmpArgLen, op: SeccompCmpOp, value: u64) -> SeccompRule {

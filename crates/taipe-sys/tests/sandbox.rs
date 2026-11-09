@@ -6,6 +6,7 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
@@ -38,6 +39,21 @@ const CASES: &[(&str, Case, Outcome)] = &[
     ),
     ("a_second_thread_is_refused", second_thread, Outcome::Exits),
     ("sqlite_runs_in_a_tree_it_writes", sqlite, Outcome::Exits),
+    (
+        "tcp_connects_only_to_the_named_port",
+        connect_to_named_port,
+        Outcome::Exits,
+    ),
+    (
+        "a_socket_other_than_tcp_kills",
+        udp_under_connect,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_socket_without_connect_kills",
+        tcp_without_connect,
+        Outcome::KilledBySigsys,
+    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,4 +208,51 @@ fn second_thread(_: &Path) {
     ));
     drop(stop);
     let _ = thread.join();
+}
+
+/// `LANDLOCK_CREATE_RULESET_VERSION` in the kernel's
+/// `include/uapi/linux/landlock.h`.
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+
+/// Returns the Landlock ABI the kernel supports, 0 without Landlock.
+fn landlock_abi() -> i64 {
+    // SAFETY: with LANDLOCK_CREATE_RULESET_VERSION the kernel reads neither
+    // pointer argument and returns the ABI version.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<u8>(),
+            0,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    abi.max(0)
+}
+
+fn connect_to_named_port(_: &Path) {
+    let named = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (named, other) = (named.local_addr().unwrap(), other.local_addr().unwrap());
+    let ports_enforced = landlock_abi() >= 4;
+    Sandbox::new()
+        .connect(named.port())
+        .allow(Syscalls::Connect)
+        .apply()
+        .unwrap();
+    TcpStream::connect(named).unwrap();
+    if ports_enforced {
+        assert_denied(TcpStream::connect(other));
+    }
+}
+
+fn udp_under_connect(_: &Path) {
+    Sandbox::new().allow(Syscalls::Connect).apply().unwrap();
+    let _ = UdpSocket::bind("127.0.0.1:0");
+}
+
+fn tcp_without_connect(_: &Path) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    Sandbox::new().connect(address.port()).apply().unwrap();
+    let _ = TcpStream::connect(address);
 }
