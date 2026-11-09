@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use taipe_core::log::TopicId;
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason,
+    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
 };
 
 /// How long the CLI waits for the admin server's answer.
@@ -183,8 +183,10 @@ enum CliError {
     Io(#[from] io::Error),
     #[error("the admin server broke the protocol: {0}")]
     Protocol(#[from] taipe_wire::admin::Error),
-    #[error("the request does not fit one message")]
-    TooLarge,
+    #[error("cannot send the request: {0}")]
+    Send(#[from] SendError),
+    #[error("the admin server answered with another kind of answer")]
+    OtherKind,
     #[error("the admin server ended the connection: {0}")]
     Ended(Reason),
     #[error(transparent)]
@@ -220,14 +222,14 @@ impl AdminArgs {
                         return Ok(());
                     }
                 };
-                topic_json(&admin.topic(request)?)
+                topic_json(&admin.ask(request)?)
             }
             AdminCommand::Identity(identity) => {
                 let topics = admin.all_topics()?;
                 let names = topic_names(&topics);
                 let request = match identity.command {
                     IdentityCommand::Issue(issue) => {
-                        let issued = admin.issued(AdminRequest::IssueIdentity {
+                        let issued = admin.ask(AdminRequest::IssueIdentity {
                             name: issue.name,
                             capabilities: issue.caps,
                             topic: issue.topic,
@@ -249,7 +251,10 @@ impl AdminArgs {
                         AdminRequest::RevokeIdentity { name: revoke.name }
                     }
                     IdentityCommand::List(IdentityList {}) => {
-                        let identities = admin.all_identities()?;
+                        let identities =
+                            admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
+                                after: last.map(|identity| identity.id),
+                            })?;
                         let listed = identities
                             .iter()
                             .map(|identity| identity_json(identity, &names))
@@ -258,10 +263,12 @@ impl AdminArgs {
                         return Ok(());
                     }
                 };
-                identity_json(&admin.identity(request)?, &names)
+                identity_json(&admin.ask(request)?, &names)
             }
             AdminCommand::Audit(audit) => {
-                let records = admin.audit(audit.after)?;
+                let records = admin.all(|last: Option<&Audited>| AdminRequest::ReadAudit {
+                    after: last.map_or(audit.after, |record| record.seq),
+                })?;
                 Value::Array(records.iter().map(audited_json).collect())
             }
         };
@@ -292,8 +299,12 @@ impl Connection {
         })
     }
 
-    fn call(&mut self, request: AdminRequest) -> Result<AdminAnswer, CliError> {
-        let id = self.client.send(request).map_err(|_| CliError::TooLarge)?;
+    /// Sends `request` and returns its answer, of the kind it asks for.
+    fn ask<T>(&mut self, request: AdminRequest) -> Result<T, CliError>
+    where
+        T: TryFrom<AdminAnswer, Error = AdminAnswer>,
+    {
+        let id = self.client.send(request)?;
         self.flush()?;
         loop {
             match self.next()? {
@@ -301,10 +312,26 @@ impl Connection {
                     id: answered,
                     answer,
                 } if answered == id => {
-                    return Ok(answer?);
+                    return T::try_from(answer?).map_err(|_| CliError::OtherKind);
                 }
                 Event::Answer { .. } => {}
                 Event::End(reason) => return Err(CliError::Ended(reason)),
+            }
+        }
+    }
+
+    /// Returns every item of a list, asking for each page with the request
+    /// `page` makes from the last item before it.
+    fn all<T>(&mut self, page: impl Fn(Option<&T>) -> AdminRequest) -> Result<Vec<T>, CliError>
+    where
+        Listed<T>: TryFrom<AdminAnswer, Error = AdminAnswer>,
+    {
+        let mut all = Vec::new();
+        loop {
+            let Listed { items, more } = self.ask(page(all.last()))?;
+            all.extend(items);
+            if !more {
+                return Ok(all);
             }
         }
     }
@@ -352,73 +379,10 @@ impl Connection {
         Ok(())
     }
 
-    fn topic(&mut self, request: AdminRequest) -> Result<Topic, CliError> {
-        match self.call(request)? {
-            AdminAnswer::Topic(topic) => Ok(topic),
-            _ => unreachable!("the client checks an answer's kind"),
-        }
-    }
-
-    fn identity(&mut self, request: AdminRequest) -> Result<Identity, CliError> {
-        match self.call(request)? {
-            AdminAnswer::Identity(identity) => Ok(identity),
-            _ => unreachable!("the client checks an answer's kind"),
-        }
-    }
-
-    fn issued(&mut self, request: AdminRequest) -> Result<Issued, CliError> {
-        match self.call(request)? {
-            AdminAnswer::Issued(issued) => Ok(issued),
-            _ => unreachable!("the client checks an answer's kind"),
-        }
-    }
-
     fn all_topics(&mut self) -> Result<Vec<Topic>, CliError> {
-        let mut topics: Vec<Topic> = Vec::new();
-        loop {
-            let after = topics.last().map(|topic| topic.id);
-            let AdminAnswer::Topics(Listed { items, more }) =
-                self.call(AdminRequest::ListTopics { after })?
-            else {
-                unreachable!("the client checks an answer's kind");
-            };
-            topics.extend(items);
-            if !more {
-                return Ok(topics);
-            }
-        }
-    }
-
-    fn all_identities(&mut self) -> Result<Vec<Identity>, CliError> {
-        let mut identities: Vec<Identity> = Vec::new();
-        loop {
-            let after = identities.last().map(|identity| identity.id);
-            let AdminAnswer::Identities(Listed { items, more }) =
-                self.call(AdminRequest::ListIdentities { after })?
-            else {
-                unreachable!("the client checks an answer's kind");
-            };
-            identities.extend(items);
-            if !more {
-                return Ok(identities);
-            }
-        }
-    }
-
-    fn audit(&mut self, mut after: u64) -> Result<Vec<Audited>, CliError> {
-        let mut records = Vec::new();
-        loop {
-            let AdminAnswer::Audit(Listed { items, more }) =
-                self.call(AdminRequest::ReadAudit { after })?
-            else {
-                unreachable!("the client checks an answer's kind");
-            };
-            after = items.last().map_or(after, |record| record.seq);
-            records.extend(items);
-            if !more {
-                return Ok(records);
-            }
-        }
+        self.all(|last: Option<&Topic>| AdminRequest::ListTopics {
+            after: last.map(|topic| topic.id),
+        })
     }
 }
 

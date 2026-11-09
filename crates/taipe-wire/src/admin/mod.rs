@@ -74,6 +74,32 @@ pub enum AdminAnswer {
     Audit(Listed<Audited>),
 }
 
+/// Takes the value each kind of answer holds, giving back an answer of
+/// another kind.
+macro_rules! answer_holds {
+    ($($kind:ident($held:ty)),* $(,)?) => {$(
+        impl TryFrom<AdminAnswer> for $held {
+            type Error = AdminAnswer;
+
+            fn try_from(answer: AdminAnswer) -> Result<Self, AdminAnswer> {
+                match answer {
+                    AdminAnswer::$kind(held) => Ok(held),
+                    other => Err(other),
+                }
+            }
+        }
+    )*};
+}
+
+answer_holds!(
+    Topic(Topic),
+    Topics(Listed<Topic>),
+    Issued(Issued),
+    Identity(Identity),
+    Identities(Listed<Identity>),
+    Audit(Listed<Audited>),
+);
+
 /// One page of a list, and whether more follows its last item.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Listed<T> {
