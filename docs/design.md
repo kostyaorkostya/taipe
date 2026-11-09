@@ -461,7 +461,8 @@ impl Indexer {
   entry would stop indexing for good (the poison pill of message queues).
 - The indexer beats a heartbeat it is given: with the LSN it is about to
   parse before each entry, and with `None` once a batch's entries are
-  parsed, before it applies them, and while it waits for the log to grow.
+  parsed, before it applies them, before it recovers a topic's index, and
+  while it waits for the log to grow.
   A failure while a batch is written, slow storage or an out-of-memory
   kill, is then no entry's, and costs no entry a skip. It never knows who
   listens; tests record the
@@ -474,11 +475,17 @@ impl Indexer {
   system call per entry. The starter keeps the page, so it outlives the
   indexer.
 - A child that exits abnormally, or whose heartbeat stops for longer than a
-  timeout (`starter.heartbeat_timeout`, 30 s by default, long against the
-  milliseconds a line takes, and refused unless it is at least twice
-  `indexer.poll`, as an idle indexer beats once a poll), has failed; the watchdog kills one that
-  stopped beating. If its last beat named an LSN, the failure is that
-  entry's; otherwise the watchdog only restarts it. A heartbeat rather than
+  timeout, has failed; the watchdog kills one that stopped beating. The
+  timeout depends on the last beat: one that named an entry gets
+  `starter.parse_timeout` (30 s by default, long against the milliseconds a
+  line takes), one that named none `starter.heartbeat_timeout` (10 min by
+  default, refused unless at least twice `indexer.poll`, as an idle indexer
+  beats once a poll, and at least the parse timeout). Recovering an index
+  or applying a batch beats nothing for as long as it takes, which on a
+  slow card can be far longer than any entry; under the parse timeout
+  alone, an indexer that needed longer would be killed and restarted
+  without end. If its last beat named an LSN, the failure is that entry's;
+  otherwise the watchdog only restarts it. A heartbeat rather than
   progress alone tells an idle indexer, waiting for new sessions, from a
   hung one.
 - The page is a table of atomic slots: a count of beats, which the starter

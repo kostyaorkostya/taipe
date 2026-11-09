@@ -338,8 +338,11 @@ impl Starter {
         if !watched {
             return None;
         }
-        let timeout = self.shared.config.starter.heartbeat_timeout;
-        Some(self.watchdog.deadline(now, timeout))
+        let starter = self.shared.config.starter;
+        Some(
+            self.watchdog
+                .deadline(now, starter.parse_timeout, starter.heartbeat_timeout),
+        )
     }
 
     fn indexer(&mut self) -> &mut Group {

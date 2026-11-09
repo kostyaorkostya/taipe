@@ -41,9 +41,17 @@ pub struct ServerConfig {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StarterSection {
-    /// How long the indexer may go without a heartbeat before the starter
-    /// takes it as hung, kills it and blames the entry it was parsing, such
-    /// as `30s`.
+    /// How long the indexer may parse one entry before the starter takes it
+    /// as hung, kills it and blames the entry, such as `30s`.
+    #[serde(
+        default = "StarterSection::default_parse_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub parse_timeout: Duration,
+    /// How long the indexer may go without a heartbeat while it parses no
+    /// entry, as it waits for the logs to grow, recovers an index or applies
+    /// a batch, before the starter takes it as hung and kills it, such as
+    /// `10m`.
     #[serde(
         default = "StarterSection::default_heartbeat_timeout",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
@@ -52,14 +60,19 @@ pub struct StarterSection {
 }
 
 impl StarterSection {
-    fn default_heartbeat_timeout() -> Duration {
+    fn default_parse_timeout() -> Duration {
         Duration::from_secs(30)
+    }
+
+    fn default_heartbeat_timeout() -> Duration {
+        Duration::from_mins(10)
     }
 }
 
 impl Default for StarterSection {
     fn default() -> Self {
         Self {
+            parse_timeout: Self::default_parse_timeout(),
             heartbeat_timeout: Self::default_heartbeat_timeout(),
         }
     }
@@ -140,6 +153,8 @@ pub enum ConfigError {
          once a poll"
     )]
     HeartbeatShorterThanPoll,
+    #[error("starter.parse_timeout must be longer than zero and at most starter.heartbeat_timeout")]
+    ParseTimeout,
 }
 
 impl ServerConfig {
@@ -158,10 +173,14 @@ impl ServerConfig {
         if self.ingest.worker.sync.is_zero() {
             return Err(ConfigError::ZeroSync);
         }
-        if self.starter.heartbeat_timeout.is_zero()
-            || self.starter.heartbeat_timeout < self.indexer.poll.saturating_mul(2)
+        let starter = self.starter;
+        if starter.heartbeat_timeout.is_zero()
+            || starter.heartbeat_timeout < self.indexer.poll.saturating_mul(2)
         {
             return Err(ConfigError::HeartbeatShorterThanPoll);
+        }
+        if starter.parse_timeout.is_zero() || starter.parse_timeout > starter.heartbeat_timeout {
+            return Err(ConfigError::ParseTimeout);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         Ok(())

@@ -144,6 +144,15 @@ fn an_entry_the_watchdog_skips_is_not_parsed() {
 }
 
 #[test]
+fn a_topic_is_recovered_under_a_beat_that_names_no_entry() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1"]));
+    let watchdog = Recorder::default();
+    assert!(settle(&mut scheduler(16), &mut topics, &watchdog).is_empty());
+    assert_eq!(watchdog.beats.into_inner()[..2], [None, Some((A, Lsn(1)))]);
+}
+
+#[test]
 fn a_restarted_indexer_rewinds_an_index_ahead_of_a_rolled_back_log() {
     let mut topics = MemoryIndexes::default();
     topics.insert(A, log_of(A, &["a1", "a2", "a3"]));

@@ -222,13 +222,20 @@ impl Supervisor {
         self.seen = (self.page.beats(), now);
     }
 
-    /// Returns when the indexer counts as hung unless it beats again, given
-    /// `timeout`, noting the beats it made by `now`.
-    pub fn deadline(&mut self, now: Instant, timeout: Duration) -> Instant {
+    /// Returns when the indexer counts as hung unless it beats again, noting
+    /// the beats it made by `now`: `parsing` after its last beat if that
+    /// named an entry, else `otherwise`, as recovering an index or applying
+    /// a batch can take far longer than any one entry.
+    pub fn deadline(&mut self, now: Instant, parsing: Duration, otherwise: Duration) -> Instant {
         let beats = self.page.beats();
         if beats != self.seen.0 {
             self.seen = (beats, now);
         }
+        let timeout = if self.page.parsing().is_some() {
+            parsing
+        } else {
+            otherwise
+        };
         self.seen.1 + timeout
     }
 
@@ -290,22 +297,31 @@ mod tests {
     }
 
     #[test]
-    fn an_indexer_is_hung_once_silent_for_the_timeout() {
+    fn an_indexer_is_hung_once_silent_for_the_timeout_of_what_it_does() {
         let mut supervisor = Supervisor::new().unwrap();
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        let (parsing, otherwise) = (Duration::from_secs(30), Duration::from_secs(600));
         let start = Instant::now();
-        let timeout = Duration::from_secs(30);
         supervisor.started(start);
         assert_eq!(
-            supervisor.deadline(start + timeout / 2, timeout),
-            start + timeout
+            supervisor.deadline(start + parsing, parsing, otherwise),
+            start + otherwise
+        );
+        indexer.beat(Some((A, Lsn(1))));
+        let later = start + parsing;
+        assert_eq!(
+            supervisor.deadline(later, parsing, otherwise),
+            later + parsing
+        );
+        assert_eq!(
+            supervisor.deadline(later + parsing, parsing, otherwise),
+            later + parsing
         );
         indexer.beat(None);
-        let later = start + timeout / 2;
-        assert_eq!(supervisor.deadline(later, timeout), later + timeout);
+        let applying = later + parsing / 2;
         assert_eq!(
-            supervisor.deadline(later + timeout, timeout),
-            later + timeout
+            supervisor.deadline(applying, parsing, otherwise),
+            applying + otherwise
         );
     }
 

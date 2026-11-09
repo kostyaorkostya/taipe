@@ -222,6 +222,7 @@ fn turn(
     }
     let Indexing { log, index } = topics.open(topic)?;
     if !state.recovered {
+        watchdog.beat(None);
         indexer.recover(log, index)?;
         state.recovered = true;
     }
