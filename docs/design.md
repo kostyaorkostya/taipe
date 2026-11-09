@@ -2038,7 +2038,9 @@ which Supervision handles.
   server's name, it narrows itself as the server's processes do, while it
   has one thread: Landlock to no file and to TCP connections to the
   server's port, and seccomp to what every process needs and to making TCP
-  sockets and connecting them.
+  sockets and connecting them. Landlock checks connecting for TCP sockets
+  alone, so the filter refuses a stream socket of any other protocol, such
+  as MPTCP or SCTP, which could reach any port.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
   and 2 for a command line it refuses before connecting.
 - Terms never reach FTS5 as syntax. Agents search for things like

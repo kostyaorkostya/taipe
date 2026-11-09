@@ -37,9 +37,6 @@ pub enum Syscalls {
     /// `io_uring_setup` fails with `ENOSYS`, so compio falls back to it: a
     /// filter cannot see the operations a ring carries.
     Poll,
-    /// Making TCP sockets over IPv4 or IPv6 and connecting them, to the
-    /// ports [`Sandbox::connect`] names.
-    Connect,
 }
 
 /// How much of its Landlock ruleset the kernel enforces.
@@ -108,7 +105,8 @@ impl Sandbox {
         self
     }
 
-    /// Grants connecting over TCP to `port`, on any host.
+    /// Grants making TCP sockets over IPv4 or IPv6 and connecting them to
+    /// `port`, on any host.
     #[must_use]
     pub fn connect(mut self, port: u16) -> Self {
         self.ports.push(port);
@@ -185,8 +183,8 @@ impl Sandbox {
             allowed.all(&syscalls.allowed());
             unsupported.extend(syscalls.unsupported());
         }
-        if self.syscalls.contains(&Syscalls::Connect) {
-            allowed.tcp_sockets();
+        if !self.ports.is_empty() {
+            allowed.tcp_clients();
         }
         if !self.syscalls.contains(&Syscalls::Files) {
             unsupported.extend(Syscalls::ACCESS);
@@ -255,7 +253,6 @@ impl Syscalls {
                 libc::SYS_getpeername,
                 libc::SYS_shutdown,
             ],
-            Self::Connect => vec![libc::SYS_connect],
             Self::Poll => vec![
                 libc::SYS_epoll_create1,
                 libc::SYS_epoll_ctl,
@@ -279,7 +276,7 @@ impl Syscalls {
                 libc::SYS_rename,
                 libc::SYS_renameat,
             ][..],
-            Self::Accept | Self::Connect => &[],
+            Self::Accept => &[],
             Self::Poll => &[libc::SYS_epoll_wait],
         });
         allowed
@@ -289,7 +286,7 @@ impl Syscalls {
     fn unsupported(self) -> &'static [i64] {
         match self {
             Self::Poll => &[libc::SYS_io_uring_setup],
-            Self::Files | Self::Accept | Self::Connect => &[],
+            Self::Files | Self::Accept => &[],
         }
     }
 }
@@ -333,39 +330,59 @@ impl Allowed {
     fn when(&mut self, number: i64, arg: u8, values: &[u32]) {
         let rules = values
             .iter()
-            .map(|&value| Self::rule(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value.into()))
+            .map(|&value| {
+                Self::rule(&[(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value.into())])
+            })
             .collect();
         self.0.insert(number, rules);
     }
 
-    /// Allows `socket` for a TCP socket over IPv4 or IPv6, whatever its
-    /// flags.
-    fn tcp_sockets(&mut self) {
-        let condition = |arg, op, value| {
-            SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value)
-                .expect("a condition on an argument below six")
-        };
-        let stream = || {
-            condition(
-                1,
-                SeccompCmpOp::MaskedEq(Self::SOCK_TYPE_MASK),
-                libc::SOCK_STREAM.cast_unsigned().into(),
-            )
-        };
-        let rules = [libc::AF_INET, libc::AF_INET6]
-            .into_iter()
-            .map(|domain| {
-                let domain = condition(0, SeccompCmpOp::Eq, domain.cast_unsigned().into());
-                SeccompRule::new(vec![domain, stream()]).expect("a rule of two conditions")
-            })
-            .collect();
+    /// Allows making TCP sockets over IPv4 or IPv6, whatever their flags,
+    /// and connecting sockets. The protocol must be TCP, named or the
+    /// default: Landlock checks connecting only for TCP sockets, so a stream
+    /// socket of another protocol, such as MPTCP or SCTP, could connect to
+    /// any port.
+    fn tcp_clients(&mut self) {
+        let stream = (
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(Self::SOCK_TYPE_MASK),
+            libc::SOCK_STREAM.cast_unsigned().into(),
+        );
+        let mut rules = Vec::new();
+        for domain in [libc::AF_INET, libc::AF_INET6] {
+            for protocol in [0, libc::IPPROTO_TCP] {
+                rules.push(Self::rule(&[
+                    (
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Eq,
+                        domain.cast_unsigned().into(),
+                    ),
+                    stream.clone(),
+                    (
+                        2,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Eq,
+                        protocol.cast_unsigned().into(),
+                    ),
+                ]));
+            }
+        }
         self.0.insert(libc::SYS_socket, rules);
+        self.any(libc::SYS_connect);
     }
 
-    fn rule(arg: u8, len: SeccompCmpArgLen, op: SeccompCmpOp, value: u64) -> SeccompRule {
-        SeccompCondition::new(arg, len, op, value)
-            .and_then(|condition| SeccompRule::new(vec![condition]))
-            .expect("a rule of one condition on an argument below six")
+    /// Returns a rule that holds when every condition on an argument does.
+    fn rule(conditions: &[(u8, SeccompCmpArgLen, SeccompCmpOp, u64)]) -> SeccompRule {
+        let conditions = conditions
+            .iter()
+            .map(|(arg, len, op, value)| {
+                SeccompCondition::new(*arg, len.clone(), op.clone(), *value)
+            })
+            .collect::<Result<_, _>>()
+            .and_then(SeccompRule::new);
+        conditions.expect("conditions on arguments below six")
     }
 
     /// Allows what every process needs: memory, threads, signals, clocks,
@@ -426,12 +443,12 @@ impl Allowed {
         let flags = |flags: libc::c_int| u64::from(flags.cast_unsigned());
         self.0.insert(
             libc::SYS_clone,
-            vec![Self::rule(
+            vec![Self::rule(&[(
                 0,
                 SeccompCmpArgLen::Qword,
                 SeccompCmpOp::MaskedEq(flags(libc::CLONE_THREAD | Self::NAMESPACES)),
                 flags(libc::CLONE_THREAD),
-            )],
+            )])],
         );
         self.when(
             libc::SYS_ioctl,

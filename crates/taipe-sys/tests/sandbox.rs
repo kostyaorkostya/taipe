@@ -45,13 +45,18 @@ const CASES: &[(&str, Case, Outcome)] = &[
         Outcome::Exits,
     ),
     (
-        "a_socket_other_than_tcp_kills",
-        udp_under_connect,
+        "a_datagram_socket_kills",
+        udp_with_a_port,
         Outcome::KilledBySigsys,
     ),
     (
-        "a_socket_without_connect_kills",
-        tcp_without_connect,
+        "a_stream_socket_of_another_protocol_kills",
+        mptcp_with_a_port,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_socket_without_a_port_kills",
+        tcp_without_a_port,
         Outcome::KilledBySigsys,
     ),
     (
@@ -239,26 +244,41 @@ fn connect_to_named_port(_: &Path) {
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     let (named, other) = (named.local_addr().unwrap(), other.local_addr().unwrap());
     let ports_enforced = landlock_abi() >= 4;
-    Sandbox::new()
-        .connect(named.port())
-        .allow(Syscalls::Connect)
-        .apply()
-        .unwrap();
+    Sandbox::new().connect(named.port()).apply().unwrap();
     TcpStream::connect(named).unwrap();
+    assert!(socket(libc::IPPROTO_TCP) >= 0);
     if ports_enforced {
         assert_denied(TcpStream::connect(other));
+    } else {
+        eprintln!("Landlock ABI below 4 enforces no ports; only connecting was checked");
     }
 }
 
-fn udp_under_connect(_: &Path) {
-    Sandbox::new().allow(Syscalls::Connect).apply().unwrap();
+/// `IPPROTO_MPTCP` in the kernel's `include/uapi/linux/in.h`, which `libc`
+/// does not define for Linux.
+const IPPROTO_MPTCP: libc::c_int = 262;
+
+/// Makes an IPv4 stream socket of `protocol`, returning its descriptor or
+/// -1, and leaves it open.
+fn socket(protocol: libc::c_int) -> libc::c_int {
+    // SAFETY: `socket` takes no pointers.
+    unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, protocol) }
+}
+
+fn udp_with_a_port(_: &Path) {
+    Sandbox::new().connect(1).apply().unwrap();
     let _ = UdpSocket::bind("127.0.0.1:0");
 }
 
-fn tcp_without_connect(_: &Path) {
+fn mptcp_with_a_port(_: &Path) {
+    Sandbox::new().connect(1).apply().unwrap();
+    socket(IPPROTO_MPTCP);
+}
+
+fn tcp_without_a_port(_: &Path) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    Sandbox::new().connect(address.port()).apply().unwrap();
+    Sandbox::new().apply().unwrap();
     let _ = TcpStream::connect(address);
 }
 

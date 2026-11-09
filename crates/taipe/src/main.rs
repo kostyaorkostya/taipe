@@ -8,7 +8,7 @@ use taipe::args::{self, Args};
 use taipe::config::{self, Config};
 use taipe::{TcpDial, execute};
 use taipe_client::Credential;
-use taipe_sys::{Sandbox, Syscalls};
+use taipe_sys::Sandbox;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -78,7 +78,6 @@ fn prepare(args: &Args) -> Result<TcpDial, String> {
     };
     Sandbox::new()
         .connect(port)
-        .allow(Syscalls::Connect)
         .apply()
         .map_err(|error| format!("cannot sandbox the CLI: {error}"))?;
     Ok(TcpDial {
