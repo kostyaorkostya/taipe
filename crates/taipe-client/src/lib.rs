@@ -1,8 +1,8 @@
-//! What the query CLI and the collector share as clients of the server: the
-//! credential that makes them known to it, and a connection over Noise.
+//! A client's end of the server: the credential that makes it known, and a
+//! connection over Noise with blocking I/O.
 
 mod connection;
 mod credential;
 
-pub use connection::{ConnectError, Connection, Error, Protocol};
+pub use connection::{ConnectError, Connection, Error, Protocol, Stream};
 pub use credential::{Credential, CredentialError};
