@@ -21,6 +21,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_si
 use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
+use taipe_log::report_failure;
 use taipe_sqlite::Trees;
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
@@ -29,7 +30,6 @@ use zeroize::Zeroizing;
 
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
-use crate::log::report_failure;
 use crate::watchdog::Supervisor;
 use crate::{ConfigError, Process, Role, ServerConfig};
 
@@ -91,7 +91,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
-            report_failure(Role::Starter, "cannot take signals", &error);
+            report_failure(Role::Starter.name(), "cannot take signals", &error);
             return ExitCode::FAILURE;
         }
     };
@@ -101,7 +101,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     {
         Ok(starter) => starter.run(),
         Err(error) => {
-            report_failure(Role::Starter, "the server did not start", &error);
+            report_failure(Role::Starter.name(), "the server did not start", &error);
             ExitCode::FAILURE
         }
     }
@@ -187,7 +187,7 @@ impl Starter {
             path: path.to_owned(),
             error: Box::new(error),
         })?;
-        config.log.init(Role::Starter)?;
+        config.log.init(Role::Starter.name())?;
         config.validate()?;
         Trees::of(&config.data).create()?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);

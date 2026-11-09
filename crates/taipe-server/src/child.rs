@@ -16,12 +16,12 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
+use taipe_log::report_failure;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::noise::ServerKey;
 use zeroize::Zeroizing;
 
 use crate::control::Control;
-use crate::log::report_failure;
 use crate::watchdog::{Page, Watched};
 use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
 
@@ -84,14 +84,14 @@ pub fn run(process: Process, inherited: Result<Inherited, InheritError>) -> Exit
     {
         Ok(child) => child,
         Err(error) => {
-            report_failure(process.into(), "the process did not start", &error);
+            report_failure(process.name(), "the process did not start", &error);
             return ExitCode::FAILURE;
         }
     };
     match child.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report_failure(process.into(), "the process failed", &error);
+            report_failure(process.name(), "the process failed", &error);
             ExitCode::FAILURE
         }
     }
@@ -127,7 +127,7 @@ impl Child {
             .map_err(|error| ChildError::Config(error.to_string()))?;
         let sink = config
             .log
-            .init(process.into())
+            .init(process.name())
             .map_err(|error| ChildError::Config(error.to_string()))?;
         let landlock = process.sandbox(&config.data, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");

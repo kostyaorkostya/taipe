@@ -2425,6 +2425,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-log"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "tracing-journald",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "taipe-parsers"
 version = "0.1.0"
 dependencies = [
@@ -2504,6 +2517,7 @@ dependencies = [
  "taipe-collector",
  "taipe-core",
  "taipe-ipc",
+ "taipe-log",
  "taipe-parsers",
  "taipe-redact",
  "taipe-roles",
@@ -2514,8 +2528,6 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
- "tracing-journald",
- "tracing-subscriber",
  "zeroize",
 ]
 

@@ -6,7 +6,6 @@ mod admin_cli;
 pub mod child;
 mod config;
 mod control;
-mod log;
 mod role;
 pub mod starter;
 mod watchdog;
@@ -39,8 +38,8 @@ pub use config::{
     ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,
 };
-pub use log::{LogConfig, LogError, LogFormat, LogLevel};
 pub use role::{Process, Role};
+pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]

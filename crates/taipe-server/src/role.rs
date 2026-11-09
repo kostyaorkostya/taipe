@@ -1,10 +1,9 @@
 use std::path::Path;
 
 use strum::{EnumString, IntoStaticStr};
+use taipe_log::Sink;
 use taipe_sqlite::Trees;
 use taipe_sys::{Sandbox, Syscalls, Tree};
-
-use crate::log::Sink;
 
 /// A process of the server, named as it is in its reports: the starter, or
 /// one it runs.

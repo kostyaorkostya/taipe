@@ -1,6 +1,7 @@
-//! Where the server's processes report: to the journal over its native
-//! protocol when standard error is the journal, as JSON lines on standard
-//! error otherwise.
+//! Where taipe's processes report, each by the name of its role, such as
+//! `ingest-front` or `collector`: to the journal over its native protocol
+//! when standard error is the journal, as JSON lines on standard error
+//! otherwise.
 
 use std::env;
 use std::fmt;
@@ -16,8 +17,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 use tracing_subscriber::{Layer, registry};
-
-use crate::Role;
 
 /// The `log` section of the configuration.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -101,7 +100,7 @@ impl LogConfig {
     /// Returns [`LogError::Journald`] if the format is
     /// [`LogFormat::Journald`] and the journal cannot be reached, and
     /// [`LogError::Init`] if the process already reports elsewhere.
-    pub fn init(self, role: Role) -> Result<Sink, LogError> {
+    pub fn init(self, role: &'static str) -> Result<Sink, LogError> {
         let filter = LevelFilter::from(self.level);
         let (journal, unreachable) = match self.format {
             LogFormat::Journald => (
@@ -127,13 +126,13 @@ impl LogConfig {
         Ok(Sink::Stderr)
     }
 
-    fn journald(role: Role) -> io::Result<tracing_journald::Layer> {
+    fn journald(role: &'static str) -> io::Result<tracing_journald::Layer> {
         Ok(tracing_journald::layer()?
-            .with_syslog_identifier(format!("taipe-{}", role.name()))
-            .with_custom_fields([("ROLE", role.name())]))
+            .with_syslog_identifier(format!("taipe-{role}"))
+            .with_custom_fields([("ROLE", role)]))
     }
 
-    fn json<S>(role: Role) -> impl Layer<S>
+    fn json<S>(role: &'static str) -> impl Layer<S>
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
@@ -150,11 +149,11 @@ impl LogConfig {
 /// Reports that this process failed with `error`, as its configured reports
 /// say once they are set up, or else as a line of text on standard error,
 /// since no format is known before the configuration is read.
-pub fn report_failure(role: Role, failed: &str, error: &dyn fmt::Display) {
+pub fn report_failure(role: &'static str, failed: &str, error: &dyn fmt::Display) {
     if tracing::dispatcher::has_been_set() {
         tracing::error!(%error, "{failed}");
     } else {
-        eprintln!("taipe-server {}: {failed}: {error}", role.name());
+        eprintln!("taipe-{role}: {failed}: {error}");
     }
 }
 
@@ -180,7 +179,7 @@ fn journal_stream(value: &str) -> Option<(u64, u64)> {
 /// The JSON event format with the process's role as each line's first field.
 struct WithRole<F> {
     json: F,
-    role: Role,
+    role: &'static str,
 }
 
 impl<S, N, F> FormatEvent<S, N> for WithRole<F>
@@ -198,7 +197,7 @@ where
         let mut line = String::new();
         self.json.format_event(ctx, Writer::new(&mut line), event)?;
         let fields = line.strip_prefix('{').ok_or(fmt::Error)?;
-        write!(writer, "{{\"role\":\"{}\",{fields}", self.role.name())
+        write!(writer, "{{\"role\":\"{}\",{fields}", self.role)
     }
 }
 
@@ -242,7 +241,7 @@ mod tests {
                 .json()
                 .event_format(WithRole {
                     json: format::format().json(),
-                    role: crate::Process::QueryWorker.into(),
+                    role: "query-worker",
                 })
                 .with_writer(lines.clone()),
         );

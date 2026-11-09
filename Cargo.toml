@@ -49,6 +49,7 @@ strum = { version = "0.28.0", features = ["derive"] }
 taipe = { path = "crates/taipe" }
 taipe-client = { path = "crates/taipe-client" }
 taipe-collector = { path = "crates/taipe-collector" }
+taipe-log = { path = "crates/taipe-log" }
 taipe-core = { path = "crates/taipe-core" }
 taipe-ipc = { path = "crates/taipe-ipc" }
 taipe-parsers = { path = "crates/taipe-parsers" }
