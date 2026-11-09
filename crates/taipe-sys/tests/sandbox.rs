@@ -37,6 +37,7 @@ const CASES: &[(&str, Case, Outcome)] = &[
         Outcome::Exits,
     ),
     ("a_second_thread_is_refused", second_thread, Outcome::Exits),
+    ("sqlite_runs_in_a_tree_it_writes", sqlite, Outcome::Exits),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,12 +93,15 @@ fn trees(dir: &Path) {
     fs::create_dir(&written).unwrap();
     fs::create_dir(&read).unwrap();
     fs::write(read.join("file"), b"kept").unwrap();
+    let landlock = fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"));
     let enforced = Sandbox::new()
         .tree(&written, Tree::Write)
         .tree(&read, Tree::Read)
         .allow(Syscalls::Files)
         .apply()
         .unwrap();
+    assert_eq!(enforced != Enforced::Not, landlock);
     fs::create_dir(written.join("made")).unwrap();
     fs::write(written.join("made/file"), b"new").unwrap();
     fs::OpenOptions::new()
@@ -119,6 +123,36 @@ fn trees(dir: &Path) {
 
 fn assert_denied<T: std::fmt::Debug>(result: io::Result<T>) {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+/// Writes and reads a WAL database under a written tree, as the database
+/// processes do, from the main thread and from one started after.
+fn sqlite(dir: &Path) {
+    let db = dir.join("store.db");
+    Sandbox::new()
+        .tree(dir, Tree::Write)
+        .allow(Syscalls::Files)
+        .apply()
+        .unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .pragma_update(None, "journal_mode", "wal")
+        .unwrap();
+    connection
+        .execute_batch("CREATE TABLE kept (n INTEGER); INSERT INTO kept VALUES (7);")
+        .unwrap();
+    let read = thread::spawn(move || {
+        let reader =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        reader
+            .query_row("SELECT n FROM kept", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    });
+    assert_eq!(read.join().unwrap(), 7);
+    connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
 }
 
 fn thread_after_clone3(_: &Path) {
