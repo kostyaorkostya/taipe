@@ -1752,8 +1752,10 @@ unit's limits cap the server as a whole.
   are written once, such as Claude Code's spilled tool outputs.
 - Only complete, newline-terminated lines are sent. A long line is streamed
   from the file in chunks and committed with its last chunk.
-- The server announces a ceiling on line length, 1 MiB by default. A longer
-  line is sent as a stub: the collector keeps its first bytes and a
+- The server announces a ceiling on line length, 1 MiB by default. As an
+  append counts each line 256 bytes beyond its own (see Ingest messages),
+  a line longer than the ceiling less those 256 is sent as a stub, keeping
+  that many bytes: the collector keeps its first bytes and a
   rolling buffer of its last ones, and hashes the whole line as it streams
   past, so line length never bounds the collector's memory. The ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default.

@@ -27,6 +27,12 @@ pub const MAX_DATA: usize = MAX_MESSAGE - 8;
 pub const MAX_PATH: usize = 4096;
 /// Longest harness name an append may carry, in bytes.
 pub const MAX_HARNESS: usize = 64;
+/// Bytes each line of an append counts against the line ceiling beyond its
+/// own: about what the server holds for it while the append is received,
+/// so that the ceiling bounds a request's memory, however many lines it
+/// declares. A constant of the protocol, the same on every platform, so a
+/// whole line is at most the ceiling less this.
+pub const LINE_COST: u64 = 256;
 
 /// What the server announces when a connection opens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,12 +156,6 @@ enum Shape {
 }
 
 impl Shape {
-    /// Bytes each line counts against the ceiling beyond its own: about what
-    /// the server holds for it while the append is received, so that the
-    /// ceiling bounds a request's memory, however many lines it declares. A
-    /// constant of the protocol, the same on every platform.
-    const LINE_COST: u64 = 256;
-
     fn of(line: &Line) -> Self {
         match line {
             Line::Whole(bytes) => Self::Whole(bytes.len() as u64),
@@ -218,7 +218,7 @@ impl Shape {
     /// counts against the ceiling and against a [`Budget`].
     fn cost(shapes: &[Self], total: u64) -> u64 {
         let lines = u64::try_from(shapes.len()).unwrap_or(u64::MAX);
-        total.saturating_add(lines.saturating_mul(Self::LINE_COST))
+        total.saturating_add(lines.saturating_mul(LINE_COST))
     }
 
     fn check_all(shapes: &[Self], ceiling: u64) -> Result<u64, ShapeError> {

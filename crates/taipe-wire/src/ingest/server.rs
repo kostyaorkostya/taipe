@@ -12,8 +12,8 @@ use taipe_proto::ingest::v1::{
 
 use super::budget::Lease;
 use super::{
-    AppendFailure, Budget, Error, Failure, Hello, Reason, Shape, ShapeError, Violation, Wire,
-    harness, path,
+    AppendFailure, Budget, Error, Failure, Hello, LINE_COST, Reason, Shape, ShapeError, Violation,
+    Wire, harness, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -277,7 +277,7 @@ impl IngestServer {
             }
             Some(ingest_request::Body::Head(head)) => {
                 let path = path(&head.path)?;
-                let cost = Shape::LINE_COST.saturating_add(head.path.len() as u64);
+                let cost = LINE_COST.saturating_add(head.path.len() as u64);
                 let Some(lease) = self.admit(id, cost) else {
                     self.flush();
                     return Ok(None);
