@@ -1,9 +1,10 @@
 //! The server as it runs: the binary's starter and the processes it starts,
 //! reached over TCP as a collector reaches them.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -41,10 +42,27 @@ struct Server {
     lines: Arc<Mutex<Vec<serde_json::Value>>>,
     ingest: SocketAddr,
     query: SocketAddr,
-    public: [u8; 32],
 }
 
 impl Server {
+    /// Returns the server's public key, as the ingest front reports it.
+    fn public(&self) -> [u8; 32] {
+        let deadline = Instant::now() + WITHIN;
+        let hex = loop {
+            let reported = self.lines.lock().unwrap().iter().find_map(|line| {
+                let serving =
+                    line["role"] == "ingest-front" && line["fields"]["message"] == "serving";
+                serving.then(|| line["fields"]["public_key"].as_str().unwrap().to_owned())
+            });
+            if let Some(hex) = reported {
+                break hex;
+            }
+            assert!(Instant::now() < deadline, "the ingest front never served");
+            thread::sleep(Duration::from_millis(10));
+        };
+        std::array::from_fn(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).unwrap())
+    }
+
     /// Starts the server on `data`, with a fresh key, listening for
     /// collectors on a free port, configured with `extra` besides.
     fn start(data: &Path, extra: &str) -> Self {
@@ -55,15 +73,7 @@ impl Server {
     /// an ingest and a query listener, as systemfd hands sockets over,
     /// rather than configuring where to listen.
     fn start_with(data: &Path, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
-        let key = data.join("server.key");
-        let keygen = Command::new(BIN).arg("keygen").arg(&key).output().unwrap();
-        assert!(keygen.status.success());
-        let public = String::from_utf8(keygen.stdout).unwrap();
-        let public: [u8; 32] = (0..32)
-            .map(|at| u8::from_str_radix(&public.trim()[at * 2..at * 2 + 2], 16).unwrap())
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        write_key(&data.join("server.key"));
         let mut command = Command::new(BIN);
         let (ingest, query, listen) = match &activated {
             None => {
@@ -126,7 +136,6 @@ impl Server {
             lines,
             ingest,
             query,
-            public,
         }
     }
 
@@ -255,7 +264,7 @@ impl Collector {
         let (mut handshake, hello) = ClientHandshake::start(
             Front::SERVICE,
             &WRITER_KEY,
-            &server.public,
+            &server.public(),
             jiff::Timestamp::now(),
         )
         .unwrap();
@@ -379,6 +388,20 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
             Kept::Whole("{\"second\":2}\n".into())
         ]
     );
+}
+
+/// Writes a server key to `path` as an operator does:
+/// `head -c32 /dev/urandom > server.key`, readable by its owner alone.
+fn write_key(path: &Path) {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(&key).unwrap();
 }
 
 /// Returns what each descriptor of process `pid` names, as `readlink`
@@ -559,11 +582,7 @@ fn the_starter_kills_what_has_not_stopped_by_the_deadline() {
 #[test]
 fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
     let dir = TempDir::new().unwrap();
-    Command::new(BIN)
-        .arg("keygen")
-        .arg(dir.path().join("server.key"))
-        .output()
-        .unwrap();
+    write_key(&dir.path().join("server.key"));
     let config = dir.path().join("server.toml");
     std::fs::write(
         &config,

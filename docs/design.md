@@ -1581,8 +1581,9 @@ ingest server's redaction rules did not recognise when it arrived.
   `$CREDENTIALS_DIRECTORY` when systemd sets it (`LoadCredential=`), else
   beside the configuration file. The starter refuses one that is not 32
   bytes or that anyone but its owner can read, and hands the fronts the
-  open file, so no front reaches the key's path.
-  `taipe-server keygen <file>` writes a new key and prints its public half.
+  open file, so no front reaches the key's path. Any 32 random bytes are a
+  key (`head -c32 /dev/urandom`); each front reports the public key, which
+  clients pin, as it starts serving.
 - The build id every channel's hello carries is drawn at random by the
   starter and handed to its processes. They all run the starter's own
   binary, so it is the build's; a random one also fails descriptors that

@@ -192,6 +192,7 @@ impl Child {
 
     fn run_front(mut self) -> Result<(), ChildError> {
         let key = self.take_key()?;
+        tracing::info!(public_key = hex(key.public()), "serving");
         let listener = self.fds.take_listener(fds::LISTENER)?;
         let acl = self.fds.take_stream(fds::ACL)?;
         let (stop, stopped) = oneshot::channel::<()>();

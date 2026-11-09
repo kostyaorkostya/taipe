@@ -4,7 +4,6 @@
 pub mod child;
 mod config;
 mod control;
-mod keygen;
 mod log;
 mod role;
 pub mod starter;
@@ -36,7 +35,6 @@ pub use config::{
     ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,
 };
-pub use keygen::keygen;
 pub use log::{LogConfig, LogError, LogFormat, LogLevel};
 pub use role::Role;
 
