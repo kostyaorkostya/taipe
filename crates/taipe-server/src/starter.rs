@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 
 use crate::child::{BUILD_VAR, STARTER_VAR, fds, hex};
 use crate::control::Control;
+use crate::watchdog::{Failures, Page};
 use crate::{ConfigError, Role, ServerConfig};
 
 /// Names of the sockets socket activation hands the starter, in the order
@@ -111,6 +112,9 @@ struct Shared {
     ingest: TcpListener,
     query: TcpListener,
     build: BuildId,
+    /// The indexer's heartbeat page, which outlives each indexer.
+    heartbeat: OwnedFd,
+    page: Page,
 }
 
 /// Processes that hold the two ends of each other's channels, and so start,
@@ -157,6 +161,9 @@ struct Starter {
     /// When stopping, the time past which the processes left are killed.
     stopping: Option<Instant>,
     indexer_stopped: bool,
+    failures: Failures,
+    /// The indexer's beats when the starter last saw them change, and when.
+    beat: (u64, Instant),
 }
 
 impl Starter {
@@ -181,6 +188,8 @@ impl Starter {
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
         getrandom::fill(&mut build).map_err(io::Error::other)?;
+        let heartbeat = Page::create()?;
+        let page = Page::map(&heartbeat)?;
         let shared = Shared {
             config,
             config_fd,
@@ -188,6 +197,8 @@ impl Starter {
             ingest,
             query,
             build: BuildId(build),
+            heartbeat,
+            page,
         };
         let groups = Kind::ALL
             .into_iter()
@@ -205,6 +216,8 @@ impl Starter {
             groups,
             stopping: None,
             indexer_stopped: false,
+            failures: Failures::default(),
+            beat: (0, Instant::now()),
         })
     }
 
@@ -232,11 +245,13 @@ impl Starter {
     /// handles what happened.
     fn wait(&mut self) -> io::Result<()> {
         let now = Instant::now();
+        let heartbeat = self.heartbeat_deadline(now);
         let deadline = self
             .groups
             .iter()
             .filter_map(|group| group.restart_at)
             .chain(self.stopping)
+            .chain(heartbeat)
             .min();
         let timeout = deadline.map(|deadline| {
             let wait = deadline.saturating_duration_since(now);
@@ -287,7 +302,44 @@ impl Starter {
             warn!("killing the processes still running past the stop timeout");
             self.kill_all();
         }
+        if self
+            .heartbeat_deadline(Instant::now())
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            let parsing = self.shared.page.parsing();
+            warn!(
+                topic = ?parsing.map(|(topic, _)| topic),
+                lsn = parsing.map(|(_, lsn)| lsn.0),
+                "the indexer stopped beating, killing it"
+            );
+            self.indexer().kill_rest();
+        }
         Ok(())
+    }
+
+    /// Returns when the indexer counts as hung unless it beats again, while
+    /// one runs, noting the beats it made since the last look.
+    fn heartbeat_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let running = self
+            .indexer()
+            .members
+            .iter()
+            .any(|member| member.status.is_none());
+        if !running {
+            return None;
+        }
+        let beats = self.shared.page.beats();
+        if beats != self.beat.0 {
+            self.beat = (beats, now);
+        }
+        Some(self.beat.1 + self.shared.config.starter.heartbeat_timeout)
+    }
+
+    fn indexer(&mut self) -> &mut Group {
+        self.groups
+            .iter_mut()
+            .find(|group| group.kind == Kind::Indexer)
+            .expect("the starter runs an indexer")
     }
 
     /// Records the exit of member `m` of group `g`, and when the group's
@@ -310,6 +362,19 @@ impl Starter {
         if self.stopping.is_some() {
             self.stop_indexer_once_others_are_down();
             return Ok(());
+        }
+        if self.groups[g].kind == Kind::Indexer && !status.success() {
+            let parsing = self.shared.page.parsing();
+            if let Some((topic, lsn)) = parsing {
+                warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+            }
+            if let Some((topic, lsn)) = self.failures.failed(parsing) {
+                warn!(
+                    ?topic,
+                    lsn = lsn.0,
+                    "skipping the entry, which failed the indexer twice"
+                );
+            }
         }
         let group = &mut self.groups[g];
         group.kill_rest();
@@ -336,7 +401,12 @@ impl Starter {
             self.groups[g].restart_at = None;
             self.groups[g].started = now;
             match self.start(self.groups[g].kind) {
-                Ok(members) => self.groups[g].members = members,
+                Ok(members) => {
+                    self.groups[g].members = members;
+                    if self.groups[g].kind == Kind::Indexer {
+                        self.beat = (self.shared.page.beats(), now);
+                    }
+                }
                 Err(error) => {
                     let group = &mut self.groups[g];
                     error!(group = group.kind.name(), %error, "cannot start");
@@ -403,7 +473,13 @@ impl Starter {
                     members.push(self.spawn(Role::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
                     members.push(self.spawn(Role::QueryFront, &front_fds)?);
                 }
-                Kind::Indexer => members.push(self.spawn(Role::Indexer, &[])?),
+                Kind::Indexer => {
+                    shared.page.clear();
+                    shared.page.set_skips(self.failures.skips());
+                    members.push(
+                        self.spawn(Role::Indexer, &[(fds::HEARTBEAT, shared.heartbeat.as_fd())])?,
+                    );
+                }
             }
             Ok(())
         })();

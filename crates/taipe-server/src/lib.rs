@@ -8,6 +8,7 @@ mod keygen;
 mod log;
 mod role;
 pub mod starter;
+mod watchdog;
 
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -33,6 +34,7 @@ use tracing::{info_span, warn};
 
 pub use config::{
     ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
+    StarterSection,
 };
 pub use keygen::keygen;
 pub use log::{LogConfig, LogError, LogFormat, LogLevel};

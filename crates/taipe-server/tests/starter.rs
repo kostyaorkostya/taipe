@@ -41,8 +41,8 @@ struct Server {
 
 impl Server {
     /// Starts the server on `data`, with a fresh key, listening for
-    /// collectors on a free port.
-    fn start(data: &Path) -> Self {
+    /// collectors on a free port, configured with `extra` besides.
+    fn start(data: &Path, extra: &str) -> Self {
         let key = data.join("server.key");
         let keygen = Command::new(BIN).arg("keygen").arg(&key).output().unwrap();
         assert!(keygen.status.success());
@@ -59,7 +59,7 @@ impl Server {
             format!(
                 "data = \"{}\"\nkey = \"server.key\"\n\n[log]\nformat = \"json\"\n\n\
                  [listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\n\n\
-                 [ingest.worker]\nrules = []\nsync = \"10ms\"\n",
+                 [ingest.worker]\nrules = []\nsync = \"10ms\"\n{extra}",
                 data.join("data").display()
             ),
         )
@@ -135,6 +135,14 @@ impl Server {
             assert!(Instant::now() < deadline, "the starter did not stop");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+impl Drop for Server {
+    /// Kills a starter a failed test left running; its processes follow it.
+    fn drop(&mut self) {
+        let _ = self.starter.kill();
+        let _ = self.starter.wait();
     }
 }
 
@@ -273,7 +281,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
-    let server = Server::start(dir.path());
+    let server = Server::start(dir.path(), "");
 
     let mut collector = Collector::connect(&server).await;
     let head = collector
@@ -318,6 +326,25 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
             Kept::Whole("{\"second\":2}\n".into())
         ]
     );
+}
+
+#[test]
+fn an_indexer_that_stops_beating_is_killed_and_started_again() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "\n[starter]\nheartbeat_timeout = \"1s\"\n");
+    let indexer = server.pid_of("indexer");
+    let frozen = Instant::now();
+    signal(indexer, Signal::STOP);
+    server.reported("the indexer stopped beating, killing it", 1);
+    assert!(frozen.elapsed() >= Duration::from_millis(900));
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "indexer");
+    server.reported("spawned", 8);
+    assert_ne!(server.pid_of("indexer"), indexer);
+
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    assert!(server.wait().success());
 }
 
 #[test]

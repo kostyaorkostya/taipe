@@ -471,11 +471,17 @@ impl Indexer {
   system call per entry. The starter keeps the page, so it outlives the
   indexer.
 - A child that exits abnormally, or whose heartbeat stops for longer than a
-  timeout (30 s by default, long against the milliseconds a line takes),
-  has failed. If its last beat named an LSN, the failure is that entry's;
-  otherwise the watchdog only restarts it. A heartbeat rather than progress
-  alone tells an idle indexer, waiting for new sessions, from a hung one.
-- An entry that fails twice is skipped: the watchdog restarts the child
+  timeout (`starter.heartbeat_timeout`, 30 s by default, long against the
+  milliseconds a line takes), has failed; the watchdog kills one that
+  stopped beating. If its last beat named an LSN, the failure is that
+  entry's; otherwise the watchdog only restarts it. A heartbeat rather than
+  progress alone tells an idle indexer, waiting for new sessions, from a
+  hung one.
+- The page is a table of atomic slots: a count of beats, which the starter
+  watches move, whether the indexer is parsing and which topic and LSN,
+  then up to 64 entries to skip. The indexer reads the skips once as it
+  starts; the starter reads the entry once the indexer is down.
+- An entry that fails twice in a row is skipped: the watchdog restarts the child
   with the entry's topic and LSN in its skip set, passed in the same shared
   page, and the indexer applies, in that entry's place, one `Other` doc
   keyed by the entry's line, whose text says the entry was skipped after

@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::registry::Access;
@@ -33,6 +34,35 @@ pub struct ServerConfig {
     pub query: QuerySection,
     #[serde(default)]
     pub indexer: indexer::Config,
+    #[serde(default)]
+    pub starter: StarterSection,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StarterSection {
+    /// How long the indexer may go without a heartbeat before the starter
+    /// takes it as hung, kills it and blames the entry it was parsing, such
+    /// as `30s`.
+    #[serde(
+        default = "StarterSection::default_heartbeat_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub heartbeat_timeout: Duration,
+}
+
+impl StarterSection {
+    fn default_heartbeat_timeout() -> Duration {
+        Duration::from_secs(30)
+    }
+}
+
+impl Default for StarterSection {
+    fn default() -> Self {
+        Self {
+            heartbeat_timeout: Self::default_heartbeat_timeout(),
+        }
+    }
 }
 
 /// Where the fronts listen when the server is not handed its sockets.
@@ -97,6 +127,8 @@ pub enum ConfigError {
     Rule(#[from] RuleError),
     #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
     ZeroSync,
+    #[error("starter.heartbeat_timeout must be longer than zero")]
+    ZeroHeartbeat,
 }
 
 impl ServerConfig {
@@ -111,6 +143,9 @@ impl ServerConfig {
         self.query.front.validate()?;
         if self.ingest.worker.sync.is_zero() {
             return Err(ConfigError::ZeroSync);
+        }
+        if self.starter.heartbeat_timeout.is_zero() {
+            return Err(ConfigError::ZeroHeartbeat);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         Ok(())

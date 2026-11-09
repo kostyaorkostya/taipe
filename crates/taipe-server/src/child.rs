@@ -15,13 +15,13 @@ use std::thread;
 use futures_channel::oneshot;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
-use taipe_roles::indexer::Unwatched;
 use taipe_sys::{InheritError, Inherited, SharedTable};
 use taipe_wire::noise::ServerKey;
 use tracing::error;
 use zeroize::Zeroizing;
 
 use crate::control::Control;
+use crate::watchdog::{Page, Watched};
 use crate::{FrontError, IngestFrontChannels, QueryFrontChannels, Role, RunError, ServerConfig};
 
 /// Names the starter's pid, which a process checks is its parent's.
@@ -39,6 +39,7 @@ pub(crate) mod fds {
     pub const ACL: &str = "acl";
     pub const FRONT: &str = "front";
     pub const CANCELS: &str = "cancels";
+    pub const HEARTBEAT: &str = "heartbeat";
 
     /// Names one of a query channel's lanes, such as `worker-0`.
     pub fn lane(name: &str, lane: usize) -> String {
@@ -176,8 +177,9 @@ impl Child {
                 Ok(())
             }
             Role::Indexer => {
+                let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
                 let (_, stopped) = self.watch_stop(|| {})?;
-                crate::indexer(&self.config.into_indexer(), &Unwatched, &|| {
+                crate::indexer(&self.config.into_indexer(), &Watched::new(page), &|| {
                     stopped.load(Ordering::Relaxed)
                 })?;
                 Ok(())
