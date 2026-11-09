@@ -1,75 +1,87 @@
 //! A cursor as the server hands it out: bytes whose layout is the server's
 //! own, so that paging can change without the schema.
 
+use bytes::Bytes;
 use taipe_core::index::{Checkpoint, DocId, Timestamp};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::search::{After, Cursor, TimeKey};
 
+use super::Violation;
+use super::convert::Wire;
+
 /// Most bytes a cursor takes, as the schema promises.
-pub(super) const MAX_CURSOR: usize = 128;
+const MAX_CURSOR: usize = 128;
 
 const VERSION: u8 = 1;
 const RANK: u8 = 0;
 const NEWEST: u8 = 1;
 const OLDEST: u8 = 2;
 
-pub(super) fn encode(cursor: &Cursor) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.push(VERSION);
-    out.extend_from_slice(&cursor.at.lsn.0.to_le_bytes());
-    out.extend_from_slice(cursor.at.topic_chain.as_bytes());
-    let (tag, key) = match cursor.after {
-        After::Rank(rank) => {
-            out.push(RANK);
-            out.extend_from_slice(&(rank as u64).to_le_bytes());
-            return out;
-        }
-        After::Newest(key) => (NEWEST, key),
-        After::Oldest(key) => (OLDEST, key),
-    };
-    out.push(tag);
-    out.extend_from_slice(&key.ts.0.to_le_bytes());
-    out.extend_from_slice(&key.doc.lsn.0.to_le_bytes());
-    out.extend_from_slice(&key.doc.n.to_le_bytes());
-    debug_assert!(out.len() <= MAX_CURSOR);
-    out
-}
+impl Wire for Cursor {
+    type Message = Bytes;
 
-/// Reads a cursor [`encode`] made, or returns `None` for bytes it could not
-/// have made.
-pub(super) fn decode(bytes: &[u8]) -> Option<Cursor> {
-    let mut reader = Reader(bytes);
-    if reader.take::<1>()? != [VERSION] {
-        return None;
-    }
-    let at = Checkpoint {
-        lsn: Lsn(u64::from_le_bytes(reader.take()?)),
-        topic_chain: Digest::from_bytes(reader.take()?),
-    };
-    let after = match reader.take::<1>()?[0] {
-        RANK => After::Rank(usize::try_from(u64::from_le_bytes(reader.take()?)).ok()?),
-        tag @ (NEWEST | OLDEST) => {
-            let key = TimeKey {
-                ts: Timestamp(i64::from_le_bytes(reader.take()?)),
-                doc: DocId {
-                    lsn: Lsn(u64::from_le_bytes(reader.take()?)),
-                    n: u32::from_le_bytes(reader.take()?),
-                },
-            };
-            if tag == NEWEST {
-                After::Newest(key)
-            } else {
-                After::Oldest(key)
+    fn to_wire(&self) -> Bytes {
+        let mut out = Vec::with_capacity(MAX_CURSOR);
+        out.push(VERSION);
+        out.extend_from_slice(&self.at.lsn.0.to_le_bytes());
+        out.extend_from_slice(self.at.topic_chain.as_bytes());
+        let (tag, key) = match self.after {
+            After::Rank(rank) => {
+                out.push(RANK);
+                out.extend_from_slice(&(rank as u64).to_le_bytes());
+                return out.into();
             }
-        }
-        _ => return None,
-    };
-    reader.0.is_empty().then_some(Cursor { at, after })
+            After::Newest(key) => (NEWEST, key),
+            After::Oldest(key) => (OLDEST, key),
+        };
+        out.push(tag);
+        out.extend_from_slice(&key.ts.0.to_le_bytes());
+        out.extend_from_slice(&key.doc.lsn.0.to_le_bytes());
+        out.extend_from_slice(&key.doc.n.to_le_bytes());
+        out.into()
+    }
+
+    /// Reads a cursor [`to_wire`](Wire::to_wire) made, refusing bytes it could
+    /// not have made.
+    fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
+        Reader(&bytes).cursor().ok_or(Violation::Cursor)
+    }
 }
 
+/// The bytes of a cursor not read yet.
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
+    /// Reads a whole cursor, or returns `None` if the bytes are not one.
+    fn cursor(&mut self) -> Option<Cursor> {
+        if self.take::<1>()? != [VERSION] {
+            return None;
+        }
+        let at = Checkpoint {
+            lsn: Lsn(u64::from_le_bytes(self.take()?)),
+            topic_chain: Digest::from_bytes(self.take()?),
+        };
+        let after = match self.take::<1>()?[0] {
+            RANK => After::Rank(usize::try_from(u64::from_le_bytes(self.take()?)).ok()?),
+            tag @ (NEWEST | OLDEST) => {
+                let key = TimeKey {
+                    ts: Timestamp(i64::from_le_bytes(self.take()?)),
+                    doc: DocId {
+                        lsn: Lsn(u64::from_le_bytes(self.take()?)),
+                        n: u32::from_le_bytes(self.take()?),
+                    },
+                };
+                if tag == NEWEST {
+                    After::Newest(key)
+                } else {
+                    After::Oldest(key)
+                }
+            }
+            _ => return None,
+        };
+        self.0.is_empty().then_some(Cursor { at, after })
+    }
+
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (head, rest) = self.0.split_first_chunk::<N>()?;
         self.0 = rest;
@@ -106,15 +118,16 @@ mod tests {
     #[test]
     fn a_cursor_reads_back_as_made_and_fits_its_cap() {
         for cursor in cursors() {
-            let bytes = encode(&cursor);
+            let bytes = cursor.to_wire();
             assert!(bytes.len() <= MAX_CURSOR);
-            assert_eq!(decode(&bytes), Some(cursor));
+            assert_eq!(Cursor::from_wire(bytes).ok(), Some(cursor));
         }
     }
 
     #[test]
     fn bytes_no_cursor_has_are_refused() {
-        let bytes = encode(&cursors()[1]);
+        let decode = |bytes: &[u8]| Cursor::from_wire(Bytes::copy_from_slice(bytes)).ok();
+        let bytes = cursors()[1].to_wire().to_vec();
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         let mut other = bytes.clone();

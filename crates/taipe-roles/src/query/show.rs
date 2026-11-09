@@ -34,73 +34,79 @@ impl Cost {
     }
 }
 
-/// Builds what `request` shows of `around`, the stream's entries read around
-/// the named one, which is at `named`, in stream order. `ends` says whether
-/// the read reached the generation's start and its end.
-///
-/// The named entry comes first, then the entries around it nearest first,
-/// alternating before and after, until either side has as many as asked,
-/// reaches an entry the index does not hold, or one does not fit.
-///
-/// # Errors
-///
-/// Returns [`ShowError::Stale`] if the index does not hold the named entry,
-/// and [`ShowError::Invalid`] if `request` asks for more context than
-/// [`MAX_CONTEXT`] or starts its text where it has none.
-pub(super) fn show(
-    request: &Show,
-    around: &[Around],
-    named: usize,
-    ends: (bool, bool),
-) -> Result<Shown, ShowError> {
-    if request.before > MAX_CONTEXT || request.after > MAX_CONTEXT {
-        return Err(ShowError::Invalid(format!(
-            "context of {} before and {} after exceeds {MAX_CONTEXT} on a side",
-            request.before, request.after
-        )));
-    }
-    let Around { entry, docs } = &around[named];
-    let docs = docs.as_ref().ok_or(ShowError::Stale)?;
-    let from = check_position(docs, request.from)?;
-    let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + entry.stream.path.as_os_str().len());
-    let (named_entry, mut used) = fill(entry, docs, from, ENTRY_BYTES.min(budget), true)
-        .expect("the named entry is always shown");
-    let mut before = Side::new(request.before, ends.0, |i| i.checked_sub(1), around, named);
-    let mut after = Side::new(request.after, ends.1, |i| i.checked_add(1), around, named);
-    let (mut earlier, mut later) = (Vec::new(), Vec::new());
-    let mut turn_before = true;
-    while before.open || after.open {
-        let (side, list) = if turn_before && before.open || !after.open {
-            (&mut before, &mut earlier)
-        } else {
-            (&mut after, &mut later)
-        };
-        turn_before = !turn_before;
-        let Some(i) = side.next(around, named) else {
-            continue;
-        };
-        let Around { entry, docs } = &around[i];
-        let docs = docs.as_ref().expect("a side stops at an entry not held");
-        let limit = CONTEXT_BYTES.min(budget.saturating_sub(used));
-        match fill(entry, docs, (0, 0), limit, false) {
-            Some((entry, cost)) => {
-                list.push(entry);
-                used += cost;
-                side.taken(i, around);
-            }
-            None => side.stop(true),
+impl Show {
+    /// Builds what the request shows of `around`, the stream's entries read
+    /// around the named one, which is at `named`, in stream order. `ends`
+    /// says whether the read reached the generation's start and its end.
+    ///
+    /// The named entry comes first, then the entries around it nearest first,
+    /// alternating before and after, until either side has as many as asked,
+    /// reaches an entry the index does not hold, or one does not fit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShowError::Stale`] if the index does not hold the named
+    /// entry, and [`ShowError::Invalid`] if the request asks for more context
+    /// than [`MAX_CONTEXT`] or starts its text where it has none.
+    pub(super) fn shown(
+        &self,
+        around: &[Around],
+        named: usize,
+        ends: (bool, bool),
+    ) -> Result<Shown, ShowError> {
+        if self.before > MAX_CONTEXT || self.after > MAX_CONTEXT {
+            return Err(ShowError::Invalid(format!(
+                "context of {} before and {} after exceeds {MAX_CONTEXT} on a side",
+                self.before, self.after
+            )));
         }
+        let shown = &around[named];
+        let docs = shown.docs.as_ref().ok_or(ShowError::Stale)?;
+        let from = Around::start(docs, self.from)?;
+        let path = shown.entry.stream.path.as_os_str().len();
+        let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + path);
+        let (named_entry, mut used) = shown
+            .fill(docs, from, ENTRY_BYTES.min(budget), true)
+            .expect("the named entry is always shown");
+        let mut before = Side::new(self.before, ends.0, |i| i.checked_sub(1), around, named);
+        let mut after = Side::new(self.after, ends.1, |i| i.checked_add(1), around, named);
+        let (mut earlier, mut later) = (Vec::new(), Vec::new());
+        let mut turn_before = true;
+        while before.open || after.open {
+            let (side, list) = if turn_before && before.open || !after.open {
+                (&mut before, &mut earlier)
+            } else {
+                (&mut after, &mut later)
+            };
+            turn_before = !turn_before;
+            let Some(i) = side.next(around, named) else {
+                continue;
+            };
+            let docs = around[i]
+                .docs
+                .as_ref()
+                .expect("a side stops at an entry not held");
+            let limit = CONTEXT_BYTES.min(budget.saturating_sub(used));
+            match around[i].fill(docs, (0, 0), limit, false) {
+                Some((entry, cost)) => {
+                    list.push(entry);
+                    used += cost;
+                    side.taken(i, around);
+                }
+                None => side.stop(true),
+            }
+        }
+        earlier.reverse();
+        earlier.push(named_entry);
+        earlier.append(&mut later);
+        Ok(Shown {
+            stream: shown.entry.stream.clone(),
+            generation: shown.entry.generation,
+            entries: earlier,
+            more_before: before.more,
+            more_after: after.more,
+        })
     }
-    earlier.reverse();
-    earlier.push(named_entry);
-    earlier.append(&mut later);
-    Ok(Shown {
-        stream: entry.stream.clone(),
-        generation: entry.generation,
-        entries: earlier,
-        more_before: before.more,
-        more_after: after.more,
-    })
 }
 
 /// How far one side of the named entry has been shown.
@@ -175,106 +181,101 @@ impl Side {
     }
 }
 
-/// Returns where the named entry's text starts, as a doc and a byte offset
-/// in its text: at `from`, if it is a place in the entry's text, or at its
-/// first doc's start.
-fn check_position(docs: &[Doc], from: Option<TextPosition>) -> Result<(usize, usize), ShowError> {
-    let Some(from) = from else {
-        return Ok((0, 0));
-    };
-    let place = usize::try_from(from.doc)
-        .ok()
-        .zip(usize::try_from(from.offset).ok())
-        .filter(|&(doc, offset)| {
-            docs.get(doc).is_some_and(|doc| {
-                (offset < doc.text.len() || offset == 0) && doc.text.is_char_boundary(offset)
-            })
-        });
-    if let Some(place) = place {
-        Ok(place)
-    } else {
-        Err(ShowError::Invalid(format!(
-            "the entry's text has no position {} in doc {}",
-            from.offset, from.doc
-        )))
+impl Around {
+    /// Returns where the entry's text starts, as a doc and a byte offset in
+    /// its text: at `from`, if it is a place in the entry's text, or at its
+    /// first doc's start.
+    fn start(docs: &[Doc], from: Option<TextPosition>) -> Result<(usize, usize), ShowError> {
+        let Some(from) = from else {
+            return Ok((0, 0));
+        };
+        let place = usize::try_from(from.doc)
+            .ok()
+            .zip(usize::try_from(from.offset).ok())
+            .filter(|&(doc, offset)| {
+                docs.get(doc).is_some_and(|doc| {
+                    (offset < doc.text.len() || offset == 0) && doc.text.is_char_boundary(offset)
+                })
+            });
+        place.ok_or_else(|| {
+            ShowError::Invalid(format!(
+                "the entry's text has no position {} in doc {}",
+                from.offset, from.doc
+            ))
+        })
     }
-}
 
-/// Returns `entry` with as much of its docs from `from` as `limit` allows,
-/// and what it costs, or `None` if not even its first doc's start fits.
-/// With `force`, the first doc is taken in any case, with at least one
-/// character of its text, so that paging through an entry always moves on.
-fn fill(
-    entry: &Entry,
-    docs: &[Doc],
-    (first, offset): (usize, usize),
-    limit: usize,
-    force: bool,
-) -> Option<(ShownEntry, usize)> {
-    let mut cost = Cost::ENTRY + entry.harness.0.len();
-    let mut shown = Vec::new();
-    let mut more = None;
-    for (i, doc) in docs.iter().enumerate().skip(first) {
-        let start = if i == first { offset } else { 0 };
-        let fixed = cost + Cost::doc(doc);
-        let len = doc.text.len();
-        let end = if fixed + (len - start) <= limit {
-            len
-        } else {
-            let room = limit.saturating_sub(fixed);
-            let end = doc.text.floor_char_boundary(start + room.min(len - start));
-            if end > start {
-                end
-            } else if force && shown.is_empty() {
-                start + doc.text[start..].chars().next().map_or(0, char::len_utf8)
+    /// Returns the entry with as much of `docs`, its docs, from `from` as
+    /// `limit` allows, and what it costs, or `None` if not even its first
+    /// doc's start fits. With `force`, the first doc is taken in any case,
+    /// with at least one character of its text, so that paging through an
+    /// entry always moves on.
+    fn fill(
+        &self,
+        docs: &[Doc],
+        (first, offset): (usize, usize),
+        limit: usize,
+        force: bool,
+    ) -> Option<(ShownEntry, usize)> {
+        let entry = &self.entry;
+        let mut cost = Cost::ENTRY + entry.harness.0.len();
+        let mut shown = Vec::new();
+        let mut more = None;
+        for (i, doc) in docs.iter().enumerate().skip(first) {
+            let start = if i == first { offset } else { 0 };
+            let fixed = cost + Cost::doc(doc);
+            let len = doc.text.len();
+            let end = if fixed + (len - start) <= limit {
+                len
             } else {
-                more = Some(position(i, start));
+                let room = limit.saturating_sub(fixed);
+                let end = doc.text.floor_char_boundary(start + room.min(len - start));
+                if end > start {
+                    end
+                } else if force && shown.is_empty() {
+                    start + doc.text[start..].chars().next().map_or(0, char::len_utf8)
+                } else {
+                    more = Some(TextPosition::new(i, start));
+                    break;
+                }
+            };
+            cost = fixed + (end - start);
+            shown.push(ShownDoc {
+                n: doc.id.n,
+                kind: doc.kind,
+                digest: Digest::of(doc.text.as_bytes()),
+                ts: doc.ts,
+                session: doc.session.clone(),
+                agent: doc.agent.clone(),
+                tool: doc.tool.clone(),
+                call: doc.call.clone(),
+                text: doc.text[start..end].to_owned(),
+                start: start as u64,
+                len: len as u64,
+            });
+            if end < len {
+                more = Some(TextPosition::new(i, end));
                 break;
             }
-        };
-        cost = fixed + (end - start);
-        shown.push(ShownDoc {
-            n: doc.id.n,
-            kind: doc.kind,
-            digest: Digest::of(doc.text.as_bytes()),
-            ts: doc.ts,
-            session: doc.session.clone(),
-            agent: doc.agent.clone(),
-            tool: doc.tool.clone(),
-            call: doc.call.clone(),
-            text: doc.text[start..end].to_owned(),
-            start: start as u64,
-            len: len as u64,
-        });
-        if end < len {
-            more = Some(position(i, end));
-            break;
         }
-    }
-    if shown.is_empty() && !force && !docs.is_empty() {
-        return None;
-    }
-    Some((
-        ShownEntry {
-            entry: EntryRef {
-                lsn: entry.lsn,
-                topic_chain: entry.topic_chain,
+        if shown.is_empty() && !force && !docs.is_empty() {
+            return None;
+        }
+        Some((
+            ShownEntry {
+                entry: EntryRef {
+                    lsn: entry.lsn,
+                    topic_chain: entry.topic_chain,
+                },
+                seq: entry.seq,
+                harness: entry.harness.clone(),
+                stub: entry.is_stub(),
+                redacted: entry.redacted,
+                doc_count: u32::try_from(docs.len()).unwrap_or(u32::MAX),
+                docs: shown,
+                more,
             },
-            seq: entry.seq,
-            harness: entry.harness.clone(),
-            stub: entry.is_stub(),
-            redacted: entry.redacted,
-            doc_count: u32::try_from(docs.len()).unwrap_or(u32::MAX),
-            docs: shown,
-            more,
-        },
-        cost,
-    ))
-}
-
-fn position(doc: usize, offset: usize) -> TextPosition {
-    TextPosition {
-        doc: u32::try_from(doc).unwrap_or(u32::MAX),
-        offset: offset as u64,
+            cost,
+        ))
     }
 }

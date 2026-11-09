@@ -15,10 +15,11 @@ use futures_util::future::{Either, join, select};
 use futures_util::stream::FuturesUnordered;
 use local_event::Event;
 use serde::Deserialize;
-use taipe_core::log::IdentityId;
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Unanswered};
+use taipe_wire::RetryAfter;
 use taipe_wire::noise::{ServerKey, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
 use tracing::{debug, error, warn};
@@ -26,7 +27,7 @@ use tracing::{debug, error, warn};
 use super::schedule::{self, Next, Scheduler};
 use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
 use crate::acl::{Acl, AclError, Authorize};
-use crate::front::{self as shared, Accepting, Connection, Gate, OpenGuard, Session};
+use crate::front::{self as shared, Accepting, Connection, Front as _, Gate, OpenGuard, Session};
 pub use crate::front::{Listener, Source};
 
 /// What a request is assumed to cost before its identity's requests were
@@ -305,8 +306,7 @@ pub struct Front {
 /// front and by the task that dispatches requests.
 struct Work {
     workers: Vec<Client<Queries>>,
-    /// About how long a client refused as busy waits.
-    retry_after: Duration,
+    retry_after: RetryAfter,
     scheduler: RefCell<Scheduler<Job>>,
     /// Notified when a request is queued or done, or the front goes away.
     changed: Event,
@@ -345,7 +345,7 @@ impl Front {
         let scheduler = Scheduler::new(config.schedule(workers.len()));
         let work = Rc::new(Work {
             workers,
-            retry_after: config.retry_after,
+            retry_after: RetryAfter::new(config.retry_after),
             scheduler: RefCell::new(scheduler),
             changed: Event::new(),
             closed: Cell::new(false),
@@ -367,7 +367,7 @@ impl Front {
     /// shuts down, and returns once they have drained or the drain timeout
     /// dropped them.
     pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
-        shared::run(self, listener, stop).await;
+        self.accept_until(listener, stop).await;
     }
 
     /// Serves a connection on `stream` until it ends. Its handshake must
@@ -387,14 +387,14 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
-        shared::serve(self, stream, deadline).await
+        self.serve_stream(stream, deadline).await
     }
 
     /// Ends every open connection with `reason` once it has answered what it
     /// read.
     pub fn close_all(&self, reason: Reason) {
         for connection in self.connections.borrow().values() {
-            close(connection, reason);
+            connection.close(reason);
         }
     }
 
@@ -486,12 +486,9 @@ impl Front {
         read: Instant,
     ) {
         match request {
-            Request::Search {
-                query,
-                budget,
-                reply,
-            } => {
-                let budget = budget
+            Request::Search { search, reply } => {
+                let budget = search
+                    .budget
                     .unwrap_or(self.config.search_budget)
                     .clamp(self.config.least_budget(), self.config.max_search_budget);
                 let answer = match self.authorize(identity, Access::Search).await {
@@ -499,7 +496,7 @@ impl Front {
                         let (sender, receiver) = oneshot::channel();
                         let search = Search {
                             topic,
-                            query: *query,
+                            query: search.query,
                         };
                         let job = Job::Search(Box::new(search), read + budget, sender);
                         self.queue(topic, identity, read + budget, job);
@@ -507,7 +504,7 @@ impl Front {
                     }
                     Err((failure, close_with)) => {
                         if let Some(reason) = close_with {
-                            close(connection, reason);
+                            connection.close(reason);
                         }
                         Err(failure)
                     }
@@ -531,7 +528,7 @@ impl Front {
                     }
                     Err((failure, close_with)) => {
                         if let Some(reason) = close_with {
-                            close(connection, reason);
+                            connection.close(reason);
                         }
                         Err(failure)
                     }
@@ -548,7 +545,7 @@ impl Front {
         &self,
         identity: IdentityId,
         access: Access,
-    ) -> Result<taipe_core::log::TopicId, (Failure, Option<Reason>)> {
+    ) -> Result<TopicId, (Failure, Option<Reason>)> {
         match self.gate.acl().call(Authorize { identity, access }).await {
             Ok(Ok(topic)) => Ok(topic),
             Ok(Err(AclError::Denied(denied))) => {
@@ -565,13 +562,7 @@ impl Front {
 
     /// Queues `job` for the worker, or answers it as busy if its identity or
     /// topic has as many requests queued as it may.
-    fn queue(
-        &self,
-        topic: taipe_core::log::TopicId,
-        identity: IdentityId,
-        deadline: Instant,
-        job: Job,
-    ) {
+    fn queue(&self, topic: TopicId, identity: IdentityId, deadline: Instant, job: Job) {
         let pushed = self
             .work
             .scheduler
@@ -582,7 +573,7 @@ impl Front {
             Err(job) => {
                 debug!(?topic, ?identity, "request refused as busy");
                 job.fail(Failure::Busy {
-                    retry_after_ms: self.work.retry_after_ms(),
+                    retry_after_ms: self.work.retry_after.draw_ms(),
                 });
             }
         }
@@ -601,7 +592,7 @@ impl Front {
                 Either::Left(((), _)) => {
                     let idle = connection.server.borrow().in_flight() == 0;
                     if idle && Instant::now() >= active.get() + self.config.idle_timeout {
-                        close(connection, Reason::Idle);
+                        connection.close(Reason::Idle);
                         return;
                     }
                     if !idle {
@@ -639,7 +630,7 @@ impl shared::Front for Front {
         };
         let connection = Rc::new(Connection::new(QueryServer::new(hello), transport, reply));
         if self.gate.is_stopping() {
-            close(&connection, Reason::Shutdown);
+            connection.close(Reason::Shutdown);
             return self.drive(identity, &connection, reader, writer).await;
         }
         let of_identity = self
@@ -652,12 +643,9 @@ impl shared::Front for Front {
             || of_identity >= self.config.max_connections_per_identity.get()
         {
             debug!(?identity, "connection turned away");
-            close(
-                &connection,
-                Reason::Busy {
-                    retry_after_ms: self.work.retry_after_ms(),
-                },
-            );
+            connection.close(Reason::Busy {
+                retry_after_ms: self.work.retry_after.draw_ms(),
+            });
             return self.drive(identity, &connection, reader, writer).await;
         }
         let _open = OpenGuard::new(&self.open);
@@ -713,15 +701,6 @@ impl Drop for Counted<'_> {
 }
 
 impl Work {
-    /// Returns a wait to suggest to a client refused as busy, drawn between
-    /// half and one and a half of the configured one, so that the clients
-    /// turned away together do not all come back together.
-    fn retry_after_ms(&self) -> u32 {
-        let base = u32::try_from(self.retry_after.as_millis()).unwrap_or(u32::MAX);
-        let jitter = getrandom::u32().map_or(base / 2, |random| random % base.max(1));
-        (base / 2).saturating_add(jitter)
-    }
-
     /// Runs what the scheduler picks on its lane until the front goes away:
     /// one call at a time on each channel, so that the scheduler, not the
     /// worker's queue, decides what runs next.
@@ -747,7 +726,7 @@ impl Work {
                     .detach();
                 }
                 Next::Late(job) => job.fail(Failure::Busy {
-                    retry_after_ms: self.retry_after_ms(),
+                    retry_after_ms: self.retry_after.draw_ms(),
                 }),
                 Next::Wait { until } => match until {
                     None => changed.await,
@@ -787,80 +766,86 @@ impl Job {
             Self::Search(search, deadline, mut answer) => {
                 let topic = search.topic;
                 let call = worker.submit(*search, Some(deadline));
-                let answered = until_answered(call, &mut answer).await;
-                let _ = answer.send(search_answer(topic, answered));
+                let answered = Self::until_answered(call, &mut answer).await;
+                let _ = answer.send(Self::failed(topic, answered));
             }
             Self::Show(show, deadline, mut answer) => {
                 let topic = show.topic;
                 let call = worker.submit(show, Some(deadline));
-                let answered = until_answered(call, &mut answer).await;
-                let _ = answer.send(show_answer(topic, answered));
+                let answered = Self::until_answered(call, &mut answer).await;
+                let _ = answer.send(Self::failed(topic, answered));
+            }
+        }
+    }
+
+    /// Awaits `call`, cancelling it if the client waiting on `answer` goes
+    /// away first, and returns once the worker answered.
+    async fn until_answered<T, R>(
+        call: taipe_ipc::Submitted<Queries, R>,
+        answer: &mut oneshot::Sender<T>,
+    ) -> Result<R, taipe_ipc::Error> {
+        let mut call = pin!(call);
+        match select(call.as_mut(), answer.cancellation()).await {
+            Either::Left((answered, _)) => answered,
+            Either::Right(((), _)) => {
+                call.cancel();
+                call.await
+            }
+        }
+    }
+
+    /// Returns what answers the client from what the worker said about a
+    /// request of `topic`.
+    fn failed<T, E: Into<Failure>>(
+        topic: TopicId,
+        answered: Result<Result<T, E>, taipe_ipc::Error>,
+    ) -> Result<T, Failure> {
+        match answered {
+            Ok(answer) => answer.map_err(Into::into),
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => Err(Failure::Deadline),
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => Err(Failure::Unavailable),
+            Err(error) => {
+                error!(?topic, %error, "the query worker did not answer");
+                Err(Failure::Unavailable)
             }
         }
     }
 }
 
-/// Awaits `call`, cancelling it if the client waiting on `answer` goes away
-/// first, and returns once the worker answered.
-async fn until_answered<T, R>(
-    call: taipe_ipc::Submitted<Queries, R>,
-    answer: &mut oneshot::Sender<T>,
-) -> Result<R, taipe_ipc::Error> {
-    let mut call = pin!(call);
-    match select(call.as_mut(), answer.cancellation()).await {
-        Either::Left((answered, _)) => answered,
-        Either::Right(((), _)) => {
-            call.cancel();
-            call.await
+impl From<SearchError> for Failure {
+    fn from(error: SearchError) -> Self {
+        match error {
+            SearchError::Read(ReadError::UnknownTopic) | SearchError::NotIndexed => {
+                Self::NotIndexed
+            }
+            SearchError::Read(ReadError::Storage(_)) => Self::Unavailable,
+            SearchError::StaleCursor(_) | SearchError::CursorOrder => Self::Stale,
+            SearchError::Invalid(detail) => Self::Invalid(detail),
+            SearchError::Interrupted => Self::Deadline,
         }
     }
 }
 
-fn search_answer(
-    topic: taipe_core::log::TopicId,
-    answered: Result<Result<Page, SearchError>, taipe_ipc::Error>,
-) -> Result<Page, Failure> {
-    match answered {
-        Ok(Ok(page)) => Ok(page),
-        Ok(Err(SearchError::Read(ReadError::UnknownTopic) | SearchError::NotIndexed)) => {
-            Err(Failure::NotIndexed)
-        }
-        Ok(Err(SearchError::Read(ReadError::Storage(_)))) => Err(Failure::Unavailable),
-        Ok(Err(SearchError::StaleCursor(_) | SearchError::CursorOrder)) => Err(Failure::Stale),
-        Ok(Err(SearchError::Invalid(detail))) => Err(Failure::Invalid(detail)),
-        Ok(Err(SearchError::Interrupted)) => Err(Failure::Deadline),
-        Err(error) => Err(unanswered(topic, &error)),
-    }
-}
-
-fn show_answer(
-    topic: taipe_core::log::TopicId,
-    answered: Result<Result<Shown, ShowError>, taipe_ipc::Error>,
-) -> Result<Shown, Failure> {
-    match answered {
-        Ok(Ok(shown)) => Ok(shown),
-        Ok(Err(ShowError::Read(ReadError::UnknownTopic) | ShowError::Stale)) => Err(Failure::Stale),
-        Ok(Err(ShowError::Read(ReadError::Storage(_)))) => Err(Failure::Unavailable),
-        Ok(Err(ShowError::NotIndexed)) => Err(Failure::NotIndexed),
-        Ok(Err(ShowError::Invalid(detail))) => Err(Failure::Invalid(detail)),
-        Err(error) => Err(unanswered(topic, &error)),
-    }
-}
-
-fn unanswered(topic: taipe_core::log::TopicId, error: &taipe_ipc::Error) -> Failure {
-    match error {
-        taipe_ipc::Error::Unanswered(Unanswered::Expired) => Failure::Deadline,
-        taipe_ipc::Error::Unanswered(Unanswered::Cancelled) => Failure::Unavailable,
-        error => {
-            error!(?topic, %error, "the query worker did not answer");
-            Failure::Unavailable
+impl From<ShowError> for Failure {
+    fn from(error: ShowError) -> Self {
+        match error {
+            ShowError::Read(ReadError::UnknownTopic) | ShowError::Stale => Self::Stale,
+            ShowError::Read(ReadError::Storage(_)) => Self::Unavailable,
+            ShowError::NotIndexed => Self::NotIndexed,
+            ShowError::Invalid(detail) => Self::Invalid(detail),
         }
     }
 }
 
 impl Session for QueryServer {
+    type Reason = Reason;
+
     fn push(&mut self, bytes: &[u8]) {
         QueryServer::push(self, bytes);
+    }
+
+    fn close(&mut self, reason: Reason) {
+        QueryServer::close(self, reason);
     }
 
     fn drain_output(&mut self, out: &mut Vec<u8>) {
@@ -878,9 +863,4 @@ impl Session for QueryServer {
     fn eof(&mut self) -> Result<(), String> {
         QueryServer::eof(self).map_err(|error| error.to_string())
     }
-}
-
-fn close(connection: &Connection<QueryServer>, reason: Reason) {
-    connection.server.borrow_mut().close(reason);
-    connection.wake();
 }

@@ -2,24 +2,26 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::RetryAfter;
+
 /// Memory the server may hold for requests in flight, shared by every
 /// connection of a front, and the wait it suggests to a collector it turns
 /// away.
 pub struct Budget {
     limit: u64,
     used: Cell<u64>,
-    retry_after_ms: u32,
+    retry_after: RetryAfter,
 }
 
 impl Budget {
     /// Returns a budget of `limit` bytes that turns collectors away for about
-    /// `retry_after`, which caps at `u32::MAX` milliseconds.
+    /// `retry_after`.
     #[must_use]
     pub fn new(limit: u64, retry_after: Duration) -> Rc<Self> {
         Rc::new(Self {
             limit,
             used: Cell::new(0),
-            retry_after_ms: u32::try_from(retry_after.as_millis()).unwrap_or(u32::MAX),
+            retry_after: RetryAfter::new(retry_after),
         })
     }
 
@@ -42,14 +44,11 @@ impl Budget {
         })
     }
 
-    /// Returns the wait to suggest, drawn between half and one and a half of
-    /// the configured one, so that the collectors turned away together do not
-    /// all come back together.
+    /// Returns the wait to suggest to a collector turned away, as
+    /// [`RetryAfter::draw_ms`] draws it.
     #[must_use]
     pub fn retry_after_ms(&self) -> u32 {
-        let base = self.retry_after_ms;
-        let jitter = getrandom::u32().map_or(base / 2, |random| random % base.max(1));
-        (base / 2).saturating_add(jitter)
+        self.retry_after.draw_ms()
     }
 }
 

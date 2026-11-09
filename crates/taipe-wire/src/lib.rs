@@ -5,3 +5,6 @@ pub mod ingest;
 pub mod message;
 pub mod noise;
 pub mod query;
+mod retry;
+
+pub use retry::RetryAfter;

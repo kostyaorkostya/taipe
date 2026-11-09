@@ -12,8 +12,8 @@ use taipe_core::search::{
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::message::{MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::query::{
-    Error, Event, Failure, Hello, QueryClient, QueryServer, Reason, Request, SendError, ShowArgs,
-    Violation,
+    Error, Event, Failure, Hello, QueryClient, QueryServer, Reason, Request, SearchArgs, SendError,
+    ShowArgs, Violation,
 };
 
 const HELLO: Hello = Hello { max_in_flight: 4 };
@@ -54,6 +54,13 @@ fn entry(lsn: u64) -> EntryRef {
     EntryRef {
         lsn: Lsn(lsn),
         topic_chain: Digest::of(&lsn.to_le_bytes()),
+    }
+}
+
+fn unbudgeted(query: Query) -> SearchArgs {
+    SearchArgs {
+        query,
+        budget: None,
     }
 }
 
@@ -164,21 +171,16 @@ fn shown_doc(n: u32, text: &str) -> ShownDoc {
 #[test]
 fn a_search_arrives_as_sent_and_its_page_comes_back() {
     let (mut client, mut server) = connected();
-    let query = full_query();
-    let id = client
-        .search(&query, Some(Duration::from_millis(1500)))
-        .unwrap();
+    let sent = SearchArgs {
+        query: full_query(),
+        budget: Some(Duration::from_millis(1500)),
+    };
+    let id = client.search(&sent).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search {
-        query: read,
-        budget,
-        reply,
-    }) = requests.pop()
-    else {
+    let Some(Request::Search { search, reply }) = requests.pop() else {
         panic!("no search");
     };
-    assert_eq!(*read, query);
-    assert_eq!(budget, Some(Duration::from_millis(1500)));
+    assert_eq!(*search, sent);
 
     let sent = page(vec![hit(3, "s-1", "a connection refused", 2)], 1);
     server.answer_search(reply, Ok(sent.clone()));
@@ -203,20 +205,13 @@ fn an_unset_budget_and_time_ends_read_as_unset() {
         },
         ..Query::default()
     };
-    client.search(&query, None).unwrap();
+    let sent = unbudgeted(query);
+    client.search(&sent).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
-    let [
-        Request::Search {
-            query: read,
-            budget,
-            ..
-        },
-    ] = &requests[..]
-    else {
+    let [Request::Search { search, .. }] = &requests[..] else {
         panic!("no search");
     };
-    assert_eq!(**read, query);
-    assert_eq!(*budget, None);
+    assert_eq!(**search, sent);
 }
 
 #[test]
@@ -250,7 +245,7 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
 #[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
-    let first = client.search(&full_query(), None).unwrap();
+    let first = client.search(&unbudgeted(full_query())).unwrap();
     let second = client
         .show(&ShowArgs {
             entry: entry(1),
@@ -292,7 +287,7 @@ fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClient
         server.drain_output(&mut out);
         client.push(&out);
         client.next_event().unwrap();
-        client.search(&full_query(), None).unwrap();
+        client.search(&unbudgeted(full_query())).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         let mut reader = MessageReader::new();
@@ -460,7 +455,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
 #[test]
 fn a_finished_client_gets_its_answers_then_the_end() {
     let (mut client, mut server) = connected();
-    let id = client.search(&full_query(), None).unwrap();
+    let id = client.search(&unbudgeted(full_query())).unwrap();
     client.finish();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(Request::Search { reply, .. }) = requests.pop() else {
@@ -485,7 +480,7 @@ fn a_finished_client_gets_its_answers_then_the_end() {
 fn the_client_sends_nothing_before_the_hello() {
     let mut client = QueryClient::new();
     assert!(matches!(
-        client.search(&full_query(), None),
+        client.search(&unbudgeted(full_query())),
         Err(SendError::NotReady)
     ));
 }
@@ -493,7 +488,7 @@ fn the_client_sends_nothing_before_the_hello() {
 #[test]
 fn an_answer_past_the_message_cap_is_sent_as_unavailable() {
     let (mut client, mut server) = connected();
-    let id = client.search(&full_query(), None).unwrap();
+    let id = client.search(&unbudgeted(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(Request::Search { reply, .. }) = requests.pop() else {
         panic!("no search");
@@ -514,7 +509,7 @@ fn the_client_refuses_a_cursor_the_server_cannot_have_made() {
     let mut server = QueryServer::new(HELLO);
     let mut client = QueryClient::new();
     pump(&mut client, &mut server);
-    client.search(&full_query(), None).unwrap();
+    client.search(&unbudgeted(full_query())).unwrap();
     let mut out = Vec::new();
     write_message(
         &mut out,
@@ -571,12 +566,16 @@ fn the_largest_query_and_page_each_fit_one_message() {
         ..full_query()
     };
     let (mut client, mut server) = connected();
-    client.search(&largest, Some(Duration::MAX)).unwrap();
+    let largest = SearchArgs {
+        query: largest,
+        budget: Some(Duration::MAX),
+    };
+    client.search(&largest).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { query, reply, .. }) = requests.pop() else {
+    let Some(Request::Search { search, reply }) = requests.pop() else {
         panic!("no search");
     };
-    assert_eq!(*query, largest);
+    assert_eq!(search.query, largest.query);
 
     let snippet = "é".repeat(SNIPPET_BYTES / 2);
     let hits = (0..MAX_LIMIT)

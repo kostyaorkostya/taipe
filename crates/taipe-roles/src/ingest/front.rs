@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 
 use super::{Append, AppendError, Head, Ingest, LogError};
 use crate::acl::{AclError, Authorize};
-use crate::front::{self as shared, Accepting, Connection, Gate, OpenGuard, Session};
+use crate::front::{self as shared, Accepting, Connection, Front as _, Gate, OpenGuard, Session};
 pub use crate::front::{Listener, Source};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -241,7 +241,7 @@ impl Front {
     /// anything is read from it, which tells a prober only that it opened too
     /// many.
     pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
-        shared::run(self, listener, stop).await;
+        self.accept_until(listener, stop).await;
     }
 
     /// Serves a connection on `stream` until it ends. Its handshake must
@@ -262,14 +262,14 @@ impl Front {
         S::ReadHalf: AsyncRead,
         S::WriteHalf: AsyncWrite,
     {
-        shared::serve(self, stream, deadline).await
+        self.serve_stream(stream, deadline).await
     }
 
     /// Ends every open connection with `reason` once it has answered what it
     /// read.
     pub fn close_all(&self, reason: Reason) {
         for (_, connection) in self.connections.borrow().values() {
-            close(connection, reason);
+            connection.close(reason);
         }
     }
 
@@ -290,7 +290,7 @@ impl Front {
             let (read, (), ()) = join3(
                 read,
                 self.call_worker(identity, authorized, answering),
-                answer(connection, answers),
+                connection.answer(answers),
             )
             .await;
             read
@@ -398,17 +398,14 @@ impl shared::Front for Front {
         let session = IngestServer::new(self.hello, Rc::clone(&self.budget));
         let connection = Rc::new(Connection::new(session, transport, reply));
         if self.gate.is_stopping() {
-            close(&connection, Reason::Shutdown);
+            connection.close(Reason::Shutdown);
             return self.drive(identity, &connection, reader, writer).await;
         }
         if self.open.get() >= self.max_connections {
             debug!(?identity, "connection turned away");
-            close(
-                &connection,
-                Reason::Busy {
-                    retry_after_ms: self.budget.retry_after_ms(),
-                },
-            );
+            connection.close(Reason::Busy {
+                retry_after_ms: self.budget.retry_after_ms(),
+            });
             return self.drive(identity, &connection, reader, writer).await;
         }
         let _open = OpenGuard::new(&self.open);
@@ -419,7 +416,7 @@ impl shared::Front for Front {
             .insert(identity, (serial, Rc::clone(&connection)));
         if let Some((_, fenced)) = fenced {
             debug!(?identity, "connection fenced");
-            close(&fenced, Reason::Fenced);
+            fenced.close(Reason::Fenced);
         }
         let served = self.drive(identity, &connection, reader, writer).await;
         let mut connections = self.connections.borrow_mut();
@@ -438,8 +435,14 @@ impl shared::Front for Front {
 }
 
 impl Session for IngestServer {
+    type Reason = Reason;
+
     fn push(&mut self, bytes: &[u8]) {
         IngestServer::push(self, bytes);
+    }
+
+    fn close(&mut self, reason: Reason) {
+        IngestServer::close(self, reason);
     }
 
     fn drain_output(&mut self, out: &mut Vec<u8>) {
@@ -461,29 +464,23 @@ impl Session for IngestServer {
 
 type IngestConnection = Connection<IngestServer>;
 
-fn close(connection: &Connection<IngestServer>, reason: Reason) {
-    connection.server.borrow_mut().close(reason);
-    connection.wake();
-}
-
-/// Gives the server each answer in the order of the requests.
-async fn answer(
-    connection: &Connection<IngestServer>,
-    mut answers: mpsc::UnboundedReceiver<Pending>,
-) {
-    while let Some(pending) = answers.next().await {
-        let (answer, close) = pending.await;
-        {
-            let mut server = connection.server.borrow_mut();
-            match answer {
-                Answer::Head(reply, answer) => server.answer_head(reply, answer),
-                Answer::Append(reply, answer) => server.answer_append(reply, answer),
+impl IngestConnection {
+    /// Gives the server each answer in the order of the requests.
+    async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
+        while let Some(pending) = answers.next().await {
+            let (answer, close) = pending.await;
+            {
+                let mut server = self.server.borrow_mut();
+                match answer {
+                    Answer::Head(reply, answer) => server.answer_head(reply, answer),
+                    Answer::Append(reply, answer) => server.answer_append(reply, answer),
+                }
+                if let Some(reason) = close {
+                    server.close(reason);
+                }
             }
-            if let Some(reason) = close {
-                server.close(reason);
-            }
+            self.wake();
         }
-        connection.wake();
     }
 }
 

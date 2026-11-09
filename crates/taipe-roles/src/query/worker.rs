@@ -6,7 +6,7 @@ use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown}
 use taipe_ipc::{BuildId, Cancels, serve};
 use tracing::{debug, error};
 
-use super::show::{Around, show};
+use super::show::Around;
 use super::{Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch};
 
 /// Searches and reads every topic in `readers`, one request at a time.
@@ -136,7 +136,7 @@ impl Worker<'_> {
             .zip(docs)
             .map(|(entry, docs)| Around { entry, docs })
             .collect();
-        show(request, &around, at, ends)
+        request.shown(&around, at, ends)
     }
 }
 

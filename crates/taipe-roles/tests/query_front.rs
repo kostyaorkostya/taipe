@@ -27,7 +27,9 @@ use taipe_roles::acl::{self, Acl};
 use taipe_roles::query::front::{Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
-use taipe_wire::query::{Event, Failure, Hello, QueryClient, QueryServer, Reason, ShowArgs};
+use taipe_wire::query::{
+    Event, Failure, Hello, QueryClient, QueryServer, Reason, SearchArgs, ShowArgs,
+};
 use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -306,7 +308,7 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
             terms: vec![term.to_owned()],
             ..Query::default()
         };
-        let id = self.client.search(&query, budget).unwrap();
+        let id = self.client.search(&SearchArgs { query, budget }).unwrap();
         self.flush().await;
         id
     }

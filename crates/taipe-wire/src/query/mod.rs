@@ -6,7 +6,9 @@ mod convert;
 mod cursor;
 mod server;
 
-use taipe_core::search::{EntryRef, TextPosition};
+use std::time::Duration;
+
+use taipe_core::search::{EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
 use crate::message;
@@ -18,6 +20,14 @@ pub use server::{QueryServer, Request, SearchReply, ShowReply};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Hello {
     pub max_in_flight: u32,
+}
+
+/// What a query CLI asks to search for: a query, and the time it allows the
+/// search, unset for the server's default.
+#[derive(Clone, PartialEq, Debug)]
+pub struct SearchArgs {
+    pub query: Query,
+    pub budget: Option<Duration>,
 }
 
 /// What a query CLI asks to be shown: an entry a hit named, with up to
@@ -88,6 +98,8 @@ pub enum Violation {
     IdentityLength,
     #[error("a required field is missing: {0}")]
     Missing(&'static str),
+    #[error("kind {0} is not one this build knows")]
+    Kind(i32),
     #[error("a snippet's matches are not pairs of offsets in order")]
     Matches,
     #[error("the server sent a cursor it cannot have made")]
@@ -136,7 +148,9 @@ impl From<Failure> for v1::Failure {
             Failure::NotIndexed => (failure::Reason::NotIndexed, String::new(), 0),
             Failure::Stale => (failure::Reason::Stale, String::new(), 0),
             Failure::Deadline => (failure::Reason::Deadline, String::new(), 0),
-            Failure::Busy { retry_after_ms } => (failure::Reason::Busy, String::new(), retry_after_ms),
+            Failure::Busy { retry_after_ms } => {
+                (failure::Reason::Busy, String::new(), retry_after_ms)
+            }
         };
         Self {
             reason: reason.into(),

@@ -1,14 +1,12 @@
 use std::collections::VecDeque;
-use std::time::Duration;
-
-use taipe_core::search::{Page, Query, Shown};
+use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
 };
 
-use super::convert::{Refusal, page_to_wire, search_request, show_request, shown_to_wire};
-use super::{Error, Failure, Hello, Reason, ShowArgs, Violation};
+use super::convert::{Refusal, Wire};
+use super::{Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
 /// The server's end of one query connection.
@@ -35,10 +33,8 @@ struct Slot {
 
 #[derive(Debug)]
 pub enum Request {
-    /// `budget` is unset for the server's default.
     Search {
-        query: Box<Query>,
-        budget: Option<Duration>,
+        search: Box<SearchArgs>,
         reply: SearchReply,
     },
     Show {
@@ -168,7 +164,7 @@ impl QueryServer {
     )]
     pub fn answer_search(&mut self, reply: SearchReply, answer: Result<Page, Failure>) {
         let body = match answer {
-            Ok(page) => query_response::Body::Search(page_to_wire(&page)),
+            Ok(page) => query_response::Body::Search(page.to_wire()),
             Err(failure) => query_response::Body::Failure(failure.into()),
         };
         self.answer(reply.id, body);
@@ -180,7 +176,7 @@ impl QueryServer {
     )]
     pub fn answer_show(&mut self, reply: ShowReply, answer: Result<Shown, Failure>) {
         let body = match answer {
-            Ok(shown) => query_response::Body::Show(shown_to_wire(&shown)),
+            Ok(shown) => query_response::Body::Show(shown.to_wire()),
             Err(failure) => query_response::Body::Failure(failure.into()),
         };
         self.answer(reply.id, body);
@@ -211,21 +207,17 @@ impl QueryServer {
         self.last_id = Some(id);
         let decoded = match request.body {
             None => Err(Failure::Unsupported),
-            Some(query_request::Body::Search(search)) => match search_request(search) {
-                Ok((query, budget)) => Ok(Request::Search {
-                    query: Box::new(query),
-                    budget,
+            Some(query_request::Body::Search(search)) => match SearchArgs::from_wire(search) {
+                Ok(search) => Ok(Request::Search {
+                    search: Box::new(search),
                     reply: SearchReply { id },
                 }),
                 Err(refusal) => Err(Self::refused(refusal)?),
             },
-            Some(query_request::Body::Show(show)) => match show_request(&show) {
-                Ok(show) => Ok(Request::Show {
-                    show,
-                    reply: ShowReply { id },
-                }),
-                Err(refusal) => Err(Self::refused(refusal)?),
-            },
+            Some(query_request::Body::Show(show)) => Ok(Request::Show {
+                show: ShowArgs::from_wire(show)?,
+                reply: ShowReply { id },
+            }),
         };
         match decoded {
             Ok(request) => {

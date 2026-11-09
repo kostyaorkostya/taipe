@@ -74,3 +74,15 @@ pub struct TextPosition {
     pub doc: u32,
     pub offset: u64,
 }
+
+impl TextPosition {
+    /// Returns the place `offset` bytes into the text of doc `doc` of an
+    /// entry, which has no more than 256 docs.
+    #[must_use]
+    pub fn new(doc: usize, offset: usize) -> Self {
+        Self {
+            doc: u32::try_from(doc).unwrap_or(u32::MAX),
+            offset: offset as u64,
+        }
+    }
+}

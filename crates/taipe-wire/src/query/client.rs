@@ -1,16 +1,13 @@
 use std::collections::VecDeque;
-use std::time::Duration;
 
-use taipe_core::search::{Page, Query, Shown};
+use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
 };
 
-use super::convert::{
-    page_from_wire, search_request_to_wire, show_request_to_wire, shown_from_wire,
-};
-use super::{Error, Failure, Hello, Reason, ShowArgs, Violation};
+use super::convert::Wire;
+use super::{Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
 use crate::message::{MessageReader, write_message};
 
 /// The query CLI's end of one query connection.
@@ -108,16 +105,15 @@ impl QueryClient {
         self.ended
     }
 
-    /// Asks for a page of `query`, allowing it `budget`, or the server's
-    /// default, and returns the request's id.
+    /// Asks for a page of what `search` names, and returns the request's id.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::TooLarge`] for a query past the core's caps that does not
     /// fit one message. Nothing is sent then.
-    pub fn search(&mut self, query: &Query, budget: Option<Duration>) -> Result<u64, SendError> {
-        let body = query_request::Body::Search(search_request_to_wire(query, budget));
+    pub fn search(&mut self, search: &SearchArgs) -> Result<u64, SendError> {
+        let body = query_request::Body::Search(search.to_wire());
         self.request(body, Kind::Search)
     }
 
@@ -127,7 +123,7 @@ impl QueryClient {
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
     pub fn show(&mut self, show: &ShowArgs) -> Result<u64, SendError> {
-        let body = query_request::Body::Show(show_request_to_wire(show));
+        let body = query_request::Body::Show(show.to_wire());
         self.request(body, Kind::Show)
     }
 
@@ -226,7 +222,7 @@ impl QueryClient {
         let event = match (kind, response.body) {
             (Kind::Search, Some(query_response::Body::Search(page))) => Event::Search {
                 id,
-                answer: Ok(page_from_wire(page)?),
+                answer: Ok(Page::from_wire(page)?),
             },
             (Kind::Search, Some(query_response::Body::Failure(failure))) => Event::Search {
                 id,
@@ -234,7 +230,7 @@ impl QueryClient {
             },
             (Kind::Show, Some(query_response::Body::Show(shown))) => Event::Show {
                 id,
-                answer: Ok(shown_from_wire(shown)?),
+                answer: Ok(Shown::from_wire(shown)?),
             },
             (Kind::Show, Some(query_response::Body::Failure(failure))) => Event::Show {
                 id,

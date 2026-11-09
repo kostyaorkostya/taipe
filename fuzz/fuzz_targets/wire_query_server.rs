@@ -61,8 +61,8 @@ impl Answering<'_> {
     fn step(&mut self, server: &mut QueryServer) {
         loop {
             match server.next_request() {
-                Ok(Some(Request::Search { query, reply, .. })) => {
-                    if let Some(time) = &query.filter.time {
+                Ok(Some(Request::Search { search, reply })) => {
+                    if let Some(time) = &search.query.filter.time {
                         assert!(time.start <= time.end, "an inverted time range is refused");
                     }
                     self.pending.push(Reply::Search(reply));

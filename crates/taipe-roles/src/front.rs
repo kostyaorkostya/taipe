@@ -183,204 +183,206 @@ pub(crate) trait Front: 'static {
     /// Ends every open connection once it has answered what it read, as the
     /// server is going away.
     fn shut_down(&self);
-}
 
-/// Accepts connections on `listener` and serves each on a task of its own,
-/// until `stop` resolves; then drains them.
-///
-/// Each gets the server's handshake timeout from when it is accepted. At the
-/// cap on handshakes in progress the front stops accepting, so that new
-/// connections wait in the listener's backlog holding nothing; past the cap
-/// for one source a new connection from it is closed before anything is
-/// read from it, which tells a prober only that it opened too many.
-pub(crate) async fn run<F: Front, L: Listener>(
-    front: &Rc<F>,
-    listener: L,
-    stop: impl Future<Output = ()>,
-) {
-    let gate = front.gate();
-    let handshakes = Rc::new(Handshakes::<L::Peer> {
-        max_per_source: gate.accepting.max_handshakes_per_source.get(),
-        count: Cell::new(0),
-        by_source: RefCell::default(),
-        ended: Event::new(),
-    });
-    let mut stop = pin!(stop);
-    loop {
-        while handshakes.count.get() >= gate.accepting.max_handshakes.get() {
-            let ended = handshakes.ended.listen();
-            if handshakes.count.get() < gate.accepting.max_handshakes.get() {
+    /// Accepts connections on `listener` and serves each on a task of its
+    /// own, until `stop` resolves; then drains them.
+    ///
+    /// Each gets the server's handshake timeout from when it is accepted. At
+    /// the cap on handshakes in progress the front stops accepting, so that
+    /// new connections wait in the listener's backlog holding nothing; past
+    /// the cap for one source a new connection from it is closed before
+    /// anything is read from it, which tells a prober only that it opened
+    /// too many.
+    async fn accept_until<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>)
+    where
+        Self: Sized,
+    {
+        let gate = self.gate();
+        let handshakes = Rc::new(Handshakes::<L::Peer> {
+            max_per_source: gate.accepting.max_handshakes_per_source.get(),
+            count: Cell::new(0),
+            by_source: RefCell::default(),
+            ended: Event::new(),
+        });
+        let mut stop = pin!(stop);
+        loop {
+            while handshakes.count.get() >= gate.accepting.max_handshakes.get() {
+                let ended = handshakes.ended.listen();
+                if handshakes.count.get() < gate.accepting.max_handshakes.get() {
+                    break;
+                }
+                if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
+                    return self.drain().await;
+                }
+            }
+            let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
+                Either::Left((accepted, _)) => accepted,
+                Either::Right(((), _)) => return self.drain().await,
+            };
+            let (stream, source) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    warn!(%error, "cannot accept a connection");
+                    compio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
+            let Some(slot) = HandshakeSlot::take(&handshakes, source.clone()) else {
+                debug!(%source, "too many handshakes from one source");
+                continue;
+            };
+            let deadline = Instant::now() + gate.handshake_timeout;
+            let task = TaskGuard::new(self);
+            compio::runtime::spawn(async move {
+                if let Err(error) = task.0.serve_counted(stream, deadline, Some(slot)).await {
+                    debug!(%source, %error, "connection failed");
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Serves a connection on `stream` until it ends. Its handshake must
+    /// complete by `deadline`, or the connection closes as it would after a
+    /// bad hello.
+    ///
+    /// The stream's halves must make progress independently, as those of
+    /// `UnixStream` and `TcpStream` do.
+    async fn serve_stream<S>(&self, stream: S, deadline: Instant) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
+        self.serve_counted::<S, ()>(stream, deadline, None).await
+    }
+
+    /// Stops the accept loop's connections: those shaking hands close at
+    /// once, the others end once they have answered what they read. Those
+    /// still open after the drain timeout are dropped where they are.
+    /// Returns once none is left.
+    async fn drain(&self) {
+        let gate = self.gate();
+        gate.stopping.clone().cancel();
+        self.shut_down();
+        let mut drained = pin!(compio::time::sleep(gate.accepting.drain_timeout));
+        loop {
+            let ended = gate.task_ended.listen();
+            if gate.tasks.get() == 0 {
+                return;
+            }
+            if let Either::Right(((), _)) = select(pin!(ended), drained.as_mut()).await {
                 break;
             }
-            if let Either::Right(((), _)) = select(pin!(ended), stop.as_mut()).await {
-                return drain(&**front).await;
+        }
+        warn!(
+            connections = gate.tasks.get(),
+            "dropping connections still open after the drain timeout"
+        );
+        gate.aborting.clone().cancel();
+        while gate.tasks.get() > 0 {
+            let ended = gate.task_ended.listen();
+            if gate.tasks.get() > 0 {
+                ended.await;
             }
         }
-        let accepted = match select(pin!(listener.accept()), stop.as_mut()).await {
-            Either::Left((accepted, _)) => accepted,
-            Either::Right(((), _)) => return drain(&**front).await,
+    }
+
+    /// Serves as [`serve_stream`](Self::serve_stream) does, counting the
+    /// connection among the handshakes in progress through `slot` until its
+    /// handshake ends.
+    async fn serve_counted<S, P: Hash + Eq>(
+        &self,
+        stream: S,
+        deadline: Instant,
+        slot: Option<HandshakeSlot<P>>,
+    ) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
+        let served = pin!(self.serve_until_aborted(stream, deadline, slot));
+        match select(served, self.gate().aborting.clone().wait()).await {
+            Either::Left((served, _)) => served,
+            Either::Right(((), _)) => Ok(()),
+        }
+    }
+
+    async fn serve_until_aborted<S, P: Hash + Eq>(
+        &self,
+        stream: S,
+        deadline: Instant,
+        slot: Option<HandshakeSlot<P>>,
+    ) -> io::Result<()>
+    where
+        S: Splittable,
+        S::ReadHalf: AsyncRead,
+        S::WriteHalf: AsyncWrite,
+    {
+        let gate = self.gate();
+        let (mut reader, writer) = stream.split();
+        let established = {
+            let handshake = pin!(gate.handshake(&mut reader));
+            let timeout = pin!(compio::time::sleep_until(deadline));
+            let stopped = gate.stopping.clone().wait();
+            let ends = pin!(select(timeout, stopped));
+            match select(handshake, ends).await {
+                Either::Left((established, _)) => established?,
+                Either::Right(_) => None,
+            }
         };
-        let (stream, source) = match accepted {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                warn!(%error, "cannot accept a connection");
-                compio::time::sleep(ACCEPT_BACKOFF).await;
+        drop(slot);
+        let Some((identity, transport, reply)) = established else {
+            return Ok(());
+        };
+        self.established(identity, transport, reply, reader, writer)
+            .await
+    }
+}
+
+impl Gate {
+    /// Reads the client's hello and, if the ACL server allows the key and
+    /// clock, returns the identity with the transport and message 2. A hello
+    /// that is bad or refused gets no reply: everything after it is read and
+    /// discarded until the client hangs up, when this returns `None`.
+    async fn handshake(
+        &self,
+        reader: &mut impl AsyncRead,
+    ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
+        let mut handshake = ServerHandshake::new(self.service, &self.key);
+        let mut chunk = Vec::with_capacity(READ_CHUNK);
+        loop {
+            chunk.clear();
+            let BufResult(read, back) = reader.read(chunk).await;
+            chunk = back;
+            if read? == 0 {
+                return Ok(None);
+            }
+            handshake.push(&chunk);
+            let Hello::Arrived {
+                key,
+                timestamp,
+                hash,
+            } = handshake.hello()
+            else {
                 continue;
+            };
+            let hello = acl::Hello {
+                key: PublicKey(key),
+                timestamp,
+                hash,
+            };
+            match self.acl.call(hello).await {
+                Ok(Ok(identity)) => {
+                    let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
+                    return Ok(Some((identity, transport, reply)));
+                }
+                Ok(Err(refused)) => debug!(%refused, "handshake refused"),
+                Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
             }
-        };
-        let Some(slot) = HandshakeSlot::take(&handshakes, source.clone()) else {
-            debug!(%source, "too many handshakes from one source");
-            continue;
-        };
-        let deadline = Instant::now() + gate.handshake_timeout;
-        let task = TaskGuard::new(front);
-        compio::runtime::spawn(async move {
-            if let Err(error) = serve_counted(&*task.0, stream, deadline, Some(slot)).await {
-                debug!(%source, %error, "connection failed");
-            }
-        })
-        .detach();
-    }
-}
-
-/// Serves a connection on `stream` until it ends. Its handshake must
-/// complete by `deadline`, or the connection closes as it would after a bad
-/// hello.
-///
-/// The stream's halves must make progress independently, as those of
-/// `UnixStream` and `TcpStream` do.
-pub(crate) async fn serve<F: Front, S>(front: &F, stream: S, deadline: Instant) -> io::Result<()>
-where
-    S: Splittable,
-    S::ReadHalf: AsyncRead,
-    S::WriteHalf: AsyncWrite,
-{
-    serve_counted::<F, S, ()>(front, stream, deadline, None).await
-}
-
-/// Stops the accept loop's connections: those shaking hands close at once,
-/// the others end once they have answered what they read. Those still open
-/// after the drain timeout are dropped where they are. Returns once none is
-/// left.
-async fn drain<F: Front>(front: &F) {
-    let gate = front.gate();
-    gate.stopping.clone().cancel();
-    front.shut_down();
-    let mut drained = pin!(compio::time::sleep(gate.accepting.drain_timeout));
-    loop {
-        let ended = gate.task_ended.listen();
-        if gate.tasks.get() == 0 {
-            return;
+            handshake.refuse();
         }
-        if let Either::Right(((), _)) = select(pin!(ended), drained.as_mut()).await {
-            break;
-        }
-    }
-    warn!(
-        connections = gate.tasks.get(),
-        "dropping connections still open after the drain timeout"
-    );
-    gate.aborting.clone().cancel();
-    while gate.tasks.get() > 0 {
-        let ended = gate.task_ended.listen();
-        if gate.tasks.get() > 0 {
-            ended.await;
-        }
-    }
-}
-
-/// Serves as [`serve`] does, counting the connection among the handshakes
-/// in progress through `slot` until its handshake ends.
-async fn serve_counted<F: Front, S, P: Hash + Eq>(
-    front: &F,
-    stream: S,
-    deadline: Instant,
-    slot: Option<HandshakeSlot<P>>,
-) -> io::Result<()>
-where
-    S: Splittable,
-    S::ReadHalf: AsyncRead,
-    S::WriteHalf: AsyncWrite,
-{
-    let served = pin!(serve_until_aborted(front, stream, deadline, slot));
-    match select(served, front.gate().aborting.clone().wait()).await {
-        Either::Left((served, _)) => served,
-        Either::Right(((), _)) => Ok(()),
-    }
-}
-
-async fn serve_until_aborted<F: Front, S, P: Hash + Eq>(
-    front: &F,
-    stream: S,
-    deadline: Instant,
-    slot: Option<HandshakeSlot<P>>,
-) -> io::Result<()>
-where
-    S: Splittable,
-    S::ReadHalf: AsyncRead,
-    S::WriteHalf: AsyncWrite,
-{
-    let gate = front.gate();
-    let (mut reader, writer) = stream.split();
-    let established = {
-        let handshake = pin!(handshake(gate, &mut reader));
-        let timeout = pin!(compio::time::sleep_until(deadline));
-        let stopped = gate.stopping.clone().wait();
-        let ends = pin!(select(timeout, stopped));
-        match select(handshake, ends).await {
-            Either::Left((established, _)) => established?,
-            Either::Right(_) => None,
-        }
-    };
-    drop(slot);
-    let Some((identity, transport, reply)) = established else {
-        return Ok(());
-    };
-    front
-        .established(identity, transport, reply, reader, writer)
-        .await
-}
-
-/// Reads the client's hello and, if its ACL server allows the key and clock,
-/// returns the identity with the transport and message 2. A hello that is
-/// bad or refused gets no reply: everything after it is read and discarded
-/// until the client hangs up, when this returns `None`.
-async fn handshake(
-    gate: &Gate,
-    reader: &mut impl AsyncRead,
-) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-    let mut handshake = ServerHandshake::new(gate.service, &gate.key);
-    let mut chunk = Vec::with_capacity(READ_CHUNK);
-    loop {
-        chunk.clear();
-        let BufResult(read, back) = reader.read(chunk).await;
-        chunk = back;
-        if read? == 0 {
-            return Ok(None);
-        }
-        handshake.push(&chunk);
-        let Hello::Arrived {
-            key,
-            timestamp,
-            hash,
-        } = handshake.hello()
-        else {
-            continue;
-        };
-        let hello = acl::Hello {
-            key: PublicKey(key),
-            timestamp,
-            hash,
-        };
-        match gate.acl.call(hello).await {
-            Ok(Ok(identity)) => {
-                let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
-                return Ok(Some((identity, transport, reply)));
-            }
-            Ok(Err(refused)) => debug!(%refused, "handshake refused"),
-            Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
-        }
-        handshake.refuse();
     }
 }
 
@@ -395,7 +397,7 @@ struct Handshakes<P> {
 
 /// Counts a connection among the handshakes in progress until it is
 /// dropped.
-struct HandshakeSlot<P: Hash + Eq> {
+pub(crate) struct HandshakeSlot<P: Hash + Eq> {
     handshakes: Rc<Handshakes<P>>,
     source: P,
 }
@@ -470,7 +472,13 @@ impl Drop for OpenGuard<'_> {
 
 /// A protocol's server end of one connection, as a sans-IO state machine.
 pub(crate) trait Session {
+    /// Why the server ends a connection.
+    type Reason;
+
     fn push(&mut self, bytes: &[u8]);
+    /// Stops reading requests, and ends the connection with `reason` once
+    /// every request read is answered.
+    fn close(&mut self, reason: Self::Reason);
     fn drain_output(&mut self, out: &mut Vec<u8>);
     fn wants_input(&self) -> bool;
     fn is_finished(&self) -> bool;
@@ -508,6 +516,12 @@ impl<S: Session> Connection<S> {
     pub fn wake(&self) {
         self.readable.notify(usize::MAX);
         self.writable.notify(usize::MAX);
+    }
+
+    /// Ends the connection with `reason` once it has answered what it read.
+    pub fn close(&self, reason: S::Reason) {
+        self.server.borrow_mut().close(reason);
+        self.wake();
     }
 
     /// Reads requests while the server wants them, calling `take` before

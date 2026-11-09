@@ -35,7 +35,9 @@ use taipe_sqlite::{
 use taipe_sys::SharedTable;
 use taipe_wire::ingest::{Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
-use taipe_wire::query::{Event as QueryEvent, QueryClient, Reason as QueryReason, ShowArgs};
+use taipe_wire::query::{
+    Event as QueryEvent, QueryClient, Reason as QueryReason, SearchArgs, ShowArgs,
+};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -886,7 +888,12 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()
     };
-    client.search(&query, None).unwrap();
+    client
+        .search(&SearchArgs {
+            query,
+            budget: None,
+        })
+        .unwrap();
     let Some(QueryEvent::Search {
         answer: Ok(page), ..
     }) = query_event(&mut client, &mut transport, &mut stream).await
