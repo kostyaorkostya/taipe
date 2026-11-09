@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::slice;
 use std::time::Duration;
 
 use argh::FromArgs;
@@ -225,15 +226,14 @@ impl AdminArgs {
                 topic_json(&admin.ask(request)?)
             }
             AdminCommand::Identity(identity) => {
-                let topics = admin.all_topics()?;
-                let names = topic_names(&topics);
                 let request = match identity.command {
                     IdentityCommand::Issue(issue) => {
-                        let issued = admin.ask(AdminRequest::IssueIdentity {
+                        let issued: Issued = admin.ask(AdminRequest::IssueIdentity {
                             name: issue.name,
                             capabilities: issue.caps,
                             topic: issue.topic,
                         })?;
+                        let names = admin.topic_names(slice::from_ref(&issued.identity));
                         admin.print(&issued_json(&issued, &names));
                         return Ok(());
                     }
@@ -255,6 +255,7 @@ impl AdminArgs {
                             admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
                                 after: last.map(|identity| identity.id),
                             })?;
+                        let names = admin.topic_names(&identities);
                         let listed = identities
                             .iter()
                             .map(|identity| identity_json(identity, &names))
@@ -263,7 +264,9 @@ impl AdminArgs {
                         return Ok(());
                     }
                 };
-                identity_json(&admin.ask(request)?, &names)
+                let changed: Identity = admin.ask(request)?;
+                let names = admin.topic_names(slice::from_ref(&changed));
+                identity_json(&changed, &names)
             }
             AdminCommand::Audit(audit) => {
                 let records = admin.all(|last: Option<&Audited>| AdminRequest::ReadAudit {
@@ -384,19 +387,30 @@ impl Connection {
             after: last.map(|topic| topic.id),
         })
     }
-}
 
-/// Returns the names of `topics` by id, to name an identity's topic.
-fn topic_names(topics: &[Topic]) -> HashMap<TopicId, &str> {
-    topics
-        .iter()
-        .map(|topic| (topic.id, topic.name.as_str()))
-        .collect()
+    /// Returns the names of the topics `identities` hold, by id, asking for
+    /// them only if one holds a topic. They name the answer to a request
+    /// already carried out, so failing to ask is only warned of.
+    fn topic_names(&mut self, identities: &[Identity]) -> HashMap<TopicId, String> {
+        if identities.iter().all(|identity| identity.topic.is_none()) {
+            return HashMap::new();
+        }
+        match self.all_topics() {
+            Ok(topics) => topics
+                .into_iter()
+                .map(|topic| (topic.id, topic.name))
+                .collect(),
+            Err(error) => {
+                eprintln!("taipe-server admin: cannot name the topics: {error}");
+                HashMap::new()
+            }
+        }
+    }
 }
 
 /// Returns the credential `issue` prints: the private key, held nowhere
 /// else, and the server's public key, which the client pins.
-fn issued_json(issued: &Issued, topics: &HashMap<TopicId, &str>) -> Value {
+fn issued_json(issued: &Issued, topics: &HashMap<TopicId, String>) -> Value {
     json!({
         "identity": identity_json(&issued.identity, topics),
         "private_key": hex::encode(issued.private_key.as_slice()),
@@ -417,14 +431,14 @@ fn topic_json(topic: &Topic) -> Value {
     json!({ "id": hex::encode(topic.id.0), "name": topic.name, "deleted": topic.deleted })
 }
 
-fn identity_json(identity: &Identity, topics: &HashMap<TopicId, &str>) -> Value {
+fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Value {
     json!({
         "id": hex::encode(identity.id.0),
         "name": identity.name,
         "public_key": hex::encode(identity.key.0),
         "capabilities": caps_json(identity.capabilities),
         "topic": identity.topic.map(|topic| hex::encode(topic.0)),
-        "topic_name": identity.topic.and_then(|topic| topics.get(&topic).copied()),
+        "topic_name": identity.topic.and_then(|topic| topics.get(&topic)),
         "revoked": identity.revoked,
     })
 }
