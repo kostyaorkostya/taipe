@@ -1,5 +1,10 @@
-//! The server's unsafe code, behind safe types: memory its processes share.
+//! The server's unsafe code, behind safe types: memory its processes share,
+//! and the descriptors they inherit.
 #![allow(unsafe_code)]
+
+mod inherit;
+
+pub use inherit::{InheritError, Inherited};
 
 use std::io;
 use std::ops::Deref;
