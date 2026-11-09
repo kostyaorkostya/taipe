@@ -487,7 +487,7 @@ impl<P: Hash + Eq> Drop for HandshakeSlot<P> {
             }
         }
         self.handshakes.count.set(self.handshakes.count.get() - 1);
-        self.handshakes.ended.notify(usize::MAX);
+        self.handshakes.ended.notify_all();
     }
 }
 
@@ -507,7 +507,7 @@ impl<F: Front> Drop for TaskGuard<F> {
     fn drop(&mut self) {
         let gate = self.0.gate();
         gate.tasks.set(gate.tasks.get() - 1);
-        gate.task_ended.notify(usize::MAX);
+        gate.task_ended.notify_all();
     }
 }
 
@@ -586,8 +586,8 @@ impl<S: Session> Connection<S> {
 
     /// Wakes the tasks serving the connection, as after its server changed.
     pub fn wake(&self) {
-        self.readable.notify(usize::MAX);
-        self.writable.notify(usize::MAX);
+        self.readable.notify_all();
+        self.writable.notify_all();
     }
 
     /// Ends the connection with `reason` once it has answered what it read.
@@ -615,7 +615,7 @@ impl<S: Session> Connection<S> {
         let mut data = Vec::new();
         loop {
             take();
-            self.writable.notify(usize::MAX);
+            self.writable.notify_all();
             if self.server.borrow().is_finished() {
                 return Ok(());
             }
@@ -636,7 +636,7 @@ impl<S: Session> Connection<S> {
                 if let Err(error) = self.server.borrow_mut().eof() {
                     debug!(?identity, %error, "connection cut short");
                 }
-                self.writable.notify(usize::MAX);
+                self.writable.notify_all();
                 return Ok(());
             }
             data.clear();
@@ -669,7 +669,7 @@ impl<S: Session> Connection<S> {
                 server.is_finished()
             };
             if !plaintext.is_empty() {
-                self.readable.notify(usize::MAX);
+                self.readable.notify_all();
                 self.transport
                     .borrow_mut()
                     .seal(&plaintext, &mut batch)
@@ -689,7 +689,7 @@ impl<S: Session> Connection<S> {
                 batch.clear();
                 batch.shrink_to(KEPT_CAPACITY);
                 self.sending.set(0);
-                self.readable.notify(usize::MAX);
+                self.readable.notify_all();
             }
             if finished {
                 return writer.shutdown().await;

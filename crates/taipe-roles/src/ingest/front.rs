@@ -198,7 +198,7 @@ impl Front {
     ) -> io::Result<()> {
         let (authorizing, authorized) = mpsc::unbounded();
         let (answering, answers) = mpsc::unbounded();
-        connection.writable.notify(usize::MAX);
+        connection.writable.notify_all();
         let work = async {
             let read = connection.read(identity, reader, move || {
                 self.take_requests(identity, connection, &authorizing);

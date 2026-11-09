@@ -207,7 +207,7 @@ impl<P: Protocol> Client<P> {
     pub fn close(&self) {
         let shared = &self.0.0;
         shared.hung_up.set(true);
-        shared.wake_writer.notify(usize::MAX);
+        shared.wake_writer.notify_all();
     }
 
     fn queue<M: Method<P>>(
@@ -240,7 +240,7 @@ impl<P: Protocol> Client<P> {
             Ok(())
         });
         shared.pending.borrow_mut().push_back((id, decode));
-        shared.wake_writer.notify(usize::MAX);
+        shared.wake_writer.notify_all();
         let cancel = CancelOnDrop {
             shared: shared.cancels.is_some().then(|| Rc::clone(shared)),
             id,
@@ -330,7 +330,7 @@ impl<P: Protocol> Clone for Client<P> {
 impl<P: Protocol> Drop for Handle<P> {
     fn drop(&mut self) {
         self.0.hung_up.set(true);
-        self.0.wake_writer.notify(usize::MAX);
+        self.0.wake_writer.notify_all();
     }
 }
 
@@ -339,7 +339,7 @@ impl<P: Protocol> Shared<P> {
         self.closed.set(true);
         self.pending.borrow_mut().clear();
         self.outgoing.borrow_mut().clear();
-        self.wake_writer.notify(usize::MAX);
+        self.wake_writer.notify_all();
     }
 }
 

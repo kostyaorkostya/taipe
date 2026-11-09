@@ -322,7 +322,7 @@ impl Front {
     ) -> io::Result<()> {
         let (requests, received) = mpsc::unbounded();
         let active = &Cell::new(Instant::now());
-        connection.writable.notify(usize::MAX);
+        connection.writable.notify_all();
         let work = async {
             let read = connection.read(identity, reader, move || {
                 let mut server = connection.server.borrow_mut();
@@ -467,7 +467,7 @@ impl Front {
             .borrow_mut()
             .push(topic, identity, deadline, job);
         match pushed {
-            Ok(_) => self.work.changed.notify(usize::MAX),
+            Ok(_) => self.work.changed.notify_all(),
             Err(job) => {
                 debug!(?topic, ?identity, "request refused as busy");
                 job.fail(Failure::Busy {
@@ -610,7 +610,7 @@ impl Work {
                         let started = Instant::now();
                         item.run(&work.workers[lane], deadline).await;
                         work.scheduler.borrow_mut().done(ticket, started.elapsed());
-                        work.changed.notify(usize::MAX);
+                        work.changed.notify_all();
                     })
                     .detach();
                 }
