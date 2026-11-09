@@ -558,11 +558,10 @@ impl<S: Session> Connection<S> {
             let BufResult(read, back) = reader.read(chunk).await;
             chunk = back;
             if read? == 0 {
-                let ended = self.transport.borrow().end();
-                let ended = ended
-                    .map_err(|error| error.to_string())
-                    .and_then(|()| self.server.borrow_mut().eof());
-                if let Err(error) = ended {
+                if let Err(error) = self.transport.borrow().end() {
+                    debug!(?identity, %error, "connection cut inside a frame");
+                }
+                if let Err(error) = self.server.borrow_mut().eof() {
                     debug!(?identity, %error, "connection cut short");
                 }
                 self.writable.notify(usize::MAX);

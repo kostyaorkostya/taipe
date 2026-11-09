@@ -509,12 +509,7 @@ async fn a_frame_that_fails_ends_the_connection() {
     *frame.last_mut().unwrap() ^= 1;
     let BufResult(written, _) = cli.stream.write_all(frame).await;
     written.unwrap();
-    loop {
-        let BufResult(read, _) = within_limit(cli.stream.read(Vec::with_capacity(1 << 16))).await;
-        if read.unwrap() == 0 {
-            break;
-        }
-    }
+    read_until_closed(&mut cli.stream).await;
 }
 
 #[compio::test]
@@ -571,4 +566,27 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
             Some(Event::Show { answer: Ok(_), .. })
         ));
     }
+}
+
+/// Reads `stream` until the server closes it.
+async fn read_until_closed(stream: &mut UnixStream) {
+    loop {
+        let BufResult(read, _) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
+        if read.unwrap() == 0 {
+            return;
+        }
+    }
+}
+
+#[compio::test]
+async fn a_stream_cut_inside_a_frame_ends_the_connection() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    let mut frame = Vec::new();
+    cli.transport.seal(b"bytes", &mut frame).unwrap();
+    frame.truncate(frame.len() / 2);
+    let BufResult(written, _) = cli.stream.write_all(frame).await;
+    written.unwrap();
+    cli.stream.shutdown().await.unwrap();
+    read_until_closed(&mut cli.stream).await;
 }
