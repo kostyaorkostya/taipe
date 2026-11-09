@@ -36,6 +36,7 @@ struct Server {
     starter: Child,
     lines: Arc<Mutex<Vec<serde_json::Value>>>,
     ingest: SocketAddr,
+    query: SocketAddr,
     public: [u8; 32],
 }
 
@@ -87,6 +88,7 @@ impl Server {
             starter,
             lines,
             ingest,
+            query,
             public,
         }
     }
@@ -326,6 +328,74 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
             Kept::Whole("{\"second\":2}\n".into())
         ]
     );
+}
+
+/// Returns what each descriptor of process `pid` names, as `readlink`
+/// shows it, such as `socket:[123]` or a path.
+fn descriptors(pid: i32) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .map(|target| target.display().to_string())
+        .collect()
+}
+
+/// Returns the socket inode of the TCP listener on `address`, from
+/// `/proc/net/tcp`.
+fn listener_inode(address: SocketAddr) -> String {
+    let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let local = format!("0100007F:{:04X}", address.port());
+    let line = tcp
+        .lines()
+        .find(|line| {
+            line.split_whitespace().nth(1) == Some(&local)
+                && line.split_whitespace().nth(3) == Some("0A")
+        })
+        .unwrap_or_else(|| panic!("no listener on {address}"));
+    format!("socket:[{}]", line.split_whitespace().nth(9).unwrap())
+}
+
+#[test]
+fn each_process_holds_only_what_it_was_handed() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    server.reported("spawned", 7);
+    let key = dir.path().join("server.key").display().to_string();
+    let ingest = listener_inode(server.ingest);
+    let query = listener_inode(server.query);
+    let deadline = Instant::now() + WITHIN;
+    for role in [
+        "ingest-worker",
+        "ingest-acl",
+        "ingest-front",
+        "query-worker",
+        "query-acl",
+        "query-front",
+        "indexer",
+    ] {
+        let pid = server.pid_of(role);
+        loop {
+            let held = descriptors(pid);
+            let holds_key = held.contains(&key);
+            let listening = (held.contains(&ingest), held.contains(&query));
+            let expected = match role {
+                "ingest-front" => (true, false),
+                "query-front" => (false, true),
+                _ => (false, false),
+            };
+            if !holds_key && listening == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{role} holds {held:?}, the key {key}, listeners {ingest} {query}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
@@ -533,16 +533,28 @@ impl Starter {
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
         }
+        let spawned = all
+            .iter()
+            .try_for_each(|(_, fd)| fcntl_setfd(fd, FdFlags::empty()))
+            .map_err(io::Error::from)
+            .and_then(|()| command.spawn());
+        let mut restored = Ok(());
         for (_, fd) in &all {
-            fcntl_setfd(fd, fcntl_getfd(fd)? - FdFlags::CLOEXEC)?;
+            if let Err(error) = fcntl_setfd(fd, FdFlags::CLOEXEC) {
+                restored = Err(io::Error::from(error));
+            }
         }
-        let spawned = command.spawn();
-        for (_, fd) in &all {
-            fcntl_setfd(fd, fcntl_getfd(fd)? | FdFlags::CLOEXEC)?;
-        }
-        let child = spawned?;
-        let pid = Pid::from_child(&child);
-        let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+        let mut child = spawned?;
+        let pidfd =
+            restored.and_then(|()| Ok(pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?));
+        let pidfd = match pidfd {
+            Ok(pidfd) => pidfd,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         info!(role = role.name(), pid = child.id(), "spawned");
         Ok(Member {
             role,
