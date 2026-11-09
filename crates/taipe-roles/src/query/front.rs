@@ -36,7 +36,9 @@ pub struct Config {
     #[serde(default = "Config::default_max_in_flight")]
     pub max_in_flight: u32,
     /// Connections served at once; a CLI past them is told to come back once
-    /// its handshake is done.
+    /// its handshake is done. Each holds at most `3 × max_in_flight + 2`
+    /// messages of 64 KiB, so the defaults bound the front's messages at
+    /// 128 MiB.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: usize,
     /// Connections served at once for one identity.
@@ -149,15 +151,15 @@ impl Default for Config {
 
 impl Config {
     fn default_max_in_flight() -> u32 {
-        4
+        2
     }
 
     fn default_max_connections() -> usize {
-        1024
+        256
     }
 
     fn default_max_connections_per_identity() -> usize {
-        64
+        32
     }
 
     fn default_max_queued_per_identity() -> usize {

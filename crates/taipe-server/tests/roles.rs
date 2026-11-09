@@ -476,7 +476,7 @@ fn configs_keep_storage_apart_from_each_role() {
         toml::from_str("[query]\nsearch_budget = \"1s\"\nlag = \"100ms\"\n").unwrap();
     assert_eq!(front.query.search_budget, Duration::from_secs(1));
     assert_eq!(front.query.lag, Duration::from_millis(100));
-    assert_eq!(front.query.max_in_flight, 4);
+    assert_eq!(front.query.max_in_flight, 2);
     assert!(toml::from_str::<QueryFrontConfig>("[query]\ndata = \"/x\"\n").is_err());
 }
 

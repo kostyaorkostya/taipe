@@ -9,7 +9,7 @@ use taipe_proto::query::v1::{
 
 use super::convert::{Refusal, page_to_wire, search_request, show_request, shown_to_wire};
 use super::{Error, Failure, Hello, Reason, ShowArgs, Violation};
-use crate::message::{self, MessageReader, write_message};
+use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
 /// The server's end of one query connection.
 ///
@@ -98,10 +98,12 @@ impl QueryServer {
     }
 
     /// Returns whether bytes pushed now would be read: false at the cap on
-    /// requests in flight, and once either side ends.
+    /// requests in flight, while more than a message of output waits to be
+    /// taken, and once either side ends. A client that does not read its
+    /// answers thus stops being read, rather than leaving them to pile up.
     #[must_use]
     pub fn wants_input(&self) -> bool {
-        !self.ended && !self.client_ended && self.has_room()
+        !self.ended && !self.client_ended && self.has_room() && self.out.len() <= MAX_MESSAGE
     }
 
     /// Returns how many requests were read and not yet answered.

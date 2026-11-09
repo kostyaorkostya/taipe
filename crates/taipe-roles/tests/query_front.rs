@@ -27,7 +27,7 @@ use taipe_roles::acl::{self, Acl};
 use taipe_roles::query::front::{Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
-use taipe_wire::query::{Event, Failure, Hello, QueryClient, Reason, ShowArgs};
+use taipe_wire::query::{Event, Failure, Hello, QueryClient, QueryServer, Reason, ShowArgs};
 use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -162,7 +162,8 @@ impl Readers for SlowReaders {
 
 fn readers() -> SlowReaders {
     let mut log = MemoryLog::new(TOPIC);
-    let lines: Vec<String> = ["alpha", "beta", "gamma"]
+    let wide = format!("long {}", "x".repeat(30_000));
+    let lines: Vec<String> = ["alpha", "beta", "gamma", &wide]
         .iter()
         .map(|line| format!("{line}\n"))
         .collect();
@@ -454,9 +455,11 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
 #[compio::test]
 async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
     let front = front_with(config(), 1).await;
-    let mut slow = connect(&front, READER).await;
-    for _ in 0..4 {
-        slow.search("slow", Some(Duration::from_millis(300))).await;
+    let mut slow = [connect(&front, READER).await, connect(&front, READER).await];
+    for cli in &mut slow {
+        for _ in 0..2 {
+            cli.search("slow", Some(Duration::from_millis(300))).await;
+        }
     }
     compio::time::sleep(Duration::from_millis(50)).await;
     let mut fast = connect(&front, OTHER).await;
@@ -533,4 +536,37 @@ async fn budgets_too_short_to_run_are_refused() {
         ..config()
     };
     assert!(Front::new(config, key, acl, workers(1).await).is_err());
+}
+
+#[compio::test]
+async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
+    let front = front_with(config(), 1).await;
+    let mut probe = connect(&front, READER).await;
+    let page = probe.page("long").await.unwrap();
+    let show = ShowArgs {
+        entry: page.hits[0].entry,
+        before: 0,
+        after: 0,
+        from: None,
+    };
+    let mut cli = connect(&front, OTHER).await;
+    let mut hello = Vec::new();
+    QueryServer::new(Hello {
+        max_in_flight: 1000,
+    })
+    .drain_output(&mut hello);
+    cli.client = QueryClient::new();
+    cli.client.push(&hello);
+    cli.client.next_event().unwrap();
+    for _ in 0..20 {
+        cli.client.show(&show).unwrap();
+    }
+    cli.flush().await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..20 {
+        assert!(matches!(
+            cli.event().await,
+            Some(Event::Show { answer: Ok(_), .. })
+        ));
+    }
 }

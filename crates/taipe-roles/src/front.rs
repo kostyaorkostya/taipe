@@ -603,6 +603,7 @@ impl<S: Session> Connection<S> {
                 server.is_finished()
             };
             if !plaintext.is_empty() {
+                self.readable.notify(usize::MAX);
                 self.transport
                     .borrow_mut()
                     .seal(&plaintext, &mut batch)

@@ -1149,7 +1149,8 @@ ingest server's redaction rules did not recognise when it arrived.
 - The server opens with `QueryHello`, which announces the cap on requests
   in flight, in the same flight as the second handshake message. Flow
   control is that cap, as for ingest: the front stops reading a connection
-  that has that many requests read and unanswered.
+  that has that many requests read and unanswered, and also one whose
+  answers wait to be written past a message's worth.
 - A request is a `SearchRequest` or a `ShowRequest`. Request ids increase
   within a connection, and responses come in the order of their requests.
   Every request and every response fits one message, with no data
@@ -1314,11 +1315,16 @@ ingest server's redaction rules did not recognise when it arrived.
   turn comes, is answered `BUSY` without running. Requests queue up to 64
   per identity and 256 per topic; one past them is answered `BUSY` with a
   jittered wait. A CLI that goes away has its queued requests skipped and
-  its running one cancelled through the cancels table. Connections are
-  capped at 1024 in all and 64 per identity, each with at most 4 requests
-  in flight, so a front holds about 512 MiB of requests and answers at
-  most, every one within a message; one with nothing in flight for 30 s
-  ends with `IDLE`.
+  its running one cancelled through the cancels table. One with nothing
+  in flight for 30 s ends with `IDLE`.
+- The query front's memory is bounded by its caps, for a small host
+  shared with other services. A connection has at most 2 requests read
+  and unanswered, and is not read while more than a message of answers
+  waits to be written, so a client that stops reading its answers is
+  paused rather than buffered for. It holds at most `3 × max_in_flight +
+  2` messages of 64 KiB: its requests, the answers waiting, and the frame
+  being written. Connections are capped at 256 in all and 32 per
+  identity, so the front holds at most 128 MiB of messages.
 - The ingest front sets no deadline and sends no cancels: a skipped append would turn every
   pipelined append after it into a `Conflict` and a resynchronisation,
   while one that runs late only costs time, and a collector that gave up

@@ -586,3 +586,28 @@ fn the_largest_query_and_page_each_fit_one_message() {
     let len = sent_len(&mut server);
     assert!(len <= MAX_MESSAGE, "{len}");
 }
+
+#[test]
+fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
+    let messages: Vec<_> = (0..12).map(|id| raw_search(id, |_| {})).collect();
+    let mut server = QueryServer::new(HELLO);
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    let mut bytes = Vec::new();
+    for message in &messages {
+        write_message(&mut bytes, message).unwrap();
+    }
+    server.push(&bytes);
+    let big = "x".repeat(MAX_MESSAGE / 2);
+    let mut read = 0;
+    while let Some(Request::Search { reply, .. }) = server.next_request().unwrap() {
+        read += 1;
+        server.answer_search(reply, Ok(page(vec![hit(1, "s", &big, 0)], 0)));
+    }
+    assert!(read < messages.len(), "read all {read} with nothing sent");
+    assert!(!server.wants_input());
+    out.clear();
+    server.drain_output(&mut out);
+    assert!(server.wants_input());
+    assert!(server.next_request().unwrap().is_some());
+}
