@@ -1,10 +1,12 @@
 //! The server's unsafe code, behind safe types: memory its processes share,
-//! and the descriptors they inherit.
+//! the descriptors they inherit, and the starter's signals.
 #![allow(unsafe_code)]
 
 mod inherit;
+mod signal;
 
 pub use inherit::{InheritError, Inherited};
+pub use signal::SignalFd;
 
 use std::io;
 use std::ops::Deref;

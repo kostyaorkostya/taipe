@@ -1,0 +1,337 @@
+//! A process the starter runs: it adopts what the starter handed it, waits
+//! for its start, and runs its role until its channels close or the starter
+//! stops it.
+
+use std::env;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use futures_channel::oneshot;
+use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
+use taipe_roles::indexer::Unwatched;
+use taipe_sys::{InheritError, Inherited, SharedTable};
+use taipe_wire::noise::ServerKey;
+use tracing::error;
+use zeroize::Zeroizing;
+
+use crate::control::Control;
+use crate::{FrontError, IngestFrontChannels, QueryFrontChannels, Role, RunError, ServerConfig};
+
+/// Names the starter's pid, which a process checks is its parent's.
+pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
+/// Holds the build id the starter drew, in hex.
+pub(crate) const BUILD_VAR: &str = "TAIPE_BUILD";
+
+/// Names of the descriptors the starter hands its processes.
+pub(crate) mod fds {
+    pub const CONTROL: &str = "control";
+    pub const CONFIG: &str = "config";
+    pub const KEY: &str = "key";
+    pub const LISTENER: &str = "listener";
+    pub const WORKER: &str = "worker";
+    pub const ACL: &str = "acl";
+    pub const FRONT: &str = "front";
+    pub const CANCELS: &str = "cancels";
+
+    /// Names one of a query channel's lanes, such as `worker-0`.
+    pub fn lane(name: &str, lane: usize) -> String {
+        format!("{name}-{lane}")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChildError {
+    #[error("the process's parent is not the starter that named itself")]
+    Orphaned,
+    #[error("{0} is not set as the starter sets it")]
+    Environment(&'static str),
+    #[error(transparent)]
+    Inherit(#[from] InheritError),
+    #[error("cannot read the configuration: {0}")]
+    Config(String),
+    #[error("the server's key is not 32 bytes")]
+    Key,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error(transparent)]
+    Front(#[from] FrontError),
+    #[error(transparent)]
+    Channel(#[from] taipe_ipc::Error),
+}
+
+/// Runs this process as `role`, as the starter started it, and returns how
+/// it ended.
+pub fn run(role: Role) -> ExitCode {
+    let child = match Child::start(role) {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("taipe-server {}: {error}", role.name());
+            return ExitCode::FAILURE;
+        }
+    };
+    match child.run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            error!(%error, "the process failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A process the starter started, adopted and configured, not yet running.
+struct Child {
+    role: Role,
+    fds: Inherited,
+    config: ServerConfig,
+    build: BuildId,
+    control: UnixStream,
+}
+
+impl Child {
+    /// Ties this process to the starter, adopts what it handed over, reads
+    /// the configuration, and starts reporting.
+    fn start(role: Role) -> Result<Self, ChildError> {
+        set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
+        let starter = env::var(STARTER_VAR)
+            .ok()
+            .and_then(|pid| pid.parse::<i32>().ok())
+            .ok_or(ChildError::Environment(STARTER_VAR))?;
+        if getppid().map(|pid| pid.as_raw_nonzero().get()) != Some(starter) {
+            return Err(ChildError::Orphaned);
+        }
+        let build = env::var(BUILD_VAR)
+            .ok()
+            .and_then(|hex| parse_build(&hex))
+            .ok_or(ChildError::Environment(BUILD_VAR))?;
+        let mut fds = Inherited::from_starter()?;
+        let config = read_all(&fds.take_file(fds::CONFIG)?)?;
+        let config: ServerConfig = toml::from_str(&String::from_utf8_lossy(&config))
+            .map_err(|error| ChildError::Config(error.to_string()))?;
+        config
+            .log
+            .init(role)
+            .map_err(|error| ChildError::Config(error.to_string()))?;
+        let control = fds.take_stream(fds::CONTROL)?;
+        Ok(Self {
+            role,
+            fds,
+            config,
+            build,
+            control,
+        })
+    }
+
+    /// Waits for the starter's start, then runs the role.
+    fn run(mut self) -> Result<(), ChildError> {
+        match Control::receive(&self.control)? {
+            Some(Control::Start) => {}
+            Some(Control::Stop) | None => return Ok(()),
+        }
+        let _span = tracing::info_span!("process", role = self.role.name()).entered();
+        match self.role {
+            Role::Starter => Err(ChildError::Environment("the starter's role")),
+            Role::IngestWorker => {
+                let frame = self.config.ingest_frame();
+                let mut front = self.fds.take_stream(fds::FRONT)?;
+                crate::ingest(
+                    self.config.into_ingest_worker(),
+                    &mut front,
+                    self.build,
+                    frame,
+                )?;
+                Ok(())
+            }
+            Role::IngestAcl | Role::QueryAcl => {
+                let mut front = self.fds.take_stream(fds::FRONT)?;
+                let config = if self.role == Role::IngestAcl {
+                    self.config.into_ingest_acl()
+                } else {
+                    self.config.into_query_acl()
+                };
+                crate::acl(config, &mut front, self.build, ServerConfig::CHANNEL_FRAME)?;
+                Ok(())
+            }
+            Role::QueryWorker => {
+                let lanes = (0..self.config.query.worker.lanes.get())
+                    .map(|lane| {
+                        let front = self.fds.take_stream(&fds::lane(fds::FRONT, lane))?;
+                        Ok((front, self.take_cancels(lane)?))
+                    })
+                    .collect::<Result<Vec<_>, ChildError>>()?;
+                crate::query(
+                    &self.config.into_query_worker(),
+                    lanes,
+                    self.build,
+                    ServerConfig::CHANNEL_FRAME,
+                )?;
+                Ok(())
+            }
+            Role::Indexer => {
+                let (_, stopped) = self.watch_stop(|| {})?;
+                crate::indexer(&self.config.into_indexer(), &Unwatched, &|| {
+                    stopped.load(Ordering::Relaxed)
+                })?;
+                Ok(())
+            }
+            Role::IngestFront | Role::QueryFront => self.run_front(),
+        }
+    }
+
+    fn run_front(mut self) -> Result<(), ChildError> {
+        let key = self.take_key()?;
+        let listener = self.fds.take_listener(fds::LISTENER)?;
+        let acl = self.fds.take_stream(fds::ACL)?;
+        let (stop, stopped) = oneshot::channel::<()>();
+        let mut stop = Some(stop);
+        self.watch_stop(move || {
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+        })?;
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        let runtime = compio::runtime::Runtime::new()?;
+        if self.role == Role::IngestFront {
+            let worker = self.fds.take_stream(fds::WORKER)?;
+            let frame = self.config.ingest_frame();
+            runtime.block_on(async {
+                let channels = IngestFrontChannels {
+                    worker: compio::net::UnixStream::from_std(worker)?,
+                    acl: compio::net::UnixStream::from_std(acl)?,
+                };
+                let listener = compio::net::TcpListener::from_std(listener)?;
+                crate::ingest_front(
+                    self.config.ingest.front,
+                    key,
+                    listener,
+                    channels,
+                    self.build,
+                    frame,
+                    stopped,
+                )
+                .await?;
+                Ok(())
+            })
+        } else {
+            let workers = (0..self.config.query.worker.lanes.get())
+                .map(|lane| {
+                    let worker = self.fds.take_stream(&fds::lane(fds::WORKER, lane))?;
+                    Ok((worker, self.take_cancels(lane)?))
+                })
+                .collect::<Result<Vec<_>, ChildError>>()?;
+            runtime.block_on(async {
+                let channels = QueryFrontChannels {
+                    workers: workers
+                        .into_iter()
+                        .map(|(worker, cancels)| {
+                            Ok((compio::net::UnixStream::from_std(worker)?, cancels))
+                        })
+                        .collect::<io::Result<_>>()?,
+                    acl: compio::net::UnixStream::from_std(acl)?,
+                };
+                let listener = compio::net::TcpListener::from_std(listener)?;
+                crate::query_front(
+                    self.config.query.front,
+                    key,
+                    listener,
+                    channels,
+                    self.build,
+                    ServerConfig::CHANNEL_FRAME,
+                    stopped,
+                )
+                .await?;
+                Ok(())
+            })
+        }
+    }
+
+    /// Reads the control channel on a thread of its own, calling `stop` once
+    /// the starter says to stop or goes away. Returns the thread and a flag
+    /// set as `stop` is called.
+    fn watch_stop(
+        &self,
+        mut stop: impl FnMut() + Send + 'static,
+    ) -> io::Result<(thread::JoinHandle<()>, Arc<AtomicBool>)> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let control = self.control.try_clone()?;
+        let flag = Arc::clone(&stopped);
+        let thread = thread::spawn(move || {
+            while let Ok(Some(Control::Start)) = Control::receive(&control) {}
+            flag.store(true, Ordering::Relaxed);
+            stop();
+        });
+        Ok((thread, stopped))
+    }
+
+    fn take_key(&mut self) -> Result<ServerKey, ChildError> {
+        let key = read_all(&self.fds.take_file(fds::KEY)?)?;
+        let key: [u8; 32] = key.as_slice().try_into().map_err(|_| ChildError::Key)?;
+        Ok(ServerKey::new(Zeroizing::new(key)))
+    }
+
+    fn take_cancels(&mut self, lane: usize) -> Result<Cancels, ChildError> {
+        let table = self.fds.take_file(&fds::lane(fds::CANCELS, lane))?;
+        Ok(Cancels::new(SharedTable::map(&table, CANCEL_SLOTS)?))
+    }
+}
+
+/// Reads all of `file` from its start, without moving the offset it shares
+/// with the starter.
+fn read_all(file: &File) -> io::Result<Zeroizing<Vec<u8>>> {
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?;
+    let mut bytes = Zeroizing::new(vec![0; len]);
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+/// Parses a build id from 64 hex digits.
+pub(crate) fn parse_build(hex: &str) -> Option<BuildId> {
+    if hex.len() != 64 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut build = [0; 32];
+    for (byte, at) in build.iter_mut().zip((0..64).step_by(2)) {
+        *byte = u8::from_str_radix(&hex[at..at + 2], 16).ok()?;
+    }
+    Some(BuildId(build))
+}
+
+/// Writes `bytes` as lowercase hex digits.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_id_is_64_hex_digits() {
+        let mut build = [0xab; 32];
+        build[31] = 0x0f;
+        assert_eq!(
+            parse_build(&format!("{}0f", "AB".repeat(31))),
+            Some(BuildId(build))
+        );
+        assert_eq!(parse_build("00"), None);
+        assert_eq!(parse_build(&"g".repeat(64)), None);
+        assert_eq!(parse_build(&"+1".repeat(32)), None);
+    }
+}

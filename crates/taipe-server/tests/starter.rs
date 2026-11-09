@@ -1,0 +1,350 @@
+//! The server as it runs: the binary's starter and the processes it starts,
+//! reached over TCP as a collector reaches them.
+
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::net::TcpStream;
+use curve25519_dalek::MontgomeryPoint;
+use rustix::process::{Pid, Signal, kill_process};
+use taipe_core::index::Timestamp;
+use taipe_core::log::{
+    self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
+};
+use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_roles::ingest::front::Front;
+use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
+use taipe_wire::ingest::{Event, IngestClient, Reason};
+use taipe_wire::noise::{ClientHandshake, Transport};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
+const TOPIC: TopicId = TopicId([1; 16]);
+const WRITER: IdentityId = IdentityId([7; 16]);
+const WRITER_KEY: [u8; 32] = [7; 32];
+const WITHIN: Duration = Duration::from_secs(20);
+
+/// A server started from the binary, with what it reported so far.
+struct Server {
+    starter: Child,
+    lines: Arc<Mutex<Vec<serde_json::Value>>>,
+    ingest: SocketAddr,
+    public: [u8; 32],
+}
+
+impl Server {
+    /// Starts the server on `data`, with a fresh key, listening for
+    /// collectors on a free port.
+    fn start(data: &Path) -> Self {
+        let key = data.join("server.key");
+        let keygen = Command::new(BIN).arg("keygen").arg(&key).output().unwrap();
+        assert!(keygen.status.success());
+        let public = String::from_utf8(keygen.stdout).unwrap();
+        let public: [u8; 32] = (0..32)
+            .map(|at| u8::from_str_radix(&public.trim()[at * 2..at * 2 + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let (ingest, query) = (free_port(), free_port());
+        let config = data.join("server.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "data = \"{}\"\nkey = \"server.key\"\n\n[log]\nformat = \"json\"\n\n\
+                 [listen]\ningest = \"{ingest}\"\nquery = \"{query}\"\n\n\
+                 [ingest.worker]\nrules = []\nsync = \"10ms\"\n",
+                data.join("data").display()
+            ),
+        )
+        .unwrap();
+        let mut starter = Command::new(BIN)
+            .args(["run", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let stderr = starter.stderr.take().unwrap();
+        let collected = Arc::clone(&lines);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let line = line.unwrap();
+                let parsed = serde_json::from_str(&line)
+                    .unwrap_or_else(|error| panic!("{error}: not JSON: {line}"));
+                collected.lock().unwrap().push(parsed);
+            }
+        });
+        Self {
+            starter,
+            lines,
+            ingest,
+            public,
+        }
+    }
+
+    /// Returns the reports whose message is `message`, once there are at
+    /// least `count`.
+    fn reported(&self, message: &str, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            let found: Vec<serde_json::Value> = self
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line["fields"]["message"] == message)
+                .cloned()
+                .collect();
+            if found.len() >= count {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {count} reports of {message:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Returns the pid of the latest process spawned as `role`.
+    fn pid_of(&self, role: &str) -> i32 {
+        let spawned = self.reported("spawned", 7);
+        let latest = spawned
+            .iter()
+            .rev()
+            .find(|line| line["fields"]["role"] == role)
+            .unwrap();
+        i32::try_from(latest["fields"]["pid"].as_i64().unwrap()).unwrap()
+    }
+
+    fn wait(mut self) -> ExitStatus {
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            if let Some(status) = self.starter.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the starter did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn signal(pid: i32, signal: Signal) {
+    kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
+}
+
+fn free_port() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn register(data: &Path) {
+    let mut registry = SqliteRegistry::open(data.join("data")).unwrap();
+    let created = Change::CreateTopic {
+        id: TOPIC,
+        name: "topic".into(),
+    };
+    registry.apply(created, Timestamp(0)).unwrap();
+    let writer = Change::AddIdentity {
+        id: WRITER,
+        name: "collector".into(),
+        key: PublicKey(MontgomeryPoint::mul_base_clamped(WRITER_KEY).to_bytes()),
+        capabilities: Capabilities {
+            write: true,
+            ..Capabilities::default()
+        },
+        topic: Some(TOPIC),
+    };
+    registry.apply(writer, Timestamp(0)).unwrap();
+}
+
+/// A collector's connection, past its handshake.
+struct Collector {
+    client: IngestClient,
+    transport: Transport,
+    stream: TcpStream,
+}
+
+impl Collector {
+    /// Connects to `server`, retrying while it is not serving yet.
+    async fn connect(server: &Server) -> Self {
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            if let Some(collector) = Self::try_connect(server).await {
+                return collector;
+            }
+            assert!(Instant::now() < deadline, "the server never answered");
+            compio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn try_connect(server: &Server) -> Option<Self> {
+        let mut stream = TcpStream::connect(server.ingest).await.ok()?;
+        let (mut handshake, hello) = ClientHandshake::start(
+            Front::SERVICE,
+            &WRITER_KEY,
+            &server.public,
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        let BufResult(written, _) = stream.write_all(hello).await;
+        written.ok()?;
+        let transport = loop {
+            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.ok()? == 0 {
+                return None;
+            }
+            handshake.push(&chunk);
+            if let Some(transport) = handshake.finish().ok()? {
+                break transport;
+            }
+        };
+        let mut collector = Self {
+            client: IngestClient::new(),
+            transport,
+            stream,
+        };
+        match collector.event().await? {
+            Event::Hello(_) => Some(collector),
+            _ => None,
+        }
+    }
+
+    async fn event(&mut self) -> Option<Event> {
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        if !out.is_empty() {
+            let mut frames = Vec::new();
+            self.transport.seal(&out, &mut frames).unwrap();
+            let BufResult(written, _) = self.stream.write_all(frames).await;
+            written.ok()?;
+        }
+        loop {
+            let mut data = Vec::new();
+            self.transport.open(&mut data).ok()?;
+            self.client.push(&data);
+            if let Some(event) = self.client.next_event().unwrap() {
+                return Some(event);
+            }
+            let BufResult(read, chunk) = self.stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.ok()? == 0 {
+                return None;
+            }
+            self.transport.push(&chunk);
+        }
+    }
+
+    /// Appends `line` after `head` and returns the new head.
+    async fn append(&mut self, head: log::Head, line: &str) -> log::Head {
+        let append = log::Append::continuing(
+            head,
+            Harness::from("claude-code"),
+            vec![log::Line::Whole(line.to_owned().into())],
+        );
+        let id = self.client.append(Path::new("/s.jsonl"), &append).unwrap();
+        match self.event().await {
+            Some(Event::Append {
+                id: answered,
+                answer: Ok(Appended::Committed(head)),
+            }) if answered == id => head,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn finish(mut self) {
+        self.client.finish();
+        assert_eq!(self.event().await, Some(Event::End(Reason::Done)));
+    }
+}
+
+#[compio::test]
+async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path());
+
+    let mut collector = Collector::connect(&server).await;
+    let head = collector
+        .append(log::Head::empty(0), "{\"first\":1}\n")
+        .await;
+    collector.finish().await;
+
+    let worker = server.pid_of("ingest-worker");
+    signal(worker, Signal::KILL);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "ingest");
+    server.reported("spawned", 10);
+    assert_ne!(server.pid_of("ingest-worker"), worker);
+
+    let mut collector = Collector::connect(&server).await;
+    collector.append(head, "{\"second\":2}\n").await;
+    collector.finish().await;
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    let lines = lines.lock().unwrap();
+    let exits: Vec<&str> = lines
+        .iter()
+        .skip_while(|line| line["fields"]["message"] != "stopping")
+        .filter(|line| line["fields"]["message"] == "exited")
+        .map(|line| line["fields"]["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(exits.len(), 7, "{exits:?}");
+    assert_eq!(exits.last(), Some(&"indexer"));
+
+    let stored = SqliteReader::open(log_path(&dir.path().join("data"), TOPIC))
+        .unwrap()
+        .read(Lsn(0), ReadLimit::UNLIMITED)
+        .unwrap();
+    let kept: Vec<Kept> = stored.iter().map(|entry| entry.kept.clone()).collect();
+    assert_eq!(
+        kept,
+        [
+            Kept::Whole("{\"first\":1}\n".into()),
+            Kept::Whole("{\"second\":2}\n".into())
+        ]
+    );
+}
+
+#[test]
+fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
+    let dir = TempDir::new().unwrap();
+    Command::new(BIN)
+        .arg("keygen")
+        .arg(dir.path().join("server.key"))
+        .output()
+        .unwrap();
+    let config = dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        "data = \"/nonexistent\"\nkey = \"server.key\"\n\
+         [listen]\ningest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\n\
+         [ingest.worker]\nrules = []\nsync = \"0s\"\n",
+    )
+    .unwrap();
+    let run = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("ingest.worker.sync"),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

@@ -1,0 +1,637 @@
+//! The starter: the server's main process, which runs every other one,
+//! restarts it when it exits, and stops them in order when told to.
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::net::TcpListener;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
+use taipe_ipc::{BuildId, CANCEL_SLOTS};
+use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
+use tracing::{error, info, warn};
+
+use crate::child::{BUILD_VAR, STARTER_VAR, fds, hex};
+use crate::control::Control;
+use crate::{ConfigError, Role, ServerConfig};
+
+/// Names of the sockets socket activation hands the starter, in the order
+/// systemfd passes them when it names none.
+const INGEST: &str = "ingest";
+const QUERY: &str = "query";
+
+/// Wait before restarting a group that failed, doubled on each failure that
+/// follows quickly, up to [`RESTART_MAX`].
+const RESTART_FIRST: Duration = Duration::from_secs(1);
+const RESTART_MAX: Duration = Duration::from_secs(30);
+/// How long a group runs before a failure counts as its first again.
+const STABLE: Duration = Duration::from_secs(60);
+/// Time the processes get to stop beyond the fronts' drain timeout, before
+/// the starter kills those left.
+const STOP_MARGIN: Duration = Duration::from_secs(10);
+
+/// Variables of socket activation and readiness, which are the starter's
+/// alone.
+const STARTER_ONLY_VARS: [&str; 5] = [
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+    "LISTEN_FDS_FIRST_FD",
+    "NOTIFY_SOCKET",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("cannot read {path}: {error}")]
+    Read { path: PathBuf, error: io::Error },
+    #[error("{path}: {error}")]
+    Parse {
+        path: PathBuf,
+        error: Box<toml::de::Error>,
+    },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Log(#[from] crate::LogError),
+    #[error("the key {0} must be a file of 32 bytes that only its owner can read")]
+    Key(PathBuf),
+    #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
+    NoListener(&'static str),
+    #[error("cannot listen for {name}: {error}")]
+    Listen {
+        name: &'static str,
+        error: io::Error,
+    },
+    #[error(transparent)]
+    Inherit(#[from] InheritError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Runs the server configured by the file at `path` until it is told to
+/// stop, and returns how it ended.
+pub fn run(path: &Path) -> ExitCode {
+    let signals = match SignalFd::new(&[libc_signal(Signal::TERM), libc_signal(Signal::INT)]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("taipe-server: cannot take signals: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match Starter::new(path, signals) {
+        Ok(starter) => starter.run(),
+        Err(error) => {
+            eprintln!("taipe-server: {error}");
+            error!(%error, "the server did not start");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn libc_signal(signal: Signal) -> i32 {
+    signal.as_raw()
+}
+
+/// What every process of a run shares: the configuration, the key, the
+/// listeners and the build id.
+struct Shared {
+    config: ServerConfig,
+    config_fd: OwnedFd,
+    key: File,
+    ingest: TcpListener,
+    query: TcpListener,
+    build: BuildId,
+}
+
+/// Processes that hold the two ends of each other's channels, and so start,
+/// fail and restart together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Ingest,
+    Query,
+    Indexer,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Ingest, Self::Query, Self::Indexer];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Query => "query",
+            Self::Indexer => "indexer",
+        }
+    }
+}
+
+struct Group {
+    kind: Kind,
+    members: Vec<Member>,
+    started: Instant,
+    backoff: Duration,
+    restart_at: Option<Instant>,
+}
+
+struct Member {
+    role: Role,
+    child: Child,
+    pidfd: OwnedFd,
+    control: UnixStream,
+    status: Option<ExitStatus>,
+}
+
+struct Starter {
+    shared: Shared,
+    signals: SignalFd,
+    groups: Vec<Group>,
+    /// When stopping, the time past which the processes left are killed.
+    stopping: Option<Instant>,
+    indexer_stopped: bool,
+}
+
+impl Starter {
+    fn new(path: &Path, signals: SignalFd) -> Result<Self, StartError> {
+        let read = |path: &Path| {
+            fs::read_to_string(path).map_err(|error| StartError::Read {
+                path: path.to_owned(),
+                error,
+            })
+        };
+        let text = read(path)?;
+        let config: ServerConfig = toml::from_str(&text).map_err(|error| StartError::Parse {
+            path: path.to_owned(),
+            error: Box::new(error),
+        })?;
+        config.log.init(Role::Starter)?;
+        config.validate()?;
+        let key = open_key(&key_path(path, &config.key))?;
+        let mut activated = Inherited::from_activation(&[INGEST, QUERY])?;
+        let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
+        let query = listener(&mut activated, QUERY, config.listen.query)?;
+        let config_fd = sealed_copy(text.as_bytes())?;
+        let mut build = [0; 32];
+        getrandom::fill(&mut build).map_err(io::Error::other)?;
+        let shared = Shared {
+            config,
+            config_fd,
+            key,
+            ingest,
+            query,
+            build: BuildId(build),
+        };
+        let groups = Kind::ALL
+            .into_iter()
+            .map(|kind| Group {
+                kind,
+                members: Vec::new(),
+                started: Instant::now(),
+                backoff: RESTART_FIRST,
+                restart_at: Some(Instant::now()),
+            })
+            .collect();
+        Ok(Self {
+            shared,
+            signals,
+            groups,
+            stopping: None,
+            indexer_stopped: false,
+        })
+    }
+
+    fn run(mut self) -> ExitCode {
+        info!(
+            ingest = %self.shared.ingest.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
+            query = %self.shared.query.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
+            "starting"
+        );
+        loop {
+            self.restart_due();
+            if self.stopping.is_some() && self.groups.iter().all(Group::is_down) {
+                info!("stopped");
+                return ExitCode::SUCCESS;
+            }
+            if let Err(error) = self.wait() {
+                error!(%error, "cannot wait for the processes");
+                self.kill_all();
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    /// Waits for a signal, a process's exit or the next deadline, and
+    /// handles what happened.
+    fn wait(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        let deadline = self
+            .groups
+            .iter()
+            .filter_map(|group| group.restart_at)
+            .chain(self.stopping)
+            .min();
+        let timeout = deadline.map(|deadline| {
+            let wait = deadline.saturating_duration_since(now);
+            Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            }
+        });
+        let running: Vec<(usize, usize)> = self
+            .groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, group)| {
+                group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, member)| member.status.is_none())
+                    .map(move |(m, _)| (g, m))
+            })
+            .collect();
+        let ready = {
+            let mut polled = vec![PollFd::new(&self.signals, PollFlags::IN)];
+            polled.extend(
+                running
+                    .iter()
+                    .map(|&(g, m)| PollFd::new(&self.groups[g].members[m].pidfd, PollFlags::IN)),
+            );
+            match poll(&mut polled, timeout.as_ref()) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            polled
+                .iter()
+                .map(|polled| !polled.revents().is_empty())
+                .collect::<Vec<_>>()
+        };
+        if ready[0] && !self.signals.take()?.is_empty() {
+            self.stop();
+        }
+        for (&(g, m), _) in running.iter().zip(&ready[1..]).filter(|(_, ready)| **ready) {
+            self.reap(g, m)?;
+        }
+        if let Some(deadline) = self.stopping
+            && Instant::now() >= deadline
+        {
+            warn!("killing the processes still running past the stop timeout");
+            self.kill_all();
+        }
+        Ok(())
+    }
+
+    /// Records the exit of member `m` of group `g`, and when the group's
+    /// last member is down, schedules its restart unless the server stops.
+    fn reap(&mut self, g: usize, m: usize) -> io::Result<()> {
+        let member = &mut self.groups[g].members[m];
+        let Some(status) = member.child.try_wait()? else {
+            return Ok(());
+        };
+        member.status = Some(status);
+        let role = member.role.name();
+        let pid = member.child.id();
+        if status.success() {
+            info!(role, pid, "exited");
+        } else if let Some(signal) = status.signal() {
+            warn!(role, pid, signal, "killed by a signal");
+        } else {
+            warn!(role, pid, code = status.code(), "exited with a failure");
+        }
+        if self.stopping.is_some() {
+            self.stop_indexer_once_others_are_down();
+            return Ok(());
+        }
+        let group = &mut self.groups[g];
+        group.kill_rest();
+        if group.is_down() {
+            if group.started.elapsed() >= STABLE {
+                group.backoff = RESTART_FIRST;
+            }
+            let wait = group.backoff;
+            group.backoff = (wait * 2).min(RESTART_MAX);
+            warn!(group = group.kind.name(), after = ?wait, "restarting");
+            group.restart_at = Some(Instant::now() + wait);
+        }
+        Ok(())
+    }
+
+    /// Starts each group whose restart is due.
+    fn restart_due(&mut self) {
+        let now = Instant::now();
+        for g in 0..self.groups.len() {
+            let due = self.groups[g].restart_at.is_some_and(|at| at <= now);
+            if !due || self.stopping.is_some() {
+                continue;
+            }
+            self.groups[g].restart_at = None;
+            self.groups[g].started = now;
+            match self.start(self.groups[g].kind) {
+                Ok(members) => self.groups[g].members = members,
+                Err(error) => {
+                    let group = &mut self.groups[g];
+                    error!(group = group.kind.name(), %error, "cannot start");
+                    group.backoff = (group.backoff * 2).min(RESTART_MAX);
+                    group.restart_at = Some(now + group.backoff);
+                }
+            }
+        }
+    }
+
+    /// Starts the processes of `kind` with fresh channels between them.
+    fn start(&self, kind: Kind) -> io::Result<Vec<Member>> {
+        let shared = &self.shared;
+        let mut members = Vec::new();
+        let started = (|| -> io::Result<()> {
+            match kind {
+                Kind::Ingest => {
+                    let (front_worker, worker) = UnixStream::pair()?;
+                    let (front_acl, acl) = UnixStream::pair()?;
+                    members.push(self.spawn(Role::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
+                    members.push(self.spawn(Role::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
+                    members.push(self.spawn(
+                        Role::IngestFront,
+                        &[
+                            (fds::LISTENER, shared.ingest.as_fd()),
+                            (fds::KEY, shared.key.as_fd()),
+                            (fds::WORKER, front_worker.as_fd()),
+                            (fds::ACL, front_acl.as_fd()),
+                        ],
+                    )?);
+                }
+                Kind::Query => {
+                    let lanes = shared.config.query.worker.lanes.get();
+                    let mut front_ends = Vec::with_capacity(lanes);
+                    let mut worker_ends = Vec::with_capacity(lanes);
+                    let mut tables = Vec::with_capacity(lanes);
+                    for _ in 0..lanes {
+                        let (front, worker) = UnixStream::pair()?;
+                        front_ends.push(front);
+                        worker_ends.push(worker);
+                        tables.push(SharedTable::create(CANCEL_SLOTS)?);
+                    }
+                    let lane_names = |name: &str| -> Vec<String> {
+                        (0..lanes).map(|lane| fds::lane(name, lane)).collect()
+                    };
+                    let (fronts, workers, cancels) = (
+                        lane_names(fds::FRONT),
+                        lane_names(fds::WORKER),
+                        lane_names(fds::CANCELS),
+                    );
+                    let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
+                    let mut front_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
+                    for lane in 0..lanes {
+                        worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
+                        worker_fds.push((&cancels[lane], tables[lane].as_fd()));
+                        front_fds.push((&workers[lane], front_ends[lane].as_fd()));
+                        front_fds.push((&cancels[lane], tables[lane].as_fd()));
+                    }
+                    let (front_acl, acl) = UnixStream::pair()?;
+                    front_fds.push((fds::LISTENER, shared.query.as_fd()));
+                    front_fds.push((fds::KEY, shared.key.as_fd()));
+                    front_fds.push((fds::ACL, front_acl.as_fd()));
+                    members.push(self.spawn(Role::QueryWorker, &worker_fds)?);
+                    members.push(self.spawn(Role::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
+                    members.push(self.spawn(Role::QueryFront, &front_fds)?);
+                }
+                Kind::Indexer => members.push(self.spawn(Role::Indexer, &[])?),
+            }
+            Ok(())
+        })();
+        if let Err(error) = started {
+            for member in &mut members {
+                member.kill();
+                let _ = member.child.wait();
+            }
+            return Err(error);
+        }
+        for member in &mut members {
+            if let Err(error) = Control::Start.send(&member.control) {
+                warn!(role = member.role.name(), %error, "cannot start");
+            }
+        }
+        Ok(members)
+    }
+
+    /// Runs `role` as `/proc/self/exe process <role>` with the descriptors `named`
+    /// and its control channel and configuration, cleared of
+    /// close-on-exec for the spawn alone. The starter runs on one thread, so
+    /// no other spawn inherits them meanwhile.
+    fn spawn(&self, role: Role, named: &[(&str, BorrowedFd<'_>)]) -> io::Result<Member> {
+        let (control, theirs) = UnixStream::pair()?;
+        let mut all: Vec<(&str, BorrowedFd<'_>)> = vec![
+            (fds::CONTROL, theirs.as_fd()),
+            (fds::CONFIG, self.shared.config_fd.as_fd()),
+        ];
+        all.extend_from_slice(named);
+        let listed = all
+            .iter()
+            .map(|(name, fd)| format!("{name}:{}", std::os::fd::AsRawFd::as_raw_fd(fd)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg0("taipe-server")
+            .args(["process", role.name()])
+            .env("TAIPE_FDS", listed)
+            .env(STARTER_VAR, getpid().as_raw_nonzero().get().to_string())
+            .env(BUILD_VAR, hex(&self.shared.build.0))
+            .stdin(Stdio::null());
+        for var in STARTER_ONLY_VARS {
+            command.env_remove(var);
+        }
+        for (_, fd) in &all {
+            fcntl_setfd(fd, fcntl_getfd(fd)? - FdFlags::CLOEXEC)?;
+        }
+        let spawned = command.spawn();
+        for (_, fd) in &all {
+            fcntl_setfd(fd, fcntl_getfd(fd)? | FdFlags::CLOEXEC)?;
+        }
+        let child = spawned?;
+        let pid = Pid::from_child(&child);
+        let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+        info!(role = role.name(), pid = child.id(), "spawned");
+        Ok(Member {
+            role,
+            child,
+            pidfd,
+            control,
+            status: None,
+        })
+    }
+
+    /// Stops the server: the fronts first, which drain and close their
+    /// channels, so that the workers and ACL servers end; the indexer once
+    /// they are down. A second request kills every process at once.
+    fn stop(&mut self) {
+        if self.stopping.is_some() {
+            warn!("asked again to stop, killing the processes");
+            self.kill_all();
+            return;
+        }
+        let drain = self
+            .shared
+            .config
+            .ingest
+            .front
+            .accepting
+            .drain_timeout
+            .max(self.shared.config.query.front.accepting.drain_timeout);
+        self.stopping = Some(Instant::now() + drain + STOP_MARGIN);
+        info!("stopping");
+        for group in &mut self.groups {
+            group.restart_at = None;
+            for member in &mut group.members {
+                if matches!(member.role, Role::IngestFront | Role::QueryFront) {
+                    member.send_stop();
+                }
+            }
+        }
+        self.stop_indexer_once_others_are_down();
+    }
+
+    fn stop_indexer_once_others_are_down(&mut self) {
+        let others_down = self
+            .groups
+            .iter()
+            .filter(|group| group.kind != Kind::Indexer)
+            .all(Group::is_down);
+        if !others_down || self.indexer_stopped {
+            return;
+        }
+        self.indexer_stopped = true;
+        for group in &mut self.groups {
+            if group.kind == Kind::Indexer {
+                for member in &mut group.members {
+                    member.send_stop();
+                }
+            }
+        }
+    }
+
+    fn kill_all(&mut self) {
+        for group in &mut self.groups {
+            group.restart_at = None;
+            for member in &mut group.members {
+                member.kill();
+            }
+        }
+    }
+}
+
+impl Group {
+    fn is_down(&self) -> bool {
+        self.restart_at.is_none() && self.members.iter().all(|member| member.status.is_some())
+    }
+
+    fn kill_rest(&mut self) {
+        for member in &mut self.members {
+            member.kill();
+        }
+    }
+}
+
+impl Member {
+    fn send_stop(&mut self) {
+        if self.status.is_none()
+            && let Err(error) = Control::Stop.send(&self.control)
+        {
+            warn!(role = self.role.name(), %error, "cannot ask to stop");
+        }
+    }
+
+    fn kill(&mut self) {
+        if self.status.is_none() {
+            let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
+        }
+    }
+}
+
+/// Returns where the key named `key` in the configuration file at `config`
+/// is: as given if absolute, else in systemd's credentials directory if it
+/// sets one, else beside the configuration file.
+fn key_path(config: &Path, key: &Path) -> PathBuf {
+    if key.is_absolute() {
+        return key.to_owned();
+    }
+    match env::var_os("CREDENTIALS_DIRECTORY") {
+        Some(credentials) => Path::new(&credentials).join(key),
+        None => config.parent().unwrap_or(Path::new(".")).join(key),
+    }
+}
+
+fn open_key(path: &Path) -> Result<File, StartError> {
+    let refused = || StartError::Key(path.to_owned());
+    let key = File::open(path).map_err(|_| refused())?;
+    let metadata = key.metadata()?;
+    if !metadata.is_file() || metadata.len() != 32 || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(refused());
+    }
+    Ok(key)
+}
+
+/// Returns the listener for `name`: the socket activation handed over, or
+/// else one bound to `configured`.
+fn listener(
+    activated: &mut Inherited,
+    name: &'static str,
+    configured: Option<std::net::SocketAddr>,
+) -> Result<TcpListener, StartError> {
+    if activated.has(name) {
+        return Ok(activated.take_listener(name)?);
+    }
+    let address = configured.ok_or(StartError::NoListener(name))?;
+    TcpListener::bind(address).map_err(|error| StartError::Listen { name, error })
+}
+
+/// Returns a memfd holding `bytes`, sealed so that no process changes them.
+fn sealed_copy(bytes: &[u8]) -> io::Result<OwnedFd> {
+    let fd = memfd_create(
+        "taipe-config",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)?;
+    let fd = OwnedFd::from(file);
+    fcntl_add_seals(
+        &fd,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )?;
+    Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child::parse_build;
+
+    #[test]
+    fn a_build_id_reads_back_as_written() {
+        let build = BuildId(std::array::from_fn(|n| u8::try_from(n * 7).unwrap()));
+        assert_eq!(parse_build(&hex(&build.0)), Some(build));
+    }
+
+    #[test]
+    fn a_relative_key_is_beside_the_configuration() {
+        if env::var_os("CREDENTIALS_DIRECTORY").is_some() {
+            return;
+        }
+        assert_eq!(
+            key_path(Path::new("/etc/taipe/server.toml"), Path::new("server.key")),
+            PathBuf::from("/etc/taipe/server.key")
+        );
+        assert_eq!(
+            key_path(Path::new("/etc/taipe/server.toml"), Path::new("/k")),
+            PathBuf::from("/k")
+        );
+    }
+}

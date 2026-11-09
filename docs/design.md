@@ -1243,10 +1243,13 @@ ingest server's redaction rules did not recognise when it arrived.
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 
 - One systemd unit runs the server, and its main process is the starter. It
-  receives the three listening sockets by socket activation, named `ingest`,
-  `query` and `admin`, creates every other descriptor the processes share,
-  runs each process, and restarts it when it exits. It parses nothing, opens
-  no database and accepts no connection.
+  receives the listening sockets by socket activation, named `ingest`,
+  `query` and `admin` (`LISTEN_FDNAMES`), or unnamed in that order, as
+  systemfd passes them; without either it binds the configuration's
+  `listen` addresses, so it also runs under another supervisor or by hand.
+  It creates every other descriptor the processes share, runs each
+  process, and restarts it when it exits. It parses its configuration and
+  nothing a peer sends, opens no database and accepts no connection.
 - Each process writes only what it owns: the ingest worker the logs, the
   indexer the indexes, the admin server the control database, the others
   nothing.
@@ -1522,8 +1525,8 @@ ingest server's redaction rules did not recognise when it arrived.
   not configured: the server sets them per listener, which keeps the two
   listeners' identities apart.
 
-- The starter is single-threaded and runs each process as
-  `/proc/self/exe <role>`. Exec rather than a bare fork gives every process
+- The starter is `taipe-server run --config <file>`. It is single-threaded
+  and runs each process as `/proc/self/exe process <role>`. Exec rather than a bare fork gives every process
   a fresh address space and layout, and nothing of the starter's heap.
   `/proc/self/exe` names the running inode, so after an upgrade replaces
   the binary on disk the processes still run the starter's own build.
@@ -1546,8 +1549,29 @@ ingest server's redaction rules did not recognise when it arrived.
   socketpair.
 - Every process has a control channel to the starter, which carries its
   start signal and shutdown request.
-- The starter waits for its processes on pidfds, and for signals and
-  heartbeat checks on a signalfd and a timerfd, with `poll`.
+- The starter checks the whole configuration before it starts any process,
+  so a setting a process would refuse stops the server at once rather
+  than in a loop of restarts. It hands each process the file's text in a
+  sealed memfd, so a restart runs the configuration the server started
+  with, not whatever the file holds by then.
+- The key is the file `key` names: as given if absolute, else in
+  `$CREDENTIALS_DIRECTORY` when systemd sets it (`LoadCredential=`), else
+  beside the configuration file. The starter refuses one that is not 32
+  bytes or that anyone but its owner can read, and hands the fronts the
+  open file, so no front reaches the key's path.
+  `taipe-server keygen <file>` writes a new key and prints its public half.
+- The build id every channel's hello carries is drawn at random by the
+  starter and handed to its processes. They all run the starter's own
+  binary, so it is the build's; a random one also fails descriptors that
+  reached a process of another run.
+- The starter takes SIGTERM and SIGINT on a signalfd. std's spawn keeps the
+  signal mask, so the processes keep them blocked: a terminal's interrupt,
+  which reaches the whole process group, and a stray SIGTERM act on the
+  starter alone, which stops the processes in order, as systemd's
+  `KillMode=mixed` does.
+- The starter waits for its processes on pidfds and for signals on a
+  signalfd with `poll`, whose timeout is the next restart, heartbeat check
+  or stop deadline.
 
 ### Resources
 
@@ -1573,13 +1597,19 @@ ingest server's redaction rules did not recognise when it arrived.
   holding the other end of one of its channels, which needs a fresh
   socketpair: a worker and an ACL server with their front.
   The admin server and the indexer have no such peers and restart alone.
+  The starter kills the rest of a failed group and restarts it once all
+  of it is down, after 1 s, doubled for each failure that follows within a
+  minute of a start, up to 30 s.
   Collectors and query CLIs reconnect. Later, the starter can hand a front
   a fresh end over its control channel (`SCM_RIGHTS`), so that a front
   outlives its worker.
 - `KillMode=mixed` sends systemd's stop signal to the starter alone. It
   stops the fronts first, which stop accepting and drain, then the workers,
   the ACL servers, the admin server and the indexer; systemd kills what
-  remains after `TimeoutStopSec=`.
+  remains after `TimeoutStopSec=`. The workers and ACL servers end as their
+  fronts close the channels; the indexer is told to stop once they are
+  down. The starter kills what remains 10 s past the fronts' drain
+  timeout, and at once on a second stop signal.
 - A stopping front stops accepting and closes the connections still
   shaking hands at once, as the server is going away for everyone; a
   connection whose handshake completes just then is told `SHUTDOWN` with its

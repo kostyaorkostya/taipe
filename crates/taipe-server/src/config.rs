@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use taipe_core::registry::Access;
+use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::{acl, indexer, ingest, query};
 
 use crate::{AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig};
@@ -86,7 +87,47 @@ impl Default for QueryWorkerSection {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error(transparent)]
+    IngestFront(#[from] ingest::front::ConfigError),
+    #[error(transparent)]
+    QueryFront(#[from] query::front::ConfigError),
+    #[error("ingest.worker.rules: {0}")]
+    Rule(#[from] RuleError),
+    #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
+    ZeroSync,
+}
+
 impl ServerConfig {
+    /// Checks what each process would refuse once started, so that the
+    /// starter refuses it before starting any.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first setting a process would refuse.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.ingest.front.validate()?;
+        self.query.front.validate()?;
+        if self.ingest.worker.sync.is_zero() {
+            return Err(ConfigError::ZeroSync);
+        }
+        RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
+        Ok(())
+    }
+
+    /// Longest frame on a query or ACL channel, well past a response of the
+    /// most one wire message holds.
+    pub const CHANNEL_FRAME: usize = 1 << 20;
+
+    /// Returns the longest frame on the ingest worker's channel: an append
+    /// is at most the line ceiling, its lines counted at more than they cost
+    /// encoded, with room for its stream and head.
+    pub fn ingest_frame(&self) -> usize {
+        let ceiling = usize::try_from(self.ingest.front.line_ceiling.get()).unwrap_or(usize::MAX);
+        ceiling.saturating_mul(2).saturating_add(64 << 10)
+    }
+
     pub fn into_ingest_worker(self) -> IngestConfig {
         IngestConfig {
             data: self.data,
