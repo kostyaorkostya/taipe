@@ -1,30 +1,26 @@
 use std::io::{self, Read, Write};
 
+use strum::FromRepr;
+
 /// What the starter tells a process over its control channel, one byte
-/// each.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// each, its discriminant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, FromRepr)]
+#[repr(u8)]
 pub enum Control {
     /// Run, now that the starter has set the process up.
-    Start,
+    Start = 1,
     /// Stop as the server shuts down.
-    Stop,
+    Stop = 2,
 }
 
 impl Control {
-    const START: u8 = 1;
-    const STOP: u8 = 2;
-
     /// Sends `self` on `channel`.
     ///
     /// # Errors
     ///
     /// Returns the channel's error.
     pub fn send(self, mut channel: impl Write) -> io::Result<()> {
-        let byte = match self {
-            Self::Start => Self::START,
-            Self::Stop => Self::STOP,
-        };
-        channel.write_all(&[byte])
+        channel.write_all(&[self as u8])
     }
 
     /// Returns what the starter sends next on `channel`, or `None` once it
@@ -45,14 +41,12 @@ impl Control {
         if read == 0 {
             return Ok(None);
         }
-        match byte[0] {
-            Self::START => Ok(Some(Self::Start)),
-            Self::STOP => Ok(Some(Self::Stop)),
-            other => Err(io::Error::new(
+        Self::from_repr(byte[0]).map(Some).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("control byte {other} names nothing"),
-            )),
-        }
+                format!("control byte {} names nothing", byte[0]),
+            )
+        })
     }
 }
 
