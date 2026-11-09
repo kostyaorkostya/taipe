@@ -347,28 +347,52 @@ impl shared::Front for Front {
             return self.drive(identity, &connection, reader, writer).await;
         }
         let _open = OpenGuard::new(&self.open);
-        let serial = self.next_serial.replace(self.next_serial.get() + 1);
-        let fenced = self
-            .connections
-            .borrow_mut()
-            .insert(identity, (serial, Rc::clone(&connection)));
-        if let Some((_, fenced)) = fenced {
-            debug!(?identity, "connection fenced");
-            fenced.close(Reason::Fenced);
-        }
-        let served = self.drive(identity, &connection, reader, writer).await;
-        let mut connections = self.connections.borrow_mut();
-        if connections
-            .get(&identity)
-            .is_some_and(|(open, _)| *open == serial)
-        {
-            connections.remove(&identity);
-        }
-        served
+        let _listed = Listed::new(self, identity, &connection);
+        self.drive(identity, &connection, reader, writer).await
     }
 
     fn shut_down(&self) {
         self.close_all(Reason::Shutdown);
+    }
+}
+
+/// Lists a connection as its identity's, fencing the one listed before it,
+/// until it is dropped, which happens too when a drain that timed out drops
+/// the connection's task.
+struct Listed<'a> {
+    front: &'a Front,
+    identity: IdentityId,
+    serial: u64,
+}
+
+impl<'a> Listed<'a> {
+    fn new(front: &'a Front, identity: IdentityId, connection: &Rc<IngestConnection>) -> Self {
+        let serial = front.next_serial.replace(front.next_serial.get() + 1);
+        let fenced = front
+            .connections
+            .borrow_mut()
+            .insert(identity, (serial, Rc::clone(connection)));
+        if let Some((_, fenced)) = fenced {
+            debug!(?identity, "connection fenced");
+            fenced.close(Reason::Fenced);
+        }
+        Self {
+            front,
+            identity,
+            serial,
+        }
+    }
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        let mut connections = self.front.connections.borrow_mut();
+        if connections
+            .get(&self.identity)
+            .is_some_and(|(listed, _)| *listed == self.serial)
+        {
+            connections.remove(&self.identity);
+        }
     }
 }
 
