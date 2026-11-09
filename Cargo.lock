@@ -2366,9 +2366,11 @@ dependencies = [
  "compio",
  "jiff",
  "mimalloc",
+ "rustix",
  "serde",
  "taipe-core",
  "taipe-wire",
+ "tempfile",
  "thiserror",
  "toml",
 ]

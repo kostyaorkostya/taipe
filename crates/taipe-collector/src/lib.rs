@@ -4,6 +4,8 @@
 
 mod config;
 mod harness;
+mod root;
 
 pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
 pub use harness::{FileKind, Harness};
+pub use root::{FileId, Found, Root, Walk};

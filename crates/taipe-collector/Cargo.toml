@@ -10,11 +10,15 @@ publish.workspace = true
 compio.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 taipe-core.workspace = true
 taipe-wire.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
