@@ -138,6 +138,26 @@ fn topics_whose_batches_cost_alike_take_turns() {
 }
 
 #[test]
+fn a_round_ends_once_it_ran_about_the_lag_so_new_work_is_seen_soon() {
+    let mut topics = MemoryIndexes::default();
+    let busy: Vec<TopicId> = (10..20).map(|n| TopicId([n; 16])).collect();
+    for &topic in &busy {
+        topics.insert(topic, log_of(topic, &["x1", "x2", "x3"]));
+    }
+    let clock = Clock::new();
+    let costs: Vec<(TopicId, Duration)> = busy
+        .iter()
+        .map(|&topic| (topic, Duration::from_millis(100)))
+        .collect();
+    let watchdog = Recorder::costing(&clock, &costs);
+    let mut scheduler = clock.scheduler(1);
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &watchdog);
+    let batches = watchdog.beats.borrow().iter().flatten().count();
+    assert_eq!(batches, 3, "a round of 100 ms batches stops past 250 ms");
+}
+
+#[test]
 fn a_topic_of_costly_batches_gets_fewer_of_them() {
     let mut topics = MemoryIndexes::default();
     topics.insert(A, log_of(A, &["a1", "a2", "a3"]));

@@ -159,7 +159,6 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
         self.topics.settle(topic, charged, cost);
     }
 
-    /// Takes `ticket` out without running it, if it is queued.
     pub fn remove(&mut self, ticket: Ticket) -> Option<T> {
         let &Place {
             topic,

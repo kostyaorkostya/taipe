@@ -234,7 +234,11 @@ impl Scheduler {
                 }
             }
         }
+        let began = (self.clock)();
         for _ in 0..self.fair.ready() {
+            if (self.clock)().saturating_duration_since(began) >= Self::LAG {
+                break;
+            }
             let Some(topic) = self.fair.first() else {
                 break;
             };

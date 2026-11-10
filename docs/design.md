@@ -1635,7 +1635,10 @@ ingest server's redaction rules did not recognise when it arrived.
 - It shares its time fairly between topics with work, as the fronts share
   their workers: each round queues the topics with work and runs as many
   batches as they number, each for the topic that has used the least
-  indexer time, charged the time the batch took. A backfill on one topic
+  indexer time, charged the time the batch took, and ends early once it
+  has run 250 ms, so a topic that gets work waits for at most about that
+  and a batch before it is queued, however many others are busy. The time
+  recovering an index takes is charged too. A backfill on one topic
   does not starve the others, and a topic of large tool outputs, whose
   batches take long, gets fewer of them than a topic of short lines. A
   topic that has work again starts no more than 250 ms behind the others.
