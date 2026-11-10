@@ -19,24 +19,14 @@ use crate::{
     UploadError, Waiting, read_whole,
 };
 
-/// Decides what the files discovery offers mean for their streams on the
-/// server, and sends it: each stream resumes from its head, or starts its
-/// next generation when its file no longer holds what the head covers.
 pub struct Ingestion<'a> {
     upload: &'a mut dyn Upload,
-    /// The destination's limits as of the last connection.
     limits: Limits,
     streams: HashMap<PathBuf, Stream>,
-    /// Streams that may have something to send, each once, in turn.
     turns: VecDeque<PathBuf>,
-    /// The streams of the requests in flight, oldest first.
     in_flight: VecDeque<PathBuf>,
-    /// Until when the destination refused more.
     busy_until: Option<Instant>,
-    /// How long a line with a NUL byte waits before it is read again.
     nul_wait: Duration,
-    /// How long a stop waits for the answer awaited, and then for the
-    /// destination to end the connection.
     stop_wait: Duration,
 }
 
@@ -48,36 +38,25 @@ struct Stream {
     file: Option<File>,
     id: FileId,
     state: State,
-    /// The request in flight, if any; a stream has one at a time.
     sent: Option<Sent>,
-    /// Whether the file may hold what was not sent yet.
     stale: bool,
-    /// Whether the stream is among the turns.
     queued: bool,
     nul: Nul,
 }
 
 enum State {
-    /// The head is to be asked for.
     Unknown,
-    /// Read line by line from the end of `head`.
     Lines { head: Head, reader: LineReader },
-    /// Read whole; `head` is that of the generation stored, if any.
     Written { head: Option<Head> },
-    /// The destination found an append corrupt; left alone until restart.
     Corrupt,
 }
 
-/// A request in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sent {
     Head,
-    /// An append, which would leave this head.
     Append(Head),
 }
 
-/// A line with a NUL byte holding a stream back: tried again a second
-/// later, and sent as read once it held its NULs [`Nul::TRIES`] times.
 #[derive(Default)]
 struct Nul {
     tries: u8,
@@ -106,7 +85,6 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Takes the files discovery found changed.
     pub fn offer(&mut self, changed: Vec<Changed>) {
         for changed in changed {
             let path = changed.stream;
@@ -144,7 +122,6 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Gives `path`'s stream a turn, unless it has one coming.
     fn enqueue(&mut self, path: PathBuf) {
         if let Some(stream) = self.streams.get_mut(&path)
             && !stream.queued
@@ -154,8 +131,6 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Gives a turn to each stream that may have something to send once a
-    /// wait has passed.
     fn wake(&mut self) {
         let ready: Vec<PathBuf> = self
             .streams
@@ -176,10 +151,6 @@ impl<'a> Ingestion<'a> {
     /// stop waits a while for the answer awaited, if any, and for the
     /// destination's end, but not for a reconnection; past that it drops the
     /// connection, which leaves what was in flight of unknown outcome.
-    ///
-    /// # Errors
-    ///
-    /// Returns a final [`UploadError`].
     pub async fn run(
         &mut self,
         discover: Box<dyn Discover>,
@@ -238,8 +209,6 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    /// Sends what the streams have, then waits for the answers, until no
-    /// stream has anything to send.
     #[cfg(test)]
     async fn settle(&mut self) -> Result<(), UploadError> {
         loop {
@@ -262,8 +231,6 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Sends a request for each stream that has one, in turn, while the
-    /// destination admits more.
     fn pump(&mut self) -> Result<(), UploadError> {
         if self.busy_until.is_some_and(|until| Instant::now() < until) {
             return Ok(());
@@ -294,8 +261,6 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    /// Sends the stream's next request, if it has one now, and returns
-    /// whether it did.
     fn turn(&mut self, path: &PathBuf) -> Result<bool, Failed> {
         let Some(stream) = self.streams.get_mut(path) else {
             return Ok(false);
@@ -366,7 +331,6 @@ impl<'a> Ingestion<'a> {
         Ok(true)
     }
 
-    /// Takes the answer to the oldest request in flight.
     fn answered(&mut self, answer: Answer) {
         let Some(path) = self.in_flight.pop_front() else {
             return;
@@ -418,9 +382,6 @@ impl<'a> Ingestion<'a> {
         self.enqueue(path);
     }
 
-    /// Reconnects after `error`, unless it is final; what was in flight
-    /// then has an unknown outcome, so those streams ask for their heads
-    /// again. The new connection's limits apply from there on.
     async fn lost(&mut self, error: UploadError) -> Result<(), UploadError> {
         if error.is_final() {
             return Err(error);
@@ -442,8 +403,6 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    /// Reads what is yet to be sent under `limits`, those of a new
-    /// connection.
     fn adopt(&mut self, limits: Limits) {
         if limits.line != self.limits.line {
             for stream in self.streams.values_mut() {
@@ -455,7 +414,6 @@ impl<'a> Ingestion<'a> {
         self.limits = limits;
     }
 
-    /// As [`Self::lost`], but gives up reconnecting once `stop` resolves.
     async fn lost_unless(
         &mut self,
         error: UploadError,
@@ -467,8 +425,6 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Returns when a stream held back for a while may have something to
-    /// send.
     fn next_wake(&self) -> Option<Instant> {
         let held = self
             .streams
@@ -484,8 +440,6 @@ impl<'a> Ingestion<'a> {
 }
 
 impl Stream {
-    /// Takes `head` as the stream's head on the destination, checking it
-    /// against the file.
     fn resolve(&mut self, head: Option<Head>, limit: LineLimit) -> io::Result<()> {
         self.stale = true;
         self.state = match self.kind {
@@ -501,8 +455,6 @@ impl Stream {
         Ok(())
     }
 
-    /// Closes the file of a stream with nothing to send or to hear back;
-    /// the next offer opens it again.
     fn rest(&mut self) {
         let settled = !self.stale && !matches!(self.state, State::Unknown);
         if self.sent.is_none() && (settled || matches!(self.state, State::Corrupt)) {
@@ -512,9 +464,6 @@ impl Stream {
 }
 
 impl State {
-    /// Returns where a stream read line by line resumes: at `head` if `file`
-    /// still holds what it covers, its chain recomputed from the file's
-    /// start, else at the start of the next generation.
     fn lines(file: &File, limit: LineLimit, head: Option<Head>) -> io::Result<Self> {
         let head = match head {
             Some(head) if Self::holds(file, limit, head)? => head,
@@ -527,7 +476,6 @@ impl State {
         })
     }
 
-    /// Returns whether `file` starts with the lines `head` covers.
     fn holds(file: &File, limit: LineLimit, head: Head) -> io::Result<bool> {
         if file.metadata()?.len() < head.end {
             return Ok(false);
@@ -550,9 +498,6 @@ impl State {
     }
 }
 
-/// What discovery found and ingestion has not taken yet: the newest change
-/// of each stream, so that a file changing faster than it is sent is
-/// offered once.
 #[derive(Default)]
 struct Offers {
     changed: RefCell<HashMap<PathBuf, Changed>>,
@@ -560,10 +505,8 @@ struct Offers {
 }
 
 impl Offers {
-    /// How long discovery waits after an error before it looks again.
     const RETRY: Duration = Duration::from_secs(1);
 
-    /// Leaves what `discover` finds, for ever.
     async fn discover(self: Rc<Self>, mut discover: Box<dyn Discover>) {
         loop {
             match discover.changed().await {
@@ -596,7 +539,6 @@ impl Offers {
     }
 }
 
-/// Why a turn failed.
 enum Failed {
     Read(io::Error),
     Upload(UploadError),
@@ -630,7 +572,6 @@ mod tests {
         Limits::new(1 << 20, 4).unwrap()
     }
 
-    /// A file under a root, offered as discovery would offer it.
     fn changed(dir: &Path, relative: &str, kind: FileKind) -> Changed {
         let file = File::open(dir.join(relative)).unwrap();
         let id = FileId::of(&file).unwrap();
@@ -643,19 +584,16 @@ mod tests {
         }
     }
 
-    /// The transcript at `relative`, offered.
     fn lines(dir: &Path, relative: &str) -> Vec<Changed> {
         vec![changed(dir, relative, FileKind::Lines)]
     }
 
-    /// Returns the texts of the lines stored, sorted.
     fn texts(upload: &MemoryUpload) -> Vec<String> {
         let mut texts: Vec<String> = stored(upload).into_iter().map(|(.., text)| text).collect();
         texts.sort();
         texts
     }
 
-    /// Returns the lines stored, as (generation, seq, text).
     fn stored(upload: &MemoryUpload) -> Vec<(u32, u64, String)> {
         upload
             .log()

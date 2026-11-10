@@ -1,5 +1,3 @@
-//! The server as its integration tests start it: the binary's starter on a
-//! data directory of its own, with what it reports collected.
 // Each test binary compiles this module and uses only part of it.
 #![allow(dead_code)]
 
@@ -192,8 +190,6 @@ impl Drop for Server {
     }
 }
 
-/// Creates [`TOPIC`] and [`WRITER`], which may write to it with
-/// [`WRITER_KEY`], in the control database under `data`.
 pub fn register(data: &Path) {
     let mut registry = SqliteRegistry::open(data.join("data")).unwrap();
     let created = Change::CreateTopic {

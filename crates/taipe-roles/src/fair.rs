@@ -1,15 +1,9 @@
-//! Start-time fair queuing, as the fronts and the indexer share their
-//! workers: each flow has a virtual time, what it has used of the worker
-//! since it last became busy, and the flow with the least goes next. What a
-//! unit of cost is, worker time or bytes, is the user's.
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
 use std::time::Duration;
 
 use taipe_core::log::{IdentityId, TopicId};
 
-/// Returns `duration` in nanoseconds, the unit of cost where cost is time.
 #[must_use]
 pub fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
@@ -19,13 +13,6 @@ pub fn nanos(duration: Duration) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ticket(u64);
 
-/// Requests queued by topic, then by identity within a topic, each
-/// identity's in the order queued. The next request is the oldest of the
-/// identity that has used the least within the topic that has used the
-/// least. A request is charged when it starts, so that one flow cannot take
-/// every free lane before its first charge lands, and settled with what it
-/// cost once it is done. `S` is what a user keeps per identity, such as an
-/// estimate of its requests' cost, and goes when the identity is forgotten.
 pub struct Tiers<T, S = ()> {
     topics: Fair<TopicId, Fair<IdentityId, Queue<T, S>>>,
     running: HashMap<Ticket, Running>,
@@ -44,8 +31,6 @@ struct Running {
 }
 
 impl<T, S: Default> Tiers<T, S> {
-    /// Returns tiers in which a topic or identity that becomes busy again
-    /// starts no more than `lag` behind the others.
     #[must_use]
     pub fn new(lag: u64) -> Self {
         Self {
@@ -55,8 +40,6 @@ impl<T, S: Default> Tiers<T, S> {
         }
     }
 
-    /// Returns how many requests `topic` has queued, and `identity` within
-    /// it.
     #[must_use]
     pub fn queued(&self, topic: TopicId, identity: IdentityId) -> (usize, usize) {
         let flow = self.topics.flows.get(&topic);
@@ -66,7 +49,6 @@ impl<T, S: Default> Tiers<T, S> {
         (flow.map_or(0, |flow| flow.queued), identity)
     }
 
-    /// Queues `item` from `identity` of `topic`.
     pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Ticket {
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
@@ -83,8 +65,6 @@ impl<T, S: Default> Tiers<T, S> {
         ticket
     }
 
-    /// Starts the request whose turn it is, charging it what `charge` says
-    /// of its identity's state and of the request; `None` if none is queued.
     pub fn pop(&mut self, charge: impl FnOnce(&S, &T) -> u64) -> Option<(Ticket, T)> {
         let topic = self.topics.first()?;
         let identities = &self.topics.flows[&topic].child;
@@ -115,9 +95,6 @@ impl<T, S: Default> Tiers<T, S> {
         Some((ticket, item))
     }
 
-    /// Settles `ticket` with what `cost` says it cost, given what it was
-    /// charged and its identity's state, which `cost` may change. Returns
-    /// whether it was running.
     pub fn finish(&mut self, ticket: Ticket, cost: impl FnOnce(u64, &mut S) -> u64) -> bool {
         let Some(running) = self.running.remove(&ticket) else {
             return false;
@@ -144,8 +121,6 @@ impl<T, S: Default> Tiers<T, S> {
         true
     }
 
-    /// Takes `ticket`, queued for `identity` of `topic`, out without running
-    /// it.
     pub fn remove(&mut self, topic: TopicId, identity: IdentityId, ticket: Ticket) -> Option<T> {
         let at = self
             .topics
@@ -170,13 +145,11 @@ impl<T, S: Default> Tiers<T, S> {
         Some(item)
     }
 
-    /// Returns the virtual time of `topic`, while it is kept.
     #[cfg(test)]
     pub fn virtual_time(&self, topic: TopicId) -> Option<u64> {
         self.topics.flows.get(&topic).map(|flow| flow.vt)
     }
 
-    /// Returns what is kept for `identity` of `topic`, while it is kept.
     #[cfg(test)]
     pub fn state(&self, topic: TopicId, identity: IdentityId) -> Option<&S> {
         let identities = &self.topics.flows.get(&topic)?.child;
@@ -205,8 +178,6 @@ pub struct Flow<C> {
 }
 
 impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
-    /// Returns flows of which one that becomes busy again starts no more
-    /// than `lag` behind the others.
     #[must_use]
     pub fn new(lag: u64) -> Self {
         Self {
@@ -218,7 +189,6 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         }
     }
 
-    /// Returns the flow whose turn it is, if any has a request queued.
     #[must_use]
     pub fn first(&self) -> Option<K> {
         self.ready.first().map(|&(_, _, key)| key)

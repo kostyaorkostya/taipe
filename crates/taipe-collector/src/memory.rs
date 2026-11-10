@@ -8,26 +8,19 @@ use taipe_core::log::{
 
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
 
-/// An [`Upload`] into a log in memory, as one identity of a server's topic:
-/// its heads and outcomes are the log's own. It answers at once, and can be
-/// told to refuse or drop what comes next, as a server can.
 pub struct MemoryUpload {
     log: MemoryLog,
     limits: Limits,
-    /// The answers to come, in order.
     answers: VecDeque<Answer>,
     faults: VecDeque<Fault>,
     connection: Connection,
-    /// The limits of the next connection, if they change.
     next_limits: Option<Limits>,
 }
 
-/// Something a [`MemoryUpload`] does instead of carrying out a request.
 #[derive(Clone, Copy, Debug)]
 pub enum Fault {
     /// Carries the request out as usual, so that a later one meets a fault.
     Pass,
-    /// Answers the request [`Answer::Busy`].
     Busy(Duration),
     /// Carries the request out, then ends the connection before answering
     /// it, so that its outcome is unknown to the sender.
@@ -38,15 +31,11 @@ pub enum Fault {
     Hang,
 }
 
-/// How a [`MemoryUpload`]'s connection stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Connection {
     Up,
-    /// Requests are carried out, and go unanswered.
     Hung,
-    /// Ended, until [`Upload::reconnect`].
     Ended,
-    /// Ended, and reconnecting never completes.
     Vanished,
 }
 
@@ -65,12 +54,10 @@ impl MemoryUpload {
         }
     }
 
-    /// Makes the next request meet `fault`, after those already planned.
     pub fn fault(&mut self, fault: Fault) {
         self.faults.push_back(fault);
     }
 
-    /// Makes the next connection announce `limits`.
     pub fn reconnect_with(&mut self, limits: Limits) {
         self.next_limits = Some(limits);
     }
@@ -79,7 +66,6 @@ impl MemoryUpload {
         &self.log
     }
 
-    /// Returns the head of `stream`, as the log holds it.
     pub fn stored_head(&self, stream: &Path) -> Option<Head> {
         self.log.head(&Self::stream(stream)).ok().flatten()
     }
@@ -95,7 +81,6 @@ impl MemoryUpload {
         matches!(self.connection, Connection::Ended | Connection::Vanished)
     }
 
-    /// Carries out a request, or meets the planned fault instead.
     fn request(
         &mut self,
         carry_out: impl FnOnce(&mut MemoryLog) -> Result<Answer, UploadError>,

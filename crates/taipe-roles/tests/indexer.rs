@@ -34,8 +34,6 @@ fn scheduler(batch: usize) -> Scheduler {
     Scheduler::new(indexer(batch))
 }
 
-/// A clock that moves only as a [`Recorder`] says, so that what a batch
-/// costs is what its entries were set to cost.
 #[derive(Clone)]
 struct Clock(Rc<Cell<Instant>>);
 
@@ -54,7 +52,6 @@ impl Clock {
 struct Recorder {
     beats: RefCell<Vec<Option<(TopicId, Lsn)>>>,
     skips: BTreeMap<TopicId, Skips>,
-    /// Moved on by what each topic's entries cost to parse.
     clock: Option<(Clock, BTreeMap<TopicId, Duration>)>,
 }
 

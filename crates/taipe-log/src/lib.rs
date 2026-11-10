@@ -1,7 +1,6 @@
-//! Where taipe's processes report, each by the name of its role, such as
-//! `ingest-front` or `collector`: to the journal over its native protocol
-//! when standard error is the journal, as JSON lines on standard error
-//! otherwise.
+//! Where taipe's processes report, each by the name of its role: to the
+//! journal over its native protocol when standard error is the journal, as
+//! JSON lines on standard error otherwise.
 
 use std::env;
 use std::fmt;

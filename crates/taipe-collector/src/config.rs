@@ -100,9 +100,6 @@ impl CollectorConfig {
         Duration::from_mins(5)
     }
 
-    /// Returns where the credential is, this configuration having been read
-    /// from `path`: as given if absolute, else in `credentials`, systemd's
-    /// credentials directory, if it sets one, else beside `path`.
     #[must_use]
     pub fn credential_path(&self, path: &Path, credentials: Option<&Path>) -> PathBuf {
         if self.credential.is_absolute() {

@@ -1,6 +1,3 @@
-//! The collector against the server as it runs: its upload over Noise,
-//! and a Claude Code tree collected, resumed and fenced.
-
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +19,6 @@ mod support;
 
 use support::{BIN, Server, TOPIC, WITHIN, WRITER_KEY, register};
 
-/// A server running on a data directory where [`support::WRITER`] may
-/// write, and the credential it writes with.
 fn served(dir: &Path) -> (Server, Credential) {
     fs::create_dir(dir.join("data")).unwrap();
     register(dir);
@@ -41,7 +36,6 @@ async fn connect(server: &Server, credential: Credential) -> Upload {
         .unwrap()
 }
 
-/// Returns what the topic's log holds, as (stream, generation, text).
 fn stored(dir: &Path) -> Vec<(String, u32, String)> {
     SqliteReader::open(log_path(&dir.join("data"), TOPIC))
         .unwrap()
@@ -61,7 +55,6 @@ fn stored(dir: &Path) -> Vec<(String, u32, String)> {
         .collect()
 }
 
-/// Runs the collector over `tree` for `long`.
 async fn collect(server: &Server, credential: Credential, tree: &Path, long: Duration) {
     let mut upload = connect(server, credential).await;
     let roots = Roots::open(
@@ -125,8 +118,6 @@ async fn a_tree_is_collected_and_a_restart_resumes_where_it_left_off() {
     );
 }
 
-/// Returns the collector's binary, built beside the server's when the
-/// workspace's tests are.
 fn collector_bin() -> PathBuf {
     let bin = Path::new(BIN).with_file_name("taipe-collector");
     assert!(
@@ -137,7 +128,6 @@ fn collector_bin() -> PathBuf {
     bin
 }
 
-/// Waits until the topic's log holds `count` lines, and returns them.
 fn stored_within(dir: &Path, count: usize) -> Vec<(String, u32, String)> {
     let deadline = Instant::now() + WITHIN;
     loop {

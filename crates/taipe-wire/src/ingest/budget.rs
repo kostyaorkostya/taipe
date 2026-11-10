@@ -10,7 +10,6 @@ use crate::RetryAfter;
 pub struct Budget {
     limit: u64,
     used: Cell<u64>,
-    /// Connections holding some of the budget.
     holders: Cell<u64>,
     retry_after: RetryAfter,
 }
@@ -42,7 +41,6 @@ impl Budget {
     }
 }
 
-/// What one connection holds of a [`Budget`].
 #[derive(Debug)]
 pub(super) struct Share {
     budget: Rc<Budget>,
@@ -61,10 +59,6 @@ impl Share {
         &self.budget
     }
 
-    /// Returns whether the connection holds less than its fair part: the
-    /// budget split evenly between the connections holding some of it and
-    /// one more, so that a connection holding none always finds room while
-    /// the others keep to their parts.
     pub(super) fn under_fair_part(&self) -> bool {
         let held = self.held.get();
         let holders = self.budget.holders.get() + u64::from(held == 0);

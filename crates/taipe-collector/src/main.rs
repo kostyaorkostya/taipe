@@ -17,8 +17,6 @@ struct Args {
 }
 
 impl Args {
-    /// Parses the command line, or returns how to exit instead: refused, as
-    /// a misconfigured unit is, unless asked for help.
     fn parse() -> Result<Self, ExitCode> {
         let args: Vec<String> = env::args_os()
             .map(|arg| arg.to_string_lossy().into_owned())

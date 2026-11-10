@@ -723,13 +723,10 @@ fn the_client_is_done_after_a_message_it_cannot_decode() {
     assert_eq!(client.next_event().unwrap(), None);
 }
 
-/// Returns a budget of `bytes` for requests in flight that suggests waits of
-/// about a second.
 fn budget(bytes: u64) -> std::rc::Rc<Budget> {
     Budget::new(bytes, Duration::from_secs(1))
 }
 
-/// Returns a server holding its requests against `budget`, its hello taken.
 fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
     let mut server = IngestServer::new(HELLO, std::rc::Rc::clone(budget));
     let mut hello = Vec::new();
@@ -737,7 +734,6 @@ fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
     server
 }
 
-/// Returns the bytes of an append of `id` with one whole line of `line`.
 fn one_line_append(id: u64, line: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     let len = u64::try_from(line.len()).unwrap();

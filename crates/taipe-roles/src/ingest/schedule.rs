@@ -1,7 +1,3 @@
-//! Shares the ingest worker fairly: between topics, and within a topic
-//! between identities, by start-time fair queuing over the bytes each has
-//! had the worker take.
-
 use std::num::NonZeroUsize;
 
 use taipe_core::log::{IdentityId, TopicId};
@@ -9,8 +5,6 @@ use taipe_core::log::{IdentityId, TopicId};
 pub use crate::fair::Ticket;
 use crate::fair::Tiers;
 
-/// Requests waiting for the worker, of which a window is in flight.
-///
 /// A request costs what it counts against the front's memory budget, its
 /// bytes and the per-line allowance, known before it runs: the worker's
 /// time for an append grows with its bytes, and the time the front sees an
@@ -29,12 +23,8 @@ struct Job<T> {
 }
 
 impl<T> Scheduler<T> {
-    /// How many bytes behind the others a topic or identity that becomes
-    /// busy again starts at most: a few appends at the ceiling, so a burst
-    /// after a quiet spell runs next without banking more.
     pub const LAG: u64 = 4 << 20;
 
-    /// Returns a scheduler that keeps up to `window` requests in flight.
     #[must_use]
     pub fn new(window: NonZeroUsize) -> Self {
         Self {
@@ -44,12 +34,10 @@ impl<T> Scheduler<T> {
         }
     }
 
-    /// Queues `item` from `identity` of `topic`, costing `cost` bytes.
     pub fn push(&mut self, topic: TopicId, identity: IdentityId, cost: u64, item: T) -> Ticket {
         self.tiers.push(topic, identity, Job { cost, item })
     }
 
-    /// Returns the request to send next, while the window has room.
     pub fn next(&mut self) -> Option<(Ticket, T)> {
         if self.running >= self.window.get() {
             return None;
@@ -59,16 +47,12 @@ impl<T> Scheduler<T> {
         Some((ticket, item))
     }
 
-    /// Frees the place of `ticket` in the window once the worker answered
-    /// it.
     pub fn done(&mut self, ticket: Ticket) {
         if self.tiers.finish(ticket, |charged, ()| charged) {
             self.running -= 1;
         }
     }
 
-    /// Frees the place of `ticket`, which was not sent after all, as no one
-    /// waits for its answer, and gives back what it was charged.
     pub fn skipped(&mut self, ticket: Ticket) {
         if self.tiers.finish(ticket, |_, ()| 0) {
             self.running -= 1;
@@ -90,8 +74,6 @@ mod tests {
         NonZeroUsize::new(n).unwrap()
     }
 
-    /// Sends one request at a time until none is queued, and returns them in
-    /// the order sent.
     fn drain(scheduler: &mut Scheduler<(TopicId, u32)>) -> Vec<(TopicId, u32)> {
         let mut sent = Vec::new();
         while let Some((ticket, item)) = scheduler.next() {

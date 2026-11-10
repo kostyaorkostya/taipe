@@ -1,7 +1,3 @@
-//! The collector as a service: configured from a file, it collects until
-//! SIGTERM or SIGINT, and tells by its exit status whether starting it
-//! again could help.
-
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -27,15 +23,10 @@ use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError,
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Exit {
-    /// Stopped by a signal.
     Stopped = 0,
     Failed = 1,
-    /// The configuration or the credential was refused.
     Refused = 2,
-    /// The server denied the identity.
     Denied = 3,
-    /// A newer connection of the identity took over: another collector
-    /// holds it.
     Fenced = 4,
 }
 
@@ -95,8 +86,6 @@ impl RunError {
     }
 }
 
-/// Runs the collector configured by the file at `path` until it is told to
-/// stop, and returns how it ended.
 pub fn run(path: &Path) -> ExitCode {
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
@@ -114,7 +103,6 @@ pub fn run(path: &Path) -> ExitCode {
     }
 }
 
-/// The collector, configured, reporting, and with its server resolved.
 struct Service {
     config: CollectorConfig,
     sink: Sink,
@@ -123,7 +111,6 @@ struct Service {
 }
 
 impl Service {
-    /// The name the collector reports by.
     const ROLE: &str = "collector";
 
     fn start(path: &Path) -> Result<Self, RunError> {
@@ -150,8 +137,6 @@ impl Service {
         })
     }
 
-    /// Returns what the collector keeps of the system: reading its roots,
-    /// watching them, reporting, and connecting to the server's port.
     fn sandbox(&self) -> Sandbox {
         let ports: BTreeSet<u16> = self.addresses.iter().map(SocketAddr::port).collect();
         let sandbox = self
@@ -193,7 +178,6 @@ impl Service {
     }
 }
 
-/// Returns once a signal the collector takes arrives.
 async fn signalled(signals: PollFd<SignalFd>) {
     loop {
         match signals.read_ready().await.and_then(|()| signals.take()) {

@@ -16,24 +16,18 @@ use tracing::{info, warn};
 
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
 
-/// An [`Upload`] to the ingest server, over Noise as the collector's
-/// identity, on the collector's own runtime.
 pub struct Server {
     dialer: Dialer,
     live: Option<Live>,
-    /// What the server announced on the last connection.
     limits: Limits,
 }
 
-/// Connects to the server, backing off between attempts.
 struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
-    /// Wait before the next attempt to connect.
     backoff: Duration,
 }
 
-/// A connection past its handshake and the server's hello.
 struct Live {
     stream: TcpStream,
     transport: Transport,
@@ -42,20 +36,10 @@ struct Live {
 }
 
 impl Server {
-    /// Bytes read from the socket at once.
     const READ_CHUNK: usize = 64 << 10;
-    /// How long an answer may take before the connection counts as lost.
     const ANSWER: Duration = Duration::from_secs(120);
-    /// How long to wait before sending again what storage could not take.
     const UNAVAILABLE: Duration = Duration::from_secs(5);
 
-    /// Connects to the first of `addresses` that answers, as `credential`,
-    /// trying again until one does.
-    ///
-    /// # Errors
-    ///
-    /// Returns a final [`UploadError`], such as the server denying the
-    /// identity.
     pub async fn connect(
         addresses: Vec<SocketAddr>,
         credential: Credential,
@@ -81,18 +65,14 @@ impl Server {
 }
 
 impl Dialer {
-    /// How long connecting may take.
     const CONNECT: Duration = Duration::from_secs(30);
     /// How long the server may take to answer the hello: one it will not
     /// answer, stale, unknown or not for its key, it never does, so the
     /// collector tries again with a fresh one.
     const HANDSHAKE: Duration = Duration::from_secs(2);
-    /// What the backoff between attempts to connect starts at, and grows to.
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    /// Connects, after the backoff, trying again until an attempt succeeds
-    /// or meets a final error.
     async fn dial(&mut self) -> Result<(Live, Limits), UploadError> {
         loop {
             if !self.backoff.is_zero() {
@@ -117,7 +97,6 @@ impl Dialer {
         }
     }
 
-    /// Makes one attempt at each address.
     async fn connect_any(&self) -> Result<(Live, Limits), UploadError> {
         let mut last = UploadError::Ended("no address to connect to".into());
         for &address in &self.addresses {
@@ -199,7 +178,6 @@ impl Dialer {
 }
 
 impl Live {
-    /// Sends what the client has to send.
     async fn flush(&mut self) -> Result<(), UploadError> {
         self.plain.clear();
         self.client.drain_output(&mut self.plain);
@@ -213,8 +191,6 @@ impl Live {
         Ok(())
     }
 
-    /// Sends what the client has to send, then returns the server's next
-    /// message, reading until one arrives.
     async fn next_event(&mut self) -> Result<Event, UploadError> {
         self.flush().await?;
         loop {
@@ -308,7 +284,6 @@ impl Upload for Server {
     }
 }
 
-/// What a request's failure means for the collector: a wait, or an error.
 impl TryFrom<Failure> for Answer {
     type Error = UploadError;
 
@@ -329,7 +304,6 @@ impl TryFrom<Failure> for Answer {
     }
 }
 
-/// What the server's end means for the collector.
 impl From<Reason> for UploadError {
     fn from(reason: Reason) -> Self {
         match reason {

@@ -169,12 +169,9 @@ pub fn read_whole(file: &File, limit: LineLimit) -> io::Result<Option<Line>> {
     Ok((line.len > 0).then(|| line.finish()))
 }
 
-/// What was last read of a file, so that the lines in one chunk cost one
-/// read between them.
 struct ReadAhead<'a> {
     file: &'a File,
     buffer: Vec<u8>,
-    /// The file offset of the buffer's first byte.
     start: u64,
     filled: usize,
 }
@@ -192,8 +189,6 @@ impl<'a> ReadAhead<'a> {
         }
     }
 
-    /// Returns bytes of the file from `at` on, reading them unless they were
-    /// read already: none at its end.
     fn at(&mut self, at: u64) -> io::Result<&[u8]> {
         let read_ahead = at
             .checked_sub(self.start)

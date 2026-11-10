@@ -123,9 +123,7 @@ pub fn run(
 pub struct Scheduler {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
-    /// The topics with work, by the indexer time each has used.
     fair: Fair<TopicId, ()>,
-    /// What a batch's time is measured by.
     clock: Box<dyn Fn() -> Instant>,
 }
 
@@ -133,7 +131,6 @@ pub struct Scheduler {
 struct State {
     recovered: bool,
     caught_up: bool,
-    /// Whether the topic waits for a batch.
     queued: bool,
 }
 
@@ -165,15 +162,12 @@ impl Round {
 }
 
 impl Scheduler {
-    /// How far behind the others a topic that has work again starts at
-    /// most, so that it runs next without banking the time it was idle.
     const LAG: Duration = Duration::from_millis(250);
 
     pub fn new(indexer: Indexer) -> Self {
         Self::with_clock(indexer, Box::new(Instant::now))
     }
 
-    /// Returns a scheduler that measures what each batch cost by `clock`.
     pub fn with_clock(indexer: Indexer, clock: Box<dyn Fn() -> Instant>) -> Self {
         Self {
             indexer,
@@ -278,15 +272,11 @@ impl Scheduler {
 }
 
 impl State {
-    /// Returns whether `topic` may have entries to index, or must be
-    /// recovered first.
     fn has_work(&self, topic: TopicId, topics: &mut dyn Indexes) -> Result<bool, IndexError> {
         Ok(!self.caught_up || !self.recovered || topics.grown(topic)?)
     }
 }
 
-/// Runs one batch of `topic`, recovering it first if it must be, and returns
-/// whether it may have more.
 fn turn(
     indexer: &Indexer,
     topic: TopicId,

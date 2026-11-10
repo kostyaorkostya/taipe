@@ -20,7 +20,6 @@ use crate::{FileKind, Harness, RootConfig, RootName};
 pub struct Root {
     name: RootName,
     harness: Harness,
-    /// The path the root was opened at, as configured.
     path: PathBuf,
     dir: OwnedFd,
     /// Whether `openat2` is there to try, until it answers `ENOSYS`.
@@ -57,17 +56,10 @@ impl From<&Stat> for FileId {
 }
 
 impl FileId {
-    /// Returns the state of the open file `fd`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `fstat`.
     pub fn of(fd: impl AsFd) -> io::Result<Self> {
         Ok(Self::from(&fstat(fd)?))
     }
 
-    /// Returns whether this is the file `earlier` was, grown or unchanged,
-    /// rather than another file or one rewritten in place.
     #[must_use]
     pub fn grew_from(&self, earlier: &Self) -> bool {
         self.dev == earlier.dev
@@ -131,8 +123,6 @@ impl Root {
         })
     }
 
-    /// Returns the path the root was opened at, which only names what to
-    /// watch: every file is opened beneath the root's descriptor.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -247,9 +237,6 @@ impl Root {
         Ok((File::from(fd), FileId::from(&stat)))
     }
 
-    /// Opens what `relative` names under the root, the root itself if
-    /// empty, with `flags`: with `openat2` where it is there, else one
-    /// component at a time.
     fn open_beneath(&self, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
         let names = relative
             .components()

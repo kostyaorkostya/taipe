@@ -31,11 +31,7 @@ pub enum Tree {
 pub enum Syscalls {
     /// Opening, creating, removing, renaming, syncing and locking files.
     Files,
-    /// Opening files and directories, beneath one with `openat2` too, and
-    /// listing directories: what reading needs, and nothing that changes a
-    /// tree.
     ReadFiles,
-    /// Watching directories with inotify.
     Watch,
     /// Accepting connections on a listener the process holds.
     Accept,

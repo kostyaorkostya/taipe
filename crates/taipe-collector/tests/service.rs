@@ -1,6 +1,3 @@
-//! The collector's binary as systemd runs it: what it refuses, and how it
-//! stops.
-
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
@@ -16,8 +13,6 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-collector");
 const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 
-/// Writes a configuration for a collector of the root `projects` that sends
-/// to `server`, and its credential, into `dir`, and returns its path.
 fn configure(dir: &Path, server: &str) -> PathBuf {
     fs::create_dir(dir.join("projects")).unwrap();
     fs::write(

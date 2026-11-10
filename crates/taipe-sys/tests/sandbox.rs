@@ -157,8 +157,6 @@ fn trees(dir: &Path) {
     assert_denied(fs::read_dir(dir).map(drop));
 }
 
-/// Reads and watches a tree as the collector does: beneath it with
-/// `openat2`, and with inotify, writing nothing.
 fn read_and_watch(dir: &Path) {
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, inotify, openat2};
 

@@ -14,43 +14,26 @@ use tracing::warn;
 
 use crate::{Changed, Discover, FileId, FileKind, Root, RootConfig, Waiting};
 
-/// The collector's roots as they change: [`Discover`] over inotify, with a
-/// periodic rescan for what notifications miss and polling where watches
-/// run out. A line-by-line file is offered as soon as it changes; a
-/// write-once file once it has held still for [`Roots::SETTLE`].
 pub struct Roots {
     opened: Vec<Root>,
     inotify: PollFd<OwnedFd>,
     buffer: Vec<MaybeUninit<u8>>,
-    /// What each watch watches: a root, and a directory under it.
     watches: HashMap<i32, (usize, PathBuf)>,
-    /// Roots whose watches ran out, rescanned every [`Roots::POLL`] instead.
     polling: Vec<bool>,
     rescan: Duration,
     next_rescan: Instant,
     settle: Duration,
-    /// The state each file was last offered in.
     offered: HashMap<(usize, PathBuf), FileId>,
-    /// Write-once files waiting to hold still: their state when first seen
-    /// so, and since when.
     settling: HashMap<(usize, PathBuf), (FileId, Instant)>,
-    /// Files an event named, to look at.
     touched: HashSet<(usize, PathBuf)>,
-    /// Directories to walk: new ones, or every root's after a rescan or an
-    /// overflow.
     to_walk: Vec<(usize, PathBuf)>,
 }
 
 impl Roots {
-    /// How long a write-once file must hold still before it is offered.
     pub const SETTLE: Duration = Duration::from_secs(2);
-    /// How often a root without watches is rescanned.
     pub const POLL: Duration = Duration::from_secs(2);
-    /// Bytes of inotify events read at once.
     const EVENT_BUFFER: usize = 64 << 10;
 
-    /// What a directory's watch reports: what changes a file or adds one,
-    /// and what removes one; never through a symlink.
     const WATCH: WatchFlags = WatchFlags::CREATE
         .union(WatchFlags::MOVED_TO)
         .union(WatchFlags::MODIFY)
@@ -62,12 +45,6 @@ impl Roots {
         .union(WatchFlags::ONLYDIR)
         .union(WatchFlags::EXCL_UNLINK);
 
-    /// Opens the roots `configs` name, to be scanned whole on the first
-    /// call and every `rescan` after.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of opening a root or of setting up inotify.
     pub fn open(configs: &[RootConfig], rescan: Duration) -> io::Result<Self> {
         let roots = configs
             .iter()
@@ -90,7 +67,6 @@ impl Roots {
         })
     }
 
-    /// Takes the events inotify has, without waiting for more.
     fn read_events(&mut self) -> io::Result<()> {
         let mut reader = inotify::Reader::new(self.inotify.as_fd(), &mut self.buffer);
         loop {
@@ -129,8 +105,6 @@ impl Roots {
         }
     }
 
-    /// Walks what is due, looks at what events named and at the write-once
-    /// files due to have held still, and returns what changed.
     fn look(&mut self, now: Instant) -> Vec<Changed> {
         let mut changed = Vec::new();
         for (root, dir) in std::mem::take(&mut self.to_walk) {
@@ -172,8 +146,6 @@ impl Roots {
         changed
     }
 
-    /// Offers the file at `path` under `root` if it changed since it was
-    /// last offered, and, if written once, has held still long enough.
     fn consider(
         &mut self,
         root: usize,
@@ -220,8 +192,6 @@ impl Roots {
         });
     }
 
-    /// Returns when something is due without an event: a rescan, or a
-    /// write-once file having held still.
     fn next_wake(&self) -> Instant {
         self.settling
             .values()
@@ -229,7 +199,6 @@ impl Roots {
             .fold(self.next_rescan, Instant::min)
     }
 
-    /// Returns the walks of each of `count` roots whole.
     fn every_root(count: usize) -> Vec<(usize, PathBuf)> {
         (0..count).map(|root| (root, PathBuf::new())).collect()
     }
@@ -261,17 +230,13 @@ impl Discover for Roots {
     }
 }
 
-/// The watches of one root's walk, borrowed apart from the root it walks.
 struct Watches<'a> {
     inotify: BorrowedFd<'a>,
     by_wd: &'a mut HashMap<i32, (usize, PathBuf)>,
-    /// Whether the root's watches ran out.
     polling: &'a mut bool,
 }
 
 impl Watches<'_> {
-    /// Watches the directory at `path` under `root`, the `index`th root, or
-    /// falls back to polling the root once watches run out.
     fn add(&mut self, root: &Root, index: usize, path: &Path) {
         if *self.polling {
             return;
@@ -310,8 +275,6 @@ mod tests {
         roots
     }
 
-    /// Returns the streams `roots` next offers, sorted, or none if it offers
-    /// nothing `within`.
     async fn next(roots: &mut Roots, within: Duration) -> Vec<(String, FileKind)> {
         let Ok(changed) = compio::time::timeout(within, roots.changed()).await else {
             return Vec::new();

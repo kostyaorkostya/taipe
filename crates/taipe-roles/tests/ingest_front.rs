@@ -359,8 +359,6 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     }
 }
 
-/// Logs whose first look-up waits until the test lets it go, so that
-/// requests queue at the front meanwhile.
 struct Gated {
     logs: MemoryLogs,
     gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -387,8 +385,6 @@ impl log::Logs for Gated {
     }
 }
 
-/// Returns a front whose worker stalls on its first request until the
-/// returned sender lets it go, and the worker's logs once it is done.
 async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running) {
     let registry = registry();
     let acl = acl_server(&registry).await;

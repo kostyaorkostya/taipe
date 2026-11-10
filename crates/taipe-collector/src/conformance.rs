@@ -1,7 +1,3 @@
-//! What every [`Upload`] does, as a suite each implementation runs: the
-//! in-memory one in this crate's tests, the server's against a running
-//! server. Each check uses streams of its own.
-
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -9,11 +5,6 @@ use taipe_core::log::{Append, Appended, Harness, Head, Line};
 
 use crate::{Answer, Upload};
 
-/// Runs every check against `upload`.
-///
-/// # Panics
-///
-/// Panics where `upload` does not do as an [`Upload`] must.
 pub async fn run(upload: &mut dyn Upload) {
     a_new_stream_has_no_head(upload).await;
     an_append_at_the_head_commits(upload).await;
@@ -35,7 +26,6 @@ pub(crate) fn append(head: Head, text: &'static str) -> Append {
     )
 }
 
-/// Returns the answer to the oldest request in flight.
 async fn answer(upload: &mut dyn Upload) -> Answer {
     upload.answer().await.expect("an answer")
 }

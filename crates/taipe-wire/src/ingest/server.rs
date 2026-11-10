@@ -95,8 +95,6 @@ pub struct AppendReply {
 }
 
 impl HeadReply {
-    /// Returns what the request counts against the budget, which is what
-    /// it is taken to cost the worker.
     #[must_use]
     pub fn cost(&self) -> u64 {
         self.lease.cost()
@@ -104,8 +102,6 @@ impl HeadReply {
 }
 
 impl AppendReply {
-    /// Returns what the append counts against the budget, its bytes and
-    /// [`LINE_COST`] per line, which is what it is taken to cost the worker.
     #[must_use]
     pub fn cost(&self) -> u64 {
         self.lease.cost()

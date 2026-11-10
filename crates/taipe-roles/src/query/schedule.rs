@@ -65,10 +65,8 @@ pub enum Next<T> {
 pub struct Scheduler<T> {
     config: Config,
     tiers: Tiers<Queued<T>, Estimate>,
-    /// Whose each queued request is, to take it out when its time runs out.
     queued: HashMap<Ticket, (TopicId, IdentityId)>,
     by_deadline: BTreeSet<(Instant, Ticket)>,
-    /// The lane of each request running.
     running: HashMap<Ticket, usize>,
     free_lanes: Vec<usize>,
 }

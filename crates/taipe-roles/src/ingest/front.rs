@@ -144,22 +144,17 @@ pub struct Front {
     _dispatching: JoinHandle<()>,
 }
 
-/// The worker's channel and the scheduler that shares it, held by the front
-/// and by the task that sends requests on it.
 struct Work {
     worker: Client<Ingest>,
     scheduler: RefCell<Scheduler<Job>>,
-    /// Notified when a request is queued or answered.
     changed: Event,
 }
 
-/// A request waiting for the worker, and where its answer goes.
 enum Job {
     Head(Head, oneshot::Sender<Answered<Head>>),
     Append(Append, oneshot::Sender<Answered<Append>>),
 }
 
-/// What the worker answered to a request of method `M`.
 type Answered<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
 
 impl Front {
@@ -343,8 +338,6 @@ impl Work {
     /// rather than in the channel.
     const WINDOW: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
-    /// Queues `request` from `identity` of `topic`, costing `cost`, as the
-    /// job `job` makes of it, and returns the worker's answer.
     fn call<M: Method<Ingest>>(
         &self,
         topic: TopicId,
@@ -361,7 +354,6 @@ impl Work {
         async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
     }
 
-    /// Sends what the scheduler picks until the front goes away.
     async fn dispatch(self: Rc<Self>) {
         loop {
             let changed = self.changed.listen();
@@ -387,8 +379,6 @@ impl Work {
 }
 
 impl Job {
-    /// Returns whether no one waits for the answer any more, as its
-    /// connection is gone.
     fn is_abandoned(&self) -> bool {
         match self {
             Self::Head(_, answer) => answer.is_canceled(),
@@ -396,8 +386,6 @@ impl Job {
         }
     }
 
-    /// Sends the request on `worker` at once, and returns what hands on its
-    /// answer.
     fn send(self, worker: &Client<Ingest>) -> Pin<Box<dyn Future<Output = ()>>> {
         match self {
             Self::Head(request, answer) => Self::forward(worker.call(request), answer),

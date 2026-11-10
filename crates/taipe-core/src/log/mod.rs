@@ -230,7 +230,6 @@ impl Head {
         self.chain = self.chain.link_line(digest);
     }
 
-    /// Returns the head once `lines` follow this one.
     #[must_use]
     pub fn extended(mut self, lines: &[Line]) -> Self {
         for line in lines {
@@ -239,7 +238,6 @@ impl Head {
         self
     }
 
-    /// Returns the empty head of the generation after this one's.
     #[must_use]
     pub fn next_generation(self) -> Self {
         Self::empty(self.generation.saturating_add(1))
