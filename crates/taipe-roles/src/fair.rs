@@ -13,26 +13,37 @@ pub fn nanos(duration: Duration) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ticket(u64);
 
-pub struct Tiers<T, S = ()> {
-    topics: Fair<TopicId, Fair<IdentityId, Queue<T, S>>>,
-    places: HashMap<Ticket, Place>,
+/// Requests by topic, then by identity, then by `Q`, a key of the user's
+/// within an identity, such as its stream: requests of one key run in the
+/// order queued, and those of different keys of one identity may pass each
+/// other.
+pub struct Tiers<T, S = (), Q = ()> {
+    topics: Fair<TopicId, Fair<IdentityId, Queues<T, S, Q>>>,
+    places: HashMap<Ticket, Place<Q>>,
     running: usize,
     next_ticket: u64,
 }
 
-struct Queue<T, S> {
-    requests: VecDeque<(Ticket, T)>,
+struct Queues<T, S, Q> {
+    queues: Fair<Q, VecDeque<(Ticket, T)>>,
     state: S,
 }
 
 #[derive(Clone, Copy)]
-struct Place {
+struct Place<Q> {
     topic: TopicId,
     identity: IdentityId,
+    key: Q,
     charged: Option<u64>,
 }
 
 impl<T, S: Default> Tiers<T, S> {
+    pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Ticket {
+        self.push_keyed(topic, identity, (), item)
+    }
+}
+
+impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
     #[must_use]
     pub fn new(lag: u64) -> Self {
         Self {
@@ -57,24 +68,27 @@ impl<T, S: Default> Tiers<T, S> {
         self.running
     }
 
-    pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Ticket {
+    pub fn push_keyed(&mut self, topic: TopicId, identity: IdentityId, key: Q, item: T) -> Ticket {
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
         let lag = self.topics.lag;
         let identities = &mut self.topics.enter(topic, || Fair::new(lag)).child;
         identities
-            .enter(identity, || Queue {
-                requests: VecDeque::new(),
+            .enter(identity, || Queues {
+                queues: Fair::new(lag),
                 state: S::default(),
             })
             .child
-            .requests
+            .queues
+            .enter(key, VecDeque::new)
+            .child
             .push_back((ticket, item));
         self.places.insert(
             ticket,
             Place {
                 topic,
                 identity,
+                key,
                 charged: None,
             },
         );
@@ -87,19 +101,25 @@ impl<T, S: Default> Tiers<T, S> {
         let identity = identities
             .first()
             .expect("a busy topic has a busy identity");
-        let queue = &identities.flows[&identity].child;
-        let (_, item) = queue
-            .requests
+        let queues = &identities.flows[&identity].child;
+        let key = queues
+            .queues
+            .first()
+            .expect("a busy identity has a busy key");
+        let (_, item) = queues.queues.flows[&key]
+            .child
             .front()
-            .expect("a busy identity has a request");
-        let charged = charge(&queue.state, item);
+            .expect("a busy key has a request");
+        let charged = charge(&queues.state, item);
         let identities = &mut self.topics.start(topic, charged).child;
         let (ticket, item) = identities
             .start(identity, charged)
             .child
-            .requests
+            .queues
+            .start(key, charged)
+            .child
             .pop_front()
-            .expect("a busy identity has a request");
+            .expect("a busy key has a request");
         if let Some(place) = self.places.get_mut(&ticket) {
             place.charged = Some(charged);
         }
@@ -114,6 +134,7 @@ impl<T, S: Default> Tiers<T, S> {
         let Some(&Place {
             topic,
             identity,
+            key,
             charged: Some(charged),
         }) = self.places.get(&ticket)
         else {
@@ -127,12 +148,13 @@ impl<T, S: Default> Tiers<T, S> {
             .get_mut(&topic)
             .expect("a running topic")
             .child;
-        let queue = &mut identities
+        let queues = &mut identities
             .flows
             .get_mut(&identity)
             .expect("a running identity")
             .child;
-        let cost = cost(charged, &mut queue.state);
+        let cost = cost(charged, &mut queues.state);
+        queues.queues.settle(key, charged, cost);
         identities.settle(identity, charged, cost);
         self.topics.settle(topic, charged, cost);
     }
@@ -142,15 +164,18 @@ impl<T, S: Default> Tiers<T, S> {
         let &Place {
             topic,
             identity,
+            key,
             charged: None,
         } = self.places.get(&ticket)?
         else {
             return None;
         };
         let identities = &mut self.topics.flows.get_mut(&topic)?.child;
-        let requests = &mut identities.flows.get_mut(&identity)?.child.requests;
+        let queues = &mut identities.flows.get_mut(&identity)?.child.queues;
+        let requests = &mut queues.flows.get_mut(&key)?.child;
         let at = requests.iter().position(|&(queued, _)| queued == ticket)?;
         let (_, item) = requests.remove(at)?;
+        queues.leave(key);
         identities.leave(identity);
         self.topics.leave(topic);
         self.places.remove(&ticket);

@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -298,13 +300,12 @@ impl Front {
                     Box::pin(async move { (Answer::Append(reply, Err(failure.into())), close) })
                 }
                 (Ok(topic), Request::Head { path, reply }) => {
+                    let flow = (topic, identity, Work::key(&path));
                     let head = Head {
                         topic,
                         stream: StreamId::new(identity, path),
                     };
-                    let call = self
-                        .work
-                        .call(topic, identity, reply.cost(), head, Job::Head);
+                    let call = self.work.call(flow, reply.cost(), head, Job::Head);
                     Box::pin(async move { Answer::head(reply, topic, call.await) })
                 }
                 (
@@ -315,14 +316,13 @@ impl Front {
                         reply,
                     },
                 ) => {
+                    let flow = (topic, identity, Work::key(&path));
                     let append = Append {
                         topic,
                         stream: StreamId::new(identity, path),
                         append,
                     };
-                    let call = self
-                        .work
-                        .call(topic, identity, reply.cost(), append, Job::Append);
+                    let call = self.work.call(flow, reply.cost(), append, Job::Append);
                     Box::pin(async move { Answer::append(reply, topic, call.await) })
                 }
             };
@@ -338,10 +338,17 @@ impl Work {
     /// rather than in the channel.
     const WINDOW: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
+    /// Keys a stream for the scheduler; two streams sharing a key only share
+    /// one order, which keeps each in its own.
+    fn key(path: &Path) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn call<M: Method<Ingest>>(
         &self,
-        topic: TopicId,
-        identity: IdentityId,
+        (topic, identity, key): (TopicId, IdentityId, u64),
         cost: u64,
         request: M,
         job: fn(M, oneshot::Sender<Answered<M>>) -> Job,
@@ -349,7 +356,7 @@ impl Work {
         let (answer, answered) = oneshot::channel();
         self.scheduler
             .borrow_mut()
-            .push(topic, identity, cost, job(request, answer));
+            .push(topic, identity, key, cost, job(request, answer));
         self.changed.notify_all();
         async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
     }

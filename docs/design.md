@@ -1449,20 +1449,23 @@ ingest server's redaction rules did not recognise when it arrived.
   each request as it reads it, so the questions overlap, and queues a
   request for the worker only once its own answer is in and every earlier
   request is queued.
-- The ingest front shares its worker fairly between topics, and within a
-  topic between identities, as the query front does, but by bytes rather
-  than time: each request is charged what it counts against the memory
-  budget, its bytes and 256 per line, known before it runs, since an
-  append's work grows with its bytes and the time the front sees an answer
-  take would include the requests ahead of it. It keeps two calls in
-  flight on the channel, one being answered and one behind it so that the
-  worker does not wait for the front, and the rest wait in the front,
-  where a live line goes ahead of a backfill queued before it. Each
-  identity's requests still go in the order read, so a stream's appends
-  reach the log in the order sent. A topic or identity that becomes busy
-  again starts no more than 4 MiB behind the others. The cap on each
-  connection's requests in flight, which the ingest front announces, and
-  the memory budget bound what waits (see Ingest messages).
+- The ingest front shares its worker fairly between topics, within a
+  topic between identities, and within an identity between streams, as
+  the query front does, but by bytes rather than time: each request is
+  charged what it counts against the memory budget, its bytes and 256 per
+  line, and 8 KiB more, known before it runs. An append costs the worker
+  about 50 µs whatever its size and 7 ns a byte, so the 8 KiB keeps a
+  stream of one-line appends from taking several times its share, and the
+  time the front sees an answer take would include the requests ahead of
+  it. It keeps two calls in flight on the channel, one being answered and
+  one behind it so that the worker does not wait for the front, and the
+  rest wait in the front, where a live line goes ahead of a backfill queued
+  before it, its own collector's included. Each stream's requests still go
+  in the order read, so its appends reach the log in the order sent. A
+  topic, identity or stream that becomes busy again starts no more than 4
+  MiB behind the others. The cap on each connection's requests in flight,
+  which the ingest front announces, and the memory budget bound what waits
+  (see Ingest messages).
 - The query front shares its worker's time fairly between topics, and
   within a topic between identities. Each topic, and each identity within
   it, has a virtual time: the worker time it has used. A free channel goes

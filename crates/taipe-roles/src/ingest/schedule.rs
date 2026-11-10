@@ -6,13 +6,14 @@ pub use crate::fair::Ticket;
 use crate::fair::Tiers;
 
 /// A request costs what it counts against the front's memory budget, its
-/// bytes and the per-line allowance, known before it runs: the worker's
-/// time for an append grows with its bytes, and the time the front sees an
-/// answer take would include the requests ahead of it in the window. Each
-/// identity's requests run in the order queued, so a stream's appends reach
-/// the log in the order its collector sent them.
+/// bytes and the per-line allowance, and a base that every request costs
+/// the worker whatever its size, known before it runs: the time the front
+/// sees an answer take would include the requests ahead of it in the window.
+/// Each stream's requests run in the order queued, so its appends reach the
+/// log in the order its collector sent them, while a live stream passes its
+/// own collector's backfill.
 pub struct Scheduler<T> {
-    tiers: Tiers<Job<T>>,
+    tiers: Tiers<Job<T>, (), u64>,
     window: NonZeroUsize,
 }
 
@@ -23,6 +24,7 @@ struct Job<T> {
 
 impl<T> Scheduler<T> {
     const LAG: u64 = 4 << 20;
+    const BASE: u64 = 8 << 10;
 
     #[must_use]
     pub fn new(window: NonZeroUsize) -> Self {
@@ -32,8 +34,17 @@ impl<T> Scheduler<T> {
         }
     }
 
-    pub fn push(&mut self, topic: TopicId, identity: IdentityId, cost: u64, item: T) -> Ticket {
-        self.tiers.push(topic, identity, Job { cost, item })
+    pub fn push(
+        &mut self,
+        topic: TopicId,
+        identity: IdentityId,
+        stream: u64,
+        cost: u64,
+        item: T,
+    ) -> Ticket {
+        let cost = cost.saturating_add(Self::BASE);
+        self.tiers
+            .push_keyed(topic, identity, stream, Job { cost, item })
     }
 
     pub fn next(&mut self) -> Option<(Ticket, T)> {
@@ -61,13 +72,15 @@ mod tests {
     const B: TopicId = TopicId([2; 16]);
     const X: IdentityId = IdentityId([7; 16]);
     const Y: IdentityId = IdentityId([8; 16]);
+    const OLD: u64 = 1;
+    const NEW: u64 = 2;
     const MIB: u64 = 1 << 20;
 
     fn window(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
 
-    fn drain(scheduler: &mut Scheduler<(TopicId, u32)>) -> Vec<(TopicId, u32)> {
+    fn drain<I>(scheduler: &mut Scheduler<I>) -> Vec<I> {
         let mut sent = Vec::new();
         while let Some((ticket, item)) = scheduler.next() {
             sent.push(item);
@@ -80,7 +93,7 @@ mod tests {
     fn a_window_of_requests_is_in_flight_at_most() {
         let mut scheduler = Scheduler::new(window(2));
         for i in 0..3 {
-            scheduler.push(A, X, MIB, i);
+            scheduler.push(A, X, OLD, MIB, i);
         }
         let (first, _) = scheduler.next().unwrap();
         assert!(scheduler.next().is_some());
@@ -93,20 +106,38 @@ mod tests {
     fn a_live_line_runs_ahead_of_a_backfill_queued_before_it() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..32 {
-            scheduler.push(A, X, MIB, (A, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
         }
-        scheduler.push(B, Y, 300, (B, 0));
+        scheduler.push(B, Y, NEW, 300, (B, 0));
         let sent = drain(&mut scheduler);
         let live = sent.iter().position(|&(topic, _)| topic == B).unwrap();
         assert!(live <= 1, "the live line waited behind {live} appends");
     }
 
     #[test]
+    fn a_live_stream_passes_its_own_collectors_backfill_in_order() {
+        let mut scheduler = Scheduler::new(window(1));
+        for i in 0..16 {
+            scheduler.push(A, X, OLD, MIB, (OLD, i));
+        }
+        scheduler.push(A, X, NEW, 300, (NEW, 0));
+        let sent = drain(&mut scheduler);
+        let live = sent.iter().position(|&(stream, _)| stream == NEW).unwrap();
+        assert!(live <= 1, "the live stream waited behind {live} appends");
+        let old: Vec<u32> = sent
+            .iter()
+            .filter(|&&(stream, _)| stream == OLD)
+            .map(|&(_, i)| i)
+            .collect();
+        assert_eq!(old, (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn topics_sending_alike_take_turns() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..3 {
-            scheduler.push(A, X, MIB, (A, i));
-            scheduler.push(B, Y, MIB, (B, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
+            scheduler.push(B, Y, OLD, MIB, (B, i));
         }
         let topics: Vec<_> = drain(&mut scheduler)
             .into_iter()
@@ -119,41 +150,39 @@ mod tests {
     fn small_requests_get_bytes_not_turns_alike() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..4 {
-            scheduler.push(A, X, MIB, (A, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
         }
         for i in 0..64 {
-            scheduler.push(B, Y, 64 << 10, (B, i));
+            scheduler.push(B, Y, OLD, 64 << 10, (B, i));
         }
         let sent = drain(&mut scheduler);
-        let first_four_mib = &sent[..sent.iter().position(|&(t, i)| t == A && i == 1).unwrap()];
-        let small = first_four_mib.iter().filter(|&&(t, _)| t == B).count();
+        let first_mib = &sent[..sent.iter().position(|&(t, i)| t == A && i == 1).unwrap()];
+        let small = first_mib.iter().filter(|&&(t, _)| t == B).count();
         assert!(
-            small >= 15,
+            small >= 12,
             "only {small} small appends shared the first MiB"
         );
     }
 
     #[test]
-    fn an_identitys_requests_keep_their_order() {
+    fn a_tiny_request_costs_at_least_the_base() {
         let mut scheduler = Scheduler::new(window(1));
-        for i in 0..5 {
-            scheduler.push(A, X, MIB, (A, i));
-            scheduler.push(A, Y, 10, (B, 100 + i));
+        for i in 0..200 {
+            scheduler.push(A, X, OLD, 100, (A, i));
+            scheduler.push(B, Y, OLD, 8 << 10, (B, i));
         }
-        let x: Vec<u32> = drain(&mut scheduler)
-            .into_iter()
-            .filter(|&(topic, _)| topic == A)
-            .map(|(_, i)| i)
-            .collect();
-        assert_eq!(x, [0, 1, 2, 3, 4]);
+        let sent = drain(&mut scheduler);
+        let tenth = sent.iter().position(|&(t, i)| t == B && i == 10).unwrap();
+        let tiny = sent[..tenth].iter().filter(|&&(t, _)| t == A).count();
+        assert!(tiny <= 25, "{tiny} tiny appends ran beside ten of 8 KiB");
     }
 
     #[test]
     fn a_skipped_request_frees_its_place_and_is_charged_nothing() {
         let mut scheduler = Scheduler::new(window(1));
-        scheduler.push(A, X, 8 * MIB, (A, 0));
-        scheduler.push(A, X, MIB, (A, 1));
-        scheduler.push(B, Y, MIB, (B, 0));
+        scheduler.push(A, X, OLD, 8 * MIB, (A, 0));
+        scheduler.push(A, X, OLD, MIB, (A, 1));
+        scheduler.push(B, Y, OLD, MIB, (B, 0));
         let (ticket, _) = scheduler.next().unwrap();
         scheduler.skipped(ticket);
         assert_eq!(drain(&mut scheduler)[0], (A, 1), "A was charged nothing");
