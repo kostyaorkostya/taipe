@@ -84,14 +84,32 @@ pub enum Request {
 #[derive(Debug)]
 pub struct HeadReply {
     id: u64,
-    _lease: Lease,
+    lease: Lease,
 }
 
 #[must_use]
 #[derive(Debug)]
 pub struct AppendReply {
     id: u64,
-    _lease: Lease,
+    lease: Lease,
+}
+
+impl HeadReply {
+    /// Returns what the request counts against the budget, which is what
+    /// it is taken to cost the worker.
+    #[must_use]
+    pub fn cost(&self) -> u64 {
+        self.lease.cost()
+    }
+}
+
+impl AppendReply {
+    /// Returns what the append counts against the budget, its bytes and
+    /// [`LINE_COST`] per line, which is what it is taken to cost the worker.
+    #[must_use]
+    pub fn cost(&self) -> u64 {
+        self.lease.cost()
+    }
 }
 
 impl IngestServer {
@@ -289,7 +307,7 @@ impl IngestServer {
                 self.pending.push_back(Slot { id, answer: None });
                 Ok(Some(Request::Head {
                     path,
-                    reply: HeadReply { id, _lease: lease },
+                    reply: HeadReply { id, lease },
                 }))
             }
             Some(ingest_request::Body::Append(append)) => {
@@ -364,7 +382,7 @@ impl IngestServer {
             append: receiving.append,
             reply: AppendReply {
                 id: receiving.id,
-                _lease: lease,
+                lease,
             },
         })
     }

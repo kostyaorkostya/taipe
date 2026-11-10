@@ -100,6 +100,12 @@ pub(super) struct Lease {
     cost: u64,
 }
 
+impl Lease {
+    pub(super) fn cost(&self) -> u64 {
+        self.cost
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let budget = &self.budget;

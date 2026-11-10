@@ -8,19 +8,22 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::io::{AsyncRead, AsyncWrite};
-use futures_channel::mpsc;
+use compio::runtime::JoinHandle;
+use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
+use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
 use taipe_core::registry::Access;
-use taipe_ipc::Client;
+use taipe_ipc::{Client, Method};
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
 use taipe_wire::noise::{ServerKey, Transport};
 use tracing::{debug, warn};
 
+use super::schedule::Scheduler;
 use super::{Append, AppendError, Head, Ingest, LogError};
 use crate::acl::{AclError, Authorize};
 use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
@@ -124,12 +127,13 @@ pub enum ConfigError {
     BudgetTooSmall,
 }
 
-/// Serves collectors' connections, passing their requests to the ingest
-/// worker once its ACL server allows them.
+/// Serves collectors' connections, passing their requests, once the ACL
+/// server allows them, to the ingest worker in the order a fair scheduler
+/// picks.
 pub struct Front {
     gate: Gate,
     hello: ingest::Hello,
-    worker: Client<Ingest>,
+    work: Rc<Work>,
     budget: Rc<Budget>,
     max_connections: usize,
     /// Connections past their handshake, fenced ones still draining among
@@ -137,10 +141,30 @@ pub struct Front {
     open: Cell<usize>,
     connections: RefCell<HashMap<IdentityId, (u64, Rc<IngestConnection>)>>,
     next_serial: Cell<u64>,
+    _dispatching: JoinHandle<()>,
 }
 
+/// The worker's channel and the scheduler that shares it, held by the front
+/// and by the task that sends requests on it.
+struct Work {
+    worker: Client<Ingest>,
+    scheduler: RefCell<Scheduler<Job>>,
+    /// Notified when a request is queued or answered.
+    changed: Event,
+}
+
+/// A request waiting for the worker, and where its answer goes.
+enum Job {
+    Head(Head, oneshot::Sender<Answered<Head>>),
+    Append(Append, oneshot::Sender<Answered<Append>>),
+}
+
+/// What the worker answered to a request of method `M`.
+type Answered<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
+
 impl Front {
-    /// Must be called on a compio runtime.
+    /// Starts the task that sends requests to `worker`, so it must be called
+    /// on a compio runtime.
     ///
     /// # Errors
     ///
@@ -152,18 +176,25 @@ impl Front {
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
+        let work = Rc::new(Work {
+            worker,
+            scheduler: RefCell::new(Scheduler::new(Work::WINDOW)),
+            changed: Event::new(),
+        });
+        let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
             gate: Gate::new(taipe_wire::ingest::SERVICE, key, acl, config.accepting),
             hello: ingest::Hello {
                 line_ceiling: config.line_ceiling.get(),
                 max_in_flight: config.max_in_flight.get(),
             },
-            worker,
+            work,
             budget: Budget::new(config.memory_budget, config.retry_after),
             max_connections: config.max_connections.get(),
             open: Cell::new(0),
             connections: RefCell::default(),
             next_serial: Cell::new(0),
+            _dispatching: dispatching,
         })
     }
 
@@ -252,7 +283,7 @@ impl Front {
         }
     }
 
-    /// Hands each request, once allowed, to the worker in the order it was
+    /// Queues each request, once allowed, for the worker in the order it was
     /// read, so that pipelined appends reach the log in the order sent.
     async fn call_worker(
         &self,
@@ -272,10 +303,13 @@ impl Front {
                     Box::pin(async move { (Answer::Append(reply, Err(failure.into())), close) })
                 }
                 (Ok(topic), Request::Head { path, reply }) => {
-                    let call = self.worker.call(Head {
+                    let head = Head {
                         topic,
                         stream: StreamId::new(identity, path),
-                    });
+                    };
+                    let call = self
+                        .work
+                        .call(topic, identity, reply.cost(), head, Job::Head);
                     Box::pin(async move { Answer::head(reply, topic, call.await) })
                 }
                 (
@@ -286,16 +320,98 @@ impl Front {
                         reply,
                     },
                 ) => {
-                    let call = self.worker.call(Append {
+                    let append = Append {
                         topic,
                         stream: StreamId::new(identity, path),
                         append,
-                    });
+                    };
+                    let call = self
+                        .work
+                        .call(topic, identity, reply.cost(), append, Job::Append);
                     Box::pin(async move { Answer::append(reply, topic, call.await) })
                 }
             };
             let _ = answering.unbounded_send(pending);
         }
+    }
+}
+
+impl Work {
+    /// Calls kept in flight on the worker's channel: one being answered and
+    /// one behind it, so that the worker does not wait for the front, while
+    /// what waits for its turn waits in the scheduler, which can reorder it,
+    /// rather than in the channel.
+    const WINDOW: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
+    /// Queues `request` from `identity` of `topic`, costing `cost`, as the
+    /// job `job` makes of it, and returns the worker's answer.
+    fn call<M: Method<Ingest>>(
+        &self,
+        topic: TopicId,
+        identity: IdentityId,
+        cost: u64,
+        request: M,
+        job: fn(M, oneshot::Sender<Answered<M>>) -> Job,
+    ) -> impl Future<Output = Answered<M>> + 'static {
+        let (answer, answered) = oneshot::channel();
+        self.scheduler
+            .borrow_mut()
+            .push(topic, identity, cost, job(request, answer));
+        self.changed.notify_all();
+        async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
+    }
+
+    /// Sends what the scheduler picks until the front goes away.
+    async fn dispatch(self: Rc<Self>) {
+        loop {
+            let changed = self.changed.listen();
+            let next = self.scheduler.borrow_mut().next();
+            match next {
+                Some((ticket, job)) if job.is_abandoned() => {
+                    self.scheduler.borrow_mut().skipped(ticket);
+                }
+                Some((ticket, job)) => {
+                    let sent = job.send(&self.worker);
+                    let work = Rc::clone(&self);
+                    compio::runtime::spawn(async move {
+                        sent.await;
+                        work.scheduler.borrow_mut().done(ticket);
+                        work.changed.notify_all();
+                    })
+                    .detach();
+                }
+                None => changed.await,
+            }
+        }
+    }
+}
+
+impl Job {
+    /// Returns whether no one waits for the answer any more, as its
+    /// connection is gone.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::Head(_, answer) => answer.is_canceled(),
+            Self::Append(_, answer) => answer.is_canceled(),
+        }
+    }
+
+    /// Sends the request on `worker` at once, and returns what hands on its
+    /// answer.
+    fn send(self, worker: &Client<Ingest>) -> Pin<Box<dyn Future<Output = ()>>> {
+        match self {
+            Self::Head(request, answer) => Self::forward(worker.call(request), answer),
+            Self::Append(request, answer) => Self::forward(worker.call(request), answer),
+        }
+    }
+
+    fn forward<R: 'static>(
+        call: impl Future<Output = R> + 'static,
+        answer: oneshot::Sender<R>,
+    ) -> Pin<Box<dyn Future<Output = ()>>> {
+        Box::pin(async move {
+            let _ = answer.send(call.await);
+        })
     }
 }
 

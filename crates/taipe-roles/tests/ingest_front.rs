@@ -15,8 +15,8 @@ use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
-    self, Appended, Entry, Harness, IdentityId, Line, LogRead, Lsn, MemoryLogs, ReadLimit,
-    StreamId, TopicId,
+    self, Appended, Entry, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, MemoryLogs,
+    ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
@@ -36,6 +36,7 @@ use support::Arrivals;
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const REVOKED: IdentityId = IdentityId([8; 16]);
+const OTHER_WRITER: IdentityId = IdentityId([9; 16]);
 const SERVER: u8 = 42;
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
@@ -78,7 +79,8 @@ fn apply(registry: &mut MemoryRegistry, change: Change) {
     registry.apply(change, Timestamp(0)).unwrap();
 }
 
-/// Returns a registry where `WRITER` writes `TOPIC` and `REVOKED` is revoked.
+/// Returns a registry where `WRITER` and `OTHER_WRITER` write `TOPIC` and
+/// `REVOKED` is revoked.
 fn registry() -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
     apply(
@@ -88,7 +90,7 @@ fn registry() -> MemoryRegistry {
             name: "topic".into(),
         },
     );
-    for id in [WRITER, REVOKED] {
+    for id in [WRITER, REVOKED, OTHER_WRITER] {
         apply(
             &mut registry,
             Change::AddIdentity {
@@ -355,6 +357,125 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
         assert_eq!(entry.stream, StreamId::new(WRITER, path));
         assert_eq!(entry.seq, n as u64);
     }
+}
+
+/// Logs whose first look-up waits until the test lets it go, so that
+/// requests queue at the front meanwhile.
+struct Gated {
+    logs: MemoryLogs,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl log::Logs for Gated {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.recv();
+        }
+        self.logs.log(topic)
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        log::Logs::create(&mut self.logs, topic)
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(topic)
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.topics()
+    }
+}
+
+/// Returns a front whose worker stalls on its first request until the
+/// returned sender lets it go, and the worker's logs once it is done.
+async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running) {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
+    let (release, gate) = std::sync::mpsc::channel();
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let served = thread::spawn(move || {
+        let mut logs = Gated {
+            logs: MemoryLogs::default(),
+            gate: Some(gate),
+        };
+        logs.logs.create(TOPIC);
+        let mut registry = MemoryRegistry::new().reader();
+        let config = ingest::Config {
+            rules: Vec::new(),
+            sync: Duration::from_secs(1),
+        };
+        Worker::new(&mut logs, &mut registry, config)
+            .unwrap()
+            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .unwrap();
+        logs.logs
+    });
+    let (client, driver) =
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let front = Front::new(CONFIG, key, acl, client).unwrap();
+    (Rc::new(front), release, Running { served, driver })
+}
+
+#[compio::test]
+async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
+    let (front, release, running) = gated_front().await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut backfill = connect(&arrivals, WRITER).await;
+    backfill.hello().await;
+    let old = Path::new("/logs/old.jsonl");
+    let mut head = log::Head::empty(0);
+    let mut sent = Vec::new();
+    for n in 0..CONFIG.max_in_flight.get() {
+        let append = after(head, &format!("old line {n}\n"));
+        head = head.extended(&append.lines);
+        sent.push(backfill.client.append(old, &append).unwrap());
+    }
+    backfill.flush().await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut live = connect(&arrivals, OTHER_WRITER).await;
+    live.hello().await;
+    let new = Path::new("/logs/new.jsonl");
+    let id = live
+        .client
+        .append(new, &after(log::Head::empty(0), "live line\n"))
+        .unwrap();
+    live.flush().await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+
+    assert!(matches!(
+        live.event().await,
+        Some(Event::Append { id: answered, answer: Ok(Appended::Committed(_)) }) if answered == id
+    ));
+    for id in sent {
+        assert!(matches!(
+            backfill.event().await,
+            Some(Event::Append { id: answered, answer: Ok(Appended::Committed(_)) }) if answered == id
+        ));
+    }
+    for collector in [&mut backfill, &mut live] {
+        collector.client.finish();
+        collector.flush().await;
+        assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    }
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+    drop(front);
+    let stored = entries(&running.logs().await);
+    let at = stored
+        .iter()
+        .position(|entry| entry.stream.path == new)
+        .unwrap();
+    assert_eq!(
+        at, 2,
+        "only the two appends in flight when it arrived went first"
+    );
 }
 
 #[compio::test]

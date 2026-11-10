@@ -2,6 +2,7 @@
 //! worker, which owns every topic's log.
 
 pub mod front;
+mod schedule;
 mod worker;
 
 use serde::{Deserialize, Serialize};

@@ -1444,14 +1444,23 @@ ingest server's redaction rules did not recognise when it arrived.
   it read them, so a collector's pipelined appends reach the log in the
   order it sent them. Out of order, every append after the first misplaced one would
   end in `Conflict` and a resynchronisation. It asks its ACL server about
-  each request as it reads it, so the questions overlap, and calls the
-  worker for a request only once its own answer and every earlier
-  request's call are in.
-- A full channel stops the front reading from its connections, and a cap on
-  each connection's requests in flight, which the ingest front announces,
-  keeps one collector's backfill from filling the channel. The ingest
-  front's memory budget bounds what all of them hold together (see Ingest
-  messages).
+  each request as it reads it, so the questions overlap, and queues a
+  request for the worker only once its own answer is in and every earlier
+  request is queued.
+- The ingest front shares its worker fairly between topics, and within a
+  topic between identities, as the query front does, but by bytes rather
+  than time: each request is charged what it counts against the memory
+  budget, its bytes and 256 per line, known before it runs, since an
+  append's work grows with its bytes and the time the front sees an answer
+  take would include the requests ahead of it. It keeps two calls in
+  flight on the channel, one being answered and one behind it so that the
+  worker does not wait for the front, and the rest wait in the front,
+  where a live line goes ahead of a backfill queued before it. Each
+  identity's requests still go in the order read, so a stream's appends
+  reach the log in the order sent. A topic or identity that becomes busy
+  again starts no more than 4 MiB behind the others. The cap on each
+  connection's requests in flight, which the ingest front announces, and
+  the memory budget bound what waits (see Ingest messages).
 - The query front shares its worker's time fairly between topics, and
   within a topic between identities. Each topic, and each identity within
   it, has a virtual time: the worker time it has used. A free channel goes
