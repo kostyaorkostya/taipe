@@ -2,11 +2,13 @@
 //! between identities, by start-time fair queuing over the worker time each
 //! has used.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::hash::Hash;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use taipe_core::log::{IdentityId, TopicId};
+
+pub use crate::fair::Ticket;
+use crate::fair::Tiers;
 
 /// The least a request is assumed to cost, in nanoseconds.
 const MIN_ESTIMATE: u64 = 1_000_000;
@@ -30,10 +32,6 @@ pub struct Config {
     /// The most a request is assumed to cost, as long as the longest budget.
     pub max_estimate: Duration,
 }
-
-/// Names a request from when it is queued until it is done.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Ticket(u64);
 
 /// What the scheduler says to do next.
 #[derive(Debug, PartialEq)]
@@ -66,27 +64,23 @@ pub enum Next<T> {
 /// lane.
 pub struct Scheduler<T> {
     config: Config,
-    topics: Fair<TopicId, Fair<IdentityId, VecDeque<Ticket>>>,
-    queued: HashMap<Ticket, Queued<T>>,
+    tiers: Tiers<Queued<T>, Estimate>,
+    /// Whose each queued request is, to take it out when its time runs out.
+    queued: HashMap<Ticket, (TopicId, IdentityId)>,
     by_deadline: BTreeSet<(Instant, Ticket)>,
-    running: HashMap<Ticket, Running>,
+    /// The lane of each request running.
+    running: HashMap<Ticket, usize>,
     free_lanes: Vec<usize>,
-    next_ticket: u64,
 }
 
 struct Queued<T> {
-    topic: TopicId,
-    identity: IdentityId,
     deadline: Instant,
     item: T,
 }
 
-struct Running {
-    topic: TopicId,
-    identity: IdentityId,
-    lane: usize,
-    charged: u64,
-}
+/// What a request of an identity is assumed to cost before it runs, once
+/// one of its requests was measured.
+type Estimate = Option<u64>;
 
 impl<T> Scheduler<T> {
     /// # Panics
@@ -95,15 +89,13 @@ impl<T> Scheduler<T> {
     #[must_use]
     pub fn new(config: Config) -> Self {
         assert!(config.lanes > 0);
-        let lag = nanos(config.lag);
         Self {
             config,
-            topics: Fair::new(lag),
+            tiers: Tiers::new(nanos(config.lag)),
             queued: HashMap::new(),
             by_deadline: BTreeSet::new(),
             running: HashMap::new(),
             free_lanes: (0..config.lanes).rev().collect(),
-            next_ticket: 0,
         }
     }
 
@@ -120,33 +112,14 @@ impl<T> Scheduler<T> {
         deadline: Instant,
         item: T,
     ) -> Result<Ticket, T> {
-        let topic_flow = self.topics.flows.get(&topic);
-        let topic_queued = topic_flow.map_or(0, |flow| flow.queued);
-        let identity_queued = topic_flow
-            .and_then(|flow| flow.child.flows.get(&identity))
-            .map_or(0, |flow| flow.queued);
+        let (topic_queued, identity_queued) = self.tiers.queued(topic, identity);
         if topic_queued >= self.config.max_queued_per_topic
             || identity_queued >= self.config.max_queued_per_identity
         {
             return Err(item);
         }
-        let ticket = Ticket(self.next_ticket);
-        self.next_ticket += 1;
-        let lag = self.topics.lag;
-        let identities = &mut self.topics.enter(topic, || Fair::new(lag)).child;
-        identities
-            .enter(identity, VecDeque::new)
-            .child
-            .push_back(ticket);
-        self.queued.insert(
-            ticket,
-            Queued {
-                topic,
-                identity,
-                deadline,
-                item,
-            },
-        );
+        let ticket = self.tiers.push(topic, identity, Queued { deadline, item });
+        self.queued.insert(ticket, (topic, identity));
         self.by_deadline.insert((deadline, ticket));
         Ok(ticket)
     }
@@ -162,32 +135,17 @@ impl<T> Scheduler<T> {
         let Some(&lane) = self.free_lanes.last() else {
             return self.wait();
         };
-        let Some(topic) = self.topics.first() else {
+        let first_estimate = nanos(self.config.first_estimate);
+        let Some((ticket, Queued { deadline, item })) = self
+            .tiers
+            .pop(|estimate, _| estimate.unwrap_or(first_estimate))
+        else {
             return self.wait();
         };
-        let identities = &self.topics.flows[&topic].child;
-        let identity = identities
-            .first()
-            .expect("a busy topic has a busy identity");
-        let flow = &identities.flows[&identity];
-        let ticket = *flow.child.front().expect("a busy identity has a request");
-        let charged = flow
-            .estimate
-            .unwrap_or_else(|| nanos(self.config.first_estimate));
-        let identities = &mut self.topics.start(topic, charged).child;
-        identities.start(identity, charged).child.pop_front();
-        let Queued { item, deadline, .. } = self.queued.remove(&ticket).expect("queued");
+        self.queued.remove(&ticket);
         self.by_deadline.remove(&(deadline, ticket));
         self.free_lanes.pop();
-        self.running.insert(
-            ticket,
-            Running {
-                topic,
-                identity,
-                lane,
-                charged,
-            },
-        );
+        self.running.insert(ticket, lane);
         Next::Run {
             ticket,
             lane,
@@ -210,23 +168,19 @@ impl<T> Scheduler<T> {
     }
 
     fn finish(&mut self, ticket: Ticket, cost: Option<u64>) {
-        let Some(running) = self.running.remove(&ticket) else {
+        let Some(lane) = self.running.remove(&ticket) else {
             return;
         };
         let max = nanos(self.config.max_estimate).max(MIN_ESTIMATE);
-        let charged = cost.unwrap_or(0);
-        let identities = &mut self
-            .topics
-            .settle(running.topic, running.charged, charged)
-            .child;
-        let flow = identities.settle(running.identity, running.charged, charged);
-        if let Some(cost) = cost {
-            let estimate = flow.estimate.unwrap_or(cost);
-            flow.estimate = Some((estimate - estimate / 4 + cost / 4).clamp(MIN_ESTIMATE, max));
-        }
-        identities.forget(running.identity);
-        self.topics.forget(running.topic);
-        self.free_lanes.push(running.lane);
+        self.tiers.finish(ticket, |_, estimate| {
+            let Some(cost) = cost else {
+                return 0;
+            };
+            let before = estimate.unwrap_or(cost);
+            *estimate = Some((before - before / 4 + cost / 4).clamp(MIN_ESTIMATE, max));
+            cost
+        });
+        self.free_lanes.push(lane);
     }
 
     #[cfg(test)]
@@ -250,136 +204,10 @@ impl<T> Scheduler<T> {
     }
 
     fn remove(&mut self, ticket: Ticket) -> Option<T> {
-        let Queued {
-            topic,
-            identity,
-            deadline,
-            item,
-        } = self.queued.remove(&ticket)?;
+        let (topic, identity) = self.queued.remove(&ticket)?;
+        let Queued { deadline, item } = self.tiers.remove(topic, identity, ticket)?;
         self.by_deadline.remove(&(deadline, ticket));
-        let identities = &mut self.topics.leave(topic).child;
-        let requests = &mut identities.leave(identity).child;
-        requests.retain(|&queued| queued != ticket);
-        identities.forget(identity);
-        self.topics.forget(topic);
         Some(item)
-    }
-}
-
-/// Start-time fair queuing between flows of one level.
-struct Fair<K, C> {
-    flows: HashMap<K, Flow<C>>,
-    /// The flows with requests queued, by virtual time, then by when each
-    /// became busy.
-    ready: BTreeSet<(u64, u64, K)>,
-    /// The virtual time of the latest start.
-    now: u64,
-    lag: u64,
-    activations: u64,
-}
-
-struct Flow<C> {
-    vt: u64,
-    activation: u64,
-    queued: usize,
-    running: usize,
-    /// What a request of this flow is assumed to cost before it runs; set at
-    /// the identity level only.
-    estimate: Option<u64>,
-    child: C,
-}
-
-impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
-    fn new(lag: u64) -> Self {
-        Self {
-            flows: HashMap::new(),
-            ready: BTreeSet::new(),
-            now: 0,
-            lag,
-            activations: 0,
-        }
-    }
-
-    fn first(&self) -> Option<K> {
-        self.ready.first().map(|&(_, _, key)| key)
-    }
-
-    /// Counts a request queued for `key`. A flow that was idle starts no
-    /// earlier than the lag behind the latest start, so it runs next without
-    /// having banked the time it was idle; one that ran over its share keeps
-    /// that debt.
-    fn enter(&mut self, key: K, child: impl FnOnce() -> C) -> &mut Flow<C> {
-        let floor = self.now.saturating_sub(self.lag);
-        let flow = self.flows.entry(key).or_insert_with(|| Flow {
-            vt: floor,
-            activation: 0,
-            queued: 0,
-            running: 0,
-            estimate: None,
-            child: child(),
-        });
-        if flow.queued == 0 {
-            if flow.running == 0 {
-                flow.vt = flow.vt.max(floor);
-            }
-            self.activations += 1;
-            flow.activation = self.activations;
-            self.ready.insert((flow.vt, flow.activation, key));
-        }
-        flow.queued += 1;
-        flow
-    }
-
-    /// Starts a request of `key`, charging it `charged`.
-    fn start(&mut self, key: K, charged: u64) -> &mut Flow<C> {
-        let flow = self.flows.get_mut(&key).expect("a ready flow");
-        self.ready.remove(&(flow.vt, flow.activation, key));
-        self.now = self.now.max(flow.vt);
-        flow.vt = flow.vt.saturating_add(charged);
-        flow.queued -= 1;
-        flow.running += 1;
-        if flow.queued > 0 {
-            self.ready.insert((flow.vt, flow.activation, key));
-        }
-        flow
-    }
-
-    /// Ends a request of `key` that was charged `charged` and cost `cost`.
-    fn settle(&mut self, key: K, charged: u64, cost: u64) -> &mut Flow<C> {
-        let flow = self.flows.get_mut(&key).expect("a running flow");
-        let queued = flow.queued > 0;
-        if queued {
-            self.ready.remove(&(flow.vt, flow.activation, key));
-        }
-        flow.vt = flow.vt.saturating_sub(charged).saturating_add(cost);
-        flow.running -= 1;
-        if queued {
-            self.ready.insert((flow.vt, flow.activation, key));
-        }
-        flow
-    }
-
-    /// Takes a queued request of `key` out without running it.
-    fn leave(&mut self, key: K) -> &mut Flow<C> {
-        let flow = self.flows.get_mut(&key).expect("a ready flow");
-        flow.queued -= 1;
-        if flow.queued == 0 {
-            self.ready.remove(&(flow.vt, flow.activation, key));
-        }
-        flow
-    }
-
-    /// Drops `key` once it is idle and holds neither debt nor credit worth
-    /// keeping.
-    fn forget(&mut self, key: K) {
-        let floor = self.now.saturating_sub(self.lag);
-        if self
-            .flows
-            .get(&key)
-            .is_some_and(|flow| flow.queued == 0 && flow.running == 0 && flow.vt <= floor)
-        {
-            self.flows.remove(&key);
-        }
     }
 }
 
@@ -421,23 +249,23 @@ mod tests {
         cost: impl Fn(TopicId) -> Duration,
     ) -> Vec<(TopicId, u32)> {
         let mut now = start;
-        let mut running: Vec<(Instant, Ticket)> = Vec::new();
+        let mut running: Vec<(Instant, Ticket, TopicId)> = Vec::new();
         let mut started = Vec::new();
         loop {
             match scheduler.next(now) {
                 Next::Run { ticket, item, .. } => {
-                    running.push((now + cost(item.0), ticket));
+                    running.push((now + cost(item.0), ticket, item.0));
                     started.push(item);
                 }
                 Next::Late(item) => panic!("{item:?} ran late"),
                 Next::Wait { .. } => {
                     running.sort();
-                    let Some((at, ticket)) = (!running.is_empty()).then(|| running.remove(0))
+                    let Some((at, ticket, topic)) =
+                        (!running.is_empty()).then(|| running.remove(0))
                     else {
                         return started;
                     };
                     now = at;
-                    let topic = scheduler.running[&ticket].topic;
                     scheduler.done(ticket, cost(topic));
                 }
             }
@@ -591,13 +419,12 @@ mod tests {
         let Next::Run { ticket, .. } = scheduler.next(now) else {
             panic!("nothing ran");
         };
-        let estimate =
-            |scheduler: &Scheduler<_>| scheduler.topics.flows[&A].child.flows[&X].estimate;
+        let estimate = |scheduler: &Scheduler<_>| *scheduler.tiers.state(A, X).unwrap();
         let before = estimate(&scheduler);
-        let vt = scheduler.topics.flows[&A].vt;
+        let vt = scheduler.tiers.virtual_time(A).unwrap();
         scheduler.skipped(ticket);
         assert_eq!(estimate(&scheduler), before);
-        assert!(scheduler.topics.flows[&A].vt < vt);
+        assert!(scheduler.tiers.virtual_time(A).unwrap() < vt);
     }
 
     #[test]
