@@ -12,8 +12,8 @@ use taipe_proto::ingest::v1::{
 
 use super::budget::{Lease, Share};
 use super::{
-    AppendFailure, Budget, Error, Failure, Hello, LINE_COST, Reason, Shape, ShapeError, Violation,
-    Wire, harness, path,
+    AppendFailure, Budget, Error, Failure, Hello, LINE_COST, MAX_PATH, Reason, Shape, ShapeError,
+    Violation, Wire, harness, path,
 };
 use crate::message::{MessageReader, write_message};
 
@@ -24,15 +24,16 @@ use crate::message::{MessageReader, write_message};
 ///
 /// Each request takes what it costs from a [`Budget`] when its header is read,
 /// and gives it back when it is answered. A connection holding its fair part
-/// of the budget is not read until it holds less, so that collectors sending
-/// much leave room for those sending little. One that does not fit is
-/// answered [`Failure::Busy`], its data read and dropped, and so is every
-/// later one until the wait it suggests has passed: the requests the
-/// collector sent before it saw the refusal arrive within a round trip, and
-/// its retry after the wait.
+/// of the budget, or as much as would leave too little room for the largest
+/// request, is not read until it holds less, so that collectors sending much
+/// leave room for those sending little. One that does not fit is answered
+/// [`Failure::Busy`], its data read and dropped, and so is every later one
+/// until the wait it suggests has passed: the requests the collector sent
+/// before it saw the refusal arrive within a round trip, and its retry after
+/// the wait.
 pub struct IngestServer {
     hello: Hello,
-    share: Share,
+    share: Rc<Share>,
     /// While refusing requests, the wait suggested to the collector and when
     /// it ends.
     busy: Option<(u32, Instant)>,
@@ -257,7 +258,12 @@ impl IngestServer {
     fn has_room(&self) -> bool {
         self.closing.is_none()
             && self.pending.len() < self.hello.max_in_flight as usize
-            && self.share.under_fair_part()
+            && self.share.may_read(self.largest_request())
+    }
+
+    fn largest_request(&self) -> u64 {
+        let head = LINE_COST + MAX_PATH as u64;
+        self.hello.line_ceiling.max(head)
     }
 
     fn receive(&mut self, message: IngestClientMessage) -> Result<Option<Request>, Violation> {

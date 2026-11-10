@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::ingest::{
-    AppendFailure, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer, MAX_DATA,
-    MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError, Violation,
+    AppendFailure, AppendReply, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer,
+    LINE_COST, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError, Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
 
@@ -802,44 +802,117 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     ));
 }
 
-#[test]
-fn a_connection_holding_its_fair_part_is_read_once_it_holds_less() {
-    let cost = 3 + 256;
-    let budget = budget(4 * cost);
-    let mut server = sharing(&budget);
-    let mut bytes = Vec::new();
-    for (id, line) in [b"ab\n", b"cd\n", b"ef\n"].into_iter().enumerate() {
-        bytes.extend(one_line_append(id as u64, line));
-    }
-    server.push(&bytes);
-    let now = Instant::now();
+const CEILING: u64 = 8 << 10;
+const BUDGETED: Hello = Hello {
+    line_ceiling: CEILING,
+    max_in_flight: 32,
+};
+
+fn budgeted(budget: &std::rc::Rc<Budget>) -> IngestServer {
+    let mut server = IngestServer::new(BUDGETED, std::rc::Rc::clone(budget));
+    let mut hello = Vec::new();
+    server.drain_output(&mut hello);
+    server
+}
+
+/// Returns appends `ids` that each cost the whole ceiling.
+fn full_appends(ids: std::ops::Range<u64>) -> Vec<u8> {
+    let line = vec![b'x'; usize::try_from(CEILING - LINE_COST).unwrap()];
+    ids.flat_map(|id| one_line_append(id, &line)).collect()
+}
+
+fn read_all(server: &mut IngestServer) -> Vec<AppendReply> {
     let mut replies = Vec::new();
-    while let Some(Request::Append { reply, .. }) = server.next_request(now).unwrap() {
+    while let Some(request) = server.next_request(Instant::now()).unwrap() {
+        let Request::Append { reply, .. } = request else {
+            panic!("not an append");
+        };
         replies.push(reply);
     }
-    assert_eq!(replies.len(), 2, "alone, a connection's part is half");
-    assert!(!server.wants_input());
-    assert!(
-        sent(&mut server)
-            .iter()
-            .all(|message| busy_ms(message).is_none())
-    );
+    replies
+}
 
-    let mut other = sharing(&budget);
-    other.push(&one_line_append(0, b"gh\n"));
-    assert!(
-        matches!(
-            other.next_request(now).unwrap(),
-            Some(Request::Append { .. })
-        ),
-        "a connection holding nothing finds room"
-    );
+fn refused(server: &mut IngestServer) -> usize {
+    sent(server).iter().filter_map(busy_ms).count()
+}
 
-    server.answer_append(replies.remove(0), Ok(Appended::Committed(head(1))));
-    assert!(matches!(
-        server.next_request(now).unwrap(),
-        Some(Request::Append { .. })
-    ));
+#[test]
+fn a_connections_part_of_the_budget_shrinks_as_others_hold_some() {
+    let budget = budget(16 * CEILING);
+    let mut first = budgeted(&budget);
+    first.push(&full_appends(0..32));
+    let mut held = read_all(&mut first);
+    assert_eq!(held.len(), 8, "alone, a connection's part is half");
+    assert!(!first.wants_input());
+
+    let mut second = budgeted(&budget);
+    second.push(&full_appends(0..1));
+    let second_held = read_all(&mut second);
+    assert_eq!(second_held.len(), 1, "one holding none is read");
+    assert_eq!(budget.holders(), 2);
+
+    for reply in held.drain(..2) {
+        first.answer_append(reply, Ok(Appended::Committed(head(1))));
+    }
+    assert!(
+        read_all(&mut first).is_empty(),
+        "beside another, its part is a third"
+    );
+    first.answer_append(held.remove(0), Ok(Appended::Committed(head(1))));
+    assert_eq!(read_all(&mut first).len(), 1);
+    assert_eq!(refused(&mut first) + refused(&mut second), 0);
+}
+
+#[test]
+fn an_empty_append_leaves_no_holder_behind() {
+    let budget = budget(16 * CEILING);
+    let mut server = budgeted(&budget);
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &append_request(0, Vec::new())).unwrap();
+    bytes.extend(full_appends(1..2));
+    server.push(&bytes);
+    let replies = read_all(&mut server);
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        server.answer_append(reply, Ok(Appended::Committed(head(1))));
+    }
+    assert_eq!((budget.used(), budget.holders()), (0, 0));
+}
+
+#[test]
+fn a_live_line_finds_room_however_many_connections_backfill() {
+    let budget = budget(64 * CEILING);
+    let mut backfills: Vec<IngestServer> = (0..20)
+        .map(|_| {
+            let mut server = budgeted(&budget);
+            server.push(&full_appends(0..32));
+            server
+        })
+        .collect();
+    let mut held = Vec::new();
+    loop {
+        let read: Vec<AppendReply> = backfills
+            .iter_mut()
+            .filter_map(
+                |server| match server.next_request(Instant::now()).unwrap() {
+                    Some(Request::Append { reply, .. }) => Some(reply),
+                    _ => None,
+                },
+            )
+            .collect();
+        if read.is_empty() {
+            break;
+        }
+        held.extend(read);
+    }
+    assert!(held.len() > 20, "backfills read past their first requests");
+    let mut live = budgeted(&budget);
+    live.push(&one_line_append(0, b"live\n"));
+    assert_eq!(read_all(&mut live).len(), 1);
+    assert_eq!(refused(&mut live), 0);
+    let busy: usize = backfills.iter_mut().map(refused).sum();
+    assert_eq!(busy, 0, "backfills hold back rather than get refused");
+    drop(held);
 }
 
 #[test]

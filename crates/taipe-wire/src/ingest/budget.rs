@@ -33,6 +33,11 @@ impl Budget {
         self.used.get()
     }
 
+    #[must_use]
+    pub fn holders(&self) -> u64 {
+        self.holders.get()
+    }
+
     /// Returns the wait to suggest to a collector turned away, as
     /// [`RetryAfter::draw_ms`] draws it.
     #[must_use]
@@ -44,43 +49,50 @@ impl Budget {
 #[derive(Debug)]
 pub(super) struct Share {
     budget: Rc<Budget>,
-    held: Rc<Cell<u64>>,
+    held: Cell<u64>,
 }
 
 impl Share {
-    pub(super) fn new(budget: Rc<Budget>) -> Self {
-        Self {
+    pub(super) fn new(budget: Rc<Budget>) -> Rc<Self> {
+        Rc::new(Self {
             budget,
-            held: Rc::new(Cell::new(0)),
-        }
+            held: Cell::new(0),
+        })
     }
 
     pub(super) fn budget(&self) -> &Budget {
         &self.budget
     }
 
-    pub(super) fn under_fair_part(&self) -> bool {
+    /// A connection holding none always may read, so that a live line is
+    /// refused only when the budget is full; one holding some only below its
+    /// part and while two requests of `most` bytes still fit, so that what it
+    /// reads leaves room for one from a connection holding none.
+    pub(super) fn may_read(&self, most: u64) -> bool {
+        let budget = &self.budget;
         let held = self.held.get();
-        let holders = self.budget.holders.get() + u64::from(held == 0);
-        held < self.budget.limit / (holders + 1)
+        let room = most.saturating_mul(2);
+        held == 0
+            || (held < budget.limit / (budget.holders.get() + 1)
+                && budget.used.get().saturating_add(room) <= budget.limit)
     }
 
     /// Takes `cost` bytes, if they fit in the budget, until the lease is
     /// dropped.
-    pub(super) fn take(&self, cost: u64) -> Option<Lease> {
-        let used = self.budget.used.get().checked_add(cost)?;
-        if used > self.budget.limit {
+    pub(super) fn take(self: &Rc<Self>, cost: u64) -> Option<Lease> {
+        let budget = &self.budget;
+        let used = budget.used.get().checked_add(cost)?;
+        if used > budget.limit {
             return None;
         }
-        self.budget.used.set(used);
+        budget.used.set(used);
         let held = self.held.get();
-        if held == 0 {
-            self.budget.holders.set(self.budget.holders.get() + 1);
+        if held == 0 && cost > 0 {
+            budget.holders.set(budget.holders.get() + 1);
         }
         self.held.set(held + cost);
         Some(Lease {
-            budget: Rc::clone(&self.budget),
-            held: Rc::clone(&self.held),
+            share: Rc::clone(self),
             cost,
         })
     }
@@ -89,8 +101,7 @@ impl Share {
 /// Bytes of a [`Budget`] held for one request, given back when it is dropped.
 #[derive(Debug)]
 pub(super) struct Lease {
-    budget: Rc<Budget>,
-    held: Rc<Cell<u64>>,
+    share: Rc<Share>,
     cost: u64,
 }
 
@@ -102,11 +113,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let budget = &self.budget;
+        let budget = &self.share.budget;
         budget.used.set(budget.used.get().saturating_sub(self.cost));
-        let held = self.held.get().saturating_sub(self.cost);
-        self.held.set(held);
-        if held == 0 {
+        let held = self.share.held.get().saturating_sub(self.cost);
+        self.share.held.set(held);
+        if held == 0 && self.cost > 0 {
             budget.holders.set(budget.holders.get().saturating_sub(1));
         }
     }

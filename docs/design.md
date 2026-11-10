@@ -1241,16 +1241,18 @@ ingest server's redaction rules did not recognise when it arrived.
   arrive within a round trip, and its retry after the wait, so the collector
   sends again from the first request refused, without a `Conflict` from an
   append admitted after a refused one.
-- Each connection may hold a fair part of the budget: the budget split
-  evenly between the connections holding some of it and one more. A
-  connection holding its part is not read until an answer gives some back,
-  so collectors backfilling weeks of transcripts push back on themselves
-  rather than fill the budget, and a collector sending a live line, holding
-  none, finds room rather than `BUSY`. The one more leaves that room: alone,
-  a connection's part is half the budget. A refusal is left for when many
-  connections each hold a request past their shrinking parts. A budget
-  that cannot hold two connections' windows of appends as long as the
-  ceiling is refused at start, as a lone collector could not fill its
+- A connection holding none of the budget is always read. One holding
+  some is read only below its part, the budget split evenly between the
+  connections holding some and one more, and only while two of the largest
+  requests (as long as the ceiling, or a head with the longest path) still
+  fit. A connection past either is not read until an answer gives some
+  back, so collectors backfilling weeks of transcripts push back on
+  themselves rather than fill the budget, and what any of them reads leaves
+  room for a collector sending a live line, which holds none. A refusal is
+  left for when connections holding none find the budget full, such as many
+  starting at once. Alone, a connection's part is half the budget, so a
+  budget that cannot hold two connections' windows of appends as long as
+  the ceiling is refused at start, as a lone collector could not fill its
   window.
 - A front serves 4096 connections past their handshake by default; a
   collector past them completes its handshake and gets `End` with `BUSY`
