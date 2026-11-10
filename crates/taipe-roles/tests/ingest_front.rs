@@ -418,6 +418,37 @@ async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running) {
 }
 
 #[compio::test]
+async fn requests_of_a_connection_gone_are_not_sent_to_the_worker() {
+    let (front, release, running) = gated_front().await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.hello().await;
+    let path = Path::new("/logs/a.jsonl");
+    let mut head = log::Head::empty(0);
+    for n in 0..CONFIG.max_in_flight.get() {
+        let append = after(head, &format!("line {n}\n"));
+        head = head.extended(&append.lines);
+        collector.client.append(path, &append).unwrap();
+    }
+    collector.flush().await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+    drop(collector);
+    compio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    compio::time::sleep(Duration::from_millis(300)).await;
+
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+    drop(front);
+    let stored = entries(&running.logs().await);
+    assert!(
+        stored.len() < CONFIG.max_in_flight.get() as usize,
+        "{} of the connection's requests were sent after it was gone",
+        stored.len()
+    );
+}
+
+#[compio::test]
 async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     let (front, release, running) = gated_front().await;
     let (arrivals, stop, listening) = listen_until(&front);

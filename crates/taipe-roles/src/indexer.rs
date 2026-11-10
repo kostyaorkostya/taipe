@@ -131,7 +131,6 @@ pub struct Scheduler {
 struct State {
     recovered: bool,
     caught_up: bool,
-    queued: bool,
 }
 
 /// What one pass over the topics did.
@@ -190,11 +189,10 @@ impl Scheduler {
             }
         };
         let fair = &mut self.fair;
-        self.states.retain(|&topic, state| {
+        self.states.retain(|&topic, _| {
             let kept = found.contains(&topic);
-            if !kept && state.queued {
+            if !kept && fair.is_queued(topic) {
                 fair.leave(topic);
-                fair.forget(topic);
             }
             kept
         });
@@ -222,13 +220,12 @@ impl Scheduler {
     pub fn round(&mut self, topics: &mut dyn Indexes, watchdog: &dyn Watchdog) -> Round {
         let mut round = Round::default();
         for (&topic, state) in &mut self.states {
-            if state.queued {
+            if self.fair.is_queued(topic) {
                 continue;
             }
             match state.has_work(topic, topics) {
                 Ok(true) => {
                     self.fair.enter(topic, || ());
-                    state.queued = true;
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -237,14 +234,12 @@ impl Scheduler {
                 }
             }
         }
-        let turns = self.states.values().filter(|state| state.queued).count();
-        for _ in 0..turns {
+        for _ in 0..self.fair.ready() {
             let Some(topic) = self.fair.first() else {
                 break;
             };
             let Some(state) = self.states.get_mut(&topic) else {
                 self.fair.leave(topic);
-                self.fair.forget(topic);
                 continue;
             };
             self.fair.start(topic, 0);
@@ -252,12 +247,10 @@ impl Scheduler {
             let turned = turn(&self.indexer, topic, state, topics, watchdog);
             let cost = (self.clock)().saturating_duration_since(started);
             self.fair.settle(topic, 0, nanos(cost));
-            state.queued = false;
             match turned {
                 Ok(true) => {
                     round.worked = true;
                     self.fair.enter(topic, || ());
-                    state.queued = true;
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -265,7 +258,6 @@ impl Scheduler {
                     round.failed.push((Some(topic), error));
                 }
             }
-            self.fair.forget(topic);
         }
         round
     }

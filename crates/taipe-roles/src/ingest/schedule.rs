@@ -14,7 +14,6 @@ use crate::fair::Tiers;
 pub struct Scheduler<T> {
     tiers: Tiers<Job<T>>,
     window: NonZeroUsize,
-    running: usize,
 }
 
 struct Job<T> {
@@ -23,14 +22,13 @@ struct Job<T> {
 }
 
 impl<T> Scheduler<T> {
-    pub const LAG: u64 = 4 << 20;
+    const LAG: u64 = 4 << 20;
 
     #[must_use]
     pub fn new(window: NonZeroUsize) -> Self {
         Self {
             tiers: Tiers::new(Self::LAG),
             window,
-            running: 0,
         }
     }
 
@@ -39,24 +37,19 @@ impl<T> Scheduler<T> {
     }
 
     pub fn next(&mut self) -> Option<(Ticket, T)> {
-        if self.running >= self.window.get() {
+        if self.tiers.running() >= self.window.get() {
             return None;
         }
         let (ticket, Job { item, .. }) = self.tiers.pop(|(), job| job.cost)?;
-        self.running += 1;
         Some((ticket, item))
     }
 
     pub fn done(&mut self, ticket: Ticket) {
-        if self.tiers.finish(ticket, |charged, ()| charged) {
-            self.running -= 1;
-        }
+        self.tiers.finish(ticket, |charged, ()| charged);
     }
 
     pub fn skipped(&mut self, ticket: Ticket) {
-        if self.tiers.finish(ticket, |_, ()| 0) {
-            self.running -= 1;
-        }
+        self.tiers.finish(ticket, |_, ()| 0);
     }
 }
 

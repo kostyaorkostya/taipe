@@ -55,7 +55,7 @@ pub enum Next<T> {
 /// and identity has had.
 ///
 /// Each topic, and each identity within a topic, has a virtual time: the
-/// worker time it has used, in nanoseconds, from where it last became busy.
+/// worker time it has used, in nanoseconds.
 /// A free lane goes to the topic with the least, then to the identity with
 /// the least within it, whose oldest request runs. A request is charged an
 /// estimate of its cost when it starts, so that one topic cannot take every
@@ -65,7 +65,6 @@ pub enum Next<T> {
 pub struct Scheduler<T> {
     config: Config,
     tiers: Tiers<Queued<T>, Estimate>,
-    queued: HashMap<Ticket, (TopicId, IdentityId)>,
     by_deadline: BTreeSet<(Instant, Ticket)>,
     running: HashMap<Ticket, usize>,
     free_lanes: Vec<usize>,
@@ -90,7 +89,6 @@ impl<T> Scheduler<T> {
         Self {
             config,
             tiers: Tiers::new(nanos(config.lag)),
-            queued: HashMap::new(),
             by_deadline: BTreeSet::new(),
             running: HashMap::new(),
             free_lanes: (0..config.lanes).rev().collect(),
@@ -117,7 +115,6 @@ impl<T> Scheduler<T> {
             return Err(item);
         }
         let ticket = self.tiers.push(topic, identity, Queued { deadline, item });
-        self.queued.insert(ticket, (topic, identity));
         self.by_deadline.insert((deadline, ticket));
         Ok(ticket)
     }
@@ -140,7 +137,6 @@ impl<T> Scheduler<T> {
         else {
             return self.wait();
         };
-        self.queued.remove(&ticket);
         self.by_deadline.remove(&(deadline, ticket));
         self.free_lanes.pop();
         self.running.insert(ticket, lane);
@@ -183,7 +179,7 @@ impl<T> Scheduler<T> {
 
     #[cfg(test)]
     fn queued(&self) -> usize {
-        self.queued.len()
+        self.by_deadline.len()
     }
 
     #[cfg(test)]
@@ -202,8 +198,7 @@ impl<T> Scheduler<T> {
     }
 
     fn remove(&mut self, ticket: Ticket) -> Option<T> {
-        let (topic, identity) = self.queued.remove(&ticket)?;
-        let Queued { deadline, item } = self.tiers.remove(topic, identity, ticket)?;
+        let Queued { deadline, item } = self.tiers.remove(ticket)?;
         self.by_deadline.remove(&(deadline, ticket));
         Some(item)
     }

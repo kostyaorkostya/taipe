@@ -15,7 +15,8 @@ pub struct Ticket(u64);
 
 pub struct Tiers<T, S = ()> {
     topics: Fair<TopicId, Fair<IdentityId, Queue<T, S>>>,
-    running: HashMap<Ticket, Running>,
+    places: HashMap<Ticket, Place>,
+    running: usize,
     next_ticket: u64,
 }
 
@@ -24,10 +25,11 @@ struct Queue<T, S> {
     state: S,
 }
 
-struct Running {
+#[derive(Clone, Copy)]
+struct Place {
     topic: TopicId,
     identity: IdentityId,
-    charged: u64,
+    charged: Option<u64>,
 }
 
 impl<T, S: Default> Tiers<T, S> {
@@ -35,7 +37,8 @@ impl<T, S: Default> Tiers<T, S> {
     pub fn new(lag: u64) -> Self {
         Self {
             topics: Fair::new(lag),
-            running: HashMap::new(),
+            places: HashMap::new(),
+            running: 0,
             next_ticket: 0,
         }
     }
@@ -47,6 +50,11 @@ impl<T, S: Default> Tiers<T, S> {
             .and_then(|flow| flow.child.flows.get(&identity))
             .map_or(0, |flow| flow.queued);
         (flow.map_or(0, |flow| flow.queued), identity)
+    }
+
+    #[must_use]
+    pub fn running(&self) -> usize {
+        self.running
     }
 
     pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Ticket {
@@ -62,6 +70,14 @@ impl<T, S: Default> Tiers<T, S> {
             .child
             .requests
             .push_back((ticket, item));
+        self.places.insert(
+            ticket,
+            Place {
+                topic,
+                identity,
+                charged: None,
+            },
+        );
         ticket
     }
 
@@ -84,64 +100,60 @@ impl<T, S: Default> Tiers<T, S> {
             .requests
             .pop_front()
             .expect("a busy identity has a request");
-        self.running.insert(
-            ticket,
-            Running {
-                topic,
-                identity,
-                charged,
-            },
-        );
+        if let Some(place) = self.places.get_mut(&ticket) {
+            place.charged = Some(charged);
+        }
+        self.running += 1;
         Some((ticket, item))
     }
 
-    pub fn finish(&mut self, ticket: Ticket, cost: impl FnOnce(u64, &mut S) -> u64) -> bool {
-        let Some(running) = self.running.remove(&ticket) else {
-            return false;
+    /// Settles `ticket`, if it is running, with what `cost` says it cost
+    /// given what it was charged and its identity's state, which `cost` may
+    /// change.
+    pub fn finish(&mut self, ticket: Ticket, cost: impl FnOnce(u64, &mut S) -> u64) {
+        let Some(&Place {
+            topic,
+            identity,
+            charged: Some(charged),
+        }) = self.places.get(&ticket)
+        else {
+            return;
         };
+        self.places.remove(&ticket);
+        self.running -= 1;
         let identities = &mut self
             .topics
             .flows
-            .get_mut(&running.topic)
+            .get_mut(&topic)
             .expect("a running topic")
             .child;
         let queue = &mut identities
             .flows
-            .get_mut(&running.identity)
+            .get_mut(&identity)
             .expect("a running identity")
             .child;
-        let cost = cost(running.charged, &mut queue.state);
-        let identities = &mut self
-            .topics
-            .settle(running.topic, running.charged, cost)
-            .child;
-        identities.settle(running.identity, running.charged, cost);
-        identities.forget(running.identity);
-        self.topics.forget(running.topic);
-        true
+        let cost = cost(charged, &mut queue.state);
+        identities.settle(identity, charged, cost);
+        self.topics.settle(topic, charged, cost);
     }
 
-    pub fn remove(&mut self, topic: TopicId, identity: IdentityId, ticket: Ticket) -> Option<T> {
-        let at = self
-            .topics
-            .flows
-            .get(&topic)?
-            .child
-            .flows
-            .get(&identity)?
-            .child
-            .requests
-            .iter()
-            .position(|&(queued, _)| queued == ticket)?;
-        let identities = &mut self.topics.leave(topic).child;
-        let (_, item) = identities
-            .leave(identity)
-            .child
-            .requests
-            .remove(at)
-            .expect("found");
-        identities.forget(identity);
-        self.topics.forget(topic);
+    /// Takes `ticket` out without running it, if it is queued.
+    pub fn remove(&mut self, ticket: Ticket) -> Option<T> {
+        let &Place {
+            topic,
+            identity,
+            charged: None,
+        } = self.places.get(&ticket)?
+        else {
+            return None;
+        };
+        let identities = &mut self.topics.flows.get_mut(&topic)?.child;
+        let requests = &mut identities.flows.get_mut(&identity)?.child.requests;
+        let at = requests.iter().position(|&(queued, _)| queued == ticket)?;
+        let (_, item) = requests.remove(at)?;
+        identities.leave(identity);
+        self.topics.leave(topic);
+        self.places.remove(&ticket);
         Some(item)
     }
 
@@ -163,6 +175,9 @@ pub struct Fair<K, C> {
     /// The flows with requests queued, by virtual time, then by when each
     /// became busy.
     ready: BTreeSet<(u64, u64, K)>,
+    /// The idle flows still ahead of the lag behind the latest start, whose
+    /// debt is kept until it falls behind.
+    idle: BTreeSet<(u64, K)>,
     /// The virtual time of the latest start.
     now: u64,
     lag: u64,
@@ -177,12 +192,19 @@ pub struct Flow<C> {
     child: C,
 }
 
+impl<C> Flow<C> {
+    fn is_idle(&self) -> bool {
+        self.queued == 0 && self.running == 0
+    }
+}
+
 impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
     #[must_use]
     pub fn new(lag: u64) -> Self {
         Self {
             flows: HashMap::new(),
             ready: BTreeSet::new(),
+            idle: BTreeSet::new(),
             now: 0,
             lag,
             activations: 0,
@@ -194,12 +216,22 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         self.ready.first().map(|&(_, _, key)| key)
     }
 
+    #[must_use]
+    pub fn ready(&self) -> usize {
+        self.ready.len()
+    }
+
+    #[must_use]
+    pub fn is_queued(&self, key: K) -> bool {
+        self.flows.get(&key).is_some_and(|flow| flow.queued > 0)
+    }
+
     /// Counts a request queued for `key`. A flow that was idle starts no
     /// earlier than the lag behind the latest start, so it runs next without
     /// having banked the time it was idle; one that ran over its share keeps
     /// that debt.
     pub fn enter(&mut self, key: K, child: impl FnOnce() -> C) -> &mut Flow<C> {
-        let floor = self.now.saturating_sub(self.lag);
+        let floor = self.floor();
         let flow = self.flows.entry(key).or_insert_with(|| Flow {
             vt: floor,
             activation: 0,
@@ -209,6 +241,7 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         });
         if flow.queued == 0 {
             if flow.running == 0 {
+                self.idle.remove(&(flow.vt, key));
                 flow.vt = flow.vt.max(floor);
             }
             self.activations += 1;
@@ -230,11 +263,18 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         if flow.queued > 0 {
             self.ready.insert((flow.vt, flow.activation, key));
         }
-        flow
+        let floor = self.floor();
+        while let Some(&(vt, idle)) = self.idle.first()
+            && vt <= floor
+        {
+            self.idle.pop_first();
+            self.flows.remove(&idle);
+        }
+        self.flows.get_mut(&key).expect("a started flow")
     }
 
     /// Ends a request of `key` that was charged `charged` and cost `cost`.
-    pub fn settle(&mut self, key: K, charged: u64, cost: u64) -> &mut Flow<C> {
+    pub fn settle(&mut self, key: K, charged: u64, cost: u64) {
         let flow = self.flows.get_mut(&key).expect("a running flow");
         let queued = flow.queued > 0;
         if queued {
@@ -245,29 +285,86 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         if queued {
             self.ready.insert((flow.vt, flow.activation, key));
         }
-        flow
+        if flow.is_idle() {
+            self.rest(key);
+        }
     }
 
     /// Takes a queued request of `key` out without running it.
-    pub fn leave(&mut self, key: K) -> &mut Flow<C> {
+    pub fn leave(&mut self, key: K) {
         let flow = self.flows.get_mut(&key).expect("a ready flow");
         flow.queued -= 1;
         if flow.queued == 0 {
             self.ready.remove(&(flow.vt, flow.activation, key));
         }
-        flow
+        if flow.is_idle() {
+            self.rest(key);
+        }
     }
 
-    /// Drops `key` once it is idle and holds neither debt nor credit worth
-    /// keeping.
-    pub fn forget(&mut self, key: K) {
-        let floor = self.now.saturating_sub(self.lag);
-        if self
-            .flows
-            .get(&key)
-            .is_some_and(|flow| flow.queued == 0 && flow.running == 0 && flow.vt <= floor)
-        {
+    fn rest(&mut self, key: K) {
+        let vt = self.flows[&key].vt;
+        if vt <= self.floor() {
             self.flows.remove(&key);
+        } else {
+            self.idle.insert((vt, key));
         }
+    }
+
+    fn floor(&self) -> u64 {
+        self.now.saturating_sub(self.lag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAG: u64 = 10;
+
+    fn run(fair: &mut Fair<char, ()>, key: char, cost: u64) {
+        fair.enter(key, || ());
+        fair.start(key, cost);
+        fair.settle(key, cost, cost);
+    }
+
+    #[test]
+    fn a_flow_back_from_idle_starts_no_more_than_the_lag_behind() {
+        let mut fair = Fair::new(LAG);
+        for _ in 0..100 {
+            run(&mut fair, 'a', 1);
+        }
+        fair.enter('a', || ());
+        fair.enter('b', || ());
+        let mut ahead = 0;
+        while fair.first() == Some('b') {
+            fair.start('b', 1);
+            fair.settle('b', 1, 1);
+            fair.enter('b', || ());
+            ahead += 1;
+        }
+        assert!((LAG..=LAG + 1).contains(&ahead), "{ahead}");
+    }
+
+    #[test]
+    fn an_idle_flow_keeps_its_debt_until_the_others_pass_it() {
+        let mut fair = Fair::new(LAG);
+        run(&mut fair, 'a', 100);
+        run(&mut fair, 'b', 1);
+        assert!(fair.flows.contains_key(&'a'), "a's debt is kept");
+        while fair.now <= 100 + LAG {
+            run(&mut fair, 'b', 1);
+        }
+        assert!(!fair.flows.contains_key(&'a'));
+        assert!(fair.idle.iter().all(|&(_, key)| key != 'a'));
+    }
+
+    #[test]
+    fn a_flow_that_returns_in_debt_waits_its_turn() {
+        let mut fair = Fair::new(LAG);
+        run(&mut fair, 'a', 100);
+        fair.enter('a', || ());
+        fair.enter('b', || ());
+        assert_eq!(fair.first(), Some('b'));
     }
 }
