@@ -1624,11 +1624,18 @@ ingest server's redaction rules did not recognise when it arrived.
 
 - One indexer process serves every topic. It notices new entries by polling
   each log's `PRAGMA data_version`, which changes whenever another
-  connection commits, and takes turns between topics with work, one batch
-  at a time, so a backfill on one topic does not starve the others. A
-  notification from the ingest worker, over a channel the starter creates,
-  could cut the latency later; polling stays as the fallback. It has no
-  network and no async runtime.
+  connection commits. A notification from the ingest worker, over a channel
+  the starter creates, could cut the latency later; polling stays as the
+  fallback. It has no network and no async runtime.
+- It shares its time fairly between topics with work, as the fronts share
+  their workers: each round queues the topics with work and runs as many
+  batches as they number, each for the topic that has used the least
+  indexer time, charged the time the batch took. A backfill on one topic
+  does not starve the others, and a topic of large tool outputs, whose
+  batches take long, gets fewer of them than a topic of short lines. A
+  topic that has work again starts no more than 250 ms behind the others.
+  Within a topic, entries are indexed in log order, so one identity's
+  backfill delays another's fresh entries in the same topic.
 - It finds topics by listing `logs/` before every round, so a new topic
   starts and a deleted topic's backlog stops within a round, creates a
   topic's index the first time it opens the topic, and recovers

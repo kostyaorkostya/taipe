@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::index::{
@@ -11,6 +11,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
 use tracing::{debug, info, warn};
+
+use crate::fair::{Fair, nanos};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,17 +116,25 @@ pub fn run(
     }
 }
 
-/// Takes turns between the topics with work, one batch each, so that a
-/// backfill on one topic does not starve the others.
+/// Shares the indexer's time fairly between the topics with work: each batch
+/// goes to the topic that has used the least of it, so that a backfill on
+/// one topic does not starve the others, and a topic of large batches gets
+/// fewer of them than one of small batches.
 pub struct Scheduler {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
+    /// The topics with work, by the indexer time each has used.
+    fair: Fair<TopicId, ()>,
+    /// What a batch's time is measured by.
+    clock: Box<dyn Fn() -> Instant>,
 }
 
 #[derive(Default)]
 struct State {
     recovered: bool,
     caught_up: bool,
+    /// Whether the topic waits for a batch.
+    queued: bool,
 }
 
 /// What one pass over the topics did.
@@ -155,10 +165,21 @@ impl Round {
 }
 
 impl Scheduler {
+    /// How far behind the others a topic that has work again starts at
+    /// most, so that it runs next without banking the time it was idle.
+    const LAG: Duration = Duration::from_millis(250);
+
     pub fn new(indexer: Indexer) -> Self {
+        Self::with_clock(indexer, Box::new(Instant::now))
+    }
+
+    /// Returns a scheduler that measures what each batch cost by `clock`.
+    pub fn with_clock(indexer: Indexer, clock: Box<dyn Fn() -> Instant>) -> Self {
         Self {
             indexer,
             states: BTreeMap::new(),
+            fair: Fair::new(nanos(Self::LAG)),
+            clock,
         }
     }
 
@@ -174,7 +195,15 @@ impl Scheduler {
                 return round;
             }
         };
-        self.states.retain(|topic, _| found.contains(topic));
+        let fair = &mut self.fair;
+        self.states.retain(|&topic, state| {
+            let kept = found.contains(&topic);
+            if !kept && state.queued {
+                fair.leave(topic);
+                fair.forget(topic);
+            }
+            kept
+        });
         for &topic in &found {
             self.states.entry(topic).or_default();
         }
@@ -194,22 +223,70 @@ impl Scheduler {
         round
     }
 
-    /// Gives every topic with work one batch.
+    /// Queues the topics that have work, then runs as many batches as they
+    /// number, each for the topic that has used the least indexer time.
     pub fn round(&mut self, topics: &mut dyn Indexes, watchdog: &dyn Watchdog) -> Round {
         let mut round = Round::default();
         for (&topic, state) in &mut self.states {
-            match turn(&self.indexer, topic, state, topics, watchdog) {
-                Ok(worked) => round.worked |= worked,
+            if state.queued {
+                continue;
+            }
+            match state.has_work(topic, topics) {
+                Ok(true) => {
+                    self.fair.enter(topic, || ());
+                    state.queued = true;
+                }
+                Ok(false) => {}
                 Err(error) => {
                     state.recovered = false;
                     round.failed.push((Some(topic), error));
                 }
             }
         }
+        let turns = self.states.values().filter(|state| state.queued).count();
+        for _ in 0..turns {
+            let Some(topic) = self.fair.first() else {
+                break;
+            };
+            let Some(state) = self.states.get_mut(&topic) else {
+                self.fair.leave(topic);
+                self.fair.forget(topic);
+                continue;
+            };
+            self.fair.start(topic, 0);
+            let started = (self.clock)();
+            let turned = turn(&self.indexer, topic, state, topics, watchdog);
+            let cost = (self.clock)().saturating_duration_since(started);
+            self.fair.settle(topic, 0, nanos(cost));
+            state.queued = false;
+            match turned {
+                Ok(true) => {
+                    round.worked = true;
+                    self.fair.enter(topic, || ());
+                    state.queued = true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    state.recovered = false;
+                    round.failed.push((Some(topic), error));
+                }
+            }
+            self.fair.forget(topic);
+        }
         round
     }
 }
 
+impl State {
+    /// Returns whether `topic` may have entries to index, or must be
+    /// recovered first.
+    fn has_work(&self, topic: TopicId, topics: &mut dyn Indexes) -> Result<bool, IndexError> {
+        Ok(!self.caught_up || !self.recovered || topics.grown(topic)?)
+    }
+}
+
+/// Runs one batch of `topic`, recovering it first if it must be, and returns
+/// whether it may have more.
 fn turn(
     indexer: &Indexer,
     topic: TopicId,
@@ -217,9 +294,6 @@ fn turn(
     topics: &mut dyn Indexes,
     watchdog: &dyn Watchdog,
 ) -> Result<bool, IndexError> {
-    if state.caught_up && state.recovered && !topics.grown(topic)? {
-        return Ok(false);
-    }
     let Indexing { log, index } = topics.open(topic)?;
     if !state.recovered {
         watchdog.beat(None);

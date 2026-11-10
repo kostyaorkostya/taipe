@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use taipe_core::log::{IdentityId, TopicId};
 
 pub use crate::fair::Ticket;
-use crate::fair::Tiers;
+use crate::fair::{Tiers, nanos};
 
 /// The least a request is assumed to cost, in nanoseconds.
 const MIN_ESTIMATE: u64 = 1_000_000;
@@ -209,10 +209,6 @@ impl<T> Scheduler<T> {
         self.by_deadline.remove(&(deadline, ticket));
         Some(item)
     }
-}
-
-fn nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

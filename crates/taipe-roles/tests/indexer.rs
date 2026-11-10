@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
@@ -22,22 +23,56 @@ fn log_of(topic: TopicId, lines: &[&str]) -> MemoryLog {
     log
 }
 
-fn scheduler(batch: usize) -> Scheduler {
-    Scheduler::new(Indexer::new(
+fn indexer(batch: usize) -> Indexer {
+    Indexer::new(
         Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
         ReadLimit::entries(batch),
-    ))
+    )
+}
+
+fn scheduler(batch: usize) -> Scheduler {
+    Scheduler::new(indexer(batch))
+}
+
+/// A clock that moves only as a [`Recorder`] says, so that what a batch
+/// costs is what its entries were set to cost.
+#[derive(Clone)]
+struct Clock(Rc<Cell<Instant>>);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Rc::new(Cell::new(Instant::now())))
+    }
+
+    fn scheduler(&self, batch: usize) -> Scheduler {
+        let clock = self.clone();
+        Scheduler::with_clock(indexer(batch), Box::new(move || clock.0.get()))
+    }
 }
 
 #[derive(Default)]
 struct Recorder {
     beats: RefCell<Vec<Option<(TopicId, Lsn)>>>,
     skips: BTreeMap<TopicId, Skips>,
+    /// Moved on by what each topic's entries cost to parse.
+    clock: Option<(Clock, BTreeMap<TopicId, Duration>)>,
+}
+
+impl Recorder {
+    fn costing(clock: &Clock, costs: &[(TopicId, Duration)]) -> Self {
+        Self {
+            clock: Some((clock.clone(), costs.iter().copied().collect())),
+            ..Self::default()
+        }
+    }
 }
 
 impl Watchdog for Recorder {
     fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
         self.beats.borrow_mut().push(parsing);
+        if let (Some((clock, costs)), Some((topic, _))) = (&self.clock, parsing) {
+            clock.0.set(clock.0.get() + costs[&topic]);
+        }
     }
 
     fn skips(&self, topic: TopicId) -> &Skips {
@@ -78,13 +113,15 @@ fn texts(topics: &MemoryIndexes, topic: TopicId) -> Vec<String> {
 }
 
 #[test]
-fn every_topic_with_work_gets_a_batch_in_turn() {
+fn topics_whose_batches_cost_alike_take_turns() {
     let mut topics = MemoryIndexes::default();
     topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
     topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
-    let watchdog = Recorder::default();
+    let clock = Clock::new();
+    let ms = Duration::from_millis(1);
+    let watchdog = Recorder::costing(&clock, &[(A, ms), (B, ms)]);
 
-    assert!(settle(&mut scheduler(2), &mut topics, &watchdog).is_empty());
+    assert!(settle(&mut clock.scheduler(2), &mut topics, &watchdog).is_empty());
     assert_eq!(texts(&topics, A), ["a1", "a2", "a3", "a4", "a5"]);
     assert_eq!(texts(&topics, B), ["b1", "b2", "b3"]);
     let parsed: Vec<(TopicId, Lsn)> = watchdog.beats.into_inner().into_iter().flatten().collect();
@@ -101,6 +138,32 @@ fn every_topic_with_work_gets_a_batch_in_turn() {
             (A, Lsn(5)),
         ]
     );
+}
+
+#[test]
+fn a_topic_of_costly_batches_gets_fewer_of_them() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    let cheap: Vec<String> = (1..=12).map(|n| format!("b{n}")).collect();
+    let cheap: Vec<&str> = cheap.iter().map(String::as_str).collect();
+    topics.insert(B, log_of(B, &cheap));
+    let clock = Clock::new();
+    let watchdog = Recorder::costing(
+        &clock,
+        &[
+            (A, Duration::from_millis(10)),
+            (B, Duration::from_millis(1)),
+        ],
+    );
+
+    assert!(settle(&mut clock.scheduler(1), &mut topics, &watchdog).is_empty());
+    let parsed: Vec<(TopicId, Lsn)> = watchdog.beats.into_inner().into_iter().flatten().collect();
+    let a2 = parsed
+        .iter()
+        .position(|&parsed| parsed == (A, Lsn(2)))
+        .unwrap();
+    let cheap_first = parsed[..a2].iter().filter(|(topic, _)| *topic == B).count();
+    assert!(cheap_first >= 9, "B had {cheap_first} batches of A's one");
 }
 
 #[test]
