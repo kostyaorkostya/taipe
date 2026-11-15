@@ -1,12 +1,14 @@
 //! The server's unsafe code, behind safe types: memory its processes share,
-//! the descriptors they inherit, the starter's signals, and the sandbox each
-//! process narrows itself to.
+//! the descriptors they inherit, the starter's signals, the cgroup each
+//! process joins and the sandbox each narrows itself to.
 #![allow(unsafe_code)]
 
+mod cgroup;
 mod inherit;
 mod sandbox;
 mod signal;
 
+pub use cgroup::JoinCgroup;
 pub use inherit::{InheritError, Inherited};
 pub use sandbox::{Enforced, Sandbox, SandboxError, Syscalls, Tree};
 pub use signal::SignalFd;
