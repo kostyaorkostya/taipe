@@ -73,7 +73,8 @@ must pass the same tests.
 
 ### Log
 
-- A topic is an append-only log. Each entry gets an LSN, its position in the
+- A topic is an append-only log, and it never drops old entries: an entry
+  is kept for as long as its topic is. Each entry gets an LSN, its position in the
   topic's log: assigned at commit, strictly increasing from 1. LSN 0
   precedes every entry, so it is the watermark of an empty index.
 - A power loss or kernel crash can roll back the newest commits (see
@@ -2369,7 +2370,6 @@ session that keeps exclusions, perhaps in the MCP server.
 
 ## Open questions
 
-- Retention per topic.
 - Redaction beyond the ingest server's token formats and the indexer's
   deny-listed fields: other personal data and secrets inside conversation
   text are archived and indexed as they are.
