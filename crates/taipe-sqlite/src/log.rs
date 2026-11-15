@@ -13,7 +13,7 @@ use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::codec::{DictionaryId, Encoder};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::read::LogDb;
 use crate::sample::Sample;
 use crate::schema;
@@ -154,9 +154,9 @@ impl LogWrite for SqliteLog {
         if !trainable.trains_at(trained) {
             return Ok(None);
         }
-        let mut taken = Sample::new(sample, trainable).map_err(Error::from)?;
+        let mut taken = Sample::new(sample, trainable);
         self.db.fill(&mut taken)?;
-        let (dictionary, trained) = taken.train(trainable)?;
+        let (dictionary, trained) = taken.train()?;
         let id = self.insert_dictionary(trainable.bytes, &dictionary)?;
         if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
             warn!(%error, "the new dictionary could not be loaded; lines are stored without one");
