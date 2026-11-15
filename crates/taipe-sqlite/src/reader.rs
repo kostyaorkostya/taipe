@@ -92,6 +92,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::read::TOPIC_BATCH;
+    use crate::testing::{RECORD, add_dictionary, dictionaries_used};
 
     use super::SqliteReader;
     use crate::SqliteLog;
@@ -362,8 +363,7 @@ mod tests {
     }
 
     fn log_with_dictionaries(path: &std::path::Path) -> Vec<Entry> {
-        let record = br#"{"type":"assistant","cwd":"/home/a","message":{"role":"assistant"}}"#;
-        let line = [&record[..], b"\n"].concat().repeat(3);
+        let line = [RECORD, b"\n"].concat().repeat(3);
         let stream = stream(1, "a");
         push(
             &mut SqliteLog::create(path, TopicId([1; 16])).unwrap(),
@@ -372,14 +372,7 @@ mod tests {
             &[&line],
         );
         for (trained, copies) in [(1, 2), (2, 4)] {
-            let dictionary = record.repeat(copies);
-            Connection::open(path)
-                .unwrap()
-                .execute(
-                    "INSERT INTO dictionaries (trained, bytes, digest) VALUES (?1, ?2, ?3)",
-                    (trained, &dictionary, Digest::of(&dictionary).as_bytes()),
-                )
-                .unwrap();
+            add_dictionary(path, trained, &RECORD.repeat(copies));
             push(
                 &mut SqliteLog::open(path).unwrap(),
                 &stream,
@@ -398,15 +391,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         let written = log_with_dictionaries(&path);
-        let dictionaries: Vec<Option<u64>> = Connection::open(&path)
-            .unwrap()
-            .prepare("SELECT dictionary FROM entries ORDER BY lsn")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(dictionaries, [None, Some(1), Some(1), Some(2), Some(2)]);
+        assert_eq!(
+            dictionaries_used(&Connection::open(&path).unwrap()),
+            [None, Some(1), Some(1), Some(2), Some(2)]
+        );
 
         drop(SqliteLog::open(&path).unwrap());
         let reader = SqliteReader::open(&path).unwrap();

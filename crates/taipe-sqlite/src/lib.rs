@@ -14,6 +14,8 @@ mod sample;
 mod schema;
 mod search;
 mod sql;
+#[cfg(test)]
+mod testing;
 mod wal;
 
 pub use checkpoint::{CheckpointMode, Checkpointer, WalCheckpoint};

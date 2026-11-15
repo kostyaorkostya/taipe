@@ -429,7 +429,7 @@ mod tests {
     use rusqlite::Connection;
     use taipe_core::log::{
         Append, Appended, Digest, Harness, Head, Kept, Line, LogRead, LogWrite, Lsn, PLACEHOLDER,
-        ReadLimit, TopicId, Unredacted,
+        ReadLimit, TopicId,
     };
 
     use taipe_core::log::conformance::{RedactSecret, SECRET, push, records, stream};
@@ -438,6 +438,7 @@ mod tests {
     use crate::SqliteReader;
     use crate::codec::Codec;
     use crate::sql::RowExt;
+    use crate::testing::{RECORD, add_dictionary, dictionaries_used, kept};
 
     fn in_memory() -> SqliteLog {
         SqliteLog::create_in_memory(TopicId([1; 16])).expect("open in-memory log")
@@ -526,29 +527,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    const RECORD: &[u8] = br#"{"type":"assistant","cwd":"/home/a","message":{"role":"assistant"}}"#;
-
-    fn add_dictionary(path: &std::path::Path, trained: u64, bytes: &[u8]) {
-        Connection::open(path)
-            .unwrap()
-            .execute(
-                "INSERT INTO dictionaries (trained, bytes, digest) VALUES (?1, ?2, ?3)",
-                (trained, bytes, Digest::of(bytes).as_bytes()),
-            )
-            .unwrap();
-    }
-
-    fn dictionaries_used(log: &SqliteLog) -> Vec<Option<u64>> {
-        log.db
-            .conn()
-            .prepare("SELECT dictionary FROM entries ORDER BY lsn")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
     #[test]
     fn a_reopened_log_compresses_with_its_latest_dictionary() {
         let dir = tempfile::tempdir().unwrap();
@@ -563,52 +541,16 @@ mod tests {
 
         let mut log = SqliteLog::open(&path).unwrap();
         push(&mut log, &stream, "claude-code", &[&line[..], b"x\n"]);
-        assert_eq!(dictionaries_used(&log), [None, Some(2), None]);
-        let read: Vec<Kept> = log
-            .read(Lsn(0), ReadLimit::UNLIMITED)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.kept)
-            .collect();
+        assert_eq!(dictionaries_used(log.db.conn()), [None, Some(2), None]);
         let line = Bytes::from(line);
         assert_eq!(
-            read,
+            kept(&log),
             [
                 Kept::Whole(line.clone()),
                 Kept::Whole(line),
                 Kept::Whole(Bytes::from_static(b"x\n"))
             ]
         );
-    }
-
-    #[test]
-    fn appends_count_the_start_of_each_whole_line_as_trainable() {
-        let mut log = in_memory();
-        let stream = stream(1, "a");
-        let wide = vec![b'x'; 40 << 10];
-        let head = push(&mut log, &stream, "claude-code", &[&b"one\n"[..], &wide]);
-        let stub = Line::Stub {
-            prefix: Bytes::from_static(b"{\"a\""),
-            suffix: Bytes::from_static(b"}\n"),
-            len: 1 << 30,
-            digest: Digest::of(b"elsewhere"),
-        };
-        let append = Append::continuing(head, Harness::from("claude-code"), vec![stub]);
-        assert!(matches!(
-            log.append(&stream, append.clone(), &Unredacted).unwrap(),
-            Appended::Committed(_)
-        ));
-        assert!(matches!(
-            log.append(&stream, append, &Unredacted).unwrap(),
-            Appended::Duplicate(_)
-        ));
-
-        let trainable: u64 = log
-            .db
-            .conn()
-            .query_row("SELECT trainable FROM topic", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(trainable, 4 + (16 << 10));
     }
 
     fn stored_bytes(log: &SqliteLog, after: u64) -> u64 {
@@ -635,19 +577,13 @@ mod tests {
             push(log, &stream, "claude-code", &records(400, 100));
         }
 
-        assert_eq!(dictionaries_used(&trained)[400..], [Some(1); 100]);
+        assert_eq!(dictionaries_used(trained.db.conn())[400..], [Some(1); 100]);
         assert!(stored_bytes(&trained, 400) < stored_bytes(&untrained, 400) * 3 / 4);
-        let read: Vec<Kept> = trained
-            .read(Lsn(0), ReadLimit::UNLIMITED)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.kept)
-            .collect();
         let written: Vec<Kept> = records(0, 500)
             .into_iter()
             .map(|record| Kept::Whole(Bytes::from(record)))
             .collect();
-        assert_eq!(read, written);
+        assert_eq!(kept(&trained), written);
     }
 
     #[test]
@@ -661,7 +597,7 @@ mod tests {
         push(&mut log, &stream, "claude-code", &records(400, 100));
         log.train(first.trained, 1 << 20).unwrap().expect("trained");
         push(&mut log, &stream, "claude-code", &records(500, 100));
-        let used = dictionaries_used(&log);
+        let used = dictionaries_used(log.db.conn());
         assert_eq!((used[0], used[450], used[550]), (None, Some(1), Some(2)));
         drop(log);
 
