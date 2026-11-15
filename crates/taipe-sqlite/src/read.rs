@@ -123,16 +123,18 @@ impl LogDb {
         Ok(bytes)
     }
 
-    fn damaged_dictionaries(&self) -> rusqlite::Result<Vec<DictionaryId>> {
-        let mut statement = self
+    fn damaged_dictionaries(&self) -> Result<Vec<DictionaryId>> {
+        let ids: Vec<DictionaryId> = self
             .conn
-            .prepare_cached("SELECT id, bytes, digest FROM dictionaries ORDER BY id")?;
-        let mut rows = statement.query([])?;
+            .prepare_cached("SELECT id FROM dictionaries ORDER BY id")?
+            .query_map([], |row| row.get("id"))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut damaged = Vec::new();
-        while let Some(row) = rows.next()? {
-            let bytes = row.get_ref("bytes")?.as_blob()?;
-            if Digest::of(bytes) != row.digest("digest")? {
-                damaged.push(row.get("id")?);
+        for id in ids {
+            match self.dictionary(id) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => damaged.push(id),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(damaged)
