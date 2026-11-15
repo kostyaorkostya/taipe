@@ -1,0 +1,22 @@
+[Unit]
+Description=taipe server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml
+User=taipe
+StateDirectory=taipe
+LoadCredential=server.key:/etc/taipe/server.key
+KillMode=mixed
+Restart=on-failure
+Delegate=cpu memory
+# Not DelegateSubgroup=: before systemd 258 (f8f67eab70) it roots the cgroup
+# namespace at the subgroup, where the starter cannot make the processes'
+# cgroups.
+ProtectControlGroups=private
+OOMScoreAdjust=-500
+#MemoryMax=2G
+#CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

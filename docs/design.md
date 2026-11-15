@@ -555,8 +555,8 @@ impl Indexer {
   parse is killed rather than starving the other processes on the host,
   and the watchdog sees it as a failure. The `oom_kill` count in the
   cgroup's `memory.events` tells such a kill from a crash, so the
-  watchdog can report which it was. Not built yet, with the cgroups (see
-  Resources): an out-of-memory kill is reported as a kill by `SIGKILL`.
+  starter reports which it was (see Resources). Not built yet, with the
+  cgroups: an out-of-memory kill is reported as a kill by `SIGKILL`.
 
 ### Search
 
@@ -1745,7 +1745,8 @@ ingest server's redaction rules did not recognise when it arrived.
   service and process: `ingest.worker` (its redaction `rules`, required,
   since none are built in), `ingest.front`, `ingest.acl`, `query.worker`
   (its `lanes`), `query.front`, `query.acl` and `indexer`, with `log`,
-  `listen` and `checkpoints` beside them. Every process reads the file
+  `listen`, `checkpoints`, `starter` and `resources` beside them. Every
+  process reads the file
   whole and takes its part, and unknown fields are refused, so a typo
   fails at start rather than being ignored. An ACL server's accesses are
   not configured: the server sets them per listener, which keeps the two
@@ -1761,12 +1762,14 @@ ingest server's redaction rules did not recognise when it arrived.
   Their names and numbers go in `TAIPE_FDS`, such as
   `listener:5,worker:6,control:7`. This is not systemd's `LISTEN_FDS`
   protocol: moving descriptors to 3 and setting `LISTEN_PID` would need
-  code between fork and exec, which costs std its `posix_spawn` path.
+  more code between fork and exec than the one write that joins a cgroup
+  (see Resources).
 - A process adopts each descriptor by name, checks its type and marks it
   close-on-exec. It sets `PR_SET_PDEATHSIG` and checks its parent, so a
   dead starter takes it down. Adopting inherited descriptors, mapping the
-  heartbeat page and the cancels tables and taking signals are the
-  server's only unsafe code, in `taipe-sys`, behind safe types but for
+  heartbeat page and the cancels tables, taking signals and joining a
+  cgroup as a process starts are the server's only unsafe code, in
+  `taipe-sys`, behind safe types but for
   adoption; its sandbox is built on the `landlock` and `seccompiler`
   crates. Adoption is sound only before the process
   opens a descriptor of its own, which no type can show, so it is an
@@ -1811,24 +1814,74 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: the starter runs every process in its own cgroup, and the
-unit's limits cap the server as a whole.
+Not built yet: everything below.
 
-- The unit delegates its cgroup (`Delegate=memory cpu pids`), starts the
-  starter in a subgroup of it (`DelegateSubgroup=supervisor`), since a
-  cgroup with processes of its own cannot enable controllers for its
-  children, and gives the starter a writable cgroup namespace rooted at the
-  unit (`ProtectControlGroups=private`). The unit's own limits cap the whole
-  server.
-- The starter makes one cgroup per process beside its own, enables the
-  memory, cpu and pids controllers, and sets each one's limits from its
-  configuration, with `memory.oom.group` so that the out-of-memory killer
-  takes a process whole. The query worker's CPU limit allows a CPU for each of
-  its threads, or they would take turns rather than run side by side.
-- A process waits for a start signal on its control channel while the
-  starter moves it into its cgroup. `CLONE_INTO_CGROUP` would spare the
-  wait, but std does not expose `clone3`; memory a process charged before
-  the move stays charged to the starter's cgroup, a few pages of loading.
+The starter caps each process's memory, so that a runaway parse kills the
+indexer alone, and the server's memory and CPU as a whole, and ranks its
+processes for the out-of-memory killer. It runs on what the kernel and its
+supervisor give it, and warns of what they do not.
+
+- The cgroup the starter starts in is the server's. It moves itself into
+  `supervisor` below it, since a cgroup with processes of its own cannot
+  enable controllers for its children, and makes `server` beside it, which
+  holds the whole server's limits, and below that a cgroup per process,
+  named as the process is. It enables the cpu and memory controllers it is
+  given, and kills what a crashed starter left in those cgroups.
+- `starter.cgroups` is `auto` by default: the starter uses the cgroup and
+  the controllers it is given and warns of the rest, such as under a login
+  session, whose cgroup is not delegated. `require` stops it instead, and
+  `off` leaves cgroups alone.
+- The unit delegates its cgroup (`Delegate=cpu memory`) and gives the
+  starter a writable cgroup namespace rooted at it
+  (`ProtectControlGroups=private`), in which the starter's cgroup is `/`.
+  It does not set `DelegateSubgroup=`: systemd before 258 enters the
+  subgroup before it makes the namespace, which is then rooted at the
+  subgroup (systemd commit f8f67eab70). `docs/taipe-server.service` is an
+  example unit.
+- A process joins its cgroup as it starts, before it runs the binary: a
+  `pre_exec` hook writes `0` into the cgroup's `cgroup.procs`, through a
+  descriptor the starter opened, close-on-exec, since the kernel checks
+  the opener's right to move processes and the binary must not hold it.
+  Everything the process charges from exec on is its own. The hook costs
+  std its `posix_spawn` path, a fork of the small starter instead.
+  `CLONE_INTO_CGROUP` needs `clone3`, which neither std nor musl wraps and
+  which cannot be called safely from a process that runs libc.
+- The server's memory is capped by `resources.memory`, in `server`'s
+  `memory.max`, and by the unit's `MemoryMax=`, whichever is tighter. A
+  process's `memory.max` is `resources.<process>.memory` if set, else its
+  share of the tightest of those limits and the host's memory, and never
+  below its floor: 32 MiB, about twice what a process holds idle, plus
+  what its configuration lets it hold. That is the push-back budget and
+  two messages a connection for the ingest front, its buffers for the
+  query front's connections (see Fronts and workers), a batch and a line for
+  the indexer, and 8 MiB a lane for the query worker. The indexer and the
+  query worker take 40% each and the ingest worker 20%, as their memory
+  grows with the topics; the others take their floor. A limit set below a
+  floor, or floors past the server's limit, stop the starter; floors past
+  the host's memory are reported.
+- The ingest worker's floor is also its `memory.low`, so that reclaim
+  takes from the others first.
+- `memory.oom.group` is left unset: the out-of-memory killer takes the
+  process that ran out of its own memory, alone.
+- `resources.cpus` caps the server at that many CPUs, in `server`'s
+  `cpu.max`, as the unit's `CPUQuota=` does. Each process has a
+  `cpu.weight`, `resources.<process>.cpu_weight`, 100 by default and 50
+  for the indexer, so that indexing yields to serving.
+- When the host or the server as a whole runs out, the kernel kills by
+  size and `oom_score_adj`, which the starter sets for each process: the
+  indexer first, then the query worker, the query front, the ingest front,
+  the ACL servers and the admin server, and the ingest worker last. Raising
+  it needs no privilege; the unit's `OOMScoreAdjust=` sets the starter's.
+- A process killed while its cgroup's `memory.events` counts a new
+  `oom_kill` is reported as killed for its memory.
+- Without the memory controller, as on the Raspberry Pi kernels, which
+  boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added,
+  the starter caps each process's private writable memory (`RLIMIT_DATA`)
+  at the same limit. mimalloc commits its 1 GiB arenas at once otherwise,
+  so the processes run with `MIMALLOC_ARENA_EAGER_COMMIT=0`; mimalloc leaves
+  the memory it gives back writable, so the limit caps the most a process
+  ever held. An allocation past it fails: Rust aborts, and SQLite answers
+  `SQLITE_NOMEM`. Neither tells the starter why.
 
 ### Restarts and shutdown
 
@@ -2416,7 +2469,15 @@ session that keeps exclusions, perhaps in the MCP server.
   https://code.claude.com/docs/en/agent-sdk/session-storage
 - systemd cgroup delegation: https://systemd.io/CGROUP_DELEGATION/, and
   `Delegate=`, `DelegateSubgroup=` in systemd.resource-control(5)
+- systemd, `DelegateSubgroup=` with a cgroup namespace (fixed in 258):
+  https://github.com/systemd/systemd/commit/f8f67eab70
 - Control group v2: https://docs.kernel.org/admin-guide/cgroup-v2.html
+- `oom_score_adj` and the OOM killer's badness: proc_pid_oom_score_adj(5),
+  `oom_badness` in the kernel's `mm/oom_kill.c`
+- `RLIMIT_DATA`: setrlimit(2), and `is_data_mapping` in the kernel's
+  `mm/vma.h`
+- Raspberry Pi kernels' memory cgroup, off unless `cgroup_enable=memory`:
+  https://github.com/raspberrypi/linux/issues/6980
 - Landlock: https://docs.kernel.org/userspace-api/landlock.html
 - Seccomp BPF: https://docs.kernel.org/userspace-api/seccomp_filter.html
 - io_uring restrictions and BPF filters (Linux 7.0):
