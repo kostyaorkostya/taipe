@@ -1,0 +1,5 @@
+test_workspace = true
+# A surviving mutant runs every test while the other jobs build, several
+# times slower than the unloaded baseline that sets the default timeout.
+minimum_test_timeout = 180
+exclude_globs = ["**/conformance.rs", "**/testing.rs"]
