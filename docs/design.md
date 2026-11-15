@@ -1881,6 +1881,10 @@ supervisor give it, and warns of what they do not.
   them a process holds 6 to 8 MiB for a few hundred KiB of heap: idle, a
   process holds under 1 MiB of its own, and the binary's pages, which they
   share.
+- A read-only SQLite connection keeps a page cache of 512 KiB rather than
+  SQLite's 2 MiB, as a process holds one per topic it reads and the
+  kernel's page cache, which they share, keeps the pages besides; search
+  latency over an 80 MB index is the same with either.
 - The ingest worker's floor is also its `memory.low`, and `server`'s, so
   that reclaim takes from the others first. The kernel bounds a cgroup's
   protection by its parent's, so against the host's reclaim it holds only

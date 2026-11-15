@@ -16,6 +16,10 @@ use crate::error::{Error, Result};
 
 const RECOVERY_RETRIES: u32 = 100;
 
+/// A quarter of SQLite's default, as a process holds a reader per topic it
+/// reads.
+const READER_CACHE_KIB: i64 = 512;
+
 /// Keeps the database's `-wal` and `-shm` files when its last connection
 /// closes: readers cannot create them, and cannot open the database without
 /// them.
@@ -51,6 +55,7 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -READER_CACHE_KIB)?;
     Ok(conn)
 }
 
@@ -121,7 +126,24 @@ impl StorageFailure for SearchError {
 mod tests {
     use std::path::Path;
 
-    use super::uri;
+    use rusqlite::Connection;
+
+    use super::{READER_CACHE_KIB, open_reader, uri};
+
+    #[test]
+    fn a_reader_holds_a_small_page_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x);")
+            .unwrap();
+        let reader = open_reader(&path).unwrap();
+        let cache: i64 = reader
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache, -READER_CACHE_KIB);
+    }
 
     #[test]
     fn a_path_becomes_a_uri_that_names_only_it() {
