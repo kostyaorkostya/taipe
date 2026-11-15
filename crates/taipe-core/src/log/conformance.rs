@@ -15,7 +15,7 @@ use bytes::Bytes;
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, EntryMeta, Harness, Head, IdentityId,
     Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub,
-    StorageError, StreamId, TopicId, TrainError, Trainable, Unredacted,
+    StorageError, StreamId, TopicId, TrainError, Trainable,
 };
 
 #[macro_export]
@@ -103,8 +103,9 @@ macro_rules! logs_conformance {
 
 pub trait Log: LogWrite + LogRead + Scrub {}
 
-/// Appends `lines` whole to `stream` in `harness`, continuing its current
-/// generation, and returns the head they leave behind.
+/// Appends `lines` whole to `stream` in `harness`, redacted with
+/// [`RedactSecret`], continuing its current generation, and returns the head
+/// they leave behind.
 ///
 /// # Panics
 ///
@@ -119,8 +120,9 @@ pub fn push(
     push_after(log, stream, harness, head, lines)
 }
 
-/// Appends `lines` whole to `stream` in `harness` as its next generation, and
-/// returns the head they leave behind.
+/// Appends `lines` whole to `stream` in `harness`, redacted with
+/// [`RedactSecret`], as its next generation, and returns the head they leave
+/// behind.
 ///
 /// # Panics
 ///
@@ -153,7 +155,7 @@ fn push_after(
         .append(
             stream,
             Append::continuing(head, Harness::from(harness), lines),
-            &Unredacted,
+            &RedactSecret,
         )
         .expect("append")
     {

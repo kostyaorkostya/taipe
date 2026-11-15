@@ -428,11 +428,11 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, Head, Kept, Line, LogRead, LogWrite, Lsn, PLACEHOLDER,
+        Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER,
         ReadLimit, TopicId,
     };
 
-    use taipe_core::log::conformance::{RedactSecret, SECRET, push, records, stream};
+    use taipe_core::log::conformance::{SECRET, push, records, stream};
 
     use super::SqliteLog;
     use crate::SqliteReader;
@@ -619,16 +619,7 @@ mod tests {
             .into_iter()
             .map(|record| [&record[..record.len() - 1], SECRET.as_bytes(), b"\n"].concat())
             .collect();
-        let mut head = log.head(&stream).unwrap().unwrap_or(Head::empty(0));
-        for record in &secret_records {
-            let line = Line::Whole(Bytes::copy_from_slice(record));
-            let append = Append::continuing(head, Harness::from("claude-code"), vec![line]);
-            let Appended::Committed(next) = log.append(&stream, append, &RedactSecret).unwrap()
-            else {
-                panic!("not committed");
-            };
-            head = next;
-        }
+        push(&mut log, &stream, "claude-code", &secret_records);
         log.train(0, 1 << 20).unwrap().expect("trained");
 
         let dictionary: Vec<u8> = log
