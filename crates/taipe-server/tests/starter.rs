@@ -766,6 +766,37 @@ fn the_processes_run_off_huge_pages_with_small_arenas() {
 }
 
 #[test]
+fn without_the_memory_controller_a_processs_private_memory_is_capped() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(
+        dir.path(),
+        "[starter]\ncgroups = \"off\"\n[resources.indexer]\nmemory = 104857600\n",
+    );
+    let limits = server.reported("limits", Process::VARIANTS.len());
+    assert!(
+        limits.iter().all(|line| line["fields"]["private"] == true),
+        "{limits:#?}"
+    );
+    let indexer = Process::Indexer.name();
+    let listed = std::fs::read_to_string(format!("/proc/{}/limits", server.pid_of(indexer)));
+    let listed = listed.unwrap();
+    let data = listed
+        .lines()
+        .find(|line| line.starts_with("Max data size"))
+        .unwrap();
+    assert_eq!(
+        data.split_whitespace().collect::<Vec<_>>(),
+        ["Max", "data", "size", "104857600", "104857600", "bytes"]
+    );
+    let environment = server.environment(indexer);
+    assert!(
+        environment.contains(&"MIMALLOC_ARENA_EAGER_COMMIT=0".to_owned()),
+        "{environment:?}"
+    );
+    server.reported("serving", 2);
+}
+
+#[test]
 fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(

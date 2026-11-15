@@ -371,8 +371,18 @@ mod tests {
     #[test]
     fn only_the_controllers_given_are_enabled() {
         let root = delegated("cpuset cpu io pids\n");
-        Cgroups::take_over(root.path()).unwrap();
+        assert!(
+            !Cgroups::take_over(root.path())
+                .unwrap()
+                .has(Controller::Memory)
+        );
         assert_eq!(read(&root.path().join("cgroup.subtree_control")), "+cpu");
+        let root = delegated("memory\n");
+        assert!(
+            Cgroups::take_over(root.path())
+                .unwrap()
+                .has(Controller::Memory)
+        );
         let root = delegated("pids\n");
         Cgroups::take_over(root.path()).unwrap();
         assert!(!root.path().join("cgroup.subtree_control").exists());

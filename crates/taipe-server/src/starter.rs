@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
-use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
+use rustix::process::{
+    Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getrlimit, pidfd_open, pidfd_send_signal,
+    prlimit,
+};
 use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
 use strum::{IntoStaticStr, VariantArray};
@@ -30,7 +33,7 @@ use taipe_wire::noise::ServerKey;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::cgroup::{CgroupError, Cgroups};
+use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::resources::{Limits, ResourcesError};
@@ -58,7 +61,10 @@ const STARTER_ONLY_VARS: [&str; 5] = [
     "NOTIFY_SOCKET",
 ];
 
-const MIMALLOC_VARS: [(&str, &str); 1] = [("MIMALLOC_ARENA_RESERVE", "32MiB")];
+const MIMALLOC_VARS: [(&str, &str); 2] = [
+    ("MIMALLOC_ARENA_RESERVE", "32MiB"),
+    ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -184,6 +190,10 @@ struct Starter {
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
     cgroups: Option<Cgroups>,
+    limits: Limits,
+    /// The starter's own hard `RLIMIT_DATA`, which caps its processes' where
+    /// no memory controller holds their memory.
+    data_cap: Option<u64>,
     oom_score_adj: i32,
 }
 
@@ -207,7 +217,7 @@ impl Starter {
         }
         config.validate()?;
         Trees::of(&config.data).create()?;
-        let cgroups = Self::set_up_limits(&config)?;
+        let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
@@ -248,6 +258,8 @@ impl Starter {
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
             cgroups,
+            limits,
+            data_cap,
             oom_score_adj: Self::own_oom_score_adj(),
         })
     }
@@ -262,7 +274,9 @@ impl Starter {
         })
     }
 
-    fn set_up_limits(config: &ServerConfig) -> Result<Option<Cgroups>, StartError> {
+    fn set_up_limits(
+        config: &ServerConfig,
+    ) -> Result<(Option<Cgroups>, Limits, Option<u64>), StartError> {
         let cgroups = Cgroups::set_up(config.starter.cgroups)?;
         let host = Self::host_memory();
         let supervised = cgroups
@@ -279,6 +293,10 @@ impl Starter {
         if let Some(cgroups) = &cgroups {
             cgroups.limit(&config.resources, &limits)?;
         }
+        let private = !cgroups
+            .as_ref()
+            .is_some_and(|cgroups| cgroups.has(Controller::Memory));
+        let data_cap = private.then(|| getrlimit(Resource::Data).maximum.unwrap_or(u64::MAX));
         for &process in Process::VARIANTS {
             let set = limits.of(process);
             info!(
@@ -286,10 +304,11 @@ impl Starter {
                 memory = set.memory,
                 memory_low = set.memory_low.unwrap_or(0),
                 cpu_weight = set.cpu_weight.get(),
+                private,
                 "limits"
             );
         }
-        Ok(cgroups)
+        Ok((cgroups, limits, data_cap))
     }
 
     fn host_memory() -> u64 {
@@ -635,8 +654,9 @@ impl Starter {
             }
         }
         let mut child = spawned?;
-        let pidfd =
-            restored.and_then(|()| Ok(pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?));
+        let pidfd = restored
+            .and_then(|()| Ok(pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?))
+            .and_then(|pidfd| self.confine(role, &child).map(|()| pidfd));
         let pidfd = match pidfd {
             Ok(pidfd) => pidfd,
             Err(error) => {
@@ -645,13 +665,6 @@ impl Starter {
                 return Err(error);
             }
         };
-        let ranked = fs::write(
-            format!("/proc/{}/oom_score_adj", child.id()),
-            role.oom_score_adj(self.oom_score_adj).to_string(),
-        );
-        if let Err(error) = ranked {
-            warn!(role = role.name(), %error, "cannot rank the process for the out-of-memory killer");
-        }
         info!(role = role.name(), pid = child.id(), "spawned");
         Ok(Member {
             role,
@@ -662,6 +675,26 @@ impl Starter {
             killed: false,
             oom_kills_at_spawn,
         })
+    }
+
+    fn confine(&self, role: Process, child: &Child) -> io::Result<()> {
+        let pid = Pid::from_child(child);
+        if let Some(cap) = self.data_cap {
+            let limit = Some(self.limits.of(role).memory.min(cap));
+            let rlimit = Rlimit {
+                current: limit,
+                maximum: limit,
+            };
+            prlimit(Some(pid), Resource::Data, rlimit)?;
+        }
+        let ranked = fs::write(
+            format!("/proc/{pid}/oom_score_adj"),
+            role.oom_score_adj(self.oom_score_adj).to_string(),
+        );
+        if let Err(error) = ranked {
+            warn!(role = role.name(), %error, "cannot rank the process for the out-of-memory killer");
+        }
+        Ok(())
     }
 
     /// Stops the server: the fronts first, which drain and close their

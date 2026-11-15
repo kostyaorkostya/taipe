@@ -1814,8 +1814,6 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: the limits without the memory controller.
-
 The starter caps each process's memory, so that a runaway parse kills the
 indexer alone, and the server's memory and CPU as a whole, and ranks its
 processes for the out-of-memory killer. It runs on what the kernel and its
@@ -1906,12 +1904,16 @@ supervisor give it, and warns of what they do not.
   killer, whether it ran past its own limit or the server or host ran out.
 - Without the memory controller, as on the Raspberry Pi kernels, which
   boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added,
-  the starter caps each process's private writable memory (`RLIMIT_DATA`)
-  at the same limit. mimalloc commits its 1 GiB arenas at once otherwise,
-  so the processes run with `MIMALLOC_ARENA_EAGER_COMMIT=0`; mimalloc leaves
-  the memory it gives back writable, so the limit caps the most a process
-  ever held. An allocation past it fails: Rust aborts, and SQLite answers
-  `SQLITE_NOMEM`. Neither tells the starter why.
+  the starter caps each process's private writable memory (`RLIMIT_DATA`,
+  set with `prlimit` before the start signal) at the same limit, or the
+  starter's own hard limit if lower, which it cannot raise unprivileged,
+  and reports so with the limits. mimalloc commits its arenas at once
+  otherwise, so the processes run with `MIMALLOC_ARENA_EAGER_COMMIT=0`,
+  which costs nothing once huge pages are off; mimalloc leaves the memory
+  it gives back writable, so the limit caps the most a process ever held.
+  Idle, a process holds 5 to 13 MiB of it, thread stacks and the binary's
+  writable data included. An allocation past it fails: Rust aborts, and
+  SQLite answers `SQLITE_NOMEM`. Neither tells the starter why.
 
 ### Restarts and shutdown
 
