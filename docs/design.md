@@ -1842,7 +1842,9 @@ supervisor give it, and warns of what they do not.
   It does not set `DelegateSubgroup=`: systemd before 258 enters the
   subgroup before it makes the namespace, which is then rooted at the
   subgroup (systemd commit f8f67eab70). `docs/taipe-server.service` is an
-  example unit.
+  example unit, and `scripts/cgroup-check.sh`, run as root, starts the
+  server as it does and checks its cgroups, limits and out-of-memory report
+  on the host's kernel, which the tests, without a delegated cgroup, cannot.
 - A process joins its cgroup as it starts, before it runs the binary: a
   `pre_exec` hook writes `0` into the cgroup's `cgroup.procs`, through a
   descriptor the starter opened, close-on-exec, since the kernel checks

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Checks the server's cgroups, limits and OOM report under systemd on this host's kernel.
+set -euo pipefail
+
+usage() {
+	echo "usage: ${0##*/} TAIPE-SERVER" >&2
+	exit 2
+}
+
+[[ $# -eq 1 && -x $1 ]] || usage
+[[ $EUID -eq 0 ]] || {
+	echo "${0##*/}: run as root" >&2
+	exit 2
+}
+
+roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer admin)
+unit=taipe-cgroup-check-$$
+dir=$(mktemp -d /var/tmp/taipe-cgroup-check.XXXXXX)
+failed=0
+
+cleanup() {
+	systemctl stop "$unit" 2>/dev/null || true
+	rm -rf "$dir"
+}
+trap cleanup EXIT
+
+check() {
+	local what=$1
+	shift
+	if "$@"; then
+		echo "ok    $what"
+	else
+		echo "FAIL  $what"
+		failed=1
+	fi
+}
+
+chmod 755 "$dir"
+install -m 755 "$1" "$dir/taipe-server"
+head -c32 /dev/urandom >"$dir/server.key"
+chmod 600 "$dir/server.key"
+cat >"$dir/server.toml" <<EOF
+data = "/var/lib/$unit"
+key = "server.key"
+[log]
+format = "json"
+[listen]
+ingest = "127.0.0.1:0"
+query = "127.0.0.1:0"
+admin = "/var/lib/$unit/admin.sock"
+[ingest.worker]
+rules = []
+EOF
+chmod 644 "$dir/server.toml"
+
+starter_adj=-500
+systemd-run --quiet --unit="$unit" \
+	--property=DynamicUser=yes \
+	--property=StateDirectory="$unit" \
+	--property=LoadCredential="server.key:$dir/server.key" \
+	--property="Delegate=cpu memory" \
+	--property=ProtectControlGroupsEx=private \
+	--property=KillMode=mixed \
+	--property=OOMScoreAdjust="$starter_adj" \
+	"$dir/taipe-server" run --config "$dir/server.toml"
+
+cgroup=$(systemctl show --property=ControlGroup --value "$unit")
+main=$(systemctl show --property=MainPID --value "$unit")
+if [[ -z $cgroup || $main == 0 ]]; then
+	echo "FAIL  the unit runs"
+	journalctl --unit="$unit" --output=cat --no-pager || true
+	exit 1
+fi
+root=/sys/fs/cgroup$cgroup
+
+leaf_pid() {
+	head -n1 "$root/server/$1/cgroup.procs" 2>/dev/null || true
+}
+
+logged() {
+	grep -q -- "$1" <<<"$(journalctl --unit="$unit" --output=cat --no-pager)"
+}
+
+not_logged() {
+	! logged "$1"
+}
+
+for _ in $(seq 100); do
+	started=1
+	for role in "${roles[@]}"; do
+		[[ -n $(leaf_pid "$role") ]] || started=0
+	done
+	((started)) && break
+	sleep 0.2
+done
+
+check "the starter took over its cgroup" not_logged 'running the processes without cgroups'
+check "the starter runs in supervisor" \
+	grep -qx "$main" "$root/supervisor/cgroup.procs"
+
+for role in "${roles[@]}"; do
+	pid=$(leaf_pid "$role")
+	check "$role runs alone in its cgroup" \
+		test -n "$pid" -a "$(wc -l <"$root/server/$role/cgroup.procs")" -eq 1
+	[[ -n $pid ]] || continue
+	read -r -a args < <(tr '\0' ' ' <"/proc/$pid/cmdline") || true
+	check "the process in $role's cgroup is $role" test "${args[2]-}" = "$role"
+done
+
+controllers=$(cat "$root/cgroup.controllers" 2>/dev/null || true)
+check "cpu is enabled for the processes" grep -qw cpu "$root/server/cgroup.subtree_control"
+check "the indexer's cpu.weight is 50" grep -qx 50 "$root/server/indexer/cpu.weight"
+
+rank() {
+	cat "/proc/$1/oom_score_adj" 2>/dev/null || echo 0
+}
+check "the starter keeps the unit's oom_score_adj" test "$(rank "$main")" -eq "$starter_adj"
+check "the indexer ranks before the ingest worker for the OOM killer" \
+	test "$(rank "$(leaf_pid indexer)")" -gt "$(rank "$(leaf_pid ingest-worker)")"
+check "the ingest worker ranks before the starter" \
+	test "$(rank "$(leaf_pid ingest-worker)")" -gt "$starter_adj"
+
+if ! grep -qw memory <<<"$controllers"; then
+	echo "skip  memory: the unit's cgroup has no memory controller"
+	check "the processes' private memory is capped instead" logged '"private":true'
+	exit "$failed"
+fi
+
+check "memory is enabled for the processes" grep -qw memory "$root/server/cgroup.subtree_control"
+check "the indexer has a memory.max" grep -qx '[0-9]*' "$root/server/indexer/memory.max"
+check "the ingest worker has a memory.low" \
+	test "$(cat "$root/server/ingest-worker/memory.low" 2>/dev/null || echo 0)" -gt 0
+
+limit=$(cat "$root/server/indexer/memory.max" 2>/dev/null || echo max)
+echo 1M >"$root/server/indexer/memory.max" || true
+for _ in $(seq 50); do
+	logged 'killed by the out-of-memory killer' && break
+	sleep 0.2
+done
+echo "$limit" >"$root/server/indexer/memory.max" || true
+check "an indexer past its memory.max is reported killed by the OOM killer" \
+	logged '"role":"indexer".*killed by the out-of-memory killer\|killed by the out-of-memory killer.*"role":"indexer"'
+check "the others kept running" test -n "$(leaf_pid ingest-worker)"
+
+exit "$failed"
