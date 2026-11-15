@@ -3,6 +3,7 @@
 
 pub mod front;
 mod schedule;
+mod train;
 mod worker;
 
 use serde::{Deserialize, Serialize};

@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::runtime::JoinHandle;
 use futures_channel::{mpsc, oneshot};
-use futures_util::StreamExt;
 use futures_util::future::{Either, join3, select};
+use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId};
+use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId, Trainable};
 use taipe_core::registry::Access;
 use taipe_ipc::{Client, Method};
 use taipe_wire::ingest::{
@@ -26,7 +26,8 @@ use taipe_wire::noise::{ServerKey, Transport};
 use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
-use super::{Append, AppendError, Head, Ingest, LogError};
+use super::train::Training;
+use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train, TrainError};
 use crate::acl::{AclError, Authorize};
 use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
@@ -149,12 +150,14 @@ pub struct Front {
 struct Work {
     worker: Client<Ingest>,
     scheduler: RefCell<Scheduler<Job>>,
+    training: RefCell<Training>,
     changed: Event,
 }
 
 enum Job {
     Head(Head, oneshot::Sender<Answered<Head>>),
     Append(Append, oneshot::Sender<Answered<Append>>),
+    Train(Train),
 }
 
 type Answered<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
@@ -176,6 +179,7 @@ impl Front {
         let work = Rc::new(Work {
             worker,
             scheduler: RefCell::new(Scheduler::new(Work::WINDOW)),
+            training: RefCell::default(),
             changed: Event::new(),
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
@@ -343,6 +347,8 @@ impl Work {
     /// rather than in the channel.
     const WINDOW: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
+    const OWN_WORK: u64 = 0;
+
     /// Keys a stream for the scheduler; two streams sharing a key only share
     /// one order, which keeps each in its own.
     fn key(path: &Path) -> u64 {
@@ -361,9 +367,43 @@ impl Work {
         let (answer, answered) = oneshot::channel();
         self.scheduler
             .borrow_mut()
-            .push(topic, identity, key, cost, job(request, answer));
+            .push(topic, Some(identity), key, cost, job(request, answer));
         self.changed.notify_all();
         async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
+    }
+
+    fn train(&self, train: Option<Train>) {
+        let Some(train) = train else {
+            return;
+        };
+        let cost = train.cost();
+        self.scheduler.borrow_mut().push(
+            train.topic,
+            None,
+            Self::OWN_WORK,
+            cost,
+            Job::Train(train),
+        );
+        self.changed.notify_all();
+    }
+
+    fn observe(&self, topic: TopicId, trainable: Trainable) {
+        let next = self.training.borrow_mut().observe(topic, trainable);
+        self.train(next);
+    }
+
+    fn trained(&self, topic: TopicId, answer: &Answered<Train>) {
+        let next = match answer {
+            Ok(Ok(_) | Err(TrainError::Log(LogError::UnknownTopic))) => {
+                self.training.borrow_mut().trained(topic)
+            }
+            Ok(Err(_)) => self.training.borrow_mut().failed(topic),
+            Err(error) => {
+                warn!(?topic, %error, "the ingest worker did not answer a training");
+                self.training.borrow_mut().trained(topic)
+            }
+        };
+        self.train(next);
     }
 
     async fn dispatch(self: Rc<Self>) {
@@ -375,7 +415,7 @@ impl Work {
                     self.scheduler.borrow_mut().skipped(ticket);
                 }
                 Some((ticket, job)) => {
-                    let sent = job.send(&self.worker);
+                    let sent = job.send(&self);
                     let work = Rc::clone(&self);
                     compio::runtime::spawn(async move {
                         sent.await;
@@ -395,13 +435,36 @@ impl Job {
         match self {
             Self::Head(_, answer) => answer.is_canceled(),
             Self::Append(_, answer) => answer.is_canceled(),
+            Self::Train(_) => false,
         }
     }
 
-    fn send(self, worker: &Client<Ingest>) -> Pin<Box<dyn Future<Output = ()>>> {
+    /// Reports to `work` even for an append whose connection no longer waits.
+    fn send(self, work: &Rc<Work>) -> Pin<Box<dyn Future<Output = ()>>> {
+        let (worker, work) = (&work.worker, Rc::clone(work));
         match self {
             Self::Head(request, answer) => Self::forward(worker.call(request), answer),
-            Self::Append(request, answer) => Self::forward(worker.call(request), answer),
+            Self::Append(request, answer) => {
+                let topic = request.topic;
+                let call = worker.call(request).inspect(move |answered| {
+                    if let Ok(Ok(Stored {
+                        trainable: Some(trainable),
+                        ..
+                    })) = answered
+                    {
+                        work.observe(topic, *trainable);
+                    }
+                });
+                Self::forward(call, answer)
+            }
+            Self::Train(request) => {
+                let topic = request.topic;
+                Box::pin(
+                    worker
+                        .call(request)
+                        .map(move |answered| work.trained(topic, &answered)),
+                )
+            }
         }
     }
 

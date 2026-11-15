@@ -14,9 +14,10 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
+use taipe_core::log::conformance::records;
 use taipe_core::log::{
-    self, Appended, Entry, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, MemoryLogs,
-    ReadLimit, StorageError, StreamId, TopicId,
+    self, Appended, Entry, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, MemoryLog,
+    MemoryLogs, ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
@@ -383,6 +384,133 @@ impl log::Logs for Gated {
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         self.logs.topics()
     }
+}
+
+struct ReportingLog {
+    log: MemoryLog,
+    trained: std::sync::mpsc::Sender<u64>,
+}
+
+impl LogWrite for ReportingLog {
+    fn head(&self, stream: &StreamId) -> Result<Option<log::Head>, StorageError> {
+        self.log.head(stream)
+    }
+
+    fn append(
+        &mut self,
+        stream: &StreamId,
+        append: log::Append,
+        redact: &dyn log::Redact,
+    ) -> Result<Appended, log::AppendError> {
+        self.log.append(stream, append, redact)
+    }
+
+    fn trainable(&self) -> Result<log::Trainable, StorageError> {
+        self.log.trainable()
+    }
+
+    fn train(
+        &mut self,
+        trained: u64,
+        sample: u64,
+    ) -> Result<Option<log::Trained>, log::TrainError> {
+        let outcome = self.log.train(trained, sample);
+        if let Ok(Some(dictionary)) = &outcome {
+            let _ = self.trained.send(dictionary.trained);
+        }
+        outcome
+    }
+}
+
+struct Reporting(ReportingLog);
+
+impl log::Logs for Reporting {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Ok((topic == TOPIC).then_some(&mut self.0 as &mut dyn LogWrite))
+    }
+
+    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("one topic only"))
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(vec![TOPIC])
+    }
+}
+
+#[compio::test]
+async fn a_topic_that_grows_enough_is_trained() {
+    let registry = registry();
+    let acl = acl_server(&registry).await;
+    let (reports, trained) = std::sync::mpsc::channel();
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let served = thread::spawn(move || {
+        let mut logs = Reporting(ReportingLog {
+            log: MemoryLog::new(TOPIC),
+            trained: reports,
+        });
+        let mut registry = MemoryRegistry::new().reader();
+        let config = ingest::Config {
+            rules: Vec::new(),
+            sync: Duration::from_secs(1),
+        };
+        Worker::new(&mut logs, &mut registry, config)
+            .unwrap()
+            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .unwrap();
+    });
+    let (client, driver) =
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+            .await
+            .unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let front = Rc::new(Front::new(CONFIG, key, acl, client).unwrap());
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.hello().await;
+
+    let path = Path::new("/logs/a.jsonl");
+    let mut head = log::Head::empty(0);
+    let mut sent = 0;
+    for batch in records(0, 800).chunks(8) {
+        for record in batch {
+            let lines = vec![Line::Whole(Bytes::copy_from_slice(record))];
+            let append = log::Append::continuing(head, Harness::from("claude-code"), lines);
+            head = head.extended(&append.lines);
+            collector.client.append(path, &append).unwrap();
+            sent += record.len() as u64;
+        }
+        collector.flush().await;
+        for _ in batch {
+            assert!(matches!(
+                collector.event().await,
+                Some(Event::Append { answer: Ok(_), .. })
+            ));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let at = loop {
+        if let Ok(at) = trained.try_recv() {
+            break at;
+        }
+        assert!(Instant::now() < deadline, "no training after {sent} bytes");
+        compio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!((256 << 10..=sent).contains(&at), "trained at {at}");
+
+    collector.client.finish();
+    collector.flush().await;
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+    drop(front);
+    driver.await.unwrap().unwrap();
+    served.join().unwrap();
 }
 
 async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running) {
