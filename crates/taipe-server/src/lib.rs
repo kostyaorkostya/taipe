@@ -3,6 +3,7 @@
 
 mod admin;
 mod admin_cli;
+mod cgroup;
 pub mod child;
 mod config;
 mod control;
@@ -35,7 +36,7 @@ use tracing::{info_span, warn};
 pub use admin::admin;
 pub use admin_cli::AdminArgs;
 pub use config::{
-    ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
+    CgroupMode, ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,
 };
 pub use role::{Process, Role};

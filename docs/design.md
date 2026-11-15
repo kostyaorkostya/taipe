@@ -1814,7 +1814,8 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: everything below.
+Not built yet: the limits, the kill order and the report of a kill for
+memory; the starter runs each process in its cgroup and sets nothing more.
 
 The starter caps each process's memory, so that a runaway parse kills the
 indexer alone, and the server's memory and CPU as a whole, and ranks its
@@ -1827,6 +1828,13 @@ supervisor give it, and warns of what they do not.
   holds the whole server's limits, and below that a cgroup per process,
   named as the process is. It enables the cpu and memory controllers it is
   given, and kills what a crashed starter left in those cgroups.
+- The starter takes over only a cgroup marked delegated and holding no
+  other process, in it or in `supervisor`, where a live starter would be:
+  `user.delegate` set to `1`, which systemd's system manager sets on the
+  cgroup of a unit with `Delegate=` (systemd 251), and which a user
+  manager's unit, another supervisor or an operator sets with `setfattr -n
+  user.delegate -v 1`. Changing a cgroup that is not its own breaks its
+  owner's contract, and systemd may undo the controllers it enables there.
 - `starter.cgroups` is `auto` by default: the starter uses the cgroup and
   the controllers it is given and warns of the rest, such as under a login
   session, whose cgroup is not delegated. `require` stops it instead, and

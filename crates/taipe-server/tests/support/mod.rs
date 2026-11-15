@@ -153,6 +153,15 @@ impl Server {
         }
     }
 
+    /// Waits for a report of `message` and returns its `error` field.
+    pub fn error_of(&self, message: &str) -> String {
+        let reported = self.reported(message, 1);
+        reported[0]["fields"]["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no error in {}", reported[0]))
+            .to_owned()
+    }
+
     /// Returns the pid of the latest process spawned as `role`.
     pub fn pid_of(&self, role: &str) -> i32 {
         let deadline = Instant::now() + WITHIN;

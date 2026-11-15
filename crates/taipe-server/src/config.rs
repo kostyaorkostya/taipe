@@ -57,6 +57,22 @@ pub struct StarterSection {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub heartbeat_timeout: Duration,
+    #[serde(default)]
+    pub cgroups: CgroupMode,
+}
+
+/// Whether the starter runs its processes in cgroups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CgroupMode {
+    /// Uses the starter's cgroup if delegated and the controllers it has,
+    /// and warns of what it lacks.
+    #[default]
+    Auto,
+    /// Refuses to start without a delegated cgroup with the cpu and memory
+    /// controllers.
+    Require,
+    Off,
 }
 
 impl StarterSection {
@@ -74,6 +90,7 @@ impl Default for StarterSection {
         Self {
             parse_timeout: Self::default_parse_timeout(),
             heartbeat_timeout: Self::default_heartbeat_timeout(),
+            cgroups: CgroupMode::default(),
         }
     }
 }

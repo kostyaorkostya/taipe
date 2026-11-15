@@ -23,11 +23,12 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_log::report_failure;
 use taipe_sqlite::Trees;
-use taipe_sys::{InheritError, Inherited, SharedTable, SignalFd};
+use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
+use crate::cgroup::{CgroupError, Cgroups};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::watchdog::Supervisor;
@@ -78,6 +79,8 @@ pub enum StartError {
     },
     #[error(transparent)]
     Inherit(#[from] InheritError),
+    #[error(transparent)]
+    Cgroup(#[from] CgroupError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -172,6 +175,7 @@ struct Starter {
     indexer_stopped: bool,
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
+    cgroups: Option<Cgroups>,
 }
 
 impl Starter {
@@ -190,6 +194,7 @@ impl Starter {
         config.log.init(Role::Starter.name())?;
         config.validate()?;
         Trees::of(&config.data).create()?;
+        let cgroups = Cgroups::set_up(config.starter.cgroups)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
@@ -229,6 +234,7 @@ impl Starter {
             stop_deadline: None,
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
+            cgroups,
         })
     }
 
@@ -537,6 +543,9 @@ impl Starter {
             .stdin(Stdio::null());
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
+        }
+        if let Some(cgroups) = &self.cgroups {
+            command.join_cgroup(&cgroups.leaf(role))?;
         }
         let spawned = all
             .iter()

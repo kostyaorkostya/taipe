@@ -651,6 +651,46 @@ fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
     );
 }
 
+const WITHOUT_CGROUPS: &str = "running the processes without cgroups";
+
+/// Whether `error` refuses the test's cgroup, which is either not delegated
+/// or shared with the test runner.
+fn not_the_servers(error: &str) -> bool {
+    error.contains("is not marked delegated") || error.contains("holds processes besides")
+}
+
+#[test]
+fn a_cgroup_not_the_servers_runs_the_processes_without_cgroups() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "");
+    let error = server.error_of(WITHOUT_CGROUPS);
+    assert!(not_the_servers(&error), "{error}");
+    server.reported("serving", 2);
+}
+
+#[test]
+fn a_server_that_requires_cgroups_stops_without_them() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"require\"\n");
+    let error = server.error_of("the server did not start");
+    assert!(not_the_servers(&error), "{error}");
+    assert!(!server.wait().success());
+}
+
+#[test]
+fn a_server_without_cgroups_does_not_look_for_them() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    server.reported("starting", 1);
+    let lines = server.lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .all(|line| line["fields"]["message"] != WITHOUT_CGROUPS),
+        "{lines:#?}"
+    );
+}
+
 /// Connects as [`taipe::TcpDial`] does, but waits a second at most for each
 /// handshake: a hello from an identity the query ACL server has not loaded
 /// yet goes unanswered, and the next one is answered once it has.

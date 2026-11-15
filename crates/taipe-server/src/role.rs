@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use strum::{EnumString, IntoStaticStr};
+use strum::{EnumString, IntoStaticStr, VariantArray};
 use taipe_log::Sink;
 use taipe_sqlite::Trees;
 use taipe_sys::{Sandbox, Syscalls, Tree};
@@ -31,7 +31,7 @@ impl From<Process> for Role {
 
 /// A process the starter runs, named as it is on the command line and in
 /// its reports.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, EnumString, IntoStaticStr)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, EnumString, IntoStaticStr, VariantArray)]
 #[strum(serialize_all = "kebab-case")]
 pub enum Process {
     IngestFront,
