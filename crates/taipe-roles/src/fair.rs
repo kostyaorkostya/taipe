@@ -13,13 +13,12 @@ pub fn nanos(duration: Duration) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ticket(u64);
 
-/// Requests by topic, then by identity, then by `Q`, a key of the user's
-/// within an identity, such as its stream: requests of one key run in the
-/// order queued, and those of different keys of one identity may pass each
-/// other.
-pub struct Tiers<T, S = (), Q = ()> {
-    topics: Fair<TopicId, Fair<IdentityId, Queues<T, S, Q>>>,
-    places: HashMap<Ticket, Place<Q>>,
+/// Requests by topic, then by `I`, such as an identity, then by `Q`, such as
+/// a stream: requests of one `Q` run in the order queued, and those of
+/// different `Q`s under one `I` may pass each other.
+pub struct Tiers<T, S = (), Q = (), I = IdentityId> {
+    topics: Fair<TopicId, Fair<I, Queues<T, S, Q>>>,
+    places: HashMap<Ticket, Place<Q, I>>,
     running: usize,
     next_ticket: u64,
 }
@@ -30,9 +29,9 @@ struct Queues<T, S, Q> {
 }
 
 #[derive(Clone, Copy)]
-struct Place<Q> {
+struct Place<Q, I> {
     topic: TopicId,
-    identity: IdentityId,
+    identity: I,
     key: Q,
     charged: Option<u64>,
 }
@@ -43,7 +42,7 @@ impl<T, S: Default> Tiers<T, S> {
     }
 }
 
-impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
+impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<T, S, Q, I> {
     #[must_use]
     pub fn new(lag: u64) -> Self {
         Self {
@@ -55,7 +54,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
     }
 
     #[must_use]
-    pub fn queued(&self, topic: TopicId, identity: IdentityId) -> (usize, usize) {
+    pub fn queued(&self, topic: TopicId, identity: I) -> (usize, usize) {
         let flow = self.topics.flows.get(&topic);
         let identity = flow
             .and_then(|flow| flow.child.flows.get(&identity))
@@ -68,7 +67,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
         self.running
     }
 
-    pub fn push_keyed(&mut self, topic: TopicId, identity: IdentityId, key: Q, item: T) -> Ticket {
+    pub fn push_keyed(&mut self, topic: TopicId, identity: I, key: Q, item: T) -> Ticket {
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
         let lag = self.topics.lag;
@@ -187,7 +186,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord> Tiers<T, S, Q> {
     }
 
     #[cfg(test)]
-    pub fn state(&self, topic: TopicId, identity: IdentityId) -> Option<&S> {
+    pub fn state(&self, topic: TopicId, identity: I) -> Option<&S> {
         let identities = &self.topics.flows.get(&topic)?.child;
         Some(&identities.flows.get(&identity)?.child.state)
     }
