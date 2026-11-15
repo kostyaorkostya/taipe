@@ -359,51 +359,7 @@ impl LogDb {
             }
         }
     }
-}
 
-impl LogRead for LogDb {
-    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
-        Ok(self.entries(from, limit)?)
-    }
-
-    fn read_stream(
-        &self,
-        stream: &StreamId,
-        generation: u32,
-        seqs: Range<u64>,
-    ) -> Result<Vec<EntryMeta>, StorageError> {
-        Ok(self.stream_entries(stream, generation, seqs)?)
-    }
-
-    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
-        Ok(self.chain_at(lsn)?)
-    }
-}
-
-impl Scrub for LogDb {
-    fn scrub(&self) -> Result<Report, StorageError> {
-        Ok(self.check()?)
-    }
-}
-
-fn entry_meta(row: &Row<'_>) -> rusqlite::Result<EntryMeta> {
-    let redacted_len: Option<u64> = row.get("redacted_len")?;
-    Ok(EntryMeta {
-        lsn: Lsn(row.get("lsn")?),
-        harness: Harness(row.get("name")?),
-        generation: row.get("generation")?,
-        seq: row.get("seq")?,
-        offset: row.get("offset")?,
-        len: row.get("len")?,
-        digest: row.digest("digest")?,
-        stub: row.get::<_, Option<u64>>("suffix_len")?.is_some(),
-        redacted: redacted_len.is_some(),
-        stored_digest: row.digest("stored_digest")?,
-        topic_chain: row.digest("topic_chain")?,
-    })
-}
-
-impl LogDb {
     fn entry(&self, row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
         let bytes_column = row.as_ref().column_index("bytes")?;
         let len = row.get("len")?;
@@ -449,4 +405,46 @@ impl LogDb {
             topic_chain: row.digest("topic_chain")?,
         })
     }
+}
+
+impl LogRead for LogDb {
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+        Ok(self.entries(from, limit)?)
+    }
+
+    fn read_stream(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        seqs: Range<u64>,
+    ) -> Result<Vec<EntryMeta>, StorageError> {
+        Ok(self.stream_entries(stream, generation, seqs)?)
+    }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        Ok(self.chain_at(lsn)?)
+    }
+}
+
+impl Scrub for LogDb {
+    fn scrub(&self) -> Result<Report, StorageError> {
+        Ok(self.check()?)
+    }
+}
+
+fn entry_meta(row: &Row<'_>) -> rusqlite::Result<EntryMeta> {
+    let redacted_len: Option<u64> = row.get("redacted_len")?;
+    Ok(EntryMeta {
+        lsn: Lsn(row.get("lsn")?),
+        harness: Harness(row.get("name")?),
+        generation: row.get("generation")?,
+        seq: row.get("seq")?,
+        offset: row.get("offset")?,
+        len: row.get("len")?,
+        digest: row.digest("digest")?,
+        stub: row.get::<_, Option<u64>>("suffix_len")?.is_some(),
+        redacted: redacted_len.is_some(),
+        stored_digest: row.digest("stored_digest")?,
+        topic_chain: row.digest("topic_chain")?,
+    })
 }
