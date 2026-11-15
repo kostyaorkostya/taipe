@@ -2,6 +2,7 @@
 //! sandbox, against a server made of the wire's own server ends on the
 //! loopback.
 
+use std::env;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -16,6 +17,7 @@ use taipe_wire::noise::ServerKey;
 use taipe_wire::query::Request;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe");
+const PROFILE_VAR: &str = "LLVM_PROFILE_FILE";
 const SERVER: [u8; 32] = [42; 32];
 
 /// Answers every search on one connection with a hit holding `text`.
@@ -86,12 +88,12 @@ fn configure(dir: &Path, server: &str, server_key: [u8; 32]) {
 }
 
 fn taipe(xdg: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .env_clear()
-        .env("XDG_CONFIG_HOME", xdg)
-        .args(args)
-        .output()
-        .unwrap()
+    let mut command = Command::new(BIN);
+    command.env_clear().env("XDG_CONFIG_HOME", xdg);
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    command.args(args).output().unwrap()
 }
 
 #[test]

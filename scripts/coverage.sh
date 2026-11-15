@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Runs the workspace tests under cargo-llvm-cov, forwarding arguments to it.
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo"
+
+# Sandboxed processes cannot write a profile at exit: seccomp kills them on
+# the runtime's prctl and openat. Continuous mode (%c) maps the profile at
+# startup, before the sandbox, and ELF needs counter relocation for it.
+export LLVM_PROFILE_FILE_NAME='taipe-%p-%m%c.profraw'
+export RUSTFLAGS="${RUSTFLAGS-} -C llvm-args=-runtime-counter-relocation"
+
+cargo llvm-cov --workspace --locked "$@"
