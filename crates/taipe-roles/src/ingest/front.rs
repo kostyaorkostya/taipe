@@ -347,8 +347,6 @@ impl Work {
     /// rather than in the channel.
     const WINDOW: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
-    const OWN_WORK: u64 = 0;
-
     /// Keys a stream for the scheduler; two streams sharing a key only share
     /// one order, which keeps each in its own.
     fn key(path: &Path) -> u64 {
@@ -367,29 +365,24 @@ impl Work {
         let (answer, answered) = oneshot::channel();
         self.scheduler
             .borrow_mut()
-            .push(topic, Some(identity), key, cost, job(request, answer));
+            .push(topic, identity, key, cost, job(request, answer));
         self.changed.notify_all();
         async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
     }
 
-    fn train(&self, train: Option<Train>) {
-        let Some(train) = train else {
-            return;
-        };
-        let cost = train.cost();
-        self.scheduler.borrow_mut().push(
-            train.topic,
-            None,
-            Self::OWN_WORK,
-            cost,
-            Job::Train(train),
-        );
+    fn train(&self, train: Train) {
+        let (topic, cost) = (train.topic, train.cost());
+        self.scheduler
+            .borrow_mut()
+            .push_own(topic, cost, Job::Train(train));
         self.changed.notify_all();
     }
 
     fn observe(&self, topic: TopicId, trainable: Trainable) {
         let next = self.training.borrow_mut().observe(topic, trainable);
-        self.train(next);
+        if let Some(train) = next {
+            self.train(train);
+        }
     }
 
     fn trained(&self, topic: TopicId, answer: &Answered<Train>) {
@@ -403,7 +396,9 @@ impl Work {
                 self.training.borrow_mut().trained(topic)
             }
         };
-        self.train(next);
+        if let Some(train) = next {
+            self.train(train);
+        }
     }
 
     async fn dispatch(self: Rc<Self>) {

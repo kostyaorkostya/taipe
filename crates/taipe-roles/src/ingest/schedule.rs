@@ -26,6 +26,7 @@ struct Job<T> {
 impl<T> Scheduler<T> {
     const LAG: u64 = 4 << 20;
     const BASE: u64 = 8 << 10;
+    const OWN_WORK: u64 = 0;
 
     #[must_use]
     pub fn new(window: NonZeroUsize) -> Self {
@@ -36,6 +37,21 @@ impl<T> Scheduler<T> {
     }
 
     pub fn push(
+        &mut self,
+        topic: TopicId,
+        identity: IdentityId,
+        stream: u64,
+        cost: u64,
+        item: T,
+    ) -> Ticket {
+        self.queue(topic, Some(identity), stream, cost, item)
+    }
+
+    pub fn push_own(&mut self, topic: TopicId, cost: u64, item: T) -> Ticket {
+        self.queue(topic, None, Self::OWN_WORK, cost, item)
+    }
+
+    fn queue(
         &mut self,
         topic: TopicId,
         identity: Option<IdentityId>,
@@ -94,7 +110,7 @@ mod tests {
     fn a_window_of_requests_is_in_flight_at_most() {
         let mut scheduler = Scheduler::new(window(2));
         for i in 0..3 {
-            scheduler.push(A, Some(X), OLD, MIB, i);
+            scheduler.push(A, X, OLD, MIB, i);
         }
         let (first, _) = scheduler.next().unwrap();
         assert!(scheduler.next().is_some());
@@ -107,9 +123,9 @@ mod tests {
     fn a_live_line_runs_ahead_of_a_backfill_queued_before_it() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..32 {
-            scheduler.push(A, Some(X), OLD, MIB, (A, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
         }
-        scheduler.push(B, Some(Y), NEW, 300, (B, 0));
+        scheduler.push(B, Y, NEW, 300, (B, 0));
         let sent = drain(&mut scheduler);
         let live = sent.iter().position(|&(topic, _)| topic == B).unwrap();
         assert!(live <= 1, "the live line waited behind {live} appends");
@@ -119,9 +135,9 @@ mod tests {
     fn a_live_stream_passes_its_own_collectors_backfill_in_order() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..16 {
-            scheduler.push(A, Some(X), OLD, MIB, (OLD, i));
+            scheduler.push(A, X, OLD, MIB, (OLD, i));
         }
-        scheduler.push(A, Some(X), NEW, 300, (NEW, 0));
+        scheduler.push(A, X, NEW, 300, (NEW, 0));
         let sent = drain(&mut scheduler);
         let live = sent.iter().position(|&(stream, _)| stream == NEW).unwrap();
         assert!(live <= 1, "the live stream waited behind {live} appends");
@@ -137,8 +153,8 @@ mod tests {
     fn topics_sending_alike_take_turns() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..3 {
-            scheduler.push(A, Some(X), OLD, MIB, (A, i));
-            scheduler.push(B, Some(Y), OLD, MIB, (B, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
+            scheduler.push(B, Y, OLD, MIB, (B, i));
         }
         let topics: Vec<_> = drain(&mut scheduler)
             .into_iter()
@@ -151,10 +167,10 @@ mod tests {
     fn small_requests_get_bytes_not_turns_alike() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..4 {
-            scheduler.push(A, Some(X), OLD, MIB, (A, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
         }
         for i in 0..64 {
-            scheduler.push(B, Some(Y), OLD, 64 << 10, (B, i));
+            scheduler.push(B, Y, OLD, 64 << 10, (B, i));
         }
         let sent = drain(&mut scheduler);
         let first_mib = &sent[..sent.iter().position(|&(t, i)| t == A && i == 1).unwrap()];
@@ -169,8 +185,8 @@ mod tests {
     fn a_tiny_request_costs_at_least_the_base() {
         let mut scheduler = Scheduler::new(window(1));
         for i in 0..200 {
-            scheduler.push(A, Some(X), OLD, 100, (A, i));
-            scheduler.push(B, Some(Y), OLD, 8 << 10, (B, i));
+            scheduler.push(A, X, OLD, 100, (A, i));
+            scheduler.push(B, Y, OLD, 8 << 10, (B, i));
         }
         let sent = drain(&mut scheduler);
         let tenth = sent.iter().position(|&(t, i)| t == B && i == 10).unwrap();
@@ -181,10 +197,10 @@ mod tests {
     #[test]
     fn a_topics_own_work_is_charged_to_the_topic() {
         let mut scheduler = Scheduler::new(window(1));
-        scheduler.push(A, None, 0, 8 * MIB, (A, 0));
+        scheduler.push_own(A, 8 * MIB, (A, 0));
         for i in 1..=4 {
-            scheduler.push(A, Some(X), OLD, MIB, (A, i));
-            scheduler.push(B, Some(Y), OLD, MIB, (B, i));
+            scheduler.push(A, X, OLD, MIB, (A, i));
+            scheduler.push(B, Y, OLD, MIB, (B, i));
         }
         let sent = drain(&mut scheduler);
         assert_eq!(sent[0], (A, 0));
@@ -194,10 +210,10 @@ mod tests {
     #[test]
     fn a_topics_own_work_is_charged_to_none_of_its_identities() {
         let mut scheduler = Scheduler::new(window(1));
-        scheduler.push(A, None, 0, 8 * MIB, None);
+        scheduler.push_own(A, 8 * MIB, None);
         for _ in 0..4 {
-            scheduler.push(A, Some(X), OLD, MIB, Some(X));
-            scheduler.push(A, Some(Y), OLD, MIB, Some(Y));
+            scheduler.push(A, X, OLD, MIB, Some(X));
+            scheduler.push(A, Y, OLD, MIB, Some(Y));
         }
         let sent = drain(&mut scheduler);
         assert_eq!(sent[0], None);
@@ -208,9 +224,9 @@ mod tests {
     #[test]
     fn a_skipped_request_frees_its_place_and_is_charged_nothing() {
         let mut scheduler = Scheduler::new(window(1));
-        scheduler.push(A, Some(X), OLD, 8 * MIB, (A, 0));
-        scheduler.push(A, Some(X), OLD, MIB, (A, 1));
-        scheduler.push(B, Some(Y), OLD, MIB, (B, 0));
+        scheduler.push(A, X, OLD, 8 * MIB, (A, 0));
+        scheduler.push(A, X, OLD, MIB, (A, 1));
+        scheduler.push(B, Y, OLD, MIB, (B, 0));
         let (ticket, _) = scheduler.next().unwrap();
         scheduler.skipped(ticket);
         assert_eq!(drain(&mut scheduler)[0], (A, 1), "A was charged nothing");
