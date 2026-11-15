@@ -4,6 +4,7 @@ use std::io;
 use bytes::Bytes;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
+use zstd::zstd_safe::CParameter;
 
 const LEVEL: i32 = 3;
 
@@ -36,7 +37,10 @@ pub struct Encoder(Compressor<'static>);
 
 impl Encoder {
     pub fn new() -> io::Result<Self> {
-        Compressor::new(LEVEL).map(Self)
+        let mut compressor = Compressor::new(LEVEL)?;
+        compressor.set_parameter(CParameter::ContentSizeFlag(false))?;
+        compressor.set_parameter(CParameter::DictIdFlag(false))?;
+        Ok(Self(compressor))
     }
 
     /// Returns the stored form of `line`: compressed, unless that is no
@@ -89,6 +93,12 @@ mod tests {
                 Codec::Raw
             };
             assert_eq!(codec, expected);
+            if codec == Codec::Zstd {
+                assert!(matches!(
+                    zstd::zstd_safe::get_frame_content_size(&stored),
+                    Ok(None)
+                ));
+            }
             assert_eq!(
                 decoder.decode(codec, &stored, line.len() as u64).unwrap(),
                 line
