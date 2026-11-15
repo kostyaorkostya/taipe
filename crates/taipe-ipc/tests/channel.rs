@@ -365,7 +365,7 @@ async fn a_failed_read_ends_the_driver_while_a_write_is_blocked() {
     let (client, driver) = Client::<Echo>::connect(stream, BUILD, MAX).await.unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let calls: Vec<_> = (0..2000).map(|_| client.call(Say(vec![0; 4000]))).collect();
+    let calls = Vec::from_fn(2000, |_| client.call(Say(vec![0; 4000])));
     let ended = compio::time::timeout(Duration::from_secs(10), driver)
         .await
         .expect("driver hangs");

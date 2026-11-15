@@ -200,7 +200,7 @@ impl Roots {
     }
 
     fn every_root(count: usize) -> Vec<(usize, PathBuf)> {
-        (0..count).map(|root| (root, PathBuf::new())).collect()
+        Vec::from_fn(count, |root| (root, PathBuf::new()))
     }
 }
 

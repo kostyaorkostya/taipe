@@ -148,14 +148,12 @@ fn hellos_vary_in_length() {
 #[test]
 fn hellos_fill_their_representatives_high_bits() {
     let (client_keys, server_keys) = (keys(), keys());
-    let high: Vec<u8> = (0..128)
-        .map(|_| {
-            let (_, hello) =
-                ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
-                    .unwrap();
-            hello[31] >> 6
-        })
-        .collect();
+    let high = Vec::from_fn(128, |_| {
+        let (_, hello) =
+            ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
+                .unwrap();
+        hello[31] >> 6
+    });
     for bit in [0, 1] {
         let set = high.iter().filter(|high| *high >> bit & 1 == 1).count();
         assert!(set > 0 && set < high.len(), "bit {bit} set in {set} of 128");

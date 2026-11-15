@@ -261,7 +261,7 @@ mod tests {
         let path = dir.path().join("topic.sqlite");
         let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         let count = usize::try_from(TOPIC_BATCH).unwrap() + 5;
-        let lines: Vec<Vec<u8>> = (0..count).map(|i| format!("{i}\n").into_bytes()).collect();
+        let lines = Vec::from_fn(count, |i| format!("{i}\n").into_bytes());
         let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
         push(&mut log, &stream(1, "a"), "claude-code", &lines);
         drop(log);

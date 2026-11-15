@@ -609,10 +609,7 @@ fn context_stops_where_the_index_has_not_reached() {
 
 #[test]
 fn paging_through_a_long_entry_reads_it_whole() {
-    let text = (0..20_000)
-        .map(|i| format!("é{i} "))
-        .collect::<Vec<_>>()
-        .concat();
+    let text = Vec::from_fn(20_000, |i| format!("é{i} ")).concat();
     assert!(text.len() > 3 * ENTRY_BYTES);
     let lines = ["before", text.as_str(), "after"];
     let mut log = MemoryLog::new(TOPIC);
@@ -732,7 +729,7 @@ fn the_largest_show_fits_one_message() {
 
     let mut log = MemoryLog::new(TOPIC);
     let path = "p".repeat(4096);
-    let lines: Vec<String> = (0..21).map(|n| format!("{n}\n")).collect();
+    let lines = Vec::from_fn(21, |n| format!("{n}\n"));
     push(&mut log, &stream(1, &path), "many", &lines);
     let named = reference(&log, 11);
     let mut index = MemoryIndex::new();

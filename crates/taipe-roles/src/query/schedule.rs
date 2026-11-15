@@ -268,12 +268,10 @@ mod tests {
         for i in 0..5 {
             scheduler.push(A, X, far(now), i).unwrap();
         }
-        let lanes: Vec<_> = (0..3)
-            .map(|_| match scheduler.next(now) {
-                Next::Run { lane, .. } => lane,
-                other => panic!("{other:?}"),
-            })
-            .collect();
+        let lanes = Vec::from_fn(3, |_| match scheduler.next(now) {
+            Next::Run { lane, .. } => lane,
+            other => panic!("{other:?}"),
+        });
         assert_eq!(lanes.len(), 3);
         assert!(matches!(scheduler.next(now), Next::Wait { .. }));
         assert_eq!(scheduler.running(), 3);

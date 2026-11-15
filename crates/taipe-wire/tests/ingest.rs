@@ -882,13 +882,11 @@ fn an_empty_append_leaves_no_holder_behind() {
 #[test]
 fn a_live_line_finds_room_however_many_connections_backfill() {
     let budget = budget(64 * CEILING);
-    let mut backfills: Vec<IngestServer> = (0..20)
-        .map(|_| {
-            let mut server = budgeted(&budget);
-            server.push(&full_appends(0..32));
-            server
-        })
-        .collect();
+    let mut backfills = Vec::from_fn(20, |_| {
+        let mut server = budgeted(&budget);
+        server.push(&full_appends(0..32));
+        server
+    });
     let mut held = Vec::new();
     loop {
         let read: Vec<AppendReply> = backfills

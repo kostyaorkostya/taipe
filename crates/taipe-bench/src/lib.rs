@@ -71,13 +71,11 @@ impl Corpus {
         while left > 0 {
             let session = generator.uuid();
             let count = left.min(300);
-            let records = (0..count)
-                .map(|_| {
-                    let mut line = serde_json::to_vec(&generator.record(&session)).unwrap();
-                    line.push(b'\n');
-                    line
-                })
-                .collect();
+            let records = Vec::from_fn(count, |_| {
+                let mut line = serde_json::to_vec(&generator.record(&session)).unwrap();
+                line.push(b'\n');
+                line
+            });
             streams.push((
                 format!("/home/a/.claude/projects/p/{session}.jsonl"),
                 records,
@@ -213,7 +211,7 @@ impl Generator {
             state: seed.max(1),
             words: Vec::new(),
         };
-        generator.words = (0..1500).map(|_| generator.word()).collect();
+        generator.words = Vec::from_fn(1500, |_| generator.word());
         generator.words.extend(
             [
                 "fn",
@@ -307,18 +305,16 @@ impl Generator {
     }
 
     fn output(&mut self, lines: usize) -> String {
-        (0..lines)
-            .map(|_| {
-                let file = self.pick().to_owned();
-                let line = self.below(900);
-                let words = 3 + self.below(10) as usize;
-                format!(
-                    "src/{file}.rs:{line}: {}",
-                    self.prose(words).replace('\n', " ")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        Vec::from_fn(lines, |_| {
+            let file = self.pick().to_owned();
+            let line = self.below(900);
+            let words = 3 + self.below(10) as usize;
+            format!(
+                "src/{file}.rs:{line}: {}",
+                self.prose(words).replace('\n', " ")
+            )
+        })
+        .join("\n")
     }
 
     fn uuid(&mut self) -> String {

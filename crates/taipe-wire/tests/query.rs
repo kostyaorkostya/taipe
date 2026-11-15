@@ -140,7 +140,7 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
         snippet: Snippet {
             text: snippet.to_owned(),
             start: usize::MAX >> 1,
-            matches: (0..matches).map(|i| 128 + i..129 + i).collect(),
+            matches: Vec::from_fn(matches, |i| 128 + i..129 + i),
         },
     }
 }
@@ -669,9 +669,9 @@ fn the_largest_query_and_page_each_fit_one_message() {
     assert_eq!(search.query, largest);
 
     let snippet = "é".repeat(SNIPPET_BYTES / 2);
-    let hits = (0..MAX_LIMIT)
-        .map(|_| hit(u64::MAX, &id, &snippet, SNIPPET_BYTES / 2))
-        .collect();
+    let hits = Vec::from_fn(usize::from(MAX_LIMIT), |_| {
+        hit(u64::MAX, &id, &snippet, SNIPPET_BYTES / 2)
+    });
     server.answer_search(reply, Ok(page(hits, MAX_EXCLUDED)));
     let len = sent_len(&mut server);
     assert!(len <= MAX_MESSAGE, "{len}");

@@ -141,15 +141,13 @@ mod tests {
     /// generates.
     fn generated(count: usize) -> Vec<[u8; 32]> {
         let mut rng = HiddenResolver.resolve_rng().unwrap();
-        (0..count)
-            .map(|_| {
-                let mut dh = HiddenResolver
-                    .resolve_dh(&snow::params::DHChoice::Curve25519)
-                    .unwrap();
-                dh.generate(&mut *rng).unwrap();
-                <[u8; 32]>::try_from(dh.pubkey()).unwrap()
-            })
-            .collect()
+        Vec::from_fn(count, |_| {
+            let mut dh = HiddenResolver
+                .resolve_dh(&snow::params::DHChoice::Curve25519)
+                .unwrap();
+            dh.generate(&mut *rng).unwrap();
+            <[u8; 32]>::try_from(dh.pubkey()).unwrap()
+        })
     }
 
     #[test]

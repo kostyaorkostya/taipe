@@ -460,9 +460,7 @@ impl Starter {
                         worker_ends.push(worker);
                         tables.push(SharedTable::create(CANCEL_SLOTS)?);
                     }
-                    let lane_names = |name: &str| -> Vec<String> {
-                        (0..lanes).map(|lane| fds::lane(name, lane)).collect()
-                    };
+                    let lane_names = |name: &str| Vec::from_fn(lanes, |lane| fds::lane(name, lane));
                     let (fronts, workers, cancels) = (
                         lane_names(fds::FRONT),
                         lane_names(fds::WORKER),
