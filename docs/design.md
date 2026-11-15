@@ -120,6 +120,8 @@ pub trait LogWrite {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
     fn append(&mut self, stream: &StreamId, append: Append, redact: &dyn Redact)
         -> Result<Appended, AppendError>;
+    fn trainable(&self) -> Result<Trainable, StorageError>;
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError>;
 }
 
 pub trait Logs {
@@ -263,6 +265,47 @@ pub enum Kept {
   thus keeps what it observed apart from what it was told, and a scrub can
   check every stored byte. Neither stops someone who can write the
   database from rewriting both; that would take a key held outside it.
+- Each entry is compressed on its own with zstd at level 3, so it decodes
+  without its neighbours, and is stored raw when that is no smaller. Most
+  lines are a few KB of JSON, too short to repeat much within themselves,
+  so a topic's log also holds zstd dictionaries trained on its own
+  entries; 87 MB of Claude Code transcripts collected into a server store
+  37% fewer entry bytes with them, net of the dictionaries, and a `log.db`
+  of 35 MB rather than 53 MB, and encoding gets faster. An
+  entry records the dictionary it was compressed with, and its frame
+  carries neither the dictionary's id nor the content size, which the row
+  holds.
+- A dictionary is made of fragments of the entries it was trained on, so
+  it is topic content as they are: it lives in the topic's log, is backed
+  up and removed with it, and is never shown outside the topic. It is
+  trained only on stored entries read back from the log, after
+  redaction; one trained on lines as they arrive would keep secrets that
+  redaction removed from the entries.
+- `append` knows nothing of compression; the log's writer asks it to
+  train, and what a training makes is the store's: a zstd dictionary in
+  SQLite, nothing in the in-memory reference, which keeps the same numbers
+  and takes the same samples. The log keeps a running total of trainable
+  bytes, each whole entry's kept bytes up to 16 KiB, updated inside every
+  append's transaction, and each dictionary records the total it was
+  trained at; `trainable` returns both. `train` samples the newest whole
+  entries, the first 16 KiB of each, up to `sample` bytes, passing over
+  any that cannot be decoded, which the scrub reports, trains a
+  dictionary of `clamp(total / 32, 16 KiB, 112 KiB)` and stores it; the
+  writer compresses with it only once that commits, and if loading it
+  fails, stores lines without one until the log is reopened. It trains
+  only if the current dictionary is the one trained at `trained` and
+  something trainable was appended since, else returns `None`, so a
+  command decided on stale numbers does nothing, as a conditional append
+  would. It refuses a sample under 64 KiB or 7 entries: zstd 1.5.7's
+  trainer divides by zero on a few bytes of samples and needs 7 of them.
+  A dictionary applies to lines appended after it, and stored entries are
+  never re-encoded.
+- On the transcripts, a dictionary's quality follows the bytes it was
+  trained on, not their count; capping each sample at 16 KiB does better
+  than whole lines or than leaving long lines out, since a dictionary
+  helps the start of a frame most; and a dictionary larger than about a
+  32nd of the trainable bytes costs a small topic more than it saves.
+  When to train is the ingest front's decision (see Fronts and workers).
 
 - Every topic's `LogWrite` is owned by the ingest worker's one thread, and
   appends from every connection queue up for it in the order the ingest
@@ -1466,6 +1509,26 @@ ingest server's redaction rules did not recognise when it arrived.
   MiB behind the others. The cap on each connection's requests in flight,
   which the ingest front announces, and the memory budget bound what waits
   (see Ingest messages).
+- The ingest front decides when a topic's log trains a dictionary (see
+  Log), so the worker trains only when asked and training is shared out
+  like any other work. Each append's answer carries the topic's
+  `trainable` bytes, and a topic is due once those since its last dictionary
+  reach `clamp(3 × trained, 256 KiB, 32 MiB)`: at 256 KiB, 1, 4 and 16
+  MiB, then every 32 MiB. Later dictionaries gain mostly from having more
+  to sample, while staleness cost 2–3% across the transcripts, so a
+  mature topic retrains rarely. Due topics wait in order, and one at a
+  time has a `train` job queued or running, so the worker never trains
+  two topics at once. The job runs as the topic's own flow beside its
+  identities: the topic pays for it, and within the topic it waits its
+  turn as an identity does. It samples 2 MiB and is charged `3 × sample +
+  1.5 MiB`, besides the base every request pays, which is what training
+  costs against appends: about 10 ms and 20 ns a sample byte, against 7
+  ns a byte, so about 50 ms on x86. A topic whose training fails at some
+  size waits for as much growth as a training at that size would have
+  earned it, so one that keeps failing retries ever less often; one that
+  was deleted is forgotten. The front keeps the queue and the failures in memory;
+  after a restart the next append's answer brings the log's numbers back.
+  The worker caps a job's sample at 8 MiB whatever the front asks.
 - The query front shares its worker's time fairly between topics, and
   within a topic between identities. Each topic, and each identity within
   it, has a virtual time: the worker time it has used. A free channel goes
@@ -1996,13 +2059,28 @@ which Supervision handles.
   (identity, path), harness names, a head per generation (end offset, seq,
   chain) and entries
   (LSN, stream, harness, generation, seq, offset, digest, compressed bytes,
-  topic chain). A stub's prefix and suffix are compressed as one blob with
+  dictionary, topic chain), dictionaries (bytes, digest, the trainable
+  total they were trained at) and the running trainable total. A stub's prefix and suffix are compressed as one blob with
   the suffix's length beside it; a redacted entry stores the length of what
   it kept, which bounds decompression, since a placeholder can be longer
   than the secret it replaces. The writer assigns LSNs itself, one past
   the last, and reads the last topic chain inside the append's transaction
   rather than caching it, so a rolled-back append leaves nothing ahead of
   the database.
+- The writer keeps each open log's compressor with its dictionary loaded,
+  about 0.4 MiB more than one without, since loading one costs about 0.2
+  ms, four appends' worth. A reader holds at most one dictionary,
+  however many its log has: it keeps one decompressor, and loads an
+  entry's dictionary from the log only when it differs from the one
+  loaded, which frees that one first (`ZSTD_DCtx_loadDictionary`), a few
+  microseconds; reads go in LSN order, so it switches rarely. So a
+  process holds at most one dictionary per log connection it has open,
+  about 140 KiB each. A training run takes about 12 MiB besides its
+  sample.
+- A dictionary is checked against its digest whenever it is loaded, since
+  entries decoded with a damaged one would come out wrong rather than
+  fail: the reads that need it fail, and the writer refuses to open a log
+  whose newest dictionary is damaged rather than compress with it.
 - A topic's log is created once, holding the id the topic was given, at
   `logs/<topic id in hex>/log.db` under the data directory, and only opened
   afterwards. The ingest worker creates one only for a topic the registry
@@ -2089,7 +2167,9 @@ which Supervision handles.
   row.
 - A scrub recomputes the chains over stored entries, which catches disk
   corruption and bugs in compression; SQLite checksums pages only with its
-  optional checksum VFS. It decodes every entry, checks its bytes against
+  optional checksum VFS. It checks each dictionary against its digest
+  first and reports a bad one once, rather than as every entry it fails
+  to decode. It decodes every entry, checks its bytes against
   `stored_digest` and, for a line kept whole and unredacted, against
   `digest`, relinks each
   generation's chain against its head, and reports every problem rather
