@@ -22,7 +22,8 @@ impl Training {
     /// it, up to [`Self::GAP`] later: a mature topic gains little from
     /// retraining.
     fn threshold(at: u64) -> u64 {
-        at.saturating_mul(Self::GROWTH).clamp(Self::FIRST, Self::GAP)
+        at.saturating_mul(Self::GROWTH)
+            .clamp(Self::FIRST, Self::GAP)
     }
 
     pub fn observe(&mut self, topic: TopicId, trainable: Trainable) -> Option<Train> {
@@ -40,8 +41,7 @@ impl Training {
     }
 
     pub fn trained(&mut self, topic: TopicId) -> Option<Train> {
-        if self.running == Some(topic) {
-            self.running = None;
+        if self.running.take_if(|running| *running == topic).is_some() {
             self.trainable.remove(&topic);
             self.failed.remove(&topic);
         }
@@ -51,11 +51,10 @@ impl Training {
     /// Ends `topic`'s training as failed: it retries after as much growth as
     /// a success would have needed, so repeated failures back off.
     pub fn failed(&mut self, topic: TopicId) -> Option<Train> {
-        if self.running == Some(topic) {
-            self.running = None;
-            if let Some(trainable) = self.trainable.remove(&topic) {
-                self.failed.insert(topic, trainable.bytes);
-            }
+        if self.running.take_if(|running| *running == topic).is_some()
+            && let Some(trainable) = self.trainable.remove(&topic)
+        {
+            self.failed.insert(topic, trainable.bytes);
         }
         self.next()
     }
