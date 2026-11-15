@@ -1,5 +1,3 @@
-use std::convert::Infallible;
-
 use curve25519_dalek::MontgomeryPoint;
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768KeyPair, MlKem768PublicKey};
 use rand_core::{TryCryptoRng, TryRng};
@@ -211,21 +209,21 @@ struct SnowRng<'a> {
 }
 
 impl TryRng for SnowRng<'_> {
-    type Error = Infallible;
+    type Error = !;
 
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+    fn try_next_u32(&mut self) -> Result<u32, !> {
         let mut bytes = [0; 4];
         self.try_fill_bytes(&mut bytes)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+    fn try_next_u64(&mut self) -> Result<u64, !> {
         let mut bytes = [0; 8];
         self.try_fill_bytes(&mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), !> {
         if self.rng.try_fill_bytes(dst).is_err() {
             self.failed = true;
             dst.fill(0);
