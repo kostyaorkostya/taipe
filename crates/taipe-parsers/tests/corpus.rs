@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -101,7 +101,8 @@ fn every_line_parses_within_limits() {
                 && docs[0].text.as_bytes() == line;
             if raw
                 && !entry.kept.is_stub()
-                && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line).is_ok()
+                && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line)
+                    .is_ok()
             {
                 raw_valid_json.push(format!(
                     "{}: {}",

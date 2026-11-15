@@ -23,9 +23,7 @@ use divan::{AllocProfiler, Bencher};
 use taipe_bench::Corpus;
 use taipe_core::index::{IndexRead, Kind, SessionId};
 use taipe_core::log::{Lsn, TopicId};
-use taipe_core::search::{
-    Collapse, Cursor, Filter, GrepSearch, Interrupt, Order, Query, Search,
-};
+use taipe_core::search::{Collapse, Cursor, Filter, GrepSearch, Interrupt, Order, Query, Search};
 use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
 use tempfile::TempDir;
 

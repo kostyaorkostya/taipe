@@ -148,7 +148,10 @@ fn titles_and_attachments_are_other_without_wrapper_noise() {
 #[test]
 fn old_titles_and_system_content_are_other() {
     let doc = one(r#"{"type":"summary","summary":"Tested edge cases","leafUuid":"edge_011"}"#);
-    assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, "Tested edge cases"));
+    assert_eq!(
+        (doc.kind, doc.text.as_str()),
+        (Kind::Other, "Tested edge cases")
+    );
 
     let doc = one(&format!(
         r#"{{"type":"system","subtype":"away_summary",{WRAPPER},"content":"We are adding a transport.","isMeta":false}}"#
@@ -169,7 +172,9 @@ fn old_titles_and_system_content_are_other() {
 #[test]
 fn queued_prompts_are_left_to_their_user_turn() {
     assert_eq!(
-        parse(r#"{"type":"queue-operation","operation":"enqueue","content":"also check the tests","sessionId":"s-1"}"#),
+        parse(
+            r#"{"type":"queue-operation","operation":"enqueue","content":"also check the tests","sessionId":"s-1"}"#
+        ),
         []
     );
 }

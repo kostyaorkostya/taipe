@@ -528,7 +528,8 @@ mod tests {
         assert!(ids.windows(2).all(|w| (w[0].1, w[0].2) < (w[1].1, w[1].2)));
     }
 
-    const COUNT: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < :upto)
+    const COUNT: &str =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < :upto)
          SELECT count(*) FROM c";
 
     #[test]

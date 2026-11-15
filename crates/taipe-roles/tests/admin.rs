@@ -88,10 +88,7 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
     };
     assert_eq!(issued.server_key, SERVER_KEY);
     assert_eq!(issued.identity.topic, Some(topic));
-    assert_eq!(
-        issued.identity.key,
-        PublicKey::of(&issued.private_key)
-    );
+    assert_eq!(issued.identity.key, PublicKey::of(&issued.private_key));
     let snapshot = registry.registry().unwrap();
     assert_eq!(
         snapshot.identity_by_key(&issued.identity.key),
@@ -159,10 +156,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
         refused(Refusal::SmallOrderKey)
     );
     assert_eq!(
-        answer(
-            &mut registry,
-            grant("agent", PublicKey::of(&[8; 32]))
-        ),
+        answer(&mut registry, grant("agent", PublicKey::of(&[8; 32]))),
         refused(Refusal::IdentityNameTaken)
     );
 }
