@@ -6,7 +6,7 @@
 /// is, and so do characters newer than SQLite's tables, such as `Ა`.
 #[must_use]
 pub fn fold(c: char) -> char {
-    // `sqlite3Fts5UnicodeFold(c, 0)` of SQLite 3.53.2, after FTS5's
+    // `sqlite3Fts5UnicodeFold(c, 0)` of SQLite 3.54.1, after FTS5's
     // `READ_UTF8`, which reads U+FFFE and U+FFFF as U+FFFD. The index folds
     // with the bundled SQLite, so an upgrade that changes either must change
     // this; taipe-sqlite's exhaustive fold test catches it.

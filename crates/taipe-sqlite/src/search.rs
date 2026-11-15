@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::ffi::c_int;
 use std::mem::DropGuard;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
@@ -68,6 +69,15 @@ impl Search for IndexDb {
 }
 
 impl IndexDb {
+    /// Reads the index over `conn`, whose statements ask the [`Interrupt`] of
+    /// the search running them, if any.
+    pub(crate) fn new(mut conn: rusqlite::Connection) -> crate::error::Result<Self> {
+        let interrupt = Arc::new(Mutex::new(Interrupt::NEVER));
+        let watched = Arc::clone(&interrupt);
+        conn.progress_handler(PROGRESS_OPS, Some(move || lock(&watched).interrupted()))?;
+        Ok(Self { conn, interrupt })
+    }
+
     /// Runs `search` with SQLite's statements stopping too once `interrupt`
     /// does, and reports a failure while it does as
     /// [`SearchError::Interrupted`].
@@ -80,15 +90,10 @@ impl IndexDb {
         interrupt: &Interrupt,
         search: impl FnOnce() -> Result<T, SearchError>,
     ) -> Result<T, SearchError> {
-        let watched = interrupt.clone();
-        self.conn
-            .progress_handler(PROGRESS_OPS, Some(move || watched.interrupted()))
-            .map_err(storage)?;
-        let progress = DropGuard::new(&self.conn, |conn| {
-            let _ = conn.progress_handler(0, None::<fn() -> bool>);
-        });
+        *lock(&self.interrupt) = interrupt.clone();
+        let watching = DropGuard::new(&self.interrupt, |slot| *lock(slot) = Interrupt::NEVER);
         let result = search();
-        drop(progress);
+        drop(watching);
         result.map_err(|error| {
             let stopped = error.sqlite().is_some_and(Error::interrupted)
                 || (matches!(error, SearchError::Storage(_)) && interrupt.interrupted());
@@ -359,6 +364,10 @@ fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
 
 fn storage(error: impl Into<Error>) -> SearchError {
     SearchError::Storage(StorageError::from(error.into()))
+}
+
+fn lock(slot: &Mutex<Interrupt>) -> MutexGuard<'_, Interrupt> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

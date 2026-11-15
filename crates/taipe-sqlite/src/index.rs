@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{
@@ -113,17 +114,13 @@ impl SqliteIndex {
     /// WAL mode afterwards, or has another schema version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Ok(Self {
-            db: IndexDb {
-                conn: SCHEMA.open(path.as_ref())?,
-            },
+            db: IndexDb::new(SCHEMA.open(path.as_ref())?)?,
         })
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         Ok(Self {
-            db: IndexDb {
-                conn: SCHEMA.create_in_memory(|_| Ok(()))?,
-            },
+            db: IndexDb::new(SCHEMA.create_in_memory(|_| Ok(()))?)?,
         })
     }
 
@@ -151,9 +148,7 @@ impl SqliteIndexReader {
         let path = path.as_ref();
         retry_recovery(|| {
             Ok(Self {
-                db: IndexDb {
-                    conn: SCHEMA.open_read_only(path)?,
-                },
+                db: IndexDb::new(SCHEMA.open_read_only(path)?)?,
             })
         })
     }
@@ -203,6 +198,7 @@ impl Search for SqliteIndexReader {
 /// The index's read queries, shared by every connection that reads it.
 pub(crate) struct IndexDb {
     pub(crate) conn: Connection,
+    pub(crate) interrupt: Arc<Mutex<Interrupt>>,
 }
 
 impl IndexDb {
