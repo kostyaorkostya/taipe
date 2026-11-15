@@ -82,7 +82,7 @@ impl Show {
             } else {
                 (&mut after, &mut later)
             };
-            turn_before = !turn_before;
+            turn_before.toggle();
             let Some(i) = side.next(around, named) else {
                 continue;
             };
