@@ -19,6 +19,7 @@ use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
 use rustix::system::sysinfo;
+use rustix::thread::disable_transparent_huge_pages;
 use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
@@ -56,6 +57,8 @@ const STARTER_ONLY_VARS: [&str; 5] = [
     "LISTEN_FDS_FIRST_FD",
     "NOTIFY_SOCKET",
 ];
+
+const MIMALLOC_VARS: [(&str, &str); 1] = [("MIMALLOC_ARENA_RESERVE", "32MiB")];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -198,6 +201,10 @@ impl Starter {
             error: Box::new(error),
         })?;
         config.log.init(Role::Starter.name())?;
+        // Kept across fork and exec, so it covers every process.
+        if let Err(error) = disable_transparent_huge_pages(true) {
+            warn!(%error, "cannot keep the processes off transparent huge pages");
+        }
         config.validate()?;
         Trees::of(&config.data).create()?;
         let cgroups = Self::set_up_limits(&config)?;
@@ -606,6 +613,11 @@ impl Starter {
             .stdin(Stdio::null());
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
+        }
+        for (var, value) in MIMALLOC_VARS {
+            if env::var_os(var).is_none() {
+                command.env(var, value);
+            }
         }
         if let Some(cgroups) = &self.cgroups {
             command.join_cgroup(&cgroups.leaf(role))?;

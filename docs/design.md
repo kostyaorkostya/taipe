@@ -1873,6 +1873,14 @@ supervisor give it, and warns of what they do not.
   reported under `auto` and stops the starter under `require`; a server
   limit left unset is written as `max`, so one dropped from the
   configuration goes.
+- The starter turns transparent huge pages off for itself and the
+  processes it spawns (`PR_SET_THP_DISABLE`, kept across fork and exec), and
+  has mimalloc reserve its arenas 32 MiB at a time rather than 1 GiB
+  (`MIMALLOC_ARENA_RESERVE`), unless its own environment says otherwise.
+  mimalloc asks for huge pages for its arenas, and where the kernel grants
+  them a process holds 6 to 8 MiB for a few hundred KiB of heap: idle, a
+  process holds under 1 MiB of its own, and the binary's pages, which they
+  share.
 - The ingest worker's floor is also its `memory.low`, and `server`'s, so
   that reclaim takes from the others first. The kernel bounds a cgroup's
   protection by its parent's, so against the host's reclaim it holds only

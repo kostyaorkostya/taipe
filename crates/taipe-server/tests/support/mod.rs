@@ -162,6 +162,15 @@ impl Server {
             .to_owned()
     }
 
+    /// Returns the environment of the latest process spawned as `role`.
+    pub fn environment(&self, role: &str) -> Vec<String> {
+        let environ = std::fs::read(format!("/proc/{}/environ", self.pid_of(role))).unwrap();
+        environ
+            .split(|&byte| byte == 0)
+            .map(|var| String::from_utf8_lossy(var).into_owned())
+            .collect()
+    }
+
     /// Returns the pid of the latest process spawned as `role`.
     pub fn pid_of(&self, role: &str) -> i32 {
         let deadline = Instant::now() + WITHIN;

@@ -741,6 +741,31 @@ fn the_out_of_memory_killer_takes_the_indexer_first_and_the_ingest_worker_last()
 }
 
 #[test]
+fn the_processes_run_off_huge_pages_with_small_arenas() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    let thp = |pid: u32| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("THP_enabled:"))
+            .map(|enabled| enabled.trim().to_owned())
+    };
+    server.reported("starting", 1);
+    assert_eq!(thp(server.starter.id()).as_deref(), Some("0"));
+    let indexer = Process::Indexer.name();
+    assert_eq!(
+        thp(server.pid_of(indexer).cast_unsigned()).as_deref(),
+        Some("0")
+    );
+    let environment = server.environment(indexer);
+    assert!(
+        environment.contains(&"MIMALLOC_ARENA_RESERVE=32MiB".to_owned()),
+        "{environment:?}"
+    );
+}
+
+#[test]
 fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(
