@@ -1,5 +1,6 @@
 use std::cell::OnceCell;
 use std::ffi::c_int;
+use std::mem::DropGuard;
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
@@ -66,15 +67,6 @@ impl Search for IndexDb {
     }
 }
 
-/// Keeps a progress handler on a connection while it lives.
-struct Progress<'c>(&'c rusqlite::Connection);
-
-impl Drop for Progress<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
-    }
-}
-
 impl IndexDb {
     /// Runs `search` with SQLite's statements stopping too once `interrupt`
     /// does, and reports a failure while it does as
@@ -92,7 +84,9 @@ impl IndexDb {
         self.conn
             .progress_handler(PROGRESS_OPS, Some(move || watched.interrupted()))
             .map_err(storage)?;
-        let progress = Progress(&self.conn);
+        let progress = DropGuard::new(&self.conn, |conn| {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        });
         let result = search();
         drop(progress);
         result.map_err(|error| {
