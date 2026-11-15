@@ -38,6 +38,8 @@ const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const REVOKED: IdentityId = IdentityId([8; 16]);
 const OTHER_WRITER: IdentityId = IdentityId([9; 16]);
+const OTHER_TOPIC: TopicId = TopicId([2; 16]);
+const OTHER_TOPIC_WRITER: IdentityId = IdentityId([10; 16]);
 const SERVER: u8 = 42;
 const BUILD: BuildId = BuildId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
@@ -80,18 +82,26 @@ fn apply(registry: &mut MemoryRegistry, change: Change) {
     registry.apply(change, Timestamp(0)).unwrap();
 }
 
-/// Returns a registry where `WRITER` and `OTHER_WRITER` write `TOPIC` and
-/// `REVOKED` is revoked.
+/// Returns a registry where `WRITER` and `OTHER_WRITER` write `TOPIC`,
+/// `OTHER_TOPIC_WRITER` writes `OTHER_TOPIC`, and `REVOKED` is revoked.
 fn registry() -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
-    apply(
-        &mut registry,
-        Change::CreateTopic {
-            id: TOPIC,
-            name: "topic".into(),
-        },
-    );
-    for id in [WRITER, REVOKED, OTHER_WRITER] {
+    for (id, name) in [(TOPIC, "topic"), (OTHER_TOPIC, "other topic")] {
+        apply(
+            &mut registry,
+            Change::CreateTopic {
+                id,
+                name: name.into(),
+            },
+        );
+    }
+    let writers = [
+        (WRITER, TOPIC),
+        (REVOKED, TOPIC),
+        (OTHER_WRITER, TOPIC),
+        (OTHER_TOPIC_WRITER, OTHER_TOPIC),
+    ];
+    for (id, topic) in writers {
         apply(
             &mut registry,
             Change::AddIdentity {
@@ -102,7 +112,7 @@ fn registry() -> MemoryRegistry {
                     write: true,
                     ..Capabilities::default()
                 },
-                topic: Some(TOPIC),
+                topic: Some(topic),
             },
         );
     }
@@ -375,12 +385,12 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     }
 }
 
-struct Gated {
-    logs: MemoryLogs,
+struct Gated<L = MemoryLogs> {
+    logs: L,
     gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-impl log::Logs for Gated {
+impl<L: log::Logs> log::Logs for Gated<L> {
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
         if let Some(gate) = self.gate.take() {
             let _ = gate.recv();
@@ -389,7 +399,7 @@ impl log::Logs for Gated {
     }
 
     fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
-        log::Logs::create(&mut self.logs, topic)
+        self.logs.create(topic)
     }
 
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
@@ -401,9 +411,20 @@ impl log::Logs for Gated {
     }
 }
 
+/// A log that reports how each training it is asked for ends, failing the
+/// first `failing` of them.
 struct ReportingLog {
     log: MemoryLog,
-    trained: std::sync::mpsc::Sender<u64>,
+    failing: usize,
+    reports: std::sync::mpsc::Sender<Training>,
+}
+
+/// How a training ended: with a dictionary at the log's `trained` bytes, or
+/// failed.
+#[derive(Debug, PartialEq)]
+enum Training {
+    Trained(u64),
+    Failed,
 }
 
 impl LogWrite for ReportingLog {
@@ -429,20 +450,29 @@ impl LogWrite for ReportingLog {
         trained: u64,
         sample: u64,
     ) -> Result<Option<log::Trained>, log::TrainError> {
+        if self.failing > 0 {
+            self.failing -= 1;
+            let _ = self.reports.send(Training::Failed);
+            return Err(log::TrainError::Failed("refused by the test".into()));
+        }
         let outcome = self.log.train(trained, sample);
         if let Ok(Some(dictionary)) = &outcome {
-            let _ = self.trained.send(dictionary.trained);
+            let _ = self.reports.send(Training::Trained(dictionary.trained));
         }
         outcome
     }
 }
 
-#[compio::test]
-async fn a_topic_that_grows_enough_is_trained() {
-    let (reports, trained) = std::sync::mpsc::channel();
+/// Appends records to a log failing its first `failing` trainings until it
+/// reports `wanted` trainings, and returns them with the bytes sent.
+async fn trainings(failing: usize, wanted: usize) -> (Vec<Training>, u64) {
+    const MAX_RECORDS: usize = 20_000;
+    const BATCH: usize = 8;
+    let (reports, reported) = std::sync::mpsc::channel();
     let log = ReportingLog {
         log: MemoryLog::new(TOPIC),
-        trained: reports,
+        failing,
+        reports,
     };
     let (stream, served) = worker_with(OneTopic(TOPIC, log));
     let (front, running) = front_over(stream, served).await;
@@ -453,8 +483,10 @@ async fn a_topic_that_grows_enough_is_trained() {
     let path = Path::new("/logs/a.jsonl");
     let mut head = log::Head::empty(0);
     let mut sent = 0;
-    for batch in records(0, 800).chunks(8) {
-        for record in batch {
+    let mut trainings = Vec::new();
+    for first in (0..MAX_RECORDS).step_by(BATCH) {
+        let batch = records(first, BATCH);
+        for record in &batch {
             let lines = vec![Line::Whole(Bytes::copy_from_slice(record))];
             let append = log::Append::continuing(head, Harness::from("claude-code"), lines);
             head = head.extended(&append.lines);
@@ -462,26 +494,151 @@ async fn a_topic_that_grows_enough_is_trained() {
             sent += record.len() as u64;
         }
         collector.flush().await;
-        for _ in batch {
+        for _ in &batch {
             assert!(matches!(
                 collector.event().await,
                 Some(Event::Append { answer: Ok(_), .. })
             ));
         }
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let at = loop {
-        if let Ok(at) = trained.try_recv() {
-            break at;
+        trainings.extend(reported.try_iter());
+        if trainings.len() >= wanted {
+            break;
         }
-        assert!(Instant::now() < deadline, "no training after {sent} bytes");
-        compio::time::sleep(Duration::from_millis(10)).await;
-    };
-    assert!((256 << 10..=sent).contains(&at), "trained at {at}");
+    }
+    assert!(
+        trainings.len() >= wanted,
+        "{trainings:?} after {sent} bytes"
+    );
 
     collector.client.finish();
     collector.flush().await;
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+    drop(front);
+    running.logs().await;
+    (trainings, sent)
+}
+
+#[compio::test]
+async fn a_topic_that_grows_enough_is_trained() {
+    let (trainings, sent) = trainings(0, 1).await;
+    let [Training::Trained(at)] = trainings[..] else {
+        panic!("{trainings:?}");
+    };
+    assert!((256 << 10..=sent).contains(&at), "trained at {at}");
+}
+
+#[compio::test]
+async fn a_topic_that_keeps_growing_is_trained_again() {
+    let (trainings, _) = trainings(0, 2).await;
+    let [Training::Trained(first), Training::Trained(second)] = trainings[..] else {
+        panic!("{trainings:?}");
+    };
+    assert!(second >= 4 * first, "trained at {first}, then {second}");
+}
+
+#[compio::test]
+async fn a_topic_whose_training_failed_is_trained_once_it_grows() {
+    let (trainings, _) = trainings(1, 2).await;
+    assert!(
+        matches!(trainings[..], [Training::Failed, Training::Trained(_)]),
+        "{trainings:?}"
+    );
+}
+
+/// Logs holding a reporting log for each of their topics, which create and
+/// remove none.
+struct ReportingLogs(Vec<(TopicId, ReportingLog)>);
+
+impl log::Logs for ReportingLogs {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Ok(self
+            .0
+            .iter_mut()
+            .find(|(id, _)| *id == topic)
+            .map(|(_, log)| log as &mut dyn LogWrite))
+    }
+
+    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("these logs create no topic"))
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs remove no topic"))
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(self.0.iter().map(|(id, _)| *id).collect())
+    }
+}
+
+/// Waits for the next training `reports` reports.
+async fn reported(reports: &std::sync::mpsc::Receiver<Training>) -> Training {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(training) = reports.try_recv() {
+            return training;
+        }
+        assert!(Instant::now() < deadline, "no training reported");
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[compio::test]
+async fn a_topic_due_while_another_trains_is_trained_after_it() {
+    let mut logs = Vec::new();
+    let mut reports = Vec::new();
+    for topic in [TOPIC, OTHER_TOPIC] {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let log = ReportingLog {
+            log: MemoryLog::new(topic),
+            failing: 0,
+            reports: sender,
+        };
+        logs.push((topic, log));
+        reports.push(receiver);
+    }
+    let (release, gate) = std::sync::mpsc::channel();
+    let logs = Gated {
+        logs: ReportingLogs(logs),
+        gate: Some(gate),
+    };
+    let (stream, served) = worker_with(logs);
+    let (front, running) = front_over(stream, served).await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collectors = Vec::new();
+    for identity in [WRITER, OTHER_TOPIC_WRITER] {
+        let mut collector = connect(&arrivals, identity).await;
+        collector.hello().await;
+        collectors.push(collector);
+    }
+
+    let path = Path::new("/logs/a.jsonl");
+    let lines = records(0, 800)
+        .into_iter()
+        .map(|record| Line::Whole(Bytes::from(record)))
+        .collect();
+    let append = log::Append::continuing(log::Head::empty(0), Harness::from("claude-code"), lines);
+    for collector in &mut collectors {
+        collector.client.append(path, &append).unwrap();
+        collector.flush().await;
+        compio::time::sleep(Duration::from_millis(200)).await;
+    }
+    release.send(()).unwrap();
+    for collector in &mut collectors {
+        assert!(matches!(
+            collector.event().await,
+            Some(Event::Append { answer: Ok(_), .. })
+        ));
+    }
+    for reports in &reports {
+        assert!(matches!(reported(reports).await, Training::Trained(_)));
+    }
+
+    for mut collector in collectors {
+        collector.client.finish();
+        collector.flush().await;
+    }
     stop.send(()).unwrap();
     listening.await.unwrap();
     drop(front);

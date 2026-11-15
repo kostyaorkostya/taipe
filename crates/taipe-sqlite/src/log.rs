@@ -584,6 +584,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dictionary_is_a_32nd_of_its_log_within_16_and_112_kib() {
+        const KIB: u64 = 1 << 10;
+        for count in [400, 4_000, 10_000] {
+            let mut log = in_memory();
+            push(&mut log, &stream(1, "a"), "claude-code", &records(0, count));
+            let bytes = log.trainable().unwrap().bytes;
+            let trained = log.train(0, 2 * MIB).unwrap().expect("trained");
+            assert_eq!(
+                trained.size,
+                (bytes / 32).clamp(16 * KIB, 112 * KIB),
+                "{bytes} bytes"
+            );
+        }
+    }
+
+    #[test]
     fn entries_read_back_whole_across_trained_dictionaries_in_any_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
