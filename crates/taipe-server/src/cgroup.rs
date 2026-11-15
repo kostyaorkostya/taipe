@@ -53,6 +53,7 @@ impl Cgroups {
     const MEMORY_LOW: &str = "memory.low";
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
+    const MEMORY_EVENTS: &str = "memory.events";
     /// Written to `cgroup.procs`, moves the writer.
     const SELF: u8 = 0;
     const MAX: &str = "max";
@@ -167,6 +168,20 @@ impl Cgroups {
 
     pub fn has(&self, controller: Controller) -> bool {
         self.controllers.contains(&controller)
+    }
+
+    /// Returns the `oom_kill` count in the cgroup's `memory.events`, 0
+    /// without the memory controller.
+    pub fn oom_kills(&self, process: Process) -> u64 {
+        fs::read_to_string(self.leaf(process).join(Self::MEMORY_EVENTS))
+            .ok()
+            .and_then(|events| {
+                let kills = events
+                    .lines()
+                    .find_map(|line| line.strip_prefix("oom_kill "))?;
+                kills.trim().parse().ok()
+            })
+            .unwrap_or(0)
     }
 
     /// Sets the server's `resources` and its processes' `limits` with the
@@ -484,6 +499,22 @@ mod tests {
             let cgroups = Cgroups::take_over(root.path()).unwrap();
             assert_eq!(cgroups.supervised_memory, read, "{written:?}");
         }
+    }
+
+    #[test]
+    fn out_of_memory_kills_are_counted_where_memory_is_accounted() {
+        let root = delegated("cpu memory\n");
+        let cgroups = Cgroups::take_over(root.path()).unwrap();
+        assert_eq!(cgroups.oom_kills(Process::Indexer), 0);
+        let events = root.path().join("server/indexer/memory.events");
+        fs::write(
+            &events,
+            "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n",
+        )
+        .unwrap();
+        assert_eq!(cgroups.oom_kills(Process::Indexer), 2);
+        fs::write(&events, "low 0\n").unwrap();
+        assert_eq!(cgroups.oom_kills(Process::Indexer), 0);
     }
 
     #[test]

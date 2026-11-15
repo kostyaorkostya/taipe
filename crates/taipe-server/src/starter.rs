@@ -165,6 +165,7 @@ struct Member {
     /// Whether the starter sent it SIGKILL, so that it waits for it to go
     /// rather than kill it again.
     killed: bool,
+    oom_kills_at_spawn: u64,
 }
 
 struct Starter {
@@ -287,6 +288,12 @@ impl Starter {
     fn host_memory() -> u64 {
         let info = sysinfo();
         info.totalram.saturating_mul(u64::from(info.mem_unit))
+    }
+
+    fn oom_kills(&self, process: Process) -> u64 {
+        self.cgroups
+            .as_ref()
+            .map_or(0, |cgroups| cgroups.oom_kills(process))
     }
 
     fn run(mut self) -> ExitCode {
@@ -421,6 +428,7 @@ impl Starter {
         member.status = Some(status);
         let role = member.role.name();
         let pid = member.child.id();
+        let (process, at_spawn) = (member.role, member.oom_kills_at_spawn);
         if status.success() {
             info!(role, pid, "exited");
         } else if status.signal() == Some(Signal::SYS.as_raw()) {
@@ -428,6 +436,10 @@ impl Starter {
                 role,
                 pid, "killed for a system call its sandbox does not allow; the kernel log names it"
             );
+        } else if status.signal() == Some(Signal::KILL.as_raw())
+            && self.oom_kills(process) > at_spawn
+        {
+            error!(role, pid, "killed by the out-of-memory killer");
         } else if let Some(signal) = status.signal() {
             warn!(role, pid, signal, "killed by a signal");
         } else {
@@ -598,6 +610,7 @@ impl Starter {
         if let Some(cgroups) = &self.cgroups {
             command.join_cgroup(&cgroups.leaf(role))?;
         }
+        let oom_kills_at_spawn = self.oom_kills(role);
         let spawned = all
             .iter()
             .try_for_each(|(_, fd)| fcntl_setfd(fd, FdFlags::empty()))
@@ -635,6 +648,7 @@ impl Starter {
             control,
             status: None,
             killed: false,
+            oom_kills_at_spawn,
         })
     }
 

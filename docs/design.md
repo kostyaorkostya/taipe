@@ -555,8 +555,8 @@ impl Indexer {
   parse is killed rather than starving the other processes on the host,
   and the watchdog sees it as a failure. The `oom_kill` count in the
   cgroup's `memory.events` tells such a kill from a crash, so the
-  starter reports which it was (see Resources). Not built yet, with the
-  cgroups: an out-of-memory kill is reported as a kill by `SIGKILL`.
+  starter reports which it was (see Resources). Without the memory
+  controller, an out-of-memory kill is reported as a kill by `SIGKILL`.
 
 ### Search
 
@@ -1814,8 +1814,7 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: the report of a kill for memory and the limits without the
-memory controller.
+Not built yet: the limits without the memory controller.
 
 The starter caps each process's memory, so that a runaway parse kills the
 indexer alone, and the server's memory and CPU as a whole, and ranks its
@@ -1894,8 +1893,9 @@ supervisor give it, and warns of what they do not.
   part of the range above the starter's own, which the unit's
   `OOMScoreAdjust=` sets, and at least one above it short of 1000, where
   the ranks meet.
-- A process killed while its cgroup's `memory.events` counts a new
-  `oom_kill` is reported as killed for its memory.
+- A process killed by `SIGKILL` while its cgroup's `memory.events`
+  counts a new `oom_kill` is reported as killed by the out-of-memory
+  killer, whether it ran past its own limit or the server or host ran out.
 - Without the memory controller, as on the Raspberry Pi kernels, which
   boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added,
   the starter caps each process's private writable memory (`RLIMIT_DATA`)
