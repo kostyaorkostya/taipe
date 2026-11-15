@@ -95,6 +95,11 @@ for _ in $(seq 100); do
 done
 
 check "the starter took over its cgroup" not_logged 'running the processes without cgroups'
+if [[ -e /proc/pressure/memory ]]; then
+	check "the starter watches its cgroup's memory pressure" logged 'watching memory pressure'
+else
+	echo "skip  memory pressure: the kernel has no PSI"
+fi
 check "the starter runs in supervisor" \
 	grep -qx "$main" "$root/supervisor/cgroup.procs"
 

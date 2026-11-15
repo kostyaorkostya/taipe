@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -73,6 +74,32 @@ impl Process {
         (starter + above.max(1)).min(Self::OOM_SCORE_ADJ_MAX)
     }
 
+    /// Returns the processes the starter may kill when the server stalls on
+    /// memory, in the out-of-memory killer's order; never the ingest worker,
+    /// which holds what collectors sent and have not seen stored.
+    fn expendable() -> Vec<Self> {
+        let mut processes: Vec<Self> = Self::VARIANTS
+            .iter()
+            .copied()
+            .filter(|&process| process != Self::IngestWorker)
+            .collect();
+        processes.sort_by_key(|process| Reverse(process.oom_score_adj(0)));
+        processes
+    }
+
+    /// Returns the first expendable process that holds more than its floor,
+    /// with what it holds, given what each `holds` and its `floor`.
+    pub(crate) fn to_relieve(
+        holds: impl Fn(Self) -> Option<u64>,
+        floor: impl Fn(Self) -> u64,
+    ) -> Option<(Self, u64)> {
+        Self::expendable().into_iter().find_map(|process| {
+            holds(process)
+                .filter(|&held| held > floor(process))
+                .map(|held| (process, held))
+        })
+    }
+
     /// Returns what this process keeps of the data directory at `data` and
     /// of the system, reporting to `sink`: each tree has one writer, and
     /// only the fronts and the admin server accept connections.
@@ -138,5 +165,42 @@ mod tests {
         assert_eq!(ranks(1000), [1000; 6]);
         assert_eq!(Process::QueryAcl.oom_score_adj(0), 200);
         assert_eq!(Process::IngestAcl.oom_score_adj(0), 200);
+    }
+
+    #[test]
+    fn the_first_expendable_process_past_its_floor_is_relieved() {
+        let floor = |_| 100;
+        let all_past = |_| Some(200);
+        assert_eq!(
+            Process::to_relieve(all_past, floor),
+            Some((Process::Indexer, 200))
+        );
+        let indexer_within = |process| match process {
+            Process::Indexer => Some(100),
+            Process::QueryWorker => None,
+            _ => Some(150),
+        };
+        assert_eq!(
+            Process::to_relieve(indexer_within, floor),
+            Some((Process::QueryFront, 150))
+        );
+        let only_ingest_past = |process| (process == Process::IngestWorker).then_some(500);
+        assert_eq!(Process::to_relieve(only_ingest_past, floor), None);
+    }
+
+    #[test]
+    fn under_pressure_the_indexer_goes_first_and_the_ingest_worker_never() {
+        assert_eq!(
+            Process::expendable(),
+            [
+                Process::Indexer,
+                Process::QueryWorker,
+                Process::QueryFront,
+                Process::IngestFront,
+                Process::IngestAcl,
+                Process::QueryAcl,
+                Process::Admin,
+            ]
+        );
     }
 }

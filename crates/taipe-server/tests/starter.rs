@@ -797,6 +797,18 @@ fn without_the_memory_controller_a_processs_private_memory_is_capped() {
 }
 
 #[test]
+fn the_starter_watches_the_hosts_memory_pressure_without_cgroups() {
+    let host = Path::new("/proc/pressure/memory");
+    if !host.exists() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    let watching = server.reported("watching memory pressure", 1);
+    assert_eq!(watching[0]["fields"]["path"], host.to_str().unwrap());
+}
+
+#[test]
 fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(

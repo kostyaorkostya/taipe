@@ -54,6 +54,7 @@ impl Cgroups {
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
     const MEMORY_EVENTS: &str = "memory.events";
+    const MEMORY_PRESSURE: &str = "memory.pressure";
     /// Written to `cgroup.procs`, moves the writer.
     const SELF: u8 = 0;
     const MAX: &str = "max";
@@ -164,6 +165,10 @@ impl Cgroups {
 
     pub fn leaf(&self, process: Process) -> PathBuf {
         self.server.join(process.name())
+    }
+
+    pub fn memory_pressure(&self) -> PathBuf {
+        self.server.join(Self::MEMORY_PRESSURE)
     }
 
     pub fn has(&self, controller: Controller) -> bool {

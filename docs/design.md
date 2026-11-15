@@ -1908,6 +1908,17 @@ supervisor give it, and warns of what they do not.
 - A process killed by `SIGKILL` while its cgroup's `memory.events`
   counts a new `oom_kill` is reported as killed by the out-of-memory
   killer, whether it ran past its own limit or the server or host ran out.
+- Where the kernel has pressure stall information (PSI), the starter acts
+  before the out-of-memory killer does. It arms a trigger on the server's
+  cgroup's `memory.pressure`, or the host's `/proc/pressure/memory`
+  without one: every task stalled on memory for 200 ms of a 2 s window,
+  the shortest window an unprivileged trigger takes, and the kernel
+  reports it at most once a window. When it fires, the starter kills the
+  first process in the out-of-memory killer's order whose resident memory
+  is past its floor, never the ingest worker, and reports the kill; the
+  group restarts as after any failure. Without PSI, as on the Raspberry Pi
+  kernels unless booted with `psi=1`, it reports that it cannot watch and
+  leaves the kernel to it.
 - Without the memory controller, as on the Raspberry Pi kernels, which
   boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added
   (docs/raspberry-pi.md lists what the server uses there and how to turn

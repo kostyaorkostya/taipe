@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::param::page_size;
 use rustix::process::{
     Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getrlimit, pidfd_open, pidfd_send_signal,
     prlimit,
@@ -36,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
+use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::watchdog::Supervisor;
 use crate::{ConfigError, Process, Role, ServerConfig};
@@ -190,6 +192,7 @@ struct Starter {
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
     cgroups: Option<Cgroups>,
+    pressure: Option<Pressure>,
     limits: Limits,
     /// The starter's own hard `RLIMIT_DATA`, which caps its processes' where
     /// no memory controller holds their memory.
@@ -218,6 +221,7 @@ impl Starter {
         config.validate()?;
         Trees::of(&config.data).create()?;
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
+        let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
@@ -258,6 +262,7 @@ impl Starter {
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
             cgroups,
+            pressure,
             limits,
             data_cap,
             oom_score_adj: Self::own_oom_score_adj(),
@@ -322,6 +327,56 @@ impl Starter {
             .map_or(0, |cgroups| cgroups.oom_kills(process))
     }
 
+    fn watch_pressure(cgroups: Option<&Cgroups>) -> Option<Pressure> {
+        let path = cgroups.map_or_else(|| Pressure::HOST.into(), Cgroups::memory_pressure);
+        match Pressure::arm(&path) {
+            Ok(pressure) => {
+                info!(path = %path.display(), "watching memory pressure");
+                Some(pressure)
+            }
+            Err(error) => {
+                warn!(path = %path.display(), %error, "cannot watch memory pressure");
+                None
+            }
+        }
+    }
+
+    fn feel_pressure(&mut self, events: PollFlags) {
+        if events.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+            warn!("the memory pressure trigger broke, no longer watching it");
+            self.pressure = None;
+            return;
+        }
+        if !events.contains(PollFlags::PRI) || self.stopping {
+            return;
+        }
+        let members = || self.groups.iter().flat_map(|group| &group.members);
+        let holds = |process| {
+            members()
+                .find(|member| member.role == process && member.status.is_none() && !member.killed)
+                .and_then(|member| Member::resident(member.child.id()))
+        };
+        let config = &self.shared.config;
+        let floor = |process: Process| process.memory_floor(config);
+        let Some((process, resident)) = Process::to_relieve(holds, floor) else {
+            warn!("the server stalls on memory, but no process holds more than its floor");
+            return;
+        };
+        let floor = floor(process);
+        for member in self.groups.iter_mut().flat_map(|group| &mut group.members) {
+            if member.role == process && member.status.is_none() {
+                warn!(
+                    role = process.name(),
+                    pid = member.child.id(),
+                    resident,
+                    floor,
+                    "killing under memory pressure"
+                );
+                member.kill();
+            }
+        }
+    }
+
     fn run(mut self) -> ExitCode {
         info!(
             ingest = %self.shared.ingest.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
@@ -367,14 +422,19 @@ impl Starter {
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
-        let signalled = {
+        let (signalled, pressed) = {
             let running = self
                 .groups
                 .iter()
                 .flat_map(|group| &group.members)
                 .filter(|member| member.status.is_none())
                 .map(|member| PollFd::new(&member.pidfd, PollFlags::IN));
+            let pressure = self
+                .pressure
+                .iter()
+                .map(|pressure| PollFd::new(pressure, PollFlags::PRI));
             let mut polled: Vec<PollFd<'_>> = iter::once(PollFd::new(&self.signals, PollFlags::IN))
+                .chain(pressure)
                 .chain(running)
                 .collect();
             match poll(&mut polled, timeout.as_ref()) {
@@ -382,10 +442,14 @@ impl Starter {
                 Err(rustix::io::Errno::INTR) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
-            !polled[0].revents().is_empty()
+            let pressed = self.pressure.as_ref().map(|_| polled[1].revents());
+            (!polled[0].revents().is_empty(), pressed)
         };
         if signalled && !self.signals.take()?.is_empty() {
             self.stop();
+        }
+        if let Some(events) = pressed {
+            self.feel_pressure(events);
         }
         for g in 0..self.groups.len() {
             for m in 0..self.groups[g].members.len() {
@@ -799,6 +863,12 @@ impl Group {
 }
 
 impl Member {
+    fn resident(pid: u32) -> Option<u64> {
+        let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        pages.checked_mul(page_size() as u64)
+    }
+
     fn send_stop(&mut self) {
         if self.status.is_none()
             && let Err(error) = Control::Stop.send(&self.control)
@@ -932,6 +1002,16 @@ fn sealed_copy(bytes: &[u8]) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_holds_its_resident_pages() {
+        let held = Member::resident(std::process::id()).unwrap();
+        assert!(
+            held > 0 && held.is_multiple_of(page_size() as u64),
+            "{held}"
+        );
+        assert_eq!(Member::resident(u32::MAX), None);
+    }
 
     #[test]
     fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
