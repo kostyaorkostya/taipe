@@ -16,6 +16,9 @@ repos=(
 	util-linux https://github.com/util-linux/util-linux
 	systemfd https://github.com/mitsuhiko/systemfd
 	listenfd https://github.com/mitsuhiko/listenfd
+	rust-landlock https://github.com/landlock-lsm/rust-landlock
+	seccompiler https://github.com/rust-vmm/seccompiler
+	rust-vmm https://github.com/rust-vmm/rust-vmm
 
 	compio https://github.com/compio-rs/compio
 	compio-website https://github.com/compio-rs/compio-website
@@ -33,6 +36,25 @@ repos=(
 	noise_spec https://github.com/noiseprotocol/noise_spec
 	wireguard-go https://github.com/WireGuard/wireguard-go
 	tailscale https://github.com/tailscale/tailscale
+	wireguard-linux https://git.zx2c4.com/wireguard-linux
+	amneziawg-go https://github.com/amnezia-vpn/amneziawg-go
+	amneziawg-linux-kernel-module https://github.com/amnezia-vpn/amneziawg-linux-kernel-module
+	amnezia-client https://github.com/amnezia-vpn/amnezia-client
+	amnezia-xray-core https://github.com/amnezia-vpn/amnezia-xray-core
+	libagw https://github.com/amnezia-vpn/libagw
+	tproxy https://github.com/amnezia-vpn/tproxy
+	REALITY https://github.com/XTLS/REALITY
+	obfs4 https://github.com/Yawning/obfs4
+	mtg https://github.com/9seconds/mtg
+	tdesktop https://github.com/telegramdesktop/tdesktop
+	monogram https://github.com/monogram-android/monogram
+
+	curve25519-dalek https://github.com/dalek-cryptography/curve25519-dalek
+	curve25519-dalek-elligator https://github.com/jmwample/curve25519-dalek
+	elligator2 https://github.com/adezdev/elligator2
+	fiat-crypto https://github.com/mit-plv/fiat-crypto
+	libcrux https://github.com/cryspen/libcrux
+	C2SP https://github.com/C2SP/C2SP
 
 	protobuf https://github.com/protocolbuffers/protobuf
 	prost https://github.com/tokio-rs/prost
@@ -40,8 +62,14 @@ repos=(
 
 	rusqlite https://github.com/rusqlite/rusqlite
 	sqlite https://github.com/sqlite/sqlite
+	sqlite-zstd https://github.com/phiresky/sqlite-zstd
+	zstd-rs https://github.com/gyscos/zstd-rs
+	libzstd-rs-sys https://github.com/trifectatechfoundation/libzstd-rs-sys
 
 	notify https://github.com/notify-rs/notify
+
+	gitleaks https://github.com/gitleaks/gitleaks
+	styleguide https://github.com/google/styleguide
 
 	claude-agent-sdk-python https://github.com/anthropics/claude-agent-sdk-python
 	claude-agent-sdk-typescript https://github.com/anthropics/claude-agent-sdk-typescript
