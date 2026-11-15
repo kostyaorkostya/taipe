@@ -1909,7 +1909,9 @@ supervisor give it, and warns of what they do not.
   counts a new `oom_kill` is reported as killed by the out-of-memory
   killer, whether it ran past its own limit or the server or host ran out.
 - Without the memory controller, as on the Raspberry Pi kernels, which
-  boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added,
+  boot with `cgroup_disable=memory` unless `cgroup_enable=memory` is added
+  (docs/raspberry-pi.md lists what the server uses there and how to turn
+  it on),
   the starter caps each process's private writable memory (`RLIMIT_DATA`,
   set with `prlimit` before the start signal) at the same limit, or the
   starter's own hard limit if lower, which it cannot raise unprivileged,

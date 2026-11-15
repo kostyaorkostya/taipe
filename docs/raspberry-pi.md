@@ -1,0 +1,47 @@
+# Raspberry Pi: kernel wishlist
+
+What the server would like from the Raspberry Pi vendor kernels (the
+`rpi-*` branches of raspberrypi/linux, `bcm2711_defconfig` and
+`bcm2712_defconfig`) and their systems. The server runs without each item
+and uses it once it is there; docs/design.md says what it does in its
+absence.
+
+## On the boot command line
+
+These ask only for a line in `/boot/firmware/cmdline.txt` and a reboot.
+
+- The memory cgroup controller, `cgroup_enable=memory`: for each
+  process's `memory.max`, the ingest worker's `memory.low`, and the report
+  of a process the out-of-memory killer took, rather than the coarser
+  `RLIMIT_DATA` cap. The kernels may build it yet have the firmware's
+  device tree disable it (`cgroup_disable=memory`), which this undoes
+  (raspberrypi/linux commit 412401c, issue 6980).
+  Check: `cat /sys/fs/cgroup/cgroup.controllers` lists `memory`.
+- Pressure stall information, `psi=1`: so that the starter can kill the
+  most expendable process when the server stalls on memory, before the
+  out-of-memory killer acts. The kernels may build it yet leave it off
+  (`CONFIG_PSI_DEFAULT_DISABLED=y`).
+  Check: `ls /proc/pressure` lists `memory`.
+
+## In the kernel build
+
+- Landlock, `CONFIG_SECURITY_LANDLOCK=y`, in the active LSM list: so that
+  each process is confined to the files and TCP ports its role needs,
+  which also holds for the operations io_uring runs, past seccomp. The
+  list is `CONFIG_LSM`, or `lsm=` on the command line, which can name only
+  LSMs built in, such as `lsm=landlock,apparmor`; an empty `CONFIG_LSM`
+  leaves every LSM but capabilities inactive.
+  Check: `/sys/kernel/security/lsm` lists `landlock`.
+- Linux 7.0 or later: so that each process can restrict the io_uring
+  operations it may submit, as seccomp restricts its system calls
+  (`IORING_REGISTER_RESTRICTIONS` and `IORING_REGISTER_BPF_FILTER` without
+  a ring, inherited by its threads and rings; see docs/design.md on
+  io_uring).
+
+## In the system
+
+- systemd 258 or later: so that a unit can combine `DelegateSubgroup=` with
+  `ProtectControlGroups=private` (systemd commit f8f67eab70); 257 roots the
+  cgroup namespace at the subgroup. The example unit,
+  docs/taipe-server.service, sets no `DelegateSubgroup=` and works with
+  either.
