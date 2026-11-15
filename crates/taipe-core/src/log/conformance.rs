@@ -15,7 +15,7 @@ use bytes::Bytes;
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, EntryMeta, Harness, Head, IdentityId,
     Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub,
-    StreamId, TopicId, Unredacted,
+    StreamId, TopicId, TrainError, Trainable, Unredacted,
 };
 
 #[macro_export]
@@ -59,6 +59,14 @@ macro_rules! log_conformance {
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
+            a_new_log_has_nothing_trainable,
+            the_start_of_each_whole_kept_line_is_trainable,
+            training_on_too_small_a_sample_is_refused,
+            training_records_the_trainable_bytes_it_was_trained_at,
+            a_sample_takes_the_newest_entries_up_to_its_size,
+            a_training_on_stale_numbers_trains_nothing,
+            a_training_with_nothing_appended_since_trains_nothing,
+            training_again_moves_trained_on,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -920,4 +928,138 @@ pub fn removing_a_topic_without_a_log_changes_nothing(logs: &mut dyn Logs) {
     logs.create(TOPIC_B).expect("create");
     logs.remove(TOPIC_A).expect("remove");
     assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Returns `count` distinct transcript-shaped lines of about 500 bytes,
+/// numbered from `first`.
+#[must_use]
+pub fn records(first: usize, count: usize) -> Vec<Vec<u8>> {
+    (first..first + count)
+        .map(|i| {
+            format!(
+                "{{\"type\":\"assistant\",\"uuid\":\"{i:08x}-{:04x}\",\"cwd\":\"/home/a/{}\",\
+                 \"message\":{{\"role\":\"assistant\",\"content\":\"step {i}: {}\"}}}}\n",
+                i * 7919 % 65_521,
+                i % 13,
+                "lorem ipsum dolor ".repeat(i % 17 + 12),
+            )
+            .into_bytes()
+        })
+        .collect()
+}
+
+fn push_records(log: &mut dyn Log, records: &[Vec<u8>]) -> u64 {
+    push(log, &stream(1, "a"), "h", records);
+    records.iter().map(|record| record.len() as u64).sum()
+}
+
+fn trainable(log: &dyn Log) -> Trainable {
+    log.trainable().expect("trainable")
+}
+
+pub fn a_new_log_has_nothing_trainable(log: &mut dyn Log) {
+    assert_eq!(trainable(log), Trainable::default());
+}
+
+pub fn the_start_of_each_whole_kept_line_is_trainable(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let wide = "x".repeat(40 << 10);
+    let head = seed(log, &s, &["one\n", &wide]);
+    let head = commit(log, &s, after(head, &[SECRET_LINE]));
+    let stub = Line::Stub {
+        prefix: Bytes::from_static(b"{\"a\""),
+        suffix: Bytes::from_static(b"}\n"),
+        len: 1 << 30,
+        digest: Digest::of(b"elsewhere"),
+    };
+    let append = Append::continuing(head, harness("test"), vec![stub]);
+    commit(log, &s, append.clone());
+    assert!(matches!(apply(log, &s, append), Appended::Duplicate(_)));
+    assert_eq!(
+        trainable(log),
+        Trainable {
+            bytes: 4 + (16 << 10) + REDACTED_LINE.len() as u64,
+            trained: 0
+        }
+    );
+}
+
+pub fn training_on_too_small_a_sample_is_refused(log: &mut dyn Log) {
+    push_records(log, &records(0, 10));
+    assert!(matches!(
+        log.train(0, 2 * MIB),
+        Err(TrainError::TooSmall { entries: 10, .. })
+    ));
+    let wide = "x".repeat(20 << 10);
+    push(log, &stream(1, "b"), "h", &[&wide; 6]);
+    assert!(matches!(
+        log.train(0, (16 << 10) * 6),
+        Err(TrainError::TooSmall { entries: 6, .. })
+    ));
+    assert_eq!(trainable(log).trained, 0);
+}
+
+pub fn training_records_the_trainable_bytes_it_was_trained_at(log: &mut dyn Log) {
+    let bytes = push_records(log, &records(0, 400));
+    let trained = log.train(0, 2 * MIB).expect("train").expect("trained");
+    assert_eq!(trained.trained, bytes);
+    assert_eq!(trained.entries, 400);
+    assert_eq!(trained.sample, bytes);
+    assert_eq!(
+        trainable(log),
+        Trainable {
+            bytes,
+            trained: bytes
+        }
+    );
+}
+
+pub fn a_sample_takes_the_newest_entries_up_to_its_size(log: &mut dyn Log) {
+    let records = records(0, 400);
+    push_records(log, &records);
+    let budget = 100 << 10;
+    let trained = log.train(0, budget).expect("train").expect("trained");
+    let mut left = budget;
+    let newest = records
+        .iter()
+        .rev()
+        .take_while(|record| {
+            let taken = left > 0;
+            left = left.saturating_sub(record.len() as u64);
+            taken
+        })
+        .count();
+    assert_eq!(trained.sample, budget);
+    assert_eq!(trained.entries, newest as u64);
+}
+
+pub fn a_training_on_stale_numbers_trains_nothing(log: &mut dyn Log) {
+    push_records(log, &records(0, 400));
+    assert_eq!(log.train(5, 2 * MIB).unwrap(), None);
+    let trained = log.train(0, 2 * MIB).unwrap().expect("trained");
+    assert_eq!(log.train(0, 2 * MIB).unwrap(), None);
+    assert_eq!(trainable(log).trained, trained.trained);
+}
+
+pub fn a_training_with_nothing_appended_since_trains_nothing(log: &mut dyn Log) {
+    push_records(log, &records(0, 400));
+    let trained = log.train(0, 2 * MIB).unwrap().expect("trained");
+    assert_eq!(log.train(trained.trained, 2 * MIB).unwrap(), None);
+}
+
+pub fn training_again_moves_trained_on(log: &mut dyn Log) {
+    let first = push_records(log, &records(0, 400));
+    log.train(0, 2 * MIB).unwrap().expect("trained");
+    let more = push_records(log, &records(400, 400));
+    assert_eq!(
+        trainable(log),
+        Trainable {
+            bytes: first + more,
+            trained: first
+        }
+    );
+    let again = log.train(first, 2 * MIB).unwrap().expect("trained");
+    assert_eq!(again.trained, first + more);
 }

@@ -10,6 +10,7 @@ mod read;
 mod reader;
 mod readers;
 mod registry;
+mod sample;
 mod schema;
 mod search;
 mod sql;

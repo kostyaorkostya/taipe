@@ -6,6 +6,7 @@ mod redact;
 mod rules;
 mod scrub;
 mod topic;
+mod training;
 
 use std::error::Error;
 use std::ops::Range;
@@ -18,6 +19,7 @@ pub use memory::{MemoryLog, MemoryLogs};
 pub use redact::{PLACEHOLDER, Redact, Unredacted};
 pub use scrub::{Problem, ProblemKind, Report, Scrub, TopicProblem};
 pub use topic::{Leaf, TopicId};
+pub use training::{Sampling, TrainError, Trainable, Trained};
 
 /// What implementations of [`LogWrite`], [`LogRead`] and [`Scrub`] share, so
 /// that they decide appends, lay out entries and check stored ones alike.
@@ -46,6 +48,19 @@ pub trait LogWrite {
         append: Append,
         redact: &dyn Redact,
     ) -> Result<Appended, AppendError>;
+
+    fn trainable(&self) -> Result<Trainable, StorageError>;
+
+    /// Trains how the log stores the lines appended from now on, on what
+    /// [`Sampling`] takes of its entries within `sample` bytes. Returns
+    /// `None` without training unless [`Trainable::trains_at`] `trained`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrainError::TooSmall`] if the sample is too small,
+    /// [`TrainError::Failed`] if nothing could be trained from it, and
+    /// [`TrainError::Storage`] if the store fails.
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError>;
 }
 
 /// Every topic's log, as their writer reaches them.

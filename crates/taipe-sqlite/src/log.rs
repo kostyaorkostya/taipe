@@ -6,13 +6,16 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
     Append, AppendError, Appended, Digest, Entry, EntryMeta, Harness, Head, Kept, LogRead,
-    LogWrite, Lsn, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
+    LogWrite, Lsn, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId, TrainError,
+    Trainable, Trained,
 };
+use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
-use crate::codec::Encoder;
-use crate::error::Result;
+use crate::codec::{DictionaryId, Encoder};
+use crate::error::{Error, Result};
 use crate::read::LogDb;
+use crate::sample::Sample;
 use crate::schema;
 use crate::sql::{RowExt, path_bytes};
 
@@ -87,6 +90,42 @@ impl SqliteLog {
         writer.commit()?;
         Ok(appended)
     }
+
+    fn stored_trainable(&self) -> Result<Trainable> {
+        Ok(self
+            .db
+            .conn()
+            .prepare_cached(
+                "SELECT trainable,
+                        (SELECT coalesce(max(trained), 0) FROM dictionaries) AS trained
+                 FROM topic",
+            )?
+            .query_row([], |row| {
+                Ok(Trainable {
+                    bytes: row.get("trainable")?,
+                    trained: row.get("trained")?,
+                })
+            })?)
+    }
+
+    fn insert_dictionary(&self, trained: u64, dictionary: &[u8]) -> Result<DictionaryId> {
+        Ok(self
+            .db
+            .conn()
+            .prepare_cached(
+                "INSERT INTO dictionaries (trained, bytes, digest)
+                 VALUES (:trained, :bytes, :digest)
+                 RETURNING id",
+            )?
+            .query_row(
+                named_params! {
+                    ":trained": trained,
+                    ":bytes": dictionary,
+                    ":digest": Digest::of(dictionary).as_bytes(),
+                },
+                |row| row.get("id"),
+            )?)
+    }
 }
 
 impl LogWrite for SqliteLog {
@@ -102,6 +141,27 @@ impl LogWrite for SqliteLog {
     ) -> Result<Appended, AppendError> {
         let verified = append.verify(redact)?;
         Ok(self.append_verified(stream, &verified)?)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        Ok(self.stored_trainable()?)
+    }
+
+    /// Trains a zstd dictionary and compresses the lines appended from now
+    /// on with it.
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
+        let trainable = self.stored_trainable()?;
+        if !trainable.trains_at(trained) {
+            return Ok(None);
+        }
+        let mut taken = Sample::new(sample, trainable).map_err(Error::from)?;
+        self.db.fill(&mut taken)?;
+        let (dictionary, trained) = taken.train(trainable)?;
+        let id = self.insert_dictionary(trainable.bytes, &dictionary)?;
+        if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
+            warn!(%error, "the new dictionary could not be loaded; lines are stored without one");
+        }
+        Ok(Some(trained))
     }
 }
 
@@ -368,11 +428,11 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Append, Appended, Digest, Harness, Kept, Line, LogRead, LogWrite, Lsn, ReadLimit, TopicId,
-        Unredacted,
+        Append, Appended, Digest, Harness, Head, Kept, Line, LogRead, LogWrite, Lsn, PLACEHOLDER,
+        ReadLimit, TopicId, Unredacted,
     };
 
-    use taipe_core::log::conformance::{push, stream};
+    use taipe_core::log::conformance::{RedactSecret, SECRET, push, records, stream};
 
     use super::SqliteLog;
     use crate::SqliteReader;
@@ -549,6 +609,108 @@ mod tests {
             .query_row("SELECT trainable FROM topic", [], |row| row.get(0))
             .unwrap();
         assert_eq!(trainable, 4 + (16 << 10));
+    }
+
+    fn stored_bytes(log: &SqliteLog, after: u64) -> u64 {
+        log.db
+            .conn()
+            .query_row(
+                "SELECT sum(length(bytes)) FROM entries WHERE lsn > ?1",
+                [after],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn lines_appended_after_training_are_smaller_and_read_back_whole() {
+        let stream = stream(1, "a");
+        let mut trained = in_memory();
+        let mut untrained = in_memory();
+        for log in [&mut trained, &mut untrained] {
+            push(log, &stream, "claude-code", &records(0, 400));
+        }
+        trained.train(0, 1 << 20).unwrap().expect("trained");
+        for log in [&mut trained, &mut untrained] {
+            push(log, &stream, "claude-code", &records(400, 100));
+        }
+
+        assert_eq!(dictionaries_used(&trained)[400..], [Some(1); 100]);
+        assert!(stored_bytes(&trained, 400) < stored_bytes(&untrained, 400) * 3 / 4);
+        let read: Vec<Kept> = trained
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.kept)
+            .collect();
+        let written: Vec<Kept> = records(0, 500)
+            .into_iter()
+            .map(|record| Kept::Whole(Bytes::from(record)))
+            .collect();
+        assert_eq!(read, written);
+    }
+
+    #[test]
+    fn entries_read_back_whole_across_trained_dictionaries_in_any_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let stream = stream(1, "a");
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
+        push(&mut log, &stream, "claude-code", &records(0, 400));
+        let first = log.train(0, 1 << 20).unwrap().expect("trained");
+        push(&mut log, &stream, "claude-code", &records(400, 100));
+        log.train(first.trained, 1 << 20).unwrap().expect("trained");
+        push(&mut log, &stream, "claude-code", &records(500, 100));
+        let used = dictionaries_used(&log);
+        assert_eq!((used[0], used[450], used[550]), (None, Some(1), Some(2)));
+        drop(log);
+
+        let reader = SqliteReader::open(&path).unwrap();
+        let written = records(0, 600);
+        let numbered: Vec<(&Vec<u8>, Lsn)> = written.iter().zip((1..).map(Lsn)).collect();
+        for &(record, lsn) in numbered.iter().rev().chain(&numbered) {
+            let entry = reader.read(lsn, ReadLimit::entries(1)).unwrap();
+            let expected = Kept::Whole(Bytes::copy_from_slice(record));
+            assert_eq!(entry[0].kept, expected, "entry {lsn:?}");
+        }
+    }
+
+    #[test]
+    fn a_dictionary_holds_nothing_redaction_removed() {
+        let mut log = in_memory();
+        let stream = stream(1, "a");
+        let secret_records: Vec<Vec<u8>> = records(0, 400)
+            .into_iter()
+            .map(|record| [&record[..record.len() - 1], SECRET.as_bytes(), b"\n"].concat())
+            .collect();
+        let mut head = log.head(&stream).unwrap().unwrap_or(Head::empty(0));
+        for record in &secret_records {
+            let line = Line::Whole(Bytes::copy_from_slice(record));
+            let append = Append::continuing(head, Harness::from("claude-code"), vec![line]);
+            let Appended::Committed(next) = log.append(&stream, append, &RedactSecret).unwrap()
+            else {
+                panic!("not committed");
+            };
+            head = next;
+        }
+        log.train(0, 1 << 20).unwrap().expect("trained");
+
+        let dictionary: Vec<u8> = log
+            .db
+            .conn()
+            .query_row("SELECT bytes FROM dictionaries", [], |row| row.get(0))
+            .unwrap();
+        let secret = SECRET.as_bytes();
+        assert!(
+            !dictionary
+                .windows(secret.len())
+                .any(|window| window == secret)
+        );
+        assert!(
+            dictionary
+                .windows(PLACEHOLDER.len())
+                .any(|window| window == PLACEHOLDER)
+        );
     }
 
     #[test]

@@ -87,7 +87,7 @@ mod tests {
     use taipe_core::log::{
         Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn,
         ProblemKind, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
-        TopicProblem,
+        TopicProblem, TrainError, Trainable, Trained,
     };
     use tempfile::TempDir;
 
@@ -114,6 +114,14 @@ mod tests {
             redact: &dyn Redact,
         ) -> Result<Appended, AppendError> {
             self.writer.append(stream, append, redact)
+        }
+
+        fn trainable(&self) -> Result<Trainable, StorageError> {
+            self.writer.trainable()
+        }
+
+        fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
+            self.writer.train(trained, sample)
         }
     }
 

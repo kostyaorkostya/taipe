@@ -13,7 +13,7 @@ rusqlite.workspace = true
 taipe-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-zstd.workspace = true
+zstd = { workspace = true, features = ["zdict_builder"] }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -4,7 +4,8 @@ use std::ops::Range;
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
     Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn,
-    ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
+    ReadLimit, Redact, Report, Sampling, Scrub, StorageError, StreamId, TopicId, TrainError,
+    Trainable, Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -61,6 +62,7 @@ pub struct MemoryLog {
     seed: Digest,
     entries: Entries,
     streams: HashMap<StreamId, Vec<Generation>>,
+    trainable: Trainable,
 }
 
 #[derive(Debug)]
@@ -76,6 +78,7 @@ impl MemoryLog {
             seed: topic.seed(),
             entries: Entries::default(),
             streams: HashMap::new(),
+            trainable: Trainable::default(),
         }
     }
 
@@ -105,6 +108,7 @@ impl MemoryLog {
             .map_or((Lsn(0), self.seed), |last| (last.lsn, last.topic_chain));
         for entry in verified.commit(stream, base, last, topic_chain) {
             generation.lsns.push(entry.lsn);
+            self.trainable.bytes += entry.kept.trainable();
             self.entries.0.push(entry.to_entry());
         }
         generation.head = verified.end(base);
@@ -133,6 +137,27 @@ impl LogWrite for MemoryLog {
             Verdict::Duplicate(head) => Appended::Duplicate(head),
             Verdict::Conflict(head) => Appended::Conflict(head),
         })
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        Ok(self.trainable)
+    }
+
+    /// Makes no dictionary, but samples and keeps the numbers as a store does.
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
+        if !self.trainable.trains_at(trained) {
+            return Ok(None);
+        }
+        let mut sampling = Sampling::new(sample);
+        for entry in self.entries.0.iter().rev() {
+            if sampling.is_full() {
+                break;
+            }
+            sampling.take(&entry.kept);
+        }
+        let trained = sampling.check()?.trained(self.trainable, 0);
+        self.trainable.trained = self.trainable.bytes;
+        Ok(Some(trained))
     }
 }
 

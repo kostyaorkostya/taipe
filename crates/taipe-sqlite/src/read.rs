@@ -12,6 +12,7 @@ use taipe_core::log::{
 
 use crate::codec::{Decoder, DictionaryId};
 use crate::error::Result;
+use crate::sample::Sample;
 use crate::schema;
 use crate::sql::{RowExt, bound, path_bytes};
 
@@ -68,6 +69,30 @@ impl LogDb {
             .prepare_cached("SELECT max(id) FROM dictionaries")?
             .query_row([], |row| row.get::<_, Option<DictionaryId>>(0))?;
         latest.map(|id| Ok((id, self.dictionary(id)?))).transpose()
+    }
+
+    /// Fills `sample` from the newest entries back, passing over those that
+    /// cannot be decoded, which the scrub reports, so that one damaged entry
+    /// does not stop the log from training.
+    pub fn fill(&self, sample: &mut Sample) -> Result<()> {
+        let mut decoder = self.decoder.borrow_mut();
+        let mut statement = self.conn.prepare_cached(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM entries e
+              JOIN streams s ON s.id = e.stream
+              JOIN harnesses h ON h.id = e.harness
+              ORDER BY e.lsn DESC",
+        ))?;
+        let mut rows = statement.query([])?;
+        while !sample.is_full()
+            && let Some(row) = rows.next()?
+        {
+            if let Ok(entry) = self.entry(row, &mut decoder) {
+                sample.push(&entry.kept);
+            }
+        }
+        Ok(())
     }
 
     /// Returns the bytes of dictionary `id`, refusing them unless they match

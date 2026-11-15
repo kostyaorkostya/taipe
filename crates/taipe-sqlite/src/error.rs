@@ -1,6 +1,6 @@
 use std::io;
 
-use taipe_core::log::{AppendError, StorageError};
+use taipe_core::log::{AppendError, StorageError, TrainError};
 use taipe_core::registry::ChangeError;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +47,12 @@ impl Error {
             Self::Sqlite(error)
                 if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         )
+    }
+}
+
+impl From<Error> for TrainError {
+    fn from(error: Error) -> Self {
+        Self::Storage(error.into())
     }
 }
 
