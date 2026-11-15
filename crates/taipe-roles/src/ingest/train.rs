@@ -16,12 +16,13 @@ impl Training {
     const FIRST: u64 = 256 << 10;
     const GAP: u64 = 32 << 20;
     const SAMPLE: u64 = 2 << 20;
+    const GROWTH: u64 = 3;
 
     /// A log that trained, or failed to, at `at` trains again at four times
     /// it, up to [`Self::GAP`] later: a mature topic gains little from
     /// retraining.
     fn threshold(at: u64) -> u64 {
-        at.saturating_mul(3).clamp(Self::FIRST, Self::GAP)
+        at.saturating_mul(Self::GROWTH).clamp(Self::FIRST, Self::GAP)
     }
 
     pub fn observe(&mut self, topic: TopicId, trainable: Trainable) -> Option<Train> {
