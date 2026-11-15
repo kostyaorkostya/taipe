@@ -93,7 +93,7 @@ impl<T: Wire<Message = Bytes>> Wire for Option<T> {
     type Message = Bytes;
 
     fn into_wire(self) -> Bytes {
-        self.map(Wire::into_wire).unwrap_or_default()
+        self.map_or_default(Wire::into_wire)
     }
 
     fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
