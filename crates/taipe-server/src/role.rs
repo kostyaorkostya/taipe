@@ -54,6 +54,25 @@ impl Process {
         self.into()
     }
 
+    /// The bound of `oom_score_adj` either way (`proc_pid_oom_score_adj(5)`).
+    const OOM_SCORE_ADJ_MAX: i32 = 1000;
+
+    /// Returns the process's `oom_score_adj` given the starter's: its rank's
+    /// part of the range above `starter`, as unprivileged it cannot go below
+    /// it.
+    pub(crate) fn oom_score_adj(self, starter: i32) -> i32 {
+        let rank = match self {
+            Self::Indexer => 800,
+            Self::QueryWorker => 600,
+            Self::QueryFront => 400,
+            Self::IngestFront => 300,
+            Self::IngestAcl | Self::QueryAcl | Self::Admin => 200,
+            Self::IngestWorker => 100,
+        };
+        let above = (Self::OOM_SCORE_ADJ_MAX - starter) * rank / Self::OOM_SCORE_ADJ_MAX;
+        (starter + above.max(1)).min(Self::OOM_SCORE_ADJ_MAX)
+    }
+
     /// Returns what this process keeps of the data directory at `data` and
     /// of the system, reporting to `sink`: each tree has one writer, and
     /// only the fronts and the admin server accept connections.
@@ -87,5 +106,37 @@ impl Process {
             Some(socket) => sandbox.socket(socket),
             None => sandbox,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ranks(starter: i32) -> Vec<i32> {
+        [
+            Process::Indexer,
+            Process::QueryWorker,
+            Process::QueryFront,
+            Process::IngestFront,
+            Process::Admin,
+            Process::IngestWorker,
+        ]
+        .into_iter()
+        .map(|process| process.oom_score_adj(starter))
+        .collect()
+    }
+
+    #[test]
+    fn processes_rank_above_the_starter_in_its_part_of_the_range() {
+        assert_eq!(ranks(0), [800, 600, 400, 300, 200, 100]);
+        assert_eq!(ranks(500), [900, 800, 700, 650, 600, 550]);
+        assert_eq!(ranks(-500), [700, 400, 100, -50, -200, -350]);
+        assert_eq!(ranks(-1000), [600, 200, -200, -400, -600, -800]);
+        assert_eq!(ranks(999), [1000; 6]);
+        assert_eq!(ranks(998), [999; 6]);
+        assert_eq!(ranks(1000), [1000; 6]);
+        assert_eq!(Process::QueryAcl.oom_score_adj(0), 200);
+        assert_eq!(Process::IngestAcl.oom_score_adj(0), 200);
     }
 }

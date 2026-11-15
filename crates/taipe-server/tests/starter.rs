@@ -724,6 +724,23 @@ fn the_starter_reports_each_processs_limits() {
 }
 
 #[test]
+fn the_out_of_memory_killer_takes_the_indexer_first_and_the_ingest_worker_last() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    let adj = |pid: u32| -> i32 {
+        let adj = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"));
+        adj.unwrap().trim().parse().unwrap()
+    };
+    let of = |process: Process| adj(server.pid_of(process.name()).cast_unsigned());
+    let (indexer, ingest) = (of(Process::Indexer), of(Process::IngestWorker));
+    let starter = adj(server.starter.id());
+    assert!(
+        indexer > ingest && ingest > starter,
+        "{indexer} > {ingest} > {starter}"
+    );
+}
+
+#[test]
 fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(

@@ -180,6 +180,7 @@ struct Starter {
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
     cgroups: Option<Cgroups>,
+    oom_score_adj: i32,
 }
 
 impl Starter {
@@ -239,6 +240,17 @@ impl Starter {
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
             cgroups,
+            oom_score_adj: Self::own_oom_score_adj(),
+        })
+    }
+
+    fn own_oom_score_adj() -> i32 {
+        let read = fs::read_to_string("/proc/self/oom_score_adj")
+            .map_err(|error| error.to_string())
+            .and_then(|adj| adj.trim().parse::<i32>().map_err(|error| error.to_string()));
+        read.unwrap_or_else(|error| {
+            warn!(%error, "cannot read the starter's oom_score_adj, ranking from 0");
+            0
         })
     }
 
@@ -608,6 +620,13 @@ impl Starter {
                 return Err(error);
             }
         };
+        let ranked = fs::write(
+            format!("/proc/{}/oom_score_adj", child.id()),
+            role.oom_score_adj(self.oom_score_adj).to_string(),
+        );
+        if let Err(error) = ranked {
+            warn!(role = role.name(), %error, "cannot rank the process for the out-of-memory killer");
+        }
         info!(role = role.name(), pid = child.id(), "spawned");
         Ok(Member {
             role,

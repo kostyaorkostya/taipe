@@ -1814,8 +1814,8 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: the kill order, the report of a kill for memory and the
-limits without the memory controller.
+Not built yet: the report of a kill for memory and the limits without the
+memory controller.
 
 The starter caps each process's memory, so that a runaway parse kills the
 indexer alone, and the server's memory and CPU as a whole, and ranks its
@@ -1888,8 +1888,12 @@ supervisor give it, and warns of what they do not.
 - When the host or the server as a whole runs out, the kernel kills by
   size and `oom_score_adj`, which the starter sets for each process: the
   indexer first, then the query worker, the query front, the ingest front,
-  the ACL servers and the admin server, and the ingest worker last. Raising
-  it needs no privilege; the unit's `OOMScoreAdjust=` sets the starter's.
+  the ACL servers and the admin server, and the ingest worker last, each
+  before the starter. Raising it needs no privilege but lowering it below
+  what a privileged supervisor set does, so each process takes its rank's
+  part of the range above the starter's own, which the unit's
+  `OOMScoreAdjust=` sets, and at least one above it short of 1000, where
+  the ranks meet.
 - A process killed while its cgroup's `memory.events` counts a new
   `oom_kill` is reported as killed for its memory.
 - Without the memory controller, as on the Raspberry Pi kernels, which
