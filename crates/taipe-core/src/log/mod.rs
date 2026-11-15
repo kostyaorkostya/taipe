@@ -306,6 +306,21 @@ pub enum Kept {
 }
 
 impl Kept {
+    /// Bytes of each whole entry a log trains on: a dictionary helps the
+    /// start of a frame most, and on Claude Code transcripts this cap trained
+    /// better dictionaries than whole lines or than leaving long ones out.
+    pub const TRAINABLE_PREFIX: u64 = 16 << 10;
+
+    /// Returns what this entry adds to its log's trainable bytes: none for a
+    /// stub, whose line is too long to resemble the rest.
+    #[must_use]
+    pub fn trainable(&self) -> u64 {
+        match self {
+            Self::Whole(_) => self.len().min(Self::TRAINABLE_PREFIX),
+            Self::Stub { .. } => 0,
+        }
+    }
+
     /// Returns the number of bytes kept.
     #[must_use]
     pub fn len(&self) -> u64 {

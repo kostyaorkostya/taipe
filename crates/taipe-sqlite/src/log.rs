@@ -245,7 +245,9 @@ impl<'c> Writer<'c> {
                      :dictionary, :bytes, :suffix_len, :redacted_len, :len, :stored_digest,
                      :topic_chain)",
         )?;
+        let mut trainable = 0;
         for entry in verified.commit(stream, base, last, topic_chain) {
+            trainable += entry.kept.trainable();
             let (kept, suffix_len) = match &entry.kept {
                 Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None),
                 Kept::Stub { prefix, suffix } => (
@@ -274,6 +276,9 @@ impl<'c> Writer<'c> {
                     .then_some(leaf.stored_digest.as_bytes()),
             })?;
         }
+        self.tx
+            .prepare_cached("UPDATE topic SET trainable = trainable + :trainable")?
+            .execute(named_params! { ":trainable": trainable })?;
         Ok(end)
     }
 
@@ -362,7 +367,10 @@ impl StoredDigests for CurrentGeneration<'_> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, ReadLimit, TopicId};
+    use taipe_core::log::{
+        Append, Appended, Digest, Harness, Kept, Line, LogRead, LogWrite, Lsn, ReadLimit, TopicId,
+        Unredacted,
+    };
 
     use taipe_core::log::conformance::{push, stream};
 
@@ -511,6 +519,36 @@ mod tests {
                 Kept::Whole(Bytes::from_static(b"x\n"))
             ]
         );
+    }
+
+    #[test]
+    fn appends_count_the_start_of_each_whole_line_as_trainable() {
+        let mut log = in_memory();
+        let stream = stream(1, "a");
+        let wide = vec![b'x'; 40 << 10];
+        let head = push(&mut log, &stream, "claude-code", &[&b"one\n"[..], &wide]);
+        let stub = Line::Stub {
+            prefix: Bytes::from_static(b"{\"a\""),
+            suffix: Bytes::from_static(b"}\n"),
+            len: 1 << 30,
+            digest: Digest::of(b"elsewhere"),
+        };
+        let append = Append::continuing(head, Harness::from("claude-code"), vec![stub]);
+        assert!(matches!(
+            log.append(&stream, append.clone(), &Unredacted).unwrap(),
+            Appended::Committed(_)
+        ));
+        assert!(matches!(
+            log.append(&stream, append, &Unredacted).unwrap(),
+            Appended::Duplicate(_)
+        ));
+
+        let trainable: u64 = log
+            .db
+            .conn()
+            .query_row("SELECT trainable FROM topic", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(trainable, 4 + (16 << 10));
     }
 
     #[test]

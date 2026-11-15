@@ -233,7 +233,8 @@ CREATE TABLE entries (
 ) STRICT;
 
 CREATE TABLE topic (
-    id BLOB NOT NULL CHECK (length(id) = 16)
+    id BLOB NOT NULL CHECK (length(id) = 16),
+    trainable INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 ",
 );
