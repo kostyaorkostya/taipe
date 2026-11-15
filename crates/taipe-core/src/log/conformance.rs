@@ -15,7 +15,7 @@ use bytes::Bytes;
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, Entry, EntryMeta, Harness, Head, IdentityId,
     Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub,
-    StreamId, TopicId, TrainError, Trainable, Unredacted,
+    StorageError, StreamId, TopicId, TrainError, Trainable, Unredacted,
 };
 
 #[macro_export]
@@ -928,6 +928,27 @@ pub fn removing_a_topic_without_a_log_changes_nothing(logs: &mut dyn Logs) {
     logs.create(TOPIC_B).expect("create");
     logs.remove(TOPIC_A).expect("remove");
     assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
+}
+
+/// Logs holding one topic's log, which create and remove none.
+pub struct OneTopic<L>(pub TopicId, pub L);
+
+impl<L: LogWrite> Logs for OneTopic<L> {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Ok((topic == self.0).then_some(&mut self.1 as &mut dyn LogWrite))
+    }
+
+    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("these logs hold one topic only"))
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs hold one topic only"))
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(vec![self.0])
+    }
 }
 
 const MIB: u64 = 1 << 20;

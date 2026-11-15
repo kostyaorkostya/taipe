@@ -14,7 +14,7 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
 use taipe_core::index::Timestamp;
-use taipe_core::log::conformance::records;
+use taipe_core::log::conformance::{OneTopic, records};
 use taipe_core::log::{
     self, Appended, Entry, Harness, IdentityId, Line, LogRead, LogWrite, Lsn, MemoryLog,
     MemoryLogs, ReadLimit, StorageError, StreamId, TopicId,
@@ -133,28 +133,32 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
     client
 }
 
-type Served = thread::JoinHandle<MemoryLogs>;
+type Served<L = MemoryLogs> = thread::JoinHandle<L>;
 
 /// The ingest worker's thread and the task that drives the front's channel to
 /// it.
-struct Running {
-    served: Served,
+struct Running<L = MemoryLogs> {
+    served: Served<L>,
     driver: compio::runtime::JoinHandle<Result<(), taipe_ipc::Error>>,
 }
 
-impl Running {
+impl<L> Running<L> {
     /// Returns the worker's logs once every holder of the channel is gone.
-    async fn logs(self) -> MemoryLogs {
+    async fn logs(self) -> L {
         self.driver.await.unwrap().unwrap();
         self.served.join().unwrap()
     }
 }
 
 fn worker() -> (UnixStream, Served) {
+    let mut logs = MemoryLogs::default();
+    logs.create(TOPIC);
+    worker_with(logs)
+}
+
+fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Served<L>) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = thread::spawn(move || {
-        let mut logs = MemoryLogs::default();
-        logs.create(TOPIC);
         let mut registry = MemoryRegistry::new().reader();
         let config = ingest::Config {
             rules: Vec::new(),
@@ -167,6 +171,17 @@ fn worker() -> (UnixStream, Served) {
         logs
     });
     (UnixStream::from_std(ours).unwrap(), served)
+}
+
+async fn front_over<L>(stream: UnixStream, served: Served<L>) -> (Rc<Front>, Running<L>) {
+    let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let acl = acl_server(&registry()).await;
+    let front = Front::new(CONFIG, key, acl, client).unwrap();
+    (Rc::new(front), Running { served, driver })
 }
 
 /// A front on a worker and an ACL server reading `registry()`, and the
@@ -422,54 +437,15 @@ impl LogWrite for ReportingLog {
     }
 }
 
-struct Reporting(ReportingLog);
-
-impl log::Logs for Reporting {
-    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
-        Ok((topic == TOPIC).then_some(&mut self.0 as &mut dyn LogWrite))
-    }
-
-    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
-        Err(StorageError::new("one topic only"))
-    }
-
-    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
-        Ok(vec![TOPIC])
-    }
-}
-
 #[compio::test]
 async fn a_topic_that_grows_enough_is_trained() {
-    let registry = registry();
-    let acl = acl_server(&registry).await;
     let (reports, trained) = std::sync::mpsc::channel();
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let served = thread::spawn(move || {
-        let mut logs = Reporting(ReportingLog {
-            log: MemoryLog::new(TOPIC),
-            trained: reports,
-        });
-        let mut registry = MemoryRegistry::new().reader();
-        let config = ingest::Config {
-            rules: Vec::new(),
-            sync: Duration::from_secs(1),
-        };
-        Worker::new(&mut logs, &mut registry, config)
-            .unwrap()
-            .serve(&mut theirs, BUILD, MAX_FRAME)
-            .unwrap();
-    });
-    let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Rc::new(Front::new(CONFIG, key, acl, client).unwrap());
+    let log = ReportingLog {
+        log: MemoryLog::new(TOPIC),
+        trained: reports,
+    };
+    let (stream, served) = worker_with(OneTopic(TOPIC, log));
+    let (front, running) = front_over(stream, served).await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     collector.hello().await;
@@ -509,40 +485,19 @@ async fn a_topic_that_grows_enough_is_trained() {
     stop.send(()).unwrap();
     listening.await.unwrap();
     drop(front);
-    driver.await.unwrap().unwrap();
-    served.join().unwrap();
+    running.logs().await;
 }
 
-async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running) {
-    let registry = registry();
-    let acl = acl_server(&registry).await;
+async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running<Gated>) {
     let (release, gate) = std::sync::mpsc::channel();
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let served = thread::spawn(move || {
-        let mut logs = Gated {
-            logs: MemoryLogs::default(),
-            gate: Some(gate),
-        };
-        logs.logs.create(TOPIC);
-        let mut registry = MemoryRegistry::new().reader();
-        let config = ingest::Config {
-            rules: Vec::new(),
-            sync: Duration::from_secs(1),
-        };
-        Worker::new(&mut logs, &mut registry, config)
-            .unwrap()
-            .serve(&mut theirs, BUILD, MAX_FRAME)
-            .unwrap();
-        logs.logs
-    });
-    let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Front::new(CONFIG, key, acl, client).unwrap();
-    (Rc::new(front), release, Running { served, driver })
+    let mut logs = Gated {
+        logs: MemoryLogs::default(),
+        gate: Some(gate),
+    };
+    logs.logs.create(TOPIC);
+    let (stream, served) = worker_with(logs);
+    let (front, running) = front_over(stream, served).await;
+    (front, release, running)
 }
 
 #[compio::test]
@@ -568,7 +523,7 @@ async fn requests_of_a_connection_gone_are_not_sent_to_the_worker() {
     stop.send(()).unwrap();
     listening.await.unwrap();
     drop(front);
-    let stored = entries(&running.logs().await);
+    let stored = entries(&running.logs().await.logs);
     assert!(
         stored.len() < CONFIG.max_in_flight.get() as usize,
         "{} of the connection's requests were sent after it was gone",
@@ -622,7 +577,7 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     stop.send(()).unwrap();
     listening.await.unwrap();
     drop(front);
-    let stored = entries(&running.logs().await);
+    let stored = entries(&running.logs().await.logs);
     let at = stored
         .iter()
         .position(|entry| entry.stream.path == new)

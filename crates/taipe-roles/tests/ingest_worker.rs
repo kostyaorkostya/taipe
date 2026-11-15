@@ -6,7 +6,7 @@ use std::thread;
 use bytes::Bytes;
 use compio::net::UnixStream;
 use std::time::{Duration, Instant};
-use taipe_core::log::conformance::records;
+use taipe_core::log::conformance::{OneTopic, records};
 use taipe_core::log::{
     self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
     Logs, Lsn, MemoryLog, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
@@ -331,7 +331,7 @@ fn a_training_samples_no_more_than_the_largest_sample() {
 
 #[test]
 fn an_append_stands_when_its_trainable_bytes_cannot_be_read() {
-    let mut logs = Unreadable(UnreadableLog(MemoryLog::new(TOPIC)));
+    let mut logs = OneTopic(TOPIC, UnreadableLog(MemoryLog::new(TOPIC)));
     let mut registry = MemoryRegistry::new().reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let stored = worker
@@ -367,26 +367,6 @@ impl LogWrite for UnreadableLog {
 
     fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, log::TrainError> {
         self.0.train(trained, sample)
-    }
-}
-
-struct Unreadable(UnreadableLog);
-
-impl Logs for Unreadable {
-    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
-        Ok((topic == TOPIC).then_some(&mut self.0 as &mut dyn LogWrite))
-    }
-
-    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
-        Err(StorageError::new("one topic only"))
-    }
-
-    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
-        Ok(vec![TOPIC])
     }
 }
 
