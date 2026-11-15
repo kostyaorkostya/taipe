@@ -980,8 +980,8 @@ prior art.
   hostile tree cannot make it read anything outside its roots. It opens
   every path beneath its root's descriptor with `openat2` and
   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, or, where
-  that fails with `ENOSYS`, as before Linux 5.6 or under some seccomp
-  filters, one plain component at a time with `O_NOFOLLOW`. A walk skips
+  opening the root itself that way fails, as before Linux 5.6 or under some
+  seccomp filters, one plain component at a time with `O_NOFOLLOW`. A walk skips
   what is neither a directory nor a regular file, and a watch is added
   with `IN_DONT_FOLLOW | IN_ONLYDIR`.
 - Ships bytes and does not parse them.

@@ -1,16 +1,16 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::fmt;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, openat, openat2, statat,
 };
-use rustix::io::Errno;
 use taipe_wire::ingest::MAX_PATH;
+use tracing::warn;
 
 use crate::{FileKind, Harness, RootConfig, RootName};
 
@@ -22,8 +22,51 @@ pub struct Root {
     harness: Harness,
     path: PathBuf,
     dir: OwnedFd,
-    /// Whether `openat2` is there to try, until it answers `ENOSYS`.
-    openat2: AtomicBool,
+    beneath: &'static dyn Beneath,
+}
+
+/// A way of opening a path beneath a directory through no symlink.
+trait Beneath: fmt::Debug + Sync {
+    /// Opens `relative`, which is made of plain components only and at
+    /// least one, beneath `dir`.
+    fn open(&self, dir: BorrowedFd<'_>, relative: &Path, flags: OFlags) -> io::Result<OwnedFd>;
+}
+
+/// Opens with `openat2`, which resolves the whole path beneath the directory.
+#[derive(Debug)]
+struct Openat2;
+
+impl Openat2 {
+    /// Beneath the directory, and through no symlink, so that a tree the
+    /// agent controls cannot lead the collector anywhere else.
+    const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+        .union(ResolveFlags::NO_SYMLINKS)
+        .union(ResolveFlags::NO_MAGICLINKS);
+}
+
+impl Beneath for Openat2 {
+    fn open(&self, dir: BorrowedFd<'_>, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+        Ok(openat2(dir, relative, flags, Mode::empty(), Self::RESOLVE)?)
+    }
+}
+
+/// Opens one component at a time, each refusing a symlink: with only plain
+/// components, that walk cannot leave the directory either.
+#[derive(Debug)]
+struct ByComponent;
+
+impl Beneath for ByComponent {
+    fn open(&self, dir: BorrowedFd<'_>, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+        let names = relative.iter().collect::<Vec<_>>();
+        let (last, dirs) = names.split_last().expect("at least one component");
+        let mut parent = None;
+        for name in dirs {
+            let at = parent.as_ref().map_or(dir, AsFd::as_fd);
+            parent = Some(openat(at, *name, Root::DIRECTORY, Mode::empty())?);
+        }
+        let at = parent.as_ref().map_or(dir, AsFd::as_fd);
+        Ok(openat(at, *last, flags, Mode::empty())?)
+    }
 }
 
 /// A file the harness collects, as a walk found it.
@@ -95,15 +138,10 @@ impl Root {
         .union(OFlags::NOCTTY)
         .union(OFlags::CLOEXEC);
 
-    /// How `openat2` resolves a path under the root: beneath it, and through
-    /// no symlink, so that a tree the agent controls cannot lead the
-    /// collector anywhere else.
-    const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
-        .union(ResolveFlags::NO_SYMLINKS)
-        .union(ResolveFlags::NO_MAGICLINKS);
-
     /// Opens the root `config` names. Its own path may pass through
-    /// symlinks, as the operator set it.
+    /// symlinks, as the operator set it. Paths under it open with
+    /// [`Openat2`], or where that fails, as before Linux 5.6 or under some
+    /// seccomp filters, [`ByComponent`].
     ///
     /// # Errors
     ///
@@ -114,12 +152,20 @@ impl Root {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        let beneath: &'static dyn Beneath =
+            match openat2(&dir, ".", Self::DIRECTORY, Mode::empty(), Openat2::RESOLVE) {
+                Ok(_) => &Openat2,
+                Err(error) => {
+                    warn!(root = %config.name, %error, "openat2 fails; opening one component at a time");
+                    &ByComponent
+                }
+            };
         Ok(Self {
             name: config.name.clone(),
             harness: config.harness,
             path: config.path.clone(),
             dir,
-            openat2: AtomicBool::new(true),
+            beneath,
         })
     }
 
@@ -211,11 +257,7 @@ impl Root {
     }
 
     /// Opens the regular file at `relative` under the root for reading, and
-    /// returns it with its state as opened. It opens with `openat2`, beneath
-    /// the root and through no symlink, or where that answers `ENOSYS`, as
-    /// before Linux 5.6 or under some seccomp filters, one component at a
-    /// time, each refusing a symlink: with only plain components, that walk
-    /// cannot leave the root either.
+    /// returns it with its state as opened.
     ///
     /// # Errors
     ///
@@ -238,31 +280,16 @@ impl Root {
     }
 
     fn open_beneath(&self, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
-        let names = relative
+        if !relative
             .components()
-            .map(|component| match component {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| Self::outside(relative))?;
-        if names.is_empty() {
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            return Err(Self::outside(relative));
+        }
+        if relative.as_os_str().is_empty() {
             return Ok(openat(&self.dir, ".", flags, Mode::empty())?);
         }
-        if self.openat2.load(Ordering::Relaxed) {
-            match openat2(&self.dir, relative, flags, Mode::empty(), Self::RESOLVE) {
-                Err(Errno::NOSYS) => self.openat2.store(false, Ordering::Relaxed),
-                opened => return Ok(opened?),
-            }
-        }
-        let (last, dirs) = names.split_last().expect("at least one component");
-        let mut dir = None;
-        for name in dirs {
-            let parent = dir.as_ref().map_or(self.dir.as_fd(), AsFd::as_fd);
-            dir = Some(openat(parent, *name, Self::DIRECTORY, Mode::empty())?);
-        }
-        let parent = dir.as_ref().map_or(self.dir.as_fd(), AsFd::as_fd);
-        Ok(openat(parent, *last, flags, Mode::empty())?)
+        self.beneath.open(self.dir.as_fd(), relative, flags)
     }
 
     fn outside(relative: &Path) -> io::Error {
@@ -336,11 +363,11 @@ mod tests {
         symlink(outside.path(), dir.join("out")).unwrap();
         symlink(dir.join("p/s.jsonl"), dir.join("p/l.jsonl")).unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("p/f.jsonl"), Mode::RUSR).unwrap();
-        let with_openat2 = root(dir);
-        let by_component = root(dir);
-        by_component.openat2.store(false, Ordering::Relaxed);
-
-        for root in [with_openat2, by_component] {
+        for beneath in [root(dir).beneath, &ByComponent] {
+            let root = Root {
+                beneath,
+                ..root(dir)
+            };
             let (_, id) = root.open_file(Path::new("p/s.jsonl")).unwrap();
             assert_eq!(id.size, 3);
             assert!(root.open_file(Path::new("out/x.jsonl")).is_err());
