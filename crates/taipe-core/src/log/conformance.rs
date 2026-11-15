@@ -953,7 +953,7 @@ impl<L: LogWrite> Logs for OneTopic<L> {
     }
 }
 
-const MIB: u64 = 1 << 20;
+pub const MIB: u64 = 1 << 20;
 
 /// Returns `count` distinct transcript-shaped lines of about 500 bytes,
 /// numbered from `first`.
@@ -1003,7 +1003,7 @@ pub fn the_start_of_each_whole_kept_line_is_trainable(log: &mut dyn Log) {
     assert_eq!(
         trainable(log),
         Trainable {
-            bytes: 4 + (16 << 10) + REDACTED_LINE.len() as u64,
+            bytes: 4 + Kept::TRAINABLE_PREFIX + REDACTED_LINE.len() as u64,
             trained: 0
         }
     );
@@ -1018,7 +1018,7 @@ pub fn training_on_too_small_a_sample_is_refused(log: &mut dyn Log) {
     let wide = "x".repeat(20 << 10);
     push(log, &stream(1, "b"), "h", &[&wide; 6]);
     assert!(matches!(
-        log.train(0, (16 << 10) * 6),
+        log.train(0, Kept::TRAINABLE_PREFIX * 6),
         Err(TrainError::TooSmall { entries: 6, .. })
     ));
     assert_eq!(trainable(log).trained, 0);

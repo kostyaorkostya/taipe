@@ -87,12 +87,13 @@ impl Train {
 
 #[cfg(test)]
 mod tests {
+    use taipe_core::log::conformance::MIB;
+
     use super::*;
 
     const A: TopicId = TopicId([1; 16]);
     const B: TopicId = TopicId([2; 16]);
     const KIB: u64 = 1 << 10;
-    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
     fn trainable(bytes: u64, trained: u64) -> Trainable {

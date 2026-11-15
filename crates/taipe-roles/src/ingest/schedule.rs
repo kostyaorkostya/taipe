@@ -83,6 +83,8 @@ impl<T> Scheduler<T> {
 
 #[cfg(test)]
 mod tests {
+    use taipe_core::log::conformance::MIB;
+
     use super::*;
 
     const A: TopicId = TopicId([1; 16]);
@@ -91,7 +93,6 @@ mod tests {
     const Y: IdentityId = IdentityId([8; 16]);
     const OLD: u64 = 1;
     const NEW: u64 = 2;
-    const MIB: u64 = 1 << 20;
 
     fn window(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()

@@ -6,7 +6,7 @@ use std::thread;
 use bytes::Bytes;
 use compio::net::UnixStream;
 use std::time::{Duration, Instant};
-use taipe_core::log::conformance::{OneTopic, records};
+use taipe_core::log::conformance::{MIB, OneTopic, records};
 use taipe_core::log::{
     self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
     Logs, Lsn, MemoryLog, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
@@ -89,7 +89,7 @@ fn head(topic: TopicId, stream: &StreamId) -> Head {
 }
 
 fn committed(stored: Result<Stored, AppendError>) -> log::Head {
-    match stored.map(|stored| stored.appended) {
+    match appended(stored) {
         Ok(Appended::Committed(head)) => head,
         other => panic!("not committed: {other:?}"),
     }
@@ -227,16 +227,6 @@ fn storage_failures_reach_the_caller() {
     );
 }
 
-const MIB: u64 = 1 << 20;
-
-fn train(topic: TopicId, trained: u64, sample: u64) -> Train {
-    Train {
-        topic,
-        trained,
-        sample,
-    }
-}
-
 fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) -> Stored {
     let stream = stream("a.jsonl");
     let mut head = worker
@@ -284,12 +274,20 @@ fn a_topic_trains_when_asked_and_reports_it_in_later_appends() {
         .unwrap();
 
     let trained = worker
-        .train(train(TOPIC, trainable.trained, 2 * MIB))
+        .train(Train {
+            topic: TOPIC,
+            trained: trainable.trained,
+            sample: 2 * MIB,
+        })
         .unwrap()
         .expect("trained");
     assert_eq!(trained.trained, trainable.bytes);
     assert_eq!(
-        worker.train(train(TOPIC, trainable.trained, 2 * MIB)),
+        worker.train(Train {
+            topic: TOPIC,
+            trained: trainable.trained,
+            sample: 2 * MIB
+        }),
         Ok(None)
     );
     let later = append_records(&mut worker, TOPIC, &records(400, 1)).trainable;
@@ -304,11 +302,19 @@ fn training_refusals_reach_the_front() {
     append_records(&mut worker, TOPIC, &records(0, 5));
 
     assert!(matches!(
-        worker.train(train(TOPIC, 0, 2 * MIB)),
+        worker.train(Train {
+            topic: TOPIC,
+            trained: 0,
+            sample: 2 * MIB
+        }),
         Err(TrainError::Refused(_))
     ));
     assert_eq!(
-        worker.train(train(OTHER, 0, 2 * MIB)),
+        worker.train(Train {
+            topic: OTHER,
+            trained: 0,
+            sample: 2 * MIB
+        }),
         Err(TrainError::Log(LogError::UnknownTopic))
     );
 }
@@ -323,7 +329,11 @@ fn a_training_samples_no_more_than_the_largest_sample() {
         .collect();
     append_records(&mut worker, TOPIC, &wide);
     let trained = worker
-        .train(train(TOPIC, 0, u64::MAX))
+        .train(Train {
+            topic: TOPIC,
+            trained: 0,
+            sample: u64::MAX,
+        })
         .unwrap()
         .expect("trained");
     assert_eq!(trained.sample, 8 * MIB);

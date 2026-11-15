@@ -427,12 +427,9 @@ impl StoredDigests for CurrentGeneration<'_> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{
-        Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER,
-        ReadLimit, TopicId,
-    };
+    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, TopicId};
 
-    use taipe_core::log::conformance::{SECRET, push, records, stream};
+    use taipe_core::log::conformance::{MIB, SECRET, push, records, stream};
 
     use super::SqliteLog;
     use crate::SqliteReader;
@@ -572,7 +569,7 @@ mod tests {
         for log in [&mut trained, &mut untrained] {
             push(log, &stream, "claude-code", &records(0, 400));
         }
-        trained.train(0, 1 << 20).unwrap().expect("trained");
+        trained.train(0, MIB).unwrap().expect("trained");
         for log in [&mut trained, &mut untrained] {
             push(log, &stream, "claude-code", &records(400, 100));
         }
@@ -593,9 +590,9 @@ mod tests {
         let stream = stream(1, "a");
         let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
         push(&mut log, &stream, "claude-code", &records(0, 400));
-        let first = log.train(0, 1 << 20).unwrap().expect("trained");
+        let first = log.train(0, MIB).unwrap().expect("trained");
         push(&mut log, &stream, "claude-code", &records(400, 100));
-        log.train(first.trained, 1 << 20).unwrap().expect("trained");
+        log.train(first.trained, MIB).unwrap().expect("trained");
         push(&mut log, &stream, "claude-code", &records(500, 100));
         let used = dictionaries_used(log.db.conn());
         assert_eq!((used[0], used[450], used[550]), (None, Some(1), Some(2)));
@@ -620,7 +617,7 @@ mod tests {
             .map(|record| [&record[..record.len() - 1], SECRET.as_bytes(), b"\n"].concat())
             .collect();
         push(&mut log, &stream, "claude-code", &secret_records);
-        log.train(0, 1 << 20).unwrap().expect("trained");
+        log.train(0, MIB).unwrap().expect("trained");
 
         let dictionary: Vec<u8> = log
             .db
