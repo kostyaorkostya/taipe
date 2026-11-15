@@ -4,6 +4,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use rusqlite::Row;
 use taipe_core::log::{Digest, Head, IdentityId, StreamId};
 
+use crate::codec::Codec;
+
 /// Clamps `n` into SQLite's integer range, for use as a bound only: stored
 /// values never exceed `i64::MAX`.
 pub fn bound(n: impl TryInto<i64>) -> i64 {
@@ -24,6 +26,9 @@ pub trait RowExt {
 
     /// Reads a head from the `generation`, `end`, `seq` and `chain` columns.
     fn head(&self) -> rusqlite::Result<Head>;
+
+    /// Reads an entry's codec from the `codec` and `dictionary` columns.
+    fn codec(&self) -> rusqlite::Result<Codec>;
 }
 
 impl RowExt for Row<'_> {
@@ -45,5 +50,16 @@ impl RowExt for Row<'_> {
             seq: self.get("seq")?,
             chain: self.digest("chain")?,
         })
+    }
+
+    fn codec(&self) -> rusqlite::Result<Codec> {
+        match self.get::<_, i64>("codec")? {
+            0 => Ok(Codec::Raw),
+            1 => Ok(Codec::Zstd(self.get("dictionary")?)),
+            id => Err(rusqlite::Error::IntegralValueOutOfRange(
+                self.as_ref().column_index("codec")?,
+                id,
+            )),
+        }
     }
 }

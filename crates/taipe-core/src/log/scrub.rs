@@ -33,6 +33,11 @@ pub enum TopicProblem {
         expected: Lsn,
         found: Lsn,
     },
+    /// A stored dictionary does not match its digest. The entries
+    /// compressed with it are not decoded.
+    Dictionary {
+        id: u64,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -124,6 +129,12 @@ impl GenerationCheck {
     /// digest still advance the chain, so one bad row is reported once.
     pub fn unreadable(&mut self, seq: u64, offset: u64, len: u64, digest: Digest, error: String) {
         self.problem(ProblemKind::Unreadable { seq, error });
+        self.advance(seq, offset, len, digest);
+    }
+
+    /// Records an entry not decoded because its dictionary is already
+    /// reported.
+    pub fn undecoded(&mut self, seq: u64, offset: u64, len: u64, digest: Digest) {
         self.advance(seq, offset, len, digest);
     }
 

@@ -353,6 +353,89 @@ mod tests {
         );
     }
 
+    fn log_with_dictionaries(path: &std::path::Path) -> Vec<Entry> {
+        let record = br#"{"type":"assistant","cwd":"/home/a","message":{"role":"assistant"}}"#;
+        let line = [&record[..], b"\n"].concat().repeat(3);
+        let stream = stream(1, "a");
+        push(
+            &mut SqliteLog::create(path, TopicId([1; 16])).unwrap(),
+            &stream,
+            "claude-code",
+            &[&line],
+        );
+        for (trained, copies) in [(1, 2), (2, 4)] {
+            let dictionary = record.repeat(copies);
+            Connection::open(path)
+                .unwrap()
+                .execute(
+                    "INSERT INTO dictionaries (trained, bytes, digest) VALUES (?1, ?2, ?3)",
+                    (trained, &dictionary, Digest::of(&dictionary).as_bytes()),
+                )
+                .unwrap();
+            push(
+                &mut SqliteLog::open(path).unwrap(),
+                &stream,
+                "claude-code",
+                &[&line, &line],
+            );
+        }
+        SqliteLog::open(path)
+            .unwrap()
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_reader_decodes_across_dictionaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let written = log_with_dictionaries(&path);
+        let dictionaries: Vec<Option<u64>> = Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT dictionary FROM entries ORDER BY lsn")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(dictionaries, [None, Some(1), Some(1), Some(2), Some(2)]);
+
+        drop(SqliteLog::open(&path).unwrap());
+        let reader = SqliteReader::open(&path).unwrap();
+        assert_eq!(reader.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), written);
+        assert_eq!(
+            reader.read(Lsn(4), ReadLimit::entries(1)).unwrap(),
+            written[3..4]
+        );
+        assert_eq!(
+            reader.read(Lsn(2), ReadLimit::entries(1)).unwrap(),
+            written[1..2]
+        );
+    }
+
+    #[test]
+    fn scrub_reports_a_damaged_dictionary_once_and_reading_with_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        log_with_dictionaries(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE dictionaries SET bytes = zeroblob(length(bytes)) WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+        drop(SqliteLog::open(&path).unwrap());
+        let reader = SqliteReader::open(&path).unwrap();
+        let report = reader.scrub().unwrap();
+        assert_eq!(report.problems, []);
+        assert_eq!(report.topic_problems, [TopicProblem::Dictionary { id: 1 }]);
+        assert_eq!(report.entries, 5);
+        assert!(reader.read(Lsn(2), ReadLimit::entries(1)).is_err());
+        assert_eq!(reader.read(Lsn(4), ReadLimit::entries(2)).unwrap().len(), 2);
+    }
+
     #[test]
     fn scrub_finds_a_missing_generation() {
         assert_eq!(

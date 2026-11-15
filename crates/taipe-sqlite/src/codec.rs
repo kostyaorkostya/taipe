@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io;
 
 use bytes::Bytes;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::zstd_safe::CParameter;
 
@@ -11,74 +11,151 @@ const LEVEL: i32 = 3;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Codec {
     Raw,
-    Zstd,
+    Zstd(Option<DictionaryId>),
+}
+
+impl Codec {
+    pub fn dictionary(self) -> Option<DictionaryId> {
+        match self {
+            Self::Raw => None,
+            Self::Zstd(dictionary) => dictionary,
+        }
+    }
 }
 
 impl ToSql for Codec {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::from(match self {
             Self::Raw => 0,
-            Self::Zstd => 1,
+            Self::Zstd(_) => 1,
         }))
     }
 }
 
-impl FromSql for Codec {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value.as_i64()? {
-            0 => Ok(Self::Raw),
-            1 => Ok(Self::Zstd),
-            id => Err(FromSqlError::OutOfRange(id)),
-        }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DictionaryId(pub u64);
+
+impl ToSql for DictionaryId {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        self.0.to_sql()
     }
 }
 
-pub struct Encoder(Compressor<'static>);
+impl FromSql for DictionaryId {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        u64::column_result(value).map(Self)
+    }
+}
+
+pub struct Encoded<'a> {
+    pub codec: Codec,
+    pub bytes: Cow<'a, [u8]>,
+}
+
+pub struct Encoder {
+    compressor: Compressor<'static>,
+    dictionary: Option<DictionaryId>,
+}
 
 impl Encoder {
     pub fn new() -> io::Result<Self> {
         let mut compressor = Compressor::new(LEVEL)?;
         compressor.set_parameter(CParameter::ContentSizeFlag(false))?;
         compressor.set_parameter(CParameter::DictIdFlag(false))?;
-        Ok(Self(compressor))
+        Ok(Self {
+            compressor,
+            dictionary: None,
+        })
+    }
+
+    pub fn set_dictionary(&mut self, id: DictionaryId, dictionary: &[u8]) -> io::Result<()> {
+        self.dictionary = None;
+        self.compressor.set_dictionary(LEVEL, dictionary)?;
+        self.dictionary = Some(id);
+        Ok(())
     }
 
     /// Returns the stored form of `line`: compressed, unless that is no
     /// smaller.
-    pub fn encode<'a>(&mut self, line: &'a [u8]) -> io::Result<(Codec, Cow<'a, [u8]>)> {
-        let compressed = self.0.compress(line)?;
+    pub fn encode<'a>(&mut self, line: &'a [u8]) -> io::Result<Encoded<'a>> {
+        let compressed = self.compressor.compress(line)?;
         Ok(if compressed.len() < line.len() {
-            (Codec::Zstd, Cow::Owned(compressed))
+            Encoded {
+                codec: Codec::Zstd(self.dictionary),
+                bytes: Cow::Owned(compressed),
+            }
         } else {
-            (Codec::Raw, Cow::Borrowed(line))
+            Encoded {
+                codec: Codec::Raw,
+                bytes: Cow::Borrowed(line),
+            }
         })
     }
 }
 
-pub struct Decoder(Decompressor<'static>);
+pub struct Decoder {
+    decompressor: Decompressor<'static>,
+    loaded: Option<DictionaryId>,
+}
 
 impl Decoder {
     pub fn new() -> io::Result<Self> {
-        Decompressor::new().map(Self)
+        Ok(Self {
+            decompressor: Decompressor::new()?,
+            loaded: None,
+        })
     }
 
     /// Decodes `stored` into at most `len` bytes, the length of the line it
     /// was stored for.
-    pub fn decode(&mut self, codec: Codec, stored: &[u8], len: u64) -> io::Result<Bytes> {
+    pub fn decode(
+        &mut self,
+        codec: Codec,
+        stored: &[u8],
+        len: u64,
+        load: impl FnOnce(DictionaryId) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Bytes> {
         match codec {
             Codec::Raw => Ok(Bytes::copy_from_slice(stored)),
-            Codec::Zstd => {
+            Codec::Zstd(dictionary) => {
                 let len = usize::try_from(len)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                self.0.decompress(stored, len).map(Bytes::from)
+                if self.loaded != dictionary {
+                    self.load(dictionary, load)?;
+                }
+                self.decompressor.decompress(stored, len).map(Bytes::from)
             }
         }
+    }
+
+    /// Frees the loaded dictionary before loading `dictionary`, so that one
+    /// whose load fails leaves none rather than a stale one.
+    fn load(
+        &mut self,
+        dictionary: Option<DictionaryId>,
+        load: impl FnOnce(DictionaryId) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.decompressor.set_dictionary(&[])?;
+        self.loaded = None;
+        if let Some(id) = dictionary {
+            self.decompressor.set_dictionary(&load(id)?)?;
+            self.loaded = Some(id);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    const LINE: &[u8] = br#"{"type":"user","cwd":"/home/a","message":"hello"}"#;
+
+    fn no_dictionary(id: DictionaryId) -> io::Result<Vec<u8>> {
+        panic!("loaded {id:?}")
+    }
 
     #[test]
     fn round_trips_and_falls_back_to_raw() {
@@ -86,23 +163,101 @@ mod tests {
         let mut decoder = Decoder::new().unwrap();
         let repetitive = br#"{"type":"user","cwd":"/home/a"}"#.repeat(64);
         for line in [&repetitive[..], b"x\n", b""] {
-            let (codec, stored) = encoder.encode(line).unwrap();
+            let written = encoder.encode(line).unwrap();
             let expected = if line.len() > 100 {
-                Codec::Zstd
+                Codec::Zstd(None)
             } else {
                 Codec::Raw
             };
-            assert_eq!(codec, expected);
-            if codec == Codec::Zstd {
+            assert_eq!(written.codec, expected);
+            if written.codec != Codec::Raw {
                 assert!(matches!(
-                    zstd::zstd_safe::get_frame_content_size(&stored),
+                    zstd::zstd_safe::get_frame_content_size(&written.bytes),
                     Ok(None)
                 ));
             }
-            assert_eq!(
-                decoder.decode(codec, &stored, line.len() as u64).unwrap(),
-                line
-            );
+            let read = decoder
+                .decode(
+                    written.codec,
+                    &written.bytes,
+                    line.len() as u64,
+                    no_dictionary,
+                )
+                .unwrap();
+            assert_eq!(read, line);
         }
+    }
+
+    #[test]
+    fn a_dictionary_shrinks_a_line_it_shares_text_with() {
+        let mut encoder = Encoder::new().unwrap();
+        let plain = encoder.encode(LINE).unwrap().bytes.len();
+        encoder
+            .set_dictionary(DictionaryId(1), &LINE.repeat(4))
+            .unwrap();
+        let written = encoder.encode(LINE).unwrap();
+        assert_eq!(written.codec, Codec::Zstd(Some(DictionaryId(1))));
+        assert!(written.bytes.len() < plain / 2, "{plain}");
+        assert_eq!(
+            zstd::zstd_safe::get_dict_id_from_frame(&written.bytes),
+            None
+        );
+    }
+
+    #[test]
+    fn the_decoder_loads_a_dictionary_only_when_lines_switch_to_it() {
+        let dictionaries = [LINE.repeat(4), [b"[1]".as_slice(), LINE].concat().repeat(4)];
+        let mut stored = Vec::new();
+        let mut encoder = Encoder::new().unwrap();
+        let line = LINE.repeat(3);
+        stored.push(encoder.encode(&line).unwrap());
+        for (id, dictionary) in (1..).zip(&dictionaries) {
+            encoder
+                .set_dictionary(DictionaryId(id), dictionary)
+                .unwrap();
+            for _ in 0..2 {
+                stored.push(encoder.encode(&line).unwrap());
+            }
+        }
+
+        let loads = Cell::new(0);
+        let mut decoder = Decoder::new().unwrap();
+        for written in stored.iter().chain(stored.first()) {
+            let read = decoder
+                .decode(written.codec, &written.bytes, line.len() as u64, |id| {
+                    loads.set(loads.get() + 1);
+                    Ok(dictionaries[usize::try_from(id.0 - 1).unwrap()].clone())
+                })
+                .unwrap();
+            assert_eq!(read, line);
+        }
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn a_failed_load_leaves_no_dictionary_loaded() {
+        let mut encoder = Encoder::new().unwrap();
+        let line = LINE.repeat(3);
+        encoder
+            .set_dictionary(DictionaryId(1), &LINE.repeat(4))
+            .unwrap();
+        let with = encoder.encode(&line).unwrap();
+
+        let loads = Cell::new(0);
+        let load = |_| {
+            loads.set(loads.get() + 1);
+            Ok(LINE.repeat(4))
+        };
+        let mut decoder = Decoder::new().unwrap();
+        let len = line.len() as u64;
+        decoder.decode(with.codec, &with.bytes, len, load).unwrap();
+        let other = Codec::Zstd(Some(DictionaryId(2)));
+        let failed = decoder.decode(other, &with.bytes, len, |_| Err(io::Error::other("gone")));
+        assert!(failed.is_err());
+        assert_eq!(
+            decoder.decode(with.codec, &with.bytes, len, load).unwrap(),
+            line
+        );
+        assert_eq!(loads.get(), 2, "the first dictionary was loaded again");
     }
 }

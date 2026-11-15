@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io;
 use std::ops::Range;
 
 use rusqlite::types::Type;
@@ -9,7 +10,7 @@ use taipe_core::log::{
     StorageError, StreamId, TopicId, TopicProblem,
 };
 
-use crate::codec::Decoder;
+use crate::codec::{Decoder, DictionaryId};
 use crate::error::Result;
 use crate::schema;
 use crate::sql::{RowExt, bound, path_bytes};
@@ -18,7 +19,7 @@ use crate::sql::{RowExt, bound, path_bytes};
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.bytes, e.suffix_len, e.redacted_len, e.len,
+         e.digest, e.codec, e.dictionary, e.bytes, e.suffix_len, e.redacted_len, e.len,
          coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain"
     };
 }
@@ -61,6 +62,57 @@ impl LogDb {
         self.seed
     }
 
+    pub fn latest_dictionary(&self) -> Result<Option<(DictionaryId, Vec<u8>)>> {
+        let latest = self
+            .conn
+            .prepare_cached("SELECT max(id) FROM dictionaries")?
+            .query_row([], |row| row.get::<_, Option<DictionaryId>>(0))?;
+        latest.map(|id| Ok((id, self.dictionary(id)?))).transpose()
+    }
+
+    /// Returns the bytes of dictionary `id`, refusing them unless they match
+    /// its digest: entries decoded with a damaged dictionary would come out
+    /// wrong rather than fail.
+    fn dictionary(&self, id: DictionaryId) -> io::Result<Vec<u8>> {
+        let invalid = |problem| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dictionary {} {problem}", id.0),
+            )
+        };
+        let (bytes, digest) = self
+            .conn
+            .prepare_cached("SELECT bytes, digest FROM dictionaries WHERE id = :id")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(named_params! { ":id": id }, |row| {
+                        Ok((row.get::<_, Vec<u8>>("bytes")?, row.digest("digest")?))
+                    })
+                    .optional()
+            })
+            .map_err(io::Error::other)?
+            .ok_or_else(|| invalid("is missing"))?;
+        if Digest::of(&bytes) != digest {
+            return Err(invalid("does not match its digest"));
+        }
+        Ok(bytes)
+    }
+
+    fn damaged_dictionaries(&self) -> rusqlite::Result<Vec<DictionaryId>> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT id, bytes, digest FROM dictionaries ORDER BY id")?;
+        let mut rows = statement.query([])?;
+        let mut damaged = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bytes = row.get_ref("bytes")?.as_blob()?;
+            if Digest::of(bytes) != row.digest("digest")? {
+                damaged.push(row.get("id")?);
+            }
+        }
+        Ok(damaged)
+    }
+
     fn entries(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>> {
         let Ok(from) = i64::try_from(from.0) else {
             return Ok(Vec::new());
@@ -78,7 +130,7 @@ impl LogDb {
         ))?;
         let rows = stmt.query_map(
             named_params! { ":from": from, ":limit": bound(limit.entries) },
-            |row| entry(row, &mut decoder),
+            |row| self.entry(row, &mut decoder),
         )?;
         Ok(limit.take(rows)?)
     }
@@ -134,6 +186,7 @@ impl LogDb {
     /// batches.
     fn check(&self) -> Result<Report> {
         let mut report = Report::default();
+        let damaged = self.damaged_dictionaries()?;
         for (stream_row, stream) in self.streams()? {
             report.streams += 1;
             let generations = self.generations(stream_row)?;
@@ -141,13 +194,18 @@ impl LogDb {
                 .problems
                 .extend(missing_generations(&stream, &generations));
             for generation in generations {
-                let (entries, problems) = self.check_generation(stream_row, &stream, generation)?;
+                let (entries, problems) =
+                    self.check_generation(stream_row, &stream, generation, &damaged)?;
                 report.generations += 1;
                 report.entries += entries;
                 report.problems.extend(problems);
             }
         }
-        report.topic_problems = self.check_topic()?;
+        report.topic_problems = damaged
+            .iter()
+            .map(|id| TopicProblem::Dictionary { id: id.0 })
+            .chain(self.check_topic()?)
+            .collect();
         Ok(report)
     }
 
@@ -180,6 +238,7 @@ impl LogDb {
         stream_row: i64,
         stream: &StreamId,
         generation: u32,
+        damaged: &[DictionaryId],
     ) -> rusqlite::Result<(u64, Vec<Problem>)> {
         let tx = self.conn.unchecked_transaction()?;
         let stored = tx
@@ -207,15 +266,23 @@ impl LogDb {
         let mut rows =
             statement.query(named_params! { ":stream": stream_row, ":generation": generation })?;
         while let Some(row) = rows.next()? {
-            match entry(row, &mut decoder) {
+            let (seq, offset, len, digest) = (
+                row.get("seq")?,
+                row.get("offset")?,
+                row.get("len")?,
+                row.digest("digest")?,
+            );
+            if row
+                .codec()?
+                .dictionary()
+                .is_some_and(|id| damaged.contains(&id))
+            {
+                check.undecoded(seq, offset, len, digest);
+                continue;
+            }
+            match self.entry(row, &mut decoder) {
                 Ok(entry) => check.entry(&entry),
-                Err(error) => check.unreadable(
-                    row.get("seq")?,
-                    row.get("offset")?,
-                    row.get("len")?,
-                    row.digest("digest")?,
-                    error.to_string(),
-                ),
+                Err(error) => check.unreadable(seq, offset, len, digest, error.to_string()),
             }
         }
         Ok(check.finish(stored))
@@ -309,47 +376,50 @@ fn entry_meta(row: &Row<'_>) -> rusqlite::Result<EntryMeta> {
     })
 }
 
-fn entry(row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
-    let bytes_column = row.as_ref().column_index("bytes")?;
-    let len = row.get("len")?;
-    let redacted_len: Option<u64> = row.get("redacted_len")?;
-    let bytes = decoder
-        .decode(
-            row.get("codec")?,
-            row.get_ref(bytes_column)?.as_blob()?,
-            redacted_len.unwrap_or(len),
-        )
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
-        })?;
-    let kept = match row.get::<_, Option<usize>>("suffix_len")? {
-        None => Kept::Whole(bytes),
-        Some(suffix_len) => {
-            let split = bytes.len().checked_sub(suffix_len).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    bytes_column,
-                    Type::Blob,
-                    format!("suffix of {suffix_len} bytes in a stub of {}", bytes.len()).into(),
-                )
+impl LogDb {
+    fn entry(&self, row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
+        let bytes_column = row.as_ref().column_index("bytes")?;
+        let len = row.get("len")?;
+        let redacted_len: Option<u64> = row.get("redacted_len")?;
+        let bytes = decoder
+            .decode(
+                row.codec()?,
+                row.get_ref(bytes_column)?.as_blob()?,
+                redacted_len.unwrap_or(len),
+                |id| self.dictionary(id),
+            )
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
             })?;
-            Kept::Stub {
-                prefix: bytes.slice(..split),
-                suffix: bytes.slice(split..),
+        let kept = match row.get::<_, Option<usize>>("suffix_len")? {
+            None => Kept::Whole(bytes),
+            Some(suffix_len) => {
+                let split = bytes.len().checked_sub(suffix_len).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        bytes_column,
+                        Type::Blob,
+                        format!("suffix of {suffix_len} bytes in a stub of {}", bytes.len()).into(),
+                    )
+                })?;
+                Kept::Stub {
+                    prefix: bytes.slice(..split),
+                    suffix: bytes.slice(split..),
+                }
             }
-        }
-    };
-    Ok(Entry {
-        lsn: Lsn(row.get("lsn")?),
-        stream: row.stream()?,
-        harness: Harness(row.get("name")?),
-        generation: row.get("generation")?,
-        seq: row.get("seq")?,
-        offset: row.get("offset")?,
-        len,
-        digest: row.digest("digest")?,
-        kept,
-        redacted: redacted_len.is_some(),
-        stored_digest: row.digest("stored_digest")?,
-        topic_chain: row.digest("topic_chain")?,
-    })
+        };
+        Ok(Entry {
+            lsn: Lsn(row.get("lsn")?),
+            stream: row.stream()?,
+            harness: Harness(row.get("name")?),
+            generation: row.get("generation")?,
+            seq: row.get("seq")?,
+            offset: row.get("offset")?,
+            len,
+            digest: row.digest("digest")?,
+            kept,
+            redacted: redacted_len.is_some(),
+            stored_digest: row.digest("stored_digest")?,
+            topic_chain: row.digest("topic_chain")?,
+        })
+    }
 }

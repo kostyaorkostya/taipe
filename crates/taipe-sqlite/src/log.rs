@@ -56,10 +56,12 @@ impl SqliteLog {
     }
 
     fn new(conn: Connection) -> Result<Self> {
-        Ok(Self {
-            db: LogDb::new(conn)?,
-            encoder: Encoder::new()?,
-        })
+        let db = LogDb::new(conn)?;
+        let mut encoder = Encoder::new()?;
+        if let Some((id, dictionary)) = db.latest_dictionary()? {
+            encoder.set_dictionary(id, &dictionary)?;
+        }
+        Ok(Self { db, encoder })
     }
 
     /// Copies committed pages from the WAL back into the database, returning
@@ -237,10 +239,11 @@ impl<'c> Writer<'c> {
 
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
-                 (lsn, stream, generation, seq, offset, harness, digest, codec, bytes,
-                  suffix_len, redacted_len, len, stored_digest, topic_chain)
-             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec, :bytes,
-                     :suffix_len, :redacted_len, :len, :stored_digest, :topic_chain)",
+                 (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
+                  bytes, suffix_len, redacted_len, len, stored_digest, topic_chain)
+             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec,
+                     :dictionary, :bytes, :suffix_len, :redacted_len, :len, :stored_digest,
+                     :topic_chain)",
         )?;
         for entry in verified.commit(stream, base, last, topic_chain) {
             let (kept, suffix_len) = match &entry.kept {
@@ -250,7 +253,7 @@ impl<'c> Writer<'c> {
                     Some(suffix.len() as u64),
                 ),
             };
-            let (codec, stored) = encoder.encode(&kept)?;
+            let stored = encoder.encode(&kept)?;
             let leaf = entry.leaf;
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
@@ -261,8 +264,9 @@ impl<'c> Writer<'c> {
                 ":offset": leaf.offset,
                 ":harness": harness,
                 ":digest": leaf.digest.as_bytes(),
-                ":codec": codec,
-                ":bytes": stored.as_ref(),
+                ":codec": stored.codec,
+                ":dictionary": stored.codec.dictionary(),
+                ":bytes": stored.bytes.as_ref(),
                 ":suffix_len": suffix_len,
                 ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
                 ":len": leaf.len,
@@ -365,6 +369,7 @@ mod tests {
     use super::SqliteLog;
     use crate::SqliteReader;
     use crate::codec::Codec;
+    use crate::sql::RowExt;
 
     fn in_memory() -> SqliteLog {
         SqliteLog::create_in_memory(TopicId([1; 16])).expect("open in-memory log")
@@ -453,6 +458,76 @@ mod tests {
         assert!(!path.exists());
     }
 
+    const RECORD: &[u8] = br#"{"type":"assistant","cwd":"/home/a","message":{"role":"assistant"}}"#;
+
+    fn add_dictionary(path: &std::path::Path, trained: u64, bytes: &[u8]) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO dictionaries (trained, bytes, digest) VALUES (?1, ?2, ?3)",
+                (trained, bytes, Digest::of(bytes).as_bytes()),
+            )
+            .unwrap();
+    }
+
+    fn dictionaries_used(log: &SqliteLog) -> Vec<Option<u64>> {
+        log.db
+            .conn()
+            .prepare("SELECT dictionary FROM entries ORDER BY lsn")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_reopened_log_compresses_with_its_latest_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let stream = stream(1, "a");
+        let line = [RECORD, b"\n"].concat().repeat(3);
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
+        push(&mut log, &stream, "claude-code", &[&line]);
+        drop(log);
+        add_dictionary(&path, 1, &RECORD.repeat(2));
+        add_dictionary(&path, 2, &RECORD.repeat(4));
+
+        let mut log = SqliteLog::open(&path).unwrap();
+        push(&mut log, &stream, "claude-code", &[&line[..], b"x\n"]);
+        assert_eq!(dictionaries_used(&log), [None, Some(2), None]);
+        let read: Vec<Kept> = log
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.kept)
+            .collect();
+        let line = Bytes::from(line);
+        assert_eq!(
+            read,
+            [
+                Kept::Whole(line.clone()),
+                Kept::Whole(line),
+                Kept::Whole(Bytes::from_static(b"x\n"))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_damaged_latest_dictionary_is_not_compressed_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        drop(SqliteLog::create(&path, TopicId([1; 16])).unwrap());
+        add_dictionary(&path, 1, &RECORD.repeat(2));
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE dictionaries SET bytes = zeroblob(64)", [])
+            .unwrap();
+
+        let refused = SqliteLog::open(&path).err().unwrap();
+        assert!(refused.to_string().contains("digest"), "{refused}");
+    }
+
     #[test]
     fn lines_are_stored_compressed_only_when_smaller() {
         let mut log = in_memory();
@@ -468,13 +543,13 @@ mod tests {
         let stored: Vec<(Codec, usize)> = log
             .db
             .conn()
-            .prepare("SELECT codec, length(bytes) FROM entries ORDER BY lsn")
+            .prepare("SELECT codec, dictionary, length(bytes) AS len FROM entries ORDER BY lsn")
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| Ok((row.codec()?, row.get("len")?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(stored[0].0, Codec::Zstd);
+        assert_eq!(stored[0].0, Codec::Zstd(None));
         assert!(stored[0].1 < repetitive.len());
         assert_eq!(stored[1], (Codec::Raw, short.len()));
 

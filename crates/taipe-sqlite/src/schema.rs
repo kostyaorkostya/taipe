@@ -203,6 +203,13 @@ CREATE TABLE heads (
     PRIMARY KEY (stream, generation)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE dictionaries (
+    id INTEGER PRIMARY KEY,
+    trained INTEGER NOT NULL UNIQUE,
+    bytes BLOB NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32)
+) STRICT;
+
 CREATE TABLE entries (
     lsn INTEGER PRIMARY KEY,
     stream INTEGER NOT NULL,
@@ -215,9 +222,11 @@ CREATE TABLE entries (
     stored_digest BLOB,
     topic_chain BLOB NOT NULL,
     codec INTEGER NOT NULL,
+    dictionary INTEGER REFERENCES dictionaries (id),
     bytes BLOB NOT NULL,
     suffix_len INTEGER,
     redacted_len INTEGER,
+    CHECK (dictionary IS NULL OR codec = 1),
     FOREIGN KEY (stream, generation) REFERENCES heads (stream, generation),
     UNIQUE (stream, generation, seq),
     UNIQUE (stream, generation, offset)
