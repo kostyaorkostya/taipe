@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, IdentityId, TopicId};
+use taipe_core::log::{self, IdentityId, TopicId};
 use taipe_core::registry::Denied;
 use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
@@ -44,7 +44,11 @@ impl ingest::Service for Refuse {
         Err(ingest::LogError::UnknownTopic)
     }
 
-    fn append(&mut self, _: ingest::Append) -> Result<Appended, ingest::AppendError> {
+    fn append(&mut self, _: ingest::Append) -> Result<ingest::Stored, ingest::AppendError> {
+        Err(ingest::LogError::UnknownTopic.into())
+    }
+
+    fn train(&mut self, _: ingest::Train) -> Result<Option<log::Trained>, ingest::TrainError> {
         Err(ingest::LogError::UnknownTopic.into())
     }
 }

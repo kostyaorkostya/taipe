@@ -323,7 +323,12 @@ impl Front {
                         append,
                     };
                     let call = self.work.call(flow, reply.cost(), append, Job::Append);
-                    Box::pin(async move { Answer::append(reply, topic, call.await) })
+                    Box::pin(async move {
+                        let answer = call
+                            .await
+                            .map(|stored| stored.map(|stored| stored.appended));
+                        Answer::append(reply, topic, answer)
+                    })
                 }
             };
             let _ = answering.unbounded_send(pending);

@@ -6,16 +6,20 @@ use std::thread;
 use bytes::Bytes;
 use compio::net::UnixStream;
 use std::time::{Duration, Instant};
+use taipe_core::log::conformance::records;
 use taipe_core::log::{
     self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
-    Logs, Lsn, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
+    Logs, Lsn, MemoryLog, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
+    Trainable, Trained,
 };
 
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, RegistryWrite};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
-use taipe_roles::ingest::{Append, AppendError, Config, Head, Ingest, LogError, Service, Worker};
+use taipe_roles::ingest::{
+    Append, AppendError, Config, Head, Ingest, LogError, Service, Stored, Train, TrainError, Worker,
+};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -84,11 +88,15 @@ fn head(topic: TopicId, stream: &StreamId) -> Head {
     }
 }
 
-fn committed(appended: Result<Appended, AppendError>) -> log::Head {
-    match appended {
+fn committed(stored: Result<Stored, AppendError>) -> log::Head {
+    match stored.map(|stored| stored.appended) {
         Ok(Appended::Committed(head)) => head,
         other => panic!("not committed: {other:?}"),
     }
+}
+
+fn appended(stored: Result<Stored, AppendError>) -> Result<Appended, AppendError> {
+    stored.map(|stored| stored.appended)
 }
 
 fn entries(logs: &MemoryLogs, topic: TopicId) -> Vec<Entry> {
@@ -126,13 +134,13 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
     let head = committed(worker.append(append(TOPIC, &stream, sent.clone())));
 
     assert_eq!(
-        worker.append(append(TOPIC, &stream, sent)),
+        appended(worker.append(append(TOPIC, &stream, sent))),
         Ok(Appended::Duplicate(head))
     );
     let mut stale = after(head, &["two\n"]);
     stale.start += 1;
     assert_eq!(
-        worker.append(append(TOPIC, &stream, stale)),
+        appended(worker.append(append(TOPIC, &stream, stale))),
         Ok(Appended::Conflict(head))
     );
 }
@@ -217,6 +225,169 @@ fn storage_failures_reach_the_caller() {
         )),
         Err(AppendError::Log(failed))
     );
+}
+
+const MIB: u64 = 1 << 20;
+
+fn train(topic: TopicId, trained: u64, sample: u64) -> Train {
+    Train {
+        topic,
+        trained,
+        sample,
+    }
+}
+
+fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) -> Stored {
+    let stream = stream("a.jsonl");
+    let mut head = worker
+        .head(head(topic, &stream))
+        .unwrap()
+        .unwrap_or(log::Head::empty(0));
+    let mut last = None;
+    for record in records {
+        let line = Line::Whole(Bytes::copy_from_slice(record));
+        let sent = log::Append::continuing(head, Harness::from("claude-code"), vec![line]);
+        head = head.extended(&sent.lines);
+        last = Some(worker.append(append(topic, &stream, sent)).unwrap());
+    }
+    last.expect("records to append")
+}
+
+#[test]
+fn appends_report_the_topics_trainable_bytes() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stored = worker
+        .append(append(
+            TOPIC,
+            &stream("a.jsonl"),
+            after(log::Head::empty(0), &["one\n", "two\n"]),
+        ))
+        .unwrap();
+    assert_eq!(
+        stored.trainable,
+        Some(Trainable {
+            bytes: 8,
+            trained: 0
+        })
+    );
+}
+
+#[test]
+fn a_topic_trains_when_asked_and_reports_it_in_later_appends() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let trainable = append_records(&mut worker, TOPIC, &records(0, 400))
+        .trainable
+        .unwrap();
+
+    let trained = worker
+        .train(train(TOPIC, trainable.trained, 2 * MIB))
+        .unwrap()
+        .expect("trained");
+    assert_eq!(trained.trained, trainable.bytes);
+    assert_eq!(
+        worker.train(train(TOPIC, trainable.trained, 2 * MIB)),
+        Ok(None)
+    );
+    let later = append_records(&mut worker, TOPIC, &records(400, 1)).trainable;
+    assert_eq!(later.map(|later| later.trained), Some(trainable.bytes));
+}
+
+#[test]
+fn training_refusals_reach_the_front() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    append_records(&mut worker, TOPIC, &records(0, 5));
+
+    assert!(matches!(
+        worker.train(train(TOPIC, 0, 2 * MIB)),
+        Err(TrainError::Refused(_))
+    ));
+    assert_eq!(
+        worker.train(train(OTHER, 0, 2 * MIB)),
+        Err(TrainError::Log(LogError::UnknownTopic))
+    );
+}
+
+#[test]
+fn a_training_samples_no_more_than_the_largest_sample() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let wide: Vec<Vec<u8>> = (0..600)
+        .map(|i| format!("{i:016 }\n").repeat(1 << 10).into_bytes())
+        .collect();
+    append_records(&mut worker, TOPIC, &wide);
+    let trained = worker
+        .train(train(TOPIC, 0, u64::MAX))
+        .unwrap()
+        .expect("trained");
+    assert_eq!(trained.sample, 8 * MIB);
+}
+
+#[test]
+fn an_append_stands_when_its_trainable_bytes_cannot_be_read() {
+    let mut logs = Unreadable(UnreadableLog(MemoryLog::new(TOPIC)));
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stored = worker
+        .append(append(
+            TOPIC,
+            &stream("a.jsonl"),
+            after(log::Head::empty(0), &["one\n"]),
+        ))
+        .unwrap();
+    assert!(matches!(stored.appended, Appended::Committed(_)));
+    assert_eq!(stored.trainable, None);
+}
+
+struct UnreadableLog(MemoryLog);
+
+impl LogWrite for UnreadableLog {
+    fn head(&self, stream: &StreamId) -> Result<Option<log::Head>, StorageError> {
+        self.0.head(stream)
+    }
+
+    fn append(
+        &mut self,
+        stream: &StreamId,
+        append: log::Append,
+        redact: &dyn log::Redact,
+    ) -> Result<Appended, log::AppendError> {
+        self.0.append(stream, append, redact)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, log::TrainError> {
+        self.0.train(trained, sample)
+    }
+}
+
+struct Unreadable(UnreadableLog);
+
+impl Logs for Unreadable {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        Ok((topic == TOPIC).then_some(&mut self.0 as &mut dyn LogWrite))
+    }
+
+    fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("one topic only"))
+    }
+
+    fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(vec![TOPIC])
+    }
 }
 
 #[test]

@@ -2,13 +2,16 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId};
+use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained};
 use taipe_core::registry::{Registry, RegistryRead};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use tracing::{debug, error, info, warn};
 
-use super::{Append, AppendError, Head, Ingest, LogError, Request, Service, dispatch};
+use super::{
+    Append, AppendError, Head, Ingest, LogError, Request, Service, Stored, Train, TrainError,
+    dispatch,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,8 @@ pub struct Synced {
 }
 
 impl<'a> Worker<'a> {
+    const MAX_SAMPLE: u64 = 8 << 20;
+
     /// # Errors
     ///
     /// Returns [`RuleError`] if a redaction rule is refused.
@@ -249,19 +254,78 @@ impl Service for Worker<'_> {
             stream,
             append,
         }: Append,
-    ) -> Result<Appended, AppendError> {
-        let appended = self
+    ) -> Result<Stored, AppendError> {
+        let stored = self
             .topics
             .log(topic)
             .map_err(AppendError::from)
-            .and_then(|log| Ok(log.append(&stream, append, &self.rules)?));
-        match &appended {
-            Ok(Appended::Conflict(head)) => debug!(?topic, ?head, "append conflicts with the head"),
+            .and_then(|log| {
+                let appended = log.append(&stream, append, &self.rules)?;
+                let trainable = log
+                    .trainable()
+                    .inspect_err(
+                        |error| warn!(?topic, %error, "reading the trainable bytes failed"),
+                    )
+                    .ok();
+                Ok(Stored {
+                    appended,
+                    trainable,
+                })
+            });
+        match &stored {
+            Ok(Stored {
+                appended: Appended::Conflict(head),
+                ..
+            }) => debug!(?topic, ?head, "append conflicts with the head"),
             Ok(_) => {}
             Err(AppendError::Log(error)) => report_refusal(topic, "append", error),
             Err(error) => debug!(?topic, %error, "append refused"),
         }
-        appended
+        stored
+    }
+
+    fn train(
+        &mut self,
+        Train {
+            topic,
+            trained,
+            sample,
+        }: Train,
+    ) -> Result<Option<Trained>, TrainError> {
+        let log = match self.topics.log(topic) {
+            Ok(log) => log,
+            Err(error) => {
+                report_refusal(topic, "train", &error);
+                return Err(error.into());
+            }
+        };
+        let started = Instant::now();
+        let outcome = log.train(trained, sample.min(Self::MAX_SAMPLE));
+        match &outcome {
+            Ok(Some(dictionary)) => info!(
+                ?topic,
+                trained = dictionary.trained,
+                entries = dictionary.entries,
+                sample = dictionary.sample,
+                size = dictionary.size,
+                took = ?started.elapsed(),
+                "trained a dictionary"
+            ),
+            Ok(None) => debug!(?topic, trained, "training asked on stale numbers"),
+            Err(error) => warn!(?topic, %error, "training a dictionary failed"),
+        }
+        outcome.map_err(Into::into)
+    }
+}
+
+impl From<log::TrainError> for TrainError {
+    fn from(error: log::TrainError) -> Self {
+        match error {
+            log::TrainError::Storage(error) => LogError::from(error).into(),
+            refused @ (log::TrainError::TooSmall { .. } | log::TrainError::Failed(_)) => {
+                Self::Refused(refused.to_string())
+            }
+        }
     }
 }
 

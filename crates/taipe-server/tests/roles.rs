@@ -126,7 +126,10 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         })
         .await
         .unwrap();
-    assert!(matches!(appended, Ok(Appended::Committed(_))));
+    assert!(matches!(
+        appended.map(|stored| stored.appended),
+        Ok(Appended::Committed(_))
+    ));
     let path = log_path(data.path(), TOPIC);
     let deadline = Instant::now() + Duration::from_secs(10);
     while wal_len(&path) > 0 && Instant::now() < deadline {

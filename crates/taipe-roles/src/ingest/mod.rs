@@ -6,7 +6,7 @@ mod schedule;
 mod worker;
 
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, Corrupt, StreamId, TopicId};
+use taipe_core::log::{self, Appended, Corrupt, StreamId, TopicId, Trainable, Trained};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
 
 pub use worker::{Config, Synced, Worker};
@@ -23,6 +23,7 @@ impl Protocol for Ingest {
 pub enum Request {
     Head(Head),
     Append(Append),
+    Train(Train),
 }
 
 /// Asks for the head of a stream's current generation.
@@ -39,6 +40,23 @@ pub struct Append {
     pub append: log::Append,
 }
 
+/// Asks the topic's log to train, as [`LogWrite::train`](log::LogWrite::train)
+/// does.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Train {
+    pub topic: TopicId,
+    pub trained: u64,
+    pub sample: u64,
+}
+
+/// An append's outcome, with the topic's trainable bytes after it, or `None`
+/// if they could not be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Stored {
+    pub appended: Appended,
+    pub trainable: Option<Trainable>,
+}
+
 impl From<Head> for Request {
     fn from(head: Head) -> Self {
         Self::Head(head)
@@ -51,18 +69,29 @@ impl From<Append> for Request {
     }
 }
 
+impl From<Train> for Request {
+    fn from(train: Train) -> Self {
+        Self::Train(train)
+    }
+}
+
 impl Method<Ingest> for Head {
     type Response = Result<Option<log::Head>, LogError>;
 }
 
 impl Method<Ingest> for Append {
-    type Response = Result<Appended, AppendError>;
+    type Response = Result<Stored, AppendError>;
+}
+
+impl Method<Ingest> for Train {
+    type Response = Result<Option<Trained>, TrainError>;
 }
 
 /// What answers the ingest protocol's methods.
 pub trait Service {
     fn head(&mut self, request: Head) -> Result<Option<log::Head>, LogError>;
-    fn append(&mut self, request: Append) -> Result<Appended, AppendError>;
+    fn append(&mut self, request: Append) -> Result<Stored, AppendError>;
+    fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError>;
 }
 
 /// Answers `request` with the `service` method it names.
@@ -78,6 +107,7 @@ pub fn dispatch<'a>(
     match request {
         Request::Head(request) => reply.answer(request, |request| service.head(request)),
         Request::Append(request) => reply.answer(request, |request| service.append(request)),
+        Request::Train(request) => reply.answer(request, |request| service.train(request)),
     }
 }
 
@@ -97,4 +127,13 @@ pub enum AppendError {
     Corrupt(Corrupt),
     #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
     InvalidStub { kept: u64, len: u64 },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum TrainError {
+    #[error(transparent)]
+    Log(#[from] LogError),
+    /// The topic's entries made no dictionary, too few of them or too alike.
+    #[error("{0}")]
+    Refused(String),
 }
