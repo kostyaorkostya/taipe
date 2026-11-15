@@ -6,8 +6,6 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::zstd_safe::CParameter;
 
-const LEVEL: i32 = 3;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Codec {
     Raw,
@@ -15,6 +13,9 @@ pub enum Codec {
 }
 
 impl Codec {
+    pub const RAW: i64 = 0;
+    pub const ZSTD: i64 = 1;
+
     pub fn dictionary(self) -> Option<DictionaryId> {
         match self {
             Self::Raw => None,
@@ -26,8 +27,8 @@ impl Codec {
 impl ToSql for Codec {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::from(match self {
-            Self::Raw => 0,
-            Self::Zstd(_) => 1,
+            Self::Raw => Self::RAW,
+            Self::Zstd(_) => Self::ZSTD,
         }))
     }
 }
@@ -58,8 +59,10 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    const LEVEL: i32 = 3;
+
     pub fn new() -> io::Result<Self> {
-        let mut compressor = Compressor::new(LEVEL)?;
+        let mut compressor = Compressor::new(Self::LEVEL)?;
         compressor.set_parameter(CParameter::ContentSizeFlag(false))?;
         compressor.set_parameter(CParameter::DictIdFlag(false))?;
         Ok(Self {
@@ -70,7 +73,7 @@ impl Encoder {
 
     pub fn set_dictionary(&mut self, id: DictionaryId, dictionary: &[u8]) -> io::Result<()> {
         self.dictionary = None;
-        self.compressor.set_dictionary(LEVEL, dictionary)?;
+        self.compressor.set_dictionary(Self::LEVEL, dictionary)?;
         self.dictionary = Some(id);
         Ok(())
     }

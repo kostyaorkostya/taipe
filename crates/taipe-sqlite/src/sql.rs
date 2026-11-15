@@ -54,8 +54,8 @@ impl RowExt for Row<'_> {
 
     fn codec(&self) -> rusqlite::Result<Codec> {
         match self.get::<_, i64>("codec")? {
-            0 => Ok(Codec::Raw),
-            1 => Ok(Codec::Zstd(self.get("dictionary")?)),
+            Codec::RAW => Ok(Codec::Raw),
+            Codec::ZSTD => Ok(Codec::Zstd(self.get("dictionary")?)),
             id => Err(rusqlite::Error::IntegralValueOutOfRange(
                 self.as_ref().column_index("codec")?,
                 id,
