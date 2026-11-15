@@ -1814,8 +1814,8 @@ ingest server's redaction rules did not recognise when it arrived.
 
 ### Resources
 
-Not built yet: the limits, the kill order and the report of a kill for
-memory; the starter runs each process in its cgroup and sets nothing more.
+Not built yet: the kill order, the report of a kill for memory and the
+limits without the memory controller.
 
 The starter caps each process's memory, so that a runaway parse kills the
 indexer alone, and the server's memory and CPU as a whole, and ranks its
@@ -1856,23 +1856,33 @@ supervisor give it, and warns of what they do not.
   which cannot be called safely from a process that runs libc.
 - The server's memory is capped by `resources.memory`, in `server`'s
   `memory.max`, and by the unit's `MemoryMax=`, whichever is tighter. A
-  process's `memory.max` is `resources.<process>.memory` if set, else its
-  share of the tightest of those limits and the host's memory, and never
-  below its floor: 32 MiB, about twice what a process holds idle, plus
-  what its configuration lets it hold. That is the push-back budget and
+  process's `memory.max` is `resources.<process>.memory` if set, the
+  process named as in its reports, else its share
+  (`resources.<process>.memory_share`, not both) of the tightest of those
+  limits and the host's memory, and never below its floor: 32 MiB, over
+  twice the private memory a process holds idle, plus what its
+  configuration lets it hold. That is the push-back budget and
   two messages a connection for the ingest front, its buffers for the
   query front's connections (see Fronts and workers), a batch and a line for
   the indexer, and 8 MiB a lane for the query worker. The indexer and the
   query worker take 40% each and the ingest worker 20%, as their memory
   grows with the topics; the others take their floor. A limit set below a
   floor, or floors past the server's limit, stop the starter; floors past
-  the host's memory are reported.
-- The ingest worker's floor is also its `memory.low`, so that reclaim
-  takes from the others first.
+  the host's memory are reported. The starter reports each process's
+  limits as it starts, whether or not it can set them. A limit the kernel
+  refuses, such as `cpu.max` on a kernel without CFS bandwidth control, is
+  reported under `auto` and stops the starter under `require`; a server
+  limit left unset is written as `max`, so one dropped from the
+  configuration goes.
+- The ingest worker's floor is also its `memory.low`, and `server`'s, so
+  that reclaim takes from the others first. The kernel bounds a cgroup's
+  protection by its parent's, so against the host's reclaim it holds only
+  as far as the unit's `MemoryLow=` covers it; the starter reports the
+  floor with the limits.
 - `memory.oom.group` is left unset: the out-of-memory killer takes the
   process that ran out of its own memory, alone.
-- `resources.cpus` caps the server at that many CPUs, in `server`'s
-  `cpu.max`, as the unit's `CPUQuota=` does. Each process has a
+- `resources.cpus` caps the server at that many CPUs, up to 65536, in
+  `server`'s `cpu.max`, as the unit's `CPUQuota=` does. Each process has a
   `cpu.weight`, `resources.<process>.cpu_weight`, 100 by default and 50
   for the indexer, so that indexing yields to serving.
 - When the host or the server as a whole runs out, the kernel kills by

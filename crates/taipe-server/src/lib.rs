@@ -7,6 +7,7 @@ mod cgroup;
 pub mod child;
 mod config;
 mod control;
+mod resources;
 mod role;
 pub mod starter;
 mod watchdog;

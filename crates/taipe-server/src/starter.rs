@@ -18,6 +18,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, getpid, pidfd_open, pidfd_send_signal};
+use rustix::system::sysinfo;
 use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
@@ -31,6 +32,7 @@ use zeroize::Zeroizing;
 use crate::cgroup::{CgroupError, Cgroups};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
+use crate::resources::{Limits, ResourcesError};
 use crate::watchdog::Supervisor;
 use crate::{ConfigError, Process, Role, ServerConfig};
 
@@ -81,6 +83,8 @@ pub enum StartError {
     Inherit(#[from] InheritError),
     #[error(transparent)]
     Cgroup(#[from] CgroupError),
+    #[error(transparent)]
+    Resources(#[from] ResourcesError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -194,7 +198,7 @@ impl Starter {
         config.log.init(Role::Starter.name())?;
         config.validate()?;
         Trees::of(&config.data).create()?;
-        let cgroups = Cgroups::set_up(config.starter.cgroups)?;
+        let cgroups = Self::set_up_limits(&config)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
         let public_key = {
@@ -236,6 +240,41 @@ impl Starter {
             watchdog: Supervisor::new()?,
             cgroups,
         })
+    }
+
+    fn set_up_limits(config: &ServerConfig) -> Result<Option<Cgroups>, StartError> {
+        let cgroups = Cgroups::set_up(config.starter.cgroups)?;
+        let host = Self::host_memory();
+        let supervised = cgroups
+            .as_ref()
+            .and_then(|cgroups| cgroups.supervised_memory);
+        let limits = Limits::new(config, supervised, host)?;
+        let floors = config.memory_floors();
+        if floors > host {
+            warn!(
+                floors,
+                host, "the processes' configurations let them hold more than the host's memory"
+            );
+        }
+        if let Some(cgroups) = &cgroups {
+            cgroups.limit(&config.resources, &limits)?;
+        }
+        for &process in Process::VARIANTS {
+            let set = limits.of(process);
+            info!(
+                role = process.name(),
+                memory = set.memory,
+                memory_low = set.memory_low.unwrap_or(0),
+                cpu_weight = set.cpu_weight.get(),
+                "limits"
+            );
+        }
+        Ok(cgroups)
+    }
+
+    fn host_memory() -> u64 {
+        let info = sysinfo();
+        info.totalram.saturating_mul(u64::from(info.mem_unit))
     }
 
     fn run(mut self) -> ExitCode {

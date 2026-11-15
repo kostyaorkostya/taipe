@@ -8,6 +8,7 @@ use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::{acl, indexer, ingest, query};
 
+use crate::resources::{Resources, ResourcesError};
 use crate::{AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig};
 
 /// The server's configuration file, which every process reads whole and
@@ -36,6 +37,8 @@ pub struct ServerConfig {
     pub indexer: indexer::Config,
     #[serde(default)]
     pub starter: StarterSection,
+    #[serde(default)]
+    pub resources: Resources,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -172,15 +175,17 @@ pub enum ConfigError {
     HeartbeatShorterThanPoll,
     #[error("starter.parse_timeout must be longer than zero and at most starter.heartbeat_timeout")]
     ParseTimeout,
+    #[error(transparent)]
+    Resources(#[from] ResourcesError),
 }
 
 impl ServerConfig {
-    /// Checks what each process would refuse once started, so that the
-    /// starter refuses it before starting any.
+    /// Checks what each process would refuse once started, and the
+    /// resources, so that the starter refuses them before starting any.
     ///
     /// # Errors
     ///
-    /// Returns the first setting a process would refuse.
+    /// Returns the first setting refused.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.data.is_relative() {
             return Err(ConfigError::RelativeData);
@@ -200,6 +205,7 @@ impl ServerConfig {
             return Err(ConfigError::ParseTimeout);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
+        self.validate_resources()?;
         Ok(())
     }
 
@@ -253,5 +259,15 @@ impl ServerConfig {
             checkpoints: self.checkpoints,
             indexer: self.indexer,
         }
+    }
+}
+
+#[cfg(test)]
+impl ServerConfig {
+    pub(crate) fn for_test(extra: &str) -> Self {
+        toml::from_str(&format!(
+            "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n{extra}"
+        ))
+        .unwrap()
     }
 }

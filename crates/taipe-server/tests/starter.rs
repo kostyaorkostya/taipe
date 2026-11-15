@@ -17,8 +17,10 @@ use compio::net::TcpStream;
 use hex::FromHex;
 use rustix::io::fcntl_dupfd_cloexec;
 use rustix::process::{Pid, Signal, kill_process};
+use strum::VariantArray;
 use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit};
 use taipe_core::registry::{Capabilities, RegistryWrite};
+use taipe_server::Process;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
@@ -689,6 +691,48 @@ fn a_server_without_cgroups_does_not_look_for_them() {
             .all(|line| line["fields"]["message"] != WITHOUT_CGROUPS),
         "{lines:#?}"
     );
+}
+
+const INDEXER_MEMORY: u64 = 100 << 20;
+
+#[test]
+fn the_starter_reports_each_processs_limits() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(
+        dir.path(),
+        &format!(
+            "[starter]\ncgroups = \"off\"\n\
+             [resources.indexer]\nmemory = {INDEXER_MEMORY}\ncpu_weight = 7\n"
+        ),
+    );
+    let limits = server.reported("limits", Process::VARIANTS.len());
+    let of = |process: Process| {
+        &limits
+            .iter()
+            .find(|line| line["fields"]["role"] == process.name())
+            .unwrap()["fields"]
+    };
+    let indexer = of(Process::Indexer);
+    assert_eq!(indexer["memory"], INDEXER_MEMORY);
+    assert_eq!(indexer["cpu_weight"], 7);
+    let (admin, acl) = (of(Process::Admin), of(Process::QueryAcl));
+    assert_eq!(admin["memory"], acl["memory"]);
+    assert!(admin["memory"].as_u64() < indexer["memory"].as_u64());
+    assert_eq!(admin["cpu_weight"], acl["cpu_weight"]);
+    assert!(of(Process::IngestWorker)["memory_low"].as_u64() > Some(0));
+    assert_eq!(admin["memory_low"], 0);
+}
+
+#[test]
+fn a_server_limit_below_its_processes_floors_stops_the_starter() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(
+        dir.path(),
+        "[starter]\ncgroups = \"off\"\n[resources]\nmemory = 268435456\n",
+    );
+    let error = server.error_of("the server did not start");
+    assert!(error.contains("is below the"), "{error}");
+    assert!(!server.wait().success());
 }
 
 /// Connects as [`taipe::TcpDial`] does, but waits a second at most for each

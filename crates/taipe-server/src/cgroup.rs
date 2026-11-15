@@ -7,6 +7,7 @@ use rustix::process::getpid;
 use strum::VariantArray;
 use tracing::{info, warn};
 
+use crate::resources::{Limits, Resources};
 use crate::{CgroupMode, Process};
 
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +35,9 @@ pub enum Controller {
 pub struct Cgroups {
     server: PathBuf,
     controllers: Vec<Controller>,
+    /// The root cgroup's `memory.max`, `None` if `max`.
+    pub supervised_memory: Option<u64>,
+    require: bool,
 }
 
 impl Cgroups {
@@ -45,8 +49,17 @@ impl Cgroups {
     const CONTROLLERS: &str = "cgroup.controllers";
     const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
     const KILL: &str = "cgroup.kill";
+    const MEMORY_MAX: &str = "memory.max";
+    const MEMORY_LOW: &str = "memory.low";
+    const CPU_MAX: &str = "cpu.max";
+    const CPU_WEIGHT: &str = "cpu.weight";
     /// Written to `cgroup.procs`, moves the writer.
     const SELF: u8 = 0;
+    const MAX: &str = "max";
+    /// The kernel's default period of `cpu.max`, in microseconds.
+    const CPU_PERIOD: u64 = 100_000;
+    /// The least quota the kernel takes, in microseconds.
+    const MIN_CPU_QUOTA: u64 = 1_000;
 
     /// Takes over the cgroup the starter runs in, as `mode` says, and
     /// reports what it lacks.
@@ -93,9 +106,14 @@ impl Cgroups {
             .collect();
         Self::make(&supervisor)?;
         Self::write(&supervisor.join(Self::PROCS), Self::SELF)?;
+        let supervised_memory = fs::read_to_string(root.join(Self::MEMORY_MAX))
+            .ok()
+            .and_then(|max| max.trim().parse().ok());
         let cgroups = Self {
             server: root.join(Self::SERVER),
             controllers,
+            supervised_memory,
+            require: false,
         };
         Self::make(&cgroups.server)?;
         cgroups.enable(root)?;
@@ -122,7 +140,7 @@ impl Cgroups {
 
     fn judge(taken: Result<Self, CgroupError>, require: bool) -> Result<Option<Self>, CgroupError> {
         let cgroups = match taken {
-            Ok(cgroups) => cgroups,
+            Ok(cgroups) => Self { require, ..cgroups },
             Err(error) if !require => {
                 warn!(%error, "running the processes without cgroups");
                 return Ok(None);
@@ -149,6 +167,68 @@ impl Cgroups {
 
     pub fn has(&self, controller: Controller) -> bool {
         self.controllers.contains(&controller)
+    }
+
+    /// Sets the server's `resources` and its processes' `limits` with the
+    /// controllers the server's cgroup has, `max` where `resources` sets
+    /// none. A limit the kernel refuses is reported, unless the server
+    /// requires its cgroups.
+    ///
+    /// # Errors
+    ///
+    /// Returns, under [`CgroupMode::Require`], the first limit the kernel
+    /// refuses.
+    pub fn limit(&self, resources: &Resources, limits: &Limits) -> Result<(), CgroupError> {
+        let memory = self.has(Controller::Memory);
+        let cpu = self.has(Controller::Cpu);
+        if memory {
+            let max = resources
+                .memory
+                .map_or(Self::MAX.to_owned(), |max| max.to_string());
+            self.set(&self.server.join(Self::MEMORY_MAX), max)?;
+            self.set(&self.server.join(Self::MEMORY_LOW), limits.memory_low())?;
+        }
+        if cpu {
+            let max = resources.cpus.map_or(Self::MAX.to_owned(), Self::cpu_max);
+            self.set(&self.server.join(Self::CPU_MAX), max)?;
+        }
+        for &process in Process::VARIANTS {
+            let set = limits.of(process);
+            let leaf = self.leaf(process);
+            if memory {
+                self.set(&leaf.join(Self::MEMORY_MAX), set.memory)?;
+                if let Some(low) = set.memory_low {
+                    self.set(&leaf.join(Self::MEMORY_LOW), low)?;
+                }
+            }
+            if cpu {
+                self.set(&leaf.join(Self::CPU_WEIGHT), set.cpu_weight)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the `cpu.max` of `cpus` CPUs: the quota and period in
+    /// microseconds.
+    fn cpu_max(cpus: f64) -> String {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a number of CPUs up to Resources::MAX_CPUS, rounded to a microsecond"
+        )]
+        let quota = ((cpus * Self::CPU_PERIOD as f64).round() as u64).max(Self::MIN_CPU_QUOTA);
+        format!("{quota} {}", Self::CPU_PERIOD)
+    }
+
+    fn set(&self, file: &Path, value: impl Display) -> Result<(), CgroupError> {
+        match Self::write(file, value) {
+            Err(error) if !self.require => {
+                warn!(%error, "cannot set the limit");
+                Ok(())
+            }
+            written => written,
+        }
     }
 
     fn enable(&self, cgroup: &Path) -> Result<(), CgroupError> {
@@ -196,6 +276,7 @@ mod tests {
     use rustix::fs::XattrFlags;
 
     use super::*;
+    use crate::ServerConfig;
 
     impl CgroupError {
         fn fails_at(&self, file: &str) -> bool {
@@ -307,6 +388,145 @@ mod tests {
         let error = Cgroups::take_over(root.path()).unwrap_err();
         assert!(matches!(error, CgroupError::Shared(_)), "{error}");
         assert!(!root.path().join("supervisor").exists());
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn config() -> ServerConfig {
+        ServerConfig::for_test(&format!(
+            "[resources]\nmemory = {}\ncpus = 2.0\n[resources.indexer]\nmemory = {GIB}\n",
+            4 * GIB
+        ))
+    }
+
+    fn limited(
+        controllers: &str,
+        config: &ServerConfig,
+        require: bool,
+        before: fn(&Path),
+    ) -> (tempfile::TempDir, Result<(), CgroupError>) {
+        let root = delegated(controllers);
+        let cgroups = Cgroups {
+            require,
+            ..Cgroups::take_over(root.path()).unwrap()
+        };
+        before(root.path());
+        let limits = Limits::new(config, None, 16 * GIB).unwrap();
+        let limited = cgroups.limit(&config.resources, &limits);
+        (root, limited)
+    }
+
+    #[test]
+    fn limits_go_to_the_server_and_its_processes() {
+        let config = config();
+        let (root, limited) = limited("cpu memory\n", &config, true, |_| {});
+        limited.unwrap();
+        let server = root.path().join("server");
+        let floor = Process::IngestWorker.memory_floor(&config);
+        assert_eq!(read(&server.join("memory.max")), (4 * GIB).to_string());
+        assert_eq!(read(&server.join("memory.low")), floor.to_string());
+        assert_eq!(read(&server.join("cpu.max")), "200000 100000");
+        assert_eq!(read(&server.join("indexer/memory.max")), GIB.to_string());
+        assert!(!server.join("indexer/memory.low").exists());
+        assert_eq!(read(&server.join("indexer/cpu.weight")), "50");
+        assert_eq!(
+            read(&server.join("ingest-worker/memory.low")),
+            floor.to_string()
+        );
+        assert_eq!(read(&server.join("ingest-worker/cpu.weight")), "100");
+    }
+
+    #[test]
+    fn a_server_limit_unset_is_lifted() {
+        let config = ServerConfig::for_test("");
+        let (root, limited) = limited("cpu memory\n", &config, true, |_| {});
+        limited.unwrap();
+        let server = root.path().join("server");
+        assert_eq!(read(&server.join("memory.max")), "max");
+        assert_eq!(read(&server.join("cpu.max")), "max");
+    }
+
+    #[test]
+    fn limits_of_a_missing_controller_go_unset() {
+        for (controllers, set, unset) in [
+            (
+                "cpu\n",
+                "indexer/cpu.weight",
+                ["memory.max", "memory.low", "indexer/memory.max"],
+            ),
+            (
+                "memory\n",
+                "indexer/memory.max",
+                ["cpu.max", "indexer/cpu.weight", "admin/cpu.weight"],
+            ),
+        ] {
+            let (root, limited) = limited(controllers, &config(), true, |_| {});
+            limited.unwrap();
+            let server = root.path().join("server");
+            assert!(server.join(set).exists(), "{controllers}: {set}");
+            for file in unset {
+                assert!(!server.join(file).exists(), "{controllers}: {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_supervisors_memory_limit_is_read_unless_unset() {
+        for (written, read) in [
+            (None, None),
+            (Some("max\n"), None),
+            (Some("2147483648\n"), Some(2 * GIB)),
+        ] {
+            let root = delegated("cpu memory\n");
+            if let Some(written) = written {
+                fs::write(root.path().join("memory.max"), written).unwrap();
+            }
+            let cgroups = Cgroups::take_over(root.path()).unwrap();
+            assert_eq!(cgroups.supervised_memory, read, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_the_kernel_refuses_fails_only_a_server_that_requires_it() {
+        type Break = fn(&Path);
+        let cases: [(Break, &str); 6] = [
+            (
+                |root| fs::create_dir(root.join("server/memory.max")).unwrap(),
+                "memory.max",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/indexer/memory.max")).unwrap(),
+                "indexer/memory.max",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/memory.low")).unwrap(),
+                "memory.low",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/ingest-worker/memory.low")).unwrap(),
+                "ingest-worker/memory.low",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/cpu.max")).unwrap(),
+                "cpu.max",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/indexer/cpu.weight")).unwrap(),
+                "indexer/cpu.weight",
+            ),
+        ];
+        for (break_it, file) in cases {
+            let (_, required) = limited("cpu memory\n", &config(), true, break_it);
+            let error = required.unwrap_err();
+            assert!(error.fails_at(file), "{file}: {error}");
+            let (root, auto) = limited("cpu memory\n", &config(), false, break_it);
+            auto.unwrap();
+            assert_eq!(
+                read(&root.path().join("server/admin/cpu.weight")),
+                "100",
+                "{file}"
+            );
+        }
     }
 
     #[test]

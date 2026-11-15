@@ -16,6 +16,7 @@ Delegate=cpu memory
 ProtectControlGroups=private
 OOMScoreAdjust=-500
 #MemoryMax=2G
+#MemoryLow=64M
 #CPUQuota=200%
 
 [Install]
