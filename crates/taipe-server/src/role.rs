@@ -74,9 +74,6 @@ impl Process {
         (starter + above.max(1)).min(Self::OOM_SCORE_ADJ_MAX)
     }
 
-    /// Returns the processes the starter may kill when the server stalls on
-    /// memory, in the out-of-memory killer's order; never the ingest worker,
-    /// which holds what collectors sent and have not seen stored.
     fn expendable() -> Vec<Self> {
         let mut processes: Vec<Self> = Self::VARIANTS
             .iter()
@@ -87,8 +84,6 @@ impl Process {
         processes
     }
 
-    /// Returns the first expendable process that holds more than its floor,
-    /// with what it holds, given what each `holds` and its `floor`.
     pub(crate) fn to_relieve(
         holds: impl Fn(Self) -> Option<u64>,
         floor: impl Fn(Self) -> u64,
