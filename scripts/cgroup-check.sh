@@ -139,7 +139,7 @@ check "the ingest worker has a memory.low" \
 	test "$(cat "$root/server/ingest-worker/memory.low" 2>/dev/null || echo 0)" -gt 0
 
 limit=$(cat "$root/server/indexer/memory.max" 2>/dev/null || echo max)
-echo 1M >"$root/server/indexer/memory.max" || true
+echo 0 >"$root/server/indexer/memory.max" || true
 for _ in $(seq 50); do
 	logged 'killed by the out-of-memory killer' && break
 	sleep 0.2
