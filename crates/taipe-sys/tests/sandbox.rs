@@ -50,6 +50,11 @@ const CASES: &[(&str, Case, Outcome)] = &[
     ("a_second_thread_is_refused", second_thread, Outcome::Exits),
     ("sqlite_runs_in_a_tree_it_writes", sqlite, Outcome::Exits),
     (
+        "sqlite_opens_a_database_through_a_symlink",
+        sqlite_through_symlink,
+        Outcome::Exits,
+    ),
+    (
         "tcp_connects_only_to_the_named_port",
         connect_to_named_port,
         Outcome::Exits,
@@ -218,6 +223,20 @@ fn assert_denied<T: std::fmt::Debug>(result: io::Result<T>) {
 
 /// Writes and reads a WAL database under a written tree, as the database
 /// processes do, from the main thread and from one started after.
+fn sqlite_through_symlink(dir: &Path) {
+    fs::create_dir(dir.join("private")).unwrap();
+    std::os::unix::fs::symlink("private", dir.join("state")).unwrap();
+    Sandbox::new()
+        .tree(dir, Tree::Write)
+        .allow(Syscalls::Files)
+        .apply()
+        .unwrap();
+    let connection = rusqlite::Connection::open(dir.join("state/store.db")).unwrap();
+    connection
+        .execute_batch("CREATE TABLE kept (n INTEGER);")
+        .unwrap();
+}
+
 fn sqlite(dir: &Path) {
     let db = dir.join("store.db");
     Sandbox::new()

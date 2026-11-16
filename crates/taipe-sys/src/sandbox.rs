@@ -252,6 +252,7 @@ impl Syscalls {
                 libc::SYS_ftruncate,
                 libc::SYS_fallocate,
                 libc::SYS_flock,
+                libc::SYS_readlinkat,
             ],
             Self::ReadFiles => vec![libc::SYS_openat, libc::SYS_openat2, libc::SYS_getdents64],
             Self::Watch => vec![
@@ -287,6 +288,7 @@ impl Syscalls {
                 libc::SYS_unlink,
                 libc::SYS_rename,
                 libc::SYS_renameat,
+                libc::SYS_readlink,
             ][..],
             Self::ReadFiles => &[libc::SYS_open],
             Self::Watch | Self::Accept => &[],
