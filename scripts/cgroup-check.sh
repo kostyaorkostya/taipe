@@ -15,7 +15,7 @@ usage() {
 
 roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer admin)
 unit=taipe-cgroup-check-$$
-dir=$(mktemp -d /var/tmp/taipe-cgroup-check.XXXXXX)
+dir=$(mktemp -d /run/taipe-cgroup-check.XXXXXX)
 failed=0
 
 cleanup() {
@@ -53,8 +53,14 @@ rules = []
 EOF
 chmod 644 "$dir/server.toml"
 
+unit_failed() {
+	echo "FAIL  the unit runs"
+	journalctl --unit="$unit" --output=cat --no-pager || true
+	exit 1
+}
+
 starter_adj=-500
-systemd-run --quiet --unit="$unit" \
+systemd-run --unit="$unit" \
 	--property=DynamicUser=yes \
 	--property=StateDirectory="$unit" \
 	--property=LoadCredential="server.key:$dir/server.key" \
@@ -62,15 +68,11 @@ systemd-run --quiet --unit="$unit" \
 	--property=ProtectControlGroupsEx=private \
 	--property=KillMode=mixed \
 	--property=OOMScoreAdjust="$starter_adj" \
-	"$dir/taipe-server" run --config "$dir/server.toml"
+	"$dir/taipe-server" run --config "$dir/server.toml" || unit_failed
 
 cgroup=$(systemctl show --property=ControlGroup --value "$unit")
 main=$(systemctl show --property=MainPID --value "$unit")
-if [[ -z $cgroup || $main == 0 ]]; then
-	echo "FAIL  the unit runs"
-	journalctl --unit="$unit" --output=cat --no-pager || true
-	exit 1
-fi
+[[ -n $cgroup && $main != 0 ]] || unit_failed
 root=/sys/fs/cgroup$cgroup
 
 leaf_pid() {
