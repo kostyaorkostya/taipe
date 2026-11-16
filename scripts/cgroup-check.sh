@@ -15,7 +15,7 @@ usage() {
 
 roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer admin)
 unit=taipe-cgroup-check-$$
-dir=$(mktemp -d /run/taipe-cgroup-check.XXXXXX)
+dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 failed=0
 
 cleanup() {
