@@ -55,9 +55,7 @@ command line, in the `resources` section and in reports (`Process` in
 ## Trees
 
 The data directory holds three trees, `logs/`, `indexes/` and `control/`,
-and each tree has one writer. Every other access is read-only. No message
-passes between the writers: each reads the databases it depends on and
-brings what it owns in line
+each with one writer
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 [storage.md](storage.md) states what a reader and a writer may assume of
 the files.
@@ -72,14 +70,9 @@ the files.
 | fronts | none | none | none |
 
 - The starter makes the three trees before it starts any process.
-- A process opens a database either read-only or read-write, never both.
 - The process that writes a tree checkpoints its databases.
-- The ingest worker makes the logs follow the registry: it creates a log
-  only for a topic the registry lists, whatever a front asks, and removes
-  one only for a deleted topic
-  ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)). The
-  indexer makes the indexes follow the logs. The order of a deletion is in
-  [registry.md](registry.md).
+- The ingest worker makes the logs follow the registry, and the indexer
+  makes the indexes follow the logs ([registry.md](registry.md)).
 
 ## Starting a process
 
@@ -237,9 +230,8 @@ The ingest front:
 - asks its ACL server about each request and passes a request to the
   worker only once that answer is in;
 - passes each stream's requests in the order it read them, so a
-  collector's pipelined appends reach the log in the order sent. Out of
-  order, every append after the first misplaced one would end in
-  `Conflict` and a resynchronisation ([log.md](log.md));
+  collector's pipelined appends reach the log in the order sent
+  ([wire.md](wire.md));
 - sets no deadline on an append and sends no cancels
   ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md));
 - shares the worker between topics, within a topic between identities, and
@@ -277,10 +269,9 @@ as a fold is in [index.md](index.md).
   page, so it outlives the indexer. It holds a count of beats, the entry
   being parsed if any, and the entries to skip, at most 64: past them the
   oldest is left out.
-- The indexer beats with the topic and LSN of an entry before it parses
-  it. It beats with none once a batch's entries are parsed and before it
-  applies them, before it recovers a topic's index, and while it waits for
-  the logs to grow. It never knows who listens.
+- Besides the beats [index.md](index.md) states, the indexer beats with
+  no entry before it recovers a topic's index and while it waits for the
+  logs to grow. It never knows who listens.
 - An indexer has failed when it exits abnormally or when its count of
   beats stops moving for longer than a timeout. The starter kills one that
   stopped beating. The timeout is `starter.parse_timeout` after a beat
@@ -290,11 +281,9 @@ as a fold is in [index.md](index.md).
   the starter only restarts the indexer.
 - An entry that fails twice in a row is skipped: the starter restarts the
   indexer with the entry's topic and LSN among the entries to skip, which
-  the indexer reads once as it starts. In that entry's place the indexer
-  applies one `Other` doc saying the entry was skipped after it crashed
-  the indexer. The doc is stored with its batch, so the skip needs no
-  state of its own. A starter that dies before the batch is applied costs
-  one more failure to find the entry again.
+  the indexer reads once as it starts. A starter that dies before the
+  batch holding the entry's placeholder doc is applied costs one more
+  failure to find the entry again.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.

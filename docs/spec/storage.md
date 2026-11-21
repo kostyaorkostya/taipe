@@ -112,13 +112,9 @@ exactly one writing process
 
 - A log is created once, holding the id its topic was given, and only
   opened afterwards. A log that holds another topic's id is refused.
-- The ingest worker creates a log only for a topic the registry holds
-  and has not marked deleted, and removes one only for a topic marked
-  deleted ([registry.md](registry.md)).
 - The writer assigns each LSN itself, one past the last, and reads the
   last topic chain inside the append's transaction. It caches neither,
   so a rolled-back append leaves nothing ahead of the database.
-- A head and the entries it covers commit in one transaction.
 - Each entry is compressed on its own with zstd, so it decodes without
   its neighbours, and is stored raw when that is no smaller (`codec`).
   Lines are mostly too short to repeat much within themselves, so a log
@@ -147,16 +143,11 @@ exactly one writing process
 
 ## Control database
 
-- The control database keeps a row for every topic and identity the
-  registry ever held. Deleting a topic or revoking an identity marks its
-  row ([registry.md](registry.md)).
-- A change and its audit record commit in one transaction.
 - The writer and every reader check before each use that the file at the
   control database's path is still the one they opened, by device and
   inode, and open the new one if not. A control database restored from a
   backup while the server runs is read and written at once.
-- A reader tells a change by `PRAGMA data_version`. A control database
-  that does not exist reads as an empty registry.
+- A reader tells a change by `PRAGMA data_version`.
 
 ## Index database
 
@@ -177,9 +168,6 @@ exactly one writing process
   what the first does, and `Relevance` does not sort every candidate.
   Tests check this with SQLite's statement counters
   (`crates/taipe-sqlite/src/search.rs`).
-- The full-text table only proposes candidates, and a term never reaches
-  it as query syntax ([search.md](search.md),
-  [ADR 0010](../decisions/0010-search-is-substring-match-the-index-only-proposes.md)).
 - What the query CLI prints is not indexed, nor is what the parsers
   exclude ([index.md](index.md)).
 
