@@ -9,7 +9,7 @@ decision records; this file states the positions and links both.
 - The contents of each topic: its log and its index.
 - The registry: which identities exist, what each may do and on which
   topic.
-- Credentials, and the server's static private key.
+- Credentials, and the server's static private keys.
 - Which identities connect, and that a taipe server listens at an address
   at all.
 
@@ -97,7 +97,8 @@ A leaked server key also lets its holder:
   static-static exchange (Noise §7.7, property 1). It cannot complete the
   handshake, but an accepted ingest hello fences the identity's live
   collector, which then exits. Only removing the key from the server ends
-  this.
+  this, so a leaked key is never kept among its previous keys
+  ([ADR 0030](decisions/0030-previous-server-keys-by-trial-decryption.md)).
 
 ### Hostile or misconfigured tree on the agent host
 
@@ -182,5 +183,3 @@ collide with one whose streams the logs still hold
   and personal data inside conversation text. The log keeps both for
   longer than the agent keeps its own copy
   ([ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
-- Rotating the server's static key. Trying an old and a new key on each
-  hello would keep the server silent; any fallback that replies would not.

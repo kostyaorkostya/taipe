@@ -84,6 +84,8 @@ pub enum StartError {
     Log(#[from] crate::LogError),
     #[error("the key {0} must be a file of 32 bytes that only its owner can read")]
     Key(PathBuf),
+    #[error("the key {0} is the same as a key named before it")]
+    RepeatedKey(PathBuf),
     #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
     NoListener(&'static str),
     #[error("cannot listen for {name}: {error}")]
@@ -126,12 +128,14 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     }
 }
 
-/// What every process of a run shares: the configuration, the key, the
+/// What every process of a run shares: the configuration, the keys, the
 /// listeners and the build id.
 struct Shared {
     config: ServerConfig,
     config_fd: OwnedFd,
-    key: File,
+    /// The files of the server's keys: the primary key, then the previous
+    /// ones in the configuration's order.
+    key: Vec<File>,
     /// The server's static public key, which the admin server puts in the
     /// credentials it issues.
     public_key: [u8; 32],
@@ -252,8 +256,7 @@ impl Starter {
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
-        let public_key = public_key(&key)?;
+        let (key, public_key) = Self::open_keys(path, &config, credentials.as_deref())?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
         let admin = admin_listener(&mut activated, config.listen.admin.as_deref())?;
@@ -841,15 +844,14 @@ impl Starter {
                     members
                         .push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
                     members.push(self.spawn(Process::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
-                    members.push(self.spawn(
-                        Process::IngestFront,
-                        &[
-                            (fds::LISTENER, shared.ingest.as_fd()),
-                            (fds::KEY, shared.key.as_fd()),
-                            (fds::WORKER, front_worker.as_fd()),
-                            (fds::ACL, front_acl.as_fd()),
-                        ],
-                    )?);
+                    let previous = shared.previous_key_names();
+                    let mut front_fds = shared.key_fds(&previous);
+                    front_fds.extend([
+                        (fds::LISTENER, shared.ingest.as_fd()),
+                        (fds::WORKER, front_worker.as_fd()),
+                        (fds::ACL, front_acl.as_fd()),
+                    ]);
+                    members.push(self.spawn(Process::IngestFront, &front_fds)?);
                 }
                 Kind::Query => {
                     let lanes = shared.config.query.worker.lanes.get();
@@ -869,7 +871,8 @@ impl Starter {
                         lane_names(fds::CANCELS),
                     );
                     let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
-                    let mut front_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
+                    let previous = shared.previous_key_names();
+                    let mut front_fds = shared.key_fds(&previous);
                     for lane in 0..lanes {
                         worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
                         worker_fds.push((&cancels[lane], tables[lane].as_fd()));
@@ -878,7 +881,6 @@ impl Starter {
                     }
                     let (front_acl, acl) = UnixStream::pair()?;
                     front_fds.push((fds::LISTENER, shared.query.as_fd()));
-                    front_fds.push((fds::KEY, shared.key.as_fd()));
                     front_fds.push((fds::ACL, front_acl.as_fd()));
                     members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
                     members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
@@ -1148,6 +1150,47 @@ impl Member {
     }
 }
 
+impl Starter {
+    /// Opens the primary key and the previous keys `config` names, the
+    /// configuration file being at `path`, and returns them with the primary
+    /// key's public key.
+    fn open_keys(
+        path: &Path,
+        config: &ServerConfig,
+        credentials: Option<&Path>,
+    ) -> Result<(Vec<File>, [u8; 32]), StartError> {
+        let mut files = Vec::with_capacity(1 + config.previous_keys.len());
+        let mut publics = Vec::with_capacity(files.capacity());
+        for name in iter::once(&config.key).chain(&config.previous_keys) {
+            let located = KeyFile::locate(path, name, credentials);
+            let file = located.open()?;
+            let public = public_key(&file)?;
+            if publics.contains(&public) {
+                return Err(StartError::RepeatedKey(located.path().to_owned()));
+            }
+            files.push(file);
+            publics.push(public);
+        }
+        Ok((files, publics[0]))
+    }
+}
+
+impl Shared {
+    /// Returns the names of the descriptors of the previous keys.
+    fn previous_key_names(&self) -> Vec<String> {
+        Vec::from_fn(self.key.len() - 1, |at| fds::lane(fds::PREVIOUS_KEY, at))
+    }
+
+    /// Returns the descriptors of the keys a front takes, `previous` being
+    /// what [`Self::previous_key_names`] returned.
+    fn key_fds<'a>(&'a self, previous: &'a [String]) -> Vec<(&'a str, BorrowedFd<'a>)> {
+        iter::once(fds::KEY)
+            .chain(previous.iter().map(String::as_str))
+            .zip(self.key.iter().map(AsFd::as_fd))
+            .collect()
+    }
+}
+
 /// Prints the public key of the server's key in the file at `path`, which
 /// must pass the checks the starter makes of a key outside the credentials
 /// directory.
@@ -1200,12 +1243,16 @@ impl KeyFile {
         }
     }
 
-    fn open(&self) -> Result<File, StartError> {
-        let path = match self {
+    fn path(&self) -> &Path {
+        match self {
             Self::Credential(path) | Self::Path(path) => path,
-        };
+        }
+    }
+
+    fn open(&self) -> Result<File, StartError> {
+        let path = self.path().to_owned();
         let refused = || StartError::Key(path.clone());
-        let key = File::open(path).map_err(|_| refused())?;
+        let key = File::open(&path).map_err(|_| refused())?;
         let metadata = key.metadata()?;
         let shared = metadata.permissions().mode() & 0o077 != 0;
         if !metadata.is_file() || metadata.len() != 32 || shared && matches!(self, Self::Path(_)) {
@@ -1450,6 +1497,37 @@ mod tests {
         fs::write(dir.path().join("file"), b"").unwrap();
         assert!(bind_admin(&dir.path().join("file")).is_err());
         assert!(dir.path().join("file").is_file());
+    }
+
+    #[test]
+    fn the_primary_key_comes_first_and_no_key_is_named_twice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("server.toml");
+        for (name, byte) in [("a", 1), ("b", 2), ("copy-of-a", 1)] {
+            let path = dir.path().join(name);
+            fs::write(&path, [byte; 32]).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let open = |key: &str, previous: &[&str]| {
+            let mut config = ServerConfig::for_test("");
+            config.key = key.into();
+            config.previous_keys = previous.iter().map(PathBuf::from).collect();
+            Starter::open_keys(&config_path, &config, None)
+        };
+        let (files, public) = open("b", &["a"]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(public, *ServerKey::new(Zeroizing::new([2; 32])).public());
+        assert_eq!(
+            public_key(&files[1]).unwrap(),
+            *ServerKey::new(Zeroizing::new([1; 32])).public()
+        );
+        for previous in [&["a", "copy-of-a"][..], &["b"], &["a", "a"]] {
+            assert!(matches!(
+                open("b", previous),
+                Err(StartError::RepeatedKey(_))
+            ));
+        }
+        assert!(matches!(open("b", &["missing"]), Err(StartError::Key(_))));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use rustix::io::fcntl_dupfd_cloexec;
 use rustix::process::{Pid, Signal, kill_process};
 use strum::VariantArray;
 use taipe_core::log::{self, Appended, Harness, Kept, LogRead, Lsn, ReadLimit};
-use taipe_core::registry::{Capabilities, RegistryWrite};
+use taipe_core::registry::{Capabilities, PublicKey, RegistryWrite};
 use taipe_server::Process;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
 use taipe_wire::admin::{
@@ -76,18 +76,28 @@ impl Collector {
     /// ACL server that started after it was made refuses, gets no reply at
     /// all, so a collector gives up on it after a while and sends a new one.
     async fn try_connect(server: &Server, key: &[u8; 32]) -> Option<Self> {
-        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server, key))
+        Self::try_connect_pinning(server, key, &server.public()).await
+    }
+
+    /// Connects once as [`Self::try_connect`] does, pinning `pinned` as the
+    /// server's key.
+    async fn try_connect_pinning(
+        server: &Server,
+        key: &[u8; 32],
+        pinned: &[u8; 32],
+    ) -> Option<Self> {
+        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server, key, pinned))
             .await
             .ok()
             .flatten()
     }
 
-    async fn handshake(server: &Server, key: &[u8; 32]) -> Option<Self> {
+    async fn handshake(server: &Server, key: &[u8; 32], pinned: &[u8; 32]) -> Option<Self> {
         let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
         let (mut handshake, hello) = ClientHandshake::start(
             taipe_wire::ingest::SERVICE,
             key,
-            &server.public(),
+            pinned,
             jiff::Timestamp::now(),
         )
         .unwrap();
@@ -1042,6 +1052,48 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     );
 }
 
+#[compio::test]
+async fn a_collector_pinning_a_previous_key_is_served_and_reported_once() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start_with_previous_keys(dir.path(), &["previous.key"]);
+    let previous = PublicKey::of(
+        &std::fs::read(dir.path().join("previous.key"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .0;
+    let serving = &server.reported("serving", 2)[0]["fields"];
+    assert_eq!(
+        serving["previous_keys"],
+        format!("[\"{}\"]", hex::encode(previous))
+    );
+    let primary = server.public();
+    assert!(
+        server
+            .environment("admin")
+            .contains(&format!("TAIPE_SERVER_KEY={}", hex::encode(primary)))
+    );
+    for pinned in [previous, primary, previous] {
+        let deadline = Instant::now() + WITHIN;
+        let collector = loop {
+            if let Some(collector) =
+                Collector::try_connect_pinning(&server, &WRITER_KEY, &pinned).await
+            {
+                break collector;
+            }
+            assert!(Instant::now() < deadline, "no answer pinning {pinned:?}");
+            compio::time::sleep(Duration::from_millis(50)).await;
+        };
+        collector.finish().await;
+    }
+    let reported = server.reported("an identity pins a previous key", 1);
+    assert_eq!(reported.len(), 1, "{reported:#?}");
+    assert_eq!(reported[0]["fields"]["server_key"], hex::encode(previous));
+}
+
 #[test]
 fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
     let dir = TempDir::new().unwrap();
@@ -1075,6 +1127,36 @@ fn a_config_the_processes_would_refuse_stops_the_starter_at_once() {
             .as_str()
             .unwrap()
             .contains("ingest.worker.sync"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_previous_key_the_same_as_the_key_stops_the_starter() {
+    let dir = TempDir::new().unwrap();
+    write_key(&dir.path().join("server.key"));
+    std::fs::copy(dir.path().join("server.key"), dir.path().join("copy.key")).unwrap();
+    let config = dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data = \"{}\"\nkey = \"server.key\"\nprevious_keys = [\"copy.key\"]\n\
+             [log]\nformat = \"json\"\n\
+             [listen]\ningest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\n\
+             [ingest.worker]\nrules = []\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let run = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("copy.key is the same as a key named before it"),
         "{stderr}"
     );
 }

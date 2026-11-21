@@ -28,6 +28,11 @@ pub struct ServerConfig {
     /// relative path is looked up in `$CREDENTIALS_DIRECTORY` when systemd
     /// sets it.
     pub key: PathBuf,
+    /// Files of keys the server held before `key`, looked up as `key` is.
+    /// The server still answers clients that pin one, and issues
+    /// credentials that pin `key`.
+    #[serde(default)]
+    pub previous_keys: Vec<PathBuf>,
     #[serde(default)]
     pub log: LogConfig,
     #[serde(default)]

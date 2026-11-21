@@ -215,8 +215,6 @@ Processes and storage:
 - Redaction of personal data and of secrets no rule names: conversation
   text is archived and indexed as it is.
 - Wiring taipe into hosts and sandboxes: the operator's job.
-- Rotating the server's static key, undecided: trying an old and a new key
-  on each hello keeps the server silent; a fallback that replies would not.
 
 ## Testing
 

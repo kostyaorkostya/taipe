@@ -18,7 +18,7 @@ use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
 use taipe_log::report_failure;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
-use taipe_wire::noise::ServerKey;
+use taipe_wire::noise::{ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
@@ -38,6 +38,7 @@ pub(crate) mod fds {
     pub const CONTROL: &str = "control";
     pub const CONFIG: &str = "config";
     pub const KEY: &str = "key";
+    pub const PREVIOUS_KEY: &str = "previous-key";
     pub const LISTENER: &str = "listener";
     pub const WORKER: &str = "worker";
     pub const ACL: &str = "acl";
@@ -45,7 +46,8 @@ pub(crate) mod fds {
     pub const CANCELS: &str = "cancels";
     pub const HEARTBEAT: &str = "heartbeat";
 
-    /// Names one of a query channel's lanes, such as `worker-0`.
+    /// Names one of a query channel's lanes, such as `worker-0`, or one of
+    /// the previous keys, such as `previous-key-0`.
     pub fn lane(name: &str, lane: usize) -> String {
         format!("{name}-{lane}")
     }
@@ -220,8 +222,17 @@ impl Child {
     }
 
     fn run_front(mut self) -> Result<(), ChildError> {
-        let key = self.take_key()?;
-        tracing::info!(public_key = hex::encode(key.public()), "serving");
+        let keys = self.take_keys()?;
+        let previous: Vec<_> = keys
+            .previous()
+            .iter()
+            .map(|key| hex::encode(key.public()))
+            .collect();
+        tracing::info!(
+            public_key = hex::encode(keys.primary().public()),
+            previous_keys = ?previous,
+            "serving"
+        );
         let listener = self.fds.take_listener(fds::LISTENER)?;
         let acl = self.fds.take_stream(fds::ACL)?;
         let (stop, stopped) = oneshot::channel::<()>();
@@ -246,7 +257,7 @@ impl Child {
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::ingest_front(
                     self.config.ingest.front,
-                    key.into(),
+                    keys,
                     listener,
                     channels,
                     self.build,
@@ -276,7 +287,7 @@ impl Child {
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::query_front(
                     self.config.query.front,
-                    key.into(),
+                    keys,
                     listener,
                     channels,
                     self.build,
@@ -304,8 +315,16 @@ impl Child {
         Ok(stopped)
     }
 
-    fn take_key(&mut self) -> Result<ServerKey, ChildError> {
-        let key = read_all(&self.fds.take_file(fds::KEY)?)?;
+    fn take_keys(&mut self) -> Result<ServerKeys, ChildError> {
+        let primary = self.take_key(fds::KEY)?;
+        let previous = (0..self.config.previous_keys.len())
+            .map(|at| self.take_key(&fds::lane(fds::PREVIOUS_KEY, at)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ServerKeys::new(primary, previous))
+    }
+
+    fn take_key(&mut self, name: &str) -> Result<ServerKey, ChildError> {
+        let key = Zeroizing::new(read_all(&self.fds.take_file(name)?)?);
         let key: [u8; 32] = key.as_slice().try_into().map_err(|_| ChildError::Key)?;
         Ok(ServerKey::new(Zeroizing::new(key)))
     }

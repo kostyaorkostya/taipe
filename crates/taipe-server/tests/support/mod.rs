@@ -60,6 +60,22 @@ impl Server {
     /// an ingest and a query listener, as systemfd hands sockets over,
     /// rather than configuring where to listen.
     pub fn start_with(data: &Path, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
+        Self::launch(data, "", extra, activated)
+    }
+
+    /// Starts the server as [`Self::start`] does, holding besides its fresh
+    /// key the previous keys in the files `previous`, each written afresh
+    /// beside the configuration.
+    pub fn start_with_previous_keys(data: &Path, previous: &[&str]) -> Self {
+        for name in previous {
+            write_key(&data.join(name));
+        }
+        let names: Vec<String> = previous.iter().map(|name| format!("\"{name}\"")).collect();
+        let top = format!("previous_keys = [{}]\n", names.join(", "));
+        Self::launch(data, &top, "", None)
+    }
+
+    fn launch(data: &Path, top: &str, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
         write_key(&data.join("server.key"));
         let mut command = Command::new(BIN);
         let listen = match &activated {
@@ -87,7 +103,7 @@ impl Server {
         std::fs::write(
             &config,
             format!(
-                "data = \"{}\"\nkey = \"server.key\"\n\n[log]\nformat = \"json\"\n\n\
+                "data = \"{}\"\nkey = \"server.key\"\n{top}\n[log]\nformat = \"json\"\n\n\
                  {listen}\n[ingest.worker]\nrules = []\nsync = \"10ms\"\n{extra}",
                 data.join("data").display()
             ),

@@ -108,9 +108,10 @@ of a run is the starter's own build, with a fresh address space
   parent is the starter, so a dead starter takes its processes down.
 - The starter draws a build id at random for each run and hands it to
   every process. Every channel hello carries it.
-- The starter reads the server's key. It hands the fronts the open file,
-  so no front reaches the key's path, and the admin server the public key
-  only, so the admin server never holds the private key.
+- The starter reads the server's keys and refuses two that are the same.
+  It hands the fronts the open files, so no front reaches a key's path,
+  and the admin server the primary key's public key only, so the admin
+  server never holds a private key.
 - Every process has a control channel to the starter. It carries the start
   signal and the request to stop, one byte each
   (`crates/taipe-server/src/control.rs`).

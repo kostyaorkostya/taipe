@@ -33,6 +33,7 @@ and how to turn each on.
 |---|---|---|
 | `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
 | `key` | File of the server's static key. See below. | required |
+| `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
@@ -108,6 +109,50 @@ admits an identity that holds one of its accesses, so an identity given
 - `taipe-server public-key <file>` prints the public key of the key in
   `<file>`, which it checks as the starter checks a key outside the
   credentials directory, without starting anything.
+- `previous_keys` names files of keys the server held before `key`, each
+  found and checked as `key` is. The server also answers clients that pin
+  one of them, and refuses to start when two of its keys are the same.
+  Credentials the admin server issues pin `key`.
+
+### Replacing the server's key
+
+A client's identity does not depend on the server's key, so replacing the
+key reissues no identity and leaves the control database as it is: only
+the `server_key` of each credential changes. A collector reads its
+credential as it starts, so it takes a new one when restarted; a query CLI
+takes it on its next run. A client pinning a key the server does not hold
+gets no reply, as an unknown identity does, and a collector retries until
+it gets one.
+
+As routine, with both keys answered meanwhile:
+
+1. Write a new key and print its public key with `taipe-server
+   public-key`.
+2. Move the old key's file to `previous_keys`, name the new one `key`, and
+   restart the server. Each front reports both as it starts serving.
+3. Replace `server_key` in each credential with the new public key, and
+   restart each collector.
+4. Each front reports an identity the first time it connects through a
+   previous key after the front starts, and a collector connects only
+   when it starts or its connection ends. So once the credentials are
+   replaced, restart the server: every collector connects again, and each
+   front reports those still pinning the old key. When none is reported,
+   and the query CLIs have had time to run, remove the old key from
+   `previous_keys` and restart the server.
+
+When the key has leaked, its holder can pose as the server to clients
+that pin it and make the server accept hellos as any identity whose public
+key it knows ([threat-model.md](threat-model.md)):
+
+1. Write a new key, name it `key`, keep the leaked one out of
+   `previous_keys`, and restart the server at once.
+2. Replace `server_key` in each credential and restart each collector.
+   Until then, an attacker on a collector's path can pose as the server and
+   receive what it uploads, so stop any collector whose credential cannot
+   be replaced soon.
+
+What connections carried stays private, and no identity needs to be
+issued again.
 
 ## Running the server
 
@@ -258,7 +303,9 @@ configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
 
 Events an operator acts on:
 
-- the public key, from each front as it starts serving;
+- the public key and any previous keys, from each front as it starts
+  serving, and an identity the first time it connects through a previous
+  key (`an identity pins a previous key`);
 - `sandboxed`, from each process, with how fully the kernel enforces its
   Landlock ruleset;
 - each process's limits as it starts, whether or not the starter can set
