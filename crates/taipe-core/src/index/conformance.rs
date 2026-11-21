@@ -34,6 +34,8 @@ macro_rules! index_conformance {
             tool_output_keeps_its_own_tool,
             tool_output_without_its_call_has_no_tool,
             first_call_gives_the_tool,
+            copy_of_finds_the_first_copy_stored,
+            first_call_finds_the_first_tool_call,
             rewind_drops_docs_and_checkpoints_past_it,
             rewind_frees_the_keys_it_drops,
             rewind_to_position_changes_nothing,
@@ -586,4 +588,66 @@ impl Parser for Lines {
             truncated: false,
         });
     }
+}
+
+pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
+    reset(index);
+    let line = DocKey::Line {
+        stream: StreamId::new(IdentityId([1; 16]), "a"),
+        digest: Digest::of(b"line"),
+    };
+    let stub = DocKey::Stub(Digest::of(b"long"));
+    apply(
+        index,
+        3,
+        vec![
+            doc(1, 0, "a", "first"),
+            doc(1, 1, "a", "second"),
+            doc(2, 0, "a", "copy"),
+            Doc {
+                key: line.clone(),
+                ..doc(2, 1, "", "line")
+            },
+            Doc {
+                key: stub.clone(),
+                ..doc(3, 0, "", "stub")
+            },
+        ],
+    );
+    let record = DocKey::Record("a".to_owned());
+    assert_eq!(index.copy_of(record.view(), 0).unwrap(), Some(id(1, 0)));
+    assert_eq!(index.copy_of(record.view(), 1).unwrap(), Some(id(1, 1)));
+    assert_eq!(index.copy_of(record.view(), 2).unwrap(), None);
+    assert_eq!(index.copy_of(line.view(), 1).unwrap(), Some(id(2, 1)));
+    assert_eq!(index.copy_of(line.view(), 0).unwrap(), None);
+    assert_eq!(index.copy_of(stub.view(), 0).unwrap(), Some(id(3, 0)));
+    let other = DocKey::Record("b".to_owned());
+    assert_eq!(index.copy_of(other.view(), 0).unwrap(), None);
+}
+
+pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
+    reset(index);
+    let untooled = Doc {
+        tool: None,
+        ..call(3, "c3", "y", "")
+    };
+    apply(
+        index,
+        3,
+        vec![
+            output(1, "o1", "x"),
+            call(2, "c1", "x", "Bash"),
+            Doc {
+                id: id(2, 1),
+                ..call(2, "c2", "x", "Read")
+            },
+            untooled,
+        ],
+    );
+    assert_eq!(
+        index.first_call("x").unwrap(),
+        Some((id(2, 0), Some("Bash".to_owned())))
+    );
+    assert_eq!(index.first_call("y").unwrap(), Some((id(3, 0), None)));
+    assert_eq!(index.first_call("z").unwrap(), None);
 }

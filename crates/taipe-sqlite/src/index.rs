@@ -187,6 +187,14 @@ impl IndexRead for SqliteIndexReader {
     ) -> Result<Option<Vec<String>>, StorageError> {
         retry_recovery(|| self.db.texts_of(entry, docs.clone()))
     }
+
+    fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
+        retry_recovery(|| self.db.copy_of(key, n))
+    }
+
+    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        retry_recovery(|| self.db.first_call(call))
+    }
 }
 
 impl Search for SqliteIndexReader {
@@ -330,6 +338,52 @@ impl IndexRead for IndexDb {
             }
         })?)
     }
+
+    fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
+        Ok(self.stored_copy(key, n)?)
+    }
+
+    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        Ok(self.first_tool_call(call)?)
+    }
+}
+
+impl IndexDb {
+    fn stored_copy(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>> {
+        let key = StoredKey::from(&key);
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT lsn, n FROM docs WHERE key_kind = :key_kind AND key = :key AND n = :n",
+            )?
+            .query_row(
+                named_params! { ":key_kind": key.kind, ":key": key.bytes, ":n": n },
+                |row| {
+                    Ok(DocId {
+                        lsn: Lsn(row.get("lsn")?),
+                        n: row.get("n")?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn first_tool_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT lsn, n, tool FROM docs WHERE kind = 2 AND call = :call
+                 ORDER BY lsn, n LIMIT 1",
+            )?
+            .query_row(named_params! { ":call": call }, |row| {
+                let id = DocId {
+                    lsn: Lsn(row.get("lsn")?),
+                    n: row.get("n")?,
+                };
+                Ok((id, row.get("tool")?))
+            })
+            .optional()?)
+    }
 }
 
 macro_rules! read_through_db {
@@ -369,6 +423,17 @@ macro_rules! read_through_db {
                 docs: Range<u32>,
             ) -> Result<Option<Vec<String>>, StorageError> {
                 self.db.texts_of(entry, docs)
+            }
+
+            fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
+                self.db.copy_of(key, n)
+            }
+
+            fn first_call(
+                &self,
+                call: &str,
+            ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+                self.db.first_call(call)
             }
         }
 

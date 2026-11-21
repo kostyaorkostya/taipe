@@ -56,6 +56,26 @@ pub trait IndexRead {
     ) -> Result<Option<Vec<String>>, StorageError> {
         texts_of(self, entry, docs)
     }
+
+    /// Returns the id of the doc stored with `key` and number `n`, if any:
+    /// the first copy applied, as later ones are skipped.
+    fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
+        Ok(self
+            .scan(None, Lsn::MAX, usize::MAX)?
+            .into_iter()
+            .find(|doc| doc.key.view() == key && doc.id.n == n)
+            .map(|doc| doc.id))
+    }
+
+    /// Returns the id and tool of the first stored [`Kind::ToolCall`] doc
+    /// with `call`, in [`DocId`] order, if any.
+    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        Ok(self
+            .scan(None, Lsn::MAX, usize::MAX)?
+            .into_iter()
+            .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
+            .map(|doc| (doc.id, doc.tool)))
+    }
 }
 
 /// Reads what [`IndexRead::docs_of`] returns through `index`'s other
