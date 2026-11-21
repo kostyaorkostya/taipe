@@ -576,6 +576,17 @@ fn a_parse_timeout_is_at_most_the_heartbeat_timeout() {
 }
 
 #[test]
+fn a_verifier_waits_between_passes() {
+    let config = |every: &str| {
+        server_config(&format!("{LEAST}[verifier]\nevery = \"{every}\"\n"))
+            .unwrap()
+            .validate()
+    };
+    assert!(config("1s").is_ok());
+    assert!(matches!(config("0s"), Err(ConfigError::VerifierEvery)));
+}
+
+#[test]
 fn chaos_that_runs_needs_a_process_to_inject_a_fault_into() {
     let config = |chaos: &str| {
         server_config(&format!("{LEAST}[chaos]\n{chaos}"))

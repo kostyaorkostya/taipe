@@ -8,15 +8,14 @@ pub trait ScrubbedLog: LogRead + Scrub {}
 
 impl<T: LogRead + Scrub + ?Sized> ScrubbedLog for T {}
 
+pub type Opened<'a> = (&'a dyn ScrubbedLog, Option<&'a dyn IndexRead>);
+
 pub trait Verifiable {
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError>;
 
-    /// Returns `None` while either is missing or the index has no header
-    /// yet.
-    fn open(
-        &mut self,
-        topic: TopicId,
-    ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError>;
+    /// Returns `None` without a log, and no index while it is missing or has
+    /// no header yet.
+    fn open(&mut self, topic: TopicId) -> Result<Option<Opened<'_>>, StorageError>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +61,11 @@ impl Verifier {
     #[must_use]
     pub fn new(parsers: Parsers, batch: ReadLimit) -> Self {
         Self { parsers, batch }
+    }
+
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.parsers.version()
     }
 
     /// Beats `heartbeat` with each entry's LSN before parsing it, and with

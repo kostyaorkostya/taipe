@@ -66,7 +66,7 @@ and how to turn each on.
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while it parses no entry. At least twice `indexer.poll` and at least the parse timeout. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
-| `verifier.every` | Time from the start of one pass over every topic to the start of the next. | `1h` |
+| `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
 | `resources.*` | See Resource limits. | unset |
 | `chaos.mode` | `off`, `leashed` or `on`: whether the starter injects faults into the processes, or only reports the ones it would. See [spec/processes.md](spec/processes.md). | `off` |
 | `chaos.interval` | Mean time between injections. | `1h` |
@@ -265,10 +265,12 @@ Events an operator acts on:
 - a process killed because the server stalled on memory;
 - an entry the indexer failed parsing, and one skipped after it failed
   twice;
-- from the verifier: a log that does not scrub clean, each way an index
-  disagrees with its log, and an entry a verifier failed parsing; each
-  topic's pass ends with `verified the index` and how many findings it
-  reported;
+- from the verifier: a log that does not scrub clean (`the log does not
+  scrub clean`, or `cannot scrub the log`), each way an index disagrees
+  with its log, an entry a verifier failed parsing, and an index that
+  awaits its rebuild for other parsers. Each index checked is reported as
+  `verified the index`, with how far it was checked and how many findings
+  were reported;
 - chaos stopping for the rest of the run because an entry was skipped.
 - a log whose topic the registry has never held, reported as an orphan and
   kept;

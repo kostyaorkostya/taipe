@@ -107,7 +107,7 @@ impl Pass<'_> {
             if (self.stop)() {
                 return;
             }
-            let opened = match topics.open(topic) {
+            let (log, index) = match topics.open(topic) {
                 Ok(Some(opened)) => opened,
                 Ok(None) => continue,
                 Err(error) => {
@@ -115,16 +115,19 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            let (log, index) = opened;
             let beat = TopicBeat {
                 topic,
                 watchdog: progress,
             };
-            match self.index(topic, log, index, &beat) {
-                Ok((upto, findings)) => {
+            match index.map(|index| self.index(topic, log, index, &beat)) {
+                None => {}
+                Some(Ok(Some((upto, findings)))) => {
                     info!(?topic, upto = upto.0, findings, "verified the index");
                 }
-                Err(error) => warn!(?topic, %error, "cannot verify the index"),
+                Some(Ok(None)) => {
+                    info!(?topic, "the index awaits its rebuild for other parsers");
+                }
+                Some(Err(error)) => warn!(?topic, %error, "cannot verify the index"),
             }
             Self::scrub(topic, log);
         }
@@ -154,7 +157,11 @@ impl Pass<'_> {
         log: &dyn ScrubbedLog,
         index: &dyn IndexRead,
         beat: &dyn Heartbeat,
-    ) -> Result<(Lsn, usize), StorageError> {
+    ) -> Result<Option<(Lsn, usize)>, StorageError> {
+        let built_by = index.header()?.map(|header| header.parsers);
+        if built_by != Some(self.verifier.version()) {
+            return Ok(None);
+        }
         let position = index.position()?.lsn;
         let mut after = Lsn(0);
         let mut findings = 0;
@@ -165,6 +172,10 @@ impl Pass<'_> {
                 .map(|(_, lsn)| lsn);
             let upto = crashed.map_or(position, |lsn| Lsn(lsn.0 - 1));
             let checked = self.verifier.check(log, index, after, upto, beat)?;
+            let diverged = checked
+                .findings
+                .iter()
+                .any(|finding| matches!(finding, Finding::Chain(_)));
             if !checked.findings.is_empty() {
                 let again = self.verifier.check(log, index, after, upto, beat)?;
                 for finding in checked
@@ -183,11 +194,11 @@ impl Pass<'_> {
             {
                 self.crashed = None;
                 after = lsn;
-            } else if stuck {
+            } else if stuck || diverged {
                 break;
             }
         }
-        Ok((after, findings))
+        Ok(Some((after, findings)))
     }
 }
 
@@ -238,6 +249,7 @@ mod tests {
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
 
+    use taipe_core::index::Opened;
     use taipe_core::index::conformance::{FlakyIndex, Words, apply, doc};
     use taipe_core::index::{
         Batch, Doc, DocId, Header, IndexWrite, Indexer, MemoryIndex, Skips, Step, Watch,
@@ -298,6 +310,7 @@ mod tests {
     enum Opens {
         Fails,
         Missing,
+        Unindexed,
         Holds,
     }
 
@@ -328,15 +341,13 @@ mod tests {
             }
         }
 
-        fn open(
-            &mut self,
-            topic: TopicId,
-        ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError> {
+        fn open(&mut self, topic: TopicId) -> Result<Option<Opened<'_>>, StorageError> {
             assert_eq!(topic, TOPIC);
             match self.opens {
                 Opens::Fails => Err(StorageError::new("unopened")),
                 Opens::Missing => Ok(None),
-                Opens::Holds => Ok(Some((self.log, self.index))),
+                Opens::Unindexed => Ok(Some((self.log, None))),
+                Opens::Holds => Ok(Some((self.log, Some(self.index)))),
             }
         }
     }
@@ -443,7 +454,7 @@ mod tests {
             topic: TOPIC,
             watchdog: &progress,
         };
-        pass.index(TOPIC, log, index, &beat).unwrap()
+        pass.index(TOPIC, log, index, &beat).unwrap().unwrap()
     }
 
     const LINES: [&str; 5] = [
@@ -465,7 +476,7 @@ mod tests {
         };
         assert_eq!(
             pass(None).index(TOPIC, &log, &built, &beat).unwrap(),
-            (Lsn(5), 0)
+            Some((Lsn(5), 0))
         );
         assert_eq!(progress.parsed(), [Lsn(1), Lsn(2), Lsn(3), Lsn(4), Lsn(5)]);
     }
@@ -496,7 +507,7 @@ mod tests {
             at_first
                 .index(TOPIC, &short, &holding(&short, &[]), &beat)
                 .unwrap(),
-            (Lsn(1), 0)
+            Some((Lsn(1), 0))
         );
         assert_eq!(progress.parsed(), Vec::<Lsn>::new());
 
@@ -512,11 +523,17 @@ mod tests {
     }
 
     #[test]
-    fn an_index_with_nothing_applied_is_not_checked() {
+    fn an_index_without_a_header_is_not_checked() {
         let log = log_of(&LINES);
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        let unstarted = MemoryIndex::new();
         assert_eq!(
-            index(&mut pass(None), &log, &MemoryIndex::new()),
-            (Lsn(0), 0)
+            pass(None).index(TOPIC, &log, &unstarted, &beat).unwrap(),
+            None
         );
     }
 
@@ -625,6 +642,29 @@ mod tests {
         let reports = over(Fake::holding(&digest, &index));
         assert!(reports.contains("StoredDigest"), "{reports}");
 
+        let unindexed = Fake {
+            opens: Opens::Unindexed,
+            ..Fake::holding(&gap, &index)
+        };
+        let reports = over(unindexed);
+        assert!(
+            reports.contains("the log does not scrub clean"),
+            "{reports}"
+        );
+        assert!(!reports.contains("verified the index"), "{reports}");
+        let mut rebuilt = built(&log, &Skips::NONE);
+        rebuilt
+            .reset(Header {
+                seed: TOPIC.seed(),
+                parsers: 2,
+            })
+            .unwrap();
+        let reports = over(Fake::holding(&log, &rebuilt));
+        assert!(
+            reports.contains("the index awaits its rebuild for other parsers"),
+            "{reports}"
+        );
+
         let failing = FlakyIndex::new(&index, 0, false);
         assert!(over(Fake::holding(&log, &failing)).contains("cannot verify the index"));
     }
@@ -644,12 +684,58 @@ mod tests {
             match pass(None).index(TOPIC, &log, &flaky, &beat) {
                 Err(_) => failed += 1,
                 Ok(done) => {
-                    assert_eq!(done, (Lsn(2), 1));
+                    assert_eq!(done, Some((Lsn(2), 1)));
                     break;
                 }
             }
         }
         assert!(failed > 6, "{failed}");
+    }
+
+    #[test]
+    fn a_chain_broken_past_the_first_entry_is_reported_once() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two", "k3 other - - three"]);
+        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
+        let mut off = MemoryIndex::new();
+        off.reset(Header {
+            seed: TOPIC.seed(),
+            parsers: 1,
+        })
+        .unwrap();
+        let docs = [
+            doc(1, 0, "k1", "one"),
+            doc(2, 0, "k2", "two"),
+            doc(3, 0, "k3", "three"),
+        ];
+        off.apply(Batch {
+            docs: docs.iter().map(Doc::view).collect(),
+            chains: vec![
+                entries[0].topic_chain,
+                entries[0].topic_chain,
+                entries[2].topic_chain,
+            ],
+        })
+        .unwrap();
+        assert_eq!(index(&mut pass(None), &log, &off), (Lsn(1), 1));
+    }
+
+    #[test]
+    fn an_index_of_other_parsers_awaits_its_rebuild() {
+        let log = log_of(&LINES);
+        let mut other = built(&log, &Skips::NONE);
+        other
+            .reset(Header {
+                seed: TOPIC.seed(),
+                parsers: 2,
+            })
+            .unwrap();
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        assert_eq!(pass(None).index(TOPIC, &log, &other, &beat).unwrap(), None);
+        assert_eq!(progress.parsed(), Vec::<Lsn>::new());
     }
 
     #[test]

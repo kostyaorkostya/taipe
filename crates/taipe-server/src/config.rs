@@ -187,6 +187,8 @@ pub enum ConfigError {
     Resources(#[from] ResourcesError),
     #[error(transparent)]
     Chaos(#[from] ChaosError),
+    #[error("verifier.every must be longer than zero")]
+    VerifierEvery,
 }
 
 impl ServerConfig {
@@ -217,6 +219,9 @@ impl ServerConfig {
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         self.validate_resources()?;
         self.chaos.validate()?;
+        if self.verifier.every.is_zero() {
+            return Err(ConfigError::VerifierEvery);
+        }
         Ok(())
     }
 

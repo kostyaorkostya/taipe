@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
-use taipe_core::index::{IndexRead, ScrubbedLog, Verifiable};
+use taipe_core::index::{IndexRead, Opened, ScrubbedLog, Verifiable};
 use taipe_core::log::{LogRead, StorageError, TopicId};
 use taipe_core::search::{Readers, SearchIndex, started};
 
@@ -84,18 +84,23 @@ impl Verifiable for SqliteReaders {
         log_topics(&self.data)
     }
 
-    fn open(
-        &mut self,
-        topic: TopicId,
-    ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError> {
-        if self.log(topic)?.is_none() || self.index(topic)?.is_none() {
-            return Ok(None);
-        }
+    /// Keeps only `topic`'s log and index open, so that a pass over every
+    /// topic holds the memory of one.
+    fn open(&mut self, topic: TopicId) -> Result<Option<Opened<'_>>, StorageError> {
+        self.logs.retain(|&open, _| open == topic);
+        self.indexes.retain(|&open, _| open == topic);
+        let logged = self.log(topic)?.is_some();
+        let indexed = logged && self.index(topic)?.is_some();
+        let index = self
+            .indexes
+            .get(&topic)
+            .filter(|_| indexed)
+            .map(|index| index as &dyn IndexRead);
         Ok(self
             .logs
             .get(&topic)
-            .zip(self.indexes.get(&topic))
-            .map(|(log, index)| (log as &dyn ScrubbedLog, index as &dyn IndexRead)))
+            .filter(|_| logged)
+            .map(|log| (log as &dyn ScrubbedLog, index)))
     }
 }
 
@@ -210,11 +215,17 @@ mod tests {
         assert!(readers.open(TOPIC).unwrap().is_none());
         log_with(&data, &["one"]);
         assert_eq!(Verifiable::topics(&mut readers).unwrap(), [TOPIC]);
-        assert!(readers.open(TOPIC).unwrap().is_none());
-        index(&data);
-        let (log, index) = readers.open(TOPIC).unwrap().unwrap();
+        let (log, unindexed) = readers.open(TOPIC).unwrap().unwrap();
         assert_eq!(log.scrub().unwrap().entries, 1);
-        assert_eq!(index.position().unwrap().lsn, Lsn(1));
+        assert!(unindexed.is_none());
+        index(&data);
+        let (_, indexed) = readers.open(TOPIC).unwrap().unwrap();
+        assert_eq!(indexed.unwrap().position().unwrap().lsn, Lsn(1));
+        let third = TopicId([3; 16]);
+        SqliteLogs::new(data.path()).create(third).unwrap();
+        assert!(readers.open(third).unwrap().is_some());
+        assert!(!readers.logs.contains_key(&TOPIC));
+        assert!(!readers.indexes.contains_key(&TOPIC));
 
         let other = log_path(data.path(), OTHER);
         fs::create_dir_all(other.parent().unwrap()).unwrap();
