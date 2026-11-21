@@ -11,16 +11,16 @@ use taipe_core::index::{
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use tracing::{debug, error, info, warn};
 
-use crate::indexer::Watchdog;
+use crate::indexer::{TopicBeat, Watchdog};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_enabled")]
+    #[serde(default = "Config::default_enabled")]
     pub enabled: bool,
     /// From the start of one pass to the start of the next.
     #[serde(
-        default = "default_every",
+        default = "Config::default_every",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub every: Duration,
@@ -29,32 +29,23 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: default_enabled(),
-            every: default_every(),
+            enabled: Self::default_enabled(),
+            every: Self::default_every(),
         }
     }
 }
 
-fn default_enabled() -> bool {
-    true
-}
+impl Config {
+    fn default_enabled() -> bool {
+        true
+    }
 
-fn default_every() -> Duration {
-    Duration::from_hours(1)
+    fn default_every() -> Duration {
+        Duration::from_hours(1)
+    }
 }
 
 const STOP_POLL: Duration = Duration::from_millis(250);
-
-struct TopicBeat<'a> {
-    topic: TopicId,
-    watchdog: &'a dyn Watchdog,
-}
-
-impl Heartbeat for TopicBeat<'_> {
-    fn beat(&self, parsing: Option<Lsn>) {
-        self.watchdog.beat(parsing.map(|lsn| (self.topic, lsn)));
-    }
-}
 
 /// `crashed` names the entry a verifier before this one was parsing when it
 /// failed, which this one reports and passes over once.
@@ -184,7 +175,7 @@ impl Pass<'_> {
                     .filter(|f| again.findings.contains(f))
                 {
                     findings += 1;
-                    report(topic, *finding);
+                    Self::report(topic, *finding);
                 }
             }
             let stuck = checked.upto == after;
@@ -200,45 +191,45 @@ impl Pass<'_> {
         }
         Ok(Some((after, findings)))
     }
-}
 
-fn report(topic: TopicId, finding: Finding) {
-    match finding {
-        Finding::Chain(lsn) => error!(
-            ?topic,
-            lsn = lsn.0,
-            "the index's checkpoint is not the log's topic chain"
-        ),
-        Finding::Missing(id) => error!(
-            ?topic,
-            lsn = id.lsn.0,
-            n = id.n,
-            "the index lacks a doc its entry parses to"
-        ),
-        Finding::Unexplained(id) => error!(
-            ?topic,
-            lsn = id.lsn.0,
-            n = id.n,
-            "the index holds a doc its entry does not parse to"
-        ),
-        Finding::Differs(id) => error!(
-            ?topic,
-            lsn = id.lsn.0,
-            n = id.n,
-            "the index holds a doc other than its entry parses to"
-        ),
-        Finding::LaterCopy(id) => error!(
-            ?topic,
-            lsn = id.lsn.0,
-            n = id.n,
-            "the index holds a later copy of a doc in its place"
-        ),
-        Finding::Tool(id) => error!(
-            ?topic,
-            lsn = id.lsn.0,
-            n = id.n,
-            "the index holds a doc with another tool than its call gives"
-        ),
+    fn report(topic: TopicId, finding: Finding) {
+        match finding {
+            Finding::Chain(lsn) => error!(
+                ?topic,
+                lsn = lsn.0,
+                "the index's checkpoint is not the log's topic chain"
+            ),
+            Finding::Missing(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index lacks a doc its entry parses to"
+            ),
+            Finding::Unexplained(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a doc its entry does not parse to"
+            ),
+            Finding::Differs(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a doc other than its entry parses to"
+            ),
+            Finding::LaterCopy(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a later copy of a doc in its place"
+            ),
+            Finding::Tool(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a doc with another tool than its call gives"
+            ),
+        }
     }
 }
 
@@ -250,62 +241,19 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use taipe_core::index::Opened;
-    use taipe_core::index::conformance::{FlakyIndex, Words, apply, doc};
-    use taipe_core::index::{
-        Batch, Doc, DocId, Header, IndexWrite, Indexer, MemoryIndex, Skips, Step, Watch,
+    use taipe_core::index::conformance::{
+        FlakyIndex, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
+        words_index as built, words_log as log_of,
     };
-    use taipe_core::log::conformance::{push, stream};
+    use taipe_core::index::{Batch, Doc, DocId, Header, IndexWrite, MemoryIndex, Skips};
+    use taipe_core::log::conformance::stream;
     use taipe_core::log::{
-        Digest, Entry, EntryMeta, Harness, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
+        Digest, Entry, EntryMeta, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
         StreamId, TopicProblem,
     };
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-
-    const TOPIC: TopicId = TopicId([1; 16]);
-
-    fn parsers() -> Parsers {
-        Parsers::new(1).with(Harness::from("words"), Box::new(Words))
-    }
-
-    fn log_of(lines: &[&str]) -> MemoryLog {
-        let mut log = MemoryLog::new(TOPIC);
-        for line in lines {
-            push(&mut log, &stream(1, "a"), "words", &[format!("{line}\n")]);
-        }
-        log
-    }
-
-    fn built(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
-        let indexer = Indexer::new(parsers(), ReadLimit::entries(2));
-        let mut index = MemoryIndex::new();
-        indexer.recover(log, &mut index).unwrap();
-        let watch = Watch {
-            heartbeat: &(),
-            skips,
-        };
-        while let Step::Indexed(_) = indexer.step(log, &mut index, watch).unwrap() {}
-        index
-    }
-
-    fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
-        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
-        let mut index = MemoryIndex::new();
-        index
-            .reset(Header {
-                seed: TOPIC.seed(),
-                parsers: 1,
-            })
-            .unwrap();
-        index
-            .apply(Batch {
-                docs: docs.iter().map(Doc::view).collect(),
-                chains: entries.iter().map(|entry| entry.topic_chain).collect(),
-            })
-            .unwrap();
-        index
-    }
 
     enum Opens {
         Fails,
@@ -791,7 +739,7 @@ mod tests {
             ),
         ];
         for (lsn, (finding, message)) in (1..).zip(findings) {
-            let reports = reported(|| report(TOPIC, finding));
+            let reports = reported(|| Pass::report(TOPIC, finding));
             assert!(reports.contains(message), "{reports}");
             assert!(reports.contains(&format!("lsn={lsn}")), "{reports}");
         }

@@ -74,9 +74,9 @@ impl Watchdog for Unwatched {
     }
 }
 
-struct TopicBeat<'a> {
-    topic: TopicId,
-    watchdog: &'a dyn Watchdog,
+pub(crate) struct TopicBeat<'a> {
+    pub(crate) topic: TopicId,
+    pub(crate) watchdog: &'a dyn Watchdog,
 }
 
 impl Heartbeat for TopicBeat<'_> {

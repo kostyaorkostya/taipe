@@ -566,7 +566,7 @@ impl Starter {
                 lsn = parsing.map(|(_, lsn)| lsn.0),
                 "the indexer stopped beating, killing it"
             );
-            self.indexer().kill_rest();
+            self.group_of(Process::Indexer).kill_rest();
         }
         self.end_faults(|lasting| lasting.until <= Instant::now());
         self.inject_due(Instant::now());
@@ -723,7 +723,7 @@ impl Starter {
     /// last look.
     fn heartbeat_deadline(&mut self, now: Instant) -> Option<Instant> {
         let watched = self
-            .indexer()
+            .group_of(Process::Indexer)
             .members
             .iter()
             .any(|member| member.status.is_none() && !member.killed);
@@ -735,14 +735,6 @@ impl Starter {
             self.watchdog
                 .deadline(now, starter.parse_timeout, starter.heartbeat_timeout),
         )
-    }
-
-    fn indexer(&mut self) -> &mut Group {
-        let at = Kind::VARIANTS
-            .iter()
-            .position(|&kind| kind == Kind::Indexer)
-            .expect("every kind is a variant");
-        &mut self.groups[at]
     }
 
     /// Records the exit of member `m` of group `g`, if it exited, and when
@@ -1067,7 +1059,7 @@ impl Starter {
             return;
         }
         self.indexer_stopped = true;
-        for member in &mut self.indexer().members {
+        for member in &mut self.group_of(Process::Indexer).members {
             member.send_stop();
         }
     }

@@ -129,65 +129,65 @@ impl Verifier {
             heartbeat.beat(Some(entry.lsn));
             let mut parsed = Vec::new();
             self.parsers.parse(entry, &arena, &mut parsed);
-            Self::compare(index, &parsed, &held, &mut checked.findings)?;
+            compare(index, &parsed, &held, &mut checked.findings)?;
         }
         Ok(checked)
     }
+}
 
-    fn compare(
-        index: &dyn IndexRead,
-        parsed: &[DocRef<'_>],
-        held: &[&Doc],
-        findings: &mut Vec<Finding>,
-    ) -> Result<(), StorageError> {
-        let mut explained = vec![false; held.len()];
-        for doc in parsed {
-            let at = held.iter().position(|stored| stored.id == doc.id);
-            match index.copy_of(doc.key, doc.id.n)? {
-                Some(copy) if copy == doc.id => {
-                    let Some(at) = at else {
-                        findings.push(Finding::Missing(doc.id));
-                        continue;
-                    };
-                    explained[at] = true;
-                    let tool = Self::tool(index, doc)?;
-                    let expected = Doc {
-                        tool: tool.clone(),
-                        ..doc.to_doc()
-                    };
-                    let stored = held[at];
-                    if stored.tool != tool {
-                        findings.push(Finding::Tool(doc.id));
-                    }
-                    let besides_tool = Doc {
-                        tool: stored.tool.clone(),
-                        ..expected
-                    };
-                    if besides_tool != *stored {
-                        findings.push(Finding::Differs(doc.id));
-                    }
+fn compare(
+    index: &dyn IndexRead,
+    parsed: &[DocRef<'_>],
+    held: &[&Doc],
+    findings: &mut Vec<Finding>,
+) -> Result<(), StorageError> {
+    let mut explained = vec![false; held.len()];
+    for doc in parsed {
+        let at = held.iter().position(|stored| stored.id == doc.id);
+        match index.copy_of(doc.key, doc.id.n)? {
+            Some(copy) if copy == doc.id => {
+                let Some(at) = at else {
+                    findings.push(Finding::Missing(doc.id));
+                    continue;
+                };
+                explained[at] = true;
+                let tool = tool_of(index, doc)?;
+                let expected = Doc {
+                    tool: tool.clone(),
+                    ..doc.to_doc()
+                };
+                let stored = held[at];
+                if stored.tool != tool {
+                    findings.push(Finding::Tool(doc.id));
                 }
-                Some(copy) if copy < doc.id => {}
-                Some(_) => findings.push(Finding::LaterCopy(doc.id)),
-                None => findings.push(Finding::Missing(doc.id)),
+                let besides_tool = Doc {
+                    tool: stored.tool.clone(),
+                    ..expected
+                };
+                if besides_tool != *stored {
+                    findings.push(Finding::Differs(doc.id));
+                }
             }
+            Some(copy) if copy < doc.id => {}
+            Some(_) => findings.push(Finding::LaterCopy(doc.id)),
+            None => findings.push(Finding::Missing(doc.id)),
         }
-        for (stored, explained) in held.iter().zip(explained) {
-            if !explained {
-                findings.push(Finding::Unexplained(stored.id));
-            }
-        }
-        Ok(())
     }
-
-    fn tool(index: &dyn IndexRead, doc: &DocRef<'_>) -> Result<Option<String>, StorageError> {
-        match (doc.tool, doc.kind, doc.call) {
-            (None, Kind::ToolOutput, Some(call)) => Ok(index
-                .first_call(call)?
-                .filter(|&(first, _)| first < doc.id)
-                .and_then(|(_, tool)| tool)),
-            (tool, _, _) => Ok(tool.map(str::to_owned)),
+    for (stored, explained) in held.iter().zip(explained) {
+        if !explained {
+            findings.push(Finding::Unexplained(stored.id));
         }
+    }
+    Ok(())
+}
+
+fn tool_of(index: &dyn IndexRead, doc: &DocRef<'_>) -> Result<Option<String>, StorageError> {
+    match (doc.tool, doc.kind, doc.call) {
+        (None, Kind::ToolOutput, Some(call)) => Ok(index
+            .first_call(call)?
+            .filter(|&(first, _)| first < doc.id)
+            .and_then(|(_, tool)| tool)),
+        (tool, _, _) => Ok(tool.map(str::to_owned)),
     }
 }
 
@@ -227,18 +227,16 @@ fn held_as_skip(index: &dyn IndexRead, entry: &Entry, held: &[&Doc]) -> Result<b
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-
-    use super::*;
-    use crate::index::conformance::{FlakyIndex, Words, apply, doc};
     use std::ops::Range;
 
-    use crate::index::{
-        Batch, DocKey, Header, IndexWrite, Indexer, MemoryIndex, Recovery, Skips, Step, Watch,
+    use super::*;
+    use crate::index::conformance::{
+        FlakyIndex, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
+        words_index as built, words_log as log_of,
     };
-    use crate::log::conformance::{push, stream};
-    use crate::log::{Digest, Entry, EntryMeta, Harness, MemoryLog, StreamId, TopicId};
-
-    const TOPIC: TopicId = TopicId([1; 16]);
+    use crate::index::{DocKey, Header, IndexWrite, MemoryIndex, Skips};
+    use crate::log::conformance::stream;
+    use crate::log::{Digest, EntryMeta, MemoryLog, StreamId};
 
     #[derive(Default)]
     struct Beats(RefCell<Vec<Option<Lsn>>>);
@@ -247,34 +245,6 @@ mod tests {
         fn beat(&self, parsing: Option<Lsn>) {
             self.0.borrow_mut().push(parsing);
         }
-    }
-
-    fn words() -> Harness {
-        Harness::from("words")
-    }
-
-    fn parsers() -> Parsers {
-        Parsers::new(1).with(words(), Box::new(Words))
-    }
-
-    fn log_of(lines: &[&str]) -> MemoryLog {
-        let mut log = MemoryLog::new(TOPIC);
-        for line in lines {
-            push(&mut log, &stream(1, "a"), "words", &[format!("{line}\n")]);
-        }
-        log
-    }
-
-    fn built(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
-        let indexer = Indexer::new(parsers(), ReadLimit::entries(2));
-        let mut index = MemoryIndex::new();
-        assert_eq!(indexer.recover(log, &mut index).unwrap(), Recovery::Reset);
-        let watch = Watch {
-            heartbeat: &(),
-            skips,
-        };
-        while let Step::Indexed(_) = indexer.step(log, &mut index, watch).unwrap() {}
-        index
     }
 
     fn verify(log: &MemoryLog, index: &dyn IndexRead, batch: usize) -> Checked {
@@ -295,24 +265,6 @@ mod tests {
 
     fn id(lsn: u64, n: u32) -> DocId {
         DocId { lsn: Lsn(lsn), n }
-    }
-
-    fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
-        let mut index = MemoryIndex::new();
-        index
-            .reset(Header {
-                seed: TOPIC.seed(),
-                parsers: 1,
-            })
-            .unwrap();
-        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
-        index
-            .apply(Batch {
-                docs: docs.iter().map(Doc::view).collect(),
-                chains: entries.iter().map(|entry| entry.topic_chain).collect(),
-            })
-            .unwrap();
-        index
     }
 
     const LINES: [&str; 6] = [

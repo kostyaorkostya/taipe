@@ -7,10 +7,14 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, KeyRef,
-    Kind, Parser, SessionId, Timestamp,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, Indexer,
+    KeyRef, Kind, MemoryIndex, Parser, Parsers, Recovery, SessionId, Skips, Step, Timestamp, Watch,
 };
-use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StorageError, StreamId};
+use crate::log::conformance::{push, stream};
+use crate::log::{
+    Digest, Entry, Harness, IdentityId, Kept, LogRead, Lsn, MemoryLog, ReadLimit, StorageError,
+    StreamId, TopicId,
+};
 
 #[macro_export]
 macro_rules! index_conformance {
@@ -756,4 +760,56 @@ impl IndexRead for FlakyIndex<'_> {
         self.call()?;
         self.index.first_call(call)
     }
+}
+
+pub const WORDS_TOPIC: TopicId = TopicId([1; 16]);
+
+#[must_use]
+pub fn words() -> Parsers {
+    Parsers::new(1).with(Harness::from("words"), Box::new(Words))
+}
+
+/// Returns the log of [`WORDS_TOPIC`] with each of `lines` as a generation
+/// of the same stream.
+#[must_use]
+pub fn words_log(lines: &[&str]) -> MemoryLog {
+    let mut log = MemoryLog::new(WORDS_TOPIC);
+    for line in lines {
+        push(&mut log, &stream(1, "a"), "words", &[format!("{line}\n")]);
+    }
+    log
+}
+
+#[must_use]
+pub fn words_index(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
+    let indexer = Indexer::new(words(), ReadLimit::entries(2));
+    let mut index = MemoryIndex::new();
+    assert_eq!(indexer.recover(log, &mut index).unwrap(), Recovery::Reset);
+    let watch = Watch {
+        heartbeat: &(),
+        skips,
+    };
+    while let Step::Indexed(_) = indexer.step(log, &mut index, watch).unwrap() {}
+    index
+}
+
+/// Returns an index of `log`, a log of [`WORDS_TOPIC`], with its checkpoints
+/// and `docs` in place of what the parsers give.
+#[must_use]
+pub fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
+    let mut index = MemoryIndex::new();
+    index
+        .reset(Header {
+            seed: WORDS_TOPIC.seed(),
+            parsers: 1,
+        })
+        .unwrap();
+    let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
+    index
+        .apply(Batch {
+            docs: docs.iter().map(Doc::view).collect(),
+            chains: entries.iter().map(|entry| entry.topic_chain).collect(),
+        })
+        .unwrap();
+    index
 }
