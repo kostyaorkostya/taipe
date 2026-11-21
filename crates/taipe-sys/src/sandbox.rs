@@ -436,6 +436,7 @@ impl Allowed {
             libc::SYS_rt_sigaction,
             libc::SYS_rt_sigprocmask,
             libc::SYS_rt_sigreturn,
+            libc::SYS_restart_syscall,
             libc::SYS_sigaltstack,
             libc::SYS_getpid,
             libc::SYS_gettid,

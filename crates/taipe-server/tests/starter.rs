@@ -310,6 +310,36 @@ fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
     assert!(server.wait().success());
 }
 
+#[compio::test]
+async fn a_process_stopped_and_continued_runs_on() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "");
+    Collector::connect(&server).await.finish().await;
+
+    let roles = ["ingest-worker", "ingest-acl", "ingest-front", "indexer"];
+    let pids = roles.map(|role| server.pid_of(role));
+    for pid in pids {
+        signal(pid, Signal::STOP);
+    }
+    thread::sleep(Duration::from_millis(300));
+    for pid in pids {
+        signal(pid, Signal::CONT);
+    }
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"first\":1}\n")
+        .await;
+    collector.finish().await;
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(roles.map(|role| server.pid_of(role)), pids);
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
 /// Returns what each descriptor of process `pid` names, as `readlink`
 /// shows it, such as `socket:[123]` or a path.
 fn descriptors(pid: i32) -> Vec<String> {
