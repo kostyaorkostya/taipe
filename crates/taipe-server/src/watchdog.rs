@@ -183,6 +183,7 @@ pub struct Supervisor {
     /// The beats when the starter last saw them change, and when.
     seen: (u64, Instant),
     failures: Failures,
+    injected: bool,
 }
 
 /// What the starter learns of an indexer that failed.
@@ -206,6 +207,7 @@ impl Supervisor {
             page,
             seen: (0, Instant::now()),
             failures: Failures::default(),
+            injected: false,
         })
     }
 
@@ -220,6 +222,14 @@ impl Supervisor {
     /// Counts the indexer started at `now` silent from then.
     pub fn started(&mut self, now: Instant) {
         self.seen = (self.page.beats(), now);
+        self.injected = false;
+    }
+
+    /// Records that the starter injected a fault into the running indexer,
+    /// before it does: whatever the indexer was parsing, its failure is no
+    /// entry's and leaves the account of failures in a row as it was.
+    pub fn injected(&mut self) {
+        self.injected = true;
     }
 
     /// Returns when the indexer counts as hung unless it beats again, noting
@@ -247,10 +257,12 @@ impl Supervisor {
     /// Records that the indexer failed.
     pub fn failed(&mut self) -> Failed {
         let parsing = self.page.parsing();
-        Failed {
-            parsing,
-            skipped: self.failures.failed(parsing),
-        }
+        let skipped = if self.injected {
+            None
+        } else {
+            self.failures.failed(parsing)
+        };
+        Failed { parsing, skipped }
     }
 }
 
@@ -294,6 +306,57 @@ mod tests {
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         assert!(indexer.skips(A).contains(Lsn(5)));
         assert_eq!(supervisor.parsing(), None);
+    }
+
+    fn fail_parsing(supervisor: &mut Supervisor, entry: Entry, injected: bool) -> Failed {
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        supervisor.started(Instant::now());
+        indexer.beat(Some(entry));
+        if injected {
+            supervisor.injected();
+        }
+        supervisor.failed()
+    }
+
+    #[test]
+    fn a_failure_the_starter_injected_is_no_entrys() {
+        let mut supervisor = Supervisor::new().unwrap();
+        let entry = (A, Lsn(5));
+        for _ in 0..3 {
+            let failed = fail_parsing(&mut supervisor, entry, true);
+            assert_eq!(
+                failed,
+                Failed {
+                    parsing: Some(entry),
+                    skipped: None
+                }
+            );
+        }
+        assert!(supervisor.failures.skips().is_empty());
+    }
+
+    #[test]
+    fn a_failure_the_starter_injected_leaves_the_failures_in_a_row() {
+        let mut supervisor = Supervisor::new().unwrap();
+        let entry = (A, Lsn(5));
+        assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
+        assert_eq!(fail_parsing(&mut supervisor, entry, true).skipped, None);
+        assert_eq!(
+            fail_parsing(&mut supervisor, entry, false).skipped,
+            Some(entry)
+        );
+    }
+
+    #[test]
+    fn an_injected_fault_marks_only_the_indexer_it_was_injected_into() {
+        let mut supervisor = Supervisor::new().unwrap();
+        let entry = (B, Lsn(2));
+        fail_parsing(&mut supervisor, entry, true);
+        assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
+        assert_eq!(
+            fail_parsing(&mut supervisor, entry, false).skipped,
+            Some(entry)
+        );
     }
 
     #[test]
