@@ -21,6 +21,7 @@ curve25519-dalek = "5.0.0"
 dhat = "0.3.3"
 divan = "0.1.21"
 elligator2 = "0.1.0"
+fastrand = "2.5.0"
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"

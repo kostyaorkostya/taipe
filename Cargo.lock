@@ -2419,6 +2419,7 @@ dependencies = [
  "argh",
  "compio",
  "curve25519-dalek 5.0.0",
+ "fastrand",
  "futures-channel",
  "getrandom 0.4.3",
  "hex",

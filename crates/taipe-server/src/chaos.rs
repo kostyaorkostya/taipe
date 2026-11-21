@@ -247,7 +247,7 @@ pub struct Chaos {
     leashed: bool,
     mean: Duration,
     weights: Vec<(Fault, Process, u64)>,
-    random: SplitMix64,
+    random: fastrand::Rng,
     next: Option<Instant>,
     injected: u64,
 }
@@ -270,7 +270,7 @@ impl Chaos {
             leashed: config.mode == ChaosMode::Leashed,
             mean: config.interval,
             weights,
-            random: SplitMix64(seed),
+            random: fastrand::Rng::with_seed(seed),
             next: None,
             injected: 0,
         };
@@ -303,7 +303,7 @@ impl Chaos {
         if total == 0 {
             return None;
         }
-        let mut pick = self.random.below(total);
+        let mut pick = self.random.u64(..total);
         let &(fault, process, _) = candidates
             .iter()
             .find(|&&(_, _, weight)| {
@@ -325,36 +325,8 @@ impl Chaos {
     }
 
     fn after(&mut self, now: Instant) -> Option<Instant> {
-        let wait = self.mean.mul_f64(self.random.exponential());
-        now.checked_add(wait)
-    }
-}
-
-/// Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
-/// OOPSLA 2014.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: u64) -> u64 {
-        let wide = u128::from(self.next()) * u128::from(bound);
-        u64::try_from(wide >> 64).expect("the high half of a u128 fits a u64")
-    }
-
-    fn exponential(&mut self) -> f64 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "53 bits, which an f64 holds exactly"
-        )]
-        let uniform = ((self.next() >> 11) + 1) as f64 / (1u64 << 53) as f64;
-        -uniform.ln()
+        let uniform = 1.0 - self.random.f64();
+        now.checked_add(self.mean.mul_f64(-uniform.ln()))
     }
 }
 
