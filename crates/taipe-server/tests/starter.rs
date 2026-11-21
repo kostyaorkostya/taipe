@@ -773,6 +773,74 @@ fn the_starter_kills_what_has_not_stopped_by_the_deadline() {
     assert!(server.wait().success());
 }
 
+#[test]
+fn a_verifier_that_does_not_stop_keeps_no_indexer_from_stopping() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(
+        dir.path(),
+        "\n[ingest.front.accepting]\ndrain_timeout = \"1s\"\n\
+         \n[query.front.accepting]\ndrain_timeout = \"1s\"\n",
+    );
+    let indexer = server.pid_of("indexer");
+    signal(server.pid_of("verifier"), Signal::STOP);
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    server.reported(
+        "killing the processes still running past the stop timeout",
+        1,
+    );
+    assert!(server.wait().success());
+    let lines = lines.lock().unwrap();
+    let exit = |role: &str| {
+        lines
+            .iter()
+            .find(|line| {
+                line["fields"]["role"] == role
+                    && line["fields"]["message"] != "spawned"
+                    && line["fields"]["message"] != "limits"
+                    && line["fields"]["pid"].is_number()
+            })
+            .map(|line| line["fields"]["message"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(exit("indexer").as_deref(), Some("exited"), "{indexer}");
+    assert_eq!(exit("verifier").as_deref(), Some("killed by a signal"));
+}
+
+#[compio::test]
+async fn a_verifier_the_out_of_memory_killer_takes_blames_no_entry() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "[verifier]\nevery = \"1ms\"\n");
+    let mut collector = Collector::connect(&server).await;
+    let mut head = log::Head::empty(0);
+    for n in 0..1000 {
+        let line = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u{n}\",\"message\":{{\"content\":\"line {n}\"}}}}\n"
+        );
+        head = collector.append(head, &line).await;
+    }
+    collector.finish().await;
+    server.reported("verified the index", 1);
+    for kill in 0..4 {
+        let verifier = server.pid_of("verifier");
+        thread::sleep(Duration::from_millis(5));
+        signal(verifier, Signal::KILL);
+        server.reported("spawned", 10 + kill);
+        server.reported("verified the index", 2 + kill);
+    }
+    let lines = Arc::clone(&server.lines);
+    let blamed = lines.lock().unwrap().iter().any(|line| {
+        line["fields"]["message"] == "the verifier failed parsing an entry the indexer had parsed"
+    });
+    assert!(!blamed);
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
 /// Sends `request` on the admin socket at `socket` and returns its answer,
 /// connecting again while the admin server is not serving yet.
 fn admin(socket: &Path, request: AdminRequest) -> Result<AdminAnswer, AdminFailure> {

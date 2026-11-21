@@ -225,6 +225,10 @@ struct Lasting {
     until: Instant,
 }
 
+impl Lasting {
+    const RETRY: Duration = Duration::from_secs(1);
+}
+
 impl Starter {
     fn new(path: &Path, signals: SignalFd, mut activated: Inherited) -> Result<Self, StartError> {
         let read = |path: &Path| {
@@ -624,9 +628,6 @@ impl Starter {
         if leashed {
             return;
         }
-        if process == Process::Indexer {
-            self.watchdog.injected();
-        }
         let made = match fault {
             Fault::Kill | Fault::Stop => Ok(()),
             Fault::Slow => self.cgroup(|cgroups| cgroups.throttle(process, Some(chaos.slow.cpus))),
@@ -638,6 +639,9 @@ impl Starter {
         if let Err(error) = made {
             warn!(role, fault = fault.name(), %error, "cannot inject the fault");
             return;
+        }
+        if process == Process::Indexer {
+            self.watchdog.injected();
         }
         let group = self.group_of(process);
         group.injected = true;
@@ -690,16 +694,25 @@ impl Starter {
             let role = process.name();
             if let Err(error) = lifted {
                 warn!(role, fault = fault.name(), %error, "cannot end the fault");
-            } else {
-                info!(role, fault = fault.name(), "ending a fault");
+                self.lasting.push(Lasting {
+                    fault,
+                    process,
+                    until: Instant::now() + Lasting::RETRY,
+                });
+                continue;
             }
+            info!(role, fault = fault.name(), "ending a fault");
             let group = self.group_of(process);
             for member in &mut group.members {
                 if member.role == process && fault == Fault::Stop {
                     member.signal(Signal::CONT);
                 }
             }
-            if group.members.iter().all(|member| member.status.is_none()) {
+            if group
+                .members
+                .iter()
+                .all(|member| member.status.is_none() && !member.killed)
+            {
                 group.injected = false;
             }
         }
@@ -741,7 +754,7 @@ impl Starter {
             return Ok(());
         };
         member.status = Some(status);
-        if member.role == Process::Verifier && member.killed {
+        if member.role == Process::Verifier && status.signal() == Some(Signal::KILL.as_raw()) {
             self.progress.1.clear();
         }
         let role = member.role.name();
@@ -1048,7 +1061,7 @@ impl Starter {
         let others_down = self
             .groups
             .iter()
-            .filter(|group| group.kind != Kind::Indexer)
+            .filter(|group| !matches!(group.kind, Kind::Indexer | Kind::Verifier))
             .all(Group::is_down);
         if !others_down || self.indexer_stopped {
             return;

@@ -110,6 +110,17 @@ impl ChaosConfig {
         Duration::from_mins(10)
     }
 
+    /// Far below where an `Instant` or a draw of the schedule overflows.
+    const LONGEST: Duration = Duration::from_hours(100 * 365 * 24);
+
+    pub fn weighs(&self, process: Process) -> bool {
+        Fault::VARIANTS.iter().any(|&fault| {
+            self.weights_of(fault)
+                .get(&process)
+                .is_some_and(|&weight| weight > 0)
+        })
+    }
+
     fn weights_of(&self, fault: Fault) -> &HashMap<Process, u32> {
         match fault {
             Fault::Kill => &self.kill,
@@ -152,16 +163,22 @@ impl ChaosConfig {
         if self.interval.is_zero() {
             return Err(ChaosError::Interval);
         }
+        if self.interval > Self::LONGEST {
+            return Err(ChaosError::TooLong("interval"));
+        }
         let weights = self.weights();
         if weights.is_empty() {
             return Err(ChaosError::Nothing);
         }
         for &(fault, _, _) in &weights {
-            if self
-                .duration(fault)
-                .is_some_and(|duration| duration.is_zero())
-            {
-                return Err(ChaosError::Duration(fault.name()));
+            match self.duration(fault) {
+                Some(duration) if duration.is_zero() => {
+                    return Err(ChaosError::Duration(fault.name()));
+                }
+                Some(duration) if duration > Self::LONGEST => {
+                    return Err(ChaosError::TooLong(fault.name()));
+                }
+                _ => {}
             }
         }
         if !(self.slow.cpus > 0.0 && self.slow.cpus <= Resources::MAX_CPUS) {
@@ -199,6 +216,8 @@ pub enum ChaosError {
     Duration(&'static str),
     #[error("chaos.slow.cpus must be above 0 and at most {}", Resources::MAX_CPUS)]
     Cpus,
+    #[error("chaos.{0} must be at most 100 years")]
+    TooLong(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, IntoStaticStr, VariantArray)]
@@ -513,6 +532,48 @@ mod tests {
                 "{cpus}"
             );
         }
+    }
+
+    #[test]
+    fn an_interval_or_a_fault_past_a_century_is_refused() {
+        let century = "876000h";
+        let longer = "876001h";
+        for (text, refused) in [
+            (format!("interval = \"{century}\"\n[kill]\nadmin = 1"), None),
+            (
+                format!("interval = \"{longer}\"\n[kill]\nadmin = 1"),
+                Some("interval"),
+            ),
+            (
+                format!("[stop]\nduration = \"{longer}\"\nadmin = 1"),
+                Some("stop"),
+            ),
+            (
+                format!("[squeeze]\nduration = \"{longer}\"\nadmin = 1"),
+                Some("squeeze"),
+            ),
+            (
+                format!("[kill]\nadmin = 1\n[slow]\nduration = \"{longer}\""),
+                None,
+            ),
+        ] {
+            let result = config(&format!("mode = \"on\"\n{text}")).validate();
+            match refused {
+                None => assert!(result.is_ok(), "{text}"),
+                Some(name) => assert!(
+                    matches!(result, Err(ChaosError::TooLong(what)) if what == name),
+                    "{text}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_is_weighed_by_any_fault() {
+        let chaos = config("[kill]\nadmin = 0\n[stop]\nverifier = 2");
+        assert!(chaos.weighs(Process::Verifier));
+        assert!(!chaos.weighs(Process::Admin));
+        assert!(!chaos.weighs(Process::Indexer));
     }
 
     #[test]

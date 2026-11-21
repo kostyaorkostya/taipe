@@ -326,9 +326,10 @@ reading them and writing nothing
   not.
 - Like the indexer, the verifier beats a page the starter made with each
   entry before it parses it, and with none once a batch is parsed. The
-  starter keeps the page, and clears it when it killed the verifier
-  itself, for chaos, memory pressure or a stop, so such a kill is no
-  entry's. A verifier that starts with an entry named there reports that
+  starter keeps the page, and clears it when the verifier was killed with
+  `SIGKILL`, by the starter (for chaos, memory pressure or a stop) or by the
+  out-of-memory killer, so such a kill is no entry's; a parser fails
+  otherwise. A verifier that starts with an entry named there reports that
   the verifier before it failed parsing that entry, and passes over it
   once.
 
@@ -363,7 +364,7 @@ learns that one was injected.
   the starter reports it and never draws that fault.
 - A fault that lasts ends when its duration passes, when its group
   restarts, and when the server stops, so no process starts or drains
-  under one. The starter lifts every process's `cpu.max` and `memory.high`
+  under one. A cap that cannot be lifted is tried again every second. The starter lifts every process's `cpu.max` and `memory.high`
   as it starts, which also ends a fault a crashed starter left.
 - Injections come at intervals drawn from the exponential distribution
   whose mean is `chaos.interval`, from a generator seeded with
@@ -395,7 +396,7 @@ learns that one was injected.
   accepting, ends its connections as [wire.md](wire.md) states, and then
   closes its channels. The workers and the ACL servers end as their fronts
   close the channels. The starter tells the indexer to stop once every
-  other process is down.
+  other process but the verifier is down; the verifier only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.
 - The starter kills what remains a margin past the fronts' drain timeout,

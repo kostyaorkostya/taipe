@@ -9,7 +9,8 @@ use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 
-use crate::chaos::{ChaosConfig, ChaosError};
+use crate::Process;
+use crate::chaos::{ChaosConfig, ChaosError, ChaosMode};
 use crate::resources::{Resources, ResourcesError};
 use crate::{
     AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig, VerifierConfig,
@@ -189,6 +190,8 @@ pub enum ConfigError {
     Chaos(#[from] ChaosError),
     #[error("verifier.every must be longer than zero")]
     VerifierEvery,
+    #[error("chaos weighs the verifier, which verifier.enabled = false leaves off")]
+    ChaosWithoutVerifier,
 }
 
 impl ServerConfig {
@@ -221,6 +224,12 @@ impl ServerConfig {
         self.chaos.validate()?;
         if self.verifier.every.is_zero() {
             return Err(ConfigError::VerifierEvery);
+        }
+        if self.chaos.mode != ChaosMode::Off
+            && !self.verifier.enabled
+            && self.chaos.weighs(Process::Verifier)
+        {
+            return Err(ConfigError::ChaosWithoutVerifier);
         }
         Ok(())
     }

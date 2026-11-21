@@ -576,6 +576,19 @@ fn a_parse_timeout_is_at_most_the_heartbeat_timeout() {
 }
 
 #[test]
+fn chaos_cannot_weigh_a_verifier_left_off() {
+    let config = |text: &str| server_config(&format!("{LEAST}{text}")).unwrap().validate();
+    let weighed = "[chaos]\nmode = \"on\"\n[chaos.kill]\nverifier = 1\n";
+    assert!(config(weighed).is_ok());
+    assert!(matches!(
+        config(&format!("{weighed}[verifier]\nenabled = false\n")),
+        Err(ConfigError::ChaosWithoutVerifier)
+    ));
+    let off = weighed.replace("\"on\"", "\"off\"");
+    assert!(config(&format!("{off}[verifier]\nenabled = false\n")).is_ok());
+}
+
+#[test]
 fn a_verifier_waits_between_passes() {
     let config = |every: &str| {
         server_config(&format!("{LEAST}[verifier]\nevery = \"{every}\"\n"))

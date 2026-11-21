@@ -69,11 +69,11 @@ and how to turn each on.
 | `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
 | `resources.*` | See Resource limits. | unset |
 | `chaos.mode` | `off`, `leashed` or `on`: whether the starter injects faults into the processes, or only reports the ones it would. See [spec/processes.md](spec/processes.md). | `off` |
-| `chaos.interval` | Mean time between injections. | `1h` |
+| `chaos.interval` | Mean time between injections, above zero and at most 100 years. | `1h` |
 | `chaos.settle` | How long a group runs, and the server goes without a kill under memory pressure, before a fault is injected into it. | `10m` |
 | `chaos.seed` | Seed of the draws, so that a run can be replayed. Unset, the starter draws one and reports it. | unset |
-| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0. | 0 |
-| `chaos.stop.duration`, `chaos.slow.duration`, `chaos.squeeze.duration` | How long a stop, a slowdown or a squeeze lasts. | `10s` |
+| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0, and none on the verifier when `verifier.enabled` is false. | 0 |
+| `chaos.stop.duration`, `chaos.slow.duration`, `chaos.squeeze.duration` | How long a stop, a slowdown or a squeeze lasts, above zero and at most 100 years for a fault with a weight. | `10s` |
 | `chaos.slow.cpus` | CPUs a slowed process gets, above 0 and at most 65536. | 0.1 |
 
 Each front also has an `accepting` section (`ingest.front.accepting`,
