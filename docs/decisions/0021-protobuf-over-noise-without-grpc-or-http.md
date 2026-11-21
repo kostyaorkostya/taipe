@@ -35,10 +35,11 @@ machines as the fronts on compio.
 - A connection that stops without its end message is truncated.
 - Every request carries an id that its response repeats, and responses
   come in the order of their requests.
-- Compatibility follows protobuf's evolution rules, checked with
-  `buf lint` and `buf breaking`. That holds for the wire only: the
-  server's processes speak another encoding among themselves
-  ([ADR 0023](0023-front-worker-split.md)).
+- The messages are linted with `buf lint`, and `buf.yaml` configures
+  `buf breaking` for protobuf's evolution rules. While taipe is
+  pre-release the messages change in place, as `AGENTS.md` says. Either
+  concerns the wire only: the server's processes speak another encoding
+  among themselves ([ADR 0023](0023-front-worker-split.md)).
 
 ## References
 

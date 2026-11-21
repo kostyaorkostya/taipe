@@ -1,8 +1,8 @@
 # Appends are conditional, and the collector keeps no state
 
-A stream's progress lives on the server, in its head, and commits in the
-same transaction as the entries: the pattern of Kafka's exactly-once source
-connectors (KIP-618). Every append names its generation, where it starts
+How far a stream has been stored is kept on the server, in its head, and
+commits in the same transaction as the entries: the pattern of Kafka's
+exactly-once source connectors (KIP-618). Every append names its generation, where it starts
 and the generation chain before and after its lines, and the log decides it
 atomically with storing them: `Committed`, `Duplicate` or `Conflict`. The
 collector keeps no state of its own, and its resend is the only end-to-end
@@ -10,16 +10,15 @@ retry, which the condition makes safe.
 
 ## Considered options
 
-- Progress kept by the collector, as the usual log shippers do. They
-  deliver at least once.
-- Overwriting a stream when its file is truncated or rewritten. Instead
-  the file starts the stream's next generation at offset 0, and earlier
-  generations stay in the log verbatim; skipping the copies this makes is
-  indexing's job
-  ([ADR 0007](0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+- The collector recording how far it has sent, as the usual log shippers
+  do. They deliver at least once.
 
 ## Consequences
 
+- A file that is truncated or rewritten starts its stream's next
+  generation at offset 0, and earlier generations stay in the log
+  verbatim; skipping the copies this makes is indexing's job
+  ([ADR 0007](0007-index-is-a-deterministic-fold-in-its-own-database.md)).
 - On connect the collector reads each stream's head and recomputes the
   generation chain over that much of its file, which verifies the whole
   prefix, as rsync's `--append-verify` does. If the chains differ, or the

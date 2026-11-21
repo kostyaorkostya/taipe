@@ -40,7 +40,6 @@ other front. Only the admin server, behind the admin socket, can.
 ## Consequences
 
 - The split does not keep topics apart from a compromised front.
-- A process cannot be upgraded apart from the others.
 - A front, its worker and its ACL server restart together, since each
   channel needs both its ends made anew.
 
@@ -55,8 +54,11 @@ other front. Only the admin server, behind the admin socket, can.
   values: nesting from a compromised front would overflow a worker's
   stack, and a huge length would keep it decoding nothing.
 - A cancels table gives a front no more than cancelling its own calls.
-  The worker reads a slot only as an id to compare, and checks the
-  table's seals and size before it maps it.
+  A cancel written to it is visible at once, never queues behind requests
+  and needs neither a thread nor a system call. The worker reads a slot
+  only as an id to compare, and checks the table's seals and size before
+  it maps it: a front that shrank the table would make the worker's next
+  load fault with `SIGBUS`.
 - Descriptors handed to the wrong process fail on the first exchange.
 
 ## References

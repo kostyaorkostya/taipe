@@ -19,15 +19,15 @@ server's place.
   be read. That registry may predate a revocation.
 - Configuring which accesses an ACL server allows. The server sets them
   per listener instead, `write` for ingest and `read` and `search` for
-  query, which keeps the two listeners' identities apart whatever the
-  configuration says.
+  query.
 
 ## Consequences
 
 - Every request costs a read of the control database's
   `PRAGMA data_version`, and a reload of the registry when it changed.
-- A control database that cannot be read stops both services, though
-  every log and index is intact.
+- While the control database cannot be read, both services refuse every
+  handshake and fail every request as unavailable, though every log and
+  index is intact.
 - A compromised ACL server can answer its front wrongly. It only reads the
   control database, so it cannot add an identity or set a capability, nor
   answer the other front.
@@ -39,6 +39,8 @@ server's place.
 - A front passes a request to its worker only after its ACL server
   allowed it.
 - An ACL server denies every access but its listener's, and refuses the
-  handshake of an identity that holds none of them, so no identity is
-  accepted by both listeners.
+  handshake of an identity that holds none of them. An identity that
+  holds an access of each listener is accepted by both.
+- The two listeners never share an accepted hello: their prologues differ
+  ([ADR 0019](0019-hello-replay-refused-by-a-recorded-window.md)).
 - No request is answered from a registry older than the control database.

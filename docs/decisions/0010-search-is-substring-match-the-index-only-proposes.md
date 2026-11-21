@@ -11,10 +11,9 @@ implementation returns exactly the pages the index-free reference,
 
 ## Considered options
 
-- A word index (`unicode61`) ranked by FTS5's `bm25()`. It does not match
-  inside a word, so partial identifiers and the middle of camelCase names
-  are missed. It is not ruled out as another kind of term beside
-  substrings, should substring ranking prove weak.
+- A word index (`unicode61`) ranked by FTS5's `bm25()`. Not built. It is
+  not ruled out as another kind of term beside substrings, should
+  substring ranking prove weak.
 - A trigram index with positions. FTS5 could then take whole terms and
   rank, but the index grows with each doc's length rather than with its
   distinct trigrams: on the local transcripts, 26.2 MB against 5.3 MB for
@@ -38,13 +37,15 @@ implementation returns exactly the pages the index-free reference,
 - FTS5 can neither take a term longer than a trigram nor rank: `bm25()`
   reads term frequencies that a contentless table without positions does
   not have. Search splits terms into trigrams and computes BM25 in Rust,
-  over the matches it checked.
+  over the candidates that matched.
 - A term under three characters cannot use the index. It only narrows what
   longer terms found, and a query whose terms are all that short is
   refused.
 - Every candidate's text is read and checked. On the local transcripts the
   candidates for `error` were 774 docs, of which 773 matched, so checking
   costs about as much as the result.
+- A doc's text is not capped beyond the line ceiling: the index costs
+  about half the text it covers.
 - On a contentless table FTS5's `integrity-check` checks only the index's
   own structure, so tests compare the FTS5 table with the docs directly.
 

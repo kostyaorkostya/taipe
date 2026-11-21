@@ -2,7 +2,7 @@
 
 The transport is Noise IK over TCP. A client pins the server's static
 public key and authenticates with a static key pair of its own, which its
-credential holds; there are no certificates. IK puts the client's static
+credential holds. IK puts the client's static
 key, encrypted, in the hello, so the server checks it against its
 identities before it sends anything, and a connection from an unknown key
 gets no reply at all. [spec/wire.md](../spec/wire.md) states the handshake
@@ -17,9 +17,9 @@ and frame layouts.
   front of a TCP service supports them either. And the operator holds that
   traffic should be encrypted end to end, to the server itself, which a
   terminating proxy would not give.
-- A handshake in which the server speaks first, or answers a hello it does
-  not accept with an error. Either tells anyone who connects that a taipe
-  server listens there ([ADR 0020](0020-unobservable-wire.md)).
+- Answering a hello the server does not accept, with an error or by
+  closing at once. Either tells anyone who connects that a taipe server
+  listens there ([ADR 0020](0020-unobservable-wire.md)).
 - Keeping one pair of transport keys for a connection's life. A
   collector's connection is long-lived, and a front compromised during it
   could decrypt the frames recorded before. Each end rekeys its sending

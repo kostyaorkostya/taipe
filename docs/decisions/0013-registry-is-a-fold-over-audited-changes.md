@@ -3,7 +3,9 @@
 The registry is a fold over changes, as a log is over appends. The admin
 server applies each change, and the audit log is the list of changes
 applied, each with its time and the Unix user that made it. One function,
-`check`, decides every change for every store. Nothing is ever removed: a
+`check`, decides every change for every store; a store may keep the folded
+state, as the SQLite one keeps rows that a change inserts or updates.
+Nothing is ever removed: a
 deleted topic and a revoked identity stay, so the identity that wrote an
 entry can always be named, and no id or key is used twice.
 [spec/registry.md](../spec/registry.md) states the changes and their
@@ -11,8 +13,6 @@ refusals.
 
 ## Considered options
 
-- Tables edited in place, with an audit trail written beside them. Not
-  done: the list of changes applied is the audit log.
 - Removing the row of a deleted topic or a revoked identity. The identity
   that wrote an entry could then no longer be named, and its id or key
   could be given out again.
@@ -35,8 +35,11 @@ refusals.
   held. Deleting and revoking mark the row.
 - `check` refuses an id or a key that the registry ever held. Names are
   unique only among live topics and among live identities, so a deleted
-  topic's name can be given again.
+  topic's name can be given again, and are at most 128 bytes, so that a
+  page of them fits one message.
 - The registry holds public keys only. `issue` prints the credential once
-  and the private key is not kept.
+  and the private key is not kept. A credential holds no address: the
+  server knows only the address it listens on, not the one each client
+  dials.
 - An identity keeps the topic it was added with
   ([ADR 0001](0001-topic-is-the-isolation-unit.md)).

@@ -8,9 +8,8 @@ kernel and its supervisor give it, and reports what they do not. When
 memory runs out, processes die in a fixed order: the indexer first and the
 ingest worker last.
 
-[operations.md](../operations.md) states the settings, the unit's
-directives and what the starter reports;
-[spec/processes.md](../spec/processes.md) the cgroup layout.
+[operations.md](../operations.md) states the settings, the cgroup layout,
+the unit's directives and what the starter reports.
 
 ## Considered options
 
@@ -42,13 +41,13 @@ directives and what the starter reports;
 
 The indexer goes first, then the query worker, the query front, the
 ingest front, the ACL servers and the admin server, and the ingest worker
-last, each before the starter. Three things keep the order. The starter
-sets each process's `oom_score_adj`, since the kernel kills by size and
-that score. The ingest worker's floor is also its `memory.low`, so that
-reclaim takes from the others first. Where the kernel has pressure stall
-information, the starter acts before the out-of-memory killer does: when
-the server stalls on memory it kills the first process in that order
-whose resident memory is past its floor, never the ingest worker.
+last, each before the starter. The starter sets each process's
+`oom_score_adj`, since the kernel kills by size and that score. Where the
+kernel has pressure stall information, the starter acts before the
+out-of-memory killer does: when the server stalls on memory it kills the
+first process in that order whose resident memory is past its floor,
+never the ingest worker. Apart from the order, the ingest worker's floor
+is also its `memory.low`, so that reclaim takes from the others first.
 
 ## Consequences
 
@@ -74,8 +73,8 @@ whose resident memory is past its floor, never the ingest worker.
 - The binary never holds the right to move processes between cgroups: the
   descriptor through which a process joins its cgroup is the starter's
   and is close-on-exec.
-- The server runs with or without each kernel feature, and reports each
-  one it runs without.
+- Under `auto` the server runs with or without each kernel feature, and
+  reports each one it runs without.
 - The starter never kills the ingest worker for memory.
 
 ## References

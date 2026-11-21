@@ -1,22 +1,23 @@
-# Hello replay is refused by a recorded window
+# Hello replay is refused by a record of accepted hellos
 
 A hello can be replayed (Noise §7.7, property 2), so it carries only the
 client's clock, and the server answers each hello at most once: one whose
 timestamp falls within the freshness window and which it has not accepted
-before. Each ACL server records the hellos it accepted within the window,
+before. Each ACL server records the hellos it accepted within that window,
 as TLS 1.3 records its ClientHellos (RFC 8446 §8.2), and keeps the record
 in memory only. Without this a replayed hello would fence the live
 collector, and established connections, which leave the caps on
 handshakes, could fill the server's.
 
-[spec/wire.md](../spec/wire.md) states what a hello carries and
-[spec/registry.md](../spec/registry.md) when one is accepted.
+[spec/wire.md](../spec/wire.md) states what a hello carries and when one
+is accepted.
 
 ## Considered options
 
 - The newest timestamp per peer, as WireGuard keeps. It fits one sender
   per key. Here processes sharing a credential, and hosts whose clocks
-  differ by less than the window, must be able to connect in any order.
+  differ by less than the freshness window, must be able to connect in any
+  order.
 - Persisting the record. A write per handshake would make it the control
   database's busiest table.
 - Refusing every hello for a freshness window after a start, as RFC 8446
@@ -31,13 +32,14 @@ handshakes, could fill the server's.
   is answered at most once more.
 - A client whose clock runs behind the server's by some time is refused
   for that long after every restart of its ACL server.
-- An identity that sends more hellos within the window than the record
+- An identity that sends more hellos within the freshness window than the
+  record
   holds, 256 by default, narrows only its own tolerance for reordering: a
   full record refuses older hellos and never answers a repeat.
 - Not addressed, as in WireGuard and obfs4: an attacker on the path who
   drops a client's hello and sends it from a connection of its own within
-  the window gets the reply, which tells it a taipe server listens there.
-  It cannot complete the handshake.
+  the freshness window gets the reply, which tells it a taipe server
+  listens there. It cannot complete the handshake.
 
 ## Invariants
 

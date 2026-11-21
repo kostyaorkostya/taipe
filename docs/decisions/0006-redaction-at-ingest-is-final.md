@@ -26,8 +26,10 @@ qualify as rules.
   redeploy, and one compiled set serves every topic. The collector sends
   lines as it read them.
 - Matching runs on the raw line, not on parsed JSON. A redacted line
-  usually still parses but is not guaranteed to, and a parser treats one
-  that does not like any other line it cannot parse.
+  usually still parses, since the starting rules never match a quote and
+  start and end outside escapes, but is not guaranteed to: a match that
+  takes a string's closing quote or half of an escape breaks it. A parser
+  treats such an entry like any other it cannot parse.
 - A secret can run past either cut of a stub, where no rule can match it
   whole. The stub's ends are checked by weaker tests, which redact too
   much sooner than leave part of a secret or stall the writer.

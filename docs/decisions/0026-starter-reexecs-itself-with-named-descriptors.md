@@ -1,6 +1,6 @@
 # The starter re-executes itself with named descriptors
 
-The starter runs each process as `/proc/self/exe process <role>`, one at
+The starter runs each process as `/proc/self/exe process <name>`, one at
 a time, and passes it exactly its own descriptors, by name, in
 `TAIPE_FDS`. Exec gives every process a fresh address space and layout
 and nothing of the starter's heap, and `/proc/self/exe` names the running
@@ -34,9 +34,8 @@ and how it adopts it.
 
 ## Consequences
 
-- A process cannot be upgraded apart from the others; the messages
-  between processes rely on that
-  ([ADR 0023](0023-front-worker-split.md)).
+- The messages between processes rely on every process of a run being
+  one build ([ADR 0023](0023-front-worker-split.md)).
 - A change to the configuration file takes effect when the server is
   restarted, not when one of its processes is.
 

@@ -5,8 +5,8 @@ files follow the mark: the ACL servers refuse the topic from that commit
 on, the ingest worker then removes its log, and the indexer removes its
 index once the log is gone. A log is removed only for a topic marked
 deleted, never for one the registry lacks, because a registry that is
-missing, rolled back or another server's would otherwise empty the
-archive. [spec/registry.md](../spec/registry.md) and
+missing, rolled back or another server's would otherwise remove every
+log. [spec/registry.md](../spec/registry.md) and
 [spec/storage.md](../spec/storage.md) state the rules.
 
 ## Considered options

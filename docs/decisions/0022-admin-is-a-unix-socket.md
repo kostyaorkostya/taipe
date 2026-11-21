@@ -22,6 +22,8 @@ topic takes an identity, as for any other client.
 ## Consequences
 
 - Managing topics and identities takes access to the server host.
+- The admin CLI is the server's own binary, so it speaks the server's
+  version of the protocol.
 - The audit log names who made a change by the Unix user the socket's
   peer credentials give, not by an identity.
 

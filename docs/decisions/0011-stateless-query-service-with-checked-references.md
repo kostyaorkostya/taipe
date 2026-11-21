@@ -28,7 +28,7 @@ synthesis, and no LLM runs on the server.
 
 ## Consequences
 
-- `Relevance` ranks its capped set of matches again for every page, since
+- `Relevance` ranks its capped set of matching docs again for every page, since
   no page's ranking is kept. The set is the same at the same position, so
   the pages agree.
 - A query's lists are capped so that the largest query and the largest
@@ -47,5 +47,5 @@ synthesis, and no LLM runs on the server.
   list.
 - A cursor from another order, or whose checkpoint the index no longer
   holds, is refused.
-- A search reads one snapshot of the index, so a rewind meanwhile cannot
+- A search reads one state of the index, so a rewind meanwhile cannot
   tear a page.

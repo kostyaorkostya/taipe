@@ -8,11 +8,6 @@ log up to its position and the parsers' version, and rebuilding it from LSN
 any time. It lives in a database of its own so that indexing never takes
 the log's writer lock.
 
-## Considered options
-
-- The index's tables in the log's database. Indexing would then hold the
-  writer lock that appends need.
-
 ## Consequences
 
 - A power loss can leave an index ahead of its log
@@ -31,14 +26,13 @@ the log's writer lock.
 
 ## Invariants
 
-- The index holds nothing that the log and the parsers cannot reproduce.
 - The index up to an LSN is the same however its entries were batched: a
   parser sees one entry, and copies and tool lookups resolve only against
   earlier LSNs. A rewind can therefore land inside a batch.
 - Docs are never changed after they are applied, and only a rewind removes
   any, so the docs up to a position stay the same while the index grows.
 - An index only ever extends the topic chain it covers: the indexer
-  relinks the chain over the entries it reads.
+  relinks the topic chain over the entries it reads.
 
 [spec/index.md](../spec/index.md) states the fold and the parser contract;
 [ADR 0008](0008-a-database-pair-per-topic.md) covers the files.

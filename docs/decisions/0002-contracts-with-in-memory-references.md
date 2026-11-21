@@ -24,12 +24,8 @@ an upload into a log in memory and against a running server.
   byte and without sockets
   ([ADR 0021](0021-protobuf-over-noise-without-grpc-or-http.md)).
 
-## Where they live
-
-- Log: `crates/taipe-core/src/log/memory.rs` and `conformance.rs`.
-- Index: `crates/taipe-core/src/index/memory.rs` and `conformance.rs`.
-- Search: `crates/taipe-core/src/search/grep.rs` and `conformance.rs`.
-- Registry: `crates/taipe-core/src/registry/memory.rs` and
-  `conformance.rs`.
-- Collector: `crates/taipe-collector/src/memory.rs` and `conformance.rs`.
-- The SQLite implementations: `crates/taipe-sqlite`.
+Each spec file names its contract's trait, reference and conformance
+suite: [spec/log.md](../spec/log.md), [spec/index.md](../spec/index.md),
+[spec/search.md](../spec/search.md),
+[spec/registry.md](../spec/registry.md) and
+[spec/collector.md](../spec/collector.md).

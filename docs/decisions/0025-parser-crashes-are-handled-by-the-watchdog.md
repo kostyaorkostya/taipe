@@ -8,15 +8,11 @@ handle all of them. The starter's watchdog restarts the indexer and, once
 an entry has failed twice in a row, restarts it with that entry as a skip,
 in whose place the indexer applies a placeholder doc.
 
-[spec/index.md](../spec/index.md) states the heartbeat, the timeouts and
-the placeholder doc.
+[spec/processes.md](../spec/processes.md) states the heartbeat and the
+timeouts, and [spec/index.md](../spec/index.md) the placeholder doc.
 
 ## Considered options
 
-- Unwinding from a parser's panic and catching it. A stack overflow and
-  an out-of-memory kill would still need the watchdog, so there would be
-  two paths. With an abort nothing unwinds through a half-applied batch,
-  and the crash leaves a core dump where the parser failed.
 - State of its own for the skips. The placeholder doc is stored with its
   batch, so a skip outlives restarts of both processes without any.
 - Judging the indexer by its progress alone. A heartbeat tells an idle
@@ -30,6 +26,8 @@ the placeholder doc.
 
 ## Consequences
 
+- With an abort nothing unwinds through a half-applied batch, and the
+  crash leaves a core dump where the parser failed.
 - An entry that panics a parser costs two restarts before it is skipped,
   and indexing stops for every topic meanwhile. Parsers are written not
   to panic.
