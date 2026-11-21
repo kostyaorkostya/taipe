@@ -105,6 +105,9 @@ admits an identity that holds one of its accesses, so an identity given
   shows in the mode as group read.
 - Each front reports the server's public key as it starts serving. Clients
   pin it; credentials the admin server issues carry it.
+- `taipe-server public-key <file>` prints the public key of the key in
+  `<file>`, which it checks as the starter checks a key outside the
+  credentials directory, without starting anything.
 
 ## Running the server
 

@@ -253,11 +253,7 @@ impl Starter {
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let key = KeyFile::locate(path, &config.key, credentials.as_deref()).open()?;
-        let public_key = {
-            let mut private = Zeroizing::new([0; 32]);
-            key.read_exact_at(private.as_mut_slice(), 0)?;
-            *ServerKey::new(private).public()
-        };
+        let public_key = public_key(&key)?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
         let admin = admin_listener(&mut activated, config.listen.admin.as_deref())?;
@@ -1150,6 +1146,32 @@ impl Member {
             let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
         }
     }
+}
+
+/// Prints the public key of the server's key in the file at `path`, which
+/// must pass the checks the starter makes of a key outside the credentials
+/// directory.
+pub fn print_public_key(path: &Path) -> ExitCode {
+    match KeyFile::Path(path.to_owned())
+        .open()
+        .and_then(|key| Ok(public_key(&key)?))
+    {
+        Ok(public) => {
+            println!("{}", hex::encode(public));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("taipe-server public-key: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns the public key of the server's key in `key`.
+fn public_key(key: &File) -> io::Result<[u8; 32]> {
+    let mut private = Zeroizing::new([0; 32]);
+    key.read_exact_at(private.as_mut_slice(), 0)?;
+    Ok(*ServerKey::new(private).public())
 }
 
 /// The file of the server's key, and who answers for who can read it.

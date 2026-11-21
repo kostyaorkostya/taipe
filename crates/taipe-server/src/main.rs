@@ -20,7 +20,17 @@ struct Args {
 enum Command {
     Run(Run),
     Admin(AdminArgs),
+    PublicKey(PublicKey),
     Process(ProcessArgs),
+}
+
+/// Prints the public key of a file of the server's key, which clients pin.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "public-key")]
+struct PublicKey {
+    /// the file of the server's key
+    #[argh(positional)]
+    key: PathBuf,
 }
 
 /// Runs the server: starts its processes and restarts them when they exit.
@@ -53,6 +63,7 @@ fn main() -> ExitCode {
             starter::run(&run.config, activated)
         }
         Command::Admin(admin) => admin.run(),
+        Command::PublicKey(public) => starter::print_public_key(&public.key),
         Command::Process(process) => {
             #[allow(unsafe_code)]
             // SAFETY: as for `run`.
