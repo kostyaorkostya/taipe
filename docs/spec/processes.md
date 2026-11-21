@@ -314,7 +314,9 @@ reading them and writing nothing
   own or that of the first tool call with its call held before it. The
   index's full-text rows are not checked.
 - An entry whose docs the index holds as a skip's placeholder is not
-  parsed.
+  parsed, nor one that holds nothing because its placeholder is a copy of
+  an earlier skip's, as when a skipped line comes back in a rewritten
+  file.
 - A batch with findings is checked again, and only the findings found
   again are reported, so that the index changing between two reads is
   not.

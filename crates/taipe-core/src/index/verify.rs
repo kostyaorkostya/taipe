@@ -2,7 +2,7 @@
 
 use super::watch::skipped;
 use super::{Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers};
-use crate::log::{LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
+use crate::log::{Entry, LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
 
 pub trait ScrubbedLog: LogRead + Scrub {}
 
@@ -74,6 +74,19 @@ impl Verifier {
         upto: Lsn,
         heartbeat: &dyn Heartbeat,
     ) -> Result<Checked, StorageError> {
+        let checked = self.batch(log, index, after, upto, heartbeat);
+        heartbeat.beat(None);
+        checked
+    }
+
+    fn batch(
+        &self,
+        log: &dyn LogRead,
+        index: &dyn IndexRead,
+        after: Lsn,
+        upto: Lsn,
+        heartbeat: &dyn Heartbeat,
+    ) -> Result<Checked, StorageError> {
         let mut checked = Checked::at(after);
         if after >= upto {
             return Ok(checked);
@@ -105,9 +118,7 @@ impl Verifier {
                 .filter(|doc| doc.id.lsn == entry.lsn)
                 .collect();
             checked.upto = entry.lsn;
-            if let [only] = held[..]
-                && only.view() == skipped(entry)
-            {
+            if held_as_skip(index, entry, &held)? {
                 checked.skips.push(entry.lsn);
                 continue;
             }
@@ -116,7 +127,6 @@ impl Verifier {
             self.parsers.parse(entry, &arena, &mut parsed);
             Self::compare(index, &parsed, &held, &mut checked.findings)?;
         }
-        heartbeat.beat(None);
         Ok(checked)
     }
 
@@ -174,6 +184,39 @@ impl Verifier {
                 .and_then(|(_, tool)| tool)),
             (tool, _, _) => Ok(tool.map(str::to_owned)),
         }
+    }
+}
+
+/// A placeholder is keyed by its line, so a line skipped again, as in a
+/// rewritten file, holds nothing: its placeholder is a copy of the first.
+fn held_as_skip(index: &dyn IndexRead, entry: &Entry, held: &[&Doc]) -> Result<bool, StorageError> {
+    let placeholder = skipped(entry);
+    match held {
+        [only] => Ok(only.view() == placeholder),
+        [] => {
+            let Some(first) = index.copy_of(placeholder.key, 0)? else {
+                return Ok(false);
+            };
+            if first >= placeholder.id {
+                return Ok(false);
+            }
+            let before = DocId {
+                lsn: Lsn(first.lsn.0 - 1),
+                n: u32::MAX,
+            };
+            Ok(index
+                .scan(Some(before), first.lsn, usize::MAX)?
+                .iter()
+                .any(|doc| {
+                    doc.id == first
+                        && doc.view()
+                            == DocRef {
+                                id: first,
+                                ..placeholder
+                            }
+                }))
+        }
+        _ => Ok(false),
     }
 }
 
@@ -384,6 +427,87 @@ mod tests {
         let checked = verify(&log, &index, 10);
         assert_eq!(checked.findings, [Finding::Chain(Lsn(1))]);
         assert_eq!(checked.upto, Lsn(0));
+    }
+
+    #[test]
+    fn a_line_skipped_again_after_a_rewrite_is_not_parsed() {
+        let log = log_of(&["malformed", "k2 other - - two", "malformed"]);
+        let mut skips = Skips::NONE;
+        skips.insert(Lsn(1));
+        skips.insert(Lsn(3));
+        let index = built(&log, &skips);
+        assert_eq!(index.scan(Some(id(2, 0)), Lsn(3), 9).unwrap(), []);
+        let checked = verify(&log, &index, 10);
+        assert_eq!(
+            checked,
+            Checked {
+                upto: Lsn(3),
+                findings: Vec::new(),
+                skips: vec![Lsn(1), Lsn(3)],
+            }
+        );
+    }
+
+    #[test]
+    fn a_line_held_only_later_under_its_placeholders_key_is_no_skip() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two", "k2 other - - two"]);
+        let line = log.read(Lsn(2), ReadLimit::entries(1)).unwrap().remove(0);
+        let later = Doc {
+            key: DocKey::Line {
+                stream: line.stream.clone(),
+                digest: line.digest,
+            },
+            ..doc(3, 0, "", "later")
+        };
+        let index = holding(&log, &[doc(1, 0, "k1", "one"), later]);
+        let checked = verify(&log, &index, 10);
+        assert_eq!(checked.skips, []);
+        assert!(checked.findings.contains(&Finding::Missing(id(2, 0))));
+    }
+
+    #[test]
+    fn a_failure_while_looking_for_a_copied_skip_fails_the_check() {
+        let log = log_of(&["malformed", "k2 other - - two", "malformed"]);
+        let mut skips = Skips::NONE;
+        skips.insert(Lsn(1));
+        skips.insert(Lsn(3));
+        let index = built(&log, &skips);
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        let mut failed = 0;
+        for fail in 0.. {
+            let flaky = FlakyIndex::new(&index, fail, false);
+            match verifier.check(&log, &flaky, Lsn(0), Lsn(3), &()) {
+                Err(_) => failed += 1,
+                Ok(checked) => {
+                    assert_eq!(checked.skips, [Lsn(1), Lsn(3)]);
+                    break;
+                }
+            }
+        }
+        assert!(failed > 5, "{failed}");
+    }
+
+    #[test]
+    fn a_failed_check_names_no_entry_on_the_heartbeat() {
+        let log = log_of(&LINES);
+        let index = built(&log, &Skips::NONE);
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        let mut named = 0;
+        for fail in 0..40 {
+            let beats = Beats::default();
+            let flaky = FlakyIndex::new(&index, fail, false);
+            if verifier
+                .check(&log, &flaky, Lsn(0), Lsn(6), &beats)
+                .is_err()
+            {
+                let beats = beats.0.borrow();
+                if beats.iter().any(Option::is_some) {
+                    named += 1;
+                    assert_eq!(beats.last(), Some(&None), "{fail}");
+                }
+            }
+        }
+        assert!(named > 0);
     }
 
     #[test]
