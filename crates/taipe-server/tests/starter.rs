@@ -283,6 +283,14 @@ async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
     assert!(server.wait().success());
 }
 
+fn stopped(pid: i32, stopped: bool) {
+    let deadline = Instant::now() + WITHIN;
+    while (state(pid) == 'T') != stopped {
+        assert!(Instant::now() < deadline, "{pid} is in {}", state(pid));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn state(pid: i32) -> char {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let (_, after) = stat.rsplit_once(") ").unwrap();
@@ -303,10 +311,10 @@ async fn chaos_stops_a_process_for_a_while_and_continues_it() {
     let injected = server.reported("injecting a fault", 1);
     assert_eq!(injected[0]["fields"]["fault"], "stop");
     assert_eq!(injected[0]["fields"]["duration"], "1s");
-    assert_eq!(state(worker), 'T');
+    stopped(worker, true);
     let ended = server.reported("ending a fault", 1);
     assert_eq!(ended[0]["fields"]["role"], "ingest-worker");
-    assert_ne!(state(worker), 'T');
+    stopped(worker, false);
     assert_eq!(server.pid_of("ingest-worker"), worker);
 
     let mut collector = Collector::connect(&server).await;
@@ -335,14 +343,14 @@ fn a_group_restarting_ends_its_faults_before_its_processes_start_again() {
     let server = Server::start(dir.path(), &long);
     let worker = server.pid_of("ingest-worker");
     server.reported("injecting a fault", 1);
-    assert_eq!(state(worker), 'T');
+    stopped(worker, true);
 
     signal(server.pid_of("ingest-front"), Signal::KILL);
     server.reported("ending a fault", 1);
     server.reported("spawned", 12);
     let restarted = server.pid_of("ingest-worker");
     assert_ne!(restarted, worker);
-    assert_ne!(state(restarted), 'T');
+    stopped(restarted, false);
     let lines = Arc::clone(&server.lines);
     {
         let lines = lines.lock().unwrap();
@@ -374,7 +382,7 @@ fn a_server_stopping_ends_the_faults_that_last() {
     let server = Server::start(dir.path(), &front);
     let front = server.pid_of("ingest-front");
     server.reported("injecting a fault", 1);
-    assert_eq!(state(front), 'T');
+    stopped(front, true);
 
     let starter = i32::try_from(server.starter.id()).unwrap();
     signal(starter, Signal::TERM);
@@ -548,8 +556,22 @@ async fn a_process_stopped_and_continued_runs_on() {
         .append(log::Head::empty(0), "{\"first\":1}\n")
         .await;
     collector.finish().await;
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(1500));
     assert_eq!(roles.map(|role| server.pid_of(role)), pids);
+    let exits: Vec<serde_json::Value> = server
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line["fields"]["pid"]
+                .as_i64()
+                .is_some_and(|pid| pids.contains(&i32::try_from(pid).unwrap()))
+                && line["fields"]["message"] != "spawned"
+        })
+        .cloned()
+        .collect();
+    assert!(exits.is_empty(), "{exits:#?}");
 
     let starter = i32::try_from(server.starter.id()).unwrap();
     signal(starter, Signal::TERM);

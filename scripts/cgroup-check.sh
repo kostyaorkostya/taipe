@@ -156,7 +156,7 @@ else
 fi
 check "chaos slows the query ACL server's CPU" \
 	eventually holds "$root/server/query-acl/cpu.max" "10000 100000"
-check "and lifts the cap after its duration" eventually lifted "$root/server/query-acl/cpu.max"
+check "and lifts the cap after its duration" eventually holds "$root/server/query-acl/cpu.max" "max 100000"
 
 rank() {
 	cat "/proc/$1/oom_score_adj" 2>/dev/null || echo 0
