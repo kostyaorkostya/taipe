@@ -4,7 +4,8 @@ package taipe.admin.v1;
 
 // Carried over the admin Unix socket without Noise: whoever can open the
 // socket holds every capability, so its file permissions are the access
-// control. The server answers one request at a time, in order.
+// control. The server sends no hello and reads a request only once it has
+// answered the one before.
 message AdminClientMessage {
   oneof body {
     AdminRequest request = 1;

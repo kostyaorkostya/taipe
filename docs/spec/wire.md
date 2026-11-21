@@ -1,0 +1,305 @@
+# Wire protocol
+
+What a client and the server exchange on a connection: the Noise handshake
+and frames as bytes, the messages above them, and the rules every request
+follows. The code is `crates/taipe-wire`; `crates/taipe-wire/tests` and the
+fuzz targets `noise_server`, `wire_messages`, `wire_ingest_server` and
+`wire_query_server` test it byte for byte, without sockets.
+
+The messages themselves are the `.proto` files, whose comments state each
+field's limits and meaning, and this file does not repeat them:
+
+- `proto/taipe/ingest/v1/ingest.proto`, between a collector and the ingest
+  listener.
+- `proto/taipe/query/v1/query.proto`, between a query CLI and the query
+  listener.
+- `proto/taipe/admin/v1/admin.proto`, between the admin CLI and the admin
+  socket.
+
+The messages between the server's own processes are not part of this
+protocol; see [processes](processes.md). What the transport defends against
+is in the [threat model](../threat-model.md).
+
+## Layers
+
+Bottom up, each a state machine that never touches sockets, clocks or
+threads: bytes and the current time go in; bytes to send, decoded messages
+and the next deadline come out
+([ADR 0021](../decisions/0021-protobuf-over-noise-without-grpc-or-http.md)).
+
+1. Noise: the handshake, then transport messages.
+2. Frames: each Noise transport message behind a masked length.
+3. Messages: the frames' data is one sequence of bytes holding protobuf
+   messages, each prefixed with its length as a varint.
+4. RPC: requests with ids, and their responses.
+
+The admin socket carries layers 3 and 4 alone, without Noise
+([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
+
+## Handshake
+
+- The protocol is `Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s` over
+  TCP, the client as initiator. A client pins the server's static public
+  key, and its own static key pair is its credential
+  ([ADR 0017](../decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md)).
+- The KEM of `hfs` is ML-KEM-768 (FIPS 203), with a public key of 1184
+  bytes and a ciphertext of 1088. The protocol name says `Kyber1024`
+  because that is the one name snow has for a KEM; the name is not evidence
+  of the KEM
+  ([ADR 0018](../decisions/0018-hybrid-forward-secrecy-with-ml-kem-768.md)).
+- The prologue is `taipe/<service>/<major>` in ASCII, the service being
+  `ingest` or `query` and the major version 1: `taipe/ingest/1`,
+  `taipe/query/1`. Both listeners hold the same static key, and a hello
+  made for one fails its AEAD at the other.
+- A handshake that yields an all-zero X25519 exchange fails.
+
+### Handshake messages
+
+A handshake message is, in order:
+
+| Bytes | Content |
+|---|---|
+| 32 | The Elligator2 representative of the sender's ephemeral public key |
+| 2 | The length of the rest, big-endian `u16`, XORed with the mask |
+| rest | What follows the ephemeral key in the Noise message |
+
+- The Noise transcript uses the point, not the representative: a sender
+  replaces the first 32 bytes of the message Noise wrote with a
+  representative of them, and a receiver decodes the representative back
+  before Noise reads the message.
+- The ephemeral key is drawn so that it has a representative, and the
+  published point is torsion-dirty: a random point of order dividing 8 is
+  added to it, as `elligator2::generate` does. The representative is drawn
+  with a random tweak that picks the map's branch and fills its two high
+  bits. Static keys are ordinary X25519 keys.
+- The mask is the first two bytes of BLAKE3 in key derivation mode with the
+  context `taipe hello length v1`, over the server's static public key (32
+  bytes) and then the representative (32 bytes).
+- The KEM public key and ciphertext travel encrypted, as `hfs` places them
+  after a DH, so they take no encoding of their own.
+
+The hello, Noise message 1, has this rest:
+
+| Bytes | Content |
+|---|---|
+| 1184 + 16 | The KEM public key, encrypted |
+| 32 + 16 | The client's static public key, encrypted |
+| 8 + padding + 16 | The payload, encrypted |
+
+Its payload is the client's clock as big-endian `u64` nanoseconds since the
+Unix epoch, then padding. The rest is 1272 to 2295 bytes long.
+
+The reply, Noise message 2, has this rest:
+
+| Bytes | Content |
+|---|---|
+| 1088 + 16 | The KEM ciphertext, encrypted |
+| 32 + padding + 16 | The payload, encrypted |
+
+Its payload is the mask seed, 32 random bytes, then padding. The rest is
+1152 to 2175 bytes long.
+
+Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
+ignores its content.
+
+### What the server does with a hello
+
+- The server answers a hello at most once: one whose timestamp lies within
+  the freshness window of the server's clock, whose key is a live
+  identity's that the listener's service admits, and which the service's
+  ACL server has not accepted before. Two hellos are the same when their
+  handshake hashes are. Hellos may arrive in any order
+  ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+- A hello whose unmasked length is outside the shortest and longest rest
+  above is discarded from its header. The server builds its handshake state
+  only once a whole hello has arrived, so before that it holds at most the
+  longest hello. Bytes that follow a whole hello are discarded with it: a
+  client sends nothing between its hello and the reply.
+- The server never reacts to a bad hello. One that does not decode, fails
+  its AEAD, names an unknown key, or is stale or replayed is read and
+  discarded with everything after it, and the connection closes when the
+  client gives up or at a deadline counted from accept. The deadline is the
+  same whether the server still waits for a hello or already discards one,
+  and is drawn once per server start, between two configured bounds
+  ([ADR 0020](../decisions/0020-unobservable-wire.md)).
+- A front holds a capped number of handshakes in progress, in all and for
+  each source. At the first cap it stops accepting; past the second it
+  closes a new connection from that source before reading from it. A
+  source is an IPv4 address or the /64 of an IPv6 one, and an IPv4 address
+  mapped into IPv6 counts as itself. The caps and the bounds of the
+  deadline are configuration; see [operations](../operations.md).
+- The client checks the reply's length against the reply's shortest and
+  longest rest, and fails the connection on any other.
+- A client that gets no reply must not try an older major version.
+- The server's public key is derived from its private key, never
+  configured beside it.
+
+## Frames
+
+After the handshake each direction is a sequence of frames. A frame is:
+
+| Bytes | Content |
+|---|---|
+| 2 | The length of the Noise transport message, big-endian `u16`, XORed with the next two bytes of the direction's mask stream |
+| length | A Noise transport message, at most 65535 bytes |
+
+The transport message's plaintext is:
+
+| Bytes | Content |
+|---|---|
+| n | Data |
+| 0 to 63 | Padding, a uniformly random length |
+| 2 | n, big-endian `u16` |
+
+- A frame carries at most 65454 bytes of data: 65535 less the tag (16),
+  the trailing length (2) and the most padding (63). A frame may be padding
+  alone. A frame shorter than a tag and a trailing length, or whose
+  trailing length exceeds what precedes it, is malformed.
+- A direction's mask stream is the extendable output of BLAKE3 in key
+  derivation mode with the context `taipe frame length v1 client` for
+  frames the client sends and `taipe frame length v1 server` for frames
+  the server sends, over the mask seed (32 bytes) and then the handshake
+  hash (32 bytes). Each frame takes the next two bytes.
+- Each end rekeys its sending key after every frame it seals and its
+  receiving key after every frame it opens (Noise §11.3).
+- Any error ends the connection: a failed frame leaves the two ends'
+  nonces, keys and masks out of step, and the connection refuses every
+  later frame. A connection that stops inside a frame is truncated.
+- No length travels in the clear, in the handshake or after it.
+
+## Messages
+
+- The data of a direction's frames, concatenated, is a sequence of
+  protobuf messages, each prefixed with its encoded length as a varint.
+  Frame boundaries mean nothing to it: a message may span frames and a
+  frame may hold several.
+- A message is at most 64 KiB (65536 bytes), prefix excluded. The limit is
+  a constant of the major version, not announced. A receiver refuses a
+  longer message from its prefix, before buffering it.
+- A line longer than a message travels in pieces, as `AppendData`.
+- Each direction ends with an `End` message carrying a reason. A
+  connection that stops without one was cut short, whatever it carried
+  before.
+
+## Requests and responses
+
+Rules common to the three protocols:
+
+- Every request carries an id greater than that of every earlier request
+  on the connection, and its response repeats the id. Responses come in
+  the order of their requests.
+- A client may send requests before earlier ones are answered, up to the
+  cap the server announced. The wire has no message to cancel a request.
+- Clients never name an identity or a topic: the server derives both from
+  the key in the hello
+  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). The
+  server authorizes every request, not only the connection
+  ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
+- A request the server cannot answer as asked gets a `Failure` with a
+  reason. No failure carries the text of a storage error.
+- A request kind the server does not know is answered `UNSUPPORTED`, which
+  is how a newer client learns what an older server lacks. A client reads
+  a failure or end reason it does not know as one of unknown cause.
+- A peer that breaks a rule is ended with `PROTOCOL`. Past the handshake
+  the client is authenticated, so naming its mistake tells a prober
+  nothing.
+- A request still unanswered when the connection ends has an unknown
+  outcome.
+
+### Ingest
+
+- The server opens with `IngestHello`, in the same flight as the reply.
+  The collector sends nothing before it.
+- An `AppendRequest` is followed by `AppendData` messages holding its
+  lines' bytes and nothing else until exactly the declared total has
+  arrived. The request, with `after` in it, comes ahead of the bytes it
+  covers. The server reassembles an append and stores it as one.
+- The server hands a stream's appends to the log in the order the
+  connection sent them, and sets no deadline on an append: one skipped or
+  reordered would turn every pipelined append after it into a `Conflict`.
+- Flow control is `max_in_flight`: the server stops reading a connection
+  that has that many requests read and unanswered, so a collector that
+  exceeds it only stalls.
+- Push-back is the memory budget. A request takes its charge when its
+  header is read and gives it back when it is answered: an append the
+  bytes of its lines and 256 for each line, a head request 256 and its
+  path's length. One that does not fit is answered `BUSY` with
+  `retry_after_ms`, and its data is read and dropped. Every later request
+  on the connection gets the same answer until that wait has passed by the
+  server's clock, counted from the first refusal, so that no append is
+  admitted after a refused one. The collector waits, then sends again from
+  the first request refused.
+- A connection holding none of the memory budget is always read. One
+  holding some is read only below its part, the budget split evenly
+  between the connections holding some and one more, and only while two of
+  the largest requests still fit.
+- The waits in `retry_after_ms` are drawn between half and one and a half
+  of the configured wait.
+- A collector past the cap on connections completes its handshake and gets
+  `End` with `BUSY` and a wait. That connection fences nothing.
+- A newer connection of an identity ends the identity's older ones with
+  `FENCED`.
+- After `DENIED` the server ends the connection, since every later request
+  would be refused alike.
+- The collector sends `DONE` after its last request and reads on until the
+  server's `End`; the server answers what it read, sends `DONE` and
+  closes.
+- `PROTOCOL` covers: a message over the limit or without a known body, an
+  id that does not increase, a digest that is not 32 bytes, a path or
+  harness name past its cap, an append of the wrong shape, `AppendData`
+  outside an append or past its total, and any other message inside one.
+- After a connection ends with requests unanswered, the collector reads
+  each stream's head again; conditional appends make the resend safe
+  ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
+  [Collector](collector.md) states what the collector sends, and
+  [log](log.md) what an append's outcomes mean.
+
+### Query
+
+- The server opens with `QueryHello`, in the same flight as the reply.
+- Query shares no message with ingest: it has its own listener, prologue
+  and protobuf package.
+- Every request and every response fits one message, with no data
+  messages after it. The caps on a query, a page and a `show` answer keep
+  them so; [search](search.md) states those.
+- Flow control is `max_in_flight`, as for ingest. The server also stops
+  reading a connection whose answers wait to be written past a message's
+  worth.
+- A cursor is bytes the server makes and the client passes back unchanged.
+  The server reads it as any other input.
+- A `Failure` leaves the connection open, since `search` and `read` are
+  separate capabilities.
+- A search budget counts from when the server reads the request.
+- Query connections are not fenced: several query CLIs share an identity.
+- `PROTOCOL` covers: a message over the limit or without a known body, an
+  id that does not increase, a digest that is not 32 bytes, and a request
+  without a field it must have.
+
+### Admin
+
+- The server sends no hello. It reads a request only once it has answered
+  the one before, so it has no cap to announce and the client may send at
+  once.
+- A request the registry refuses is answered with the refusal and changes
+  nothing. One the server cannot read as sent is answered `INVALID` and
+  never carried out. [Registry](registry.md) states the refusals.
+
+## Versions
+
+- The major version is in the prologue, so peers of different majors fail
+  the handshake, which a client sees as silence. The message limit and the
+  256 bytes an append is charged for each line are constants of the major
+  version.
+- The protobuf packages are `taipe.ingest.v1`, `taipe.query.v1` and
+  `taipe.admin.v1`, linted by `buf lint` (`buf.yaml`). taipe is
+  pre-release: the messages change in place, as `AGENTS.md` says.
+
+## References
+
+- Noise Protocol Framework, revision 34:
+  https://noiseprotocol.org/noise.html (§3 and §13 for message size, §6
+  for the prologue, §11.3 for rekey)
+- Noise HFS: https://github.com/noiseprotocol/noise_hfs_spec
+- ML-KEM, FIPS 203: https://csrc.nist.gov/pubs/fips/203/final
+- BLAKE3: https://github.com/BLAKE3-team/BLAKE3
+- Elligator2 as obfs4 uses it: obfs4, `obfs4.go` and `framing.go`

@@ -1,0 +1,324 @@
+# Operations
+
+What the operator provides and configures to run the server and the
+collector, and what they report. The configuration structs are the
+authority for keys and defaults: `ServerConfig` in
+`crates/taipe-server/src/config.rs` with the per-process `Config` structs
+of `crates/taipe-roles`, and `CollectorConfig` in
+`crates/taipe-collector/src/config.rs`.
+
+taipe provides tools of the right shape. Wiring them into hosts and
+sandboxes is the operator's job: giving the collector read access, opening
+a path from an agent's sandbox to the server, distributing credentials and
+running the processes. The server also runs under another supervisor or
+by hand; where this guide names a systemd directive, it says what the
+directive provides.
+
+How the processes work together is in
+[spec/processes.md](spec/processes.md). The Raspberry Pi kernels lack
+several features named here; [raspberry-pi.md](raspberry-pi.md) lists them
+and how to turn each on.
+
+## The server's configuration file
+
+`taipe-server run --config <file>` starts the server. The file is TOML.
+
+- Unknown fields are refused, so a typo fails at start.
+- The starter checks the whole file before it starts any process.
+- A restarted process runs the configuration the server started with, not
+  what the file holds by then. A change takes a restart of the server.
+- Durations are written as `30s`, `250ms`, `10m`.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path. | required |
+| `key` | File of the server's static key. See below. | required |
+| `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
+| `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
+| `log.format` | `auto`, `journald` or `json`. | `auto` |
+| `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
+| `checkpoints.every` | Time between checkpoints of every database. | `1s` |
+| `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
+| `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
+| `ingest.front.line_ceiling` | Longest line in bytes a collector sends whole; longer ones arrive as stubs. | 1 MiB |
+| `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
+| `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |
+| `ingest.front.max_connections` | Connections served at once. | 4096 |
+| `ingest.front.retry_after` | About how long a collector refused as busy waits. | `5s` |
+| `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
+| `ingest.acl.recorded`, `query.acl.recorded` | Hellos recorded per identity within the freshness window. | 256 |
+| `query.worker.lanes` | Threads of the query worker, so requests that run at once. | 2 |
+| `query.front.max_in_flight` | Requests of one connection read and not yet answered. | 2 |
+| `query.front.max_connections` | Connections served at once. | 128 |
+| `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
+| `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. | 64, 256 |
+| `query.front.search_budget` | How long a search may take when its CLI names no budget. | `2s` |
+| `query.front.max_search_budget` | The longest budget a CLI may name. | `5s` |
+| `query.front.show_budget` | How long a `show` may take. | `1s` |
+| `query.front.lag` | How far behind the others a topic or identity that becomes busy again starts, in worker time. | `250ms` |
+| `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |
+| `query.front.retry_after` | About how long a CLI refused as busy waits. | `1s` |
+| `query.front.idle_timeout` | How long a connection may have nothing in flight. | `30s` |
+| `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
+| `indexer.poll` | Wait when no topic has work. | `250ms` |
+| `starter.parse_timeout` | How long the indexer may parse one entry before it is killed and the entry blamed. | `30s` |
+| `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while it parses no entry. At least twice `indexer.poll` and at least the parse timeout. | `10m` |
+| `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
+| `resources.*` | See Resource limits. | unset |
+
+Each front also has an `accepting` section (`ingest.front.accepting`,
+`query.front.accepting`):
+
+| Key | Meaning | Default |
+|---|---|---|
+| `max_handshakes` | Handshakes in progress at once, past which the front stops accepting. | 128 |
+| `max_handshakes_per_source` | Handshakes in progress at once from one source, an IPv4 address or an IPv6 /64. | 16 |
+| `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. The time is drawn once per server between them ([spec/wire.md](spec/wire.md)). | `30s`, `90s` |
+| `drain_timeout` | How long a stopping front waits for its connections before it drops them. | `10s` |
+| `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
+
+An ACL server's accesses are not configurable: the server sets them per
+listener, which keeps the two listeners' identities apart.
+
+## The server's key
+
+- Any 32 random bytes are a key: `head -c32 /dev/urandom > server.key`.
+- `key` names the file: as given if absolute, else in
+  `$CREDENTIALS_DIRECTORY` when it is set (systemd's `LoadCredential=`),
+  else beside the configuration file.
+- The starter refuses a key that is not a regular file of 32 bytes, or,
+  outside the credentials directory, one that anyone but its owner can
+  reach. In the credentials directory the mode is not checked: systemd
+  makes a credential readable by the service alone through an ACL, which
+  shows in the mode as group read.
+- Each front reports the server's public key as it starts serving. Clients
+  pin it; credentials the admin server issues carry it.
+
+## Running the server
+
+`docs/taipe-server.service` is an example unit. Its main process is the
+starter.
+
+- Sockets. The starter takes its listening sockets by socket activation,
+  named `ingest`, `query` and `admin` (`LISTEN_FDNAMES`), or unnamed in
+  that order, as systemfd passes them. Each name takes one socket; one
+  listening on `[::]` takes IPv4 too unless `BindIPv6Only=ipv6-only`. A
+  socket of another name is reported. Without activation the starter binds
+  the `listen` addresses.
+- The admin socket. Whoever can open it holds every capability over topics
+  and identities, so its file permissions are the access control. Socket
+  activation sets the mode (`SocketMode=0600`). A socket the starter binds
+  at `listen.admin` is left to the starter's user alone and removed when
+  the server stops. A stale socket at that path, one where connecting is
+  refused, is removed first; one another server still listens on stops the
+  start.
+- Signals. SIGTERM or SIGINT to the starter stops the server. The other
+  processes keep both blocked, so a terminal's interrupt or a stray
+  SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
+  which sends the stop signal to the starter alone.
+- Stopping. The fronts stop accepting and drain for up to their
+  `drain_timeout`; the workers, the ACL servers, the admin server and then
+  the indexer follow. The starter kills what remains 10 s past the longer
+  drain timeout, and at once on a second stop signal. systemd kills what
+  remains after `TimeoutStopSec=`.
+- Data. The starter creates `logs/`, `indexes/` and `control/` under
+  `data`. The databases need one host and a local file system.
+
+## Resource limits
+
+The starter caps each process's memory, so that a runaway parse kills the
+indexer alone, caps the server's memory and CPU as a whole, and ranks the
+processes for the out-of-memory killer. It runs on what the kernel and its
+supervisor give it and reports what they do not.
+
+### Delegation
+
+The starter takes over a cgroup only if it is marked delegated and holds
+no other process.
+
+- The mark is the extended attribute `user.delegate` set to `1`. systemd's
+  system manager sets it on the cgroup of a unit with `Delegate=`, from
+  systemd 251. Under a user manager's unit or another supervisor, set it
+  with `setfattr -n user.delegate -v 1 <cgroup>`.
+- The unit sets `Delegate=cpu memory` and
+  `ProtectControlGroups=private`, which gives the starter a writable
+  cgroup namespace rooted at its own cgroup.
+- The unit does not set `DelegateSubgroup=`: systemd before 258 roots the
+  namespace at the subgroup, where the starter cannot make the processes'
+  cgroups.
+- `starter.cgroups = "auto"` uses the cgroup and the controllers the
+  starter is given and reports the rest, such as under a login session,
+  whose cgroup is not delegated. `require` refuses to start without a
+  delegated cgroup with the cpu and memory controllers. `off` leaves
+  cgroups alone.
+
+Below its cgroup the starter makes `supervisor`, which holds the starter
+itself, and `server`, which holds the whole server's limits and a cgroup
+per process, named as the process is: `ingest-front`, `ingest-worker`,
+`ingest-acl`, `query-front`, `query-worker`, `query-acl`, `indexer`,
+`admin`. It kills what a crashed starter left in those cgroups.
+
+### Memory
+
+- `resources.memory` caps the server, in bytes. The unit's `MemoryMax=`
+  caps it too; the tighter applies.
+- `resources.<process>.memory` caps one process, in bytes.
+  `resources.<process>.memory_share` gives it a part, above 0 and at most
+  1, of the tightest of the server's limits and the host's memory. A
+  process takes one or the other, not both.
+- By default the indexer and the query worker take a share of 0.4 each and
+  the ingest worker 0.2, as their memory grows with the topics. The others
+  take their floor.
+- A process's limit is never below its floor: 32 MiB plus what its
+  configuration lets it hold. That is the memory budget and two messages a
+  connection for the ingest front, its connections' buffers for the query
+  front, a batch and a line for the indexer, and 8 MiB a lane for the
+  query worker.
+- A limit set below a floor, or floors past the server's limit, stop the
+  starter. Floors past the host's memory are reported.
+- The ingest worker's floor is also protected from reclaim
+  (`memory.low`), so reclaim takes from the others first. Against the
+  host's reclaim that holds only as far as the unit's `MemoryLow=` covers
+  it.
+
+### CPU
+
+- `resources.cpus` caps the server at that many CPUs, such as `1.5`, as
+  the unit's `CPUQuota=` does.
+- `resources.<process>.cpu_weight`, from 1 to 10000, weighs a process
+  against the others. It is 100 by default and 50 for the indexer, so that
+  indexing yields to serving.
+
+### Running out of memory
+
+- A process over its own limit is killed alone; its group restarts.
+- When the server or the host runs out, the kernel kills in this order:
+  the indexer first, then the query worker, the query front, the ingest
+  front, the ACL servers and the admin server, and the ingest worker last,
+  each before the starter. The starter ranks the processes in the range
+  above its own `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets.
+  Unprivileged, it cannot rank a process below its own value, and at 1000
+  the ranks meet.
+- Where the kernel has pressure stall information, the starter acts before
+  the out-of-memory killer: when the server stalls on memory it kills the
+  first process in that order that holds more than its floor, never the
+  ingest worker, and reports the kill.
+
+`scripts/cgroup-check.sh`, run as root, starts the server as the example
+unit does and checks its cgroups, limits and out-of-memory report on the
+host's kernel.
+
+## What the kernel provides
+
+The server starts without each of these and reports what it lacks.
+
+| Feature | Used for | Without it |
+|---|---|---|
+| Delegated cgroup | A cgroup per process. | Under `auto`, no cgroups and a report; under `require`, no start. |
+| Memory controller | `memory.max` per process and for the server, `memory.low`, the out-of-memory report. | Each process's private writable memory is capped at the same limit with `RLIMIT_DATA`, or at the starter's own hard limit if lower. An allocation past it aborts the process or fails in SQLite, and the starter is not told why. An out-of-memory kill is reported as a kill by `SIGKILL`. |
+| CPU controller, CFS bandwidth | `cpu.weight`, `cpu.max`. | The limit goes unset and is reported under `auto`; under `require`, no start. |
+| Pressure stall information | Killing the most expendable process before the out-of-memory killer acts. | Reported; the kernel's killer decides. |
+| Landlock | Confining each process to the trees and ports it needs. | Unenforced and reported in `sandboxed`; seccomp and the unit's sandbox remain. |
+
+## What the server reports
+
+Each process reports events to the journal when its standard error is the
+stream `$JOURNAL_STREAM` names, with the field `ROLE` and the identifier
+`taipe-<process>`. Otherwise it writes each event to standard error as one
+JSON line led by its `role`. `log.format` forces either. A process that
+fails before it has read its configuration says so in a line of text on
+standard error.
+
+Reports carry topics, LSNs, heads, paths and error text, never an entry's
+text or a query's terms. Keeping reports off the disk is the journal's
+configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
+
+Events an operator acts on:
+
+- the public key, from each front as it starts serving;
+- `sandboxed`, from each process, with how fully the kernel enforces its
+  Landlock ruleset;
+- each process's limits as it starts, whether or not the starter can set
+  them, and each limit the kernel refused;
+- a process that exited with a failure, was killed by a signal, or was
+  killed by the out-of-memory killer, and the restart of its group;
+- a process killed because the server stalled on memory;
+- an entry the indexer failed parsing, and one skipped after it failed
+  twice;
+- a log whose topic the registry has never held, reported as an orphan and
+  kept;
+- a system call outside a process's filter: the starter reports the kill,
+  and the kernel logs the call.
+
+## Restarts
+
+- A process that exits is restarted with its group: a front with its
+  worker and its ACL server. The admin server and the indexer restart
+  alone.
+- A group restarts after 1 s, doubled for each failure that follows within
+  a minute of a start, up to 30 s.
+- Collectors and query CLIs reconnect. A collector resends what was not
+  answered, which loses and duplicates nothing.
+- After an ACL server restarts, a client whose clock runs behind the
+  server's is refused for as long as it is behind
+  ([ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+
+## Running the collector
+
+`taipe-collector --config <file>` runs it. The file is TOML, and unknown
+fields are refused.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `server` | The ingest listener as `host:port`, resolved once as the collector starts. | required |
+| `credential` | The file `identity issue` printed: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. | required |
+| `rescan` | How often every root is walked whole, however quiet its watches. | `5m` |
+| `log` | As the server's. | |
+| `[[root]]` | One table per root: `name`, `path` and `harness`. | |
+
+- A root's `name` is the first component of every stream's path under it,
+  so a root that moves keeps its streams. It is 1 to 64 bytes, not `.` or
+  `..`, without `/` or NUL, and unique. `path` is absolute. `harness`
+  names the agent program that writes the root's files, such as
+  `claude-code`.
+- Each collector needs an identity of its own with the `write` capability,
+  because streams are keyed by identity. The newest connection of an
+  identity fences older ones, so two live collectors sharing one identity
+  fail loudly.
+- The collector needs read access to its roots and nothing else. Claude
+  Code creates its files 0600, so group permissions and ACLs cannot grant
+  it; a read-only idmapped bind mount (`X-mount.idmap=` in mount(8)) that
+  shows the files as owned by the collector's user is the clean option.
+- The collector follows no symlinks and opens regular files only, so the
+  roots' symlinks need not be hidden from it. It never propagates a
+  deletion: the server is the archive.
+- It narrows itself as the server's processes do and reports `sandboxed`
+  with how fully the kernel enforces Landlock.
+- It reconnects after a jittered backoff that starts at 1 s and doubles to
+  60 s, or after the wait a busy server named. It gives up only when its
+  identity is denied or fenced.
+- SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
+  awaiting, says it is done, waits up to 10 s more for the server to end
+  the connection, and exits. Past either wait it drops the connection,
+  which leaves what was in flight of unknown outcome, as a crash would.
+
+Its exit status tells whether starting it again could help:
+
+| Status | Meaning |
+|---|---|
+| 0 | stopped by a signal |
+| 1 | failed |
+| 2 | command line, configuration or credential refused |
+| 3 | identity denied |
+| 4 | fenced by another collector holding its identity |
+
+A unit sets `Restart=on-failure` with `RestartPreventExitStatus=2 3 4`. It
+runs the collector as a user of its own, with its roots bound read-only
+(`BindReadOnlyPaths=`, over an idmapped mount where the files are another
+user's) into an otherwise empty tree (`TemporaryFileSystem=`), its
+credential from `LoadCredential=`, and `IPAddressDeny=any` with
+`IPAddressAllow=` the server's address.
+
+What the collector reads and sends is in
+[spec/collector.md](spec/collector.md).

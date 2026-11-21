@@ -3,7 +3,7 @@
 What the server would like from the Raspberry Pi vendor kernels (the
 `rpi-*` branches of raspberrypi/linux, `bcm2711_defconfig` and
 `bcm2712_defconfig`) and their systems. The server runs without each item
-and uses it once it is there; docs/design.md says what it does in its
+and uses it once it is there; docs/operations.md says what it does in its
 absence.
 
 ## On the boot command line
@@ -35,8 +35,8 @@ These ask only for a line in `/boot/firmware/cmdline.txt` and a reboot.
 - Linux 7.0 or later: so that each process can restrict the io_uring
   operations it may submit, as seccomp restricts its system calls
   (`IORING_REGISTER_RESTRICTIONS` and `IORING_REGISTER_BPF_FILTER` without
-  a ring, inherited by its threads and rings; see docs/design.md on
-  io_uring).
+  a ring, inherited by its threads and rings; see Narrowing in
+  docs/spec/processes.md on io_uring).
 
 ## In the system
 

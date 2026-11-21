@@ -21,8 +21,9 @@ message IngestServerMessage {
 }
 
 message IngestHello {
-  // Longest line in bytes that an append may carry whole, and the most
-  // bytes an append may carry in all.
+  // Most an append may carry, counting the bytes of its lines and 256 more
+  // for each line, so the longest line it carries whole is 256 bytes
+  // shorter. The 256 are the same for every server.
   uint64 line_ceiling = 1;
   // Requests the server reads before it waits to answer one.
   uint32 max_in_flight = 2;
@@ -47,7 +48,7 @@ message IngestResponse {
 }
 
 message HeadRequest {
-  // Path of the stream's source file, as raw bytes.
+  // Path of the stream's source file, as raw bytes, at most 4096.
   bytes path = 1;
 }
 
@@ -67,10 +68,11 @@ message StreamHead {
 
 // Declares its lines' lengths; their bytes follow in `AppendData` messages,
 // concatenated in order and split anywhere, until exactly the declared total
-// has arrived.
+// has arrived. No other message may come in between.
 message AppendRequest {
-  // Path of the stream's source file, as raw bytes.
+  // Path of the stream's source file, as raw bytes, at most 4096.
   bytes path = 1;
+  // At most 64 bytes.
   string harness = 2;
   uint32 generation = 3;
   uint64 start = 4;
@@ -78,19 +80,22 @@ message AppendRequest {
   bytes before = 5;
   // 32 bytes.
   bytes after = 6;
+  // The bytes their data takes, and 256 more for each line, total at most
+  // `IngestHello.line_ceiling`.
   repeated LineHeader lines = 7;
 }
 
 message LineHeader {
   oneof kind {
-    // Length in bytes of the line, newline included.
+    // Length in bytes of the line, newline included, at least 1.
     uint64 whole = 1;
     StubHeader stub = 2;
   }
 }
 
 // Stands for a line longer than the ceiling; its data is the prefix, then
-// the suffix.
+// the suffix, which together are shorter than the line and at most
+// `IngestHello.line_ceiling`.
 message StubHeader {
   uint64 prefix = 1;
   uint64 suffix = 2;

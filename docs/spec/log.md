@@ -1,0 +1,266 @@
+# Log
+
+The contract of a topic's log: what an entry is, how entries are numbered
+and chained, and what an append, a read and a training do. The traits
+`LogWrite`, `Logs` and `LogRead` in `crates/taipe-core/src/log/mod.rs` own
+the signatures. `crates/taipe-core/src/log/memory.rs` is the reference
+implementation, and `crates/taipe-core/src/log/conformance.rs` is the suite
+that it and the SQLite implementation in `crates/taipe-sqlite` both pass
+([ADR 0002](../decisions/0002-contracts-with-in-memory-references.md)).
+
+## Entries and LSNs
+
+- A topic's log is append-only and never drops an entry: an entry is kept
+  for as long as its topic is.
+- Each entry gets an LSN when it commits. LSNs increase strictly from 1.
+  LSN 0 precedes every entry, so it is the position of an empty index.
+- An entry carries its stream, harness, generation, seq, offset, `len`,
+  `digest`, what the log kept of its line, whether that is a stub, whether
+  it is redacted, `stored_digest`, and the topic chain at its LSN.
+- The log treats the harness as an opaque name and knows nothing about
+  formats. It keeps every generation as sent. Telling format versions
+  apart and deduplicating across generations belong to indexing
+  ([index.md](index.md)).
+- LSN order is the order in which appends commit. Entries of different
+  streams interleave only in that order.
+
+## Rolled-back commits
+
+A power loss or kernel crash can roll back the newest commits
+([storage.md](storage.md)), and their LSNs are then assigned again. An LSN
+alone therefore does not identify an entry outside the log's database.
+
+- Every reference held outside the log's database (an index's checkpoint,
+  a hit, a cursor) carries the topic chain at its LSN and is checked on
+  use. A mismatch means the log no longer agrees with what the holder saw.
+- Agreement at LSN k implies agreement at every earlier LSN, so a holder
+  with its own record of the topic chain at the LSNs it saw finds the last
+  agreeing LSN by binary search.
+- A single entry's digest is not such a check: after a rollback, k can be
+  assigned an identical entry while an earlier LSN changed.
+
+[ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)
+has the reasoning.
+
+## Streams and generations
+
+- A stream is identified by (identity, path). Different identities never
+  share a stream.
+- A stream is a sequence of generations, numbered from 0. When a file is
+  truncated or rewritten, its offsets restart at 0 in the next generation,
+  and earlier generations stay in the log untouched.
+- Within a generation, entries are contiguous: their byte offsets follow
+  each other, and `seq` numbers them from 0.
+- An entry's `len` and `digest` are those of the line the collector read,
+  whatever the log kept of it. Offsets and the generation chain cover whole
+  lines.
+- The head of a stream is the end of its newest generation: the
+  generation, the end offset, the next seq and the generation chain up to
+  there.
+
+## Digests
+
+All digests are BLAKE3 with 32 bytes of output. Integers are little-endian.
+
+- `digest` is BLAKE3 of the line's bytes as the collector read them. For a
+  stub it is the collector's claim: the server never sees the bytes it
+  covers and takes it as sent.
+- `stored_digest` is the server's own digest of what it kept:
+  - a whole line: BLAKE3 of the kept bytes, which equals `digest` unless
+    the entry is redacted;
+  - a stub: BLAKE3 of the prefix's length (u64), then the prefix, then the
+    suffix, so bytes moved between prefix and suffix change it.
+
+The log thus keeps what it observed apart from what it was told, and a
+scrub can check every stored byte
+([ADR 0005](../decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)).
+
+## Generation chain
+
+    chain(i) = Hm(chain(i-1) ‖ digest(entry(i)))
+
+- chain(-1), the chain of a generation with no entries, is 32 zero bytes.
+- Hm is keyed BLAKE3. Its key is BLAKE3 key derivation with the context
+  `taipe generation chain link v1` over the empty string.
+- A head's chain covers every entry before its end, so one value commits
+  to the whole prefix of the generation.
+- The collector computes this chain too and never learns its topic, so the
+  chain starts the same for every topic.
+
+## Topic chain
+
+The topic chain links every entry of a topic in LSN order:
+
+    topic(0) = seed
+    topic(n) = Hl(topic(n-1) ‖ leaf(entry(n)))
+
+- The seed is BLAKE3 key derivation with the context
+  `taipe topic chain seed v1` over the topic's id: 16 random bytes made
+  when the topic is created and kept through renames. Chains of different
+  topics therefore disagree from LSN 0.
+- Hl is keyed BLAKE3. Its key is BLAKE3 key derivation with the context
+  `taipe topic chain link v1` over the empty string, so no value of the
+  generation chain can pass for one of the topic chain.
+- The leaf is BLAKE3 in key-derivation mode with the context
+  `taipe topic chain leaf v1` over these fields, in this order:
+
+  | Field | Encoding |
+  |---|---|
+  | identity | 16 bytes, the identity's id |
+  | path | u64 length, then the path's bytes |
+  | harness | u64 length, then UTF-8 |
+  | generation | u32 |
+  | seq | u64 |
+  | offset | u64 |
+  | len | u64 |
+  | digest | 32 bytes |
+  | stored_digest | 32 bytes |
+  | redacted | one byte, 0 or 1 |
+
+- The leaf commits to everything a parser can observe about an entry. The
+  LSN is left out because the entry's place in the chain gives it.
+- `topic_chain(lsn)` answers without decoding entries: the seed for LSN 0,
+  nothing past the last entry.
+
+`crates/taipe-core/src/log/chain.rs` and `crates/taipe-core/src/log/topic.rs`
+hold the constructions. The known-answer test in `topic.rs` fixes the
+seed, the leaf, both links and a stub's leaf with values computed outside
+this code; a change to any encoding above must fail it.
+
+## Appends
+
+An append names its stream's harness, the generation, the start offset,
+the generation chain before its lines (`before`) and after them (`after`),
+and the lines. `proto/taipe/ingest/v1/ingest.proto` states the message and
+its limits.
+
+An append is decided atomically with storing its lines:
+
+| Situation | Result |
+|---|---|
+| No stream yet; generation 0, offset 0, `before` is the empty chain | `Committed`, creating the stream |
+| Current generation; `start` is the head's end and `before` is the head's chain | `Committed` |
+| Current generation; at least one line, starting at a stored entry, and its line digests match the stored ones | `Duplicate`: a resend after a lost acknowledgement |
+| Next generation; offset 0, `before` is the empty chain | `Committed`, starting the generation |
+| Anything else | `Conflict`: the collector reads the head again and resynchronises |
+
+- Every result carries the stream's head after the decision.
+- A stream that does not exist yet behaves as an empty generation 0, so a
+  conflict on it reports that head.
+- Before committing, the server recomputes the generation chain from
+  `before` over the lines as sent, before redacting them. If the result
+  differs from `after`, the append fails as `Corrupt` and nothing is
+  stored.
+- A stub that keeps no fewer bytes than its line's `len` fails the append
+  as `InvalidStub`, and nothing is stored.
+- A storage failure fails the request, and nothing is stored. The
+  collector's resend is the only retry above the store, and conditional
+  appends make it safe: a stale collector process gets `Duplicate` or
+  `Conflict` and cannot corrupt a stream.
+- The head and the entries commit in one transaction.
+
+`decide` and `verify` in `crates/taipe-core/src/log/rules.rs` are the
+rules every implementation shares.
+[ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)
+has the reasoning.
+
+## Stubs
+
+- A stub stands for a line longer than the line ceiling: its first and
+  last bytes, together within the line ceiling, with the whole line's
+  length and digest.
+- Offsets and the generation chain cover the whole line, so a stub drops
+  bytes without breaking resume or duplicate detection.
+- The server cannot check a stub's `digest`, only that what the stub keeps
+  is shorter than its line.
+- Whether an entry is a stub is stored, not inferred from lengths, since
+  redaction changes them.
+
+[collector.md](collector.md) says when a collector sends one.
+
+## Redaction
+
+- The server redacts each line before storing it: every match of a rule is
+  replaced by `[REDACTED]`. The placeholder does not name the rule.
+- A redacted entry keeps the `digest` and `len` of the line as sent, so
+  offsets, the generation chain, resume and duplicate detection are
+  unaffected. `redacted` marks it, and `stored_digest` covers what was
+  kept.
+- The order within an append is fixed: the generation chain is checked
+  over the lines as sent, then each line is redacted, then the lines are
+  stored. No path stores a line unredacted.
+- Redaction is final. A new rule applies to lines appended after it, and
+  stored entries are never rewritten: that would change their
+  `stored_digest` and every topic chain from there on.
+- No rules are built in; the server's configuration holds the list
+  ([operations.md](../operations.md)).
+
+Rules:
+
+- A rule is a regex over bytes. It is refused unless every match is
+  between 8 bytes and 16 KiB long and starts with one of a finite set of
+  literals of 3 bytes or more.
+- A match runs from its leftmost start to the furthest end any rule
+  reaches from there, and overlapping matches merge.
+- A replaced span widens so that it cuts no UTF-8 sequence.
+- Matching runs on the raw line, not on parsed JSON. A redacted line
+  usually still parses but is not guaranteed to, and a parser treats one
+  that does not like any other line it cannot parse.
+
+Stubs, whose prefix and suffix are cut out of a longer line:
+
+- In the prefix, a match that starts with a rule's whole literal and is
+  still alive at the cut is redacted up to the cut. A cut through the
+  literal leaves none of the secret behind.
+- The suffix cannot show where a secret began, so a run of 8 or more token
+  bytes (`[A-Za-z0-9+/=_.\-]`) that opens it is redacted.
+- Checking a stub costs a bounded number of steps. Past the bound the
+  candidate counts as a match, so adversarial input is redacted too much
+  and does not stall the writer.
+
+`Redact` in `crates/taipe-core/src/log/redact.rs` is the interface an
+append takes; `crates/taipe-redact` holds the rules' admission and
+matching. [ADR 0006](../decisions/0006-redaction-at-ingest-is-final.md)
+has the reasoning.
+
+## Dictionaries
+
+How a store compresses entries is its own business and invisible through
+this contract, except for training:
+
+- A dictionary is topic content: it lives in the topic's log, is backed up
+  and removed with it, and is never shown outside the topic.
+- A dictionary is trained only on stored entries read back from the log,
+  after redaction.
+- A dictionary applies to lines appended after it. Stored entries are
+  never re-encoded.
+- The log keeps a running total of trainable bytes, updated in each
+  append's transaction, and each dictionary records the total it was
+  trained at. `trainable` returns both.
+- `train` is conditional, as an append is on its head: it trains only if
+  the current dictionary is the one trained at the `trained` total the
+  caller names and something trainable was appended since. Otherwise it
+  returns nothing and does nothing.
+- `train` refuses a sample below the minimum in
+  `crates/taipe-core/src/log/training.rs`.
+- The in-memory reference trains nothing, keeps the same numbers and takes
+  the same samples.
+
+## Reads
+
+- `read` returns entries from an LSN on, in LSN order, within the caller's
+  limit, and at least one entry when one exists.
+- `read_stream` returns the entries of one generation of one stream by
+  seq, without the bytes they keep.
+- `topic_chain` is described under [Topic chain](#topic-chain).
+
+## Scrub
+
+A scrub decodes every entry, recomputes every `stored_digest` and both
+chains, and reports what does not agree
+(`crates/taipe-core/src/log/scrub.rs`). It detects damage, not a writer of
+the database who rewrites digests and chains together.
+
+## References
+
+- BLAKE3: https://github.com/BLAKE3-team/BLAKE3

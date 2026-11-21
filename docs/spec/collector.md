@@ -1,0 +1,109 @@
+# Collector
+
+What a collector must do for the log to hold exactly what the files under
+its roots held: which files it reads, how a file becomes lines, and how it
+resumes. `crates/taipe-collector` owns it. Discovery is the `Discover`
+trait (`src/discover.rs`) and what ingestion sends through is the `Upload`
+trait (`src/upload.rs`); `src/conformance.rs` is one suite run against both
+uploads, a log in memory and a running server.
+
+The messages a collector exchanges with the ingest service, and their
+limits, are in `proto/taipe/ingest/v1/ingest.proto`. The outcome of an
+append is in [log.md](log.md). Configuration, exit statuses and the unit
+that runs a collector are in [operations.md](../operations.md).
+
+## Roots and streams
+
+- A collector is configured with a list of roots, each with a name and a
+  harness. The harness decides which files under the root are collected,
+  which are transcripts, read line by line, and which are write-once
+  files (`src/harness.rs`).
+- A stream's path is its root's name followed by the file's path under the
+  root, such as `claude/<project>/<session>.jsonl`, so a root that moves on
+  disk keeps its streams.
+- A file whose stream path would pass the protocol's cap on paths is
+  skipped.
+- Every append names its root's harness, which is stored with each entry.
+  A root that is reconfigured changes only the entries appended after it.
+- Each collector instance needs an identity of its own, because a stream
+  is keyed by identity.
+
+## What is opened
+
+- The collector never follows a symlink and opens regular files only,
+  beneath its roots. A walk skips what is neither a directory nor a
+  regular file. [threat-model.md](../threat-model.md) says what this
+  defends.
+- The collector sends bytes as read and does not parse them.
+
+## Discovery
+
+- Filesystem notifications give latency and a periodic rescan of every
+  root gives correctness. A collector that relied on notifications alone
+  would miss changes: the notification queue can overflow, a new directory
+  is watched before it is scanned, and watches can run out, at which point
+  the collector polls.
+- Deletions are never propagated. A file that disappears leaves its
+  stream in the log as it was.
+
+## Transcripts
+
+- Only complete, newline-terminated lines are sent. A line's bytes, and
+  so its `len` and `digest`, include the newline.
+- A line is committed whole or not at all, however it was read from the
+  file.
+- The server announces its line ceiling in the ingest hello. An append
+  counts each line 256 bytes beyond its own, so a line longer than the
+  line ceiling less 256 is sent as a stub that keeps that many bytes: the
+  line's first bytes and its last ones. The collector hashes the whole
+  line as it reads past, so the stub's `len` and `digest` are the whole
+  line's and line length never bounds the collector's memory.
+- A line containing NUL bytes is read again later, and sent as read if the
+  NULs persist. JSON never contains raw NULs, but a filesystem can expose
+  zero-filled regions after a crash or over NFS; the indexer treats a line
+  with NULs as damaged ([index.md](index.md)).
+
+## Write-once files
+
+- A write-once file is a stream with one entry per generation: the whole
+  content of the file.
+- It is sent once its size, inode and change time stay the same across
+  two scans. The collector stats it again after reading it.
+- A later change arrives as the next generation.
+
+## Resuming
+
+The collector keeps no state of its own. Progress is the stream heads,
+which the server commits in the same transaction as the entries
+([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
+
+- On connect the collector reads each stream's head and recomputes the
+  generation chain over that much of its file, which verifies the whole
+  prefix.
+  - If the chains match, it resumes at the head's end.
+  - If they differ, or the file is shorter than the head's end, it starts
+    the next generation from offset 0.
+- While reading, the collector keeps a running generation chain, so each
+  append carries `before` and `after` without re-reading old bytes.
+- A file rewritten in place behind the read position is caught at the
+  next full verification. An inode change, a shrink, or a change time
+  that moves without growth triggers one.
+- On `Conflict` the collector reads the head again and resynchronises as
+  on connect.
+- An append whose answer was lost is sent again as it was; the server
+  answers `Duplicate`.
+
+## Order and concurrency
+
+- A stream has at most one request in flight, and its appends are sent in
+  file order.
+- Across streams the collector keeps as many requests in flight as the
+  ingest hello allows, and takes the limits of each new connection's
+  ingest hello.
+
+## Fencing
+
+The newest connection of an identity fences older ones: the server ends
+them with `FENCED`, and a fenced collector does not reconnect. Conditional
+appends already make a stale process harmless; fencing makes two live
+collectors sharing one identity fail loudly.

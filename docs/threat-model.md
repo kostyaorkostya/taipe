@@ -1,0 +1,169 @@
+# Threat model
+
+Who attacks taipe, what each boundary holds against them, and what is left
+undefended. The mechanisms are in the spec files and the arguments in the
+decision records; this file states the positions and links both.
+
+## Assets
+
+- The contents of each topic: its log and its index.
+- The registry: which identities exist, what each may do and on which
+  topic.
+- Credentials, and the server's static private key.
+- Which identities connect, and that a taipe server listens at an address
+  at all.
+
+## Trusted
+
+- The server host and whoever can open the admin socket there. That holder
+  has every capability; the socket's file permissions are the access
+  control ([ADR 0022](decisions/0022-admin-is-a-unix-socket.md)).
+- The operator's wiring: the collector's read access to its roots, the
+  path from a sandbox to the server, and how credentials reach their
+  hosts. taipe provides the tools and does none of this itself.
+
+## Adversaries
+
+### Passive observer of the network
+
+Sees uniformly random bytes in writes of random size: no key, length or
+message boundary travels in the clear
+([spec/wire.md](spec/wire.md),
+[ADR 0020](decisions/0020-unobservable-wire.md)). One who records traffic
+to decrypt it with a later quantum computer gets no content, since the
+keys of a connection also depend on ML-KEM-768
+([ADR 0018](decisions/0018-hybrid-forward-secrecy-with-ml-kem-768.md)).
+Such a computer could still learn which identities connected.
+
+### Active prober without a credential
+
+Gets no reply. The server answers a hello only from a key the registry
+holds, and never reacts to a bad one at a protocol boundary: the
+connection closes when the client gives up or at a deadline that does not
+depend on how far the hello got. Caps on handshakes in progress, in all
+and for each source, bound what a prober can make a front hold
+([ADR 0017](decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md),
+[ADR 0020](decisions/0020-unobservable-wire.md)).
+
+### Attacker on the path
+
+- A recorded hello is answered at most once, so replaying it gets no reply
+  and cannot fence the live collector
+  ([ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+- A hello recorded on one listener fails on the other, since the prologue
+  names the service.
+- Dropping packets cannot force an older protocol: a client never falls
+  back to an older major version after silence.
+- Not defended: an attacker who drops a client's hello and sends it from a
+  connection of its own within the freshness window gets the reply. It
+  learns that a taipe server listens there and cannot complete the
+  handshake.
+
+### Holder of a credential
+
+Acts as one identity: on that identity's one topic, with its capabilities
+and no others, and never names a topic itself
+([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)). It cannot read
+another client's traffic. Every request is authorized again, so revoking
+the identity cuts off its open connections, and a registry that cannot be
+read denies the request
+([ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
+A public key of small order is refused, since anyone who knows the
+server's public key could complete a handshake as its identity
+([spec/registry.md](spec/registry.md)).
+
+What a holder of `write` can do is append: it cannot remove or change
+entries, and a stale or replayed append cannot corrupt a stream
+([spec/log.md](spec/log.md)). It can fill its topic.
+
+### Later leak of a static key
+
+Recorded content stays private, since the keys of a connection come from
+fresh ephemeral keys. A leaked server key reveals which identities
+connected, not what they sent: the client's static key is encrypted to the
+server's without forward secrecy. A leaked credential lets its holder act
+as the identity until it is revoked.
+
+### Hostile or misconfigured tree on the agent host
+
+An agent can write anything beneath the collector's roots. The collector
+follows no symlink, opens regular files only and nothing outside its
+roots, does not parse what it reads, and narrows itself to reading the
+roots and connecting to the server
+([spec/collector.md](spec/collector.md),
+[ADR 0024](decisions/0024-every-process-narrows-itself.md)). A compromised
+collector holds one `write` credential and is a holder of it, as above.
+
+### Compromised front
+
+A front is the process an attacker reaches first. It terminates Noise and
+opens no database, and its worker trusts the identity and topic it
+attaches to a request
+([ADR 0023](decisions/0023-front-worker-split.md)). A compromised front can
+therefore act as any identity of its listener, on any topic. It cannot
+reach the database files, the host's network beyond its listener or the
+other service's worker, and it cannot decrypt frames recorded before the
+compromise, since both ends replace their keys after every frame. Keeping
+topics apart from a compromised front would take a front per topic, which
+is not done.
+
+### Compromised ACL server
+
+Reads the control database and nothing else. It can answer its own front
+wrongly; it cannot issue an identity, grant a capability or answer the
+other front. Only the admin server, behind the admin socket, changes the
+registry.
+
+### Compromised worker or indexer
+
+Bounded by what the process narrowed itself to: its own tree to write,
+the trees it reads, the system calls of its part, no new process and no
+new socket ([spec/processes.md](spec/processes.md),
+[ADR 0024](decisions/0024-every-process-narrows-itself.md)). The indexer is
+the process that parses hostile input; it writes indexes, which can be
+rebuilt, and reads logs, which it cannot change.
+
+### Hostile content in session logs
+
+Session logs carry text from web pages and tool output, and an agent can
+plant whole records in its own transcripts. A parser treats every line as
+hostile and makes no security decision, so the worst a record can do is to
+be classified wrongly, or to crash or stall the indexer, which the
+watchdog handles ([spec/index.md](spec/index.md),
+[ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
+A line that does not parse is still searchable, so malformed records
+cannot hide their content. Search carries this text into new sessions, so
+every hit says what produced it.
+
+### Restore of an older control database
+
+Ids are random, not counted, so an id handed out after a restore cannot
+collide with one whose streams the logs still hold
+([ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).
+
+## Accepted costs
+
+- The client's identity has no forward secrecy against a later leak of the
+  server's key.
+- Authentication and identity hiding are classical.
+- Key material is not wiped everywhere: snow keeps its chaining and cipher
+  keys when dropped, libcrux the ephemeral ML-KEM private key, BLAKE3 the
+  state of a mask stream, and curve25519-dalek takes private keys by
+  value. The X25519 private keys taipe itself holds are wiped.
+- Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
+  process is held by seccomp and the unit's sandbox alone, and reports so
+  ([raspberry-pi.md](raspberry-pi.md)).
+
+## Not defended
+
+- Timing and volume patterns, and the TCP and IP layers.
+- Topics from one another when a front is compromised.
+- Tampering by someone who can write the databases: the chains detect
+  damage, not a writer who recomputes them, which would take a key held
+  outside the database.
+- Secrets that the redaction rules did not recognise when a line arrived,
+  and personal data inside conversation text. The archive keeps both for
+  longer than the agent keeps its own copy
+  ([ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
+- Rotating the server's static key. Trying an old and a new key on each
+  hello would keep the server silent; any fallback that replies would not.

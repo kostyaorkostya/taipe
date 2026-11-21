@@ -1,0 +1,250 @@
+# taipe: overview
+
+taipe archives the session logs that AI coding agents write and lets agents
+search and read them back. A collector on each agent host uploads the logs
+to a server, which keeps them by topic. At its core it is grep over logs,
+with ingestion, indexing, search and permissions kept apart.
+
+This file is the entry point and the contract a change is checked against.
+Terms are those of [GLOSSARY.md](../GLOSSARY.md).
+
+## Parts
+
+- Collector: a daemon on an agent host. The operator points it at the roots
+  where an agent writes its session logs; it reads them and uploads what it
+  reads. The agent does not know it exists.
+- Server: a starter and the processes it runs, on one host, so that a fault
+  in one leaves the others running. The ingest service stores what
+  collectors send, in one log per topic. The indexer folds each topic's log
+  into the topic's index. The query service answers searches and `show`.
+  Each service is a front, a worker and an ACL server. The admin server
+  keeps the registry of topics and identities.
+- Query CLI: the agent's tool. It searches and reads one topic, read-only.
+- Admin CLI: the operator's tool for topics and identities, over the admin
+  socket on the server host.
+
+```text
+agent ---writes--> session logs <--reads-- collector -(write identity)-> server
+agent ---runs----> query CLI -------------------------(read identity)--> server
+operator --------> admin CLI -------------(admin socket, server host)--> server
+```
+
+taipe provides tools of the right shape. Wiring them into hosts and
+sandboxes is the operator's job ([operations.md](operations.md)).
+
+## Data flow
+
+1. The collector discovers a file under a root and reads it as lines,
+   without parsing them. Each file is a stream
+   ([spec/collector.md](spec/collector.md)).
+2. It opens a connection to the ingest listener and sends each stream's
+   lines as appends, each conditional on the stream's head
+   ([spec/wire.md](spec/wire.md), `proto/taipe/ingest/v1/ingest.proto`).
+3. The ingest front asks its ACL server to authorize each request, which
+   also gives the topic, and passes it to the ingest worker
+   ([spec/registry.md](spec/registry.md),
+   [spec/processes.md](spec/processes.md)).
+4. The ingest worker decides the append, redacts, and commits the lines as
+   entries of the topic's log, each under an LSN and linked into the
+   generation chain and the topic chain ([spec/log.md](spec/log.md),
+   [spec/storage.md](spec/storage.md)).
+5. The indexer reads the log and applies each entry's docs to the topic's
+   index, with a checkpoint ([spec/index.md](spec/index.md)).
+6. The query CLI sends a structured query to the query listener. The query
+   front authorizes it, and the query worker searches the index and
+   returns a page of hits, each with an entry reference
+   ([spec/search.md](spec/search.md),
+   `proto/taipe/query/v1/query.proto`).
+7. `show` takes an entry reference and returns the docs of that entry and
+   its neighbours.
+
+## Trust boundaries
+
+In the order an attacker reaches them ([threat-model.md](threat-model.md)):
+
+- The wire: Noise with pinned keys. The server is silent to anyone without
+  a valid identity.
+- A front: parses what a client sends and opens no database. Its worker
+  trusts the identity and topic it attaches.
+- An ACL server: reads the control database and nothing else.
+- A worker and the indexer: hold databases and are not reachable from the
+  network. The indexer parses hostile input.
+- The admin server: the only writer of the control database, reached only
+  through the admin socket. Host access is the root of trust.
+- Content: session logs hold untrusted text, so every hit says what
+  produced it.
+
+## Invariants
+
+A change must not break these. Each links where it is stated and argued.
+
+Topics and identities:
+
+- Every entry belongs to one topic, and a reader sees exactly one. A client
+  never names a topic or an identity; the server derives both from the
+  authenticated key ([spec/registry.md](spec/registry.md),
+  [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)).
+- The registry never removes a row, and never gives an id or a key again
+  ([spec/registry.md](spec/registry.md),
+  [ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).
+- Every request is authorized before a front passes it to its worker, and
+  a registry that cannot be read denies
+  ([spec/registry.md](spec/registry.md),
+  [ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
+- No process removes a log for a topic the registry does not mark deleted
+  ([spec/registry.md](spec/registry.md),
+  [ADR 0014](decisions/0014-deleted-topics-keep-their-row.md)).
+
+Log:
+
+- A topic's log is append-only and never drops an entry
+  ([spec/log.md](spec/log.md)).
+- Stored entries are never rewritten, and no line is stored unredacted
+  ([spec/log.md](spec/log.md),
+  [ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
+- A stub and a redacted entry keep the digest and length of the line the
+  collector read ([spec/log.md](spec/log.md),
+  [ADR 0005](decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)).
+- An append is conditional on its stream's head and commits with it, so a
+  resend is safe and the collector keeps no state
+  ([spec/log.md](spec/log.md), [spec/collector.md](spec/collector.md),
+  [ADR 0004](decisions/0004-conditional-appends-and-a-stateless-collector.md)).
+- A stream's appends reach the log in the order sent, and no append is
+  given a deadline or cancelled ([spec/processes.md](spec/processes.md)).
+- Nothing outside a log's database trusts a bare LSN: every checkpoint,
+  entry reference and cursor carries the topic chain and is checked on use
+  ([spec/log.md](spec/log.md),
+  [ADR 0003](decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
+- The log knows nothing of formats. Parsing happens only into the index
+  ([spec/index.md](spec/index.md),
+  [ADR 0007](decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+
+Index and search:
+
+- The index holds nothing that the log and the parsers cannot reproduce,
+  and is the same however its entries were batched
+  ([spec/index.md](spec/index.md),
+  [ADR 0007](decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+- Every line yields at least one doc or is left out by a named rule, so a
+  line that does not parse is still searchable
+  ([spec/index.md](spec/index.md),
+  [ADR 0009](decisions/0009-parsers-anchor-on-the-documented-api-format.md)).
+- One entry cannot stop indexing ([spec/index.md](spec/index.md),
+  [ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
+- The SQLite search returns the same pages as the reference without an
+  index ([spec/search.md](spec/search.md),
+  [ADR 0010](decisions/0010-search-is-substring-match-the-index-only-proposes.md)).
+- The query service keeps no state for a client. A stale reference is an
+  error, never a resolution to another entry
+  ([spec/search.md](spec/search.md),
+  [ADR 0011](decisions/0011-stateless-query-service-with-checked-references.md)).
+- The query worker never parses an entry, and every response fits one wire
+  message ([spec/search.md](spec/search.md),
+  [ADR 0012](decisions/0012-show-serves-docs-not-raw-entries.md)).
+
+Wire:
+
+- The server sends nothing on a connection before it has accepted the
+  hello, and never reacts to a bad one ([spec/wire.md](spec/wire.md),
+  [ADR 0017](decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md),
+  [ADR 0020](decisions/0020-unobservable-wire.md)).
+- No length goes on the wire in the clear ([spec/wire.md](spec/wire.md),
+  [ADR 0020](decisions/0020-unobservable-wire.md)).
+- A hello is answered at most once ([spec/wire.md](spec/wire.md),
+  [ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+- No protocol code touches a socket, a clock or a thread
+  ([spec/wire.md](spec/wire.md),
+  [ADR 0021](decisions/0021-protobuf-over-noise-without-grpc-or-http.md)).
+
+Processes and storage:
+
+- The process reachable from the network opens no database, and the one
+  holding the databases is not reachable from the network
+  ([spec/processes.md](spec/processes.md),
+  [ADR 0023](decisions/0023-front-worker-split.md)).
+- Each tree has one writer, and no message passes between the writers
+  ([spec/storage.md](spec/storage.md),
+  [ADR 0015](decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+- A topic is a log database and an index database of its own; the control
+  database is the only shared one ([spec/storage.md](spec/storage.md),
+  [ADR 0008](decisions/0008-a-database-pair-per-topic.md)).
+- Every process narrows itself before it reads anything from a peer, and
+  only the starter makes processes and sockets
+  ([spec/processes.md](spec/processes.md),
+  [ADR 0024](decisions/0024-every-process-narrows-itself.md)).
+- All processes of a run have one build and one configuration, and a
+  process holds only the descriptors named for it
+  ([spec/processes.md](spec/processes.md),
+  [ADR 0026](decisions/0026-starter-reexecs-itself-with-named-descriptors.md)).
+- The server runs with or without each kernel feature and reports each one
+  it runs without ([operations.md](operations.md),
+  [ADR 0027](decisions/0027-delegated-cgroup-and-the-kill-order.md)).
+- One host and a local filesystem, since the databases are shared between
+  processes ([spec/storage.md](spec/storage.md)).
+
+## Policies
+
+- A worker is shared fairly: the ingest worker by bytes, between topics,
+  then identities, then streams; the query worker by its time, between
+  topics, then identities. A search is never preempted
+  ([spec/processes.md](spec/processes.md)).
+- Under overload a request is refused with a wait to observe, and nothing
+  is buffered without bound ([spec/wire.md](spec/wire.md)).
+- In the collector, filesystem notifications give latency and a periodic
+  rescan gives correctness ([spec/collector.md](spec/collector.md)).
+- A front restarts with its worker and ACL server; the admin server and
+  the indexer restart alone. Clients reconnect
+  ([spec/processes.md](spec/processes.md)).
+- Under memory pressure the indexer goes first and the ingest worker last
+  ([operations.md](operations.md)).
+- Reports carry topics, LSNs, heads, paths and error text, never an
+  entry's text or a query's terms, since session logs hold secrets that
+  redaction may have missed ([spec/processes.md](spec/processes.md)).
+
+## Not done
+
+- Retention: an entry is kept for as long as its topic is.
+- An LLM or a query syntax on the server: the hits are the answer and the
+  agent does the synthesis; the query CLI sends the query structured.
+- Tamper evidence against a writer of the database: needs a key outside it.
+- Propagating deletions from the agent host: the server is the archive,
+  and agents delete their own session logs.
+- Defence against timing and volume analysis, or at the TCP and IP layers.
+- Redaction of personal data and of secrets no rule names: conversation
+  text is archived and indexed as it is.
+- Wiring taipe into hosts and sandboxes: the operator's job.
+
+## Testing
+
+- Each core contract has one conformance suite, run against its in-memory
+  reference and its SQLite implementation alike
+  ([ADR 0002](decisions/0002-contracts-with-in-memory-references.md)).
+- The protocol's state machines are tested byte for byte and fuzzed,
+  without sockets.
+- Ingestion is tested with kills, restarts, truncations and rewrites,
+  checked by an oracle that compares, per generation, the entries stored
+  with the lines the files held.
+- Parsers run over real transcripts and under a fuzz target: every line
+  yields docs or is left out by rule, and nothing panics.
+- Search is compared with the reference page by page on generated input.
+
+## Map
+
+- [GLOSSARY.md](../GLOSSARY.md): what a term means, and words to avoid.
+- [spec/log.md](spec/log.md): entries, both chains, appends.
+- [spec/collector.md](spec/collector.md): what a correct collector does.
+- [spec/index.md](spec/index.md): docs, and what a parser may and must do.
+- [spec/search.md](spec/search.md): what a search and `show` return.
+- [spec/registry.md](spec/registry.md): which changes to topics and
+  identities are admitted, and what a request is allowed.
+- [spec/wire.md](spec/wire.md): what goes on a connection, byte for byte.
+- [spec/storage.md](spec/storage.md): what lies on disk, beyond the schemas.
+- [spec/processes.md](spec/processes.md): the processes and what they owe
+  each other.
+- [threat-model.md](threat-model.md): who attacks, and what holds.
+- [operations.md](operations.md): what the operator configures and what
+  the server reports; with [raspberry-pi.md](raspberry-pi.md) and the unit
+  `taipe-server.service`.
+- [harnesses/](harnesses/claude-code.md): what is known of each agent's
+  session log format.
+- [decisions/](decisions/): why it is this way, one record per decision.

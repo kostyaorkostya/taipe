@@ -159,14 +159,14 @@ impl Process {
     const LANE_MEMORY: u64 = 8 << 20;
     /// One message read and one kept.
     const INGEST_MESSAGES_PER_CONNECTION: u64 = 2;
-    /// See Fronts and workers in docs/design.md.
+    /// See `max_connections` in the query front's `Config`.
     const QUERY_MESSAGES_PER_REQUEST: u64 = 4;
     const QUERY_MESSAGES_PER_CONNECTION: u64 = 7;
     const DEFAULT_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(100).unwrap();
     const INDEXER_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(50).unwrap();
 
     /// Returns the process's memory floor under `config`, in bytes (see
-    /// Resources in docs/design.md).
+    /// Memory in docs/operations.md).
     pub fn memory_floor(self, config: &ServerConfig) -> u64 {
         let message = MAX_MESSAGE as u64;
         let held = match self {

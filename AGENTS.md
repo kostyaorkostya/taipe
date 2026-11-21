@@ -6,8 +6,13 @@ this repository. Make breaking changes directly.
 - Edit the SQLite schema in place, keeping its version at 1. No migrations,
   no compatibility shims, no fallbacks for old data.
 - The same goes for protobuf messages, Rust APIs and the conformance suites.
-- `docs/design.md` is the contract. When a change alters it, update it in
-  the same change.
+- `docs/overview.md` and `docs/spec/` are the contract. When a change alters
+  an invariant, a format or a protocol rule they state, update them in the
+  same change. A change of tuning or of how the code does something touches
+  no doc.
+- Name things as `GLOSSARY.md` does. Before a change that makes or reverses
+  a design decision, adds a term, or contradicts a record in
+  `docs/decisions/`, load the `design-docs` skill.
 
 ## Checking a change's tests
 

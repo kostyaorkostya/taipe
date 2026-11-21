@@ -1,0 +1,241 @@
+# Index
+
+What a topic's index holds and how it follows the topic's log: docs, the
+fold that makes them, the contract every parser keeps, and what stands in
+for an entry that is skipped. The contract is the traits `IndexRead`,
+`IndexWrite` and `Parser` in `crates/taipe-core/src/index/mod.rs` and
+`Indexer` in `crates/taipe-core/src/index/indexer.rs`; `MemoryIndex` is the
+reference implementation, and the suite in
+`crates/taipe-core/src/index/conformance.rs` holds it and the SQLite index
+(`crates/taipe-sqlite/src/index.rs`) to the same behaviour
+([ADR 0002](../decisions/0002-contracts-with-in-memory-references.md)).
+Parsers live in `crates/taipe-parsers`. How an index is stored is in
+[storage.md](storage.md), and how the indexer process is watched in
+[processes.md](processes.md).
+
+## Docs
+
+A doc is one part of a conversation, parsed from one entry. `Doc` in
+`crates/taipe-core/src/index/mod.rs` lists its fields; what they mean:
+
+- Its id is `(lsn, n)`: the `n`-th doc parsed from the entry at `lsn`,
+  from 0. Docs are ordered by id.
+- Its kind says which part of the conversation it is:
+
+  | Kind | What it is |
+  |---|---|
+  | `Prompt` | what reached the agent as the user's turn |
+  | `Response` | the agent's own prose |
+  | `ToolCall` | a tool invocation, with its name and input |
+  | `ToolOutput` | what the tool returned |
+  | `Thinking` | the agent's visible reasoning |
+  | `Other` | anything else, such as attachments and titles |
+
+  On the wire and in the query CLI a kind is spelled in snake case, such as
+  `tool_output`.
+- `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
+  the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Tool
+  names are not normalised across harnesses.
+- `call` names the invocation a `ToolCall` or `ToolOutput` belongs to. A
+  tool result names only its invocation, so applying a `ToolOutput` without
+  a tool takes the tool of the first stored `ToolCall` with the same
+  `call`. If none is stored yet, the tool stays unknown.
+- `session` is the session the doc belongs to. A subagent's docs carry its
+  parent's session, and name the subagent in `agent`.
+- `ts` is when the event happened, in Unix milliseconds, when the record
+  says.
+- `text` is what a search matches. It is not capped beyond the line
+  ceiling. `truncated` marks text from a stub, which lacks the middle of
+  its line.
+- A session, subagent, tool or call id longer than 128 bytes
+  (`MAX_ID_BYTES`) is cut at a character boundary, for every harness
+  alike, so that a hit stays small whatever a record claims.
+
+### Copies
+
+Resumed and forked sessions copy earlier records into a new file, and a
+rewritten file sends every line again as a new generation. Copies of a
+record are indexed once: the first doc with a given doc key and `n` is
+kept, and later ones are skipped. The doc key (`DocKey`) is
+
+- the harness's id for the record, when it has one;
+- for a record without one, its line within its stream: the stream and the
+  line's digest;
+- for a stub, whose id may be in the middle it lacks, the whole line's
+  digest, across the topic.
+
+### Docs do not change
+
+Docs are never changed after they are applied, and only a rewind removes
+any. The docs up to a position therefore stay the same while the index
+grows, which is what lets a cursor page consistently (see
+[search.md](search.md)).
+
+## The fold
+
+Indexing is a fold over the log
+([ADR 0007](../decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+The indexer reads the entries after the index's position, parses each with
+the parser for its harness, and applies a batch: the docs, and a checkpoint
+at every entry the batch covers, all at once. The last checkpoint becomes
+the position.
+
+- A parser sees one entry and nothing else. An index's state is therefore
+  a function of the log up to its position and the parsers' version, and
+  building it again from LSN 0 gives the same docs.
+- The index up to an LSN is the same however its entries were batched: a
+  parser sees one entry, and copies and tools resolve only against earlier
+  docs.
+- An entry whose harness has no parser yields no docs and still advances
+  the position.
+- The indexer relinks the topic chain over the entries it reads, from the
+  index's position. An entry that is not the next LSN, or whose topic chain
+  is not the link of the position's with its leaf, fails the step as
+  diverged and nothing is applied; the index only ever extends the topic
+  chain it covers. The construction of the topic chain is in
+  [log.md](log.md).
+- A checkpoint is recorded for every entry, with or without docs, so the
+  index knows the topic chain at every LSN up to its position. An entry
+  reference is checked against it
+  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
+
+### Header and recovery
+
+An index's header holds the seed of its topic's chain and the parsers'
+version (`VERSION` in `crates/taipe-parsers/src/lib.rs`). An index without
+a header has position LSN 0.
+
+The index is a database of its own, so a power loss can leave it ahead of
+the log. Before its first step on a topic, the indexer recovers the index
+against the log:
+
+1. A missing header, another seed (another topic's log) or another
+   parsers' version empties the index and starts it over at LSN 0 under the
+   log's header.
+2. If the log holds the index's position, with that topic chain at that
+   LSN, indexing resumes there.
+3. Otherwise the indexer binary-searches the checkpoints for the last one
+   the log agrees with and rewinds the index to it, dropping every
+   checkpoint and doc past it. Agreement at an LSN implies agreement at
+   every earlier one, so the search is sound. The rewind can land inside
+   what was one batch.
+
+A change to what any parser produces bumps the parsers' version, which
+rebuilds every index. Parsers never change the log, so an index can always
+be rebuilt from it.
+
+## Parsers
+
+A parser turns one entry of one harness into docs. Harnesses' formats are
+undocumented and change between releases, so a parser assumes as little as
+it can
+([ADR 0009](../decisions/0009-parsers-anchor-on-the-documented-api-format.md)):
+
+- It anchors on the documented API format inside each record, not on the
+  harness's own wrapper around it. From the wrapper it reads only the
+  record id, session, subagent and time, when present.
+- It yields one doc per content block. A known block's text is the strings
+  of the fields the API documents for it; fields a harness adds stay out.
+  Any other block's text is all its strings but its `type`. The kind comes
+  from the role and the block type alone.
+- A line that does not parse is indexed as one `Other` doc of its raw
+  text, and so is a stub, whose text is both its ends. A malformed record
+  cannot hide its content from search.
+- A record that parses but whose message or a block has an unexpected
+  shape keeps its id, session and time; the odd part becomes an `Other`
+  doc of its strings.
+- Every line yields at least one doc or is passed over by a rule the
+  parser names, such as a metadata record.
+
+Never indexed:
+
+- opaque data: thinking signatures, and the content of `image` and
+  `document` objects;
+- a field that repeats another in the harness's own shape, such as Claude
+  Code's `toolUseResult`;
+- a whole-record doc when the record carries a key from a short deny list
+  of personal and account fields (`DENIED` in
+  `crates/taipe-parsers/src/walk.rs`), since its text would repeat the
+  value;
+- write-once files.
+
+Personal data inside conversation text, such as an email address in a
+tool's output, is indexed as it is.
+
+### Untrusted input
+
+Transcripts carry text from web pages and tool output, and an agent that
+can write to its own transcript directory can plant whole records. A parser
+treats every line as hostile and makes no security decision: the worst a
+record can do is to be classified wrongly, or to crash or stall the
+indexer, which ends in a skip. Its limits:
+
+- JSON nests at most 128 deep, `serde_json`'s limit. Records deserialize
+  from the line's bytes into typed structs, never through
+  `serde_json::Value`, which does not keep the limit (serde-rs/serde issue
+  3023), without `unbounded_depth`, and without `preserve_order`, whose
+  maps hash keys.
+- The parser's own walk over nested values stops at depth 64 and keeps a
+  deeper value as one string of compact JSON.
+- A line yields at most 256 docs; the strings of the blocks past that join
+  the last doc.
+- NUL bytes are left out of a doc's text, and text is cut only at
+  character boundaries.
+- Duplicate keys and the other points where JSON parsers disagree make a
+  record unparseable here even if the agent read it, which only changes
+  its kind to `Other`.
+- A parser does not panic, index out of bounds or overflow.
+  `crates/taipe-parsers/src/lib.rs` denies the constructs that could, and
+  `fuzz/fuzz_targets/parse_claude_code.rs` feeds the parser arbitrary
+  bytes.
+
+### Claude Code
+
+The `claude-code` parser (`crates/taipe-parsers/src/claude_code.rs`, with
+its tests beside it) anchors on the `message` object of the Anthropic
+Messages API (https://platform.claude.com/docs/en/api/messages):
+
+| Role and block | Kind | Fields |
+|---|---|---|
+| user `text` | `Prompt` | text: `text` |
+| assistant `text` | `Response` | text: `text` |
+| `tool_use` | `ToolCall` | `tool`: `name`; `call`: its id; text: `name` and `input` |
+| `tool_result` | `ToolOutput` | `call`: `tool_use_id`; text: `content` |
+| `thinking` | `Thinking` | text: `thinking` |
+| `image`, `document`, `redacted_thinking` | none | no doc |
+| any other block | `Other` | text: all its strings but `type` |
+
+- Text that Claude Code itself puts into the user's turn, such as a
+  `<system-reminder>`, is a `Prompt` too.
+- From the wrapper it reads `uuid`, `sessionId`, `agentId` and
+  `timestamp`.
+- Of records without a `message`: `ai-title`, `summary` and `attachment`
+  are each one `Other` doc of the record's strings outside the wrapper
+  keys (`WRAPPER`), and `system` is one `Other` doc of its `content`. The
+  rest are metadata and yield no docs.
+
+What Claude Code writes, and where, is in
+[harnesses/claude-code.md](../harnesses/claude-code.md).
+
+## Skips
+
+An entry can crash the indexer, and the indexer would read the same entry
+again after every restart. The watchdog therefore tells the indexer which
+entries not to parse
+([ADR 0025](../decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
+The index's side of that contract:
+
+- The indexer beats the heartbeat it is given with an entry's LSN before
+  it parses the entry, and with no LSN once a batch's entries are parsed
+  and before it applies them. A failure while a batch is applied is then
+  no entry's. One indexer serves every topic and LSNs are per topic, so a
+  beat names the topic with the LSN.
+- In place of an entry in its skip set, the indexer applies one `Other`
+  doc, numbered 0 and keyed by the entry's line, whose text is `taipe
+  skipped this entry after it crashed the indexer`. The entry's checkpoint
+  is recorded as for any other.
+- The doc is stored with its batch, so a skip needs no state of its own
+  and outlives restarts of the indexer and of the starter.
+
+When the watchdog decides to skip an entry, and how the skip set reaches
+the indexer, is in [processes.md](processes.md).

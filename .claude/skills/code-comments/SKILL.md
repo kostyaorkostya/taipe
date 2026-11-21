@@ -52,7 +52,7 @@ stale. Never add comments describing the change itself ("now uses X",
   effects that aren't obvious from the signature. Don't restate parameter or
   return types the signature already shows.
 - **Use existing terminology; don't coin new terms.** Name things the way
-  the code, the protos, and `docs/design.md` already name them. Don't add
+  the code, the protos, and `GLOSSARY.md` already name them. Don't add
   synonyms for an existing concept (e.g. "message" vs "envelope" vs "packet"
   for the same thing), and don't invent a new term, abbreviation, or metaphor
   for a concept. If no term exists and one is needed, stop and ask the

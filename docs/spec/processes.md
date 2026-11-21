@@ -1,0 +1,324 @@
+# Processes
+
+The contract between the server's processes: which processes there are,
+what each holds, how they are started, how they talk, and what happens
+when one fails or the server stops. `crates/taipe-server` owns the starter
+and the assembly of each process, `crates/taipe-roles` what each process
+does, `crates/taipe-ipc` the channels, and `crates/taipe-sys` what a
+process inherits and gives up.
+
+How the operator configures and observes all this is in
+[operations.md](../operations.md). What each boundary defends is in
+[threat-model.md](../threat-model.md).
+
+## The process set
+
+The server is a starter and the processes it runs. A service, `ingest` or
+`query`, is a front, a worker and an ACL server.
+
+| Process | Holds | Talks to |
+|---|---|---|
+| starter | the cgroups, every channel, the heartbeat page | each process, over its control channel |
+| ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
+| ingest worker | the logs read-write, the control database read-only | the ingest front |
+| ingest ACL server | the control database, read-only | the ingest front |
+| query front | the query listener | query CLIs, the query worker, the query ACL server |
+| query worker | the logs and the indexes, read-only | the query front |
+| query ACL server | the control database, read-only | the query front |
+| admin server | the admin socket, the control database read-write | admin CLIs |
+| indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
+
+Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
+`query-front`, `query-worker`, `query-acl`, `indexer` and `admin` on the
+command line, in the `resources` section and in reports (`Process` in
+`crates/taipe-server/src/role.rs`).
+
+- The starter makes every listener and channel, runs each process and
+  restarts it when it exits. It parses its configuration and nothing a
+  peer sends, opens no database and accepts no connection.
+- A front speaks the wire protocol to clients and opens no database. A
+  worker holds the databases and is not reachable from the network
+  ([ADR 0023](../decisions/0023-front-worker-split.md)).
+- Each front has an ACL server of its own. The front asks it to look up a
+  client's static key during the handshake and to authorize every request
+  ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
+  The rules it applies are in [registry.md](registry.md) and
+  [wire.md](wire.md).
+- The admin server serves the admin socket and alone writes the control
+  database. It has no channel to any other process. Without an admin
+  socket, no admin server runs.
+- One indexer serves every topic. It has no network and no channel to any
+  process but its control channel.
+- The query worker has one or more lanes, each a thread with a channel, a
+  cancels table and readers of its own.
+
+## Trees
+
+The data directory holds three trees, `logs/`, `indexes/` and `control/`,
+and each tree has one writer. Every other access is read-only. No message
+passes between the writers: each reads the databases it depends on and
+brings what it owns in line
+([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+[storage.md](storage.md) states what a reader and a writer may assume of
+the files.
+
+| Process | `logs/` | `indexes/` | `control/` |
+|---|---|---|---|
+| ingest worker | read, write, create, truncate, remove | none | read |
+| indexer | read | read, write, create, truncate, remove | none |
+| query worker | read | read | none |
+| ACL servers | none | none | read |
+| admin server | none | none | read, write, create, truncate, remove |
+| fronts | none | none | none |
+
+- The starter makes the three trees before it starts any process.
+- A process opens a database either read-only or read-write, never both.
+- The process that writes a tree checkpoints its databases.
+- The ingest worker makes the logs follow the registry: it creates a log
+  only for a topic the registry lists, whatever a front asks, and removes
+  one only for a deleted topic
+  ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)). The
+  indexer makes the indexes follow the logs. The order of a deletion is in
+  [storage.md](storage.md).
+
+## Starting a process
+
+The starter is `taipe-server run --config <file>`. It is single-threaded
+and runs each process as `/proc/self/exe process <name>`, so every process
+of a run is the starter's own build, with a fresh address space
+([ADR 0026](../decisions/0026-starter-reexecs-itself-with-named-descriptors.md)).
+
+- The starter checks the whole configuration before it starts any process:
+  a setting a process would refuse stops the server at once.
+- It hands each process the configuration file's text in a sealed memfd.
+  Every process reads it whole and takes its part, so a restarted process
+  runs the configuration the server started with.
+- It starts one process at a time and passes it exactly that process's
+  descriptors, by name, in `TAIPE_FDS` (such as
+  `listener:5,worker:6,control:7`). A process adopts each descriptor by
+  name, checks its type and marks it close-on-exec, before it opens any
+  descriptor of its own (`crates/taipe-sys/src/inherit.rs`).
+- A process holds only the descriptors named for it. No process but the
+  starter creates a process or a socket.
+- A process joins its cgroup before it runs the binary, so everything it
+  charges from exec on is its own
+  ([ADR 0027](../decisions/0027-delegated-cgroup-and-the-kill-order.md)).
+- A process asks to be signalled when its parent dies and checks that its
+  parent is the starter, so a dead starter takes its processes down.
+- The starter draws a build id at random for each run and hands it to
+  every process. Every channel hello carries it.
+- The starter reads the server's key. It hands the fronts the open file,
+  so no front reaches the key's path, and the admin server the public key
+  only, so the admin server never holds the private key.
+- Every process has a control channel to the starter. It carries the start
+  signal and the request to stop, one byte each
+  (`crates/taipe-server/src/control.rs`).
+
+A process starts in this order: it adopts its descriptors, reads its
+configuration, sets up its reporting, narrows itself, and then waits for
+its start signal. It reads nothing from a peer before it has narrowed
+itself.
+
+## Narrowing
+
+Each process narrows itself with Landlock and seccomp
+([ADR 0024](../decisions/0024-every-process-narrows-itself.md);
+`crates/taipe-sys/src/sandbox.rs`, and `Process::sandbox` in
+`crates/taipe-server/src/role.rs` for what each process keeps).
+
+- Neither Landlock nor seccomp covers threads that already run, so a
+  process narrows itself while it has one thread, and refuses to start
+  otherwise.
+- Landlock grants each process the trees in the table above and nothing
+  else of the file system, plus the journal's socket to a process that
+  reports there. Rules attach to the trees, so they cover topics created
+  later. A front is granted no path.
+- Rights the running kernel lacks go unenforced and do not fail the start.
+  A process reports `sandboxed` with how fully the kernel enforces its
+  Landlock ruleset.
+- The seccomp filter allows what every process needs (memory, threads,
+  signals, clocks, and reading and writing what it holds) and, by process:
+  opening and changing files for the workers, the ACL servers, the indexer
+  and the admin server; accepting connections for the fronts and the admin
+  server; waiting on many descriptors for the fronts.
+- A system call outside the filter kills the process. The starter reports
+  the kill.
+- `clone` is allowed only to make a thread, and no process makes a socket:
+  the starter hands each process its listeners and channels, and the
+  journal's socket is made before the filter.
+- A filter cannot see the operations an io_uring ring carries, so
+  `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
+  poll driver.
+
+## Channels
+
+A channel is a `SOCK_STREAM` socketpair the starter made. Its messages are
+Rust enums encoded with postcard, each length-prefixed. Protobuf is only
+for clients. `crates/taipe-ipc` implements every channel; the protocols'
+message types are in `crates/taipe-roles`.
+
+- Each end of a channel first sends a channel hello: its build id and the
+  name of the protocol it speaks. A mismatch fails the channel. Every
+  process runs from one build, so messages between processes follow no
+  evolution rules, and descriptors handed to the wrong process, or to a
+  process of another run, fail on the first exchange.
+- Every channel but a control channel has one shape. One end, the client,
+  sends requests, each with an id. The other, the server, answers them one
+  at a time in the order they arrive. Every request gets exactly one
+  response, so responses are in the order of their requests and carry no
+  tag: each is decoded as the response its request's method names.
+- A client queues a request when it is called, not when its answer is
+  awaited, so calls reach the server in the order they were made.
+- A call may carry a deadline, an absolute time in nanoseconds of
+  `CLOCK_MONOTONIC`, so that it counts the time the request waits unread.
+  The processes of one server share that clock: the starter puts none of
+  them in a time namespace of its own. The client fails a call with
+  `Unanswered(Expired)` once its deadline passes. The server answers a
+  request whose deadline had passed when it was read with the same,
+  without running it.
+- A handler can ask whether its request should stop. Whatever it answers
+  once it should is replaced with `Unanswered`, so no method needs an
+  error of its own for it.
+- A call that is submitted, not merely made, resolves only with the
+  server's answer, however late, and can be cancelled without being
+  dropped. A scheduler of the server's time uses this to know when the
+  server let go of a call.
+- A client closes a channel by hanging up. Later calls fail, what was sent
+  is still answered, and the client then shuts its writing half, which the
+  server reads as the end. Deadlines bound that drain.
+
+### Cancels table
+
+A channel may have a cancels table: memory in a memfd that both ends map,
+in which the client marks calls the server should stop
+(`crates/taipe-ipc/src/stop.rs`).
+
+- A request marked when it is read is answered `Unanswered(Cancelled)`
+  without running. One marked while it runs is told to stop.
+- Cancels are best-effort: a cancel can be lost when many later calls are
+  cancelled while it is still in flight. The deadline is the bound.
+- A table belongs to one channel. A channel made again after a restart
+  gets a new table with its new socketpair, since call ids start again
+  from zero.
+- The starter seals the memfd against shrinking and growing before it
+  hands it out, and a process checks the seals and the size before it maps
+  the table.
+- The server end reads a slot only as an id to compare, so the client end
+  can do no more through the table than cancel its own calls.
+
+### Message types
+
+postcard decodes without a depth limit, and trusts the length of a
+sequence whose elements take no bytes. So the types of messages between
+processes are never recursive and never hold a sequence of zero-sized
+values. Workers and ACL servers decode what a front sends, and a front is
+the process an attacker reaches first.
+
+## What a front keeps toward its worker
+
+A worker answers the requests of one channel one at a time, in the order
+they arrive, for every topic. It trusts the identity and topic its front
+attaches to each request.
+
+The ingest front:
+
+- asks its ACL server about each request and passes a request to the
+  worker only once that answer is in;
+- passes each stream's requests in the order it read them, so a
+  collector's pipelined appends reach the log in the order sent. Out of
+  order, every append after the first misplaced one would end in
+  `Conflict` and a resynchronisation ([log.md](log.md));
+- sets no deadline on an append and sends no cancels
+  ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md));
+- shares the worker between topics, within a topic between identities, and
+  within an identity between streams, by the bytes each request is
+  charged. A live line goes ahead of a backfill queued before it;
+- decides when a topic's log trains a dictionary, so the worker trains
+  only when asked, one topic at a time ([log.md](log.md)).
+
+The query front:
+
+- shares the worker's time between topics, and within a topic between
+  identities;
+- keeps one call in flight on each lane's channel, so that it, not the
+  worker's queue, decides what runs next;
+- gives every request a deadline, counted from when it read the request,
+  so the wait for a turn counts;
+- never preempts a call: it stays on its lane until the worker answers,
+  even past its deadline;
+- cancels, through the cancels table, the running call of a client that
+  went away.
+
+When a worker exits, its requests in flight fail and its front restarts
+with it. Collectors and query CLIs reconnect, and a collector resends.
+
+## The watchdog
+
+The starter watches the indexer through a heartbeat
+([ADR 0025](../decisions/0025-parser-crashes-are-handled-by-the-watchdog.md);
+`Watchdog` in `crates/taipe-roles/src/indexer.rs`,
+`crates/taipe-server/src/watchdog.rs`). The indexer's side of the contract
+as a fold is in [index.md](index.md).
+
+- The heartbeat is a page of atomic slots in a memfd the starter made,
+  sealed against resizing and handed to the indexer. The starter keeps the
+  page, so it outlives the indexer. It holds a count of beats, the entry
+  being parsed if any, and the entries to skip.
+- The indexer beats with the topic and LSN of an entry before it parses
+  it. It beats with none once a batch's entries are parsed and before it
+  applies them, before it recovers a topic's index, and while it waits for
+  the logs to grow. It never knows who listens.
+- An indexer has failed when it exits abnormally or when its count of
+  beats stops moving for longer than a timeout. The starter kills one that
+  stopped beating. The timeout is `starter.parse_timeout` after a beat
+  that named an entry and `starter.heartbeat_timeout` after one that named
+  none.
+- If the last beat named an entry, the failure is that entry's. Otherwise
+  the starter only restarts the indexer.
+- An entry that fails twice in a row is skipped: the starter restarts the
+  indexer with the entry's topic and LSN among the entries to skip, which
+  the indexer reads once as it starts. In that entry's place the indexer
+  applies one `Other` doc saying the entry was skipped after it crashed
+  the indexer. The doc is stored with its batch, so the skip needs no
+  state of its own. A starter that dies before the batch is applied costs
+  one more failure to find the entry again.
+- Every process aborts on a panic. A parser's panic, a stack overflow and
+  an out-of-memory kill are all the indexer's exit, and the watchdog is
+  the one path that handles them.
+
+## Restarts
+
+- A process that exits is restarted, after a backoff, together with its
+  group: every process holding the other end of one of its channels, which
+  needs a fresh socketpair. A front, its worker and its ACL server are a
+  group. The admin server and the indexer are each alone.
+- The starter kills the rest of a failed group and restarts it once all of
+  it is down.
+- No group's restart causes another's.
+
+## Stopping
+
+- A stop signal acts on the starter alone: the processes keep SIGTERM and
+  SIGINT blocked.
+- The starter tells the fronts and the admin server to stop. A front stops
+  accepting, ends its connections as [wire.md](wire.md) states, and then
+  closes its channels. The workers and the ACL servers end as their fronts
+  close the channels. The starter tells the indexer to stop once every
+  other process is down.
+- A stopping front drops the connections still open after its drain
+  timeout, so it ends on its own.
+- The starter kills what remains a margin past the fronts' drain timeout,
+  and at once on a second stop signal.
+
+## Reports
+
+Every process reports through `tracing`, to the journal or to standard
+error ([operations.md](../operations.md)).
+
+- A report carries topics, LSNs, heads, paths and error text. It never
+  carries an entry's text or a query's terms: session logs hold secrets
+  that redaction may have missed.
+- A storage failure while answering a request is reported as an error as
+  well as answered to the client. A refusal a client caused, such as an
+  unknown topic or a conflict, is reported at debug level, so a peer
+  cannot flood the reports.

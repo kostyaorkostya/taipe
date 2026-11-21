@@ -1,0 +1,48 @@
+# Protobuf over Noise, without gRPC or HTTP
+
+Requests and responses are length-delimited protobuf messages sent
+straight over the Noise connection, with a small RPC layer of ids and
+ordered responses. There is no gRPC or HTTP layer. The protocol is written
+sans-IO, as a stack of state machines that never touch sockets, clocks or
+threads, so it is tested byte for byte and fuzzed without a network, and
+the query CLI, with blocking I/O on one thread, drives the same state
+machines as the fronts on compio.
+
+[spec/wire.md](../spec/wire.md) states the layers and their limits; the
+`.proto` files under `proto/taipe/` state the messages.
+
+## Considered options
+
+- gRPC or HTTP. Not used. The transport they would have to run over is
+  decided in
+  [ADR 0017](0017-noise-ik-with-pinned-keys-and-a-silent-server.md) and
+  [ADR 0020](0020-unobservable-wire.md).
+- An announced limit on a message's size. The limit is a constant of the
+  protocol's major version instead, since it bounds what a decoder buffers
+  before it knows what a message is. Lines longer than a message travel in
+  pieces.
+- Relying on the transport to signal the end. Noise has no close signal,
+  so every connection ends with an explicit end message.
+- Noise on the admin socket. It carries the same messages and RPC layer
+  without it; see [ADR 0022](0022-admin-is-a-unix-socket.md).
+- protoc. Code is generated with prost and protox, which do not need it.
+
+## Invariants
+
+- No protocol code touches a socket, a clock or a thread: bytes and the
+  current time go in; bytes to send, decoded messages and the next
+  deadline come out.
+- A connection that stops without its end message is truncated.
+- Every request carries an id that its response repeats, and responses
+  come in the order of their requests.
+- Compatibility follows protobuf's evolution rules, checked with
+  `buf lint` and `buf breaking`. That holds for the wire only: the
+  server's processes speak another encoding among themselves
+  ([ADR 0023](0023-front-worker-split.md)).
+
+## References
+
+- Noise Protocol Framework, revision 34, §3 and §13:
+  https://noiseprotocol.org/noise.html
+- compio-quic, `src/connection.rs`: compio driving the sans-IO
+  quinn-proto state machine in the same way.

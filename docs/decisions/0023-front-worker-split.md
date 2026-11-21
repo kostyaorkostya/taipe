@@ -1,0 +1,64 @@
+# Front/worker split
+
+Each service, ingest and query, is split in two processes: a front that
+speaks the wire protocol and opens no database, and a worker that holds
+the databases. The process reachable from the network then holds no
+database, and the one holding the databases is not reachable from the
+network.
+
+[spec/processes.md](../spec/processes.md) states what each process holds
+and [the threat model](../threat-model.md) what each boundary defends.
+
+## What a compromised front can do
+
+A front is the process an attacker reaches first. It terminates Noise, so
+a worker trusts the identity and topic a front attaches to each request: a
+compromised front can act as any identity of its listener, and so on any
+topic. It cannot reach the database files, the host's network beyond its
+listener, or the other service's worker.
+
+A front's ACL server is the next process an attacker reaches. It only
+reads the control database, so a compromised one can answer its front
+wrongly but cannot add an identity or set a capability, nor answer the
+other front. Only the admin server, behind the admin socket, can.
+
+## Considered options
+
+- A front per topic. It is what keeping topics apart from a compromised
+  front would take, and it is not done.
+- Protobuf between the server's processes. Protobuf is only for the
+  outside world: the processes exchange Rust enums encoded with postcard.
+  Every process of a run is one build
+  ([ADR 0026](0026-starter-reexecs-itself-with-named-descriptors.md)), so
+  these messages follow no evolution rules. Each channel opens with a
+  channel hello naming the build id and the protocol, and a mismatch is a
+  hard error.
+- `SOCK_SEQPACKET` channels. A record could not exceed the socket's send
+  buffer, and a line can, so channels are `SOCK_STREAM` with a length
+  prefix.
+
+## Consequences
+
+- The split does not keep topics apart from a compromised front.
+- A process cannot be upgraded apart from the others.
+- A front, its worker and its ACL server restart together, since each
+  channel needs both its ends made anew.
+
+## Invariants
+
+- The process reachable from the network opens no database.
+- Workers and ACL servers decode what a front sends, so the internal
+  decoders are fuzzed as the wire's are.
+- postcard decodes without a depth limit and trusts the length of a
+  sequence whose elements take no bytes. A type sent between processes is
+  therefore never recursive and never holds a sequence of zero-sized
+  values: nesting from a compromised front would overflow a worker's
+  stack, and a huge length would keep it decoding nothing.
+- A cancels table gives a front no more than cancelling its own calls.
+  The worker reads a slot only as an id to compare, and checks the
+  table's seals and size before it maps it.
+- Descriptors handed to the wrong process fail on the first exchange.
+
+## References
+
+- postcard: https://docs.rs/postcard

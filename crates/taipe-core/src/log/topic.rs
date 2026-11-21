@@ -90,7 +90,7 @@ mod tests {
     use crate::log::IdentityId;
 
     // Computed independently with Python's `blake3` package from the encoding
-    // in docs/design.md, not with this code.
+    // in docs/spec/log.md, not with this code.
     const STUB_LEAF: &str = "e04ba73291b478c4ee5dd5d7fe96f68be254c2fa456b7a9e919d82b20ca3fb80";
     const NEXT_LEAF: &str = "2949b9ae90d26690ecaf8fc84548a0073ded6625e4bb53098fe87b400d4ea07c";
     const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";

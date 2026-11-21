@@ -270,11 +270,13 @@ message Failure {
     // The request breaks a rule that `detail` states, such as a cap, an
     // unknown enum value, or terms all too short to search for.
     REASON_INVALID = 4;
-    // The topic is not indexed yet.
+    // The topic is not indexed yet. Also answers a search of a topic nothing
+    // was written to.
     REASON_NOT_INDEXED = 5;
     // The log or index no longer holds what the cursor or entry reference
     // saw, after a rollback or a rebuild, or the log changed while the
-    // server read it.
+    // server read it. Also answers a cursor from a search of another order,
+    // and an entry reference into a topic nothing was written to.
     REASON_STALE = 6;
     // The request ran and did not finish within its budget; a narrower
     // search may.

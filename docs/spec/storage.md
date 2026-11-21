@@ -1,0 +1,194 @@
+# Storage
+
+How the server's data lies on disk and what every process that opens it
+must keep to. The tables and columns are the schemas in
+`crates/taipe-sqlite/src/schema.rs` (log), `index.rs` (index) and
+`registry.rs` (control database); this file states only what a schema
+cannot. The paths are in `crates/taipe-sqlite/src/layout.rs`. The stores
+pass the conformance suites of the contracts they implement
+([log.md](log.md), [index.md](index.md), [search.md](search.md),
+[registry.md](registry.md)).
+
+Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
+
+## Layout
+
+Everything is SQLite, under one data directory:
+
+```text
+control/registry/control.db      the control database
+logs/<topic id in hex>/log.db    one log per topic
+indexes/<topic id in hex>/index.db   one index per topic
+```
+
+- Each topic has a log database and an index database of its own, and
+  the control database is the only one shared
+  ([ADR 0008](../decisions/0008-a-database-pair-per-topic.md)). No query
+  can reach another topic's data, and a topic is backed up, exported or
+  deleted on its own.
+- A log and its index are separate files, so that indexing never holds
+  the log's writer lock
+  ([ADR 0007](../decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+- Topics and identities share the control database, because a change to
+  both must be one transaction
+  ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
+- A directory whose name starts with `.` is a staging directory (see
+  Creating and removing). Every listing of a tree skips it.
+- Each kind of database carries an `application_id` and a `user_version`.
+  A file with another kind's id, or another version, is refused, so a log
+  is never opened as an index.
+
+## One writer per tree
+
+`logs/`, `indexes/` and `control/` are separate trees so that each has
+exactly one writing process
+([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)):
+
+| Tree | Writer | Readers |
+|---|---|---|
+| `logs/` | ingest worker | indexer, query worker |
+| `indexes/` | indexer | query worker |
+| `control/` | admin server | ACL servers, ingest worker |
+
+- Every other access is read-only. A reader needs no write access to the
+  directory a database lives in.
+- The writers send each other no messages. Each polls the databases it
+  depends on and brings what it owns in line. A late poll costs latency,
+  never correctness.
+- The processes share a database through SQLite's WAL and its `-shm`
+  file, which needs one host and a local filesystem.
+- A reader opens a database read-only and maps its `-shm` read-only
+  (`readonly_shm`). It cannot create `-wal` or `-shm`, so every
+  read-write connection keeps them when it closes
+  (`SQLITE_FCNTL_PERSIST_WAL`). Without them a reader fails.
+- A reader with a read-only `-shm` can fail with
+  `SQLITE_READONLY_RECOVERY` when it meets the writer updating the WAL
+  index's header (`walIndexReadHdr` in SQLite's `wal.c`). Reading again
+  succeeds, so readers retry it, a bounded number of times: a WAL that a
+  crashed writer left for recovery keeps failing until a writer opens it.
+- A process opens a given database either read-only or read-write, never
+  both. SQLite keeps one `-shm` mapping per database file in a process,
+  made by the first connection to open it, so a reader beside a writer
+  would read through the writer's mapping, and a writer beside a reader
+  could not write.
+
+## Durability
+
+- Log and index databases use WAL with `synchronous=NORMAL`. A power
+  loss or kernel crash can roll back the newest commits but cannot
+  corrupt the database. A crash of a server process alone loses nothing.
+- Nothing outside a log may therefore take an LSN as permanent: the
+  heads roll back with the entries, so the collector sends them again,
+  and every reference held outside the log is checked against the topic
+  chain
+  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md),
+  [log.md](log.md)).
+- The control database alone uses `synchronous=FULL`: an issued
+  credential must not outlive the identity it was printed for.
+- Steady readers can keep a WAL from being checkpointed, so the server
+  watches each WAL's size and truncates it past a limit.
+
+## Creating and removing a database
+
+- A database is made in a staging directory beside its own, in WAL mode
+  with its `-wal` and `-shm`, and the directory is then renamed into
+  place. A reader never finds a database half made or without its WAL
+  files.
+- Before the rename the new database is checkpointed, so its tables are
+  in its main file and synced there, and not only in a WAL that
+  `synchronous=NORMAL` does not sync. The staging directory is synced
+  before the rename and its parent after, since a file's own sync does
+  not make its name durable (fsync(2)).
+- The control database sits one level down, in `control/registry/`, so
+  that its staging directory is inside the tree its writer may change.
+- A database is removed the other way round: its directory is renamed to
+  the staging name and then emptied, so a removal cut short leaves
+  nothing that passes for the database. A removal needs no sync, since
+  one that a power loss undoes is done again.
+- A process that holds a database whose file is gone closes it, so the
+  removed files' space is freed without a restart.
+
+## Log database
+
+- A log is created once, holding the id its topic was given, and only
+  opened afterwards. A log that holds another topic's id is refused.
+- The ingest worker creates a log only for a topic the registry holds
+  and has not marked deleted, and removes one only for a topic marked
+  deleted ([registry.md](registry.md)).
+- The writer assigns each LSN itself, one past the last, and reads the
+  last topic chain inside the append's transaction. It caches neither,
+  so a rolled-back append leaves nothing ahead of the database.
+- A head and the entries it covers commit in one transaction.
+- A stub's kept prefix and suffix are stored as one compressed value,
+  with the suffix's length beside it (`suffix_len`).
+- A redacted entry stores the length of what was kept (`redacted_len`).
+  That length, and not the line's, bounds decompression, since a
+  placeholder can be longer than the secret it replaces.
+- A dictionary is checked against its stored digest whenever it is
+  loaded, because entries decoded with a damaged dictionary would come
+  out wrong instead of failing. Reads that need a damaged dictionary
+  fail, and the writer refuses to open a log whose newest dictionary is
+  damaged.
+- The log's tables have no `ON DELETE CASCADE`. Nothing deletes archived
+  entries as a side effect of deleting another row.
+
+## Control database
+
+- The control database keeps a row for every topic and identity the
+  registry ever held. Deleting a topic or revoking an identity marks its
+  row ([registry.md](registry.md)).
+- A change and its audit record commit in one transaction.
+- The writer and every reader check before each use that the file at the
+  control database's path is still the one they opened, by device and
+  inode, and open the new one if not. A control database restored from a
+  backup while the server runs is read and written at once.
+- A reader tells a change by `PRAGMA data_version`. A control database
+  that does not exist reads as an empty registry.
+
+## Index database
+
+- An index can be dropped and rebuilt from its log at any time. Its
+  header holds the topic's seed and the parsers' version; a difference in
+  either empties it ([index.md](index.md)).
+- It keeps one checkpoint per entry applied.
+- A doc is unique by `(key_kind, key, n)`, which is what deduplicates
+  copies: the first doc with a given doc key wins.
+- Docs are applied in `DocId` order and only the newest are ever removed,
+  so a doc's rowid grows with its `DocId`. `Relevance` relies on this to
+  read candidates newest first without sorting them.
+- The full-text table is updated in the same transaction as the docs
+  rows it covers, by the one code path that writes them. It is
+  contentless, so FTS5's `integrity-check` checks only its own structure;
+  tests compare it with the docs directly.
+- The full-text table only proposes candidates, and a term never reaches
+  it as query syntax ([search.md](search.md),
+  [ADR 0010](../decisions/0010-search-is-substring-match-the-index-only-proposes.md)).
+- The query CLI's own results are not indexed, nor is what the parsers
+  exclude ([index.md](index.md)).
+
+## Scrub
+
+A scrub checks a log's stored bytes against its digests and chains. It
+catches disk corruption and faults in compression; SQLite checksums pages
+only with its optional checksum VFS. It reports every problem and does
+not stop at the first:
+
+- each dictionary against its digest, a bad one reported once and not as
+  every entry it fails to decode;
+- each entry's decoded bytes against its stored digest and, for a line
+  kept whole and unredacted, against its digest;
+- each generation's generation chain, relinked, against its head;
+- the topic chain, relinked in LSN order, with every point where the
+  stored value disagrees;
+- gaps in the LSNs.
+
+It reads one generation per read transaction, so it sees a consistent
+head and entries without holding a snapshot long enough to stall
+checkpoints.
+
+## References
+
+- SQLite `PRAGMA synchronous`:
+  https://sqlite.org/pragma.html#pragma_synchronous
+- SQLite checksum VFS: https://sqlite.org/cksumvfs.html
+- SQLite FTS5: https://sqlite.org/fts5.html
