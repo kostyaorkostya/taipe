@@ -178,7 +178,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     signal(worker, Signal::KILL);
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "ingest");
-    server.reported("spawned", 11);
+    server.reported("spawned", 12);
     assert_ne!(server.pid_of("ingest-worker"), worker);
 
     let mut collector = Collector::connect(&server).await;
@@ -196,7 +196,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
         .filter(|line| line["fields"]["message"] == "exited")
         .map(|line| line["fields"]["role"].as_str().unwrap())
         .collect();
-    assert_eq!(exits.len(), 8, "{exits:?}");
+    assert_eq!(exits.len(), 9, "{exits:?}");
     assert_eq!(exits.last(), Some(&"indexer"));
     let refused: Vec<&serde_json::Value> = lines
         .iter()
@@ -339,7 +339,7 @@ fn a_group_restarting_ends_its_faults_before_its_processes_start_again() {
 
     signal(server.pid_of("ingest-front"), Signal::KILL);
     server.reported("ending a fault", 1);
-    server.reported("spawned", 11);
+    server.reported("spawned", 12);
     let restarted = server.pid_of("ingest-worker");
     assert_ne!(restarted, worker);
     assert_ne!(state(restarted), 'T');
@@ -423,6 +423,67 @@ fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
     let starter = i32::try_from(server.starter.id()).unwrap();
     signal(starter, Signal::TERM);
     assert!(server.wait().success());
+}
+
+#[compio::test]
+async fn the_verifier_checks_what_the_indexer_indexed_and_finds_nothing() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "[verifier]\nevery = \"100ms\"\n");
+    let mut collector = Collector::connect(&server).await;
+    let line = "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n";
+    collector.append(log::Head::empty(0), line).await;
+    collector.finish().await;
+
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let verified: Vec<serde_json::Value> = server
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line["fields"]["message"] == "verified the index")
+            .cloned()
+            .collect();
+        if let Some(last) = verified.iter().find(|line| line["fields"]["upto"] == 1) {
+            assert_eq!(last["fields"]["findings"], 0, "{last}");
+            assert_eq!(last["role"], "verifier");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{verified:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let lines = Arc::clone(&server.lines);
+    let errors: Vec<serde_json::Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line["role"] == "verifier" && line["level"] == "ERROR")
+        .cloned()
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
+#[test]
+fn a_server_told_not_to_verify_runs_no_verifier() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "[verifier]\nenabled = false\n");
+    server.reported("spawned", 8);
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    let verifier =
+        lines.lock().unwrap().iter().any(|line| {
+            line["fields"]["message"] == "spawned" && line["fields"]["role"] == "verifier"
+        });
+    assert!(!verifier);
 }
 
 #[compio::test]
@@ -523,7 +584,7 @@ fn each_process_holds_only_what_it_was_handed() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
-    server.reported("spawned", 7);
+    server.reported("spawned", 9);
     let key = dir.path().join("server.key").display().to_string();
     let ingest = listener_inode(server.address("ingest"));
     let query = listener_inode(server.address("query"));
@@ -536,6 +597,7 @@ fn each_process_holds_only_what_it_was_handed() {
         "query-acl",
         "query-front",
         "indexer",
+        "verifier",
         "admin",
     ] {
         let pid = server.pid_of(role);
@@ -565,7 +627,7 @@ fn every_process_narrows_itself_before_it_runs() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
-    let sandboxed = server.reported("sandboxed", 8);
+    let sandboxed = server.reported("sandboxed", 9);
     let landlock = std::fs::read_to_string("/sys/kernel/security/lsm")
         .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"));
     for line in &sandboxed {
@@ -580,6 +642,7 @@ fn every_process_narrows_itself_before_it_runs() {
         "query-acl",
         "query-front",
         "indexer",
+        "verifier",
         "admin",
     ] {
         assert!(sandboxed.iter().any(|line| line["role"] == role), "{role}");
@@ -605,7 +668,7 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     assert!(frozen.elapsed() >= Duration::from_millis(900));
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "indexer");
-    server.reported("spawned", 9);
+    server.reported("spawned", 10);
     assert_ne!(server.pid_of("indexer"), indexer);
     thread::sleep(Duration::from_millis(1500));
     let kills = server.reported("the indexer stopped beating, killing it", 1);

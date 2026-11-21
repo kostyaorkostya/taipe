@@ -67,8 +67,9 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - A front: parses what a client sends and opens no database. Its worker
   trusts the identity and topic it attaches.
 - An ACL server: reads the control database and nothing else.
-- A worker and the indexer: hold databases and are not reachable from the
-  network. The indexer parses hostile input.
+- A worker, the indexer and the verifier: hold databases and are not
+  reachable from the network. The indexer and the verifier parse hostile
+  input.
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
 - Content: session logs hold untrusted text, so every hit says what
@@ -192,10 +193,11 @@ Processes and storage:
   refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
-- A front restarts with its worker and ACL server; the admin server and
-  the indexer restart alone. Clients reconnect
+- A front restarts with its worker and ACL server; the admin server, the
+  indexer and the verifier restart alone. Clients reconnect
   ([spec/processes.md](spec/processes.md)).
-- Under memory pressure the indexer goes first and the ingest worker last
+- Under memory pressure the verifier goes first, then the indexer, and the
+  ingest worker last
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that

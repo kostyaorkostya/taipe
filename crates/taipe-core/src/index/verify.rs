@@ -3,7 +3,34 @@
 
 use super::watch::skipped;
 use super::{Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers};
-use crate::log::{LogRead, Lsn, ReadLimit, StorageError};
+use crate::log::{LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
+
+/// A log as the verifier reads it: entries, and a scrub of the whole.
+pub trait ScrubbedLog: LogRead + Scrub {}
+
+impl<T: LogRead + Scrub + ?Sized> ScrubbedLog for T {}
+
+/// Every topic's log and index, as the verifier reaches them, read only.
+pub trait Verifiable {
+    /// Returns every topic that has a log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the topics cannot be listed.
+    fn topics(&mut self) -> Result<Vec<TopicId>, StorageError>;
+
+    /// Returns the log of `topic` and its index, or `None` while either is
+    /// missing or the index has no header yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the log or the index exists but cannot
+    /// be opened, or the index belongs to another topic.
+    fn open(
+        &mut self,
+        topic: TopicId,
+    ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError>;
+}
 
 /// Where an index disagrees with what its log and its parsers give.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,13 +215,11 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::index::conformance::{Words, apply, doc};
-    use std::cell::Cell;
+    use crate::index::conformance::{FlakyIndex, Words, apply, doc};
     use std::ops::Range;
 
     use crate::index::{
-        Batch, DocKey, Header, IndexWrite, Indexer, KeyRef, MemoryIndex, Recovery, Skips, Step,
-        Watch,
+        Batch, DocKey, Header, IndexWrite, Indexer, MemoryIndex, Recovery, Skips, Step, Watch,
     };
     use crate::log::conformance::{push, stream};
     use crate::log::{Digest, Entry, EntryMeta, Harness, MemoryLog, StreamId, TopicId};
@@ -421,75 +446,6 @@ mod tests {
         );
     }
 
-    /// An index that fails its `fail`th read, and whose scan finds nothing
-    /// when it `hides`.
-    struct Flaky<'a> {
-        index: &'a MemoryIndex,
-        calls: Cell<usize>,
-        fail: usize,
-        hides: bool,
-    }
-
-    impl<'a> Flaky<'a> {
-        fn new(index: &'a MemoryIndex, fail: usize, hides: bool) -> Self {
-            Self {
-                index,
-                calls: Cell::new(0),
-                fail,
-                hides,
-            }
-        }
-
-        fn call(&self) -> Result<(), StorageError> {
-            let call = self.calls.get();
-            self.calls.set(call + 1);
-            if call == self.fail {
-                return Err(StorageError::new("flaky"));
-            }
-            Ok(())
-        }
-    }
-
-    impl IndexRead for Flaky<'_> {
-        fn header(&self) -> Result<Option<Header>, StorageError> {
-            self.call()?;
-            self.index.header()
-        }
-
-        fn position(&self) -> Result<Checkpoint, StorageError> {
-            self.call()?;
-            self.index.position()
-        }
-
-        fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
-            self.call()?;
-            self.index.checkpoint_at_or_before(lsn)
-        }
-
-        fn scan(
-            &self,
-            after: Option<DocId>,
-            upto: Lsn,
-            limit: usize,
-        ) -> Result<Vec<Doc>, StorageError> {
-            self.call()?;
-            if self.hides {
-                return Ok(Vec::new());
-            }
-            self.index.scan(after, upto, limit)
-        }
-
-        fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
-            self.call()?;
-            self.index.copy_of(key, n)
-        }
-
-        fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
-            self.call()?;
-            self.index.first_call(call)
-        }
-    }
-
     struct FailingLog;
 
     impl LogRead for FailingLog {
@@ -523,7 +479,13 @@ mod tests {
         );
         let mut fail = 0;
         loop {
-            match verifier.check(&log, &Flaky::new(&index, fail, false), Lsn(0), Lsn(6), &()) {
+            match verifier.check(
+                &log,
+                &FlakyIndex::new(&index, fail, false),
+                Lsn(0),
+                Lsn(6),
+                &(),
+            ) {
                 Err(_) => fail += 1,
                 Ok(checked) => {
                     assert_eq!(checked, Checked::at(Lsn(6)));
@@ -538,7 +500,7 @@ mod tests {
     fn a_doc_the_copy_lookup_finds_and_the_scan_does_not_is_missing() {
         let log = log_of(&["k1 other - - one"]);
         let index = built(&log, &Skips::NONE);
-        let hiding = Flaky::new(&index, usize::MAX, true);
+        let hiding = FlakyIndex::new(&index, usize::MAX, true);
         assert_eq!(
             verify(&log, &hiding, 10).findings,
             [Finding::Missing(id(1, 0))]

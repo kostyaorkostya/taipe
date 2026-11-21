@@ -193,6 +193,19 @@ impl Child {
                 })?;
                 Ok(())
             }
+            Process::Verifier => {
+                let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
+                let crashed = page.parsing();
+                page.clear();
+                let stopped = self.watch_stop(|| {})?;
+                crate::verifier(
+                    &self.config.into_verifier(),
+                    &Watched::new(page),
+                    crashed,
+                    &|| stopped.load(Ordering::Relaxed),
+                );
+                Ok(())
+            }
             Process::IngestFront | Process::QueryFront => self.run_front(),
             Process::Admin => {
                 let listener = self.fds.take_unix_listener(fds::LISTENER)?;

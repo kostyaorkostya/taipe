@@ -40,7 +40,7 @@ use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
-use crate::watchdog::Supervisor;
+use crate::watchdog::{Page, Supervisor};
 use crate::{ConfigError, Process, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
@@ -151,6 +151,7 @@ enum Kind {
     Ingest,
     Query,
     Indexer,
+    Verifier,
     Admin,
 }
 
@@ -164,6 +165,7 @@ impl Kind {
             Process::IngestFront | Process::IngestWorker | Process::IngestAcl => Self::Ingest,
             Process::QueryFront | Process::QueryWorker | Process::QueryAcl => Self::Query,
             Process::Indexer => Self::Indexer,
+            Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
         }
     }
@@ -204,6 +206,10 @@ struct Starter {
     indexer_stopped: bool,
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
+    /// The page each verifier beats the entry it is about to parse into,
+    /// which outlives each verifier, so that the next passes over the entry
+    /// one failed on.
+    progress: OwnedFd,
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
     limits: Limits,
@@ -275,9 +281,15 @@ impl Starter {
             build: BuildId(build),
         };
         let has_admin = shared.admin.is_some();
+        let verifies = shared.config.verifier.enabled;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
-            Group::new(kind, (kind != Kind::Admin || has_admin).then(Instant::now))
+            let runs = match kind {
+                Kind::Admin => has_admin,
+                Kind::Verifier => verifies,
+                Kind::Ingest | Kind::Query | Kind::Indexer => true,
+            };
+            Group::new(kind, runs.then(Instant::now))
         });
         Ok(Self {
             shared,
@@ -287,6 +299,7 @@ impl Starter {
             stop_deadline: None,
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
+            progress: Page::create()?,
             cgroups,
             pressure,
             limits,
@@ -876,6 +889,12 @@ impl Starter {
                     let page = self.watchdog.hand_over();
                     members.push(self.spawn(Process::Indexer, &[(fds::HEARTBEAT, page)])?);
                 }
+                Kind::Verifier => {
+                    members.push(self.spawn(
+                        Process::Verifier,
+                        &[(fds::HEARTBEAT, self.progress.as_fd())],
+                    )?);
+                }
                 Kind::Admin => {
                     if let Some((admin, _)) = &shared.admin {
                         members
@@ -1018,7 +1037,7 @@ impl Starter {
             for member in &mut group.members {
                 if matches!(
                     member.role,
-                    Process::IngestFront | Process::QueryFront | Process::Admin
+                    Process::IngestFront | Process::QueryFront | Process::Admin | Process::Verifier
                 ) {
                     member.send_stop();
                 }
@@ -1349,6 +1368,7 @@ mod tests {
                 Kind::Query,
                 Kind::Query,
                 Kind::Indexer,
+                Kind::Verifier,
                 Kind::Admin
             ]
         );

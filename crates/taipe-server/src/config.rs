@@ -4,13 +4,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::log::ReadLimit;
 use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
-use taipe_roles::{acl, indexer, ingest, query};
+use taipe_roles::{acl, indexer, ingest, query, verifier};
 
 use crate::chaos::{ChaosConfig, ChaosError};
 use crate::resources::{Resources, ResourcesError};
-use crate::{AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig};
+use crate::{
+    AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig, VerifierConfig,
+};
 
 /// The server's configuration file, which every process reads whole and
 /// takes its part of.
@@ -42,6 +45,8 @@ pub struct ServerConfig {
     pub resources: Resources,
     #[serde(default)]
     pub chaos: ChaosConfig,
+    #[serde(default)]
+    pub verifier: verifier::Config,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -255,6 +260,17 @@ impl ServerConfig {
             acl: acl::Config {
                 accesses: vec![Access::Read, Access::Search],
                 ..self.query.acl
+            },
+        }
+    }
+
+    pub fn into_verifier(self) -> VerifierConfig {
+        VerifierConfig {
+            data: self.data,
+            verifier: self.verifier,
+            batch: ReadLimit {
+                entries: self.indexer.batch_entries,
+                bytes: self.indexer.batch_bytes,
             },
         }
     }

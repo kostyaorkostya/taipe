@@ -1,0 +1,735 @@
+//! The verifier: while the server runs, scrubs every topic's log and checks
+//! its index against it, reading both and writing nothing.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use taipe_core::index::{
+    Finding, Heartbeat, IndexRead, Parsers, ScrubbedLog, Verifiable, Verifier,
+};
+use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
+use tracing::{debug, error, info, warn};
+
+use crate::indexer::Watchdog;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Whether the verifier runs.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Time from the start of one pass over every topic to the start of the
+    /// next, such as `1h`.
+    #[serde(
+        default = "default_every",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub every: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            every: default_every(),
+        }
+    }
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_every() -> Duration {
+    Duration::from_hours(1)
+}
+
+/// How often a verifier waiting for its next pass looks at `stop`.
+const STOP_POLL: Duration = Duration::from_millis(250);
+
+struct TopicBeat<'a> {
+    topic: TopicId,
+    watchdog: &'a dyn Watchdog,
+}
+
+impl Heartbeat for TopicBeat<'_> {
+    fn beat(&self, parsing: Option<Lsn>) {
+        self.watchdog.beat(parsing.map(|lsn| (self.topic, lsn)));
+    }
+}
+
+/// Verifies every topic in `topics` with `parsers`, a pass every
+/// `config.every`, until `stop` returns true. Beats `progress` with each
+/// entry before parsing it; `crashed` names the entry a verifier before
+/// this one was parsing when it failed, which this one reports and passes
+/// over.
+pub fn run(
+    config: &Config,
+    batch: ReadLimit,
+    topics: &mut dyn Verifiable,
+    parsers: Parsers,
+    progress: &dyn Watchdog,
+    crashed: Option<(TopicId, Lsn)>,
+    stop: &dyn Fn() -> bool,
+) {
+    if let Some((topic, lsn)) = crashed {
+        error!(
+            ?topic,
+            lsn = lsn.0,
+            "the verifier failed parsing an entry the indexer had parsed"
+        );
+    }
+    let mut pass = Pass {
+        verifier: Verifier::new(parsers, batch),
+        crashed,
+        stop,
+    };
+    while !stop() {
+        let started = Instant::now();
+        pass.over(topics, progress);
+        while !stop() && started.elapsed() < config.every {
+            thread::sleep(STOP_POLL.min(config.every.saturating_sub(started.elapsed())));
+        }
+    }
+}
+
+struct Pass<'a> {
+    verifier: Verifier,
+    crashed: Option<(TopicId, Lsn)>,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Pass<'_> {
+    fn over(&mut self, topics: &mut dyn Verifiable, progress: &dyn Watchdog) {
+        let listed = match topics.topics() {
+            Ok(listed) => listed,
+            Err(error) => {
+                warn!(%error, "cannot list the topics to verify");
+                return;
+            }
+        };
+        for topic in listed {
+            if (self.stop)() {
+                return;
+            }
+            let opened = match topics.open(topic) {
+                Ok(Some(opened)) => opened,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(?topic, %error, "cannot open the topic to verify");
+                    continue;
+                }
+            };
+            let (log, index) = opened;
+            Self::scrub(topic, log);
+            let beat = TopicBeat {
+                topic,
+                watchdog: progress,
+            };
+            match self.index(topic, log, index, &beat) {
+                Ok((upto, findings)) => {
+                    info!(?topic, upto = upto.0, findings, "verified the index");
+                }
+                Err(error) => warn!(?topic, %error, "cannot verify the index"),
+            }
+        }
+    }
+
+    fn scrub(topic: TopicId, log: &dyn ScrubbedLog) {
+        match log.scrub() {
+            Ok(report) if report.problems.is_empty() && report.topic_problems.is_empty() => {
+                debug!(?topic, entries = report.entries, "the log scrubs clean");
+            }
+            Ok(report) => error!(
+                ?topic,
+                problems = report.problems.len() + report.topic_problems.len(),
+                first = ?report.topic_problems.first().map(|problem| format!("{problem:?}"))
+                    .or_else(|| report.problems.first().map(|problem| format!("{:?}", problem.kind))),
+                "the log does not scrub clean"
+            ),
+            Err(error) => warn!(?topic, %error, "cannot scrub the log"),
+        }
+    }
+
+    /// Checks `index` up to its position, a batch at a time, and returns
+    /// how far it got and how many findings it reported. A batch with
+    /// findings is checked again, and only what that finds again is
+    /// reported, so that a change of the index between two reads is not.
+    fn index(
+        &mut self,
+        topic: TopicId,
+        log: &dyn ScrubbedLog,
+        index: &dyn IndexRead,
+        beat: &dyn Heartbeat,
+    ) -> Result<(Lsn, usize), StorageError> {
+        let position = index.position()?.lsn;
+        let mut after = Lsn(0);
+        let mut findings = 0;
+        while after < position && !(self.stop)() {
+            let crashed = self
+                .crashed
+                .filter(|&(at, lsn)| at == topic && lsn > after && lsn <= position)
+                .map(|(_, lsn)| lsn);
+            let upto = crashed.map_or(position, |lsn| Lsn(lsn.0 - 1));
+            let checked = self.verifier.check(log, index, after, upto, beat)?;
+            if !checked.findings.is_empty() {
+                let again = self.verifier.check(log, index, after, upto, beat)?;
+                for finding in checked
+                    .findings
+                    .iter()
+                    .filter(|f| again.findings.contains(f))
+                {
+                    findings += 1;
+                    report(topic, *finding);
+                }
+            }
+            let stuck = checked.upto == after;
+            after = checked.upto;
+            if after == upto
+                && let Some(lsn) = crashed
+            {
+                self.crashed = None;
+                after = lsn;
+            } else if stuck {
+                break;
+            }
+        }
+        Ok((after, findings))
+    }
+}
+
+fn report(topic: TopicId, finding: Finding) {
+    match finding {
+        Finding::Chain(lsn) => error!(
+            ?topic,
+            lsn = lsn.0,
+            "the index's checkpoint is not the log's topic chain"
+        ),
+        Finding::Missing(id) => error!(
+            ?topic,
+            lsn = id.lsn.0,
+            n = id.n,
+            "the index lacks a doc its entry parses to"
+        ),
+        Finding::Unexplained(id) => error!(
+            ?topic,
+            lsn = id.lsn.0,
+            n = id.n,
+            "the index holds a doc its entry does not parse to"
+        ),
+        Finding::Differs(id) => error!(
+            ?topic,
+            lsn = id.lsn.0,
+            n = id.n,
+            "the index holds a doc other than its entry parses to"
+        ),
+        Finding::LaterCopy(id) => error!(
+            ?topic,
+            lsn = id.lsn.0,
+            n = id.n,
+            "the index holds a later copy of a doc in its place"
+        ),
+        Finding::Tool(id) => error!(
+            ?topic,
+            lsn = id.lsn.0,
+            n = id.n,
+            "the index holds a doc with another tool than its call gives"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::io;
+    use std::ops::Range;
+    use std::sync::{Arc, Mutex};
+
+    use taipe_core::index::conformance::{FlakyIndex, Words, apply, doc};
+    use taipe_core::index::{
+        Batch, Doc, DocId, Header, IndexWrite, Indexer, MemoryIndex, Skips, Step, Watch,
+    };
+    use taipe_core::log::conformance::{push, stream};
+    use taipe_core::log::{
+        Digest, Entry, EntryMeta, Harness, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
+        StreamId, TopicProblem,
+    };
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    const TOPIC: TopicId = TopicId([1; 16]);
+
+    fn parsers() -> Parsers {
+        Parsers::new(1).with(Harness::from("words"), Box::new(Words))
+    }
+
+    fn log_of(lines: &[&str]) -> MemoryLog {
+        let mut log = MemoryLog::new(TOPIC);
+        for line in lines {
+            push(&mut log, &stream(1, "a"), "words", &[format!("{line}\n")]);
+        }
+        log
+    }
+
+    fn built(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
+        let indexer = Indexer::new(parsers(), ReadLimit::entries(2));
+        let mut index = MemoryIndex::new();
+        indexer.recover(log, &mut index).unwrap();
+        let watch = Watch {
+            heartbeat: &(),
+            skips,
+        };
+        while let Step::Indexed(_) = indexer.step(log, &mut index, watch).unwrap() {}
+        index
+    }
+
+    /// An index of `log` holding `docs` in place of what the parsers give.
+    fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
+        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
+        let mut index = MemoryIndex::new();
+        index
+            .reset(Header {
+                seed: TOPIC.seed(),
+                parsers: 1,
+            })
+            .unwrap();
+        index
+            .apply(Batch {
+                docs: docs.iter().map(Doc::view).collect(),
+                chains: entries.iter().map(|entry| entry.topic_chain).collect(),
+            })
+            .unwrap();
+        index
+    }
+
+    enum Opens {
+        Fails,
+        Missing,
+        Holds,
+    }
+
+    /// One topic, whose listing and opening can fail.
+    struct Fake<'a> {
+        listed: bool,
+        opens: Opens,
+        log: &'a dyn ScrubbedLog,
+        index: &'a dyn IndexRead,
+    }
+
+    impl<'a> Fake<'a> {
+        fn holding(log: &'a dyn ScrubbedLog, index: &'a dyn IndexRead) -> Self {
+            Self {
+                listed: true,
+                opens: Opens::Holds,
+                log,
+                index,
+            }
+        }
+    }
+
+    impl Verifiable for Fake<'_> {
+        fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
+            if self.listed {
+                Ok(vec![TOPIC])
+            } else {
+                Err(StorageError::new("unlisted"))
+            }
+        }
+
+        fn open(
+            &mut self,
+            topic: TopicId,
+        ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError> {
+            assert_eq!(topic, TOPIC);
+            match self.opens {
+                Opens::Fails => Err(StorageError::new("unopened")),
+                Opens::Missing => Ok(None),
+                Opens::Holds => Ok(Some((self.log, self.index))),
+            }
+        }
+    }
+
+    /// A log whose scrub gives `report`, or fails without one.
+    struct Scrubbed<'a> {
+        log: &'a MemoryLog,
+        report: Option<Report>,
+    }
+
+    impl LogRead for Scrubbed<'_> {
+        fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+            self.log.read(from, limit)
+        }
+
+        fn read_stream(
+            &self,
+            stream: &StreamId,
+            generation: u32,
+            seqs: Range<u64>,
+        ) -> Result<Vec<EntryMeta>, StorageError> {
+            self.log.read_stream(stream, generation, seqs)
+        }
+
+        fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+            self.log.topic_chain(lsn)
+        }
+    }
+
+    impl Scrub for Scrubbed<'_> {
+        fn scrub(&self) -> Result<Report, StorageError> {
+            self.report
+                .clone()
+                .ok_or_else(|| StorageError::new("unscrubbed"))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Reports(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Reports {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Reports {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Returns what `run` reported, down to debug.
+    fn reported(run: impl FnOnce()) -> String {
+        let reports = Reports::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(reports.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(reports.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Progress(RefCell<Vec<Option<(TopicId, Lsn)>>>);
+
+    impl Watchdog for Progress {
+        fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
+            self.0.borrow_mut().push(parsing);
+        }
+
+        fn skips(&self, _: TopicId) -> &Skips {
+            unreachable!("the verifier skips what the index holds as skipped")
+        }
+    }
+
+    impl Progress {
+        fn parsed(&self) -> Vec<Lsn> {
+            self.0
+                .borrow()
+                .iter()
+                .flatten()
+                .map(|&(_, lsn)| lsn)
+                .collect()
+        }
+    }
+
+    fn pass(crashed: Option<(TopicId, Lsn)>) -> Pass<'static> {
+        Pass {
+            verifier: Verifier::new(parsers(), ReadLimit::entries(2)),
+            crashed,
+            stop: &|| false,
+        }
+    }
+
+    fn index(pass: &mut Pass<'_>, log: &MemoryLog, index: &MemoryIndex) -> (Lsn, usize) {
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        pass.index(TOPIC, log, index, &beat).unwrap()
+    }
+
+    const LINES: [&str; 5] = [
+        "c1 call x Bash run",
+        "o1 output x - ran",
+        "c1 other - - copy",
+        "k4 other - - four",
+        "k5 other - - five",
+    ];
+
+    #[test]
+    fn an_index_is_checked_to_its_position_and_beats_each_entry() {
+        let log = log_of(&LINES);
+        let built = built(&log, &Skips::NONE);
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        assert_eq!(
+            pass(None).index(TOPIC, &log, &built, &beat).unwrap(),
+            (Lsn(5), 0)
+        );
+        assert_eq!(progress.parsed(), [Lsn(1), Lsn(2), Lsn(3), Lsn(4), Lsn(5)]);
+    }
+
+    #[test]
+    fn what_an_index_holds_otherwise_is_counted() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two"]);
+        let held = holding(&log, &[doc(1, 0, "k1", "altered"), doc(2, 0, "k2", "two")]);
+        assert_eq!(index(&mut pass(None), &log, &held), (Lsn(2), 1));
+    }
+
+    #[test]
+    fn the_entry_a_verifier_failed_on_is_passed_over_once() {
+        let log = log_of(&["k1 other - - one", "malformed", "k3 other - - three"]);
+        let held = holding(&log, &[doc(1, 0, "k1", "one"), doc(3, 0, "k3", "three")]);
+        let mut crashed = pass(Some((TOPIC, Lsn(2))));
+        assert_eq!(index(&mut crashed, &log, &held), (Lsn(3), 0));
+        assert_eq!(crashed.crashed, None);
+
+        let mut at_first = pass(Some((TOPIC, Lsn(1))));
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        let short = log_of(&["malformed"]);
+        assert_eq!(
+            at_first
+                .index(TOPIC, &short, &holding(&short, &[]), &beat)
+                .unwrap(),
+            (Lsn(1), 0)
+        );
+        assert_eq!(progress.parsed(), Vec::<Lsn>::new());
+
+        let other = TopicId([9; 16]);
+        let mut elsewhere = pass(Some((other, Lsn(2))));
+        let mut skips = Skips::NONE;
+        skips.insert(Lsn(2));
+        assert_eq!(
+            index(&mut elsewhere, &log, &built(&log, &skips)),
+            (Lsn(3), 0)
+        );
+        assert_eq!(elsewhere.crashed, Some((other, Lsn(2))));
+    }
+
+    #[test]
+    fn an_index_with_nothing_applied_is_not_checked() {
+        let log = log_of(&LINES);
+        assert_eq!(
+            index(&mut pass(None), &log, &MemoryIndex::new()),
+            (Lsn(0), 0)
+        );
+    }
+
+    #[test]
+    fn a_run_passes_over_every_topic_until_stopped() {
+        let log = log_of(&LINES);
+        let index = built(&log, &Skips::NONE);
+        let mut topics = Fake::holding(&log, &index);
+        let progress = Progress::default();
+        let asked = RefCell::new(0);
+        let stop = || {
+            *asked.borrow_mut() += 1;
+            *asked.borrow() > 30
+        };
+        let config = Config {
+            enabled: true,
+            every: Duration::from_millis(1),
+        };
+        let reports = reported(|| {
+            run(
+                &config,
+                ReadLimit::entries(2),
+                &mut topics,
+                parsers(),
+                &progress,
+                Some((TOPIC, Lsn(9))),
+                &stop,
+            );
+        });
+        assert!(progress.parsed().contains(&Lsn(5)));
+        assert!(reports.contains("the verifier failed parsing an entry the indexer had parsed"));
+        assert!(reports.contains("the log scrubs clean"));
+        assert!(reports.contains("verified the index"));
+    }
+
+    #[test]
+    fn a_stop_ends_a_pass_between_topics() {
+        let log = log_of(&LINES);
+        let index = built(&log, &Skips::NONE);
+        let progress = Progress::default();
+        let mut stopped = Pass {
+            verifier: Verifier::new(parsers(), ReadLimit::entries(2)),
+            crashed: None,
+            stop: &|| true,
+        };
+        stopped.over(&mut Fake::holding(&log, &index), &progress);
+        assert_eq!(progress.parsed(), Vec::<Lsn>::new());
+    }
+
+    #[test]
+    fn a_pass_reports_what_it_cannot_list_open_scrub_or_verify() {
+        let log = log_of(&LINES);
+        let index = built(&log, &Skips::NONE);
+        let progress = Progress::default();
+        let over = |mut topics: Fake<'_>| reported(|| pass(None).over(&mut topics, &progress));
+
+        let unlisted = Fake {
+            listed: false,
+            ..Fake::holding(&log, &index)
+        };
+        assert!(over(unlisted).contains("cannot list the topics to verify"));
+        let unopened = Fake {
+            opens: Opens::Fails,
+            ..Fake::holding(&log, &index)
+        };
+        assert!(over(unopened).contains("cannot open the topic to verify"));
+        let missing = Fake {
+            opens: Opens::Missing,
+            ..Fake::holding(&log, &index)
+        };
+        assert_eq!(over(missing), "");
+
+        let unscrubbed = Scrubbed {
+            log: &log,
+            report: None,
+        };
+        assert!(over(Fake::holding(&unscrubbed, &index)).contains("cannot scrub the log"));
+        let gap = Scrubbed {
+            log: &log,
+            report: Some(Report {
+                topic_problems: vec![TopicProblem::Gap {
+                    expected: Lsn(2),
+                    found: Lsn(3),
+                }],
+                ..Report::default()
+            }),
+        };
+        let reports = over(Fake::holding(&gap, &index));
+        assert!(
+            reports.contains("the log does not scrub clean"),
+            "{reports}"
+        );
+        assert!(reports.contains("problems=1"), "{reports}");
+        assert!(reports.contains("Gap"), "{reports}");
+        let digest = Scrubbed {
+            log: &log,
+            report: Some(Report {
+                problems: vec![Problem {
+                    stream: stream(1, "a"),
+                    generation: 0,
+                    kind: ProblemKind::StoredDigest { seq: 0 },
+                }],
+                ..Report::default()
+            }),
+        };
+        let reports = over(Fake::holding(&digest, &index));
+        assert!(reports.contains("StoredDigest"), "{reports}");
+
+        let failing = FlakyIndex::new(&index, 0, false);
+        assert!(over(Fake::holding(&log, &failing)).contains("cannot verify the index"));
+    }
+
+    #[test]
+    fn a_failure_of_either_check_of_a_batch_fails_the_index() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two"]);
+        let held = holding(&log, &[doc(1, 0, "k1", "altered"), doc(2, 0, "k2", "two")]);
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        let mut failed = 0;
+        for fail in 0.. {
+            let flaky = FlakyIndex::new(&held, fail, false);
+            match pass(None).index(TOPIC, &log, &flaky, &beat) {
+                Err(_) => failed += 1,
+                Ok(done) => {
+                    assert_eq!(done, (Lsn(2), 1));
+                    break;
+                }
+            }
+        }
+        assert!(failed > 6, "{failed}");
+    }
+
+    #[test]
+    fn checkpoints_off_the_logs_chain_end_the_index_at_the_first() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two"]);
+        let mut off = MemoryIndex::new();
+        off.reset(Header {
+            seed: TOPIC.seed(),
+            parsers: 1,
+        })
+        .unwrap();
+        apply(
+            &mut off,
+            2,
+            [doc(1, 0, "k1", "one"), doc(2, 0, "k2", "two")],
+        );
+        let reports = reported(|| {
+            assert_eq!(index(&mut pass(None), &log, &off), (Lsn(0), 1));
+        });
+        assert!(reports.contains("the index's checkpoint is not the log's topic chain"));
+    }
+
+    #[test]
+    fn each_finding_is_reported_with_its_entry() {
+        let id = |lsn| DocId {
+            lsn: Lsn(lsn),
+            n: 3,
+        };
+        let findings = [
+            (
+                Finding::Chain(Lsn(1)),
+                "the index's checkpoint is not the log's topic chain",
+            ),
+            (
+                Finding::Missing(id(2)),
+                "the index lacks a doc its entry parses to",
+            ),
+            (
+                Finding::Unexplained(id(3)),
+                "the index holds a doc its entry does not parse to",
+            ),
+            (
+                Finding::Differs(id(4)),
+                "the index holds a doc other than its entry parses to",
+            ),
+            (
+                Finding::LaterCopy(id(5)),
+                "the index holds a later copy of a doc in its place",
+            ),
+            (
+                Finding::Tool(id(6)),
+                "the index holds a doc with another tool than its call gives",
+            ),
+        ];
+        for (lsn, (finding, message)) in (1..).zip(findings) {
+            let reports = reported(|| report(TOPIC, finding));
+            assert!(reports.contains(message), "{reports}");
+            assert!(reports.contains(&format!("lsn={lsn}")), "{reports}");
+        }
+    }
+
+    #[test]
+    fn a_verifier_is_on_by_default_once_an_hour() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.every, Duration::from_hours(1));
+        let off: Config = toml::from_str("enabled = false\nevery = \"5m\"").unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.every, Duration::from_mins(5));
+    }
+}

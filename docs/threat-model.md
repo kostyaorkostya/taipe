@@ -116,14 +116,15 @@ wrongly; it cannot issue an identity, grant a capability or answer the
 other front. Only the admin server, behind the admin socket, changes the
 registry.
 
-### Compromised worker or indexer
+### Compromised worker, indexer or verifier
 
 Bounded by what the process narrowed itself to: its own tree to write,
 the trees it reads, the system calls of its part, no new process and no
 new socket ([spec/processes.md](spec/processes.md),
 [ADR 0024](decisions/0024-every-process-narrows-itself.md)). The indexer is
 the process that parses hostile input; it writes indexes, which can be
-rebuilt, and reads logs, which it cannot change.
+rebuilt, and reads logs, which it cannot change. The verifier parses the
+same input again and writes nothing.
 
 ### Hostile content in session logs
 
@@ -131,7 +132,8 @@ Session logs carry text from web pages and tool output, and an agent can
 plant whole records in its own transcripts. A parser treats every line as
 hostile and makes no security decision, so the worst a record can do is to
 be classified wrongly, or to crash or stall the indexer, which the
-watchdog handles ([spec/index.md](spec/index.md),
+watchdog handles, or the verifier, which passes over the entry it crashed
+on ([spec/index.md](spec/index.md),
 [ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 A line that does not parse is still searchable, so malformed records
 cannot hide their content. Search carries this text into new sessions, so

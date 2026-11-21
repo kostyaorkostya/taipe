@@ -7,10 +7,10 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexWrite, KeyRef, Kind, Parser,
-    SessionId, Timestamp,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, KeyRef,
+    Kind, Parser, SessionId, Timestamp,
 };
-use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
+use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StorageError, StreamId};
 
 #[macro_export]
 macro_rules! index_conformance {
@@ -686,4 +686,74 @@ pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
     );
     assert_eq!(index.first_call("y").unwrap(), Some((id(3, 0), None)));
     assert_eq!(index.first_call("z").unwrap(), None);
+}
+
+/// An index that fails its `fail`th read, and whose scan finds nothing
+/// when it `hides`.
+pub struct FlakyIndex<'a> {
+    index: &'a dyn IndexRead,
+    calls: std::cell::Cell<usize>,
+    fail: usize,
+    hides: bool,
+}
+
+impl<'a> FlakyIndex<'a> {
+    #[must_use]
+    pub fn new(index: &'a dyn IndexRead, fail: usize, hides: bool) -> Self {
+        Self {
+            index,
+            calls: std::cell::Cell::new(0),
+            fail,
+            hides,
+        }
+    }
+
+    fn call(&self) -> Result<(), StorageError> {
+        let call = self.calls.get();
+        self.calls.set(call + 1);
+        if call == self.fail {
+            return Err(StorageError::new("flaky"));
+        }
+        Ok(())
+    }
+}
+
+impl IndexRead for FlakyIndex<'_> {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.call()?;
+        self.index.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.call()?;
+        self.index.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.call()?;
+        self.index.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.call()?;
+        if self.hides {
+            return Ok(Vec::new());
+        }
+        self.index.scan(after, upto, limit)
+    }
+
+    fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
+        self.call()?;
+        self.index.copy_of(key, n)
+    }
+
+    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        self.call()?;
+        self.index.first_call(call)
+    }
 }

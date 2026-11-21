@@ -185,7 +185,7 @@ impl Process {
                     .saturating_mul(messages)
                     .saturating_mul(message)
             }
-            Self::Indexer => config
+            Self::Indexer | Self::Verifier => config
                 .indexer
                 .batch_bytes
                 .saturating_add(config.ingest.front.line_ceiling.get()),

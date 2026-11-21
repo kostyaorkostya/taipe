@@ -390,6 +390,10 @@ The process beside a front that decides which hellos the front answers and
 whether each request is allowed, by the registry.
 _Avoid_: auth server, authorizer
 
+**Verifier**:
+The process that checks, while the server runs, every topic's log by a
+scrub and every index against its log, reading both and writing nothing.
+
 **Admin server**:
 The process that serves the admin socket and alone writes the control
 database.

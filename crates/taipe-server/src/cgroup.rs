@@ -54,6 +54,8 @@ impl Cgroups {
     const MEMORY_HIGH: &str = "memory.high";
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
+    /// Since Linux 5.15.
+    const CPU_IDLE: &str = "cpu.idle";
     const MEMORY_EVENTS: &str = "memory.events";
     const MEMORY_PRESSURE: &str = "memory.pressure";
     /// Written to `cgroup.procs`, moves the writer.
@@ -226,6 +228,11 @@ impl Cgroups {
             if cpu {
                 self.set(&leaf.join(Self::CPU_WEIGHT), set.cpu_weight)?;
                 self.set(&leaf.join(Self::CPU_MAX), Self::MAX)?;
+                if process.runs_idle()
+                    && let Err(error) = Self::write(&leaf.join(Self::CPU_IDLE), 1)
+                {
+                    warn!(role = process.name(), %error, "cannot give the process idle CPU alone");
+                }
             }
         }
         Ok(())
@@ -485,6 +492,8 @@ mod tests {
         assert_eq!(read(&server.join("indexer/cpu.weight")), "50");
         assert_eq!(read(&server.join("indexer/cpu.max")), "max");
         assert_eq!(read(&server.join("indexer/memory.high")), "max");
+        assert_eq!(read(&server.join("verifier/cpu.idle")), "1");
+        assert!(!server.join("indexer/cpu.idle").exists());
         assert_eq!(
             read(&server.join("ingest-worker/memory.low")),
             floor.to_string()
@@ -577,6 +586,16 @@ mod tests {
         assert_eq!(cgroups.oom_kills(Process::Indexer), 2);
         fs::write(&events, "low 0\n").unwrap();
         assert_eq!(cgroups.oom_kills(Process::Indexer), 0);
+    }
+
+    #[test]
+    fn a_kernel_without_cpu_idle_fails_no_server() {
+        let (root, required) = limited("cpu memory\n", &config(), true, |root| {
+            fs::create_dir(root.join("server/verifier/cpu.idle")).unwrap();
+        });
+        required.unwrap();
+        assert!(root.path().join("server/verifier/cpu.idle").is_dir());
+        assert_eq!(read(&root.path().join("server/verifier/cpu.max")), "max");
     }
 
     #[test]

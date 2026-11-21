@@ -81,8 +81,9 @@ at every entry the batch covers, all at once. The last checkpoint becomes
 the position.
 
 - A parser sees one entry and nothing else. An index's state is therefore
-  a function of the log up to its position and the parsers' version, and
-  building it again from LSN 0 gives the same docs.
+  a function of the log up to its position, the parsers' version and the
+  entries skipped, whose placeholder docs it holds, and building it again
+  from LSN 0 with the same skips gives the same docs.
 - The index up to an LSN is the same however its entries were batched: a
   parser sees one entry, and copies and tools resolve only against earlier
   docs.

@@ -46,6 +46,7 @@ pub enum Process {
     QueryWorker,
     QueryAcl,
     Indexer,
+    Verifier,
     Admin,
 }
 
@@ -63,6 +64,7 @@ impl Process {
     /// it.
     pub(crate) fn oom_score_adj(self, starter: i32) -> i32 {
         let rank = match self {
+            Self::Verifier => 900,
             Self::Indexer => 800,
             Self::QueryWorker => 600,
             Self::QueryFront => 400,
@@ -72,6 +74,11 @@ impl Process {
         };
         let above = (Self::OOM_SCORE_ADJ_MAX - starter) * rank / Self::OOM_SCORE_ADJ_MAX;
         (starter + above.max(1)).min(Self::OOM_SCORE_ADJ_MAX)
+    }
+
+    /// Returns whether the process gets only CPU no other process wants.
+    pub(crate) fn runs_idle(self) -> bool {
+        self == Self::Verifier
     }
 
     fn expendable() -> Vec<Self> {
@@ -112,7 +119,7 @@ impl Process {
                 .tree(trees.logs, Tree::Read)
                 .tree(trees.indexes, Tree::Write)
                 .allow(Syscalls::Files),
-            Self::QueryWorker => Sandbox::new()
+            Self::QueryWorker | Self::Verifier => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
                 .tree(trees.indexes, Tree::Read)
                 .allow(Syscalls::Files),
@@ -137,6 +144,7 @@ mod tests {
 
     fn ranks(starter: i32) -> Vec<i32> {
         [
+            Process::Verifier,
             Process::Indexer,
             Process::QueryWorker,
             Process::QueryFront,
@@ -151,13 +159,13 @@ mod tests {
 
     #[test]
     fn processes_rank_above_the_starter_in_its_part_of_the_range() {
-        assert_eq!(ranks(0), [800, 600, 400, 300, 200, 100]);
-        assert_eq!(ranks(500), [900, 800, 700, 650, 600, 550]);
-        assert_eq!(ranks(-500), [700, 400, 100, -50, -200, -350]);
-        assert_eq!(ranks(-1000), [600, 200, -200, -400, -600, -800]);
-        assert_eq!(ranks(999), [1000; 6]);
-        assert_eq!(ranks(998), [999; 6]);
-        assert_eq!(ranks(1000), [1000; 6]);
+        assert_eq!(ranks(0), [900, 800, 600, 400, 300, 200, 100]);
+        assert_eq!(ranks(500), [950, 900, 800, 700, 650, 600, 550]);
+        assert_eq!(ranks(-500), [850, 700, 400, 100, -50, -200, -350]);
+        assert_eq!(ranks(-1000), [800, 600, 200, -200, -400, -600, -800]);
+        assert_eq!(ranks(999), [1000; 7]);
+        assert_eq!(ranks(998), [999; 7]);
+        assert_eq!(ranks(1000), [1000; 7]);
         assert_eq!(Process::QueryAcl.oom_score_adj(0), 200);
         assert_eq!(Process::IngestAcl.oom_score_adj(0), 200);
     }
@@ -168,10 +176,10 @@ mod tests {
         let all_past = |_| Some(200);
         assert_eq!(
             Process::to_relieve(all_past, floor),
-            Some((Process::Indexer, 200))
+            Some((Process::Verifier, 200))
         );
         let indexer_within = |process| match process {
-            Process::Indexer => Some(100),
+            Process::Verifier | Process::Indexer => Some(100),
             Process::QueryWorker => None,
             _ => Some(150),
         };
@@ -184,10 +192,11 @@ mod tests {
     }
 
     #[test]
-    fn under_pressure_the_indexer_goes_first_and_the_ingest_worker_never() {
+    fn under_pressure_the_verifier_goes_first_and_the_ingest_worker_never() {
         assert_eq!(
             Process::expendable(),
             [
+                Process::Verifier,
                 Process::Indexer,
                 Process::QueryWorker,
                 Process::QueryFront,

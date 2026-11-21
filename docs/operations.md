@@ -65,6 +65,8 @@ and how to turn each on.
 | `starter.parse_timeout` | How long the indexer may parse one entry before it is killed and the entry blamed. | `30s` |
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while it parses no entry. At least twice `indexer.poll` and at least the parse timeout. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
+| `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
+| `verifier.every` | Time from the start of one pass over every topic to the start of the next. | `1h` |
 | `resources.*` | See Resource limits. | unset |
 | `chaos.mode` | `off`, `leashed` or `on`: whether the starter injects faults into the processes, or only reports the ones it would. See [spec/processes.md](spec/processes.md). | `off` |
 | `chaos.interval` | Mean time between injections. | `1h` |
@@ -168,7 +170,7 @@ Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
 `ingest-acl`, `query-front`, `query-worker`, `query-acl`, `indexer`,
-`admin`. It kills what a crashed starter left in those cgroups.
+`verifier`, `admin`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -185,8 +187,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - A process's limit is never below its floor: 32 MiB plus what its
   configuration lets it hold. That is the memory budget and two messages a
   connection for the ingest front, its connections' buffers for the query
-  front, a batch and a line for the indexer, and 8 MiB a lane for the
-  query worker.
+  front, a batch and a line for the indexer and the verifier, and 8 MiB a
+  lane for the query worker.
 - A limit set below a floor, or floors past the server's limit, stop the
   starter. Floors past the host's memory are reported.
 - The ingest worker's floor is also protected from reclaim
@@ -201,14 +203,17 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - `resources.<process>.cpu_weight`, from 1 to 10000, weighs a process
   against the others. It is 100 by default and 50 for the indexer, so that
   indexing yields to serving.
+- The verifier's cgroup has `cpu.idle` (Linux 5.15), so it runs only on CPU
+  no other process wants. A kernel without it is reported, and the
+  verifier then runs at its `cpu_weight`.
 
 ### Running out of memory
 
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills in this order:
-  the indexer first, then the query worker, the query front, the ingest
-  front, the ACL servers and the admin server, and the ingest worker last,
-  each before the starter. The starter ranks the processes in the range
+  the verifier first, then the indexer, the query worker, the query front,
+  the ingest front, the ACL servers and the admin server, and the ingest
+  worker last, each before the starter. The starter ranks the processes in the range
   above its own `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets.
   Unprivileged, it cannot rank a process below its own value, and at 1000
   the ranks meet.
@@ -260,6 +265,10 @@ Events an operator acts on:
 - a process killed because the server stalled on memory;
 - an entry the indexer failed parsing, and one skipped after it failed
   twice;
+- from the verifier: a log that does not scrub clean, each way an index
+  disagrees with its log, and an entry a verifier failed parsing; each
+  topic's pass ends with `verified the index` and how many findings it
+  reported;
 - chaos stopping for the rest of the run because an entry was skipped.
 - a log whose topic the registry has never held, reported as an orphan and
   kept;

@@ -23,7 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_core::log::StorageError;
+use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_ipc::{BuildId, Cancels, Client};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
@@ -31,7 +31,7 @@ use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::query::Queries;
-use taipe_roles::{acl, indexer, ingest, query};
+use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 use taipe_wire::noise::ServerKey;
 use tracing::{info_span, warn};
@@ -105,6 +105,15 @@ pub struct IndexerConfig {
     pub data: PathBuf,
     pub checkpoints: Checkpoints,
     pub indexer: indexer::Config,
+}
+
+#[derive(Debug)]
+pub struct VerifierConfig {
+    /// Holds each topic's log under `logs/` and index under `indexes/`.
+    pub data: PathBuf,
+    pub verifier: verifier::Config,
+    /// The bounds of one batch, the indexer's.
+    pub batch: ReadLimit,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -336,4 +345,26 @@ pub fn indexer(
         stop,
     );
     Ok(())
+}
+
+/// Runs the verifier on the logs and indexes under `config.data`, read only,
+/// with the agents' parsers, until `stop` returns true. `crashed` is the
+/// entry the verifier before this one failed parsing, if it did.
+pub fn verifier(
+    config: &VerifierConfig,
+    progress: &dyn Watchdog,
+    crashed: Option<(TopicId, Lsn)>,
+    stop: &dyn Fn() -> bool,
+) {
+    let _span = info_span!("verifier").entered();
+    let mut topics = SqliteReaders::new(&config.data);
+    verifier::run(
+        &config.verifier,
+        config.batch,
+        &mut topics,
+        taipe_parsers::parsers(),
+        progress,
+        crashed,
+        stop,
+    );
 }

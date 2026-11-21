@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
+use taipe_core::index::{IndexRead, ScrubbedLog, Verifiable};
 use taipe_core::log::{LogRead, StorageError, TopicId};
 use taipe_core::search::{Readers, SearchIndex, started};
 
-use crate::layout::is_file;
+use crate::layout::{is_file, log_topics};
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 
 /// Every topic's log and index under a data directory, opened read-only and
@@ -78,13 +79,34 @@ impl Readers for SqliteReaders {
     }
 }
 
+impl Verifiable for SqliteReaders {
+    fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        log_topics(&self.data)
+    }
+
+    fn open(
+        &mut self,
+        topic: TopicId,
+    ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError> {
+        if self.log(topic)?.is_none() || self.index(topic)?.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .logs
+            .get(&topic)
+            .zip(self.indexes.get(&topic))
+            .map(|(log, index)| (log as &dyn ScrubbedLog, index as &dyn IndexRead)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use taipe_core::index::conformance::{Lines, Words};
     use taipe_core::index::{
-        DocId, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers, Step, Verifier, Watch,
+        DocId, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers, Step, Verifiable, Verifier,
+        Watch,
     };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
@@ -178,6 +200,30 @@ mod tests {
             reader.first_call("x").unwrap(),
             Some((first, Some("Bash".to_owned())))
         );
+    }
+
+    #[test]
+    fn a_topic_is_verifiable_once_it_has_a_log_and_an_index_with_a_header() {
+        let data = TempDir::new().unwrap();
+        let mut readers = SqliteReaders::new(data.path());
+        assert_eq!(Verifiable::topics(&mut readers).unwrap(), []);
+        assert!(readers.open(TOPIC).unwrap().is_none());
+        log_with(&data, &["one"]);
+        assert_eq!(Verifiable::topics(&mut readers).unwrap(), [TOPIC]);
+        assert!(readers.open(TOPIC).unwrap().is_none());
+        index(&data);
+        let (log, index) = readers.open(TOPIC).unwrap().unwrap();
+        assert_eq!(log.scrub().unwrap().entries, 1);
+        assert_eq!(index.position().unwrap().lsn, Lsn(1));
+
+        let other = log_path(data.path(), OTHER);
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"not a database").unwrap();
+        assert!(readers.open(OTHER).is_err());
+        let garbled = index_path(data.path(), TOPIC);
+        drop(readers);
+        fs::write(&garbled, b"not a database").unwrap();
+        assert!(SqliteReaders::new(data.path()).open(TOPIC).is_err());
     }
 
     #[test]

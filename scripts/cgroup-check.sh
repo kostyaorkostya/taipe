@@ -13,7 +13,7 @@ usage() {
 	exit 2
 }
 
-roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer admin)
+roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer verifier admin)
 unit=taipe-cgroup-check-$$
 dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 failed=0
@@ -149,6 +149,11 @@ done
 controllers=$(cat "$root/cgroup.controllers" 2>/dev/null || true)
 check "cpu is enabled for the processes" grep -qw cpu "$root/server/cgroup.subtree_control"
 check "the indexer's cpu.weight is 50" grep -qx 50 "$root/server/indexer/cpu.weight"
+if [[ -e $root/server/verifier/cpu.idle ]]; then
+	check "the verifier gets only idle CPU" grep -qx 1 "$root/server/verifier/cpu.idle"
+else
+	echo "skip  cpu.idle: the kernel is older than 5.15"
+fi
 check "chaos slows the query ACL server's CPU" \
 	eventually holds "$root/server/query-acl/cpu.max" "10000 100000"
 check "and lifts the cap after its duration" eventually lifted "$root/server/query-acl/cpu.max"

@@ -27,9 +27,11 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query ACL server | the control database, read-only | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
+| verifier | the logs and the indexes, read-only, the progress page | the starter alone |
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
-`query-front`, `query-worker`, `query-acl`, `indexer` and `admin` on the
+`query-front`, `query-worker`, `query-acl`, `indexer`, `verifier` and
+`admin` on the
 command line, in the `resources` section and in reports (`Process` in
 `crates/taipe-server/src/role.rs`).
 
@@ -65,6 +67,7 @@ the files.
 | ingest worker | read, write, create, truncate, remove | none | read |
 | indexer | read | read, write, create, truncate, remove | none |
 | query worker | read | read | none |
+| verifier | read | read | none |
 | ACL servers | none | none | read |
 | admin server | none | none | read, write, create, truncate, remove |
 | fronts | none | none | none |
@@ -291,12 +294,43 @@ as a fold is in [index.md](index.md).
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.
 
+## The verifier
+
+The verifier checks, while the server runs, every topic's log and index,
+reading them and writing nothing
+([ADR 0029](../decisions/0029-the-verifier-reads-and-writes-nothing.md);
+`Verifier` in `crates/taipe-core/src/index/verify.rs`,
+`crates/taipe-roles/src/verifier.rs`). It runs unless
+`verifier.enabled` is false, and starts a pass over every topic every
+`verifier.every`.
+
+- A pass scrubs each topic's log, and checks its index up to the index's
+  position, one batch at a time, the batch bounded as the indexer's is.
+- For each entry of a batch it relinks the topic chain and compares it
+  with the index's checkpoint there, parses the entry again, and compares
+  the docs with those the index holds for it. A doc the index left out
+  must have its first copy held earlier; a tool output's tool must be its
+  own or that of the first tool call with its call held before it. The
+  index's full-text rows are not checked.
+- An entry whose docs the index holds as a skip's placeholder is not
+  parsed.
+- A batch with findings is checked again, and only the findings found
+  again are reported, so that the index changing between two reads is
+  not.
+- Like the indexer, the verifier beats a page the starter made with each
+  entry before it parses it, and with none once a batch is parsed. The
+  starter keeps the page. A verifier that starts with an entry named
+  there reports that the verifier before it failed parsing that entry,
+  and passes over it once.
+- Its cgroup has `cpu.idle`, so it runs only on CPU no other process
+  wants.
+
 ## Restarts
 
 - A process that exits is restarted, after a backoff, together with its
   group: every process holding the other end of one of its channels, which
   needs a fresh socketpair. A front, its worker and its ACL server are a
-  group. The admin server and the indexer are each alone.
+  group. The admin server, the indexer and the verifier are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -349,7 +383,8 @@ learns that one was injected.
 
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
-- The starter tells the fronts and the admin server to stop. A front stops
+- The starter tells the fronts, the admin server and the verifier to
+  stop. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
   closes its channels. The workers and the ACL servers end as their fronts
   close the channels. The starter tells the indexer to stop once every
