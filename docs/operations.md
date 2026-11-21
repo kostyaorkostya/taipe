@@ -277,19 +277,23 @@ Events an operator acts on:
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 
-Chaos reports as it starts, with its mode and seed, and reports each
-injection before it is made, with the process, the fault and its number,
-as `injecting a fault`, or as `would inject a fault` when leashed, and
-with the duration of a fault that lasts; such a fault's end is reported as
-`ending a fault`. The exits and the restart a fault causes are reported at
-`info` with `injected`, so they are told from failures. Without the cpu or
-the memory controller, chaos reports that it cannot slow down or squeeze.
+Chaos reports `chaos` as it starts, with its mode, seed, interval and
+settle, and reports each injection before it is made, with the process,
+the fault and its number, as `injecting a fault`, or as `would inject a
+fault` when leashed, and with the duration of a fault that lasts; such a
+fault's end is reported as `ending a fault`. A fault that cannot be made
+or ended is reported as `cannot inject the fault` or `cannot end the
+fault`. While a fault lasts, or until its group restarts, a `SIGKILL` exit
+of its group and the group's restart are reported at `info` with
+`injected`, so they are told from failures, and so is a kill under memory
+pressure while a squeeze lasts. Without the cpu or the memory controller,
+chaos reports that it cannot slow down or squeeze.
 
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
-  worker and its ACL server. The admin server and the indexer restart
-  alone.
+  worker and its ACL server. The admin server, the indexer and the
+  verifier restart alone.
 - A group restarts after 1 s, doubled for each failure that follows within
   a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not

@@ -31,8 +31,10 @@ injected before any failure it causes.
 
 - A failure of an indexer the starter injected a fault into is no entry's
   and leaves the watchdog's count of failures in a row as it was, so chaos
-  never causes a skip and never delays one. The path that skips an entry
-  is therefore never exercised by chaos; tests cover it.
+  never causes a skip. The mark lasts for that indexer's life, so a real
+  failure of an indexer that was once slowed or stopped counts no more,
+  and a skip can come one failure later. The path that skips an entry is
+  never exercised by chaos; tests cover it.
 - Chaos exercises only what the starter can do to a whole process: kill
   it, stop it, slow it down, squeeze its memory. None of these loses a
   commit, so what power loss alone exercises, commits rolled back, an

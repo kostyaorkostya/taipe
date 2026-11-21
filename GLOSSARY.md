@@ -129,7 +129,7 @@ its log as part of the topic.
 
 **Scrub**:
 A full check of a log: every entry decoded and both chains recomputed.
-_Avoid_: fsck, verify, integrity check
+_Avoid_: fsck, integrity check, verify for a scrub alone
 
 ### Index and search
 

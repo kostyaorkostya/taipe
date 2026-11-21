@@ -18,7 +18,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 
 | Process | Holds | Talks to |
 |---|---|---|
-| starter | the cgroups, every channel, the heartbeat page | each process, over its control channel |
+| starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
 | ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
 | ingest worker | the logs read-write, the control database read-only | the ingest front |
 | ingest ACL server | the control database, read-only | the ingest front |
@@ -27,7 +27,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query ACL server | the control database, read-only | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
-| verifier | the logs and the indexes, read-only, the progress page | the starter alone |
+| verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `query-front`, `query-worker`, `query-acl`, `indexer`, `verifier` and
@@ -361,27 +361,25 @@ learns that one was injected.
     `chaos.squeeze.duration`, so the kernel reclaims and throttles it
     without killing it.
 - `slow` and `squeeze` need the cpu and the memory controller. Without one,
-  the starter reports it and never draws that fault.
+  the starter never draws that fault.
 - A fault that lasts ends when its duration passes, when its group
   restarts, and when the server stops, so no process starts or drains
-  under one. A cap that cannot be lifted is tried again every second. The starter lifts every process's `cpu.max` and `memory.high`
-  as it starts, which also ends a fault a crashed starter left.
+  under one. A cap that cannot be lifted is tried again every second. The
+  starter lifts every process's `cpu.max` and `memory.high` as it starts,
+  which also ends a fault a crashed starter left.
 - Injections come at intervals drawn from the exponential distribution
   whose mean is `chaos.interval`, from a generator seeded with
   `chaos.seed`, or with a seed the starter draws and reports. One seed
   makes the same draws.
 - A fault is injected only into a process whose group has run for
   `chaos.settle`, has none of its processes down or being killed, no
-  restart pending and no fault that lasts, while the server has gone `chaos.settle` without a
-  kill under memory pressure, and never while the server stops. An
-  injection due when no process qualifies is dropped.
+  restart pending and no fault that lasts, while the server has gone
+  `chaos.settle` without a kill under memory pressure, and never while the
+  server stops. An injection due when no process qualifies is dropped.
 - The starter reports an injection before it makes it, and marks an
   indexer it injects a fault into, so that the indexer's failure is no
   entry's. The mark lasts until the next indexer starts. A kill under
   memory pressure while a `squeeze` lasts marks the indexer it kills too.
-- The exits and the restart that a fault causes are reported as injected,
-  at a lower level than a failure, while the fault lasts or until its
-  group restarts.
 - `leashed` makes every draw and reports each injection without making
   it.
 - A skip while chaos runs stops every injection until the starter
