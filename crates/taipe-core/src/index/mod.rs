@@ -4,6 +4,7 @@ mod indexer;
 mod indexes;
 mod memory;
 mod trigram;
+mod verify;
 mod watch;
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
 pub use strum::VariantArray;
 pub use trigram::{NulInTerm, match_expression, trigrams};
+pub use verify::{Checked, Finding, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};

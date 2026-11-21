@@ -159,49 +159,12 @@ fn agrees(log: &dyn LogRead, checkpoint: Checkpoint) -> Result<bool, StorageErro
 mod tests {
 
     use super::*;
-    use crate::index::{
-        Doc, DocId, DocRef, IndexRead, KeyRef, Kind, MAX_ID_BYTES, MemoryIndex, Parser, Skips,
-    };
+    use crate::index::conformance::Words;
+    use crate::index::{Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, MemoryIndex, Skips};
     use crate::log::conformance::{push, stream};
-    use crate::log::{Entry, Harness, MemoryLog, TopicId};
+    use crate::log::{Harness, MemoryLog, TopicId};
 
     const TOPIC: TopicId = TopicId([1; 16]);
-
-    /// Parses `key kind call tool text`, with `-` for no call or tool; the
-    /// kind is `call`, `output` or anything else for `Other`.
-    struct Words;
-
-    impl Parser for Words {
-        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
-            let crate::log::Kept::Whole(bytes) = &entry.kept else {
-                panic!("test lines are whole");
-            };
-            let line = std::str::from_utf8(bytes).unwrap().trim_end();
-            let [key, kind, call, tool, text] = line.splitn(5, ' ').collect::<Vec<_>>()[..] else {
-                panic!("malformed test line {line:?}");
-            };
-            let some = |word: &'b str| (word != "-").then_some(word);
-            out.push(DocRef {
-                id: DocId {
-                    lsn: entry.lsn,
-                    n: 0,
-                },
-                key: KeyRef::Record(key),
-                ts: None,
-                session: None,
-                agent: None,
-                kind: match kind {
-                    "call" => Kind::ToolCall,
-                    "output" => Kind::ToolOutput,
-                    _ => Kind::Other,
-                },
-                tool: some(tool),
-                call: some(call),
-                text,
-                truncated: false,
-            });
-        }
-    }
 
     fn words() -> Harness {
         Harness::from("words")

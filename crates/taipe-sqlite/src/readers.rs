@@ -82,8 +82,10 @@ impl Readers for SqliteReaders {
 mod tests {
     use std::fs;
 
-    use taipe_core::index::conformance::Lines;
-    use taipe_core::index::{Header, IndexWrite, Indexer, Parsers, Step, Watch};
+    use taipe_core::index::conformance::{Lines, Words};
+    use taipe_core::index::{
+        DocId, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers, Step, Verifier, Watch,
+    };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
     use taipe_core::search::{Interrupt, Query, Readers};
@@ -91,7 +93,8 @@ mod tests {
 
     use super::SqliteReaders;
     use crate::{
-        SqliteIndex, SqliteLog, SqliteLogs, SqliteReader, create_index, index_path, log_path,
+        SqliteIndex, SqliteIndexReader, SqliteLog, SqliteLogs, SqliteReader, create_index,
+        index_path, log_path,
     };
 
     const TOPIC: TopicId = TopicId([1; 16]);
@@ -133,6 +136,48 @@ mod tests {
             .read(Lsn(0), ReadLimit::UNLIMITED)
             .unwrap()
             .len()
+    }
+
+    #[test]
+    fn a_read_only_index_checks_out_against_its_log() {
+        let data = TempDir::new().unwrap();
+        let words = || Parsers::new(1).with(Harness::from("words"), Box::new(Words));
+        let lines: Vec<String> = [
+            "k1 call x Bash run",
+            "k2 output x - ran",
+            "k1 other - - copy",
+            "k3 output y - early",
+            "k4 call y Read read",
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+        push(
+            SqliteLogs::new(data.path()).create(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "words",
+            &lines,
+        );
+        let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
+        let mut index = create_index(data.path(), TOPIC).unwrap();
+        let indexer = Indexer::new(words(), ReadLimit::entries(2));
+        indexer.recover(&log, &mut index).unwrap();
+        while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
+
+        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+        let checked = Verifier::new(words(), ReadLimit::UNLIMITED)
+            .check(&log, &reader, Lsn(0), Lsn(5), &())
+            .unwrap();
+        assert_eq!((checked.upto, checked.findings), (Lsn(5), Vec::new()));
+        let first = DocId { lsn: Lsn(1), n: 0 };
+        assert_eq!(
+            reader.copy_of(KeyRef::Record("k1"), 0).unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            reader.first_call("x").unwrap(),
+            Some((first, Some("Bash".to_owned())))
+        );
     }
 
     #[test]

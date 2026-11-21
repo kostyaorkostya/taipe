@@ -562,6 +562,42 @@ pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
 
 /// Parses each whole line as one [`Kind::Other`] doc of its text, without
 /// the newline.
+/// Parses `key kind call tool text`, with `-` for no call or tool; the
+/// kind is `call`, `output` or anything else for `Other`.
+pub struct Words;
+
+impl Parser for Words {
+    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        let Kept::Whole(bytes) = &entry.kept else {
+            panic!("test lines are whole");
+        };
+        let line = std::str::from_utf8(bytes).unwrap().trim_end();
+        let [key, kind, call, tool, text] = line.splitn(5, ' ').collect::<Vec<_>>()[..] else {
+            panic!("malformed test line {line:?}");
+        };
+        let some = |word: &'b str| (word != "-").then_some(word);
+        out.push(DocRef {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Record(key),
+            ts: None,
+            session: None,
+            agent: None,
+            kind: match kind {
+                "call" => Kind::ToolCall,
+                "output" => Kind::ToolOutput,
+                _ => Kind::Other,
+            },
+            tool: some(tool),
+            call: some(call),
+            text,
+            truncated: false,
+        });
+    }
+}
+
 pub struct Lines;
 
 impl Parser for Lines {
