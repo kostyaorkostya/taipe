@@ -25,14 +25,5 @@ holds the log's writer lock
 - Removing a topic's data is removing its two directories
   ([ADR 0014](0014-deleted-topics-keep-their-row.md)).
 
-## Invariants
-
-- A log holds the id of its topic, and a log that holds another id is
-  refused.
-- The ingest worker creates a log only for a topic the registry lists, so
-  a request naming any other topic cannot make it create a file.
-- An index's header holds its topic's seed, and an index paired with
-  another topic's log is emptied.
-
 [spec/storage.md](../spec/storage.md) gives the paths and what each
 database holds.

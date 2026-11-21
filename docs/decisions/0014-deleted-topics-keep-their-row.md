@@ -30,12 +30,5 @@ log. [spec/registry.md](../spec/registry.md) and
 
 ## Invariants
 
-- No process removes a log for a topic the registry does not mark deleted.
-- Removal is asked of every deleted topic on every sync, whether or not
-  its log is still listed, so a removal cut short is finished.
-- Once the ingest worker has read the mark it refuses the topic, even
-  while its log remains.
 - Without a `logs/` tree the indexer removes no index, so a misconfigured
   data directory costs no rebuild.
-- A deleted topic's id is never given again
-  ([ADR 0013](0013-registry-is-a-fold-over-audited-changes.md)).

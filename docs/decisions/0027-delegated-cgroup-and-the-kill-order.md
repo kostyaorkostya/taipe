@@ -68,14 +68,9 @@ is also its `memory.low`, so that reclaim takes from the others first.
 
 ## Invariants
 
-- The starter changes only a cgroup marked `user.delegate=1` that holds
-  no process but its own.
 - The binary never holds the right to move processes between cgroups: the
   descriptor through which a process joins its cgroup is the starter's
   and is close-on-exec.
-- Under `auto` the server runs with or without each kernel feature, and
-  reports each one it runs without.
-- The starter never kills the ingest worker for memory.
 
 ## References
 

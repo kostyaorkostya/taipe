@@ -35,11 +35,3 @@ timeouts, and [spec/index.md](../spec/index.md) the placeholder doc.
   applied costs one more failure to find the entry again.
 - A failure while a batch is written, slow storage or an out-of-memory
   kill, is no entry's and costs no entry a skip.
-
-## Invariants
-
-- The indexer beats before each entry it parses, naming it, and names
-  none while it does anything else. It never knows who listens.
-- The watchdog never parses anything.
-- A skipped entry has a doc in the index, stored with the batch the
-  entry belongs to.

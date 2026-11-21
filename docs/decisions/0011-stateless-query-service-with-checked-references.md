@@ -36,16 +36,3 @@ synthesis, and no LLM runs on the server.
 - A cursor is bound to its search only by what it carries. The query CLI
   wraps it with a fingerprint of the search, so one passed to another
   search is refused.
-
-## Invariants
-
-- Every hit and cursor that leaves the server carries the topic chain at
-  each LSN it holds.
-- A stale reference is an error, never a silent resolution to another
-  entry. The one exception is an excluded entry the index does not hold at
-  the page's position: it is ignored and reported by its place in the
-  list.
-- A cursor from another order, or whose checkpoint the index no longer
-  holds, is refused.
-- A search reads one state of the index, so a rewind meanwhile cannot
-  tear a page.

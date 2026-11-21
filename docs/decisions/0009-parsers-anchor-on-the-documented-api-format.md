@@ -31,13 +31,6 @@ and taipe keeps working across releases without changes of its own.
   is to be classified wrongly, or to crash or stall the indexer
   ([ADR 0025](0025-parser-crashes-are-handled-by-the-watchdog.md)).
 
-## Invariants
-
-- Every entry yields at least one doc or is left out by a rule that
-  [spec/index.md](../spec/index.md) names.
-- Records deserialize into typed structs with `serde_json`'s depth limit
-  kept, never through a `serde_json::Value`, which skips the limit.
-
 [spec/index.md](../spec/index.md) gives the mapping from records to docs,
 what is never indexed and the limits on hostile input;
 [harnesses/claude-code.md](../harnesses/claude-code.md) records what is

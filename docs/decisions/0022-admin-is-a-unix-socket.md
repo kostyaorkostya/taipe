@@ -26,14 +26,3 @@ topic takes an identity, as for any other client.
   version of the protocol.
 - The audit log names who made a change by the Unix user the socket's
   peer credentials give, not by an identity.
-
-## Invariants
-
-- Only the admin server serves the admin socket, and only it writes the
-  control database
-  ([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
-- The admin server never holds the server's private key: the starter
-  hands it the public half, for the credentials it issues.
-- The server stores public keys only. `issue` prints the credential and
-  does not keep the private key.
-- A socket the starter binds is left to the starter's user alone.

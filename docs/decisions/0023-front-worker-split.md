@@ -45,7 +45,6 @@ other front. Only the admin server, behind the admin socket, can.
 
 ## Invariants
 
-- The process reachable from the network opens no database.
 - Workers and ACL servers decode what a front sends, so the internal
   decoders are fuzzed as the wire's are.
 - postcard decodes without a depth limit and trusts the length of a
@@ -59,7 +58,6 @@ other front. Only the admin server, behind the admin socket, can.
   only as an id to compare, and checks the table's seals and size before
   it maps it: a front that shrank the table would make the worker's next
   load fault with `SIGBUS`.
-- Descriptors handed to the wrong process fail on the first exchange.
 
 ## References
 

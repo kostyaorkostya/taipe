@@ -55,17 +55,9 @@ a close deadline that does not depend on how far a hello got.
 
 ## Invariants
 
-- No length goes on the wire in the clear.
-- The server never reacts to a bad hello at a protocol boundary: it reads
-  and discards, and the connection closes when the client gives up or at
-  a deadline counted from accept. The deadline is the same whether the
-  server still waits for a hello or already discards one, and each front
-  draws it once, when it starts, as obfs4 does, so neither when a
-  connection closes nor how that varies between connections reveals how
-  far its hello got.
-- The server's public key is derived from its private key, never
-  configured.
-- A probe makes the server hold at most a hello's worth of bytes.
+- Each front draws its close deadline once, when it starts, as obfs4
+  does, so neither when a connection closes nor how that varies between
+  connections reveals how far its hello got.
 
 ## References
 

@@ -23,13 +23,3 @@ what `show` reads and its size limits.
   then refused as stale, and the context stops there.
 - A doc longer than its share of the answer is read in pages: text cut
   short says where it continues, and `show` can start there.
-
-## Invariants
-
-- The query worker never parses an entry.
-- Every entry the indexer applied has something to show: a line that does
-  not parse is a doc of its raw text
-  ([ADR 0009](0009-parsers-anchor-on-the-documented-api-format.md)), and an
-  entry that crashed the indexer is a doc saying so
-  ([ADR 0025](0025-parser-crashes-are-handled-by-the-watchdog.md)).
-- One `show` answer is one wire message.

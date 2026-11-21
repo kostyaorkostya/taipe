@@ -48,21 +48,6 @@ and frame layouts.
   volume is needed: ChaCha20-Poly1305 has none, and snow fails, rather
   than wraps, at nonce 2⁶⁴ − 1.
 
-## Invariants
-
-- The server sends nothing on a connection before it has accepted the
-  hello.
-- The prologue names the service and the major version, so mismatched
-  peers fail the handshake (Noise §6), and a hello recorded on one
-  listener is not answered by the other, though both hold the same static
-  key.
-- A client never falls back to an older major version after a silent
-  server: an attacker who drops its packets could force the downgrade.
-- A public key of small order is refused, whether issued or granted, and
-  the handshake fails any exchange that yields zero, as WireGuard's does.
-  Every X25519 exchange with such a key yields zero, so anyone who knows
-  the server's public key could complete a handshake as its identity.
-
 ## References
 
 - Noise Protocol Framework, revision 34:

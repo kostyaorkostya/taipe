@@ -37,15 +37,4 @@ two writers' restarts together. [spec/storage.md](../spec/storage.md) and
 
 ## Invariants
 
-- Each process writes only the tree it owns; the fronts, the ACL servers
-  and the query worker write none.
-- A process opens a database either read-only or read-write, never both:
-  SQLite keeps one `-shm` mapping per database file in a process, made by
-  the first connection to open it.
-- A reader needs no write access where a database lives.
-- A revocation takes effect on the next request, not after a poll
-  interval.
-- A topic's first append never waits for a poll, and a front cannot make
-  the ingest worker create a log for a topic the registry does not list.
-- The process that writes a database checkpoints it, so steady readers
-  cannot make its WAL grow without bound.
+- A topic's first append never waits for a poll.

@@ -18,13 +18,6 @@ calls its per-directory transcript folders projects.
 - Moving a client to another topic means adding a new identity, not
   changing the one it has.
 
-## Invariants
-
-- An identity that can read, search or write has exactly one topic, which
-  never changes. One with only `admin` has none.
-- No message of the wire protocol carries a topic or an identity for the
-  server to act as.
-
 [spec/registry.md](../spec/registry.md) states the rules a change to an
 identity must pass, and [ADR 0008](0008-a-database-pair-per-topic.md) how
 the boundary is kept on disk.

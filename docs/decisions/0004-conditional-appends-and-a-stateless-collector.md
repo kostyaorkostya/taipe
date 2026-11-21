@@ -37,14 +37,6 @@ retry, which the condition makes safe.
   be retried, such as SQLite's busy wait, and what remains fails the
   request.
 
-## Invariants
-
-- A head and the entries it covers commit together.
-- Within a generation entries are contiguous: their byte offsets follow
-  each other, and `seq` numbers them from 0.
-- The generation chain starts from the same value in every topic, because
-  the collector computes it too and never learns its topic.
-
 [spec/log.md](../spec/log.md) has the table that decides an append, and
 [spec/collector.md](../spec/collector.md) how the collector resumes. The
 collector's recovery tests kill, restart, truncate and rewrite, and check

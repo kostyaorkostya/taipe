@@ -38,12 +38,3 @@ and how it adopts it.
   one build ([ADR 0023](0023-front-worker-split.md)).
 - A change to the configuration file takes effect when the server is
   restarted, not when one of its processes is.
-
-## Invariants
-
-- A process holds only the descriptors named for it.
-- A process adopts its descriptors before it opens any of its own.
-- All processes of a run have one build and one configuration. The build
-  id every channel hello carries is drawn at random by the starter, so
-  descriptors that reached a process of another run fail too.
-- A dead starter takes its processes down.

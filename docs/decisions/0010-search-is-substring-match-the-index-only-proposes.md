@@ -51,17 +51,9 @@ implementation returns exactly the pages the index-free reference,
 
 ## Invariants
 
-- `fold` in `crates/taipe-core/src/search/fold.rs` folds case exactly as
-  the bundled SQLite's trigram tokenizer does, and a test compares the two
-  over every codepoint the tables cover.
-- For generated logs and queries, the FTS5 implementation returns the same
-  pages as `GrepSearch`.
-- A term never reaches FTS5 as syntax: it is split into trigrams, each
-  quoted, joined with `AND`.
 - The FTS5 table is updated in the same transaction as the docs rows it
   covers, by the one code path that writes them. Lobsters' index sync lived
   in application hooks that their bulk load skipped.
-- FTS5's `snippet()` and `bm25()` are never called.
 
 ## References
 

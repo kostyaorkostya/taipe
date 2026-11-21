@@ -24,15 +24,5 @@ the log's writer lock.
   tool call with the same call id, and if that has not been indexed yet
   the tool stays unknown.
 
-## Invariants
-
-- The index up to an LSN is the same however its entries were batched: a
-  parser sees one entry, and copies and tool lookups resolve only against
-  earlier LSNs. A rewind can therefore land inside a batch.
-- Docs are never changed after they are applied, and only a rewind removes
-  any, so the docs up to a position stay the same while the index grows.
-- An index only ever extends the topic chain it covers: the indexer
-  relinks the topic chain over the entries it reads.
-
 [spec/index.md](../spec/index.md) states the fold and the parser contract;
 [ADR 0008](0008-a-database-pair-per-topic.md) covers the files.

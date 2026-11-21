@@ -36,18 +36,6 @@ no longer agrees with what the holder saw.
   times a day, and `issue` prints a credential that should not outlive its
   row.
 
-## Invariants
-
-- Nothing outside a log's database trusts a bare LSN.
-- The seed derives from the topic's id, so the topic chains of different
-  topics disagree from LSN 0, and an index records the seed to notice
-  being paired with another topic's log.
-- The generation chain and the topic chain are keyed apart, so no value of
-  one can pass for a value of the other.
-- The log's writer reads the last topic chain inside the append's
-  transaction and does not cache it, so a rolled-back append leaves
-  nothing ahead of the database.
-
 [spec/log.md](../spec/log.md) gives both chains byte for byte.
 
 ## References

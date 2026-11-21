@@ -43,15 +43,11 @@ is accepted.
 
 ## Invariants
 
-- A hello carries the client's clock and padding, and nothing else.
 - Every hello an ACL server accepted is either in its record or at or
   below the identity's horizon, whatever the server's clock does.
 - What is recorded is the handshake hash after the hello, which covers
   only what the hello binds: the same hello encoded differently on the
   wire has the same hash.
-- Each front's ACL server keeps its own record, and the two listeners
-  hold the same static key, so the prologue names the service: a hello
-  sent to one listener fails its AEAD at the other.
 
 ## References
 

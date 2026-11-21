@@ -29,12 +29,6 @@ machines as the fronts on compio.
 
 ## Invariants
 
-- No protocol code touches a socket, a clock or a thread: bytes and the
-  current time go in; bytes to send, decoded messages and the next
-  deadline come out.
-- A connection that stops without its end message is truncated.
-- Every request carries an id that its response repeats, and responses
-  come in the order of their requests.
 - The messages are linted with `buf lint`, and `buf.yaml` configures
   `buf breaking` for protobuf's evolution rules. While taipe is
   pre-release the messages change in place, as `AGENTS.md` says. Either

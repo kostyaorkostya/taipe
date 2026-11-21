@@ -44,7 +44,6 @@ qualify as rules.
   with one of a finite set of literals. The bound keeps redaction linear
   in the line's length; the literal is what the prefix cut of a stub looks
   for, and keeps rules precise.
-- No rules are built in: the server's configuration holds the whole list.
 - A dictionary is trained only on stored entries read back from the log,
   after redaction. One trained on lines as they arrive would keep secrets
   that redaction removed from the entries.

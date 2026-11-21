@@ -30,11 +30,6 @@ a quantum computer later. The KEM is ML-KEM-768 (FIPS 203), from
   KEM's messages by what the resolver's KEM reports, so taipe's resolver
   supplies ML-KEM-768 under that name.
 
-## Invariants
-
-- The protocol name is not evidence of the KEM in use.
-- The KEM's public key and ciphertext never travel in the clear.
-
 ## References
 
 - Noise HFS, the hybrid forward secrecy modifier:

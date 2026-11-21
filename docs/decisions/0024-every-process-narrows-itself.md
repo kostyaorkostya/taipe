@@ -40,19 +40,9 @@ leaves unenforced.
 
 ## Invariants
 
-- A process narrows itself once it has read its configuration and set up
-  its reporting, and before its start signal or anything from a peer.
-- `clone` is allowed only to make a thread, and no process of the server
-  but the starter makes a socket.
-- Landlock gives each writer its own tree and every other process read
-  access at most. A front is given no path. A writer's rights include
-  truncation (Landlock ABI 3), since SQLite truncates `-shm` and the
-  checkpointer `-wal`, and removal, since switching a new database to WAL
-  passes through a rollback journal.
-- The collector never follows a symlink and opens regular files only, so
-  a misconfigured or hostile tree cannot make it read anything outside
-  its roots. It ships bytes and does not parse them. Narrowed, it can
-  create, change or remove no file and make no process.
+- A writer's Landlock rights include truncation (Landlock ABI 3), since
+  SQLite truncates `-shm` and the checkpointer `-wal`, and removal, since
+  switching a new database to WAL passes through a rollback journal.
 
 ## References
 

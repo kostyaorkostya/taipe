@@ -28,18 +28,6 @@ refusals.
 
 ## Invariants
 
-- `check` decides every change the same way for the in-memory registry
-  and the SQLite one. A refused change stores nothing.
-- A change commits with its audit record in one transaction.
-- The control database keeps a row for every topic and identity it ever
-  held. Deleting and revoking mark the row.
-- `check` refuses an id or a key that the registry ever held. Names are
-  unique only among live topics and among live identities, so a deleted
-  topic's name can be given again, and are at most 128 bytes, so that a
-  page of them fits one message.
-- The registry holds public keys only. `issue` prints the credential once
-  and the private key is not kept. A credential holds no address: the
-  server knows only the address it listens on, not the one each client
-  dials.
-- An identity keeps the topic it was added with
-  ([ADR 0001](0001-topic-is-the-isolation-unit.md)).
+- Names are at most 128 bytes, so that a page of them fits one message.
+- A credential holds no address: the server knows only the address it
+  listens on, not the one each client dials.

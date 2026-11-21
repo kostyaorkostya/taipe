@@ -34,13 +34,4 @@ server's place.
 
 ## Invariants
 
-- `authorize` is a pure function of a registry. It denies an unknown or
-  revoked identity, a missing capability and a deleted topic.
-- A front passes a request to its worker only after its ACL server
-  allowed it.
-- An ACL server denies every access but its listener's, and refuses the
-  handshake of an identity that holds none of them. An identity that
-  holds an access of each listener is accepted by both.
-- The two listeners never share an accepted hello: their prologues differ
-  ([ADR 0019](0019-hello-replay-refused-by-a-recorded-window.md)).
-- No request is answered from a registry older than the control database.
+- An identity that holds an access of each listener is accepted by both.
