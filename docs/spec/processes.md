@@ -158,15 +158,9 @@ Each process narrows itself with Landlock and seccomp
 - A filter cannot see the operations an io_uring ring carries, so
   `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
   poll driver.
-- The collector and the query CLI narrow themselves the same way, each
-  once it has read its configuration and credential and resolved the
-  server, while it has one thread. Both make TCP sockets, and Landlock
-  holds them to connecting to the server's port. The collector keeps
-  reading its roots and the journal's socket when it reports there, and
-  its filter adds opening and listing files and directories, inotify and
-  waiting on many descriptors: it can create, change or remove no file
-  and make no process. `io_uring_setup` fails in it as in the fronts.
-  The query CLI keeps no file ([search.md](search.md)).
+- The collector and the query CLI narrow themselves the same way.
+  [collector.md](collector.md) and [search.md](search.md) state what each
+  keeps.
 
 ## Channels
 
