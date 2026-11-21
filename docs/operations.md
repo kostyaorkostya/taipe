@@ -70,7 +70,9 @@ and how to turn each on.
 | `chaos.interval` | Mean time between injections. | `1h` |
 | `chaos.settle` | How long a group runs, and the server goes without a kill under memory pressure, before a fault is injected into it. | `10m` |
 | `chaos.seed` | Seed of the draws, so that a run can be replayed. Unset, the starter draws one and reports it. | unset |
-| `chaos.kill.<process>` | Weight of the process in the choice of the one to kill. A mode other than `off` needs one above 0. | 0 |
+| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0. | 0 |
+| `chaos.stop.duration`, `chaos.slow.duration`, `chaos.squeeze.duration` | How long a stop, a slowdown or a squeeze lasts. | `10s` |
+| `chaos.slow.cpus` | CPUs a slowed process gets, above 0 and at most 65536. | 0.1 |
 
 Each front also has an `accepting` section (`ingest.front.accepting`,
 `query.front.accepting`):
@@ -266,9 +268,11 @@ Events an operator acts on:
 
 Chaos reports as it starts, with its mode and seed, and reports each
 injection before it is made, with the process, the fault and its number,
-as `injecting a fault`, or as `would inject a fault` when leashed. The
-exits and the restart it causes are reported at `info` with `injected`, so
-they are told from failures.
+as `injecting a fault`, or as `would inject a fault` when leashed, and
+with the duration of a fault that lasts; such a fault's end is reported as
+`ending a fault`. The exits and the restart a fault causes are reported at
+`info` with `injected`, so they are told from failures. Without the cpu or
+the memory controller, chaos reports that it cannot slow down or squeeze.
 
 ## Restarts
 

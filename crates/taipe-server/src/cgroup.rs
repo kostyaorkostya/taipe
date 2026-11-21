@@ -51,6 +51,7 @@ impl Cgroups {
     const KILL: &str = "cgroup.kill";
     const MEMORY_MAX: &str = "memory.max";
     const MEMORY_LOW: &str = "memory.low";
+    const MEMORY_HIGH: &str = "memory.high";
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
     const MEMORY_EVENTS: &str = "memory.events";
@@ -217,15 +218,38 @@ impl Cgroups {
             let leaf = self.leaf(process);
             if memory {
                 self.set(&leaf.join(Self::MEMORY_MAX), set.memory)?;
+                self.set(&leaf.join(Self::MEMORY_HIGH), Self::MAX)?;
                 if let Some(low) = set.memory_low {
                     self.set(&leaf.join(Self::MEMORY_LOW), low)?;
                 }
             }
             if cpu {
                 self.set(&leaf.join(Self::CPU_WEIGHT), set.cpu_weight)?;
+                self.set(&leaf.join(Self::CPU_MAX), Self::MAX)?;
             }
         }
         Ok(())
+    }
+
+    /// Caps the CPU of `process` at `cpus`, or lifts the cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing `cpu.max`.
+    pub fn throttle(&self, process: Process, cpus: Option<f64>) -> Result<(), CgroupError> {
+        let max = cpus.map_or(Self::MAX.to_owned(), Self::cpu_max);
+        Self::write(&self.leaf(process).join(Self::CPU_MAX), max)
+    }
+
+    /// Makes the kernel reclaim the memory of `process` past `bytes`,
+    /// throttling it meanwhile, or lifts that.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing `memory.high`.
+    pub fn squeeze(&self, process: Process, bytes: Option<u64>) -> Result<(), CgroupError> {
+        let high = bytes.map_or(Self::MAX.to_owned(), |bytes| bytes.to_string());
+        Self::write(&self.leaf(process).join(Self::MEMORY_HIGH), high)
     }
 
     /// Returns the `cpu.max` of `cpus` CPUs: the quota and period in
@@ -459,11 +483,34 @@ mod tests {
         assert_eq!(read(&server.join("indexer/memory.max")), GIB.to_string());
         assert!(!server.join("indexer/memory.low").exists());
         assert_eq!(read(&server.join("indexer/cpu.weight")), "50");
+        assert_eq!(read(&server.join("indexer/cpu.max")), "max");
+        assert_eq!(read(&server.join("indexer/memory.high")), "max");
         assert_eq!(
             read(&server.join("ingest-worker/memory.low")),
             floor.to_string()
         );
         assert_eq!(read(&server.join("ingest-worker/cpu.weight")), "100");
+    }
+
+    #[test]
+    fn a_process_is_throttled_and_squeezed_until_lifted() {
+        let config = config();
+        let root = delegated("cpu memory\n");
+        let cgroups = Cgroups::take_over(root.path()).unwrap();
+        let limits = Limits::new(&config, None, 16 * GIB).unwrap();
+        cgroups.limit(&config.resources, &limits).unwrap();
+        let leaf = root.path().join("server/query-worker");
+        cgroups.throttle(Process::QueryWorker, Some(0.25)).unwrap();
+        cgroups.squeeze(Process::QueryWorker, Some(GIB)).unwrap();
+        assert_eq!(read(&leaf.join("cpu.max")), "25000 100000");
+        assert_eq!(read(&leaf.join("memory.high")), GIB.to_string());
+        cgroups.throttle(Process::QueryWorker, None).unwrap();
+        cgroups.squeeze(Process::QueryWorker, None).unwrap();
+        assert_eq!(read(&leaf.join("cpu.max")), "max");
+        assert_eq!(read(&leaf.join("memory.high")), "max");
+        fs::remove_dir_all(&leaf).unwrap();
+        assert!(cgroups.throttle(Process::QueryWorker, None).is_err());
+        assert!(cgroups.squeeze(Process::QueryWorker, None).is_err());
     }
 
     #[test]
@@ -535,7 +582,7 @@ mod tests {
     #[test]
     fn a_limit_the_kernel_refuses_fails_only_a_server_that_requires_it() {
         type Break = fn(&Path);
-        let cases: [(Break, &str); 6] = [
+        let cases: [(Break, &str); 8] = [
             (
                 |root| fs::create_dir(root.join("server/memory.max")).unwrap(),
                 "memory.max",
@@ -559,6 +606,14 @@ mod tests {
             (
                 |root| fs::create_dir(root.join("server/indexer/cpu.weight")).unwrap(),
                 "indexer/cpu.weight",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/indexer/memory.high")).unwrap(),
+                "indexer/memory.high",
+            ),
+            (
+                |root| fs::create_dir(root.join("server/indexer/cpu.max")).unwrap(),
+                "indexer/cpu.max",
             ),
         ];
         for (break_it, file) in cases {

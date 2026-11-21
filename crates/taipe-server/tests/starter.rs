@@ -283,6 +283,121 @@ async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
     assert!(server.wait().success());
 }
 
+fn state(pid: i32) -> char {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let (_, after) = stat.rsplit_once(") ").unwrap();
+    after.chars().next().unwrap()
+}
+
+const STOP: &str = "[chaos]\nmode = \"on\"\ninterval = \"200ms\"\nsettle = \"1s\"\nseed = 7\n\
+                    [chaos.stop]\nduration = \"1s\"\ningest-worker = 1\n";
+
+#[compio::test]
+async fn chaos_stops_a_process_for_a_while_and_continues_it() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), STOP);
+    let worker = server.pid_of("ingest-worker");
+
+    let injected = server.reported("injecting a fault", 1);
+    assert_eq!(injected[0]["fields"]["fault"], "stop");
+    assert_eq!(injected[0]["fields"]["duration"], "1s");
+    assert_eq!(state(worker), 'T');
+    let ended = server.reported("ending a fault", 1);
+    assert_eq!(ended[0]["fields"]["role"], "ingest-worker");
+    assert_ne!(state(worker), 'T');
+    assert_eq!(server.pid_of("ingest-worker"), worker);
+
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"first\":1}\n")
+        .await;
+    collector.finish().await;
+    let lines = Arc::clone(&server.lines);
+    let restarted = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line["fields"]["message"] == "restarting");
+    assert!(!restarted);
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
+#[test]
+fn a_group_restarting_ends_its_faults_before_its_processes_start_again() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let long = STOP.replace("duration = \"1s\"", "duration = \"1h\"");
+    let server = Server::start(dir.path(), &long);
+    let worker = server.pid_of("ingest-worker");
+    server.reported("injecting a fault", 1);
+    assert_eq!(state(worker), 'T');
+
+    signal(server.pid_of("ingest-front"), Signal::KILL);
+    server.reported("ending a fault", 1);
+    server.reported("spawned", 11);
+    let restarted = server.pid_of("ingest-worker");
+    assert_ne!(restarted, worker);
+    assert_ne!(state(restarted), 'T');
+    let lines = Arc::clone(&server.lines);
+    {
+        let lines = lines.lock().unwrap();
+        let at = |message: &str| {
+            lines
+                .iter()
+                .position(|line| line["fields"]["message"] == message)
+                .unwrap()
+        };
+        let respawned = lines
+            .iter()
+            .rposition(|line| line["fields"]["message"] == "spawned")
+            .unwrap();
+        assert!(at("ending a fault") < respawned);
+    }
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
+#[test]
+fn a_server_stopping_ends_the_faults_that_last() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let front = STOP
+        .replace("duration = \"1s\"", "duration = \"1h\"")
+        .replace("ingest-worker = 1", "ingest-front = 1");
+    let server = Server::start(dir.path(), &front);
+    let front = server.pid_of("ingest-front");
+    server.reported("injecting a fault", 1);
+    assert_eq!(state(front), 'T');
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    let lines = lines.lock().unwrap();
+    let ended = lines
+        .iter()
+        .position(|line| line["fields"]["message"] == "ending a fault")
+        .unwrap();
+    let stopping = lines
+        .iter()
+        .position(|line| line["fields"]["message"] == "stopping")
+        .unwrap();
+    assert!(ended > stopping);
+    let front_exited = lines.iter().any(|line| {
+        line["fields"]["message"] == "exited"
+            && line["fields"]["role"] == "ingest-front"
+            && line["fields"]["pid"] == front
+    });
+    assert!(front_exited, "{lines:#?}");
+}
+
 #[test]
 fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
     let dir = TempDir::new().unwrap();

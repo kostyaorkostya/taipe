@@ -35,7 +35,7 @@ use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::cgroup::{CgroupError, Cgroups, Controller};
-use crate::chaos::{Chaos, ChaosMode, Injection};
+use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::pressure::Pressure;
@@ -158,6 +158,15 @@ impl Kind {
     fn name(self) -> &'static str {
         self.into()
     }
+
+    fn of(process: Process) -> Self {
+        match process {
+            Process::IngestFront | Process::IngestWorker | Process::IngestAcl => Self::Ingest,
+            Process::QueryFront | Process::QueryWorker | Process::QueryAcl => Self::Query,
+            Process::Indexer => Self::Indexer,
+            Process::Admin => Self::Admin,
+        }
+    }
 }
 
 struct Group {
@@ -203,8 +212,17 @@ struct Starter {
     data_cap: Option<u64>,
     oom_score_adj: i32,
     chaos: Option<Chaos>,
+    /// Faults injected that last, until they end.
+    lasting: Vec<Lasting>,
     /// When the starter last killed a process under memory pressure.
     pressed_at: Option<Instant>,
+}
+
+/// A fault injected into a process that ends at `until`.
+struct Lasting {
+    fault: Fault,
+    process: Process,
+    until: Instant,
 }
 
 impl Starter {
@@ -242,7 +260,7 @@ impl Starter {
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
-        let chaos = Self::chaos(&config)?;
+        let chaos = Self::chaos(&config, cgroups.as_ref())?;
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
         getrandom::fill(&mut build).map_err(io::Error::other)?;
@@ -275,14 +293,31 @@ impl Starter {
             data_cap,
             oom_score_adj: Self::own_oom_score_adj(),
             chaos,
+            lasting: Vec::new(),
             pressed_at: None,
         })
     }
 
-    fn chaos(config: &ServerConfig) -> io::Result<Option<Chaos>> {
+    fn chaos(config: &ServerConfig, cgroups: Option<&Cgroups>) -> io::Result<Option<Chaos>> {
         let chaos = &config.chaos;
         if chaos.mode == ChaosMode::Off {
             return Ok(None);
+        }
+        let possible = |fault: Fault| {
+            let needs = match fault {
+                Fault::Kill | Fault::Stop => return true,
+                Fault::Slow => Controller::Cpu,
+                Fault::Squeeze => Controller::Memory,
+            };
+            cgroups.is_some_and(|cgroups| cgroups.has(needs))
+        };
+        for &fault in Fault::VARIANTS {
+            if chaos.names(fault) && !possible(fault) {
+                warn!(
+                    fault = fault.name(),
+                    "chaos cannot inject this fault without its cgroup controller"
+                );
+            }
         }
         let seed = match chaos.seed {
             Some(seed) => seed,
@@ -290,7 +325,7 @@ impl Starter {
         };
         let mode: &'static str = chaos.mode.into();
         info!(mode, seed, interval = ?chaos.interval, settle = ?chaos.settle, "chaos");
-        Ok(Chaos::new(chaos, seed, Instant::now()))
+        Ok(Chaos::new(chaos, seed, Instant::now(), possible))
     }
 
     fn own_oom_score_adj() -> i32 {
@@ -387,18 +422,32 @@ impl Starter {
             return;
         };
         let floor = floor(process);
-        for member in self.groups.iter_mut().flat_map(|group| &mut group.members) {
+        let squeezing = self
+            .lasting
+            .iter()
+            .any(|lasting| lasting.fault == Fault::Squeeze);
+        if squeezing && process == Process::Indexer {
+            self.watchdog.injected();
+        }
+        let group = self.group_of(process);
+        group.injected |= squeezing;
+        let mut killed = false;
+        for member in &mut group.members {
             if member.role == process && member.status.is_none() {
                 warn!(
                     role = process.name(),
                     pid = member.child.id(),
                     resident,
                     floor,
+                    injected = squeezing,
                     "killing under memory pressure"
                 );
                 member.kill();
-                self.pressed_at = Some(Instant::now());
+                killed = true;
             }
+        }
+        if killed {
+            self.pressed_at = Some(Instant::now());
         }
     }
 
@@ -445,6 +494,7 @@ impl Starter {
             .chain(self.stop_deadline)
             .chain(heartbeat)
             .chain(self.chaos.as_ref().and_then(Chaos::deadline))
+            .chain(self.lasting.iter().map(|lasting| lasting.until))
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
@@ -503,6 +553,7 @@ impl Starter {
             );
             self.indexer().kill_rest();
         }
+        self.end_faults(|lasting| lasting.until <= Instant::now());
         self.inject_due(Instant::now());
         Ok(())
     }
@@ -529,6 +580,7 @@ impl Starter {
             !pressed
                 && groups.iter().any(|group| {
                     group.restart_at.is_none()
+                        && !group.injected
                         && settled(group.started)
                         && group.members.iter().any(|member| member.role == process)
                         && group
@@ -547,23 +599,100 @@ impl Starter {
             debug!("no process to inject a fault into");
             return;
         };
-        let (role, fault) = (process.name(), fault.name());
+        let chaos = &self.shared.config.chaos;
+        let duration = chaos.duration(fault);
+        let role = process.name();
+        let message = if leashed {
+            "would inject a fault"
+        } else {
+            "injecting a fault"
+        };
+        if let Some(duration) = duration {
+            info!(role, fault = fault.name(), number, ?duration, "{message}");
+        } else {
+            info!(role, fault = fault.name(), number, "{message}");
+        }
         if leashed {
-            info!(role, fault, number, "would inject a fault");
             return;
         }
-        info!(role, fault, number, "injecting a fault");
         if process == Process::Indexer {
             self.watchdog.injected();
         }
-        for group in &mut self.groups {
-            if group.members.iter().any(|member| member.role == process) {
-                group.injected = true;
-                for member in &mut group.members {
-                    if member.role == process {
-                        member.kill();
-                    }
+        let made = match fault {
+            Fault::Kill | Fault::Stop => Ok(()),
+            Fault::Slow => self.cgroup(|cgroups| cgroups.throttle(process, Some(chaos.slow.cpus))),
+            Fault::Squeeze => {
+                let floor = process.memory_floor(&self.shared.config);
+                self.cgroup(|cgroups| cgroups.squeeze(process, Some(floor)))
+            }
+        };
+        if let Err(error) = made {
+            warn!(role, fault = fault.name(), %error, "cannot inject the fault");
+            return;
+        }
+        let group = self.group_of(process);
+        group.injected = true;
+        for member in &mut group.members {
+            if member.role == process {
+                match fault {
+                    Fault::Kill => member.kill(),
+                    Fault::Stop => member.signal(Signal::STOP),
+                    Fault::Slow | Fault::Squeeze => {}
                 }
+            }
+        }
+        if let Some(duration) = duration {
+            self.lasting.push(Lasting {
+                fault,
+                process,
+                until: now + duration,
+            });
+        }
+    }
+
+    fn cgroup(
+        &self,
+        write: impl FnOnce(&Cgroups) -> Result<(), CgroupError>,
+    ) -> Result<(), CgroupError> {
+        self.cgroups.as_ref().map_or(Ok(()), write)
+    }
+
+    fn group_of(&mut self, process: Process) -> &mut Group {
+        let kind = Kind::of(process);
+        let at = Kind::VARIANTS
+            .iter()
+            .position(|&each| each == kind)
+            .expect("every kind is a variant");
+        &mut self.groups[at]
+    }
+
+    /// Ends the lasting faults that `ending` picks: continues a stopped
+    /// process and lifts a cap. A group whose processes all still run is
+    /// no longer counted as injected.
+    fn end_faults(&mut self, ending: impl Fn(&Lasting) -> bool) {
+        let (ended, lasting): (Vec<Lasting>, Vec<Lasting>) =
+            self.lasting.drain(..).partition(|lasting| ending(lasting));
+        self.lasting = lasting;
+        for Lasting { fault, process, .. } in ended {
+            let lifted = match fault {
+                Fault::Kill | Fault::Stop => Ok(()),
+                Fault::Slow => self.cgroup(|cgroups| cgroups.throttle(process, None)),
+                Fault::Squeeze => self.cgroup(|cgroups| cgroups.squeeze(process, None)),
+            };
+            let role = process.name();
+            if let Err(error) = lifted {
+                warn!(role, fault = fault.name(), %error, "cannot end the fault");
+            } else {
+                info!(role, fault = fault.name(), "ending a fault");
+            }
+            let group = self.group_of(process);
+            for member in &mut group.members {
+                if member.role == process && fault == Fault::Stop {
+                    member.signal(Signal::CONT);
+                }
+            }
+            if group.members.iter().all(|member| member.status.is_none()) {
+                group.injected = false;
             }
         }
     }
@@ -669,7 +798,9 @@ impl Starter {
             }
             self.groups[g].restart_at = None;
             self.groups[g].started = now;
-            match self.start(self.groups[g].kind) {
+            let kind = self.groups[g].kind;
+            self.end_faults(|lasting| Kind::of(lasting.process) == kind);
+            match self.start(kind) {
                 Ok(members) => {
                     self.groups[g].members = members;
                     self.groups[g].injected = false;
@@ -881,6 +1012,7 @@ impl Starter {
         self.stopping = true;
         self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
+        self.end_faults(|_| true);
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
@@ -912,6 +1044,7 @@ impl Starter {
 
     fn kill_all(&mut self) {
         self.stop_deadline = None;
+        self.end_faults(|_| true);
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
@@ -980,6 +1113,12 @@ impl Member {
             && let Err(error) = Control::Stop.send(&self.control)
         {
             warn!(role = self.role.name(), %error, "cannot ask to stop");
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        if self.status.is_none() && !self.killed {
+            let _ = pidfd_send_signal(&self.pidfd, signal);
         }
     }
 
@@ -1182,16 +1321,48 @@ mod tests {
     #[test]
     fn chaos_runs_as_configured_with_a_seed_drawn_when_none_is_given() {
         assert!(
-            Starter::chaos(&ServerConfig::for_test(""))
+            Starter::chaos(&ServerConfig::for_test(""), None)
                 .unwrap()
                 .is_none()
         );
         let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
-        let chaos = Starter::chaos(&ServerConfig::for_test(leashed))
+        let chaos = Starter::chaos(&ServerConfig::for_test(leashed), None)
             .unwrap()
             .unwrap();
         assert!(chaos.leashed());
         assert!(chaos.deadline().is_some());
+    }
+
+    #[test]
+    fn a_process_is_of_the_group_it_starts_and_fails_with() {
+        let kinds: Vec<Kind> = Process::VARIANTS
+            .iter()
+            .map(|&process| Kind::of(process))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Ingest,
+                Kind::Ingest,
+                Kind::Ingest,
+                Kind::Query,
+                Kind::Query,
+                Kind::Query,
+                Kind::Indexer,
+                Kind::Admin
+            ]
+        );
+    }
+
+    #[test]
+    fn without_cgroups_chaos_neither_slows_nor_squeezes() {
+        let text =
+            "[chaos]\nmode = \"on\"\n[chaos.slow]\nindexer = 1\n[chaos.squeeze]\nadmin = 1\n";
+        let mut chaos = Starter::chaos(&ServerConfig::for_test(text), None)
+            .unwrap()
+            .unwrap();
+        let due = chaos.deadline().unwrap();
+        assert_eq!(chaos.due(due, |_| true), None);
     }
 
     /// Runs the test named `name` alone in a fresh copy of the test binary,

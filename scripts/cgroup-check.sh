@@ -50,6 +50,16 @@ query = "127.0.0.1:0"
 admin = "/var/lib/$unit/admin.sock"
 [ingest.worker]
 rules = []
+[chaos]
+mode = "on"
+interval = "1s"
+settle = "2s"
+[chaos.slow]
+duration = "3s"
+query-acl = 1
+[chaos.squeeze]
+duration = "3s"
+admin = 1
 EOF
 chmod 644 "$dir/server.toml"
 
@@ -87,6 +97,28 @@ not_logged() {
 	! logged "$1"
 }
 
+eventually() {
+	for _ in $(seq 150); do
+		"$@" && return 0
+		sleep 0.2
+	done
+	return 1
+}
+
+holds() {
+	[[ $(cat "$1" 2>/dev/null) == "$2" ]]
+}
+
+lifted() {
+	holds "$1" max
+}
+
+set_below_max() {
+	local value
+	value=$(cat "$1" 2>/dev/null) || return 1
+	[[ -n $value && $value != max ]]
+}
+
 for _ in $(seq 100); do
 	started=1
 	for role in "${roles[@]}"; do
@@ -117,6 +149,9 @@ done
 controllers=$(cat "$root/cgroup.controllers" 2>/dev/null || true)
 check "cpu is enabled for the processes" grep -qw cpu "$root/server/cgroup.subtree_control"
 check "the indexer's cpu.weight is 50" grep -qx 50 "$root/server/indexer/cpu.weight"
+check "chaos slows the query ACL server's CPU" \
+	eventually holds "$root/server/query-acl/cpu.max" "10000 100000"
+check "and lifts the cap after its duration" eventually lifted "$root/server/query-acl/cpu.max"
 
 rank() {
 	cat "/proc/$1/oom_score_adj" 2>/dev/null || echo 0
@@ -137,6 +172,10 @@ check "memory is enabled for the processes" grep -qw memory "$root/server/cgroup
 check "the indexer has a memory.max" grep -qx '[0-9]*' "$root/server/indexer/memory.max"
 check "the ingest worker has a memory.low" \
 	test "$(cat "$root/server/ingest-worker/memory.low" 2>/dev/null || echo 0)" -gt 0
+check "chaos squeezes the admin server's memory" \
+	eventually set_below_max "$root/server/admin/memory.high"
+check "and lifts the squeeze after its duration" eventually lifted "$root/server/admin/memory.high"
+check "the admin server ran on through its squeeze" test -n "$(leaf_pid admin)"
 
 limit=$(cat "$root/server/indexer/memory.max" 2>/dev/null || echo max)
 echo 0 >"$root/server/indexer/memory.max" || true

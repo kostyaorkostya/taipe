@@ -309,22 +309,37 @@ the `chaos` section turns it on
 `crates/taipe-server/src/chaos.rs`). No other process injects a fault or
 learns that one was injected.
 
-- The only fault is a kill, with `SIGKILL`, of a process chosen by the
-  weights `chaos.kill` gives each process.
+- A fault is one of four, each injected into a process chosen by the
+  weights its section gives each process:
+  - `kill`: `SIGKILL`;
+  - `stop`: `SIGSTOP`, and `SIGCONT` once `chaos.stop.duration` passes;
+  - `slow`: the process's `cpu.max` at `chaos.slow.cpus` CPUs for
+    `chaos.slow.duration`;
+  - `squeeze`: the process's `memory.high` at its floor for
+    `chaos.squeeze.duration`, so the kernel reclaims and throttles it
+    without killing it.
+- `slow` and `squeeze` need the cpu and the memory controller. Without one,
+  the starter reports it and never draws that fault.
+- A fault that lasts ends when its duration passes, when its group
+  restarts, and when the server stops, so no process starts or drains
+  under one. The starter lifts every process's `cpu.max` and `memory.high`
+  as it starts, which also ends a fault a crashed starter left.
 - Injections come at intervals drawn from the exponential distribution
   whose mean is `chaos.interval`, from a generator seeded with
   `chaos.seed`, or with a seed the starter draws and reports. One seed
   makes the same draws.
 - A fault is injected only into a process whose group has run for
-  `chaos.settle`, has none of its processes down or being killed and no
-  restart pending, while the server has gone `chaos.settle` without a
+  `chaos.settle`, has none of its processes down or being killed, no
+  restart pending and no fault that lasts, while the server has gone `chaos.settle` without a
   kill under memory pressure, and never while the server stops. An
   injection due when no process qualifies is dropped.
 - The starter reports an injection before it makes it, and marks an
   indexer it injects a fault into, so that the indexer's failure is no
-  entry's. The mark lasts until the next indexer starts.
+  entry's. The mark lasts until the next indexer starts. A kill under
+  memory pressure while a `squeeze` lasts marks the indexer it kills too.
 - The exits and the restart that a fault causes are reported as injected,
-  at a lower level than a failure.
+  at a lower level than a failure, while the fault lasts or until its
+  group restarts.
 - `leashed` makes every draw and reports each injection without making
   it.
 - A skip while chaos runs stops every injection until the starter

@@ -33,9 +33,11 @@ injected before any failure it causes.
   and leaves the watchdog's count of failures in a row as it was, so chaos
   never causes a skip and never delays one. The path that skips an entry
   is therefore never exercised by chaos; tests cover it.
-- Chaos exercises process crashes only. A process crash loses no commit,
-  so what power loss alone exercises, commits rolled back, an index ahead
-  of its log, stale cursors, is left to a harness outside the server.
+- Chaos exercises only what the starter can do to a whole process: kill
+  it, stop it, slow it down, squeeze its memory. None of these loses a
+  commit, so what power loss alone exercises, commits rolled back, an
+  index ahead of its log, stale cursors, is left to a harness outside the
+  server.
 - A configuration that turns chaos on kills the server's processes. Every
   kill is survivable by design, which is what chaos checks; a skip while
   chaos runs stops it for the rest of the run.

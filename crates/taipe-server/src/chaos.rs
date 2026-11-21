@@ -8,6 +8,7 @@ use serde::Deserialize;
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::Process;
+use crate::resources::Resources;
 
 /// The `chaos` section.
 #[derive(Debug, Deserialize)]
@@ -35,6 +36,68 @@ pub struct ChaosConfig {
     /// Weight of each process in the choice of the one to kill.
     #[serde(default)]
     pub kill: HashMap<Process, u32>,
+    /// Stopping a process with `SIGSTOP`, and continuing it after a while.
+    #[serde(default)]
+    pub stop: Timed,
+    /// Capping a process's CPU for a while.
+    #[serde(default)]
+    pub slow: Slow,
+    /// Holding a process's memory to its floor, by reclaim, for a while.
+    #[serde(default)]
+    pub squeeze: Timed,
+}
+
+/// A fault that lasts `duration`, with the weight of each process in the
+/// choice of the one to inject it into.
+#[derive(Debug, Deserialize)]
+pub struct Timed {
+    #[serde(
+        default = "Timed::default_duration",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub duration: Duration,
+    #[serde(flatten)]
+    pub weights: HashMap<Process, u32>,
+}
+
+impl Timed {
+    fn default_duration() -> Duration {
+        Duration::from_secs(10)
+    }
+}
+
+impl Default for Timed {
+    fn default() -> Self {
+        Self {
+            duration: Self::default_duration(),
+            weights: HashMap::new(),
+        }
+    }
+}
+
+/// The CPU cap, as a number of CPUs such as `0.1`, and the rest of a
+/// [`Timed`] fault.
+#[derive(Debug, Deserialize)]
+pub struct Slow {
+    #[serde(default = "Slow::default_cpus")]
+    pub cpus: f64,
+    #[serde(flatten)]
+    pub timed: Timed,
+}
+
+impl Slow {
+    fn default_cpus() -> f64 {
+        0.1
+    }
+}
+
+impl Default for Slow {
+    fn default() -> Self {
+        Self {
+            cpus: Self::default_cpus(),
+            timed: Timed::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, IntoStaticStr)]
@@ -57,12 +120,39 @@ impl ChaosConfig {
         Duration::from_mins(10)
     }
 
+    fn weights_of(&self, fault: Fault) -> &HashMap<Process, u32> {
+        match fault {
+            Fault::Kill => &self.kill,
+            Fault::Stop => &self.stop.weights,
+            Fault::Slow => &self.slow.timed.weights,
+            Fault::Squeeze => &self.squeeze.weights,
+        }
+    }
+
+    /// Returns whether a process has a weight for `fault`.
+    pub fn names(&self, fault: Fault) -> bool {
+        self.weights_of(fault).values().any(|&weight| weight > 0)
+    }
+
+    /// Returns how long `fault` lasts, `None` for a kill.
+    pub fn duration(&self, fault: Fault) -> Option<Duration> {
+        match fault {
+            Fault::Kill => None,
+            Fault::Stop => Some(self.stop.duration),
+            Fault::Slow => Some(self.slow.timed.duration),
+            Fault::Squeeze => Some(self.squeeze.duration),
+        }
+    }
+
     fn weights(&self) -> Vec<(Fault, Process, u64)> {
-        Process::VARIANTS
+        Fault::VARIANTS
             .iter()
-            .filter_map(|&process| {
-                let weight = self.kill.get(&process).copied().unwrap_or(0);
-                (weight > 0).then_some((Fault::Kill, process, u64::from(weight)))
+            .flat_map(|&fault| {
+                let weights = self.weights_of(fault);
+                Process::VARIANTS.iter().filter_map(move |&process| {
+                    let weight = weights.get(&process).copied().unwrap_or(0);
+                    (weight > 0).then_some((fault, process, u64::from(weight)))
+                })
             })
             .collect()
     }
@@ -80,8 +170,20 @@ impl ChaosConfig {
         if self.interval.is_zero() {
             return Err(ChaosError::Interval);
         }
-        if self.weights().is_empty() {
+        let weights = self.weights();
+        if weights.is_empty() {
             return Err(ChaosError::Nothing);
+        }
+        for &(fault, _, _) in &weights {
+            if self
+                .duration(fault)
+                .is_some_and(|duration| duration.is_zero())
+            {
+                return Err(ChaosError::Duration(fault.name()));
+            }
+        }
+        if !(self.slow.cpus > 0.0 && self.slow.cpus <= Resources::MAX_CPUS) {
+            return Err(ChaosError::Cpus);
         }
         Ok(())
     }
@@ -95,6 +197,9 @@ impl Default for ChaosConfig {
             settle: Self::default_settle(),
             seed: None,
             kill: HashMap::new(),
+            stop: Timed::default(),
+            slow: Slow::default(),
+            squeeze: Timed::default(),
         }
     }
 }
@@ -103,14 +208,24 @@ impl Default for ChaosConfig {
 pub enum ChaosError {
     #[error("chaos.interval must be longer than zero")]
     Interval,
-    #[error("chaos names no fault to inject: give a process a weight in chaos.kill")]
+    #[error(
+        "chaos names no fault to inject: give a process a weight in chaos.kill, chaos.stop, \
+         chaos.slow or chaos.squeeze"
+    )]
     Nothing,
+    #[error("chaos.{0}.duration must be longer than zero")]
+    Duration(&'static str),
+    #[error("chaos.slow.cpus must be above 0 and at most {}", Resources::MAX_CPUS)]
+    Cpus,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, IntoStaticStr)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, IntoStaticStr, VariantArray)]
 #[strum(serialize_all = "lowercase")]
 pub enum Fault {
     Kill,
+    Stop,
+    Slow,
+    Squeeze,
 }
 
 impl Fault {
@@ -139,15 +254,23 @@ pub struct Chaos {
 
 impl Chaos {
     /// Returns the schedule for `config` from `now`, drawing the first
-    /// injection's time, or `None` when chaos is off.
-    pub fn new(config: &ChaosConfig, seed: u64, now: Instant) -> Option<Self> {
+    /// injection's time, or `None` when chaos is off. A fault `possible`
+    /// refuses is never chosen.
+    pub fn new(
+        config: &ChaosConfig,
+        seed: u64,
+        now: Instant,
+        possible: impl Fn(Fault) -> bool,
+    ) -> Option<Self> {
         if config.mode == ChaosMode::Off {
             return None;
         }
+        let mut weights = config.weights();
+        weights.retain(|&(fault, _, _)| possible(fault));
         let mut chaos = Self {
             leashed: config.mode == ChaosMode::Leashed,
             mean: config.interval,
-            weights: config.weights(),
+            weights,
             random: SplitMix64(seed),
             next: None,
             injected: 0,
@@ -251,7 +374,7 @@ mod tests {
 
     fn running(text: &str, seed: u64) -> (Chaos, Instant) {
         let now = Instant::now();
-        (Chaos::new(&config(text), seed, now).unwrap(), now)
+        (Chaos::new(&config(text), seed, now, |_| true).unwrap(), now)
     }
 
     #[test]
@@ -259,7 +382,7 @@ mod tests {
         let off = ChaosConfig::default();
         assert_eq!(off.mode, ChaosMode::Off);
         assert!(off.validate().is_ok());
-        assert!(Chaos::new(&off, 1, Instant::now()).is_none());
+        assert!(Chaos::new(&off, 1, Instant::now(), |_| true).is_none());
     }
 
     #[test]
@@ -367,6 +490,68 @@ mod tests {
         };
         assert_eq!(draws(42), draws(42));
         assert_ne!(draws(42), draws(43));
+    }
+
+    #[test]
+    fn a_timed_fault_lasts_its_duration_and_a_kill_none() {
+        let chaos = config(
+            "mode = \"on\"\n[stop]\nduration = \"3s\"\nindexer = 2\n\
+             [slow]\ncpus = 0.5\nquery-worker = 1\n[squeeze]\nadmin = 1",
+        );
+        chaos.validate().unwrap();
+        assert_eq!(chaos.duration(Fault::Kill), None);
+        assert_eq!(chaos.duration(Fault::Stop), Some(Duration::from_secs(3)));
+        assert_eq!(chaos.duration(Fault::Slow), Some(Duration::from_secs(10)));
+        assert_eq!(
+            chaos.duration(Fault::Squeeze),
+            Some(Duration::from_secs(10))
+        );
+        assert!((chaos.slow.cpus - 0.5).abs() < f64::EPSILON);
+        assert!(!chaos.names(Fault::Kill) && chaos.names(Fault::Stop));
+        assert_eq!(
+            chaos.weights(),
+            [
+                (Fault::Stop, Process::Indexer, 2),
+                (Fault::Slow, Process::QueryWorker, 1),
+                (Fault::Squeeze, Process::Admin, 1)
+            ]
+        );
+        assert!(toml::from_str::<ChaosConfig>("[stop]\nstarter = 1").is_err());
+        assert!(toml::from_str::<ChaosConfig>("[slow]\nduration = 1").is_err());
+    }
+
+    #[test]
+    fn a_timed_fault_needs_a_duration_and_a_slowdown_a_cap() {
+        assert!(matches!(
+            config("mode = \"on\"\n[squeeze]\nduration = \"0s\"\nadmin = 1").validate(),
+            Err(ChaosError::Duration("squeeze"))
+        ));
+        assert!(
+            config("mode = \"on\"\n[kill]\nadmin = 1\n[squeeze]\nduration = \"0s\"")
+                .validate()
+                .is_ok()
+        );
+        for cpus in ["0.0", "-1.0", "70000.0", "nan"] {
+            let text = format!("mode = \"on\"\n[slow]\ncpus = {cpus}\nadmin = 1");
+            assert!(
+                matches!(config(&text).validate(), Err(ChaosError::Cpus)),
+                "{cpus}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fault_the_host_cannot_make_is_never_chosen() {
+        let text = "mode = \"on\"\n[kill]\nadmin = 1\n[slow]\nadmin = 5";
+        let now = Instant::now();
+        let mut chaos = Chaos::new(&config(text), 2, now, |fault| fault != Fault::Slow).unwrap();
+        for _ in 0..100 {
+            let at = chaos.deadline().unwrap();
+            assert_eq!(chaos.due(at, |_| true).unwrap().fault, Fault::Kill);
+        }
+        let mut none = Chaos::new(&config(text), 2, now, |_| false).unwrap();
+        let at = none.deadline().unwrap();
+        assert_eq!(none.due(at, |_| true), None);
     }
 
     #[test]
