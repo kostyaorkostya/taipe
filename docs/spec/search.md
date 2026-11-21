@@ -160,7 +160,7 @@ behind them:
   invalid, never run narrower or wider.
 - A search stops once its search budget ends or its caller cancels it, and
   then returns nothing. FTS5 checks for neither while it reads its own
-  index, so a search can run past its deadline by one such read.
+  index, so a search can run past its search budget by one such read.
 - Storage error text never reaches a client.
 
 ## Equivalence with the reference

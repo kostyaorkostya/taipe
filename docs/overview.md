@@ -3,7 +3,7 @@
 taipe archives the session logs that AI coding agents write and lets agents
 search and read them back. A collector on each agent host uploads the logs
 to a server, which keeps them by topic. At its core it is grep over logs,
-with ingestion, indexing, search and permissions kept apart.
+with ingestion, indexing, search and the registry kept apart.
 
 This file is the entry point and the contract a change is checked against.
 Terms are those of [GLOSSARY.md](../GLOSSARY.md).
@@ -121,12 +121,12 @@ Log:
 
 Index and search:
 
-- The index holds nothing that the log and the parsers cannot reproduce,
-  and is the same however its entries were batched
+- The index is a function of the log up to its position and the parsers'
+  version, and is the same however its entries were batched
   ([spec/index.md](spec/index.md),
   [ADR 0007](decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
-- Every line yields at least one doc or is left out by a named rule, so a
-  line that does not parse is still searchable
+- Every entry yields at least one doc or is left out by a rule, so an
+  entry that does not parse is still searchable
   ([spec/index.md](spec/index.md),
   [ADR 0009](decisions/0009-parsers-anchor-on-the-documented-api-format.md)).
 - One entry cannot stop indexing ([spec/index.md](spec/index.md),
@@ -188,8 +188,8 @@ Processes and storage:
   then identities, then streams; the query worker by its time, between
   topics, then identities. A search is never preempted
   ([spec/processes.md](spec/processes.md)).
-- Under overload a request is refused with a wait to observe, and nothing
-  is buffered without bound ([spec/wire.md](spec/wire.md)).
+- Under overload a backfilling connection is paused, then a request is
+  refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
 - A front restarts with its worker and ACL server; the admin server and
@@ -207,12 +207,14 @@ Processes and storage:
 - An LLM or a query syntax on the server: the hits are the answer and the
   agent does the synthesis; the query CLI sends the query structured.
 - Tamper evidence against a writer of the database: needs a key outside it.
-- Propagating deletions from the agent host: the server is the archive,
-  and agents delete their own session logs.
+- Propagating deletions from the agent host: agents delete their own
+  session logs, and the server keeps what it was sent.
 - Defence against timing and volume analysis, or at the TCP and IP layers.
 - Redaction of personal data and of secrets no rule names: conversation
   text is archived and indexed as it is.
 - Wiring taipe into hosts and sandboxes: the operator's job.
+- Rotating the server's static key, undecided: trying an old and a new key
+  on each hello keeps the server silent; a fallback that replies would not.
 
 ## Testing
 
@@ -224,7 +226,7 @@ Processes and storage:
 - Ingestion is tested with kills, restarts, truncations and rewrites,
   checked by an oracle that compares, per generation, the entries stored
   with the lines the files held.
-- Parsers run over real transcripts and under a fuzz target: every line
+- Parsers run over real transcripts and under a fuzz target: every entry
   yields docs or is left out by rule, and nothing panics.
 - Search is compared with the reference page by page on generated input.
 
@@ -242,9 +244,7 @@ Processes and storage:
 - [spec/processes.md](spec/processes.md): the processes and what they owe
   each other.
 - [threat-model.md](threat-model.md): who attacks, and what holds.
-- [operations.md](operations.md): what the operator configures and what
-  the server reports; with [raspberry-pi.md](raspberry-pi.md) and the unit
-  `taipe-server.service`.
-- [harnesses/](harnesses/claude-code.md): what is known of each agent's
-  session log format.
+- [operations.md](operations.md), [raspberry-pi.md](raspberry-pi.md):
+  what the operator configures and what the server reports.
+- [harnesses/](harnesses/claude-code.md): each agent's session log format.
 - [decisions/](decisions/): why it is this way, one record per decision.

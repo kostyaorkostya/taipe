@@ -31,7 +31,7 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   | `Thinking` | the agent's visible reasoning |
   | `Other` | anything else, such as attachments and titles |
 
-  On the wire and in the query CLI a kind is spelled in snake case, such as
+  In the query CLI a kind is spelled in snake case, such as
   `tool_output`.
 - `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
   the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Tool
@@ -58,7 +58,7 @@ rewritten file sends every line again as a new generation. Copies of a
 record are indexed once: the first doc with a given doc key and `n` is
 kept, and later ones are skipped. The doc key (`DocKey`) is
 
-- the harness's id for the record, when it has one;
+- the agent's id for the record, when it has one;
 - for a record without one, its line within its stream: the stream and the
   line's digest;
 - for a stub, whose id may be in the middle it lacks, the whole line's
@@ -101,7 +101,7 @@ the position.
 
 ### Header and recovery
 
-An index's header holds the seed of its topic's chain and the parsers'
+An index's header holds its topic's seed and the parsers'
 version (`VERSION` in `crates/taipe-parsers/src/lib.rs`). An index without
 a header has position LSN 0.
 
@@ -126,32 +126,33 @@ be rebuilt from it.
 
 ## Parsers
 
-A parser turns one entry of one harness into docs. Harnesses' formats are
+A parser turns one entry of one harness into docs. Agents' log formats are
 undocumented and change between releases, so a parser assumes as little as
 it can
 ([ADR 0009](../decisions/0009-parsers-anchor-on-the-documented-api-format.md)):
 
 - It anchors on the documented API format inside each record, not on the
-  harness's own wrapper around it. From the wrapper it reads only the
+  agent's own wrapper around it. From the wrapper it reads only the
   record id, session, subagent and time, when present.
 - It yields one doc per content block. A known block's text is the strings
-  of the fields the API documents for it; fields a harness adds stay out.
+  of the fields the API documents for it; fields an agent adds stay out.
   Any other block's text is all its strings but its `type`. The kind comes
   from the role and the block type alone.
-- A line that does not parse is indexed as one `Other` doc of its raw
-  text, and so is a stub, whose text is both its ends. A malformed record
-  cannot hide its content from search.
+- An entry whose line does not parse is indexed as one `Other` doc of
+  its raw text, and so is a stub, whose text is both its ends. A malformed
+  record cannot hide its content from search.
 - A record that parses but whose message or a block has an unexpected
   shape keeps its id, session and time; the odd part becomes an `Other`
   doc of its strings.
-- Every line yields at least one doc or is passed over by a rule the
-  parser names, such as a metadata record.
+- Every entry yields at least one doc or is passed over by a rule of the
+  parser: a metadata record, a block type that yields no doc, or a block
+  or record whose text is empty, a `ToolCall` excepted.
 
 Never indexed:
 
 - opaque data: thinking signatures, and the content of `image` and
   `document` objects;
-- a field that repeats another in the harness's own shape, such as Claude
+- a field that repeats another in the agent's own shape, such as Claude
   Code's `toolUseResult`;
 - a whole-record doc when the record carries a key from a short deny list
   of personal and account fields (`DENIED` in
@@ -177,17 +178,19 @@ indexer, which ends in a skip. Its limits:
   maps hash keys.
 - The parser's own walk over nested values stops at depth 64 and keeps a
   deeper value as one string of compact JSON.
-- A line yields at most 256 docs; the strings of the blocks past that join
-  the last doc.
+- An entry yields at most 256 docs; the strings of the blocks past that
+  join the last doc.
 - NUL bytes are left out of a doc's text, and text is cut only at
-  character boundaries.
+  character boundaries. A line with raw NULs does not parse as JSON, so
+  it becomes one `Other` doc of its raw text without them.
 - Duplicate keys and the other points where JSON parsers disagree make a
   record unparseable here even if the agent read it, which only changes
   its kind to `Other`.
 - A parser does not panic, index out of bounds or overflow.
   `crates/taipe-parsers/src/lib.rs` denies the constructs that could, and
   `fuzz/fuzz_targets/parse_claude_code.rs` feeds the parser arbitrary
-  bytes.
+  bytes and the cases of JSONTestSuite
+  (https://github.com/nst/JSONTestSuite).
 
 ### Claude Code
 

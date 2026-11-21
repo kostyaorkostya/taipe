@@ -119,8 +119,18 @@ exactly one writing process
   last topic chain inside the append's transaction. It caches neither,
   so a rolled-back append leaves nothing ahead of the database.
 - A head and the entries it covers commit in one transaction.
-- A stub's kept prefix and suffix are stored as one compressed value,
-  with the suffix's length beside it (`suffix_len`).
+- Each entry is compressed on its own with zstd, so it decodes without
+  its neighbours, and is stored raw when that is no smaller (`codec`).
+  Lines are mostly too short to repeat much within themselves, so a log
+  also holds dictionaries trained on its own entries
+  ([log.md](log.md)). An entry records the dictionary it was compressed
+  with, and its frame carries neither the dictionary's id nor the content
+  size, which the row holds.
+- The line ceiling must stay below SQLite's limit on the size of a row,
+  1,000,000,000 bytes by default. Nothing checks this: it is a
+  requirement on the configuration ([operations.md](../operations.md)).
+- A stub's kept prefix and suffix are stored as one value, with the
+  suffix's length beside it (`suffix_len`).
 - A redacted entry stores the length of what was kept (`redacted_len`).
   That length, and not the line's, bounds decompression, since a
   placeholder can be longer than the secret it replaces.
@@ -129,8 +139,11 @@ exactly one writing process
   out wrong instead of failing. Reads that need a damaged dictionary
   fail, and the writer refuses to open a log whose newest dictionary is
   damaged.
-- The log's tables have no `ON DELETE CASCADE`. Nothing deletes archived
+- The log's tables have no `ON DELETE CASCADE`. Nothing deletes stored
   entries as a side effect of deleting another row.
+- A topic directory whose database is broken is still listed. It fails
+  alone when opened, and neither stops the listing nor passes for a topic
+  without a database.
 
 ## Control database
 
@@ -160,10 +173,14 @@ exactly one writing process
   rows it covers, by the one code path that writes them. It is
   contentless, so FTS5's `integrity-check` checks only its own structure;
   tests compare it with the docs directly.
+- A search never scans a whole table, a deep page in a time order costs
+  what the first does, and `Relevance` does not sort every candidate.
+  Tests check this with SQLite's statement counters
+  (`crates/taipe-sqlite/src/search.rs`).
 - The full-text table only proposes candidates, and a term never reaches
   it as query syntax ([search.md](search.md),
   [ADR 0010](../decisions/0010-search-is-substring-match-the-index-only-proposes.md)).
-- The query CLI's own results are not indexed, nor is what the parsers
+- What the query CLI prints is not indexed, nor is what the parsers
   exclude ([index.md](index.md)).
 
 ## Scrub
@@ -182,9 +199,9 @@ not stop at the first:
   stored value disagrees;
 - gaps in the LSNs.
 
-It reads one generation per read transaction, so it sees a consistent
-head and entries without holding a snapshot long enough to stall
-checkpoints.
+It reads one generation per read transaction, and the topic chain in
+batches, each in its own. It sees a consistent head and entries without
+holding a snapshot long enough to stall checkpoints.
 
 ## References
 

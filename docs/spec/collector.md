@@ -60,8 +60,9 @@ that runs a collector are in [operations.md](../operations.md).
   line's and line length never bounds the collector's memory.
 - A line containing NUL bytes is read again later, and sent as read if the
   NULs persist. JSON never contains raw NULs, but a filesystem can expose
-  zero-filled regions after a crash or over NFS; the indexer treats a line
-  with NULs as damaged ([index.md](index.md)).
+  zero-filled regions after a crash or over NFS. Such a line does not
+  parse, and is indexed as its raw text without the NULs
+  ([index.md](index.md)).
 
 ## Write-once files
 
@@ -73,8 +74,8 @@ that runs a collector are in [operations.md](../operations.md).
 
 ## Resuming
 
-The collector keeps no state of its own. Progress is the stream heads,
-which the server commits in the same transaction as the entries
+The collector keeps no state of its own. How far each stream has got is
+its head, which the server commits in the same transaction as the entries
 ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
 
 - On connect the collector reads each stream's head and recomputes the
@@ -107,3 +108,20 @@ The newest connection of an identity fences older ones: the server ends
 them with `FENCED`, and a fenced collector does not reconnect. Conditional
 appends already make a stale process harmless; fencing makes two live
 collectors sharing one identity fail loudly.
+
+## Narrowing
+
+Once it has read its configuration and credential, set up its reports and
+resolved the server's name, the collector narrows itself as the server's
+processes do, while it has one thread and before its runtime exists
+([ADR 0024](../decisions/0024-every-process-narrows-itself.md),
+[processes.md](processes.md)).
+
+- Landlock leaves it reading its roots, the journal's socket when it
+  reports there, and TCP connections to the server's port.
+- Seccomp leaves it what every process needs, opening and listing files
+  and directories, inotify, waiting on many descriptors, and making TCP
+  sockets and connecting them.
+- It can create, change or remove no file and make no process.
+- It reports `sandboxed` with how fully the kernel enforces Landlock.
+  Without Landlock it runs under seccomp alone.

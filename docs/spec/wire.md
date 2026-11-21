@@ -108,7 +108,10 @@ ignores its content.
   the freshness window of the server's clock, whose key is a live
   identity's that the listener's service admits, and which the service's
   ACL server has not accepted before. Two hellos are the same when their
-  handshake hashes are. Hellos may arrive in any order
+  handshake hashes are. Hellos may arrive in any order. The one exception
+  to at most once: after an ACL server restarts, a hello it accepted
+  before, from a client whose clock ran ahead of the server's, can be
+  answered once more
   ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 - A hello whose unmasked length is outside the shortest and longest rest
   above is discarded from its header. The server builds its handshake state
@@ -120,13 +123,15 @@ ignores its content.
   discarded with everything after it, and the connection closes when the
   client gives up or at a deadline counted from accept. The deadline is the
   same whether the server still waits for a hello or already discards one,
-  and is drawn once per server start, between two configured bounds
+  and is drawn once by each front as it starts, between two configured
+  bounds
   ([ADR 0020](../decisions/0020-unobservable-wire.md)).
 - A front holds a capped number of handshakes in progress, in all and for
   each source. At the first cap it stops accepting; past the second it
   closes a new connection from that source before reading from it. A
   source is an IPv4 address or the /64 of an IPv6 one, and an IPv4 address
-  mapped into IPv6 counts as itself. The caps and the bounds of the
+  mapped into IPv6 counts as itself. A connection leaves both counts when
+  its handshake ends. The caps and the bounds of the
   deadline are configuration; see [operations](../operations.md).
 - The client checks the reply's length against the reply's shortest and
   longest rest, and fails the connection on any other.
@@ -205,6 +210,12 @@ Rules common to the three protocols:
   nothing.
 - A request still unanswered when the connection ends has an unknown
   outcome.
+- A front that is stopping closes the connections still in their
+  handshake at once. A connection whose handshake completes just then
+  gets `End` with `SHUTDOWN` after its ingest hello or query hello. The
+  others get `End` with `SHUTDOWN` once the front has answered what it
+  read from them, and those still open after the drain timeout are
+  dropped.
 
 ### Ingest
 
@@ -223,16 +234,21 @@ Rules common to the three protocols:
 - Push-back is the memory budget. A request takes its charge when its
   header is read and gives it back when it is answered: an append the
   bytes of its lines and 256 for each line, a head request 256 and its
-  path's length. One that does not fit is answered `BUSY` with
+  path's length. The 256 is about what the server holds for a line, and
+  keeps a header that declares thousands of tiny lines from being cheap.
+  One that does not fit is answered `BUSY` with
   `retry_after_ms`, and its data is read and dropped. Every later request
   on the connection gets the same answer until that wait has passed by the
   server's clock, counted from the first refusal, so that no append is
   admitted after a refused one. The collector waits, then sends again from
   the first request refused.
 - A connection holding none of the memory budget is always read. One
-  holding some is read only below its part, the budget split evenly
-  between the connections holding some and one more, and only while two of
-  the largest requests still fit.
+  holding some is read only below its part, the memory budget split
+  evenly between the connections holding some and one more, and only
+  while two of the largest requests still fit. One past either is not
+  read until an answer gives some back, so a backfilling collector is
+  paused before any is refused, and a collector sending a live line,
+  which holds none, finds room.
 - The waits in `retry_after_ms` are drawn between half and one and a half
   of the configured wait.
 - A collector past the cap on connections completes its handshake and gets
@@ -271,6 +287,9 @@ Rules common to the three protocols:
   separate capabilities.
 - A search budget counts from when the server reads the request.
 - Query connections are not fenced: several query CLIs share an identity.
+- A CLI past the cap on connections, in all or for its identity,
+  completes its handshake and gets `End` with `BUSY` and a wait. There is
+  no cap for a topic.
 - `PROTOCOL` covers: a message over the limit or without a known body, an
   id that does not increase, a digest that is not 32 bytes, and a request
   without a field it must have.
@@ -283,6 +302,10 @@ Rules common to the three protocols:
 - A request the registry refuses is answered with the refusal and changes
   nothing. One the server cannot read as sent is answered `INVALID` and
   never carried out. [Registry](registry.md) states the refusals.
+- The server serves one connection at a time. It ends with `IDLE` one
+  that has not completed its next request 30 s after it connected or was
+  last answered, or that takes 30 s to read what it is sent. Told to
+  stop, it ends the connection in progress with `SHUTDOWN`.
 
 ## Versions
 

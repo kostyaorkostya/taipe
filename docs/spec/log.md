@@ -79,13 +79,13 @@ scrub can check every stored byte
 
     chain(i) = Hm(chain(i-1) ‖ digest(entry(i)))
 
-- chain(-1), the chain of a generation with no entries, is 32 zero bytes.
+- chain(-1), the generation chain before any entry, is 32 zero bytes.
 - Hm is keyed BLAKE3. Its key is BLAKE3 key derivation with the context
   `taipe generation chain link v1` over the empty string.
 - A head's chain covers every entry before its end, so one value commits
   to the whole prefix of the generation.
 - The collector computes this chain too and never learns its topic, so the
-  chain starts the same for every topic.
+  generation chain starts the same for every topic.
 
 ## Topic chain
 
@@ -166,9 +166,10 @@ has the reasoning.
 
 ## Stubs
 
-- A stub stands for a line longer than the line ceiling: its first and
-  last bytes, together within the line ceiling, with the whole line's
-  length and digest.
+- A stub stands for a line longer than the line ceiling less 256 bytes,
+  the most a line may keep ([wire.md](wire.md) has the charge): its first
+  and last bytes, together within that, with the whole line's length and
+  digest.
 - Offsets and the generation chain cover the whole line, so a stub drops
   bytes without breaking resume or duplicate detection.
 - The server cannot check a stub's `digest`, only that what the stub keeps
@@ -197,6 +198,9 @@ has the reasoning.
 
 Rules:
 
+- In the configuration a rule is an `id` and a `regex`, and any other
+  field is refused (`Rule` in `crates/taipe-redact/src/rule.rs`). The `id`
+  names the rule in errors and never reaches stored data.
 - A rule is a regex over bytes. It is refused unless every match is
   between 8 bytes and 16 KiB long and starts with one of a finite set of
   literals of 3 bytes or more.
@@ -236,7 +240,11 @@ this contract, except for training:
   never re-encoded.
 - The log keeps a running total of trainable bytes, updated in each
   append's transaction, and each dictionary records the total it was
-  trained at. `trainable` returns both.
+  trained at. `trainable` returns both. What an entry adds is
+  `Kept::trainable` in `crates/taipe-core/src/log/mod.rs`: the bytes a
+  whole entry keeps, up to a cap, and nothing for a stub. A training
+  samples the start of each of the newest whole entries, up to the same
+  cap (`Sampling` in `crates/taipe-core/src/log/training.rs`).
 - `train` is conditional, as an append is on its head: it trains only if
   the current dictionary is the one trained at the `trained` total the
   caller names and something trainable was appended since. Otherwise it
@@ -248,8 +256,10 @@ this contract, except for training:
 
 ## Reads
 
-- `read` returns entries from an LSN on, in LSN order, within the caller's
-  limit, and at least one entry when one exists.
+- `read` returns entries from an LSN on, in LSN order. It stops at the
+  limit's count of entries, or after the entry that brings their stored
+  bytes to the limit's bytes, so it returns at least one entry when one
+  exists.
 - `read_stream` returns the entries of one generation of one stream by
   seq, without the bytes they keep.
 - `topic_chain` is described under [Topic chain](#topic-chain).

@@ -82,7 +82,7 @@ at most 14 deep.
 - From the wrapper: `type`, `uuid`, `sessionId`, `agentId` and
   `timestamp`, when present.
 - From `message`: `role`, and content blocks of type `text`, `thinking`,
-  `tool_use` (`name`, `input`) and `tool_result` (`tool_use_id`,
+  `tool_use` (`id`, `name`, `input`) and `tool_result` (`tool_use_id`,
   `content`). `image`, `document` and `redacted_thinking` blocks yield no
   doc. Fields Claude Code adds to a block, such as `caller`, stay out.
 - Of records without a `message`: `ai-title`, `summary` and `attachment`

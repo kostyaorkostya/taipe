@@ -31,7 +31,7 @@ and how to turn each on.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path. | required |
+| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
 | `key` | File of the server's static key. See below. | required |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
@@ -41,7 +41,7 @@ and how to turn each on.
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
 | `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
-| `ingest.front.line_ceiling` | Longest line in bytes a collector sends whole; longer ones arrive as stubs. | 1 MiB |
+| `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. Keep it below SQLite's limit on the size of a row, 1,000,000,000 bytes by default, which the server does not check. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |
 | `ingest.front.max_connections` | Connections served at once. | 4096 |
@@ -54,7 +54,7 @@ and how to turn each on.
 | `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
 | `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. | 64, 256 |
 | `query.front.search_budget` | How long a search may take when its CLI names no budget. | `2s` |
-| `query.front.max_search_budget` | The longest budget a CLI may name. | `5s` |
+| `query.front.max_search_budget` | The longest search budget a CLI may name. | `5s` |
 | `query.front.show_budget` | How long a `show` may take. | `1s` |
 | `query.front.lag` | How far behind the others a topic or identity that becomes busy again starts, in worker time. | `250ms` |
 | `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |
@@ -74,12 +74,14 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 |---|---|---|
 | `max_handshakes` | Handshakes in progress at once, past which the front stops accepting. | 128 |
 | `max_handshakes_per_source` | Handshakes in progress at once from one source, an IPv4 address or an IPv6 /64. | 16 |
-| `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. The time is drawn once per server between them ([spec/wire.md](spec/wire.md)). | `30s`, `90s` |
+| `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. Each front draws the time once as it starts, between them ([spec/wire.md](spec/wire.md)). | `30s`, `90s` |
 | `drain_timeout` | How long a stopping front waits for its connections before it drops them. | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
 An ACL server's accesses are not configurable: the server sets them per
-listener, which keeps the two listeners' identities apart.
+listener, `write` for ingest and `read` and `search` for query. A listener
+admits an identity that holds one of its accesses, so an identity given
+`write` with `read` or `search` is admitted by both.
 
 ## The server's key
 
@@ -107,7 +109,9 @@ starter.
   socket of another name is reported. Without activation the starter binds
   the `listen` addresses.
 - The admin socket. Whoever can open it holds every capability over topics
-  and identities, so its file permissions are the access control. Socket
+  and identities, so its file permissions are the access control. The
+  admin server serves one connection at a time, so a second admin CLI
+  waits for the first. Socket
   activation sets the mode (`SocketMode=0600`). A socket the starter binds
   at `listen.admin` is left to the starter's user alone and removed when
   the server stops. A stale socket at that path, one where connecting is
@@ -118,8 +122,9 @@ starter.
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
-  `drain_timeout`; the workers, the ACL servers, the admin server and then
-  the indexer follow. The starter kills what remains 10 s past the longer
+  `drain_timeout`, and the admin server stops with them; the workers and
+  the ACL servers follow, and the indexer once every other process is
+  down. The starter kills what remains 10 s past the longer
   drain timeout, and at once on a second stop signal. systemd kills what
   remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/` and `control/` under
@@ -145,8 +150,7 @@ no other process.
   `ProtectControlGroups=private`, which gives the starter a writable
   cgroup namespace rooted at its own cgroup.
 - The unit does not set `DelegateSubgroup=`: systemd before 258 roots the
-  namespace at the subgroup, where the starter cannot make the processes'
-  cgroups.
+  namespace at the subgroup.
 - `starter.cgroups = "auto"` uses the cgroup and the controllers the
   starter is given and reports the rest, such as under a login session,
   whose cgroup is not delegated. `require` refuses to start without a
@@ -162,7 +166,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 ### Memory
 
 - `resources.memory` caps the server, in bytes. The unit's `MemoryMax=`
-  caps it too; the tighter applies.
+  caps it too; the tighter applies. A server limit left unset is written
+  as `max`, so one dropped from the configuration goes at the next start.
 - `resources.<process>.memory` caps one process, in bytes.
   `resources.<process>.memory_share` gives it a part, above 0 and at most
   1, of the tightest of the server's limits and the host's memory. A
@@ -184,8 +189,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 ### CPU
 
-- `resources.cpus` caps the server at that many CPUs, such as `1.5`, as
-  the unit's `CPUQuota=` does.
+- `resources.cpus` caps the server at that many CPUs, such as `1.5`,
+  above 0 and at most 65536, as the unit's `CPUQuota=` does.
 - `resources.<process>.cpu_weight`, from 1 to 10000, weighs a process
   against the others. It is 100 by default and 50 for the indexer, so that
   indexing yields to serving.
@@ -211,7 +216,8 @@ host's kernel.
 
 ## What the kernel provides
 
-The server starts without each of these and reports what it lacks.
+Under `starter.cgroups = "auto"` the server starts without each of these
+and reports what it lacks.
 
 | Feature | Used for | Without it |
 |---|---|---|
@@ -223,12 +229,13 @@ The server starts without each of these and reports what it lacks.
 
 ## What the server reports
 
-Each process reports events to the journal when its standard error is the
-stream `$JOURNAL_STREAM` names, with the field `ROLE` and the identifier
-`taipe-<process>`. Otherwise it writes each event to standard error as one
-JSON line led by its `role`. `log.format` forces either. A process that
-fails before it has read its configuration says so in a line of text on
-standard error.
+Each process reports events to the journal, over its native protocol
+(https://systemd.io/JOURNAL_NATIVE_PROTOCOL/), when its standard error is
+the stream `$JOURNAL_STREAM` names, with the field `ROLE` and the
+identifier `taipe-<process>`. Otherwise it writes each event to standard
+error as one JSON line led by its `role`. `log.format` forces either. A
+process that fails before it has read its configuration says so in a line
+of text on standard error.
 
 Reports carry topics, LSNs, heads, paths and error text, never an entry's
 text or a query's terms. Keeping reports off the disk is the journal's
@@ -249,7 +256,7 @@ Events an operator acts on:
 - a log whose topic the registry has never held, reported as an orphan and
   kept;
 - a system call outside a process's filter: the starter reports the kill,
-  and the kernel logs the call.
+  and the kernel records the call in its own log.
 
 ## Restarts
 
@@ -292,7 +299,7 @@ fields are refused.
   shows the files as owned by the collector's user is the clean option.
 - The collector follows no symlinks and opens regular files only, so the
   roots' symlinks need not be hidden from it. It never propagates a
-  deletion: the server is the archive.
+  deletion: the server keeps what it was sent.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
 - It reconnects after a jittered backoff that starts at 1 s and doubles to
@@ -302,6 +309,7 @@ fields are refused.
   awaiting, says it is done, waits up to 10 s more for the server to end
   the connection, and exits. Past either wait it drops the connection,
   which leaves what was in flight of unknown outcome, as a crash would.
+  It does not wait for a reconnection.
 
 Its exit status tells whether starting it again could help:
 

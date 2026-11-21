@@ -26,8 +26,9 @@ decision records; this file states the positions and links both.
 
 ### Passive observer of the network
 
-Sees uniformly random bytes in writes of random size: no key, length or
-message boundary travels in the clear
+Sees uniformly random bytes in writes of random size: no length or message
+boundary travels in the clear, and the ephemeral keys travel as
+Elligator2 representatives, which look uniform
 ([spec/wire.md](spec/wire.md),
 [ADR 0020](decisions/0020-unobservable-wire.md)). One who records traffic
 to decrypt it with a later quantum computer gets no content, since the
@@ -48,7 +49,8 @@ and for each source, bound what a prober can make a front hold
 ### Attacker on the path
 
 - A recorded hello is answered at most once, so replaying it gets no reply
-  and cannot fence the live collector
+  and cannot fence the live collector. After an ACL server restart, one
+  from a client whose clock ran ahead can be answered once more
   ([ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 - A hello recorded on one listener fails on the other, since the prologue
   names the service.
@@ -162,7 +164,7 @@ collide with one whose streams the logs still hold
   damage, not a writer who recomputes them, which would take a key held
   outside the database.
 - Secrets that the redaction rules did not recognise when a line arrived,
-  and personal data inside conversation text. The archive keeps both for
+  and personal data inside conversation text. The log keeps both for
   longer than the agent keeps its own copy
   ([ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
 - Rotating the server's static key. Trying an old and a new key on each

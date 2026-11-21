@@ -79,7 +79,7 @@ the files.
   one only for a deleted topic
   ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)). The
   indexer makes the indexes follow the logs. The order of a deletion is in
-  [storage.md](storage.md).
+  [registry.md](registry.md).
 
 ## Starting a process
 
@@ -129,9 +129,12 @@ Each process narrows itself with Landlock and seccomp
 - Neither Landlock nor seccomp covers threads that already run, so a
   process narrows itself while it has one thread, and refuses to start
   otherwise.
-- Landlock grants each process the trees in the table above and nothing
-  else of the file system, plus the journal's socket to a process that
-  reports there. Rules attach to the trees, so they cover topics created
+- Landlock handles every right over files, TCP bind and connect, and the
+  abstract Unix socket and signal scopes, so a process can neither reach
+  an abstract socket nor signal a process outside its own ruleset. It
+  grants each process the trees in the table above and nothing else of
+  the file system, plus the journal's socket to a process that reports
+  there. Rules attach to the trees, so they cover topics created
   later. A front is granted no path.
 - Rights the running kernel lacks go unenforced and do not fail the start.
   A process reports `sandboxed` with how fully the kernel enforces its
@@ -143,12 +146,22 @@ Each process narrows itself with Landlock and seccomp
   server; waiting on many descriptors for the fronts.
 - A system call outside the filter kills the process. The starter reports
   the kill.
-- `clone` is allowed only to make a thread, and no process makes a socket:
+- `clone` is allowed only to make a thread, and no process of the server
+  makes a socket:
   the starter hands each process its listeners and channels, and the
   journal's socket is made before the filter.
 - A filter cannot see the operations an io_uring ring carries, so
   `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
   poll driver.
+- The collector and the query CLI narrow themselves the same way, each
+  once it has read its configuration and credential and resolved the
+  server, while it has one thread. Both make TCP sockets, and Landlock
+  holds them to connecting to the server's port. The collector keeps
+  reading its roots and the journal's socket when it reports there, and
+  its filter adds opening and listing files and directories, inotify and
+  waiting on many descriptors: it can create, change or remove no file
+  and make no process. `io_uring_setup` fails in it as in the fronts.
+  The query CLI keeps no file ([search.md](search.md)).
 
 ## Channels
 
@@ -263,7 +276,8 @@ as a fold is in [index.md](index.md).
 - The heartbeat is a page of atomic slots in a memfd the starter made,
   sealed against resizing and handed to the indexer. The starter keeps the
   page, so it outlives the indexer. It holds a count of beats, the entry
-  being parsed if any, and the entries to skip.
+  being parsed if any, and the entries to skip, at most 64: past them the
+  oldest is left out.
 - The indexer beats with the topic and LSN of an entry before it parses
   it. It beats with none once a batch's entries are parsed and before it
   applies them, before it recovers a topic's index, and while it waits for

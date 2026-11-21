@@ -49,8 +49,8 @@ A topic's entries in LSN order, kept for as long as the topic is.
 _Avoid_: archive, log for what a process reports, log for the audit log
 
 **Stream**:
-One file as appended by one identity, identified by the identity and the
-file's path under its root.
+One file as appended by one identity, identified by the identity and a
+path: the root's name, then the file's path under the root.
 _Avoid_: file, stream for a connection's messages
 
 **Line**:
@@ -107,13 +107,14 @@ The topic chain at LSN 0, derived from the topic's id.
 _Avoid_: seed for the mask seed
 
 **Line ceiling**:
-The longest line the server stores whole, which it announces to the
-collector.
+The bound on what one append may carry, which the server announces to
+the collector. An append counts 256 bytes for each line beside the line's
+own, so a line is stored whole only up to the line ceiling less 256 bytes.
 _Avoid_: ceiling alone in a new context, length ceiling, limit, cap, max
 line
 
 **Stub**:
-What is kept of a line longer than the line ceiling: its first and last
+What is kept of a line too long to store whole: its first and last
 bytes, with the whole line's length and digest.
 _Avoid_: truncated line, truncated entry
 
