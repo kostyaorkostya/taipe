@@ -832,7 +832,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     };
     let front = compio::runtime::spawn(ingest_front(
         front::Config::default(),
-        key,
+        key.into(),
         arrivals.clone(),
         channels,
         BUILD,
@@ -1001,7 +1001,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     };
     let front = compio::runtime::spawn(query_front(
         query::front::Config::default(),
-        key,
+        key.into(),
         arrivals.clone(),
         channels,
         BUILD,

@@ -33,7 +33,7 @@ use taipe_roles::ingest::front::{self, Front, Listener};
 use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
-use taipe_wire::noise::ServerKey;
+use taipe_wire::noise::ServerKeys;
 use tracing::{info_span, warn};
 
 pub use admin::admin;
@@ -250,7 +250,7 @@ pub enum FrontError {
 }
 
 /// Runs the ingest front: accepts collectors on `listener` with the server's
-/// `key`, and passes their requests over `channels` to the ingest worker once
+/// `keys`, and passes their requests over `channels` to the ingest worker once
 /// the ACL server allows them, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and both channels have
@@ -261,7 +261,7 @@ pub enum FrontError {
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn ingest_front(
     config: front::Config,
-    key: ServerKey,
+    keys: ServerKeys,
     listener: impl Listener,
     channels: IngestFrontChannels,
     build: BuildId,
@@ -273,7 +273,7 @@ pub async fn ingest_front(
     let worker_driver = compio::runtime::spawn(worker_driver);
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
-    let front = Rc::new(Front::new(config, key, acl, worker)?);
+    let front = Rc::new(Front::new(config, keys, acl, worker)?);
     front.run(listener, stop).await;
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
@@ -282,7 +282,7 @@ pub async fn ingest_front(
 }
 
 /// Runs the query front: accepts query CLIs on `listener` with the server's
-/// `key`, and passes their requests, once the ACL server allows them, to the
+/// `keys`, and passes their requests, once the ACL server allows them, to the
 /// worker's threads over `channels`, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and every channel has closed.
@@ -292,7 +292,7 @@ pub async fn ingest_front(
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn query_front(
     config: query::front::Config,
-    key: ServerKey,
+    keys: ServerKeys,
     listener: impl Listener,
     channels: QueryFrontChannels,
     build: BuildId,
@@ -309,7 +309,7 @@ pub async fn query_front(
     }
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
-    let front = Rc::new(query::front::Front::new(config, key, acl, workers)?);
+    let front = Rc::new(query::front::Front::new(config, keys, acl, workers)?);
     front.run(listener, stop).await;
     drop(front);
     for driver in drivers {

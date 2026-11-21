@@ -22,7 +22,7 @@ use taipe_ipc::{Client, Method};
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
-use taipe_wire::noise::{ServerKey, Transport};
+use taipe_wire::noise::{ServerKeys, Transport};
 use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
@@ -171,7 +171,7 @@ impl Front {
     /// Returns what [`Config::validate`] returns.
     pub fn new(
         config: Config,
-        key: ServerKey,
+        keys: ServerKeys,
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
@@ -184,7 +184,7 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(taipe_wire::ingest::SERVICE, key, acl, config.accepting),
+            gate: Gate::new(taipe_wire::ingest::SERVICE, keys, acl, config.accepting),
             hello: ingest::Hello {
                 line_ceiling: config.line_ceiling.get(),
                 max_in_flight: config.max_in_flight.get(),

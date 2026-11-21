@@ -4,7 +4,9 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
-use taipe_wire::noise::{ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey, Transport};
+use taipe_wire::noise::{
+    ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey, ServerKeys, Transport,
+};
 use zeroize::Zeroizing;
 
 struct Keys {
@@ -23,19 +25,28 @@ fn keys() -> Keys {
 }
 
 static SERVER: LazyLock<Keys> = LazyLock::new(keys);
+static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
 static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
-static KEY: LazyLock<ServerKey> = LazyLock::new(|| ServerKey::new(Zeroizing::new(SERVER.private)));
-/// A genuine hello, built once: making one draws ML-KEM and Elligator2 keys,
-/// which would dominate every run.
-static HELLO: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    ClientHandshake::start(
-        "ingest",
-        &CLIENT.private,
-        &SERVER.public,
-        jiff::Timestamp::now(),
+static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
+    ServerKeys::new(
+        ServerKey::new(Zeroizing::new(SERVER.private)),
+        [ServerKey::new(Zeroizing::new(PREVIOUS.private))],
     )
-    .unwrap()
-    .1
+});
+/// A genuine hello to each of the server's keys, built once: making one
+/// draws ML-KEM and Elligator2 keys, which would dominate every run.
+static HELLOS: LazyLock<[(Vec<u8>, [u8; KEY_LEN]); 2]> = LazyLock::new(|| {
+    [&*SERVER, &*PREVIOUS].map(|server| {
+        let hello = ClientHandshake::start(
+            "ingest",
+            &CLIENT.private,
+            &server.public,
+            jiff::Timestamp::now(),
+        )
+        .unwrap()
+        .1;
+        (hello, server.public)
+    })
 });
 
 /// Applies the operations in `ops` to `bytes`, three bytes each: what to do,
@@ -65,8 +76,8 @@ fn deliver(bytes: &[u8], piece: usize, mut push: impl FnMut(&[u8])) {
 
 // The first byte holds the mode in bits 0–1 and the size of the pieces input
 // arrives in above them. The modes are a server handshake fed raw bytes, a
-// genuine hello mutated, a session's genuine frames mutated, and a client
-// handshake fed raw bytes as message 2.
+// genuine hello to either of the server's keys mutated, a session's genuine
+// frames mutated, and a client handshake fed raw bytes as message 2.
 fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
@@ -81,20 +92,27 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn raw_hello(bytes: &[u8], piece: usize) {
-    let mut server = ServerHandshake::new("ingest", &KEY);
+    let mut server = ServerHandshake::new("ingest", &KEYS);
     deliver(bytes, piece, |chunk| {
         server.push(chunk);
         assert!(!matches!(server.hello(), Hello::Arrived { .. }));
     });
 }
 
-fn mutated_hello(ops: &[u8], piece: usize) {
-    let mut hello = HELLO.clone();
+/// Reads `input` as a byte whose low bit picks the hello, then the
+/// mutations of the hello.
+fn mutated_hello(input: &[u8], piece: usize) {
+    let Some((&which, ops)) = input.split_first() else {
+        return;
+    };
+    let (genuine, pinned) = &HELLOS[usize::from(which & 1)];
+    let mut hello = genuine.clone();
     mutate(&mut hello, ops);
-    let mut server = ServerHandshake::new("ingest", &KEY);
+    let mut server = ServerHandshake::new("ingest", &KEYS);
     deliver(&hello, piece, |chunk| server.push(chunk));
-    if matches!(server.hello(), Hello::Arrived { .. }) {
-        assert_eq!(hello, *HELLO, "only the genuine hello arrives");
+    if let Hello::Arrived { server, .. } = server.hello() {
+        assert_eq!(hello, *genuine, "only the genuine hello arrives");
+        assert_eq!(server, *pinned, "a hello arrives through the key it was to");
     }
 }
 
@@ -150,7 +168,7 @@ fn session() -> (Transport, Transport) {
         jiff::Timestamp::now(),
     )
     .unwrap();
-    let mut server = ServerHandshake::new("ingest", &KEY);
+    let mut server = ServerHandshake::new("ingest", &KEYS);
     server.push(&hello);
     let (server, reply) = server.accept().unwrap();
     client.push(&reply);

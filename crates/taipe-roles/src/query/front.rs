@@ -19,7 +19,7 @@ use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
-use taipe_wire::noise::{ServerKey, Transport};
+use taipe_wire::noise::{ServerKeys, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
 use tracing::{debug, error, warn};
 
@@ -257,7 +257,7 @@ enum Job {
 }
 
 impl Front {
-    /// Serves with `key`, asking `acl` about each hello and request, and
+    /// Serves with `keys`, asking `acl` about each hello and request, and
     /// running requests on `workers`, one at a time on each. Starts the task
     /// that dispatches requests, so it must be called on a compio runtime.
     ///
@@ -267,7 +267,7 @@ impl Front {
     /// [`Config::validate`] returns.
     pub fn new(
         config: Config,
-        key: ServerKey,
+        keys: ServerKeys,
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
     ) -> Result<Self, ConfigError> {
@@ -284,7 +284,7 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(taipe_wire::query::SERVICE, key, acl, config.accepting),
+            gate: Gate::new(taipe_wire::query::SERVICE, keys, acl, config.accepting),
             config,
             work,
             by_identity: RefCell::default(),

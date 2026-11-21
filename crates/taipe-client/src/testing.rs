@@ -21,7 +21,7 @@ fn read(stream: &mut impl Read) -> Option<Vec<u8>> {
 /// such as one to another key, is read and discarded until the client
 /// leaves, as the server does, and gives `None`.
 pub fn hello(stream: &mut impl Read, key: &ServerKey) -> Option<ServerHandshake> {
-    let mut handshake = ServerHandshake::new(query::SERVICE, key);
+    let mut handshake = ServerHandshake::new(query::SERVICE, &key.clone().into());
     loop {
         handshake.push(&read(stream)?);
         if let Hello::Arrived { .. } = handshake.hello() {

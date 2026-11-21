@@ -3,7 +3,7 @@
 //! it, sealing and opening frames, and draining when the front stops.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::hash::Hash;
@@ -26,8 +26,8 @@ use taipe_core::log::IdentityId;
 use taipe_core::registry::PublicKey;
 use taipe_ipc::Client;
 use taipe_wire::message::MAX_MESSAGE;
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
-use tracing::{debug, warn};
+use taipe_wire::noise::{Hello, ServerHandshake, ServerKeys, Transport};
+use tracing::{debug, info, warn};
 
 use crate::acl::{self, Acl};
 
@@ -213,7 +213,9 @@ impl Accepting {
 /// speak past the handshake.
 pub(crate) struct Gate {
     service: &'static str,
-    key: ServerKey,
+    keys: ServerKeys,
+    /// Identities reported as reaching the server through a previous key.
+    on_previous: RefCell<HashSet<IdentityId>>,
     acl: Client<Acl>,
     accepting: Accepting,
     handshake_timeout: Duration,
@@ -228,16 +230,17 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Answers hellos to `service` with `key` once `acl` allows them.
+    /// Answers hellos to `service` with `keys` once `acl` allows them.
     pub fn new(
         service: &'static str,
-        key: ServerKey,
+        keys: ServerKeys,
         acl: Client<Acl>,
         accepting: Accepting,
     ) -> Self {
         Self {
             service,
-            key,
+            keys,
+            on_previous: RefCell::default(),
             acl,
             accepting,
             handshake_timeout: accepting.handshake_timeout(),
@@ -404,7 +407,7 @@ impl Gate {
         &self,
         reader: &mut impl AsyncRead,
     ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-        let mut handshake = ServerHandshake::new(self.service, &self.key);
+        let mut handshake = ServerHandshake::new(self.service, &self.keys);
         let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
         loop {
             chunk.clear();
@@ -418,6 +421,7 @@ impl Gate {
                 key,
                 timestamp,
                 hash,
+                server,
             } = handshake.hello()
             else {
                 continue;
@@ -429,6 +433,7 @@ impl Gate {
             };
             match self.acl.call(hello).await {
                 Ok(Ok(identity)) => {
+                    self.report_previous(identity, &server);
                     let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
                     return Ok(Some((identity, transport, reply)));
                 }
@@ -436,6 +441,20 @@ impl Gate {
                 Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
             }
             handshake.refuse();
+        }
+    }
+
+    /// Reports `identity` the first time it reaches the front through a
+    /// previous key, `server` being the key its hello was to, so that the
+    /// operator knows whom dropping that key would cut off.
+    fn report_previous(&self, identity: IdentityId, server: &[u8; 32]) {
+        if server != self.keys.primary().public() && self.on_previous.borrow_mut().insert(identity)
+        {
+            info!(
+                ?identity,
+                server_key = hex::encode(server),
+                "an identity pins a previous key"
+            );
         }
     }
 }

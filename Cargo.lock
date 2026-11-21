@@ -2398,6 +2398,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "jiff",
  "local-event",
  "serde",

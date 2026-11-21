@@ -246,7 +246,7 @@ impl Child {
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::ingest_front(
                     self.config.ingest.front,
-                    key,
+                    key.into(),
                     listener,
                     channels,
                     self.build,
@@ -276,7 +276,7 @@ impl Child {
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::query_front(
                     self.config.query.front,
-                    key,
+                    key.into(),
                     listener,
                     channels,
                     self.build,

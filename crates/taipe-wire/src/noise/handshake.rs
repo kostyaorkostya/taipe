@@ -1,4 +1,5 @@
 use std::ops::RangeInclusive;
+use std::{iter, mem};
 
 use blake3::Hasher;
 use snow::{Builder, HandshakeState};
@@ -141,16 +142,16 @@ impl HelloFraming {
         }
     }
 
-    /// Turns the whole message at the front of `wire` back into what snow
-    /// wrote: the representative's point in place of the header's last 32
-    /// bytes. Returns that message.
-    fn restore(wire: &mut [u8], wire_len: usize) -> &[u8] {
+    /// Turns the header at the front of `wire` back into what snow wrote:
+    /// the representative's point in place of its last 32 bytes, over the
+    /// masked length. A message of `wire_len` bytes on the wire is then
+    /// `wire[LEN_FIELD..wire_len]` to snow.
+    fn restore(wire: &mut [u8]) {
         let representative: [u8; KEY_LEN] = wire[..KEY_LEN]
             .try_into()
             .expect("a header holds a representative");
         wire[Self::LEN_FIELD..Self::HEADER]
             .copy_from_slice(&elligator2::from_representative(&representative));
-        &wire[Self::LEN_FIELD..wire_len]
     }
 }
 
@@ -232,7 +233,8 @@ impl ClientHandshake {
             return Ok(None);
         }
         let mut noise = self.noise.take().ok_or(HandshakeError::Finished)?;
-        let reply = HelloFraming::restore(&mut self.inbound, wire_len);
+        HelloFraming::restore(&mut self.inbound);
+        let reply = &self.inbound[HelloFraming::LEN_FIELD..wire_len];
         let mut payload = Zeroizing::new([0; Transport::MASK_SEED_LEN + HelloFraming::MAX_PADDING]);
         let len = noise.read_message(reply, &mut payload[..])?;
         let seed = payload[..len]
@@ -249,6 +251,7 @@ impl ClientHandshake {
 /// one, so that the two cannot disagree: a server holding a public key of
 /// another pair would discard every hello, since each is masked and
 /// encrypted to the key its clients pin.
+#[derive(Clone)]
 pub struct ServerKey {
     private: Zeroizing<[u8; KEY_LEN]>,
     public: [u8; KEY_LEN],
@@ -267,57 +270,105 @@ impl ServerKey {
     }
 }
 
+/// The static keys a server answers hellos to: its primary key, which the
+/// credentials it issues carry, then its previous keys, which clients still
+/// pinning one of them reach until the server drops it.
+#[derive(Clone)]
+pub struct ServerKeys(Vec<ServerKey>);
+
+impl ServerKeys {
+    #[must_use]
+    pub fn new(primary: ServerKey, previous: impl IntoIterator<Item = ServerKey>) -> Self {
+        Self(iter::once(primary).chain(previous).collect())
+    }
+
+    #[must_use]
+    pub fn primary(&self) -> &ServerKey {
+        &self.0[0]
+    }
+
+    #[must_use]
+    pub fn previous(&self) -> &[ServerKey] {
+        &self.0[1..]
+    }
+}
+
+impl From<ServerKey> for ServerKeys {
+    fn from(primary: ServerKey) -> Self {
+        Self(vec![primary])
+    }
+}
+
 /// What a server's handshake has read of the client's hello.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hello {
     /// Not all of it has arrived.
     Pending,
     /// It decrypted, naming the client's static key and its clock, with the
-    /// handshake hash so far, which no two hellos share; the ACL server
-    /// decides whether to [`ServerHandshake::accept`] it.
+    /// handshake hash so far, which no two hellos share, and the public key
+    /// of the server's key it decrypted under; the ACL server decides
+    /// whether to [`ServerHandshake::accept`] it.
     Arrived {
         key: [u8; KEY_LEN],
         timestamp: jiff::Timestamp,
         hash: [u8; HASH_LEN],
+        server: [u8; KEY_LEN],
     },
     /// It cannot be answered, and everything the client sends is discarded.
     Discarding,
 }
 
 enum State {
+    /// The header has not all arrived.
     Reading,
+    /// The header has arrived and been restored. Each candidate is a key's
+    /// index with the wire length the hello has if it is to that key, for
+    /// each key under which that length is one a hello can have and the
+    /// bytes so far have not passed.
+    Candidates(Vec<Candidate>),
     Arrived {
         noise: Box<HandshakeState>,
         key: [u8; KEY_LEN],
         timestamp: jiff::Timestamp,
         hash: [u8; HASH_LEN],
+        server: usize,
     },
     Discarding,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    server: usize,
+    wire_len: usize,
 }
 
 /// The server's end of a handshake. It never reacts to a bad hello: one that
 /// does not decode or decrypt, or that the ACL server refuses, leaves it
 /// discarding everything the client sends.
 ///
+/// A hello's length is masked under the key its client pins, which the
+/// server learns only by decrypting the hello. So it unmasks the length
+/// under each of its keys, and tries a key once the bytes so far are as long
+/// as the hello would be under it. A key whose length the bytes pass is
+/// ruled out, since a client sends nothing between its hello and the reply.
+///
 /// Until a whole hello has arrived it holds only the bytes so far, at most
 /// the longest hello, so a probe that never completes one costs no more.
 pub struct ServerHandshake {
     protocol: Protocol,
-    private: Zeroizing<[u8; KEY_LEN]>,
-    framing: HelloFraming,
+    keys: ServerKeys,
     inbound: Vec<u8>,
     state: State,
 }
 
 impl ServerHandshake {
-    /// Waits for a hello to the server of `service` whose static key is
-    /// `key`.
+    /// Waits for a hello to the server of `service` whose static keys are
+    /// `keys`.
     #[must_use]
-    pub fn new(service: &str, key: &ServerKey) -> Self {
+    pub fn new(service: &str, keys: &ServerKeys) -> Self {
         Self {
             protocol: Protocol::new(service),
-            private: key.private.clone(),
-            framing: HelloFraming { server: key.public },
+            keys: keys.clone(),
             inbound: Vec::new(),
             state: State::Reading,
         }
@@ -325,7 +376,7 @@ impl ServerHandshake {
 
     pub fn push(&mut self, bytes: &[u8]) {
         match self.state {
-            State::Reading => {
+            State::Reading | State::Candidates(_) => {
                 self.inbound.extend_from_slice(bytes);
                 self.read();
             }
@@ -337,16 +388,18 @@ impl ServerHandshake {
     #[must_use]
     pub fn hello(&self) -> Hello {
         match self.state {
-            State::Reading => Hello::Pending,
+            State::Reading | State::Candidates(_) => Hello::Pending,
             State::Arrived {
                 key,
                 timestamp,
                 hash,
+                server,
                 ..
             } => Hello::Arrived {
                 key,
                 timestamp,
                 hash,
+                server: self.keys.0[server].public,
             },
             State::Discarding => Hello::Discarding,
         }
@@ -366,15 +419,21 @@ impl ServerHandshake {
     /// Returns [`HandshakeError`] if no hello arrived, or snow or randomness
     /// fails.
     pub fn accept(self) -> Result<(Transport, Vec<u8>), HandshakeError> {
-        let State::Arrived { mut noise, .. } = self.state else {
+        let State::Arrived {
+            mut noise, server, ..
+        } = self.state
+        else {
             return Err(HandshakeError::Finished);
+        };
+        let framing = HelloFraming {
+            server: self.keys.0[server].public,
         };
         let mut seed = Zeroizing::new([0; Transport::MASK_SEED_LEN]);
         getrandom::fill(&mut *seed).map_err(HandshakeError::Random)?;
         let mut payload = Zeroizing::new([0; Transport::MASK_SEED_LEN + HelloFraming::MAX_PADDING]);
         payload[..Transport::MASK_SEED_LEN].copy_from_slice(&*seed);
         let payload = &payload[..Transport::MASK_SEED_LEN + HelloFraming::padding()?];
-        let reply = self.framing.write(
+        let reply = framing.write(
             &mut noise,
             payload,
             HelloFraming::REPLY_REST + HelloFraming::MAX_PADDING,
@@ -383,40 +442,64 @@ impl ServerHandshake {
     }
 
     fn read(&mut self) {
-        let wire_len = match self.framing.wire_len(
-            &self.inbound,
-            HelloFraming::HELLO_REST..=HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING,
-        ) {
-            Ok(Some(wire_len)) => wire_len,
-            Ok(None) => return,
-            Err(()) => return self.refuse(),
+        let candidates = if let State::Candidates(candidates) = &mut self.state {
+            mem::take(candidates)
+        } else {
+            let Some(candidates) = self.candidates() else {
+                return;
+            };
+            candidates
         };
-        if self.inbound.len() < wire_len {
-            self.inbound.reserve_exact(wire_len - self.inbound.len());
-            return;
-        }
-        if self.inbound.len() > wire_len {
-            return self.refuse();
-        }
-        match self.decrypt(wire_len) {
-            Some(state) => {
+        let len = self.inbound.len();
+        for candidate in candidates
+            .iter()
+            .filter(|candidate| candidate.wire_len == len)
+        {
+            if let Some(state) = self.decrypt(*candidate) {
                 self.state = state;
                 self.inbound = Vec::new();
+                return;
             }
-            None => self.refuse(),
         }
+        let left: Vec<_> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.wire_len > len)
+            .collect();
+        let Some(longest) = left.iter().map(|candidate| candidate.wire_len).max() else {
+            return self.refuse();
+        };
+        self.inbound.reserve_exact(longest - len);
+        self.state = State::Candidates(left);
     }
 
-    fn decrypt(&mut self, wire_len: usize) -> Option<State> {
+    /// Returns a candidate for each key under which the header's length is
+    /// one a hello can have, and restores the header; `None` while the
+    /// header has not all arrived.
+    fn candidates(&mut self) -> Option<Vec<Candidate>> {
+        let rest = HelloFraming::HELLO_REST..=HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING;
+        let mut candidates = Vec::with_capacity(self.keys.0.len());
+        for (server, key) in self.keys.0.iter().enumerate() {
+            let framing = HelloFraming { server: key.public };
+            match framing.wire_len(&self.inbound, rest.clone()) {
+                Ok(Some(wire_len)) => candidates.push(Candidate { server, wire_len }),
+                Ok(None) => return None,
+                Err(()) => {}
+            }
+        }
+        HelloFraming::restore(&mut self.inbound);
+        Some(candidates)
+    }
+
+    fn decrypt(&self, candidate: Candidate) -> Option<State> {
         let mut noise = self
             .protocol
             .builder()
             .ok()?
-            .local_private_key(&*self.private)
+            .local_private_key(&*self.keys.0[candidate.server].private)
             .ok()?
             .build_responder()
             .ok()?;
-        let hello = HelloFraming::restore(&mut self.inbound, wire_len);
+        let hello = &self.inbound[HelloFraming::LEN_FIELD..candidate.wire_len];
         let mut payload =
             Zeroizing::new([0; HelloFraming::TIMESTAMP_LEN + HelloFraming::MAX_PADDING]);
         let len = noise.read_message(hello, &mut payload[..]).ok()?;
@@ -430,6 +513,7 @@ impl ServerHandshake {
             key,
             timestamp,
             hash,
+            server: candidate.server,
         })
     }
 }

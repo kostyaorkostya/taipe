@@ -49,7 +49,7 @@ The admin socket carries layers 3 and 4 alone, without Noise
   ([ADR 0018](../decisions/0018-hybrid-forward-secrecy-with-ml-kem-768.md)).
 - The prologue is `taipe/<service>/<major>` in ASCII, the service being
   `ingest` or `query` and the major version 1: `taipe/ingest/1`,
-  `taipe/query/1`. Both listeners hold the same static key, and a hello
+  `taipe/query/1`. Both listeners hold the same static keys, and a hello
   made for one fails its AEAD at the other.
 - A handshake that yields an all-zero X25519 exchange fails.
 
@@ -113,11 +113,18 @@ ignores its content.
   before, from a client whose clock ran ahead of the server's, can be
   answered once more
   ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
-- A hello whose unmasked length is outside the shortest and longest rest
-  above is discarded from its header. The server builds its handshake state
-  only once a whole hello has arrived, so before that it holds at most the
-  longest hello. Bytes that follow a whole hello are discarded with it: a
-  client sends nothing between its hello and the reply.
+- The server holds a primary key and any number of previous keys, and
+  answers a hello to any of them through the key it is to. Nothing on the
+  wire names that key
+  ([ADR 0030](../decisions/0030-previous-server-keys-by-trial-decryption.md)).
+- The server unmasks a hello's length under each of its keys. A key under
+  which the length is outside the shortest and longest rest above is ruled
+  out, and a hello is discarded from its header once every key is. The
+  server tries a key once the bytes so far are as long as the hello under
+  that key, and builds its handshake state only then, so before that it
+  holds at most the longest hello. Bytes past a hello's length under a key
+  rule that key out: a client sends nothing between its hello and the
+  reply.
 - The server never reacts to a bad hello. One that does not decode, fails
   its AEAD, names an unknown key, or is stale or replayed is read and
   discarded with everything after it, and the connection closes when the
@@ -136,7 +143,7 @@ ignores its content.
 - The client checks the reply's length against the reply's shortest and
   longest rest, and fails the connection on any other.
 - A client that gets no reply must not try an older major version.
-- The server's public key is derived from its private key, never
+- Each of the server's public keys is derived from its private key, never
   configured beside it.
 
 ## Frames

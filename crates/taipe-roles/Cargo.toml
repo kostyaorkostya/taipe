@@ -12,6 +12,7 @@ futures-channel.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 local-event.workspace = true
 getrandom.workspace = true
+hex.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true
 taipe-core = { workspace = true, features = ["serde"] }

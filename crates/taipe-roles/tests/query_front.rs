@@ -228,7 +228,7 @@ async fn front_with(config: Config, lanes: usize) -> Listening {
     let registry = registry();
     let acl = acl_server(&registry).await;
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Rc::new(Front::new(config, key, acl, workers(lanes).await).unwrap());
+    let front = Rc::new(Front::new(config, key.into(), acl, workers(lanes).await).unwrap());
     let arrivals = Arrivals::default();
     let listener = arrivals.clone();
     let running = Rc::clone(&front);
@@ -566,7 +566,7 @@ async fn budgets_too_short_to_run_are_refused() {
         show_budget: Duration::from_millis(40),
         ..config()
     };
-    assert!(Front::new(config, key, acl, workers(1).await).is_err());
+    assert!(Front::new(config, key.into(), acl, workers(1).await).is_err());
 }
 
 #[compio::test]

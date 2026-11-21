@@ -190,7 +190,7 @@ async fn front_over<L>(stream: UnixStream, served: Served<L>) -> (Rc<Front>, Run
     let driver = compio::runtime::spawn(driver);
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
     let acl = acl_server(&registry()).await;
-    let front = Front::new(CONFIG, key, acl, client).unwrap();
+    let front = Front::new(CONFIG, key.into(), acl, client).unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -209,7 +209,7 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         .unwrap();
     let driver = compio::runtime::spawn(driver);
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Front::new(config, key, acl, client).unwrap();
+    let front = Front::new(config, key.into(), acl, client).unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }
 
@@ -927,7 +927,7 @@ fn a_budget_too_small_for_two_windows_is_refused() {
         let acl = acl_server(&registry()).await;
         let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
         assert!(matches!(
-            Front::new(config, key, acl, client),
+            Front::new(config, key.into(), acl, client),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
     });
@@ -1135,7 +1135,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
         .unwrap();
     compio::runtime::spawn(driver).detach();
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    Rc::new(Front::new(config, key, acl, client).unwrap())
+    Rc::new(Front::new(config, key.into(), acl, client).unwrap())
 }
 
 #[compio::test]
