@@ -86,6 +86,19 @@ connected, not what they sent: the client's static key is encrypted to the
 server's without forward secrecy. A leaked credential lets its holder act
 as the identity until it is revoked.
 
+A leaked server key also lets its holder:
+
+- Pose as the server to every client that pins it, from a position on the
+  path: a collector uploads to it, and a query CLI takes its answers.
+  Only replacing the pin in the client's credential ends this.
+- Make the server accept a hello as any identity whose public key it
+  knows, which any hello recorded from that identity reveals, without the
+  identity's private key: the hello's authentication rests on a
+  static-static exchange (Noise §7.7, property 1). It cannot complete the
+  handshake, but an accepted ingest hello fences the identity's live
+  collector, which then exits. Only removing the key from the server ends
+  this.
+
 ### Hostile or misconfigured tree on the agent host
 
 An agent can write anything beneath the collector's roots. The collector
