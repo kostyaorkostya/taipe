@@ -82,9 +82,13 @@ reasoning stays readable. Fixing an error of fact or a term is an edit.
 ## Glossary
 
 One or two sentences saying what the term is, with no implementation
-detail, constants or rationale. List rejected synonyms under `_Avoid_`.
-Record a settled naming conflict under "Flagged ambiguities". Do not coin
-a term in passing: if a concept has no name, ask the operator.
+detail, constants or rationale. List rejected synonyms under `_Avoid_`;
+a naming conflict is settled there and in the definitions, not recorded
+as history. Record one under "Flagged ambiguities" only where a competing
+meaning is still live outside the glossary, such as a word a command
+line, a crate or a third party spells differently, and ask the operator
+before adding it. Do not coin a term in passing: if a concept has no
+name, ask the operator.
 
 ## Writing
 
