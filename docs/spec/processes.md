@@ -277,8 +277,11 @@ as a fold is in [index.md](index.md).
   stopped beating. The timeout is `starter.parse_timeout` after a beat
   that named an entry and `starter.heartbeat_timeout` after one that named
   none.
-- If the last beat named an entry, the failure is that entry's. Otherwise
-  the starter only restarts the indexer.
+- If the last beat named an entry, the failure is that entry's, unless the
+  starter injected a fault into that indexer (see Chaos). Otherwise the
+  starter only restarts the indexer.
+- A failure that is no entry's because a fault was injected leaves the
+  failures in a row as they were; any other that is no entry's ends them.
 - An entry that fails twice in a row is skipped: the starter restarts the
   indexer with the entry's topic and LSN among the entries to skip, which
   the indexer reads once as it starts. A starter that dies before the
@@ -297,6 +300,35 @@ as a fold is in [index.md](index.md).
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
+
+## Chaos
+
+The starter can inject faults into the processes it runs, at random, when
+the `chaos` section turns it on
+([ADR 0028](../decisions/0028-chaos-is-injected-by-the-starter.md);
+`crates/taipe-server/src/chaos.rs`). No other process injects a fault or
+learns that one was injected.
+
+- The only fault is a kill, with `SIGKILL`, of a process chosen by the
+  weights `chaos.kill` gives each process.
+- Injections come at intervals drawn from the exponential distribution
+  whose mean is `chaos.interval`, from a generator seeded with
+  `chaos.seed`, or with a seed the starter draws and reports. One seed
+  makes the same draws.
+- A fault is injected only into a process whose group has run for
+  `chaos.settle`, has none of its processes down or being killed and no
+  restart pending, while the server has gone `chaos.settle` without a
+  kill under memory pressure, and never while the server stops. An
+  injection due when no process qualifies is dropped.
+- The starter reports an injection before it makes it, and marks an
+  indexer it injects a fault into, so that the indexer's failure is no
+  entry's. The mark lasts until the next indexer starts.
+- The exits and the restart that a fault causes are reported as injected,
+  at a lower level than a failure.
+- `leashed` makes every draw and reports each injection without making
+  it.
+- A skip while chaos runs stops every injection until the starter
+  restarts.
 
 ## Stopping
 

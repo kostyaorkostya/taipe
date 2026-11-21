@@ -8,6 +8,7 @@ use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::{acl, indexer, ingest, query};
 
+use crate::chaos::{ChaosConfig, ChaosError};
 use crate::resources::{Resources, ResourcesError};
 use crate::{AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig};
 
@@ -39,6 +40,8 @@ pub struct ServerConfig {
     pub starter: StarterSection,
     #[serde(default)]
     pub resources: Resources,
+    #[serde(default)]
+    pub chaos: ChaosConfig,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -177,6 +180,8 @@ pub enum ConfigError {
     ParseTimeout,
     #[error(transparent)]
     Resources(#[from] ResourcesError),
+    #[error(transparent)]
+    Chaos(#[from] ChaosError),
 }
 
 impl ServerConfig {
@@ -206,6 +211,7 @@ impl ServerConfig {
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         self.validate_resources()?;
+        self.chaos.validate()?;
         Ok(())
     }
 

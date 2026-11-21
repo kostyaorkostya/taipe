@@ -31,10 +31,11 @@ use taipe_log::report_failure;
 use taipe_sqlite::Trees;
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::cgroup::{CgroupError, Cgroups, Controller};
+use crate::chaos::{Chaos, ChaosMode, Injection};
 use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::pressure::Pressure;
@@ -165,6 +166,9 @@ struct Group {
     started: Instant,
     backoff: Duration,
     restart_at: Option<Instant>,
+    /// Whether the starter injected a fault into a member since the group
+    /// last started.
+    injected: bool,
 }
 
 struct Member {
@@ -198,6 +202,9 @@ struct Starter {
     /// no memory controller holds their memory.
     data_cap: Option<u64>,
     oom_score_adj: i32,
+    chaos: Option<Chaos>,
+    /// When the starter last killed a process under memory pressure.
+    pressed_at: Option<Instant>,
 }
 
 impl Starter {
@@ -235,6 +242,7 @@ impl Starter {
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
+        let chaos = Self::chaos(&config)?;
         let config_fd = sealed_copy(text.as_bytes())?;
         let mut build = [0; 32];
         getrandom::fill(&mut build).map_err(io::Error::other)?;
@@ -266,7 +274,23 @@ impl Starter {
             limits,
             data_cap,
             oom_score_adj: Self::own_oom_score_adj(),
+            chaos,
+            pressed_at: None,
         })
+    }
+
+    fn chaos(config: &ServerConfig) -> io::Result<Option<Chaos>> {
+        let chaos = &config.chaos;
+        if chaos.mode == ChaosMode::Off {
+            return Ok(None);
+        }
+        let seed = match chaos.seed {
+            Some(seed) => seed,
+            None => getrandom::u64().map_err(io::Error::other)?,
+        };
+        let mode: &'static str = chaos.mode.into();
+        info!(mode, seed, interval = ?chaos.interval, settle = ?chaos.settle, "chaos");
+        Ok(Chaos::new(chaos, seed, Instant::now()))
     }
 
     fn own_oom_score_adj() -> i32 {
@@ -373,6 +397,7 @@ impl Starter {
                     "killing under memory pressure"
                 );
                 member.kill();
+                self.pressed_at = Some(Instant::now());
             }
         }
     }
@@ -419,6 +444,7 @@ impl Starter {
             .filter_map(|group| group.restart_at)
             .chain(self.stop_deadline)
             .chain(heartbeat)
+            .chain(self.chaos.as_ref().and_then(Chaos::deadline))
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
@@ -477,7 +503,69 @@ impl Starter {
             );
             self.indexer().kill_rest();
         }
+        self.inject_due(Instant::now());
         Ok(())
+    }
+
+    /// Injects the fault due by `now`, if one is, into a process whose
+    /// group has run for `chaos.settle`, once the server has gone as long
+    /// without a kill under memory pressure. The injection is reported, and
+    /// the indexer marked for its watchdog, before the fault is made.
+    fn inject_due(&mut self, now: Instant) {
+        if self.stopping {
+            return;
+        }
+        let Some(chaos) = &mut self.chaos else {
+            return;
+        };
+        if chaos.deadline().is_none_or(|due| due > now) {
+            return;
+        }
+        let settle = self.shared.config.chaos.settle;
+        let settled = |at: Instant| now.saturating_duration_since(at) >= settle;
+        let pressed = self.pressed_at.is_some_and(|at| !settled(at));
+        let groups = &self.groups;
+        let eligible = |process: Process| {
+            !pressed
+                && groups.iter().any(|group| {
+                    group.restart_at.is_none()
+                        && settled(group.started)
+                        && group.members.iter().any(|member| member.role == process)
+                        && group
+                            .members
+                            .iter()
+                            .all(|member| member.status.is_none() && !member.killed)
+                })
+        };
+        let leashed = chaos.leashed();
+        let Some(Injection {
+            fault,
+            process,
+            number,
+        }) = chaos.due(now, eligible)
+        else {
+            debug!("no process to inject a fault into");
+            return;
+        };
+        let (role, fault) = (process.name(), fault.name());
+        if leashed {
+            info!(role, fault, number, "would inject a fault");
+            return;
+        }
+        info!(role, fault, number, "injecting a fault");
+        if process == Process::Indexer {
+            self.watchdog.injected();
+        }
+        for group in &mut self.groups {
+            if group.members.iter().any(|member| member.role == process) {
+                group.injected = true;
+                for member in &mut group.members {
+                    if member.role == process {
+                        member.kill();
+                    }
+                }
+            }
+        }
     }
 
     /// Returns when the indexer counts as hung unless it beats again, while
@@ -519,6 +607,7 @@ impl Starter {
         let role = member.role.name();
         let pid = member.child.id();
         let (process, at_spawn) = (member.role, member.oom_kills_at_spawn);
+        let injected = self.groups[g].injected;
         if status.success() {
             info!(role, pid, "exited");
         } else if status.signal() == Some(Signal::SYS.as_raw()) {
@@ -531,7 +620,11 @@ impl Starter {
         {
             error!(role, pid, "killed by the out-of-memory killer");
         } else if let Some(signal) = status.signal() {
-            warn!(role, pid, signal, "killed by a signal");
+            if injected && signal == Signal::KILL.as_raw() {
+                info!(role, pid, signal, injected, "killed by a signal");
+            } else {
+                warn!(role, pid, signal, "killed by a signal");
+            }
         } else {
             warn!(role, pid, code = status.code(), "exited with a failure");
         }
@@ -541,7 +634,9 @@ impl Starter {
         }
         if self.groups[g].kind == Kind::Indexer && !status.success() {
             let failed = self.watchdog.failed();
-            if let Some((topic, lsn)) = failed.parsing {
+            if let Some((topic, lsn)) = failed.parsing
+                && !injected
+            {
                 warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
             }
             if let Some((topic, lsn)) = failed.skipped {
@@ -550,6 +645,10 @@ impl Starter {
                     lsn = lsn.0,
                     "skipping the entry, which failed the indexer twice"
                 );
+                if let Some(chaos) = &mut self.chaos {
+                    chaos.halt();
+                    error!("chaos stops for the rest of this run, as an entry was skipped");
+                }
             }
         }
         let group = &mut self.groups[g];
@@ -573,6 +672,7 @@ impl Starter {
             match self.start(self.groups[g].kind) {
                 Ok(members) => {
                     self.groups[g].members = members;
+                    self.groups[g].injected = false;
                     if self.groups[g].kind == Kind::Indexer {
                         self.watchdog.started(now);
                     }
@@ -836,6 +936,7 @@ impl Group {
             started: Instant::now(),
             backoff: Self::RESTART_FIRST,
             restart_at,
+            injected: false,
         }
     }
 
@@ -847,7 +948,12 @@ impl Group {
         }
         let wait = self.backoff;
         self.backoff = (wait * 2).min(Self::RESTART_MAX);
-        warn!(group = self.kind.name(), after = ?wait, "restarting");
+        let group = self.kind.name();
+        if self.injected {
+            info!(group, after = ?wait, injected = true, "restarting");
+        } else {
+            warn!(group, after = ?wait, "restarting");
+        }
         self.restart_at = Some(now + wait);
     }
 
@@ -1071,6 +1177,21 @@ mod tests {
             KeyFile::Path(dir.path().to_owned()).open(),
             Err(StartError::Key(_))
         ));
+    }
+
+    #[test]
+    fn chaos_runs_as_configured_with_a_seed_drawn_when_none_is_given() {
+        assert!(
+            Starter::chaos(&ServerConfig::for_test(""))
+                .unwrap()
+                .is_none()
+        );
+        let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
+        let chaos = Starter::chaos(&ServerConfig::for_test(leashed))
+            .unwrap()
+            .unwrap();
+        assert!(chaos.leashed());
+        assert!(chaos.deadline().is_some());
     }
 
     /// Runs the test named `name` alone in a fresh copy of the test binary,

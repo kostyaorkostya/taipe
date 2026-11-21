@@ -332,7 +332,7 @@ mod tests {
                 }
             );
         }
-        assert!(supervisor.failures.skips().is_empty());
+        assert_eq!(supervisor.failures.skips(), []);
     }
 
     #[test]

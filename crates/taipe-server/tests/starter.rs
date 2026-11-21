@@ -222,6 +222,94 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     );
 }
 
+const CHAOS: &str = "[chaos]\nmode = \"on\"\ninterval = \"200ms\"\nsettle = \"1s\"\nseed = 7\n\
+                     [chaos.kill]\ningest-worker = 1\nindexer = 1\n";
+
+#[compio::test]
+async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), CHAOS);
+
+    let mut injected = 0;
+    let deadline = Instant::now() + WITHIN;
+    let roles = loop {
+        injected += 1;
+        let injections = server.reported("injecting a fault", injected);
+        let roles: Vec<&str> = injections
+            .iter()
+            .map(|line| line["fields"]["role"].as_str().unwrap())
+            .collect();
+        if roles.contains(&"ingest-worker") && roles.contains(&"indexer") {
+            break injections;
+        }
+        assert!(Instant::now() < deadline, "{roles:?}");
+    };
+    for injection in &roles {
+        assert_eq!(injection["fields"]["fault"], "kill");
+    }
+    let restarts = server.reported("restarting", 2);
+    for restart in &restarts {
+        assert_eq!(restart["level"], "INFO", "{restart}");
+        assert_eq!(restart["fields"]["injected"], true, "{restart}");
+    }
+    let lines = Arc::clone(&server.lines);
+    let unlabelled: Vec<serde_json::Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            let exit = [
+                "killed by a signal",
+                "restarting",
+                "the indexer failed parsing an entry",
+            ]
+            .contains(&line["fields"]["message"].as_str().unwrap_or(""));
+            exit && line["level"] != "INFO"
+        })
+        .cloned()
+        .collect();
+    assert!(unlabelled.is_empty(), "{unlabelled:#?}");
+
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"first\":1}\n")
+        .await;
+    collector.finish().await;
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
+#[test]
+fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let leashed = CHAOS.replace("mode = \"on\"", "mode = \"leashed\"");
+    let server = Server::start(dir.path(), &leashed);
+    let chaos = server.reported("chaos", 1);
+    assert_eq!(chaos[0]["fields"]["mode"], "leashed");
+    assert_eq!(chaos[0]["fields"]["seed"], 7);
+    let (worker, indexer) = (server.pid_of("ingest-worker"), server.pid_of("indexer"));
+
+    let would = server.reported("would inject a fault", 3);
+    assert_eq!(would[0]["fields"]["number"], 1);
+    assert_eq!(server.pid_of("ingest-worker"), worker);
+    assert_eq!(server.pid_of("indexer"), indexer);
+    let lines = Arc::clone(&server.lines);
+    let killed = lines.lock().unwrap().iter().any(|line| {
+        line["fields"]["message"] == "injecting a fault"
+            || line["fields"]["message"] == "restarting"
+    });
+    assert!(!killed);
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
 /// Returns what each descriptor of process `pid` names, as `readlink`
 /// shows it, such as `socket:[123]` or a path.
 fn descriptors(pid: i32) -> Vec<String> {

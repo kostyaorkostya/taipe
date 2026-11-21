@@ -25,9 +25,9 @@ use taipe_roles::ingest::front::{self, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
-    AclConfig, Checkpoints, ConfigError, IndexerConfig, IngestConfig, IngestFrontChannels,
-    LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig, indexer, ingest,
-    ingest_front, query_front,
+    AclConfig, ChaosError, Checkpoints, ConfigError, IndexerConfig, IngestConfig,
+    IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig,
+    indexer, ingest, ingest_front, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -573,6 +573,21 @@ fn a_parse_timeout_is_at_most_the_heartbeat_timeout() {
         config("0s", "10m"),
         Err(ConfigError::ParseTimeout)
     ));
+}
+
+#[test]
+fn chaos_that_runs_needs_a_process_to_inject_a_fault_into() {
+    let config = |chaos: &str| {
+        server_config(&format!("{LEAST}[chaos]\n{chaos}"))
+            .unwrap()
+            .validate()
+    };
+    assert!(config("mode = \"off\"").is_ok());
+    assert!(matches!(
+        config("mode = \"on\""),
+        Err(ConfigError::Chaos(ChaosError::Nothing))
+    ));
+    assert!(config("mode = \"on\"\n[chaos.kill]\nadmin = 1").is_ok());
 }
 
 #[test]

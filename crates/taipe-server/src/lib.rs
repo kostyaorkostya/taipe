@@ -4,6 +4,7 @@
 mod admin;
 mod admin_cli;
 mod cgroup;
+mod chaos;
 pub mod child;
 mod config;
 mod control;
@@ -37,6 +38,7 @@ use tracing::{info_span, warn};
 
 pub use admin::admin;
 pub use admin_cli::AdminArgs;
+pub use chaos::{ChaosConfig, ChaosError, ChaosMode};
 pub use config::{
     CgroupMode, ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,

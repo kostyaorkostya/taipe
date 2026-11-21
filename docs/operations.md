@@ -66,6 +66,11 @@ and how to turn each on.
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while it parses no entry. At least twice `indexer.poll` and at least the parse timeout. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
 | `resources.*` | See Resource limits. | unset |
+| `chaos.mode` | `off`, `leashed` or `on`: whether the starter injects faults into the processes, or only reports the ones it would. See [spec/processes.md](spec/processes.md). | `off` |
+| `chaos.interval` | Mean time between injections. | `1h` |
+| `chaos.settle` | How long a group runs, and the server goes without a kill under memory pressure, before a fault is injected into it. | `10m` |
+| `chaos.seed` | Seed of the draws, so that a run can be replayed. Unset, the starter draws one and reports it. | unset |
+| `chaos.kill.<process>` | Weight of the process in the choice of the one to kill. A mode other than `off` needs one above 0. | 0 |
 
 Each front also has an `accepting` section (`ingest.front.accepting`,
 `query.front.accepting`):
@@ -253,10 +258,17 @@ Events an operator acts on:
 - a process killed because the server stalled on memory;
 - an entry the indexer failed parsing, and one skipped after it failed
   twice;
+- chaos stopping for the rest of the run because an entry was skipped.
 - a log whose topic the registry has never held, reported as an orphan and
   kept;
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
+
+Chaos reports as it starts, with its mode and seed, and reports each
+injection before it is made, with the process, the fault and its number,
+as `injecting a fault`, or as `would inject a fault` when leashed. The
+exits and the restart it causes are reported at `info` with `injected`, so
+they are told from failures.
 
 ## Restarts
 

@@ -432,6 +432,12 @@ An event a process writes for the operator, to the journal or to standard
 error.
 _Avoid_: log
 
+**Chaos**:
+Faults the starter injects into the processes it runs, at random, when
+the operator turns it on, to exercise their recovery.
+_Avoid_: chaos monkey, fault injection for faults a process injects into
+itself
+
 ### Collector
 
 **Root**:
