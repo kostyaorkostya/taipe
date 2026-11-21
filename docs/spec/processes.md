@@ -304,8 +304,9 @@ reading them and writing nothing
 `verifier.enabled` is false, and starts a pass over every topic every
 `verifier.every`.
 
-- A pass scrubs each topic's log, and checks its index up to the index's
-  position, one batch at a time, the batch bounded as the indexer's is.
+- A pass checks each topic's index up to the index's position, one batch
+  at a time, the batch bounded as the indexer's is, and then scrubs the
+  topic's log.
 - For each entry of a batch it relinks the topic chain and compares it
   with the index's checkpoint there, parses the entry again, and compares
   the docs with those the index holds for it. A doc the index left out
@@ -319,9 +320,11 @@ reading them and writing nothing
   not.
 - Like the indexer, the verifier beats a page the starter made with each
   entry before it parses it, and with none once a batch is parsed. The
-  starter keeps the page. A verifier that starts with an entry named
-  there reports that the verifier before it failed parsing that entry,
-  and passes over it once.
+  starter keeps the page, and clears it when it killed the verifier
+  itself, for chaos, memory pressure or a stop, so such a kill is no
+  entry's. A verifier that starts with an entry named there reports that
+  the verifier before it failed parsing that entry, and passes over it
+  once.
 - Its cgroup has `cpu.idle`, so it runs only on CPU no other process
   wants.
 

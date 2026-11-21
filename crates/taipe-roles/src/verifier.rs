@@ -122,7 +122,6 @@ impl Pass<'_> {
                 }
             };
             let (log, index) = opened;
-            Self::scrub(topic, log);
             let beat = TopicBeat {
                 topic,
                 watchdog: progress,
@@ -133,6 +132,7 @@ impl Pass<'_> {
                 }
                 Err(error) => warn!(?topic, %error, "cannot verify the index"),
             }
+            Self::scrub(topic, log);
         }
     }
 

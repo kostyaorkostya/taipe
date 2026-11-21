@@ -469,6 +469,46 @@ async fn the_verifier_checks_what_the_indexer_indexed_and_finds_nothing() {
     assert!(server.wait().success());
 }
 
+#[compio::test]
+async fn a_verifier_chaos_kills_blames_no_entry() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(
+        dir.path(),
+        "[verifier]\nevery = \"1ms\"\n\
+         [chaos]\nmode = \"on\"\ninterval = \"10ms\"\nsettle = \"0s\"\nseed = 3\n\
+         [chaos.kill]\nverifier = 1\n",
+    );
+    let mut collector = Collector::connect(&server).await;
+    let mut head = log::Head::empty(0);
+    for n in 0..1000 {
+        let line = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u{n}\",\"message\":{{\"content\":\"line {n}\"}}}}\n"
+        );
+        head = collector.append(head, &line).await;
+    }
+    collector.finish().await;
+    server.reported("injecting a fault", 4);
+
+    let lines = Arc::clone(&server.lines);
+    let blamed: Vec<serde_json::Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line["fields"]["message"]
+                == "the verifier failed parsing an entry the indexer had parsed"
+        })
+        .cloned()
+        .collect();
+    assert!(blamed.is_empty(), "{blamed:#?}");
+
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+}
+
 #[test]
 fn a_server_told_not_to_verify_runs_no_verifier() {
     let dir = TempDir::new().unwrap();

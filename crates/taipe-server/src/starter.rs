@@ -209,7 +209,7 @@ struct Starter {
     /// The page each verifier beats the entry it is about to parse into,
     /// which outlives each verifier, so that the next passes over the entry
     /// one failed on.
-    progress: OwnedFd,
+    progress: (OwnedFd, Page),
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
     limits: Limits,
@@ -299,7 +299,11 @@ impl Starter {
             stop_deadline: None,
             indexer_stopped: false,
             watchdog: Supervisor::new()?,
-            progress: Page::create()?,
+            progress: {
+                let fd = Page::create()?;
+                let page = Page::map(&fd)?;
+                (fd, page)
+            },
             cgroups,
             pressure,
             limits,
@@ -746,6 +750,9 @@ impl Starter {
             return Ok(());
         };
         member.status = Some(status);
+        if member.role == Process::Verifier && member.killed {
+            self.progress.1.clear();
+        }
         let role = member.role.name();
         let pid = member.child.id();
         let (process, at_spawn) = (member.role, member.oom_kills_at_spawn);
@@ -892,7 +899,7 @@ impl Starter {
                 Kind::Verifier => {
                     members.push(self.spawn(
                         Process::Verifier,
-                        &[(fds::HEARTBEAT, self.progress.as_fd())],
+                        &[(fds::HEARTBEAT, self.progress.0.as_fd())],
                     )?);
                 }
                 Kind::Admin => {
