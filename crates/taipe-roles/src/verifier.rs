@@ -1,5 +1,5 @@
-//! The verifier: while the server runs, scrubs every topic's log and checks
-//! its index against it, reading both and writing nothing.
+//! The verifier: while the server runs, checks every topic's index against
+//! its log and scrubs the log, writing nothing.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,11 +16,9 @@ use crate::indexer::Watchdog;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Whether the verifier runs.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Time from the start of one pass over every topic to the start of the
-    /// next, such as `1h`.
+    /// From the start of one pass to the start of the next.
     #[serde(
         default = "default_every",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
@@ -45,7 +43,6 @@ fn default_every() -> Duration {
     Duration::from_hours(1)
 }
 
-/// How often a verifier waiting for its next pass looks at `stop`.
 const STOP_POLL: Duration = Duration::from_millis(250);
 
 struct TopicBeat<'a> {
@@ -59,11 +56,8 @@ impl Heartbeat for TopicBeat<'_> {
     }
 }
 
-/// Verifies every topic in `topics` with `parsers`, a pass every
-/// `config.every`, until `stop` returns true. Beats `progress` with each
-/// entry before parsing it; `crashed` names the entry a verifier before
-/// this one was parsing when it failed, which this one reports and passes
-/// over.
+/// `crashed` names the entry a verifier before this one was parsing when it
+/// failed, which this one reports and passes over once.
 pub fn run(
     config: &Config,
     batch: ReadLimit,
@@ -152,10 +146,8 @@ impl Pass<'_> {
         }
     }
 
-    /// Checks `index` up to its position, a batch at a time, and returns
-    /// how far it got and how many findings it reported. A batch with
-    /// findings is checked again, and only what that finds again is
-    /// reported, so that a change of the index between two reads is not.
+    /// A batch with findings is checked again and only what that finds
+    /// again is reported, since the index can change between two reads.
     fn index(
         &mut self,
         topic: TopicId,
@@ -285,7 +277,6 @@ mod tests {
         index
     }
 
-    /// An index of `log` holding `docs` in place of what the parsers give.
     fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
         let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
         let mut index = MemoryIndex::new();
@@ -310,7 +301,6 @@ mod tests {
         Holds,
     }
 
-    /// One topic, whose listing and opening can fail.
     struct Fake<'a> {
         listed: bool,
         opens: Opens,
@@ -351,7 +341,6 @@ mod tests {
         }
     }
 
-    /// A log whose scrub gives `report`, or fails without one.
     struct Scrubbed<'a> {
         log: &'a MemoryLog,
         report: Option<Report>,
@@ -406,7 +395,6 @@ mod tests {
         }
     }
 
-    /// Returns what `run` reported, down to debug.
     fn reported(run: impl FnOnce()) -> String {
         let reports = Reports::default();
         let subscriber = tracing_subscriber::fmt()

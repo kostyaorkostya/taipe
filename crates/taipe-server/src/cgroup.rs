@@ -238,22 +238,13 @@ impl Cgroups {
         Ok(())
     }
 
-    /// Caps the CPU of `process` at `cpus`, or lifts the cap.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of writing `cpu.max`.
     pub fn throttle(&self, process: Process, cpus: Option<f64>) -> Result<(), CgroupError> {
         let max = cpus.map_or(Self::MAX.to_owned(), Self::cpu_max);
         Self::write(&self.leaf(process).join(Self::CPU_MAX), max)
     }
 
-    /// Makes the kernel reclaim the memory of `process` past `bytes`,
-    /// throttling it meanwhile, or lifts that.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of writing `memory.high`.
+    /// Past `bytes`, the kernel reclaims and throttles the process but does
+    /// not kill it, as it would past `memory.max`.
     pub fn squeeze(&self, process: Process, bytes: Option<u64>) -> Result<(), CgroupError> {
         let high = bytes.map_or(Self::MAX.to_owned(), |bytes| bytes.to_string());
         Self::write(&self.leaf(process).join(Self::MEMORY_HIGH), high)

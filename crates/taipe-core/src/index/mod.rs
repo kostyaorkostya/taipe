@@ -59,8 +59,7 @@ pub trait IndexRead {
         texts_of(self, entry, docs)
     }
 
-    /// Returns the id of the doc stored with `key` and number `n`, if any:
-    /// the first copy applied, as later ones are skipped.
+    /// Returns the first copy applied, as later ones are skipped.
     fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
         Ok(self
             .scan(None, Lsn::MAX, usize::MAX)?
@@ -69,8 +68,8 @@ pub trait IndexRead {
             .map(|doc| doc.id))
     }
 
-    /// Returns the id and tool of the first stored [`Kind::ToolCall`] doc
-    /// with `call`, in [`DocId`] order, if any.
+    /// Returns the first [`Kind::ToolCall`] doc with `call` in [`DocId`]
+    /// order.
     fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
         Ok(self
             .scan(None, Lsn::MAX, usize::MAX)?

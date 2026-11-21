@@ -112,7 +112,7 @@ pub struct VerifierConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
     pub verifier: verifier::Config,
-    /// The bounds of one batch, the indexer's.
+    /// The indexer's, so the verifier fits the indexer's memory floor.
     pub batch: ReadLimit,
 }
 
@@ -347,9 +347,6 @@ pub fn indexer(
     Ok(())
 }
 
-/// Runs the verifier on the logs and indexes under `config.data`, read only,
-/// with the agents' parsers, until `stop` returns true. `crashed` is the
-/// entry the verifier before this one failed parsing, if it did.
 pub fn verifier(
     config: &VerifierConfig,
     progress: &dyn Watchdog,

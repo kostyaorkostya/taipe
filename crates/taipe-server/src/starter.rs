@@ -177,8 +177,6 @@ struct Group {
     started: Instant,
     backoff: Duration,
     restart_at: Option<Instant>,
-    /// Whether the starter injected a fault into a member since the group
-    /// last started.
     injected: bool,
 }
 
@@ -206,9 +204,8 @@ struct Starter {
     indexer_stopped: bool,
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
-    /// The page each verifier beats the entry it is about to parse into,
-    /// which outlives each verifier, so that the next passes over the entry
-    /// one failed on.
+    /// Outlives each verifier, so that the next passes over the entry one
+    /// failed on.
     progress: (OwnedFd, Page),
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
@@ -218,13 +215,10 @@ struct Starter {
     data_cap: Option<u64>,
     oom_score_adj: i32,
     chaos: Option<Chaos>,
-    /// Faults injected that last, until they end.
     lasting: Vec<Lasting>,
-    /// When the starter last killed a process under memory pressure.
     pressed_at: Option<Instant>,
 }
 
-/// A fault injected into a process that ends at `until`.
 struct Lasting {
     fault: Fault,
     process: Process,
@@ -575,10 +569,8 @@ impl Starter {
         Ok(())
     }
 
-    /// Injects the fault due by `now`, if one is, into a process whose
-    /// group has run for `chaos.settle`, once the server has gone as long
-    /// without a kill under memory pressure. The injection is reported, and
-    /// the indexer marked for its watchdog, before the fault is made.
+    /// Reports an injection, and marks the indexer for its watchdog, before
+    /// making it.
     fn inject_due(&mut self, now: Instant) {
         if self.stopping {
             return;
@@ -683,9 +675,8 @@ impl Starter {
         &mut self.groups[at]
     }
 
-    /// Ends the lasting faults that `ending` picks: continues a stopped
-    /// process and lifts a cap. A group whose processes all still run is
-    /// no longer counted as injected.
+    /// A group whose processes all still run is no longer counted as
+    /// injected.
     fn end_faults(&mut self, ending: impl Fn(&Lasting) -> bool) {
         let (ended, lasting): (Vec<Lasting>, Vec<Lasting>) =
             self.lasting.drain(..).partition(|lasting| ending(lasting));

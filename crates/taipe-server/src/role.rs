@@ -76,7 +76,6 @@ impl Process {
         (starter + above.max(1)).min(Self::OOM_SCORE_ADJ_MAX)
     }
 
-    /// Returns whether the process gets only CPU no other process wants.
     pub(crate) fn runs_idle(self) -> bool {
         self == Self::Verifier
     }

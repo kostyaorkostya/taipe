@@ -1,67 +1,43 @@
-//! Checking an index against its log while both are in use, reading both
-//! and writing nothing.
+//! Checking an index against its log, reading both and writing nothing.
 
 use super::watch::skipped;
 use super::{Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers};
 use crate::log::{LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
 
-/// A log as the verifier reads it: entries, and a scrub of the whole.
 pub trait ScrubbedLog: LogRead + Scrub {}
 
 impl<T: LogRead + Scrub + ?Sized> ScrubbedLog for T {}
 
-/// Every topic's log and index, as the verifier reaches them, read only.
 pub trait Verifiable {
-    /// Returns every topic that has a log.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the topics cannot be listed.
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError>;
 
-    /// Returns the log of `topic` and its index, or `None` while either is
-    /// missing or the index has no header yet.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the log or the index exists but cannot
-    /// be opened, or the index belongs to another topic.
+    /// Returns `None` while either is missing or the index has no header
+    /// yet.
     fn open(
         &mut self,
         topic: TopicId,
     ) -> Result<Option<(&dyn ScrubbedLog, &dyn IndexRead)>, StorageError>;
 }
 
-/// Where an index disagrees with what its log and its parsers give.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Finding {
-    /// The index's checkpoint at this LSN is not the topic chain the log
-    /// links there; nothing past it is checked.
+    /// Nothing past it is checked.
     Chain(Lsn),
-    /// The entry parses to this doc, the first of its copies, and the index
-    /// does not hold it.
+    /// The first of its copies.
     Missing(DocId),
-    /// The index holds this doc, and no parse of its entry gives it.
     Unexplained(DocId),
-    /// The index holds this doc with fields other than its entry parses to,
-    /// besides its tool.
+    /// In fields besides its tool.
     Differs(DocId),
-    /// The entry parses to this doc, and the index holds a later copy of it
-    /// in its place.
     LaterCopy(DocId),
-    /// The index holds this doc with another tool than its call's first
-    /// tool call gives.
     Tool(DocId),
 }
 
-/// What one [`Verifier::check`] covered and found.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Checked {
-    /// The last entry checked; the one it started after if none was.
+    /// The one it started after if none was checked.
     pub upto: Lsn,
     pub findings: Vec<Finding>,
-    /// The entries the index holds the placeholder of a skip for, which are
-    /// not parsed.
+    /// Held as a skip's placeholder, so not parsed.
     pub skips: Vec<Lsn>,
 }
 
@@ -75,9 +51,8 @@ impl Checked {
     }
 }
 
-/// Checks an index against its log one batch at a time: parses the batch's
-/// entries again, and compares the docs with those the index holds, as
-/// copies and tools resolve against the docs it holds.
+/// Copies and tools resolve against the docs the index holds, which never
+/// change once applied.
 pub struct Verifier {
     parsers: Parsers,
     batch: ReadLimit,
@@ -89,13 +64,8 @@ impl Verifier {
         Self { parsers, batch }
     }
 
-    /// Checks the entries after `after`, none past `upto`, as many as the
-    /// batch admits. Beats `heartbeat` with each entry's LSN before parsing
-    /// it, and with `None` once the batch is parsed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the log or the index fails.
+    /// Beats `heartbeat` with each entry's LSN before parsing it, and with
+    /// `None` once the batch is parsed.
     pub fn check(
         &self,
         log: &dyn LogRead,
@@ -196,9 +166,6 @@ impl Verifier {
         Ok(())
     }
 
-    /// Returns the tool `doc` is stored with: its own, or for a tool output
-    /// without one, that of the first tool call with its call stored before
-    /// it.
     fn tool(index: &dyn IndexRead, doc: &DocRef<'_>) -> Result<Option<String>, StorageError> {
         match (doc.tool, doc.kind, doc.call) {
             (None, Kind::ToolOutput, Some(call)) => Ok(index
@@ -283,8 +250,6 @@ mod tests {
         DocId { lsn: Lsn(lsn), n }
     }
 
-    /// An index with the log's checkpoints and `docs` in place of what the
-    /// parsers give.
     fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
         let mut index = MemoryIndex::new();
         index

@@ -10,14 +10,12 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::Process;
 use crate::resources::Resources;
 
-/// The `chaos` section.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChaosConfig {
     #[serde(default)]
     pub mode: ChaosMode,
-    /// Mean time between injections, which come at exponentially
-    /// distributed intervals.
+    /// The mean of exponentially distributed intervals between injections.
     #[serde(
         default = "ChaosConfig::default_interval",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
@@ -33,22 +31,16 @@ pub struct ChaosConfig {
     /// Seeds the choice of injections; unset, the starter draws one and
     /// reports it.
     pub seed: Option<u64>,
-    /// Weight of each process in the choice of the one to kill.
     #[serde(default)]
     pub kill: HashMap<Process, u32>,
-    /// Stopping a process with `SIGSTOP`, and continuing it after a while.
     #[serde(default)]
     pub stop: Timed,
-    /// Capping a process's CPU for a while.
     #[serde(default)]
     pub slow: Slow,
-    /// Holding a process's memory to its floor, by reclaim, for a while.
     #[serde(default)]
     pub squeeze: Timed,
 }
 
-/// A fault that lasts `duration`, with the weight of each process in the
-/// choice of the one to inject it into.
 #[derive(Debug, Deserialize)]
 pub struct Timed {
     #[serde(
@@ -75,8 +67,6 @@ impl Default for Timed {
     }
 }
 
-/// The CPU cap, as a number of CPUs such as `0.1`, and the rest of a
-/// [`Timed`] fault.
 #[derive(Debug, Deserialize)]
 pub struct Slow {
     #[serde(default = "Slow::default_cpus")]
@@ -129,12 +119,10 @@ impl ChaosConfig {
         }
     }
 
-    /// Returns whether a process has a weight for `fault`.
     pub fn names(&self, fault: Fault) -> bool {
         self.weights_of(fault).values().any(|&weight| weight > 0)
     }
 
-    /// Returns how long `fault` lasts, `None` for a kill.
     pub fn duration(&self, fault: Fault) -> Option<Duration> {
         match fault {
             Fault::Kill => None,
@@ -157,12 +145,6 @@ impl ChaosConfig {
             .collect()
     }
 
-    /// Checks that a mode other than off has something to inject, now and
-    /// then.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first setting refused.
     pub fn validate(&self) -> Result<(), ChaosError> {
         if self.mode == ChaosMode::Off {
             return Ok(());
@@ -242,7 +224,6 @@ pub struct Injection {
     pub number: u64,
 }
 
-/// The starter's schedule of injections for one run.
 pub struct Chaos {
     leashed: bool,
     mean: Duration,
@@ -253,9 +234,8 @@ pub struct Chaos {
 }
 
 impl Chaos {
-    /// Returns the schedule for `config` from `now`, drawing the first
-    /// injection's time, or `None` when chaos is off. A fault `possible`
-    /// refuses is never chosen.
+    /// Returns `None` when chaos is off. A fault `possible` refuses is never
+    /// chosen.
     pub fn new(
         config: &ChaosConfig,
         seed: u64,
@@ -283,14 +263,12 @@ impl Chaos {
         self.leashed
     }
 
-    /// Returns when the next injection is due, if one is.
     pub fn deadline(&self) -> Option<Instant> {
         self.next
     }
 
-    /// Returns the injection due by `now`, if one is, among the processes
-    /// `eligible` admits, and draws the time of the next. An injection due
-    /// when no process is eligible is dropped.
+    /// An injection due when no process is `eligible` is dropped, not
+    /// delayed.
     pub fn due(&mut self, now: Instant, eligible: impl Fn(Process) -> bool) -> Option<Injection> {
         if self.next.is_none_or(|next| next > now) {
             return None;
@@ -323,7 +301,6 @@ impl Chaos {
         })
     }
 
-    /// Stops every injection for the rest of the run.
     pub fn halt(&mut self) {
         self.next = None;
     }
@@ -334,8 +311,8 @@ impl Chaos {
     }
 }
 
-/// Steele, Lea and Flood's `SplitMix64`, "Fast splittable pseudorandom number
-/// generators", OOPSLA 2014: a fixed seed replays a run's choices.
+/// Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
+/// OOPSLA 2014.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -352,8 +329,6 @@ impl SplitMix64 {
         u64::try_from(wide >> 64).expect("the high half of a u128 fits a u64")
     }
 
-    /// Returns a draw of the exponential distribution of mean 1, at most
-    /// about 36.7.
     fn exponential(&mut self) -> f64 {
         #[expect(
             clippy::cast_precision_loss,
