@@ -112,7 +112,8 @@ Log:
   is deleted or archived ([spec/log.md](spec/log.md)).
 - Stored entries are never rewritten, and no line is stored unredacted:
   only an append redacts, and a restore or an unarchive stores entries as
-  they were stored ([spec/log.md](spec/log.md),
+  its file holds them, which for a backup or an archive file the server
+  wrote is as they were stored ([spec/log.md](spec/log.md),
   [ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
 - A stub and a redacted entry keep the digest and length of the line the
   collector read ([spec/log.md](spec/log.md),
@@ -143,7 +144,10 @@ Backups and archives:
   [ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - With one build, unchanged storage backs up to the same bytes, and so
   does what a backup restored ([spec/backup.md](spec/backup.md)).
-- Only a live topic is written ([spec/registry.md](spec/registry.md)).
+- Only a live topic is written, except by a restore, which also writes an
+  archiving topic's log, and an unarchive, which writes an unarchiving
+  topic's staged log ([spec/registry.md](spec/registry.md),
+  [spec/backup.md](spec/backup.md)).
 
 Index and search:
 

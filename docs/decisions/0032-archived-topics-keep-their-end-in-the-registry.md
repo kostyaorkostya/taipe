@@ -39,6 +39,8 @@ either archived or live. [spec/backup.md](../spec/backup.md) and
 
 ## Invariants
 
-- No entry is stored in a topic that is not live, except by an unarchive,
-  and an unarchived log becomes the topic's only by a change to the
-  registry.
+- No entry is stored in a topic that is not live, except by a restore or
+  an unarchive, and an unarchived log becomes the topic's only by a
+  change to the registry.
+- A `CompleteArchive` completes only the `ArchiveTopic` whose number it
+  names, which is the one the ingest worker stopped for.

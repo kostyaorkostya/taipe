@@ -35,13 +35,16 @@ incoming/                        batches for the ingest worker to store
   both must be one transaction
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
 - A directory whose name starts with `.` is a staging directory (see
-  Creating and removing). Every listing of a tree skips it. An
-  unarchive builds its log in one, and moves it into place only once the
-  log ends where the registry says ([backup.md](backup.md)).
-- `logs/.restoring` marks a data directory that a restore has not
-  finished. The starter makes it in restore mode and starts the server in
-  no other mode while it is there; the ingest worker removes it when the
-  restore finishes.
+  Creating and removing). Every listing of a tree skips it, and so do
+  the entries of `logs/` named in [backup.md](backup.md), each of which
+  the ingest worker alone makes and removes:
+  - `logs/.unarchive-<topic id in hex>/`, where an unarchive builds its
+    log before moving it into place;
+  - `logs/.outcomes/`, where the ingest worker records what it did with
+    the batches in `incoming/`;
+  - `logs/.restoring`, which marks a data directory that a restore has
+    not finished. The starter starts the server in no mode but restore
+    mode while it is there.
 - Each kind of database carries an `application_id` and a `user_version`.
   A file with another kind's id, or another version, is refused, so a log
   is never opened as an index.
@@ -117,8 +120,10 @@ each has exactly one writing process
   the staging name and then emptied, so a removal cut short leaves
   nothing that passes for the database. A removal needs no sync, since
   one that a power loss undoes is done again.
-- A process that holds a database whose file is gone closes it, so the
-  removed files' space is freed without a restart.
+- A process that holds a database whose file is gone, or is another
+  file by device and inode, closes it, so the removed files' space is
+  freed without a restart, and a log removed by archiving and moved back
+  by an unarchive is read anew.
 
 ## Log database
 
@@ -136,8 +141,9 @@ each has exactly one writing process
   size, which the row holds. A dictionary records the LSN of the last
   entry before it, so that a backup places it among the entries.
 - A log of an archiving topic records the LSN and topic chain at which
-  its writer stopped, and the writer stores nothing past them; cancelling
-  the archive removes the record ([backup.md](backup.md)).
+  its writer stopped, and the number of the `ArchiveTopic` it stopped
+  for. The writer stores nothing past them and trains no dictionary;
+  cancelling the archive removes the record ([backup.md](backup.md)).
 - A batch in `incoming/` is written whole under a staging name and
   renamed into place, so the ingest worker never reads one half written.
   It names its topic and the LSN and topic chain it continues, and the

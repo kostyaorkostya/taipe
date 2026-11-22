@@ -281,7 +281,7 @@ _Avoid_: tombstone, removed topic
 
 **Live topic**:
 A topic that is not deleted, archived, or being archived or unarchived:
-the only kind that is written.
+the only kind that collectors write.
 _Avoid_: live for a topic that is merely not deleted
 
 **Orphan**:
@@ -290,7 +290,8 @@ A log whose topic the registry does not hold. It is reported and kept.
 ### Backup and archive
 
 **Backup**:
-A file holding the registry and the log of every live topic, each as it
+A file holding the registry and the log of every live or archiving
+topic, each as it
 was at a point of its own, from which the whole storage is restored.
 _Avoid_: snapshot, dump
 
@@ -553,7 +554,7 @@ _Avoid_: ingestion for the ingest service
 - A **Front** answers one **Listener**; the **Admin server** answers the
   **Admin socket**, and the **Backup server** the **Backup socket**.
 - A **Backup** holds the **Registry** and the **Log** of every **Live
-  topic**; an **Archive file** holds the log of one topic, which the
+  topic** and of every topic being archived; an **Archive file** holds the log of one topic, which the
   registry then marks an **Archived topic**.
 - The query **Worker** has one or more **Lanes**, each with one
   **Channel**.

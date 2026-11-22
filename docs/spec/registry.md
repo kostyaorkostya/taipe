@@ -56,11 +56,11 @@ refuse alike, and a refused change stores nothing. The changes and what
 
 | Change | Admitted when |
 |---|---|
-| `CreateTopic` | the name is valid; the registry never held the id; no live topic has the name |
+| `CreateTopic` | the name is valid; the registry never held the id; no topic not deleted has the name |
 | `RenameTopic` | the name is valid; the topic is not deleted; no other topic not deleted has the name |
 | `DeleteTopic` | the topic is not deleted |
 | `ArchiveTopic` | the topic is live |
-| `CompleteArchive` | the topic is archiving |
+| `CompleteArchive` | the topic is archiving, under the number the change names |
 | `CancelArchive` | the topic is archiving |
 | `UnarchiveTopic` | the topic is archived |
 | `CompleteUnarchive` | the topic is unarchiving |
@@ -78,6 +78,10 @@ refuse alike, and a refused change stores nothing. The changes and what
   recorded end stays with the topic from `CompleteArchive` until
   `CompleteUnarchive`. [backup.md](backup.md) states what each process
   does at each.
+- The registry numbers the `ArchiveTopic` changes of each topic from 1,
+  and its `UnarchiveTopic` changes likewise. `CompleteArchive` names the
+  number of the `ArchiveTopic` it completes, so an archive file written
+  before a `CancelArchive` cannot complete a later one.
 - An id or a key that the registry ever held is refused, including those
   of deleted topics and revoked identities.
 - A public key of small order is refused whether the identity is issued
@@ -97,9 +101,9 @@ refuse alike, and a refused change stores nothing. The changes and what
 - A change and its audit record commit in one transaction. A refused
   change, or one the store fails to apply, changes and records nothing.
 - A restore replays a backup's audit records: each is applied with its
-  own `seq`, time and user, if `check` admits its change and the audit
-  log holds exactly the records before it. The admin server takes a
-  replay only in restore mode ([backup.md](backup.md)).
+  own `seq`, time and user, if its `seq` is one past the last applied and
+  `check` admits its change. The admin server takes a replay only in
+  restore mode, and no other change there ([backup.md](backup.md)).
 
 ## Issuing and granting
 
@@ -175,8 +179,9 @@ A topic exists when the registry holds it, and is deleted by the
   later; it is idempotent.
 - The ingest worker creates a log only for a live topic the registry
   holds, besides a restore's log of an archiving topic and an unarchive's
-  staged log ([backup.md](backup.md)). No request can make it create one
-  for any other topic.
+  staged log, and in restore mode only for a section it is sent
+  ([backup.md](backup.md)). No request can make it create one for any
+  other topic.
 - A log is also removed for a topic marked archived, once the log ends at
   the recorded end; one that ends elsewhere is reported and kept
   ([ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).

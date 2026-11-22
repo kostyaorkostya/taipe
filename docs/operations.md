@@ -42,7 +42,7 @@ and how to turn each on.
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
-| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. | `1s` |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. Keep it below SQLite's limit on the size of a row, 1,000,000,000 bytes by default, which the server does not check. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |

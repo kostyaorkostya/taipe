@@ -17,12 +17,12 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 - The registry, as every record of the audit log in `seq` order, each
   with its time, its user and its change.
-- A section for each topic that has a log and that the registry marks
-  live or archiving, in topic id order. A section names the topic and its
-  end, the LSN and topic chain of its last entry, or `Lsn(0)` and the
-  seed for an empty log. It holds the entries from LSN 1 to the end in
-  LSN order, and each dictionary of the log before the first entry
-  appended after it was trained.
+- A section for each topic that the registry marks live or archiving, in
+  topic id order. A section names the topic and its end, the LSN and
+  topic chain of its last entry, or `Lsn(0)` and the seed for a topic
+  with no entry or no log yet. It holds the entries from LSN 1 to the end
+  in LSN order, and each dictionary the log placed before its end, before
+  the first entry appended after it was trained.
 - An entry holds its stream (identity and path), harness, generation,
   `len`, `digest`, what the log kept (the line, or a stub's prefix and
   suffix) and whether it is redacted. Its LSN, seq, offset,
@@ -30,9 +30,10 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
   keeps, and are not held.
 - A dictionary holds its bytes and the trainable total it was trained at.
 - Nothing else. Heads, streams, harnesses and trainable totals are folds
-  over the entries, and an index over its log. A backup holds no index,
-  no entry the watchdog skips, no archived or unarchiving topic's
-  entries, no orphan and no key.
+  over the entries, and an index over its log; where an archiving topic's
+  writer stopped follows from the registry and the section's end. A
+  backup holds no index, no entry the watchdog skips, no archived or
+  unarchiving topic's entries, no orphan and no key.
 
 An archive file holds one topic's section, in the same format.
 
@@ -40,38 +41,46 @@ An archive file holds one topic's section, in the same format.
 
 A backup reads, in this order:
 
-1. each topic's end, each in a read of its own, opening the topic's log;
+1. each topic's end, each in a read of its own, opening the topic's log
+   and taking the dictionaries placed before the end in the same read;
 2. the registry;
-3. each topic's entries and dictionaries up to its end, in batches, each
-   in a read transaction of its own.
+3. the end of each topic the registry marks live or archiving whose end
+   it has not read, then the registry again, until a read of the registry
+   names no such topic;
+4. each section's entries up to its end, in batches, each in a read
+   transaction of its own.
 
-- The registry is read after every end, and never drops a row, so it
-  holds every identity and topic that the sections name.
+- The registry the backup holds is the last one read, after every end,
+  and never drops a row, so it holds every identity and topic that the
+  sections name.
 - Entries up to an end never change, so the batches read what one
   snapshot at the end would hold, without holding a snapshot open
   ([storage.md](storage.md)).
-- A topic the registry marks deleted or archived by the time it is read
-  has no section. One created after the ends were read has none either,
-  and is restored with an empty log.
-- Each log stays open from the read of its end until its section is read.
-  A log removed meanwhile, because its topic was deleted or archived after
-  the registry was read, is still read whole through the open files.
+- A topic the last registry marks deleted or archived has no section,
+  whatever was read of it. A topic it marks live or archiving whose log
+  does not exist when its end is read gets an empty section.
+- Each log stays open from the read of its end until its section is read,
+  on the connection that read the end, and closes when that connection
+  ends. A log removed meanwhile, because its topic was deleted or
+  archived after the registry was read, is still read whole through the
+  open files.
 - The backup links the topic chain over each section's entries as it
   reads them, and fails if it does not come to the section's end.
 
 ## Determinism
 
 With one build, a backup of storage that has not changed is the same
-bytes:
+bytes, and so is a backup of what a backup restored:
 
 - No record holds a time but the audit log's own, nor anything random.
 - Audit records are in `seq` order, sections in topic id order, entries
-  in LSN order.
+  in LSN order, and every live or archiving topic has a section.
 - Chunks are cut by the rule below, never by how the server sent the
   records.
 - Each chunk's records are compressed whole, as one zstd frame, on one
   thread, at a level and window the writer fixes, by the libzstd the
   build bundles.
+- The messages of `backup.proto` have no `map` fields.
 
 Another build may write other bytes for the same records: protobuf's
 serialization is deterministic within a build, not canonical across
@@ -102,10 +111,12 @@ A chunk is a header of 96 bytes, then its data:
   over the empty string.
 - Decoded, the data is `records` records, each a `Record` message
   prefixed with its encoded length as a varint, and `decoded length`
-  bytes in all. With codec 0 the data is stored decoded.
-- A writer ends a chunk after the record that brings its decoded bytes to
-  1 MiB, and after the last record of the file's header, of the registry
-  and of each section, so one chunk never holds two of them.
+  bytes in all, prefixes included.
+- A writer stores a chunk with codec 1 unless the zstd frame is not
+  shorter than the decoded data, and then with codec 0, decoded.
+- A writer ends a chunk after the record that brings its decoded length
+  to 1 MiB or more, and after the last record of the file's header, of
+  the registry and of each section, so one chunk never holds two of them.
 
 The records, in order:
 
@@ -125,7 +136,8 @@ The records, in order:
 
 - A reader checks each chunk's header digest before it reads the data,
   and the data digest before it decodes. It decodes no more than the
-  decoded length.
+  decoded length, and refuses a chunk whose data or decoded length is
+  above 2 GiB, which no writer makes.
 - Restoring, unarchiving and checking stop at the first chunk that does
   not check.
 - Salvaging reports such a chunk and goes on from the next magic after
@@ -145,46 +157,64 @@ The records, in order:
   identities of streams.
 - The backup server reads the logs and the control database, read-only,
   and answers reads from them itself.
-- It writes nothing but `incoming/`. What a restore or an unarchive
-  stores, it checks as a section and writes there as batches, each in
-  the order of the section. The ingest worker reads each batch, stores it
-  in the topic's log, and goes on to the next. The backup server removes
-  a batch once the log shows it stored, holds a bounded number at once,
-  and answers the request once the log ends where the section does.
-- No message passes between the backup server and the ingest worker:
-  each reads what the other writes
-  ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
-- The server keeps no state for a connection between requests: a reader
-  names what it reads, and what a restore has stored is in the logs.
+- The logs a connection opened stay open until it ends; the server keeps
+  nothing else for a connection between requests.
 - [wire.md](wire.md) states its framing.
+
+### Handing over to the ingest worker
+
+No message passes between the backup server and the ingest worker: each
+reads what the other writes
+([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+
+- An attempt is one restore or one unarchive. A restore's attempt is the
+  id in `logs/.restoring`; an unarchive's is its topic and the number of
+  its `UnarchiveTopic` ([registry.md](registry.md)).
+- The backup server checks what a request stores as a section and writes
+  it to `incoming/` as batches, numbered in the section's order, each
+  naming its attempt and topic. It holds a bounded number at once.
+- The ingest worker reads `incoming/` at each of its ticks, and stores
+  every batch there of an attempt in progress, in order, in the topic's
+  log. It ignores a batch of any other attempt.
+- For each attempt and topic, the ingest worker records the outcome under
+  `logs/.outcomes/`: the last batch stored, or the batch it refused and
+  why. The backup server reads it, removes the batches stored or of no
+  attempt in progress, and answers the request once the section is
+  stored, or with the refusal.
+- The backup server empties `incoming/` when it starts, and the ingest
+  worker removes an attempt's outcomes once the attempt ends.
 
 ## Restore
 
 A restore runs on an empty data directory, with the server in restore
-mode ([operations.md](../operations.md)):
+mode ([operations.md](../operations.md),
+[processes.md](processes.md)):
 
 1. The starter refuses restore mode unless the data directory is missing
-   or empty. It makes the trees and the marker `logs/.restoring`, and
-   refuses to start the server other than in restore mode while the
-   marker is there.
+   or empty, and makes the trees. The ingest worker makes the marker
+   `logs/.restoring`, holding a random attempt id. The starter refuses to
+   start the server other than in restore mode while the marker is there.
 2. The admin CLI replays the backup's audit records through the admin
-   socket, in order. The admin server applies each as recorded, with its
-   `seq`, time and user, if `check` admits it and the registry holds
-   exactly the records before it. It takes a replay only in restore mode.
-3. The admin CLI sends each section through the backup socket. The ingest
-   worker creates the topic's log if the registry marks the topic live or
-   archiving, and stores the section's entries and dictionaries in order
-   ([log.md](log.md)). A section that does not end at its end fails the
-   restore.
-4. The admin CLI finishes the restore through the backup socket. The
-   backup server writes the request to finish in `incoming/`; the ingest
-   worker checks that each topic the registry marks live or archiving has
-   a log, and removes the marker, which the backup server waits for.
+   socket, in order. The admin server applies a record as recorded, with
+   its `seq`, time and user, if its `seq` is one past the last applied and
+   `check` admits its change. In restore mode it takes no other change,
+   and outside restore mode no replay.
+3. The admin CLI sends each section through the backup socket. In restore
+   mode the ingest worker creates no log of its own accord: it creates a
+   topic's log with the section's first batch, if the registry marks the
+   topic live or archiving, and stores the section's entries and
+   dictionaries in order ([log.md](log.md)). A section that does not end
+   at its end fails the restore. For an archiving topic it then records
+   that it stopped at the section's end, for the topic's last
+   `ArchiveTopic`.
+4. The admin CLI finishes the restore, naming every section it sent and
+   its end. The ingest worker checks that each log ends there and that
+   every topic the registry marks live or archiving was named, records
+   the outcome, and on success removes the marker.
 
 - A restore that fails or is cut short leaves the data directory to be
   emptied and the restore run again from the start.
-- A restore records nothing in the audit log, so with one build a backup
-  of what a backup restored is the same bytes as that backup.
+- A restore records nothing in the audit log.
 - Restored entries keep the redaction they were stored with and are not
   redacted again
   ([ADR 0006](../decisions/0006-redaction-at-ingest-is-final.md)).
@@ -193,54 +223,67 @@ mode ([operations.md](../operations.md)):
 
 ## Archiving
 
-1. `ArchiveTopic` marks a live topic archiving. From its commit, the ACL
-   servers deny `write` on it, and reading and searching go on.
+1. `ArchiveTopic` marks a live topic archiving. The registry numbers each
+   `ArchiveTopic` of a topic from 1. From its commit, the ACL servers deny
+   `write` on the topic, and reading and searching go on.
 2. The ingest worker stores nothing in a topic that is not live once it
-   has read the registry that says so. When it reads that a topic is
-   archiving, it records in the topic's log the end at which it stopped,
-   and stores nothing past it. That record is its acknowledgement.
+   has read the registry that says so, and trains no dictionary for it.
+   When it reads that a topic is archiving, it records in the topic's log
+   the end at which it stopped, with the number of the `ArchiveTopic` it
+   read, and stores nothing past it. That record is its acknowledgement.
 3. The backup server answers the topic's end only once the log holds that
-   record. The admin CLI reads the section up to it, writes the archive
-   file, syncs it and its directory, reads it back, and checks that it
-   ends there.
+   record for the topic's last `ArchiveTopic`, and answers it with that
+   number. The admin CLI reads the section up to the end, writes the
+   archive file, syncs it and its directory, reads it back, and checks
+   that it ends there.
 4. The admin CLI asks before it goes on, and stops here unless told to go
    on. The topic stays archiving, and the file can be checked against its
    end again to go on later.
-5. `CompleteArchive` marks the topic archived, recording the end. From its
-   commit, the ACL servers deny every access to it.
+5. `CompleteArchive` names the end and the number, and is admitted only
+   while the topic is archiving under that number. It marks the topic
+   archived, recording the end. From its commit, the ACL servers deny
+   every access to it.
 6. The ingest worker removes the log once it ends at the recorded end. A
-   log that ends elsewhere is reported and kept. The indexer removes the
-   index once the log is gone.
+   log that ends elsewhere is reported and kept; only a fault makes one.
+   The indexer removes the index once the log is gone.
 
 - `CancelArchive` makes an archiving topic live again, and the ingest
-  worker removes the record of where it stopped.
+  worker removes the record of where it stopped. A later `ArchiveTopic`
+  has a higher number, so an archive file written before the cancel
+  cannot complete it.
 - The archive file is the operator's to keep, encrypt and sign. The audit
   record of `CompleteArchive` checks it.
 
 ## Unarchiving
 
-1. `UnarchiveTopic` marks an archived topic unarchiving. Every access to
-   it is still denied.
+1. `UnarchiveTopic` marks an archived topic unarchiving. The registry
+   numbers each `UnarchiveTopic` of a topic from 1. Every access to the
+   topic is still denied.
 2. The admin CLI sends the archive file's section through the backup
-   socket. The ingest worker stores it only for an unarchiving topic, in
-   a new log in a staging directory. When the entries end at the end the
-   registry recorded, it moves the log into place; otherwise it removes
-   it, and the backup server fails the request.
+   socket, as the attempt of that number. The ingest worker stores it
+   only while the topic is unarchiving under that number, in a new log in
+   the staging directory `logs/.unarchive-<topic id in hex>`, which it
+   alone makes and removes. When the entries end at the end the registry
+   recorded, it moves the log into place and records the outcome;
+   otherwise it removes the staged log and records the refusal.
 3. Once the backup server answers that the log is in place, the admin CLI
    makes `CompleteUnarchive`, which marks the topic live.
 
 - The topic is therefore archived or unarchiving until the commit of
   `CompleteUnarchive`, and live, read, searched and written from then on.
+- An unarchive run again after the log was moved into place finds it
+  there, ending at the recorded end, and goes on to `CompleteUnarchive`.
 - `CancelUnarchive` marks an unarchiving topic archived again, and the
-  ingest worker removes what it stored for it.
+  ingest worker removes the staged log, or the log moved into place, and
+  the attempt's outcomes.
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing
 
 `taipe-server` prints a backup or an archive file as JSON lines, one per
 record, and a chunk that does not check as a line of its own. Kept bytes
-and paths are printed as strings when they are UTF-8 and in base64
-otherwise. The command is in [operations.md](../operations.md).
+and paths are printed as strings when they are UTF-8, and otherwise in
+base64 under a key of their own, with the suffix `_base64`. The command is in [operations.md](../operations.md).
 
 ## References
 
