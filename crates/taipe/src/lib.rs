@@ -1,4 +1,4 @@
-//! The query CLI: the agent's tool to search and read its topic's archive.
+//! The query CLI: the agent's tool to search and read its topic's session logs.
 
 pub mod args;
 pub mod config;
@@ -317,7 +317,7 @@ fn failure_message(failure: &Failure) -> String {
         Failure::NotIndexed => "the topic is not indexed yet: nothing was written to it, or \
                                 the indexer has not reached it"
             .to_owned(),
-        Failure::Stale => "stale: the archive no longer holds what the cursor or reference \
+        Failure::Stale => "stale: the topic no longer holds what the cursor or reference \
                            names, after a rollback or a rebuild; search again"
             .to_owned(),
         Failure::Deadline => "the search ran past its budget; narrow it with more or longer \

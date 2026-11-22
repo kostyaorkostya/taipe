@@ -21,7 +21,7 @@ pub const DEFAULT_LIMIT: u16 = 20;
 /// Entries `show` gives on each side of the named one unless given.
 pub const DEFAULT_CONTEXT: u32 = 3;
 
-/// Searches and reads the session logs archived in this identity's topic.
+/// Searches and reads the session logs kept in this identity's topic.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless

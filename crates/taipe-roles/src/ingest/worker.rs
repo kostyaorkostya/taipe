@@ -106,7 +106,7 @@ impl<'a> Worker<'a> {
     /// topics it marks deleted. Removing is asked of every deleted topic,
     /// listed or not, so that a removal cut short is finished. A log is never
     /// removed for a topic the registry lacks: a missing or rolled-back
-    /// registry would otherwise empty the archive.
+    /// registry would otherwise remove every log.
     pub fn sync(&mut self) -> Synced {
         self.topics.sync()
     }
