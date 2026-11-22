@@ -27,6 +27,12 @@ the revision it was started from (`@-` for a single change):
   `mutants.out/missed.txt` the mutants of the changed code that no test
   catches: code that runs, but whose result no test checks.
 
+  Each mutant runs the whole workspace's tests, about a minute. Count them
+  first with `--list`, start the run as a background job and keep working
+  rather than wait on it. When a run would take more than a couple of
+  minutes, narrow it with `--file` or `-F` to the code that changed
+  meaningfully, and name in the report what was left out.
+
 For each line or mutant listed, add a test, or give the reason it needs none
 in the report: an equivalent mutant, or an error path no test can reach
 without faking the platform. A test that runs the code without asserting
