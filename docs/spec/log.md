@@ -11,7 +11,8 @@ that it and the SQLite implementation in `crates/taipe-sqlite` both pass
 ## Entries and LSNs
 
 - A topic's log is append-only and never drops an entry: an entry is kept
-  for as long as its topic is.
+  until its topic is deleted or archived. An archived topic's entries are
+  in its archive file ([backup.md](backup.md)).
 - Each entry gets an LSN when it commits. LSNs increase strictly from 1.
   LSN 0 precedes every entry, so it is the position of an empty index.
 - An entry carries its stream, harness, generation, seq, offset, `len`,
@@ -145,6 +146,10 @@ An append is decided atomically with storing its lines:
 | Anything else | `Conflict`: the collector reads the head again and resynchronises |
 
 - Every result carries the stream's head after the decision.
+- An append without lines stores nothing. One that starts the next
+  generation is answered with that generation's empty head, and the
+  stream's head stays where it was until a line of the new generation is
+  stored, so a stream and its heads exist only with entries.
 - A stream that does not exist yet behaves as an empty generation 0, so a
   conflict on it reports that head.
 - Before committing, the server recomputes the generation chain from
@@ -158,11 +163,38 @@ An append is decided atomically with storing its lines:
   appends make it safe: a stale collector process gets `Duplicate` or
   `Conflict` and cannot corrupt a stream.
 - The head and the entries commit in one transaction.
+- An append is decided against the head, and then stored on condition
+  that the log still ends where it ended and the stream is still at that
+  head (see Stores).
 
 `decide` and `verify` in `crates/taipe-core/src/log/rules.rs` are the
 rules every implementation shares.
 [ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)
 has the reasoning.
+
+## Stores
+
+Entries reach a log in one way, `LogWrite::store`, which an append and a
+restore both end in. It takes lines that `crates/taipe-core` has verified,
+and stores them only if the log still ends at the LSN and topic chain they
+were verified against and each stream is at the head they continue;
+otherwise it stores nothing and returns where the log now ends. It
+assigns their LSNs, links both chains, updates the heads and trainable
+bytes and compresses the lines, in one transaction.
+
+- An append's lines are verified by `Append::verify`, which checks the
+  generation chain and redacts them.
+- A restore's are verified from a section of a backup or an archive file
+  ([backup.md](backup.md)). Each entry is stored as kept, with its
+  redacted mark, and is not redacted again. Its generation must be its
+  stream's current one or the next, as an append's must; a stub must
+  keep fewer bytes than its `len`; and its `stored_digest` is computed
+  from what it keeps. A dictionary of the section is stored where it
+  stands, and applies to the entries after it.
+- After a restore's last entry the log must end at the end the section
+  names, and an unarchive's at the end the registry recorded.
+- Only an append redacts. No other path stores lines it has not taken
+  from a log.
 
 ## Stubs
 
@@ -189,7 +221,8 @@ has the reasoning.
   kept.
 - The order within an append is fixed: the generation chain is checked
   over the lines as sent, then each line is redacted, then the lines are
-  stored. No path stores a line unredacted.
+  stored. No path stores a line unredacted: a restore stores entries as
+  an append stored them first.
 - Redaction is final. A new rule applies to lines appended after it, and
   stored entries are never rewritten: that would change their
   `stored_digest` and every topic chain from there on.
@@ -239,8 +272,8 @@ this contract, except for training:
 - A dictionary applies to lines appended after it. Stored entries are
   never re-encoded.
 - The log keeps a running total of trainable bytes, updated in each
-  append's transaction, and each dictionary records the total it was
-  trained at. `trainable` returns both. What an entry adds is
+  store's transaction, and each dictionary records the total it was
+  trained at and the LSN of the last entry before it. `trainable` returns both. What an entry adds is
   `Kept::trainable` in `crates/taipe-core/src/log/mod.rs`: the bytes a
   whole entry keeps, up to a cap, and nothing for a stub. A training
   samples the start of each of the newest whole entries, up to the same

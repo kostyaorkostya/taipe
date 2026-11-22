@@ -21,3 +21,11 @@ calls its per-directory transcript folders projects.
 [spec/registry.md](../spec/registry.md) states the rules a change to an
 identity must pass, and [ADR 0008](0008-a-database-pair-per-topic.md) how
 the boundary is kept on disk.
+
+## Update, 2026-11-22
+
+The backup socket names topics and the identities of streams, to back up,
+restore, archive and unarchive them
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+It is a Unix socket on the server host, like the admin socket, and no
+client of a network listener names either.

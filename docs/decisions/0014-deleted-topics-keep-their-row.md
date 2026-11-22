@@ -32,3 +32,11 @@ log. [spec/registry.md](../spec/registry.md) and
 
 - Without a `logs/` tree the indexer removes no index, so a misconfigured
   data directory costs no rebuild.
+
+## Update, 2026-11-22
+
+A log is also removed for a topic the registry marks archived, once the
+log ends at the LSN and topic chain the registry recorded for it, and a
+log that ends elsewhere is reported and kept
+([ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md)). The
+absence of a row still removes nothing.

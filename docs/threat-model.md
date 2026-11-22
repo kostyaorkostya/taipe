@@ -10,6 +10,8 @@ decision records; this file states the positions and links both.
 - The registry: which identities exist, what each may do and on which
   topic.
 - Credentials, and the server's static private keys.
+- Backups and archive files, once written: they hold every entry of what
+  they cover and are in the operator's keeping, not the server's.
 - Which identities connect, and that a taipe server listens at an address
   at all.
 
@@ -18,6 +20,13 @@ decision records; this file states the positions and links both.
 - The server host and whoever can open the admin socket there. That holder
   has every capability; the socket's file permissions are the access
   control ([ADR 0022](decisions/0022-admin-is-a-unix-socket.md)).
+- Whoever can open the backup socket. That holder reads every topic's log,
+  and writes only what the registry and the server's mode admit: a
+  restore in restore mode, and an unarchive of a topic the admin socket
+  marked unarchiving
+  ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
+- The backup a restore is given. A full restore stores what it holds,
+  checked only against the ends it names itself.
 - The operator's wiring: the collector's read access to its roots, the
   path from a sandbox to the server, and how credentials reach their
   hosts. taipe provides the tools and does none of this itself.
@@ -123,6 +132,13 @@ compromise, since both ends replace their keys after every frame. Keeping
 topics apart from a compromised front would take a front per topic, which
 is not done.
 
+The ingest front also relays the backup socket, so a compromised one can
+ask its worker for every topic's entries, as a compromised query front can
+search every topic. It cannot store entries outside an append except into
+an unarchiving topic, where nothing but the archived entries end at the
+recorded topic chain, nor restore outside restore mode, when no network
+listener runs.
+
 ### Compromised ACL server
 
 Reads the control database and nothing else. It can answer its own front
@@ -153,6 +169,14 @@ A line that does not parse is still searchable, so malformed records
 cannot hide their content. Search carries this text into new sessions, so
 every hit says what produced it.
 
+### Tampered archive file
+
+An unarchive makes the topic live only if its entries end at the LSN and
+topic chain the registry recorded when the topic was archived, which
+commits to every entry. An archive file changed or swapped for another
+topic's is refused, and what it stored is removed
+([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
+
 ### Restore of an older control database
 
 Ids are random, not counted, so an id handed out after a restore cannot
@@ -175,7 +199,10 @@ collide with one whose streams the logs still hold
 ## Not defended
 
 - Timing and volume patterns, and the TCP and IP layers.
-- Topics from one another when a front is compromised.
+- Topics from one another when a front is compromised, the ingest front
+  included, since it relays the backup socket.
+- A backup altered before a restore: a full restore checks it against
+  itself, not against anything the server kept.
 - Tampering by someone who can write the databases: the chains detect
   damage, not a writer who recomputes them, which would take a key held
   outside the database.

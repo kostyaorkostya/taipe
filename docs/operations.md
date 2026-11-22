@@ -36,6 +36,7 @@ and how to turn each on.
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
+| `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving. | unset |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
@@ -160,8 +161,8 @@ issued again.
 starter.
 
 - Sockets. The starter takes its listening sockets by socket activation,
-  named `ingest`, `query` and `admin` (`LISTEN_FDNAMES`), or unnamed in
-  that order, as systemfd passes them. Each name takes one socket; one
+  named `ingest`, `query`, `admin` and `backup` (`LISTEN_FDNAMES`), or
+  unnamed in that order, as systemfd passes them. Each name takes one socket; one
   listening on `[::]` takes IPv4 too unless `BindIPv6Only=ipv6-only`. A
   socket of another name is reported. Without activation the starter binds
   the `listen` addresses.
@@ -174,6 +175,12 @@ starter.
   the server stops. A stale socket at that path, one where connecting is
   refused, is removed first; one another server still listens on stops the
   start.
+- The backup socket. Whoever can open it reads every topic's log, and
+  writes logs only in restore mode or for a topic being unarchived, so
+  its file permissions are the access control, as the admin socket's
+  are. It may be given to a user that makes backups and holds no admin
+  socket. A socket the starter binds at `listen.backup` is kept as the
+  one at `listen.admin` is.
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
@@ -186,6 +193,34 @@ starter.
   remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/` and `control/` under
   `data`. The databases need one host and a local file system.
+
+## Backups, restores and archiving
+
+`taipe-server admin` makes and takes them, over the admin socket and the
+backup socket; its `--help` has the commands. What they hold and do is in
+[spec/backup.md](spec/backup.md).
+
+- A backup runs while the server serves, and writes to a file or to
+  standard output, so it can be piped to an encrypting tool. Encrypting
+  and signing backups and archive files is the operator's job: they hold
+  every entry, and the secrets redaction missed.
+- A restore needs the server in restore mode, `taipe-server run --config
+  <file> --restore`, on a missing or empty data directory. The server then
+  serves the admin socket and the backup socket and no network listener.
+  A restore cut short leaves `logs/.restoring`, and the server starts in
+  no other mode until the data directory is emptied and the restore run
+  again. Once the restore finishes, stop the server and start it as
+  usual. Collectors then send again what their files hold past the
+  backup.
+- Archiving writes the archive file to a path, not to standard output,
+  since the topic's log is removed once the file is written and checked.
+  The archive file is then the only copy of the topic's entries; no
+  backup holds them.
+- Unarchiving runs while the server serves. The topic stays denied until
+  the archive file's entries are stored and end where the registry says,
+  and is then read, searched and written as before.
+- `taipe-server print <file>` prints a backup or an archive file as JSON
+  lines, and `--salvage` goes on past chunks that do not check.
 
 ## Resource limits
 
@@ -324,6 +359,8 @@ Events an operator acts on:
 - chaos stopping for the rest of the run because an entry was skipped.
 - a log whose topic the registry has never held, reported as an orphan and
   kept;
+- a log removed for an archived topic, and one kept because it does not
+  end where the registry recorded;
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 

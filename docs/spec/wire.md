@@ -195,15 +195,15 @@ The transport message's plaintext is:
 
 ## Requests and responses
 
-Rules common to the three protocols:
+Rules common to every protocol:
 
 - Every request carries an id greater than that of every earlier request
   on the connection, and its response repeats the id. Responses come in
   the order of their requests.
 - A client may send requests before earlier ones are answered, up to the
   cap the server announced. The wire has no message to cancel a request.
-- Clients never name an identity or a topic: the server derives both from
-  the key in the hello
+- Clients of the ingest and query listeners never name an identity or a
+  topic: the server derives both from the key in the hello
   ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). The
   server authorizes every request, not only the connection
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
@@ -314,14 +314,25 @@ Rules common to the three protocols:
   last answered, or that takes 30 s to read what it is sent. Told to
   stop, it ends the connection in progress with `SHUTDOWN`.
 
+### Backup
+
+- The backup socket carries the same messages and request layer as the
+  admin socket, without Noise, and the server sends no hello.
+- A request names the topic it reads or stores, and an entry names its
+  stream's identity ([backup.md](backup.md)).
+- An entry longer than a message travels in pieces, as an append's lines
+  do, both in what the server sends and in what a restore stores.
+- The server serves one connection at a time, and ends one that is idle
+  as the admin server does.
+
 ## Versions
 
 - The major version is in the prologue, so peers of different majors fail
   the handshake, which a client sees as silence. The message limit and the
   256 bytes an append is charged for each line are constants of the major
   version.
-- The protobuf packages are `taipe.ingest.v1`, `taipe.query.v1` and
-  `taipe.admin.v1`, linted by `buf lint` (`buf.yaml`). taipe is
+- The protobuf packages are `taipe.ingest.v1`, `taipe.query.v1`,
+  `taipe.admin.v1` and `taipe.backup.v1`, linted by `buf lint` (`buf.yaml`). taipe is
   pre-release: the messages change in place, as `AGENTS.md` says.
 
 ## References

@@ -33,7 +33,13 @@ indexes/<topic id in hex>/index.db   one index per topic
   both must be one transaction
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
 - A directory whose name starts with `.` is a staging directory (see
-  Creating and removing). Every listing of a tree skips it.
+  Creating and removing). Every listing of a tree skips it. An
+  unarchive builds its log in one, and moves it into place only once the
+  log ends where the registry says ([backup.md](backup.md)).
+- `logs/.restoring` marks a data directory that a restore has not
+  finished. The starter makes it in restore mode and starts the server in
+  no other mode while it is there; the ingest worker removes it when the
+  restore finishes.
 - Each kind of database carries an `application_id` and a `user_version`.
   A file with another kind's id, or another version, is refused, so a log
   is never opened as an index.
@@ -52,6 +58,9 @@ exactly one writing process
 
 - Every other access is read-only. A reader needs no write access to the
   directory a database lives in.
+- A restore and an unarchive write through these writers, and no other
+  process: the admin server replays the audit log, and the ingest worker
+  stores the logs ([backup.md](backup.md)).
 - The writers send each other no messages. Each polls the databases it
   depends on and brings what it owns in line. A late poll costs latency,
   never correctness.
@@ -121,7 +130,8 @@ exactly one writing process
   also holds dictionaries trained on its own entries
   ([log.md](log.md)). An entry records the dictionary it was compressed
   with, and its frame carries neither the dictionary's id nor the content
-  size, which the row holds.
+  size, which the row holds. A dictionary records the LSN of the last
+  entry before it, so that a backup places it among the entries.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).

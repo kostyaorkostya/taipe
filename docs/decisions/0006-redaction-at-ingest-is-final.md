@@ -56,3 +56,12 @@ matches, stub cuts and the placeholder work.
 - gitleaks rules, from which many of the starting set in
   `crates/taipe-redact/rules.toml` are adapted:
   https://github.com/gitleaks/gitleaks
+
+## Update, 2026-11-22
+
+A restore and an unarchive store each entry as the backup or archive file
+holds it, with its redacted mark, and never redact it again: they replay
+entries that an append redacted when they were first stored, and the
+topic chain at the end checks them
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+Redaction stays the append's alone.

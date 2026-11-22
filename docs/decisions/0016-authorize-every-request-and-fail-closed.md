@@ -35,3 +35,12 @@ server's place.
 ## Invariants
 
 - An identity that holds an access of each listener is accepted by both.
+
+## Update, 2026-11-22
+
+Requests on the backup socket are not authorized by an ACL server: its
+file permissions are the access control, as for the admin socket
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+What it may write is bounded by the registry and the server's mode
+instead: an unarchive only into a topic the registry marks unarchiving,
+and a restore only in restore mode.

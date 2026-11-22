@@ -1,6 +1,6 @@
 # taipe: overview
 
-taipe archives the session logs that AI coding agents write and lets agents
+taipe keeps the session logs that AI coding agents write and lets agents
 search and read them back. A collector on each agent host uploads the logs
 to a server, which keeps them by topic. At its core it is grep over logs,
 with ingestion, indexing, search and the registry kept apart.
@@ -21,12 +21,14 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   keeps the registry of topics and identities.
 - Query CLI: the agent's tool. It searches and reads one topic, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
-  socket on the server host.
+  socket on the server host, and for backups, restores and archiving, over
+  the admin socket and the backup socket.
 
 ```text
 agent ---writes--> session logs <--reads-- collector -(write identity)-> server
 agent ---runs----> query CLI -------------------------(read identity)--> server
 operator --------> admin CLI -------------(admin socket, server host)--> server
+operator --------> admin CLI ------------(backup socket, server host)--> server
 ```
 
 taipe provides tools of the right shape. Wiring them into hosts and
@@ -72,6 +74,9 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   input.
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
+- The backup socket: reaches every topic's log through the ingest front
+  and worker, on the server host. Its file permissions are its access
+  control.
 - Content: session logs hold untrusted text, so every hit says what
   produced it.
 
@@ -82,26 +87,29 @@ A change must not break these. Each links where it is stated and argued.
 Topics and identities:
 
 - Every entry belongs to one topic, and a reader sees exactly one. A client
-  never names a topic or an identity; the server derives both from the
-  authenticated key ([spec/registry.md](spec/registry.md),
+  of a network listener never names a topic or an identity; the server
+  derives both from the authenticated key ([spec/registry.md](spec/registry.md),
   [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)).
 - The registry never removes a row, and never gives an id or a key again
   ([spec/registry.md](spec/registry.md),
   [ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).
-- Every request is authorized before a front passes it to its worker, and
-  a registry that cannot be read denies
+- Every request on a network listener is authorized before a front passes
+  it to its worker, and a registry that cannot be read denies
   ([spec/registry.md](spec/registry.md),
   [ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
-- No process removes a log for a topic the registry does not mark deleted
+- No process removes a log for a topic the registry does not mark deleted,
+  or archived at the end the log has
   ([spec/registry.md](spec/registry.md),
-  [ADR 0014](decisions/0014-deleted-topics-keep-their-row.md)).
+  [ADR 0014](decisions/0014-deleted-topics-keep-their-row.md),
+  [ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 
 Log:
 
-- A topic's log is append-only and never drops an entry
-  ([spec/log.md](spec/log.md)).
-- Stored entries are never rewritten, and no line is stored unredacted
-  ([spec/log.md](spec/log.md),
+- A topic's log is append-only and never drops an entry until the topic
+  is deleted or archived ([spec/log.md](spec/log.md)).
+- Stored entries are never rewritten, and no line is stored unredacted:
+  only an append redacts, and a restore or an unarchive stores entries as
+  they were stored ([spec/log.md](spec/log.md),
   [ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
 - A stub and a redacted entry keep the digest and length of the line the
   collector read ([spec/log.md](spec/log.md),
@@ -119,6 +127,20 @@ Log:
 - The log knows nothing of formats. Parsing happens only into the index
   ([spec/index.md](spec/index.md),
   [ADR 0007](decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
+
+Backups and archives:
+
+- A backup reads the registry after every log's end, so the registry it
+  holds names every identity and topic its logs hold
+  ([spec/backup.md](spec/backup.md),
+  [ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
+- A restored log ends at the topic chain its backup names, and an
+  unarchived one at the end the registry recorded; nothing else makes it
+  the topic's ([spec/backup.md](spec/backup.md),
+  [ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
+- With one build, unchanged storage backs up to the same bytes, and so
+  does what a backup restored ([spec/backup.md](spec/backup.md)).
+- Only a live topic is written ([spec/registry.md](spec/registry.md)).
 
 Index and search:
 
@@ -205,7 +227,7 @@ Processes and storage:
 
 ## Not done
 
-- Retention: an entry is kept for as long as its topic is.
+- Retention: an entry is kept until its topic is deleted or archived.
 - An LLM or a query syntax on the server: the hits are the answer and the
   agent does the synthesis; the query CLI sends the query structured.
 - Tamper evidence against a writer of the database: needs a key outside it.
@@ -229,6 +251,9 @@ Processes and storage:
 - Parsers run over real transcripts and under a fuzz target: every entry
   yields docs or is left out by rule, and nothing panics.
 - Search is compared with the reference page by page on generated input.
+- Backups are restored and backed up again, and compared byte for byte
+  with the first, against the in-memory references and the SQLite stores
+  alike.
 
 ## Map
 
@@ -243,6 +268,8 @@ Processes and storage:
 - [spec/storage.md](spec/storage.md): what lies on disk, beyond the schemas.
 - [spec/processes.md](spec/processes.md): the processes and what they owe
   each other.
+- [spec/backup.md](spec/backup.md): what backups and archive files hold,
+  byte for byte, and how they are made and taken.
 - [threat-model.md](threat-model.md): who attacks, and what holds.
 - [operations.md](operations.md), [raspberry-pi.md](raspberry-pi.md):
   what the operator configures and what the server reports.

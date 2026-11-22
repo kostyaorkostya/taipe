@@ -19,7 +19,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | Process | Holds | Talks to |
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
-| ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
+| ingest front | the ingest listener, the backup socket | collectors, admin CLIs, the ingest worker, the ingest ACL server |
 | ingest worker | the logs read-write, the control database read-only | the ingest front |
 | ingest ACL server | the control database, read-only | the ingest front |
 | query front | the query listener | query CLIs, the query worker, the query ACL server |
@@ -242,7 +242,10 @@ The ingest front:
   within an identity between streams, by the bytes each request is
   charged. A live line goes ahead of a backfill queued before it;
 - decides when a topic's log trains a dictionary, so the worker trains
-  only when asked, one topic at a time ([log.md](log.md)).
+  only when asked, one topic at a time ([log.md](log.md));
+- passes the backup socket's requests to the worker without asking its
+  ACL server, and shares the worker between them and the topics' appends
+  as one more party, by bytes ([backup.md](backup.md)).
 
 The query front:
 
@@ -259,6 +262,21 @@ The query front:
 
 When a worker exits, its requests in flight fail and its front restarts
 with it. Collectors and query CLIs reconnect, and a collector resends.
+
+## Restore mode
+
+The starter runs the server in restore mode when told to
+([operations.md](../operations.md)), for a restore
+([backup.md](backup.md)):
+
+- It runs the admin server, the ingest service, the indexer and the
+  verifier. It runs no query service.
+- The ingest front serves the backup socket alone, not the ingest
+  listener, so no collector writes while the logs are restored.
+- The admin server takes the replay of a backup's audit log, which it
+  refuses outside restore mode.
+- The ingest worker stores a backup's sections, which it refuses outside
+  restore mode but for an unarchive.
 
 ## The watchdog
 

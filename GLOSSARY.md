@@ -1,6 +1,6 @@
 # taipe
 
-taipe archives the session logs that AI coding agents write and lets agents
+taipe keeps the session logs that AI coding agents write and lets agents
 search and read them back. A collector on each agent host uploads the logs
 to a server, which keeps them by topic.
 
@@ -9,7 +9,7 @@ to a server, which keeps them by topic.
 ### Actors and parts
 
 **Agent**:
-An AI coding program whose session logs taipe archives, and which searches
+An AI coding program whose session logs taipe keeps, and which searches
 them through the query CLI.
 _Avoid_: harness (the name of an agent program, not a running one), client
 
@@ -45,8 +45,10 @@ every entry belongs to. A reader sees exactly one topic.
 _Avoid_: project, tenant, namespace
 
 **Log**:
-A topic's entries in LSN order, kept for as long as the topic is.
-_Avoid_: archive, log for what a process reports, log for the audit log
+A topic's entries in LSN order, kept on the server until the topic is
+deleted or archived.
+_Avoid_: archive (an archived topic's log is in its archive file), log for
+what a process reports, log for the audit log
 
 **Stream**:
 One file as appended by one identity, identified by the identity and a
@@ -277,8 +279,48 @@ A topic marked deleted in the registry, where it stays; its log and index
 are removed.
 _Avoid_: tombstone, removed topic
 
+**Live topic**:
+A topic that is not deleted, archived, or being archived or unarchived:
+the only kind that is written.
+_Avoid_: live for a topic that is merely not deleted
+
 **Orphan**:
 A log whose topic the registry does not hold. It is reported and kept.
+
+### Backup and archive
+
+**Backup**:
+A file holding the registry and the log of every live topic, each as it
+was at a point of its own, from which the whole storage is restored.
+_Avoid_: snapshot, dump
+
+**Restore**:
+Rebuilding the whole storage from a backup, on an empty data directory.
+_Avoid_: recovery, import, restore for an unarchive
+
+**Restore mode**:
+The server started for a restore: it serves the admin socket and the
+backup socket, and no listener on the network.
+
+**Archive**:
+To take a topic out of the server: its writes stop, its log is written to
+an archive file, and the log and index are removed, while the registry
+keeps the LSN and topic chain at which the log ended.
+_Avoid_: archive for the server's store of logs, seal, retire, export
+
+**Archived topic**:
+A topic archived and not unarchived since. Nothing reads or writes it.
+_Avoid_: deleted topic, sealed topic
+
+**Archive file**:
+One topic's log as archiving wrote it.
+_Avoid_: export, dump, archive alone
+
+**Unarchive**:
+To store an archive file's entries back as its topic's log, which makes
+the topic live again only if they end where the registry says the log
+ended.
+_Avoid_: restore, import
 
 ### Transport
 
@@ -326,13 +368,17 @@ address or an IPv6 /64.
 _Avoid_: source for a file or a harness
 
 **Listener**:
-A socket the server accepts connections on: `ingest`, `query` or the admin
-socket.
+A socket the server accepts connections on: `ingest`, `query`, the admin
+socket or the backup socket.
 _Avoid_: service, front
 
 **Admin socket**:
 The Unix socket on the server host through which the admin CLI reaches
 the admin server.
+
+**Backup socket**:
+The Unix socket on the server host through which the admin CLI reads and
+writes topics' logs, for backups, restores, archiving and unarchiving.
 
 **Fencing**:
 A newer ingest connection of an identity ending the identity's older ones.
@@ -498,8 +544,11 @@ _Avoid_: ingestion for the ingest service
 - The **Server** is a **Starter** and the **Processes** it runs. A
   **Service** is one **Front**, one **Worker** and one **ACL server**,
   which form a **Group**.
-- A **Front** answers one **Listener**; the **Admin server** answers the
-  **Admin socket**.
+- A **Front** answers one **Listener**, and the ingest front also the
+  **Backup socket**; the **Admin server** answers the **Admin socket**.
+- A **Backup** holds the **Registry** and the **Log** of every **Live
+  topic**; an **Archive file** holds the log of one topic, which the
+  registry then marks an **Archived topic**.
 - The query **Worker** has one or more **Lanes**, each with one
   **Channel**.
 - A **Connection** opens with a **Hello** and a **Reply**, then the

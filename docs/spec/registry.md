@@ -18,9 +18,13 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 - An id is 16 random bytes from the operating system's random source,
   made by whoever applies the change
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
+- A topic is in one of five states: live, archiving, archived,
+  unarchiving or deleted. Only a live topic is written
+  ([backup.md](backup.md)).
 - A name is not empty and is at most 128 bytes (`MAX_NAME_BYTES`). Names
-  are unique among live topics and among live identities, so the name of
-  a deleted topic or a revoked identity can be given again.
+  are unique among topics not deleted and among live identities, so the
+  name of a deleted topic or a revoked identity can be given again, and
+  an archived topic keeps its name.
 - The registry keeps every topic and identity it ever held. Deleting a
   topic and revoking an identity mark it; nothing removes it. The identity
   that wrote an entry can therefore always be named.
@@ -53,14 +57,27 @@ refuse alike, and a refused change stores nothing. The changes and what
 | Change | Admitted when |
 |---|---|
 | `CreateTopic` | the name is valid; the registry never held the id; no live topic has the name |
-| `RenameTopic` | the name is valid; the topic is live; no other live topic has the name |
-| `DeleteTopic` | the topic is live |
-| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; a topic is named exactly when the capabilities include `read`, `search` or `write`, and it is live |
+| `RenameTopic` | the name is valid; the topic is not deleted; no other topic not deleted has the name |
+| `DeleteTopic` | the topic is not deleted |
+| `ArchiveTopic` | the topic is live |
+| `CompleteArchive` | the topic is archiving |
+| `CancelArchive` | the topic is archiving |
+| `UnarchiveTopic` | the topic is archived |
+| `CompleteUnarchive` | the topic is unarchiving |
+| `CancelUnarchive` | the topic is unarchiving |
+| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; a topic is named exactly when the capabilities include `read`, `search` or `write`, and it is not deleted |
 | `SetCapabilities` | the identity is live; the capabilities are not empty; they include `read`, `search` or `write` only if the identity has a topic |
 | `RevokeIdentity` | the identity is live |
 
 - `DeleteTopic` marks the topic deleted and revokes every identity of it,
   as one change.
+- `ArchiveTopic` marks a topic archiving and `CancelArchive` live again.
+  `CompleteArchive` marks it archived and records the LSN and topic chain
+  at which its log ended. `UnarchiveTopic` marks it unarchiving,
+  `CancelUnarchive` archived again, and `CompleteUnarchive` live. The
+  recorded end stays with the topic from `CompleteArchive` until
+  `CompleteUnarchive`. [backup.md](backup.md) states what each process
+  does at each.
 - An id or a key that the registry ever held is refused, including those
   of deleted topics and revoked identities.
 - A public key of small order is refused whether the identity is issued
@@ -79,6 +96,10 @@ refuse alike, and a refused change stores nothing. The changes and what
   socket's peer credentials (`SO_PEERCRED`).
 - A change and its audit record commit in one transaction. A refused
   change, or one the store fails to apply, changes and records nothing.
+- A restore replays a backup's audit records: each is applied with its
+  own `seq`, time and user, if `check` admits its change and the audit
+  log holds exactly the records before it. The admin server takes a
+  replay only in restore mode ([backup.md](backup.md)).
 
 ## Issuing and granting
 
@@ -102,7 +123,9 @@ or denies:
 - an identity the registry does not hold;
 - a revoked identity;
 - an identity that lacks the capability;
-- an identity whose topic is deleted.
+- an identity whose topic is deleted;
+- `Write` on a topic that is not live, and every access on a topic that
+  is archived or unarchiving.
 
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
@@ -141,7 +164,8 @@ A topic exists when the registry holds it, and is deleted by the
 1. From the change's commit, the ACL servers refuse the topic and every
    identity of it.
 2. The ingest worker removes the topic's log. Once it has read the
-   change it refuses the topic even while the log remains.
+   change it refuses the topic even while the log remains, and it removes
+   what an unarchive staged for it.
 3. The indexer removes the topic's index once the log is gone.
 
 - A log is removed only for a topic the registry marks deleted, never
@@ -150,7 +174,12 @@ A topic exists when the registry holds it, and is deleted by the
 - Removal is asked of every deleted topic, so one cut short is finished
   later; it is idempotent.
 - The ingest worker creates a log only for a live topic the registry
-  holds. No request can make it create one for any other topic.
+  holds, besides a restore's log of an archiving topic and an unarchive's
+  staged log ([backup.md](backup.md)). No request can make it create one
+  for any other topic.
+- A log is also removed for a topic marked archived, once the log ends at
+  the recorded end; one that ends elsewhere is reported and kept
+  ([ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - No message carries a registry change between processes: each reader
   sees it by reading the control database
   ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
