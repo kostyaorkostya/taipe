@@ -1,4 +1,6 @@
-test_workspace = true
+# Not `test_workspace = true`: cargo-mutants 27.1 ignores it for the baseline,
+# which then runs without the binaries other packages' tests spawn.
+additional_cargo_test_args = ["--workspace"]
 # A surviving mutant runs every test while the other jobs build, several
 # times slower than the unloaded baseline that sets the default timeout.
 minimum_test_timeout = 180
