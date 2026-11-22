@@ -204,6 +204,10 @@ backup socket; its `--help` has the commands. What they hold and do is in
   standard output, so it can be piped to an encrypting tool. Encrypting
   and signing backups and archive files is the operator's job: they hold
   every entry, and the secrets redaction missed.
+- A backup keeps open three files of each topic's log until it has read
+  the log, so the backup server raises its soft limit on open files to
+  its hard limit; a data directory of many topics needs a hard limit
+  above three times their number (`LimitNOFILE=`).
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket and the backup socket and no network listener.
@@ -214,8 +218,11 @@ backup socket; its `--help` has the commands. What they hold and do is in
   backup.
 - Archiving writes the archive file to a path, not to standard output,
   since the topic's log is removed once the file is written and checked.
-  The archive file is then the only copy of the topic's entries; no
-  backup holds them.
+  On a terminal the admin CLI asks before it lets the log be removed;
+  `--yes` answers for it. Without either it stops with the file written
+  and checked and the topic archiving, and completing the archive later
+  checks the same file again first. The archive file is then the only
+  copy of the topic's entries; no backup holds them.
 - Unarchiving runs while the server serves. The topic stays denied until
   the archive file's entries are stored and end where the registry says,
   and is then read, searched and written as before.
@@ -253,7 +260,7 @@ Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
 `ingest-acl`, `query-front`, `query-worker`, `query-acl`, `indexer`,
-`verifier`, `admin`. It kills what a crashed starter left in those cgroups.
+`verifier`, `admin`, `backup`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -294,7 +301,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills in this order:
-  the verifier first, then the indexer, the query worker, the query front,
+  the verifier first, then the backup server, the indexer, the query
+  worker, the query front,
   the ingest front, the ACL servers and the admin server, and the ingest
   worker last, each before the starter. The starter ranks the processes in the range
   above its own `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets.
@@ -379,8 +387,8 @@ chaos reports that it cannot slow down or squeeze.
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
-  worker and its ACL server. The admin server, the indexer and the
-  verifier restart alone.
+  worker and its ACL server. The admin server, the backup server, the
+  indexer and the verifier restart alone.
 - A group restarts after 1 s, doubled for each failure that follows within
   a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not

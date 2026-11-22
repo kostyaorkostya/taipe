@@ -38,3 +38,14 @@ two writers' restarts together. [spec/storage.md](../spec/storage.md) and
 ## Invariants
 
 - A topic's first append never waits for a poll.
+
+## Update, 2026-11-22
+
+A fourth tree, `incoming/`, has the backup server as its writer. It holds
+what a restore or an unarchive stores, as batches the ingest worker reads
+and stores in the logs; the backup server reads the logs to see them
+stored, and no message passes between the two
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+The ingest worker acknowledges that an archiving topic is no longer
+written by a record in its log
+([ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md)).

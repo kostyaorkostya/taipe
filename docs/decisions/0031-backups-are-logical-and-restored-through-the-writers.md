@@ -5,7 +5,10 @@ its entries and dictionaries, each as it was at a point of its own, in a
 chunked file format of taipe's own. A restore starts the server in restore
 mode on an empty data directory and replays both through the admin server
 and the ingest worker, the writers of their trees, which derive everything
-else as they do for changes and appends. A restored log therefore has the
+else as they do for changes and appends. A backup server of its own
+serves the backup socket: it reads the logs and the control database
+read-only, and hands what a restore stores to the ingest worker as batches
+in a tree that it alone writes. A restored log therefore has the
 topic chain of the one backed up, and only the entries' redaction is taken
 from the backup rather than done again.
 [spec/backup.md](../spec/backup.md) states the format and the rules.
@@ -22,10 +25,12 @@ from the backup rather than done again.
   ([ADR 0001](0001-topic-is-the-isolation-unit.md)).
 - The admin server serving a backup's entries. It serves one connection at
   a time, so a long backup would hold up a revocation.
-- A read-only process of its own serving backups, which would keep bulk
-  reads off the ingest worker. The ingest front and worker already hold
-  what a backup reads and restores, and the front shares its worker
-  between parties by bytes.
+- The ingest front serving the backup socket and the ingest worker
+  answering it. A compromised ingest front, which the network reaches,
+  could then read every topic.
+- A backup front with a channel of its own to the ingest worker. The
+  worker would share itself between two channels, and the two fronts
+  would restart together.
 - Resuming a restore cut short. A restore cut short is wiped and run
   again from the start.
 - Redacting restored entries with the rules in force. It would change
@@ -38,10 +43,17 @@ from the backup rather than done again.
 
 ## Consequences
 
-- The ingest front also serves the backup socket, whose file permissions
-  are its access control, as the admin socket's are
-  ([ADR 0022](0022-admin-is-a-unix-socket.md)). It names topics and
-  identities, which no client of a network listener does.
+- The backup socket's file permissions are its access control, as the
+  admin socket's are ([ADR 0022](0022-admin-is-a-unix-socket.md)). It
+  names topics and identities, which no client of a network listener does.
+- The backup server and the ingest worker pass no message: the worker
+  reads the batches in `incoming/`, and the backup server reads the logs
+  to see them stored
+  ([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+- Bulk reads stay off the ingest worker.
+- A backup keeps each log open from reading its end until it has read
+  the log, so a topic deleted or archived meanwhile is still backed up
+  whole, and no change to the registry waits for a backup.
 - A dictionary is backed up with its log, so restored entries compress as
   the originals did and the log's trainable bytes are the same.
 - Indexes are not backed up: the indexer rebuilds them from the restored

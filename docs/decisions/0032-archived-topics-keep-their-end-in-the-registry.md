@@ -15,13 +15,16 @@ either archived or live. [spec/backup.md](../spec/backup.md) and
 - The ingest worker acknowledging the end of writes in the control
   database. It does not write that tree
   ([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
-  The acknowledgement is its answer giving the topic's end, which it
-  gives only once it has read that the topic is being archived, and after
-  which it stores nothing in the topic.
+  It acknowledges in the topic's log instead, by recording the end at
+  which it stopped once it has read that the topic is being archived, and
+  it stores nothing past it.
 - Unarchiving in restore mode only. Unarchiving one topic must not stop
   the server.
 - Leaving the unarchived topic read-only. An unarchived topic is live,
   written as before.
+- Removing the log as soon as the archive file is written. The admin CLI
+  asks first, and without an answer leaves the topic archiving with its
+  log, to be completed later against the same file.
 
 ## Consequences
 

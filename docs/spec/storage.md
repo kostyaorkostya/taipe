@@ -13,12 +13,14 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Layout
 
-Everything is SQLite, under one data directory:
+Everything is SQLite, under one data directory, but for the batches a
+restore or an unarchive stores:
 
 ```text
 control/registry/control.db      the control database
 logs/<topic id in hex>/log.db    one log per topic
 indexes/<topic id in hex>/index.db   one index per topic
+incoming/                        batches for the ingest worker to store
 ```
 
 - Each topic has a log database and an index database of its own, and
@@ -46,15 +48,16 @@ indexes/<topic id in hex>/index.db   one index per topic
 
 ## One writer per tree
 
-`logs/`, `indexes/` and `control/` are separate trees so that each has
-exactly one writing process
+`logs/`, `indexes/`, `control/` and `incoming/` are separate trees so that
+each has exactly one writing process
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)):
 
 | Tree | Writer | Readers |
 |---|---|---|
-| `logs/` | ingest worker | indexer, query worker |
+| `logs/` | ingest worker | indexer, query worker, verifier, backup server |
 | `indexes/` | indexer | query worker |
-| `control/` | admin server | ACL servers, ingest worker |
+| `control/` | admin server | ACL servers, ingest worker, backup server |
+| `incoming/` | backup server | ingest worker |
 
 - Every other access is read-only. A reader needs no write access to the
   directory a database lives in.
@@ -132,6 +135,13 @@ exactly one writing process
   with, and its frame carries neither the dictionary's id nor the content
   size, which the row holds. A dictionary records the LSN of the last
   entry before it, so that a backup places it among the entries.
+- A log of an archiving topic records the LSN and topic chain at which
+  its writer stopped, and the writer stores nothing past them; cancelling
+  the archive removes the record ([backup.md](backup.md)).
+- A batch in `incoming/` is written whole under a staging name and
+  renamed into place, so the ingest worker never reads one half written.
+  It names its topic and the LSN and topic chain it continues, and the
+  ingest worker stores it only where the log ends there.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).

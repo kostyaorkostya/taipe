@@ -19,19 +19,20 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | Process | Holds | Talks to |
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
-| ingest front | the ingest listener, the backup socket | collectors, admin CLIs, the ingest worker, the ingest ACL server |
+| ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
 | ingest worker | the logs read-write, the control database read-only | the ingest front |
 | ingest ACL server | the control database, read-only | the ingest front |
 | query front | the query listener | query CLIs, the query worker, the query ACL server |
 | query worker | the logs and the indexes, read-only | the query front |
 | query ACL server | the control database, read-only | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
+| backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
-`query-front`, `query-worker`, `query-acl`, `indexer`, `verifier` and
-`admin` on the
+`query-front`, `query-worker`, `query-acl`, `indexer`, `verifier`,
+`admin` and `backup` on the
 command line, in the `resources` section and in reports (`Process` in
 `crates/taipe-server/src/role.rs`).
 
@@ -56,26 +57,28 @@ command line, in the `resources` section and in reports (`Process` in
 
 ## Trees
 
-The data directory holds three trees, `logs/`, `indexes/` and `control/`,
-each with one writer
+The data directory holds four trees, `logs/`, `indexes/`, `control/` and
+`incoming/`, each with one writer
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 [storage.md](storage.md) states what a reader and a writer may assume of
 the files.
 
-| Process | `logs/` | `indexes/` | `control/` |
-|---|---|---|---|
-| ingest worker | read, write, create, truncate, remove | none | read |
-| indexer | read | read, write, create, truncate, remove | none |
-| query worker | read | read | none |
-| verifier | read | read | none |
-| ACL servers | none | none | read |
-| admin server | none | none | read, write, create, truncate, remove |
-| fronts | none | none | none |
+| Process | `logs/` | `indexes/` | `control/` | `incoming/` |
+|---|---|---|---|---|
+| ingest worker | read, write, create, truncate, remove | none | read | read |
+| indexer | read | read, write, create, truncate, remove | none | none |
+| query worker | read | read | none | none |
+| verifier | read | read | none | none |
+| ACL servers | none | none | read | none |
+| admin server | none | none | read, write, create, truncate, remove | none |
+| backup server | read | none | read | read, write, create, truncate, remove |
+| fronts | none | none | none | none |
 
-- The starter makes the three trees before it starts any process.
+- The starter makes the four trees before it starts any process.
 - The process that writes a tree checkpoints its databases.
-- The ingest worker makes the logs follow the registry, and the indexer
-  makes the indexes follow the logs ([registry.md](registry.md)).
+- The ingest worker makes the logs follow the registry and the batches in
+  `incoming/`, and the indexer makes the indexes follow the logs
+  ([registry.md](registry.md), [backup.md](backup.md)).
 
 ## Starting a process
 
@@ -143,9 +146,10 @@ Each process narrows itself with Landlock and seccomp
   Landlock ruleset.
 - The seccomp filter allows what every process needs (memory, threads,
   signals, clocks, and reading and writing what it holds) and, by process:
-  opening and changing files for the workers, the ACL servers, the indexer
-  and the admin server; accepting connections for the fronts and the admin
-  server; waiting on many descriptors for the fronts.
+  opening and changing files for the workers, the ACL servers, the
+  indexer, the admin server and the backup server; accepting connections
+  for the fronts, the admin server and the backup server; waiting on many
+  descriptors for the fronts.
 - A system call outside the filter kills the process. The starter reports
   the kill.
 - `clone` is allowed only to make a thread, and no process of the server
@@ -242,10 +246,7 @@ The ingest front:
   within an identity between streams, by the bytes each request is
   charged. A live line goes ahead of a backfill queued before it;
 - decides when a topic's log trains a dictionary, so the worker trains
-  only when asked, one topic at a time ([log.md](log.md));
-- passes the backup socket's requests to the worker without asking its
-  ACL server, and shares the worker between them and the topics' appends
-  as one more party, by bytes ([backup.md](backup.md)).
+  only when asked, one topic at a time ([log.md](log.md)).
 
 The query front:
 
@@ -269,10 +270,10 @@ The starter runs the server in restore mode when told to
 ([operations.md](../operations.md)), for a restore
 ([backup.md](backup.md)):
 
-- It runs the admin server, the ingest service, the indexer and the
-  verifier. It runs no query service.
-- The ingest front serves the backup socket alone, not the ingest
-  listener, so no collector writes while the logs are restored.
+- It runs the admin server, the backup server, the ingest worker, the
+  indexer and the verifier. It runs no query service, and neither the
+  ingest front nor its ACL server, so no collector writes while the logs
+  are restored.
 - The admin server takes the replay of a backup's audit log, which it
   refuses outside restore mode.
 - The ingest worker stores a backup's sections, which it refuses outside
@@ -357,7 +358,8 @@ reading them and writing nothing
 - A process that exits is restarted, after a backoff, together with its
   group: every process holding the other end of one of its channels, which
   needs a fresh socketpair. A front, its worker and its ACL server are a
-  group. The admin server, the indexer and the verifier are each alone.
+  group. The admin server, the backup server, the indexer and the
+  verifier are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -408,8 +410,8 @@ learns that one was injected.
 
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
-- The starter tells the fronts, the admin server and the verifier to
-  stop. A front stops
+- The starter tells the fronts, the admin server, the backup server and
+  the verifier to stop. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
   closes its channels. The workers and the ACL servers end as their fronts
   close the channels. The starter tells the indexer to stop once every

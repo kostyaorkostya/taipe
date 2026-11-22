@@ -18,7 +18,9 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   collectors send, in one log per topic. The indexer folds each topic's log
   into the topic's index. The query service answers searches and `show`.
   Each service is a front, a worker and an ACL server. The admin server
-  keeps the registry of topics and identities.
+  keeps the registry of topics and identities. The backup server reads
+  every log for backups and archiving, and hands what a restore or an
+  unarchive stores to the ingest worker.
 - Query CLI: the agent's tool. It searches and reads one topic, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
   socket on the server host, and for backups, restores and archiving, over
@@ -74,9 +76,10 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   input.
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
-- The backup socket: reaches every topic's log through the ingest front
-  and worker, on the server host. Its file permissions are its access
-  control.
+- The backup server: reads every log and the control database, writes
+  only batches for the ingest worker to store, and is reached only
+  through the backup socket on the server host, whose file permissions
+  are its access control.
 - Content: session logs hold untrusted text, so every hit says what
   produced it.
 
@@ -216,10 +219,10 @@ Processes and storage:
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
 - A front restarts with its worker and ACL server; the admin server, the
-  indexer and the verifier restart alone. Clients reconnect
+  backup server, the indexer and the verifier restart alone. Clients reconnect
   ([spec/processes.md](spec/processes.md)).
-- Under memory pressure the verifier goes first, then the indexer, and the
-  ingest worker last
+- Under memory pressure the verifier goes first, then the backup server,
+  then the indexer, and the ingest worker last
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that

@@ -377,8 +377,9 @@ The Unix socket on the server host through which the admin CLI reaches
 the admin server.
 
 **Backup socket**:
-The Unix socket on the server host through which the admin CLI reads and
-writes topics' logs, for backups, restores, archiving and unarchiving.
+The Unix socket on the server host through which the admin CLI reaches
+the backup server, to read and write topics' logs for backups, restores,
+archiving and unarchiving.
 
 **Fencing**:
 A newer ingest connection of an identity ending the identity's older ones.
@@ -443,6 +444,11 @@ scrub and every index against its log, reading both and writing nothing.
 **Admin server**:
 The process that serves the admin socket and alone writes the control
 database.
+
+**Backup server**:
+The process that serves the backup socket: it reads the logs and the
+control database, and hands what a restore or an unarchive stores to the
+ingest worker through a tree it alone writes.
 
 **Indexer**:
 The process that folds each topic's log into its index.
@@ -544,8 +550,8 @@ _Avoid_: ingestion for the ingest service
 - The **Server** is a **Starter** and the **Processes** it runs. A
   **Service** is one **Front**, one **Worker** and one **ACL server**,
   which form a **Group**.
-- A **Front** answers one **Listener**, and the ingest front also the
-  **Backup socket**; the **Admin server** answers the **Admin socket**.
+- A **Front** answers one **Listener**; the **Admin server** answers the
+  **Admin socket**, and the **Backup server** the **Backup socket**.
 - A **Backup** holds the **Registry** and the **Log** of every **Live
   topic**; an **Archive file** holds the log of one topic, which the
   registry then marks an **Archived topic**.

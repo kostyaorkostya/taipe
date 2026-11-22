@@ -132,12 +132,16 @@ compromise, since both ends replace their keys after every frame. Keeping
 topics apart from a compromised front would take a front per topic, which
 is not done.
 
-The ingest front also relays the backup socket, so a compromised one can
-ask its worker for every topic's entries, as a compromised query front can
-search every topic. It cannot store entries outside an append except into
-an unarchiving topic, where nothing but the archived entries end at the
-recorded topic chain, nor restore outside restore mode, when no network
-listener runs.
+### Compromised backup server
+
+Reads every log and the control database, which whoever opens the backup
+socket can already read through it, and writes only `incoming/`. The
+ingest worker stores its batches only as a restore in restore mode, when
+no network listener runs, or as an unarchive into a topic the admin
+socket marked unarchiving, where nothing but the archived entries end at
+the recorded topic chain. It cannot change the registry, and the network
+does not reach it
+([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 
 ### Compromised ACL server
 
@@ -199,8 +203,7 @@ collide with one whose streams the logs still hold
 ## Not defended
 
 - Timing and volume patterns, and the TCP and IP layers.
-- Topics from one another when a front is compromised, the ingest front
-  included, since it relays the backup socket.
+- Topics from one another when a front is compromised.
 - A backup altered before a restore: a full restore checks it against
   itself, not against anything the server kept.
 - Tampering by someone who can write the databases: the chains detect
