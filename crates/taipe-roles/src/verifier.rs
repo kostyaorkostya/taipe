@@ -319,6 +319,10 @@ mod tests {
             self.log.read_stream(stream, generation, seqs)
         }
 
+        fn end(&self) -> Result<taipe_core::log::End, StorageError> {
+            LogRead::end(self.log)
+        }
+
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
             self.log.topic_chain(lsn)
         }

@@ -31,6 +31,8 @@ pub mod backend {
 pub trait LogWrite {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
 
+    fn end(&self) -> Result<End, StorageError>;
+
     /// Appends `append` to `stream` if it continues the stream's current
     /// generation or starts the next one. Each line is redacted with
     /// `redact` before it is stored.
@@ -103,6 +105,8 @@ pub trait LogRead {
         seqs: Range<u64>,
     ) -> Result<Vec<EntryMeta>, StorageError>;
 
+    fn end(&self) -> Result<End, StorageError>;
+
     /// Returns the topic chain up to and including `lsn`: the empty chain for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
@@ -122,6 +126,15 @@ impl Lsn {
     pub const fn next(self) -> Self {
         Self(self.0 + 1)
     }
+}
+
+/// Where a log ends: the LSN of its last entry and the topic chain there, or
+/// `Lsn(0)` and the seed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct End {
+    pub lsn: Lsn,
+    pub topic_chain: Digest,
 }
 
 /// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the

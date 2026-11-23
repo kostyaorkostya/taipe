@@ -6,8 +6,8 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report, Scrub,
-    StorageError, StreamId, TopicId, TopicProblem,
+    Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report,
+    Scrub, StorageError, StreamId, TopicId, TopicProblem,
 };
 
 use crate::codec::{Decoder, DictionaryId};
@@ -61,6 +61,23 @@ impl LogDb {
 
     pub fn seed(&self) -> Digest {
         self.seed
+    }
+
+    /// Returns where the log on `conn`, whose seed is `seed`, ends.
+    pub fn end_of(conn: &Connection, seed: Digest) -> rusqlite::Result<End> {
+        Ok(conn
+            .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
+            .query_row([], |row| {
+                Ok(End {
+                    lsn: Lsn(row.get("lsn")?),
+                    topic_chain: row.digest("topic_chain")?,
+                })
+            })
+            .optional()?
+            .unwrap_or(End {
+                lsn: Lsn(0),
+                topic_chain: seed,
+            }))
     }
 
     pub fn latest_dictionary(&self) -> Result<Option<(DictionaryId, Vec<u8>)>> {
@@ -419,6 +436,10 @@ impl LogRead for LogDb {
         seqs: Range<u64>,
     ) -> Result<Vec<EntryMeta>, StorageError> {
         Ok(self.stream_entries(stream, generation, seqs)?)
+    }
+
+    fn end(&self) -> Result<End, StorageError> {
+        Ok(Self::end_of(&self.conn, self.seed).map_err(crate::error::Error::from)?)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

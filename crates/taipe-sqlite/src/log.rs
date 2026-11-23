@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, Entry, EntryMeta, Harness, Head, Kept, LogRead,
+    Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead,
     LogWrite, Lsn, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId, TrainError,
     Trainable, Trained,
 };
@@ -133,6 +133,10 @@ impl LogWrite for SqliteLog {
         Ok(self.stored_head(stream)?)
     }
 
+    fn end(&self) -> Result<End, StorageError> {
+        LogRead::end(&self.db)
+    }
+
     fn append(
         &mut self,
         stream: &StreamId,
@@ -177,6 +181,10 @@ impl LogRead for SqliteLog {
         seqs: Range<u64>,
     ) -> Result<Vec<EntryMeta>, StorageError> {
         self.db.read_stream(stream, generation, seqs)
+    }
+
+    fn end(&self) -> Result<End, StorageError> {
+        LogRead::end(&self.db)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

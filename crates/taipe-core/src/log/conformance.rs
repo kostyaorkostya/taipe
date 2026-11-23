@@ -13,9 +13,9 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, Entry, EntryMeta, Harness, Head, IdentityId,
-    Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report, Scrub,
-    StorageError, StreamId, TopicId, TrainError, Trainable,
+    Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
+    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report,
+    Scrub, StorageError, StreamId, TopicId, TrainError, Trainable,
 };
 
 #[macro_export]
@@ -60,6 +60,7 @@ macro_rules! log_conformance {
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
             empty_append_starting_a_generation_stores_no_head,
+            end_follows_the_last_entry,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -881,6 +882,33 @@ pub fn empty_append_starting_a_generation_stores_no_head(log: &mut dyn Log) {
     assert_eq!(commit(log, &unknown, empty), Head::empty(0));
     assert_eq!(head_of(log, &unknown), None);
     assert_eq!(all(log), entries);
+}
+
+/// Returns where `log` ends, which both of its traits must agree on.
+fn end_of(log: &dyn Log) -> End {
+    let end = LogRead::end(log).expect("end");
+    assert_eq!(LogWrite::end(log).expect("end"), end);
+    end
+}
+
+pub fn end_follows_the_last_entry(log: &mut dyn Log) {
+    let seed = topic_chain_at(log, Lsn(0)).expect("seed");
+    assert_eq!(
+        end_of(log),
+        End {
+            lsn: Lsn(0),
+            topic_chain: seed
+        }
+    );
+    seed_stream(log);
+    let last = all(log).pop().expect("entries");
+    assert_eq!(
+        end_of(log),
+        End {
+            lsn: last.lsn,
+            topic_chain: last.topic_chain
+        }
+    );
 }
 
 const TOPIC_A: TopicId = TopicId([0xa; 16]);

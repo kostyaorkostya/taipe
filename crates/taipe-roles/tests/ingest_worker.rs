@@ -362,6 +362,10 @@ impl LogWrite for UnreadableLog {
         self.0.head(stream)
     }
 
+    fn end(&self) -> Result<log::End, StorageError> {
+        LogWrite::end(&self.0)
+    }
+
     fn append(
         &mut self,
         stream: &StreamId,

@@ -236,7 +236,7 @@ mod tests {
     };
     use crate::index::{DocKey, Header, IndexWrite, MemoryIndex, Skips};
     use crate::log::conformance::stream;
-    use crate::log::{Digest, EntryMeta, MemoryLog, StreamId};
+    use crate::log::{Digest, End, EntryMeta, MemoryLog, StreamId};
 
     #[derive(Default)]
     struct Beats(RefCell<Vec<Option<Lsn>>>);
@@ -504,6 +504,10 @@ mod tests {
             _: u32,
             _: Range<u64>,
         ) -> Result<Vec<EntryMeta>, StorageError> {
+            Err(StorageError::new("failing"))
+        }
+
+        fn end(&self) -> Result<End, StorageError> {
             Err(StorageError::new("failing"))
         }
 

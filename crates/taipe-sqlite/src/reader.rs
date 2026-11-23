@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
+    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
     TopicId,
 };
 
@@ -67,6 +67,10 @@ impl LogRead for SqliteReader {
         retry_recovery(|| self.db.read_stream(stream, generation, seqs.clone()))
     }
 
+    fn end(&self) -> Result<End, StorageError> {
+        retry_recovery(|| self.db.end())
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         retry_recovery(|| self.db.topic_chain(lsn))
     }
@@ -85,7 +89,7 @@ mod tests {
     use rusqlite::Connection;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn,
+        Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn,
         ProblemKind, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
         TopicProblem, TrainError, Trainable, Trained,
     };
@@ -106,6 +110,10 @@ mod tests {
     impl LogWrite for WriterAndReader {
         fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
             self.writer.head(stream)
+        }
+
+        fn end(&self) -> Result<End, StorageError> {
+            LogWrite::end(&self.writer)
         }
 
         fn append(
@@ -138,6 +146,10 @@ mod tests {
             seqs: Range<u64>,
         ) -> Result<Vec<EntryMeta>, StorageError> {
             self.reader.read_stream(stream, generation, seqs)
+        }
+
+        fn end(&self) -> Result<End, StorageError> {
+            LogRead::end(&self.reader)
         }
 
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

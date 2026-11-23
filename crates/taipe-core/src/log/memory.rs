@@ -3,8 +3,8 @@ use std::ops::Range;
 
 use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
 use super::{
-    Append, AppendError, Appended, Digest, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn,
-    ReadLimit, Redact, Report, Sampling, Scrub, StorageError, StreamId, TopicId, TrainError,
+    Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs,
+    Lsn, ReadLimit, Redact, Report, Sampling, Scrub, StorageError, StreamId, TopicId, TrainError,
     Trainable, Trained,
 };
 
@@ -90,6 +90,19 @@ impl MemoryLog {
         self.generations(stream).last().map(|current| current.head)
     }
 
+    fn current_end(&self) -> End {
+        self.entries.last().map_or(
+            End {
+                lsn: Lsn(0),
+                topic_chain: self.seed,
+            },
+            |last| End {
+                lsn: last.lsn,
+                topic_chain: last.topic_chain,
+            },
+        )
+    }
+
     fn commit(&mut self, stream: &StreamId, base: Head, verified: &Verified) -> Head {
         let generations = self.streams.entry(stream.clone()).or_default();
         if generations
@@ -119,6 +132,10 @@ impl MemoryLog {
 impl LogWrite for MemoryLog {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
         Ok(self.current_head(stream))
+    }
+
+    fn end(&self) -> Result<End, StorageError> {
+        Ok(self.current_end())
     }
 
     fn append(
@@ -186,6 +203,10 @@ impl LogRead for MemoryLog {
             .filter(|entry| seqs.contains(&entry.seq))
             .map(Entry::meta)
             .collect())
+    }
+
+    fn end(&self) -> Result<End, StorageError> {
+        Ok(self.current_end())
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

@@ -432,6 +432,10 @@ impl LogWrite for ReportingLog {
         self.log.head(stream)
     }
 
+    fn end(&self) -> Result<log::End, StorageError> {
+        LogWrite::end(&self.log)
+    }
+
     fn append(
         &mut self,
         stream: &StreamId,

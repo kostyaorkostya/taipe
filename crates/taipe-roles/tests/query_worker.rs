@@ -370,6 +370,10 @@ impl LogRead for RolledBack {
         self.after.read_stream(stream, generation, seqs)
     }
 
+    fn end(&self) -> Result<log::End, StorageError> {
+        LogRead::end(&self.before)
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.before.topic_chain(lsn)
     }
