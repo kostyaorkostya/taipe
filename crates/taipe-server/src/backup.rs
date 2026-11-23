@@ -13,7 +13,7 @@ use taipe_core::log::section::Section;
 use taipe_core::registry::{OperationId, RegistryRead};
 use taipe_core::search::Readers;
 use taipe_proto::backup::v1::record;
-use taipe_roles::backup::{Backup, Batching};
+use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::Handover;
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
 use taipe_wire::admin::Reason;
@@ -227,31 +227,23 @@ impl Connection<'_, '_> {
         };
         loop {
             if failed.is_none() {
-                match self.role.flush() {
-                    Ok(true) => {}
-                    Ok(false) => match self.wait_on_worker(&mut progress)? {
-                        Waited::On => continue,
-                        Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
-                        Waited::TooLong => failed = Some(Failure::Unavailable),
-                    },
+                match self.role.poll() {
+                    Ok(Handing::Open) => {}
+                    Ok(Handing::Waiting { stored }) => {
+                        match self.wait_on_worker(&mut progress, stored)? {
+                            Waited::On => {}
+                            Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
+                            Waited::TooLong => failed = Some(Failure::Unavailable),
+                        }
+                        continue;
+                    }
+                    Ok(Handing::Stored) => return Ok(Stored::Answer(Ok(BackupAnswer::Stored))),
                     Err(failure) => failed = Some(failure),
                 }
             }
-            if ended {
-                if let Some(failure) = failed {
-                    self.role.abandon();
-                    return Ok(Stored::Answer(Err(failure)));
-                }
-                match self.role.stored() {
-                    Ok(Some(answer)) => return Ok(Stored::Answer(Ok(answer))),
-                    Ok(None) => match self.wait_on_worker(&mut progress)? {
-                        Waited::On => {}
-                        Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
-                        Waited::TooLong => failed = Some(Failure::Unavailable),
-                    },
-                    Err(failure) => failed = Some(failure),
-                }
-                continue;
+            if let Some(failure) = failed.take_if(|_| ended) {
+                self.role.abandon();
+                return Ok(Stored::Answer(Err(failure)));
             }
             match self.server.next_record() {
                 Ok(Some(record)) => {
@@ -306,13 +298,13 @@ impl Connection<'_, '_> {
         }
     }
 
-    /// Waits a while for the ingest worker, giving the store up once the
-    /// worker has stored nothing more for the timeout.
-    fn wait_on_worker(&mut self, progress: &mut Progress) -> io::Result<Waited> {
+    /// Waits a while for the ingest worker, which stored the section's
+    /// batches up to `stored`, and finds it too long once the worker has
+    /// stored nothing more for the timeout.
+    fn wait_on_worker(&self, progress: &mut Progress, stored: Option<u64>) -> io::Result<Waited> {
         if self.pause()? {
             return Ok(Waited::Stop);
         }
-        let stored = self.role.stored_batch();
         if stored != progress.stored {
             *progress = Progress {
                 at: Instant::now(),
@@ -320,7 +312,6 @@ impl Connection<'_, '_> {
             };
         } else if progress.at.elapsed() >= self.serving.timeout {
             warn!("the ingest worker stored nothing of a section for too long");
-            self.role.abandon();
             return Ok(Waited::TooLong);
         }
         Ok(Waited::On)

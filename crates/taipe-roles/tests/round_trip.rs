@@ -13,7 +13,7 @@ use taipe_core::registry::{Audited, MemoryRegistry, Topic, TopicState};
 use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_roles::backup::{Backup, Batching};
+use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{Config, Worker};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun, Listed};
@@ -220,20 +220,17 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
                 section = Some(start);
             }
             Some(record::Body::Entry(_)) => {
-                while !backup.flush().unwrap() {
+                while backup.poll().unwrap() != Handing::Open {
                     worker.take();
                 }
                 backup.store(read).unwrap();
             }
             Some(record::Body::SectionEnd(_)) => {
-                while !backup.flush().unwrap() {
+                while backup.poll().unwrap() != Handing::Open {
                     worker.take();
                 }
                 backup.store(read).unwrap();
-                while !backup.flush().unwrap() {
-                    worker.take();
-                }
-                while backup.stored().unwrap().is_none() {
+                while backup.poll().unwrap() != Handing::Stored {
                     worker.take();
                 }
                 section = None;

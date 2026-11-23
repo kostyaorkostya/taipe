@@ -13,7 +13,7 @@ use taipe_core::log::{
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
-use taipe_roles::backup::{Backup, Batching};
+use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::{Config, Taken, Worker};
 use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
@@ -127,17 +127,14 @@ fn store_for(
 ) -> Result<BackupAnswer, Failure> {
     backup.begin_store(operation, section)?;
     for record in records {
-        while !backup.flush()? {
+        while backup.poll()? != Handing::Open {
             worker.take();
         }
         backup.store(record)?;
     }
-    while !backup.flush()? {
-        worker.take();
-    }
     for _ in 0..100 {
-        if let Some(answer) = backup.stored()? {
-            return Ok(answer);
+        if backup.poll()? == Handing::Stored {
+            return Ok(BackupAnswer::Stored);
         }
         worker.take();
     }
@@ -206,11 +203,10 @@ fn a_batch_ends_after_the_entry_that_brings_it_to_its_bytes() {
     let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in records {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record).unwrap();
     }
-    assert!(backup.flush().unwrap());
-    assert_eq!(backup.stored(), Ok(None));
+    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
     drop(backup);
 
     let batches = handed(&handover);
@@ -257,10 +253,10 @@ fn the_backup_server_waits_while_the_batches_handed_over_hold_its_bytes() {
     let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, one);
     backup.begin_store(UNARCHIVING, section).unwrap();
     let mut records = records.into_iter();
-    while backup.flush().unwrap() {
+    while backup.poll().unwrap() == Handing::Open {
         backup.store(records.next().unwrap()).unwrap();
     }
-    assert!(!backup.flush().unwrap());
+    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
     drop(backup);
     assert_eq!(handed(&handover).len(), 1);
 }
@@ -303,7 +299,7 @@ fn the_backup_server_refuses_a_section_it_cannot_store() {
     backup.begin_store(UNARCHIVING, section).unwrap();
     let mut failed = None;
     for record in changed {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         if let Err(failure) = backup.store(record) {
             failed = Some(failure);
             break;
@@ -329,7 +325,7 @@ fn the_backup_server_refuses_a_section_it_cannot_store() {
         )),
     };
     assert!(matches!(backup.store(wrong_end), Err(Failure::Invalid(_))));
-    assert_eq!(backup.stored(), Err(Failure::Unavailable));
+    assert_eq!(backup.poll(), Ok(Handing::Open));
 }
 
 /// Batches that fail to record an outcome once `fail` reaches 0, counting
@@ -389,10 +385,10 @@ fn hand_over(registry: &MemoryRegistry, handover: &mut MemoryHandover, records: 
     let mut backup = Backup::new(&mut readers, &mut reader, handover, WIDE);
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in records {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record).unwrap();
     }
-    assert!(backup.flush().unwrap());
+    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
 }
 
 #[test]
@@ -1039,15 +1035,15 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
     backup.begin_store(UNARCHIVING, section).unwrap();
     let mut records = records.into_iter();
     for record in records.by_ref().take(3) {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record).unwrap();
     }
     for method in ["waiting", "put", "outcome"] {
         fails.set(method);
-        assert_eq!(backup.flush(), Err(unavailable.clone()), "{method}");
+        assert_eq!(backup.poll(), Err(unavailable.clone()), "{method}");
     }
     fails.set("");
-    assert!(backup.flush().unwrap());
+    assert_eq!(backup.poll(), Ok(Handing::Open));
     assert_eq!(handed(&memory).len(), 1);
 
     memory
@@ -1061,23 +1057,22 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
         )
         .unwrap();
     for record in records.by_ref().take(3) {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record).unwrap();
     }
     fails.set("remove");
-    assert_eq!(backup.flush(), Err(unavailable.clone()));
+    assert_eq!(backup.poll(), Err(unavailable.clone()));
     fails.set("");
     for record in records {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record).unwrap();
     }
-    assert!(backup.flush().unwrap());
+    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: Some(0) }));
     assert_eq!(
         Batches::list(&memory).unwrap().len(),
         3,
         "batch 0 removed, as stored"
     );
-    assert_eq!(backup.stored_batch(), Some(0));
     memory
         .record(
             UNARCHIVING,
@@ -1088,8 +1083,7 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
             },
         )
         .unwrap();
-    assert_eq!(backup.stored(), Ok(None));
-    assert_eq!(backup.stored_batch(), Some(1));
+    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: Some(1) }));
 
     memory
         .record(
@@ -1103,10 +1097,10 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
         .unwrap();
     for method in ["outcome", "remove"] {
         fails.set(method);
-        assert_eq!(backup.stored(), Err(unavailable.clone()), "{method}");
+        assert_eq!(backup.poll(), Err(unavailable.clone()), "{method}");
     }
     fails.set("");
-    assert_eq!(backup.stored(), Ok(Some(BackupAnswer::Stored)));
+    assert_eq!(backup.poll(), Ok(Handing::Stored));
     assert_eq!(Batches::list(&memory).unwrap(), []);
 }
 
@@ -1128,10 +1122,10 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
 
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in records.iter().take(4) {
-        assert!(backup.flush().unwrap());
+        assert_eq!(backup.poll(), Ok(Handing::Open));
         backup.store(record.clone()).unwrap();
     }
-    assert!(backup.flush().unwrap());
+    assert_eq!(backup.poll(), Ok(Handing::Open));
     backup.store(records[4].clone()).unwrap();
     memory
         .record(
@@ -1143,7 +1137,7 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
             },
         )
         .unwrap();
-    assert_eq!(backup.flush(), Err(Failure::Refused("no room".into())));
+    assert_eq!(backup.poll(), Err(Failure::Refused("no room".into())));
     assert_eq!(backup.store(records[5].clone()), Err(Failure::Unavailable));
     drop(backup);
     assert_eq!(Batches::list(&memory).unwrap(), []);
@@ -1504,7 +1498,7 @@ fn a_store_neither_takes_a_record_while_a_batch_waits_nor_leaves_its_batches_beh
     let mut backup = Backup::new(&mut readers, &mut reader, &mut lent, narrow);
     backup.begin_store(UNARCHIVING, section).unwrap();
     let mut records = records.into_iter();
-    while backup.flush().unwrap() {
+    while backup.poll().unwrap() == Handing::Open {
         backup.store(records.next().unwrap()).unwrap();
     }
     assert_eq!(

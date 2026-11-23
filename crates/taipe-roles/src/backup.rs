@@ -56,6 +56,18 @@ impl Default for Batching {
     }
 }
 
+/// Where the section being stored stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Handing {
+    /// Takes the section's next record.
+    Open,
+    /// Waits for the ingest worker, which stored the section's batches up
+    /// to the number `stored`.
+    Waiting { stored: Option<u64> },
+    /// The ingest worker stored the section's last batch.
+    Stored,
+}
+
 /// A section being stored.
 #[derive(Debug)]
 struct Storing {
@@ -67,7 +79,6 @@ struct Storing {
     pending: Option<Batch>,
     /// The number of the section's last batch, once its end arrived.
     last: Option<u64>,
-    /// The number of the last batch the ingest worker stored, as last read.
     stored: Option<u64>,
 }
 
@@ -187,9 +198,8 @@ impl<'a> Backup<'a> {
         Ok(())
     }
 
-    /// Takes `record`, an entry or last the section's end, of
-    /// the section being stored, once [`flush`](Self::flush) handed over
-    /// every batch ended before.
+    /// Takes `record`, an entry or last the section's end, of the section
+    /// being stored, once [`poll`](Self::poll) found it [`Handing::Open`].
     ///
     /// # Errors
     ///
@@ -231,93 +241,30 @@ impl<'a> Backup<'a> {
         Ok(())
     }
 
-    /// Hands over the batch that ended last, once the handover has room,
-    /// after removing those the ingest worker stored. Returns whether none
-    /// waits.
+    /// Hands over the batch that ended last once the handover has room,
+    /// after removing those the ingest worker stored, and returns where the
+    /// section being stored stands.
     ///
     /// # Errors
     ///
-    /// Returns [`Failure::Refused`] if the ingest worker refused a batch of
-    /// the section, and [`Failure::Unavailable`] if the handover fails.
-    pub fn flush(&mut self) -> Result<bool, Failure> {
-        let Some(storing) = &self.storing else {
-            return Ok(true);
-        };
-        if storing.pending.is_none() {
-            return Ok(true);
+    /// Returns [`Failure::Refused`], giving the section up, if the ingest
+    /// worker refused a batch of it, and [`Failure::Unavailable`] if no
+    /// section is being stored or the handover fails.
+    pub fn poll(&mut self) -> Result<Handing, Failure> {
+        let storing = self.storing.as_mut().ok_or(Failure::Unavailable)?;
+        if storing.pending.is_none() && storing.last.is_none() {
+            return Ok(Handing::Open);
         }
-        self.read_outcome()?;
-        let waiting = self.handover.waiting().map_err(Self::unavailable)?;
-        if waiting > 0 && waiting >= self.batching.incoming_bytes {
-            return Ok(false);
-        }
-        if let Some(storing) = self.storing.as_mut()
-            && let Some(batch) = &storing.pending
-        {
-            self.handover.put(batch).map_err(Self::unavailable)?;
-            storing.pending = None;
-        }
-        Ok(true)
-    }
-
-    /// Returns the answer to the section being stored once the ingest worker
-    /// stored its last batch, or `None` until then.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Failure::Refused`] with the ingest worker's reason if it
-    /// refused a batch, and [`Failure::Unavailable`] if no section's end has
-    /// been handed over or the handover fails.
-    pub fn stored(&mut self) -> Result<Option<BackupAnswer>, Failure> {
-        let Some(storing) = &self.storing else {
-            return Err(Failure::Unavailable);
-        };
-        let Some(last) = storing.last.filter(|_| storing.pending.is_none()) else {
-            return Err(Failure::Unavailable);
-        };
-        let topic = storing.section.topic;
-        if self.read_outcome()?.is_some_and(|number| number >= last) {
-            self.storing = None;
-            info!(?topic, "stored a section");
-            return Ok(Some(BackupAnswer::Stored));
-        }
-        Ok(None)
-    }
-
-    /// Reads what the ingest worker recorded of the section being stored:
-    /// removes the batches it stored and returns the number of the last,
-    /// and gives the section up if it refused one.
-    fn read_outcome(&mut self) -> Result<Option<u64>, Failure> {
-        let Some(storing) = &self.storing else {
-            return Ok(None);
-        };
-        let (operation, topic) = (storing.batch.operation, storing.section.topic);
-        match self
-            .handover
-            .outcome(operation, Some(topic))
-            .map_err(Self::unavailable)?
-        {
-            Some(Outcome::Stored { number, .. }) => {
-                self.handover
-                    .remove(operation, topic, number)
-                    .map_err(Self::unavailable)?;
-                if let Some(storing) = self.storing.as_mut() {
-                    storing.stored = Some(number);
-                }
-                Ok(Some(number))
+        let handing = storing.hand_over(&mut *self.handover, self.batching);
+        match &handing {
+            Ok(Handing::Stored) => {
+                info!(topic = ?storing.section.topic, "stored a section");
+                self.storing = None;
             }
-            Some(Outcome::Refused { reason, .. }) => Err(self.refused(reason)),
-            _ => Ok(None),
+            Err(Failure::Refused(_)) => self.abandon(),
+            _ => {}
         }
-    }
-
-    /// Returns the number of the last batch of the section being stored
-    /// that the ingest worker stored, as [`flush`](Self::flush) or
-    /// [`stored`](Self::stored) last read it, so that a wait on the worker
-    /// can tell whether it goes on.
-    #[must_use]
-    pub fn stored_batch(&self) -> Option<u64> {
-        self.storing.as_ref().and_then(|storing| storing.stored)
+        handing
     }
 
     /// Asks the ingest worker to finish the restore `operation`, whose
@@ -367,12 +314,6 @@ impl<'a> Backup<'a> {
         {
             Self::unavailable(error);
         }
-    }
-
-    /// Gives up the section being stored for the ingest worker's `reason`.
-    fn refused(&mut self, reason: String) -> Failure {
-        self.abandon();
-        Failure::Refused(reason)
     }
 
     /// Returns the operation in progress if it has the id `operation`.
@@ -469,6 +410,45 @@ impl<'a> Backup<'a> {
 }
 
 impl Storing {
+    fn hand_over(
+        &mut self,
+        handover: &mut dyn Handover,
+        batching: Batching,
+    ) -> Result<Handing, Failure> {
+        let unavailable = Backup::unavailable;
+        let (operation, topic) = (self.batch.operation, self.section.topic);
+        match handover
+            .outcome(operation, Some(topic))
+            .map_err(unavailable)?
+        {
+            Some(Outcome::Stored { number, .. }) => {
+                handover
+                    .remove(operation, topic, number)
+                    .map_err(unavailable)?;
+                self.stored = Some(number);
+            }
+            Some(Outcome::Refused { reason, .. }) => return Err(Failure::Refused(reason)),
+            _ => {}
+        }
+        if let Some(batch) = &self.pending {
+            let waiting = handover.waiting().map_err(unavailable)?;
+            if waiting > 0 && waiting >= batching.incoming_bytes {
+                return Ok(Handing::Waiting {
+                    stored: self.stored,
+                });
+            }
+            handover.put(batch).map_err(unavailable)?;
+            self.pending = None;
+        }
+        Ok(match self.last {
+            Some(last) if self.stored >= Some(last) => Handing::Stored,
+            Some(_) => Handing::Waiting {
+                stored: self.stored,
+            },
+            None => Handing::Open,
+        })
+    }
+
     /// Ends the batch being filled, ending the section with it if `end`, and
     /// starts the next.
     fn end_batch(&mut self, end: Option<End>) {
