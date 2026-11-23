@@ -230,6 +230,16 @@ impl Commit {
         }
     }
 
+    /// Drops what was laid out, keeping the room it took, and goes on from
+    /// where it ended.
+    pub(super) fn forget(&mut self) {
+        self.after = self.end;
+        self.streams.clear();
+        self.positions.clear();
+        self.harnesses.clear();
+        self.entries.clear();
+    }
+
     /// Lays the lines of `verified` out as the next entries of `stream`, as
     /// [`push`](Self::push) does each.
     pub(crate) fn extend(&mut self, stream: &StreamId, at: Option<Head>, verified: &Verified) {
@@ -254,14 +264,17 @@ impl Commit {
         harness: &Harness,
         line: VerifiedLine,
     ) {
-        let position = *self.positions.entry(stream.clone()).or_insert_with(|| {
+        let position = if let Some(&position) = self.positions.get(stream) {
+            position
+        } else {
             self.streams.push(Continued {
                 stream: stream.clone(),
                 at,
                 heads: Vec::new(),
             });
+            self.positions.insert(stream.clone(), self.streams.len() - 1);
             self.streams.len() - 1
-        });
+        };
         let harness = if let Some(index) = self.harnesses.iter().position(|known| known == harness)
         {
             index

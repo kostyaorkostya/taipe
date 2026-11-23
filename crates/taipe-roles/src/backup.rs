@@ -213,7 +213,7 @@ impl<'a> Backup<'a> {
                 let entry = section::Entry::from_record(entry).map_err(|error| invalid(&error))?;
                 storing
                     .fold
-                    .check(entry.clone())
+                    .check(&entry)
                     .map_err(|error| invalid(&error))?;
                 storing.kept = storing.kept.saturating_add(entry.kept.len());
                 storing.batch.entries.push(entry);

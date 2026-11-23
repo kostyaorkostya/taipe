@@ -153,7 +153,7 @@ pub trait LogWrite {
         }
         let mut fold = section::Fold::new(after);
         for entry in entries {
-            fold.push(entry, |stream| self.head(stream))?;
+            fold.push(&entry, |stream| self.head(stream))?;
         }
         match self.store(&fold.take())? {
             Stored::Committed(end) => Ok(end),

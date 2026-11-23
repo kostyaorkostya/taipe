@@ -354,7 +354,7 @@ fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
     while let Some(record) = file.next()? {
         match record.body {
             Some(record::Body::Entry(entry)) => {
-                fold.check(section::Entry::from_record(entry)?)?;
+                fold.check(&section::Entry::from_record(entry)?)?;
             }
             Some(record::Body::SectionStart(start) | record::Body::SectionEnd(start)) => {
                 sections.push(Section::from_record(start)?);
@@ -505,7 +505,7 @@ impl BackupConnection {
             };
             let answer = self.ask(operation, read, &mut |record| {
                 if let Some(record::Body::Entry(entry)) = &record.body {
-                    fold.check(section::Entry::from_record(entry.clone())?)?;
+                    fold.check(&section::Entry::from_record(entry.clone())?)?;
                 }
                 writer.push(&record)
             })?;

@@ -108,9 +108,9 @@ impl Fold {
     ///
     /// Returns [`RestoreError::Generation`], [`RestoreError::InvalidStub`]
     /// or [`RestoreError::Altered`] if no log would store it.
-    pub fn check(&mut self, entry: Entry) -> Result<(), RestoreError> {
+    pub fn check(&mut self, entry: &Entry) -> Result<(), RestoreError> {
         self.push(entry, |_| Ok(None))?;
-        self.take();
+        self.commit.forget();
         Ok(())
     }
 
@@ -118,7 +118,7 @@ impl Fold {
     /// not seen.
     pub(super) fn push(
         &mut self,
-        entry: Entry,
+        entry: &Entry,
         head: impl FnOnce(&StreamId) -> Result<Option<Head>, StorageError>,
     ) -> Result<(), RestoreError> {
         let at = match self.heads.get(&entry.stream) {
@@ -134,7 +134,7 @@ impl Fold {
         };
         if !follows {
             return Err(RestoreError::Generation {
-                stream: entry.stream,
+                stream: entry.stream.clone(),
                 generation: entry.generation,
             });
         }
@@ -146,19 +146,23 @@ impl Fold {
         }
         if !entry.kept.is_stub() && !entry.redacted && entry.kept.digest() != entry.digest {
             return Err(RestoreError::Altered {
-                stream: entry.stream,
+                stream: entry.stream.clone(),
             });
         }
         let line = VerifiedLine {
             len: entry.len,
             digest: entry.digest,
-            kept: entry.kept,
+            kept: entry.kept.clone(),
             redacted: entry.redacted,
         };
         self.commit
             .push(&entry.stream, at, entry.generation, &entry.harness, line);
         let now = self.commit.head(&entry.stream);
-        self.heads.insert(entry.stream, now);
+        if let Some(held) = self.heads.get_mut(&entry.stream) {
+            *held = now;
+        } else {
+            self.heads.insert(entry.stream.clone(), now);
+        }
         Ok(())
     }
 
@@ -189,7 +193,7 @@ mod tests {
         let source = source();
         let mut fold = Fold::new(start(&source));
         for entry in section_of(&source) {
-            fold.check(entry).unwrap();
+            fold.check(&entry).unwrap();
         }
         assert_eq!(fold.end(), LogWrite::end(&source).unwrap());
     }
@@ -201,7 +205,7 @@ mod tests {
         section[1].redacted = !section[1].redacted;
         let mut fold = Fold::new(start(&source));
         for entry in section {
-            fold.check(entry).unwrap();
+            fold.check(&entry).unwrap();
         }
         assert_eq!(fold.end().lsn, LogWrite::end(&source).unwrap().lsn);
         assert_ne!(fold.end(), LogWrite::end(&source).unwrap());
@@ -219,7 +223,7 @@ mod tests {
         section[0].kept = Kept::Whole(changed.into());
         let mut fold = Fold::new(start(&source));
         assert!(matches!(
-            fold.check(section.remove(0)),
+            fold.check(&section.remove(0)),
             Err(RestoreError::Altered { .. })
         ));
     }
@@ -232,7 +236,7 @@ mod tests {
         section[last].generation += 1;
         let mut fold = Fold::new(start(&source));
         let checked: Result<(), RestoreError> =
-            section.into_iter().try_for_each(|entry| fold.check(entry));
+            section.into_iter().try_for_each(|entry| fold.check(&entry));
         assert!(matches!(
             checked,
             Err(RestoreError::Generation { generation: 2, .. })
