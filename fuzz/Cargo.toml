@@ -14,6 +14,7 @@ libfuzzer-sys = "0.4"
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }
 snow = { version = "0.10.0", default-features = false, features = ["std", "hfs", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+taipe-backup = { path = "../crates/taipe-backup" }
 taipe-core = { path = "../crates/taipe-core" }
 taipe-ipc = { path = "../crates/taipe-ipc" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
@@ -65,3 +66,10 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "backup_reader"
+path = "fuzz_targets/backup_reader.rs"
+test = false
+doc = false
+bench = false
