@@ -37,14 +37,14 @@ and how to turn each on.
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving. | unset |
-| `backup.batch_bytes` | Bytes of entries past which the backup server ends a batch of a restore or an unarchiving. A batch holds at least one entry, so one can pass it by an entry at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
+| `backup.batch_bytes` | Bytes of entries past which the backup server ends a batch of a restore or an unarchiving. A batch passes it by at most its last entry, at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
 | `backup.incoming_bytes` | Bytes of batches the backup server lets wait in `incoming/` for the ingest worker, on disk. At least `backup.batch_bytes`. | 64 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
-| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. While a restore or an unarchiving is in progress, the worker checks `incoming/` every 20 ms, and again at once after a check that stored a batch. | `1s` |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. A restore or an unarchiving in progress is checked for more often. | `1s` |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. Keep it below SQLite's limit on the size of a row, 1,000,000,000 bytes by default, which the server does not check. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |

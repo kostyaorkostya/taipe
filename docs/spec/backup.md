@@ -198,10 +198,10 @@ reads what the other writes
   A worker that stores no more of the section for as long as a connection
   may idle fails the request as unavailable, and the batches of the
   section are removed.
-- The ingest worker reads `incoming/` at each of its ticks. While a
-  restore or an unarchiving is in progress it ticks every 20 ms, and
-  again at once after a tick that stored a batch, answering any request
-  that waits first. It stores every batch there of the operation in
+- The ingest worker reads `incoming/` at each of its ticks, which come
+  sooner than `ingest.worker.sync` while a restore or an unarchiving is
+  in progress, and at once after one that stored a batch, after any
+  request that waits. It stores every batch there of the operation in
   progress, each topic's in the order of their numbers, in the topic's
   log. It stores a batch where the log ends at the LSN and topic chain
   it continues, counts one stored
@@ -210,8 +210,9 @@ reads what the other writes
   batch itself.
 - For each operation and topic, the ingest worker records the outcome
   under `logs/.outcomes/`: the last batch stored, with the section's end
-  once that batch is its last, or the batch it refused and why. The backup server reads it, removes the batches stored or of
-  no operation in progress, and answers the request once the section is
+  once that batch is its last, or the batch it refused and why. The
+  backup server reads it, removes the batches stored or of no operation
+  in progress, and answers the request once the section is
   stored, or with the refusal.
 - Finishing a restore is a batch of a kind of its own, which names its
   operation and nothing else. The ingest worker takes it once no other
