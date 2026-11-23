@@ -28,6 +28,8 @@ use crate::handover::DirectoryHandover;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes read from a connection at once.
 const READ_CHUNK: usize = 64 << 10;
+/// Bytes of a read's records the server gathers before it writes them.
+const SEND_CHUNK: usize = 64 << 10;
 /// Bytes a record holds beside what an entry keeps: its path, harness,
 /// digest and the rest, each within its cap.
 const RECORD_OVERHEAD: u64 = 8 << 10;
@@ -199,23 +201,38 @@ impl Connection<'_, '_> {
         }
     }
 
-    /// Carries out `request`, sending the records a read yields.
+    /// Carries out `request`, sending the records a read yields as they come,
+    /// [`SEND_CHUNK`] bytes at a time, so that a read is held once.
     fn answer(
         &mut self,
         operation: OperationId,
         request: &BackupRequest,
     ) -> io::Result<Result<BackupAnswer, Failure>> {
         let mut unsent = None;
-        let server = &mut self.server;
+        let (server, stream, out) = (&mut self.server, &mut self.stream, &mut self.out);
+        out.clear();
         let answer = self.role.answer(operation, request, &mut |record| {
+            if unsent.is_some() {
+                return;
+            }
             if let Err(error) = server.send_record(&record) {
-                unsent.get_or_insert(error);
+                unsent = Some(io::Error::other(error));
+                return;
+            }
+            server.drain_output(out);
+            if out.len() >= SEND_CHUNK {
+                if let Err(error) = stream.write_all(out) {
+                    unsent = Some(error);
+                }
+                out.clear();
             }
         });
-        match unsent {
-            Some(error) => Err(io::Error::other(error)),
-            None => Ok(answer),
+        if let Some(error) = unsent {
+            return Err(error);
         }
+        self.stream.write_all(&self.out)?;
+        self.out.clear();
+        Ok(answer)
     }
 
     /// Stores `section` for `operation` from the records that follow,
