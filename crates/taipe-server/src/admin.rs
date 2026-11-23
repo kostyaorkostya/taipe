@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
 use taipe_core::index::Timestamp;
+use taipe_core::registry::RegistryWrite;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::admin::{AdminServer, Reason};
@@ -23,7 +24,9 @@ const READ_CHUNK: usize = 16 << 10;
 
 /// Serves `listener` with the control database under `data`, issuing
 /// credentials that pin `server_key`, until `stop` turns readable, as the
-/// starter's control channel does when it says to stop or goes away.
+/// starter's control channel does when it says to stop or goes away. The
+/// server runs in restore mode if `restore_mode`. An operation recorded when
+/// it starts is ended, since no connection holds it.
 ///
 /// # Errors
 ///
@@ -36,9 +39,11 @@ pub fn admin(
     listener: &UnixListener,
     server_key: [u8; 32],
     stop: impl AsFd,
+    restore_mode: bool,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
+    registry.end_operation().map_err(io::Error::other)?;
     listener.set_nonblocking(true)?;
     loop {
         let mut polled = [
@@ -67,68 +72,104 @@ pub fn admin(
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) = serve(stream, &mut registry, server_key, stop.as_fd(), TIMEOUT) {
+        let serving = Serving {
+            server_key,
+            restore_mode,
+            listener,
+            stop: stop.as_fd(),
+            timeout: TIMEOUT,
+        };
+        if let Err(error) = serving.serve(stream, &mut registry) {
             debug!(%error, "admin connection failed");
         }
     }
 }
 
-/// Answers the requests on `stream` until either side ends it, `stop`
-/// turns readable, or the peer takes longer than `timeout` to complete its
-/// next request, however it trickles the bytes in.
-fn serve(
-    stream: UnixStream,
-    registry: &mut SqliteRegistry,
+/// What serving one connection takes besides it and the control database.
+struct Serving<'a> {
     server_key: [u8; 32],
-    stop: BorrowedFd<'_>,
+    restore_mode: bool,
+    /// The admin socket, whose other connections are ended as busy.
+    listener: &'a UnixListener,
+    stop: BorrowedFd<'a>,
     timeout: Duration,
-) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(timeout))?;
-    let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-    let mut admin = Admin::new(registry, server_key, false);
-    let mut connection = Connection {
-        stream,
-        server: AdminServer::new(),
-        out: Vec::new(),
-    };
-    let mut chunk = vec![0; READ_CHUNK];
-    let mut deadline = Instant::now() + timeout;
-    loop {
-        match connection.server.next_request() {
-            Ok(Some((request, reply))) => {
-                let at = Timestamp(jiff::Timestamp::now().as_millisecond());
-                let answer = admin.answer(request, Stamp { uid, at });
-                connection.server.answer(reply, answer);
-                connection.send()?;
-                deadline = Instant::now() + timeout;
-                continue;
-            }
-            Ok(None) => connection.send()?,
-            Err(error) => {
-                connection.send()?;
-                return Err(io::Error::other(error));
-            }
-        }
-        if connection.server.is_finished() {
-            return Ok(());
-        }
-        match connection.wait(stop, deadline)? {
-            Wait::Readable => {}
-            Wait::Stop => return connection.end(Reason::Shutdown),
-            Wait::Late => return connection.end(Reason::Idle),
-        }
-        let read = match connection.stream.read(&mut chunk) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+}
+
+impl Serving<'_> {
+    /// Answers the requests on `stream` until either side ends it, `stop`
+    /// turns readable, or the peer takes longer than `timeout` to complete
+    /// its next request, however it trickles the bytes in, unless it holds
+    /// an operation. Every other connection that arrives meanwhile is ended
+    /// as busy. The operation the connection holds ends with it.
+    fn serve(&self, stream: UnixStream, registry: &mut SqliteRegistry) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
+        let mut admin = Admin::new(registry, self.server_key, self.restore_mode);
+        let mut connection = Connection {
+            stream,
+            server: AdminServer::new(),
+            out: Vec::new(),
         };
-        if read == 0 {
-            let cut = connection.server.eof();
-            connection.send()?;
-            return cut.map_err(io::Error::other);
+        let mut chunk = vec![0; READ_CHUNK];
+        let mut answered = Instant::now();
+        loop {
+            match connection.server.next_request() {
+                Ok(Some((request, reply))) => {
+                    let at = Timestamp(jiff::Timestamp::now().as_millisecond());
+                    let answer = admin.answer(request, Stamp { uid, at });
+                    connection.server.answer(reply, answer);
+                    connection.send()?;
+                    answered = Instant::now();
+                    continue;
+                }
+                Ok(None) => connection.send()?,
+                Err(error) => {
+                    connection.send()?;
+                    return Err(io::Error::other(error));
+                }
+            }
+            if connection.server.is_finished() {
+                return Ok(());
+            }
+            let deadline = (!admin.holds_operation()).then(|| answered + self.timeout);
+            match connection.wait(self.stop, self.listener, deadline)? {
+                Wait::Readable => {}
+                Wait::Arrived => {
+                    self.end_as_busy();
+                    continue;
+                }
+                Wait::Stop => return connection.end(Reason::Shutdown),
+                Wait::Late => return connection.end(Reason::Idle),
+            }
+            let read = match connection.stream.read(&mut chunk) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if read == 0 {
+                let cut = connection.server.eof();
+                connection.send()?;
+                return cut.map_err(io::Error::other);
+            }
+            connection.server.push(&chunk[..read]);
         }
-        connection.server.push(&chunk[..read]);
+    }
+
+    /// Accepts the connection waiting on the listener and ends it as busy,
+    /// without waiting for it to read the end.
+    fn end_as_busy(&self) {
+        let Ok((mut stream, _)) = self.listener.accept() else {
+            return;
+        };
+        let mut server = AdminServer::new();
+        server.close(Reason::Busy);
+        let mut out = Vec::new();
+        server.drain_output(&mut out);
+        if stream.set_nonblocking(true).is_ok() {
+            let _ = stream.write_all(&out);
+        }
+        debug!("ended an admin connection as busy");
     }
 }
 
@@ -139,9 +180,11 @@ struct Connection {
     out: Vec<u8>,
 }
 
-/// What a connection's peer did while the server waited on it.
+/// What happened while the server waited on a connection.
 enum Wait {
     Readable,
+    /// Another connection arrived on the listener.
+    Arrived,
     Stop,
     Late,
 }
@@ -160,19 +203,31 @@ impl Connection {
     }
 
     /// Waits until the stream has something to read, `stop` turns
-    /// readable, or `deadline` passes.
-    fn wait(&self, stop: BorrowedFd<'_>, deadline: Instant) -> io::Result<Wait> {
+    /// readable, another connection arrives on `listener`, or `deadline`
+    /// passes, if there is one.
+    fn wait(
+        &self,
+        stop: BorrowedFd<'_>,
+        listener: &UnixListener,
+        deadline: Option<Instant>,
+    ) -> io::Result<Wait> {
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(Wait::Late);
-            }
+            let left = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(Wait::Late);
+                    }
+                    Some(Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?)
+                }
+                None => None,
+            };
             let mut polled = [
                 PollFd::new(&self.stream, PollFlags::IN),
                 PollFd::new(&stop, PollFlags::IN),
+                PollFd::new(listener, PollFlags::IN),
             ];
-            let left = Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?;
-            match poll(&mut polled, Some(&left)) {
+            match poll(&mut polled, left.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
@@ -182,6 +237,9 @@ impl Connection {
             }
             if !polled[0].revents().is_empty() {
                 return Ok(Wait::Readable);
+            }
+            if !polled[2].revents().is_empty() {
+                return Ok(Wait::Arrived);
             }
         }
     }
@@ -202,22 +260,88 @@ mod tests {
     /// How long a test waits for what it expects; reaching it fails.
     const WITHIN: Duration = Duration::from_secs(5);
 
+    /// A connection served on a thread, with what the test drives it by.
+    struct Served {
+        client: UnixStream,
+        stopper: UnixStream,
+        ended: mpsc::Receiver<io::Result<()>>,
+        /// The admin socket's path, where other connections arrive.
+        socket: std::path::PathBuf,
+        data: tempfile::TempDir,
+    }
+
     /// Serves one end of a fresh pair on a thread, with `timeout` for a
-    /// request, and returns, once serving begins, the other end, the stop
-    /// channel's writing end, and how serving ended once it does.
-    fn served(timeout: Duration) -> (UnixStream, UnixStream, mpsc::Receiver<io::Result<()>>) {
+    /// request, and returns it once serving begins.
+    fn served(timeout: Duration) -> Served {
+        let data = tempfile::TempDir::new().unwrap();
+        let socket = data.path().join("admin.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let (client, server) = UnixStream::pair().unwrap();
         let (stopper, stop) = UnixStream::pair().unwrap();
         let (began, beginning) = mpsc::channel();
         let (done, ended) = mpsc::channel();
+        let path = data.path().to_owned();
         thread::spawn(move || {
-            let data = tempfile::TempDir::new().unwrap();
-            let mut registry = SqliteRegistry::open(data.path()).unwrap();
+            let mut registry = SqliteRegistry::open(&path).unwrap();
             began.send(()).unwrap();
-            let _ = done.send(serve(server, &mut registry, [9; 32], stop.as_fd(), timeout));
+            let serving = Serving {
+                server_key: [9; 32],
+                restore_mode: false,
+                listener: &listener,
+                stop: stop.as_fd(),
+                timeout,
+            };
+            let _ = done.send(serving.serve(server, &mut registry));
         });
         beginning.recv().unwrap();
-        (client, stopper, ended)
+        Served {
+            client,
+            stopper,
+            ended,
+            socket,
+            data,
+        }
+    }
+
+    /// Returns the bytes of `requests`, as a client sends them.
+    fn requests_of(requests: &[AdminRequest]) -> Vec<u8> {
+        let mut client = AdminClient::new();
+        for request in requests {
+            client.send(request.clone()).unwrap();
+        }
+        let mut out = Vec::new();
+        client.drain_output(&mut out);
+        out
+    }
+
+    /// Reads what the server sent on `client` until it answered `answers`
+    /// requests.
+    fn answers(client: &mut UnixStream, answers: usize) -> Vec<Event> {
+        let mut admin = AdminClient::new();
+        for _ in 0..answers {
+            admin.send(AdminRequest::BeginBackup).unwrap();
+        }
+        let mut events = Vec::new();
+        let mut chunk = [0; 4096];
+        while events.len() < answers {
+            if let Some(event) = admin.next_event().unwrap() {
+                events.push(event);
+                continue;
+            }
+            let read = client.read(&mut chunk).unwrap();
+            assert_ne!(read, 0, "the server hung up");
+            admin.push(&chunk[..read]);
+        }
+        events
+    }
+
+    fn operation(data: &Path) -> Option<taipe_core::registry::Operation> {
+        SqliteRegistry::open(data)
+            .unwrap()
+            .registry()
+            .unwrap()
+            .operation()
     }
 
     /// Returns the bytes of a request, as a client sends them.
@@ -250,7 +374,12 @@ mod tests {
 
     #[test]
     fn a_request_trickled_in_is_cut_off_when_its_time_is_up() {
-        let (client, _stopper, ended) = served(SHORT);
+        let Served {
+            client,
+            stopper: _stopper,
+            ended,
+            ..
+        } = served(SHORT);
         let began = Instant::now();
         let request = request();
         assert!(request.len() > 8, "trickled for longer than `SHORT` thrice");
@@ -277,16 +406,103 @@ mod tests {
         let (_stopper, stop) = UnixStream::pair().unwrap();
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop));
+            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop, false));
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
     }
 
     #[test]
-    fn a_stop_ends_a_connection_in_progress() {
-        let (client, mut stopper, ended) = served(LONG);
+    fn a_stop_ends_a_connection_in_progress_and_its_operation() {
+        let mut served = served(LONG);
+        served
+            .client
+            .write_all(&requests_of(&[AdminRequest::BeginBackup]))
+            .unwrap();
+        answers(&mut served.client, 1);
+        assert!(operation(served.data.path()).is_some());
+        served.stopper.write_all(&[0]).unwrap();
+        assert!(served.ended.recv_timeout(WITHIN).unwrap().is_ok());
+        assert_eq!(end_of(served.client), Reason::Shutdown);
+        assert_eq!(operation(served.data.path()), None);
+    }
+
+    #[test]
+    fn an_operation_ends_with_its_connection_however_it_ends() {
+        for cut in [false, true] {
+            let mut served = served(LONG);
+            served
+                .client
+                .write_all(&requests_of(&[AdminRequest::BeginBackup]))
+                .unwrap();
+            answers(&mut served.client, 1);
+            assert!(operation(served.data.path()).is_some());
+            if cut {
+                drop(served.client);
+                assert!(served.ended.recv_timeout(WITHIN).unwrap().is_err());
+            } else {
+                let mut admin = AdminClient::new();
+                admin.finish();
+                let mut out = Vec::new();
+                admin.drain_output(&mut out);
+                served.client.write_all(&out).unwrap();
+                assert!(served.ended.recv_timeout(WITHIN).unwrap().is_ok());
+            }
+            assert_eq!(operation(served.data.path()), None, "cut: {cut}");
+        }
+    }
+
+    #[test]
+    fn an_operation_outlives_the_idle_timeout() {
+        let mut served = served(SHORT);
+        let mut admin = AdminClient::new();
+        let mut converse = |admin: &mut AdminClient| {
+            admin.send(AdminRequest::BeginBackup).unwrap();
+            let mut out = Vec::new();
+            admin.drain_output(&mut out);
+            served.client.write_all(&out).unwrap();
+            let mut chunk = [0; 4096];
+            loop {
+                if let Some(event) = admin.next_event().unwrap() {
+                    return event;
+                }
+                let read = served.client.read(&mut chunk).unwrap();
+                assert_ne!(read, 0, "the server hung up");
+                admin.push(&chunk[..read]);
+            }
+        };
+        assert!(matches!(
+            converse(&mut admin),
+            Event::Answer { answer: Ok(_), .. }
+        ));
+        thread::sleep(SHORT * 3);
+        assert!(matches!(
+            converse(&mut admin),
+            Event::Answer { answer: Err(_), .. }
+        ));
+        assert!(served.ended.try_recv().is_err());
+    }
+
+    #[test]
+    fn another_connection_is_ended_as_busy_while_one_is_served() {
+        let served = served(LONG);
+        let other = UnixStream::connect(&served.socket).unwrap();
+        assert_eq!(end_of(other), Reason::Busy);
+        assert!(served.ended.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_operation_recorded_when_the_server_starts_is_ended() {
+        let data = tempfile::TempDir::new().unwrap();
+        SqliteRegistry::open(data.path())
+            .unwrap()
+            .begin(taipe_core::registry::Operation::Backup {
+                id: taipe_core::registry::OperationId([1; 16]),
+            })
+            .unwrap();
+        let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
         stopper.write_all(&[0]).unwrap();
-        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
-        assert_eq!(end_of(client), Reason::Shutdown);
+        admin(data.path(), &listener, [9; 32], &stop, false).unwrap();
+        assert_eq!(operation(data.path()), None);
     }
 }

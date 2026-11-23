@@ -215,7 +215,13 @@ impl Child {
                     .ok()
                     .and_then(|hex| <[u8; 32]>::from_hex(hex).ok())
                     .ok_or(ChildError::Environment(SERVER_KEY_VAR))?;
-                crate::admin(&self.config.data, &listener, server_key, &self.control)?;
+                crate::admin(
+                    &self.config.data,
+                    &listener,
+                    server_key,
+                    &self.control,
+                    false,
+                )?;
                 Ok(())
             }
         }
