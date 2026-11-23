@@ -59,7 +59,7 @@ pub fn backup(
     }
     listener.set_nonblocking(true)?;
     let serving = Serving {
-        max_record: line_ceiling.saturating_add(RECORD_OVERHEAD),
+        max_record: Serving::max_record(line_ceiling),
         stop: stop.as_fd(),
         timeout: TIMEOUT,
         batching,
@@ -137,6 +137,14 @@ struct Connection<'s, 'r> {
 }
 
 impl Serving<'_> {
+    /// Returns the bytes a record may take encoded: an entry keeps at most
+    /// `line_ceiling` bytes, and a dictionary at most
+    /// [`Dictionary::LARGEST`](taipe_core::log::Dictionary::LARGEST).
+    fn max_record(line_ceiling: u64) -> u64 {
+        let largest = taipe_core::log::Dictionary::LARGEST as u64;
+        line_ceiling.max(largest).saturating_add(RECORD_OVERHEAD)
+    }
+
     /// Answers the requests on `stream` until either side ends it, `stop`
     /// turns readable, or the peer takes longer than `timeout` to complete
     /// its next request or to send the next record of a store.
@@ -901,5 +909,21 @@ mod tests {
         );
         stopper.write_all(&[0]).unwrap();
         assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_record_of_the_largest_dictionary_fits_under_any_line_ceiling() {
+        let dictionary = Record {
+            body: Some(record::Body::Dictionary(
+                taipe_core::log::section::Dictionary {
+                    trained: u64::MAX,
+                    bytes: vec![0xff; taipe_core::log::Dictionary::LARGEST].into(),
+                }
+                .into_record(),
+            )),
+        };
+        let encoded = prost::Message::encoded_len(&dictionary) as u64;
+        assert!(Serving::max_record(1) >= encoded);
+        assert!(Serving::max_record(1 << 30) > 1 << 30);
     }
 }

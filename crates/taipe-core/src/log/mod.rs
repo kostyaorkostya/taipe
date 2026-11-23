@@ -278,6 +278,11 @@ pub struct Dictionary {
     pub bytes: Bytes,
 }
 
+impl Dictionary {
+    /// Bytes of the largest dictionary a log trains.
+    pub const LARGEST: usize = 112 << 10;
+}
+
 /// Where a log's writer stopped, and the operation it stopped for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

@@ -12,7 +12,7 @@ impl Sample {
     /// topic does not store more dictionary than it saves.
     const DICTIONARY_SHARE: u64 = 32;
     const SMALLEST_DICTIONARY: usize = 16 << 10;
-    const LARGEST_DICTIONARY: usize = 112 << 10;
+    const LARGEST_DICTIONARY: usize = taipe_core::log::Dictionary::LARGEST;
 
     pub fn new(budget: u64, trainable: Trainable) -> Self {
         let capacity = usize::try_from(budget.min(trainable.bytes)).unwrap_or(0);
