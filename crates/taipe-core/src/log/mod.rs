@@ -83,8 +83,9 @@ pub trait LogWrite {
     /// starting from `append.before` is not `append.after`,
     /// [`AppendError::InvalidStub`] if a stub keeps no fewer bytes than its
     /// line, [`AppendError::Stopped`] if the log is stopped, and
-    /// [`AppendError::Storage`] if the store fails. In every case nothing is
-    /// stored.
+    /// [`AppendError::Storage`] if the store fails or the log moved between
+    /// the reads the append is decided on and its store, which another
+    /// writer alone could do. In every case nothing is stored.
     fn append(
         &mut self,
         stream: &StreamId,
@@ -92,24 +93,26 @@ pub trait LogWrite {
         redact: &dyn Redact,
     ) -> Result<Appended, AppendError> {
         let verified = append.verify(redact)?;
-        loop {
-            if let Some(stopped) = self.stopped()? {
-                return Err(AppendError::Stopped(stopped));
-            }
-            let end = self.end()?;
-            let head = self.head(stream)?;
-            let verdict = verified.decide(head, |offset, count| {
-                self.digests(stream, verified.generation(), offset, count)
-            })?;
-            let base = match verdict {
-                backend::Verdict::Commit { base } => base,
-                backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
-                backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
-            };
-            match self.store(&verified.commit(stream, head, end))? {
-                Stored::Committed(_) => return Ok(Appended::Committed(verified.end(base))),
-                Stored::Moved(_) | Stored::Stopped(_) => {}
-            }
+        if let Some(stopped) = self.stopped()? {
+            return Err(AppendError::Stopped(stopped));
+        }
+        let end = self.end()?;
+        let head = self.head(stream)?;
+        let verdict = verified.decide(head, |offset, count| {
+            self.digests(stream, verified.generation(), offset, count)
+        })?;
+        let base = match verdict {
+            backend::Verdict::Commit { base } => base,
+            backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
+            backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
+        };
+        match self.store(&verified.commit(stream, head, end))? {
+            Stored::Committed(_) => Ok(Appended::Committed(verified.end(base))),
+            Stored::Moved(moved) => Err(AppendError::Storage(StorageError::new(format!(
+                "the log moved under its only writer: read at LSN {}, it ends at LSN {}",
+                end.lsn.0, moved.lsn.0
+            )))),
+            Stored::Stopped(stopped) => Err(AppendError::Stopped(stopped)),
         }
     }
 

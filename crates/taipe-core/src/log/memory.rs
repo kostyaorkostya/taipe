@@ -394,7 +394,7 @@ mod tests {
     use crate::log::conformance::{section_of, source, stream};
     use crate::log::section::RestoreError;
     use crate::log::{
-        Append, Appended, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
+        Append, AppendError, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
         Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
         Unredacted,
     };
@@ -485,38 +485,28 @@ mod tests {
     }
 
     #[test]
-    fn an_append_is_decided_again_when_the_log_moved_before_its_store() {
+    fn an_append_fails_and_stores_nothing_when_another_writer_moved_the_log() {
         let (mine, theirs) = (stream(1, "a"), stream(2, "a"));
-        let mut log = Raced {
-            log: memory_log(),
-            first: Some(appending(theirs.clone(), one("first\n"))),
-        };
-        let appended = log.append(&mine, one("second\n"), &Unredacted).unwrap();
-
-        let head = Head::empty(0).extended(&[Line::Whole(Bytes::from_static(b"second\n"))]);
-        assert_eq!(appended, Appended::Committed(head));
-        let streams: Vec<(Lsn, StreamId)> = log
-            .log
-            .read(Lsn(0), ReadLimit::UNLIMITED)
-            .unwrap()
-            .into_iter()
-            .map(|entry| (entry.lsn, entry.stream))
-            .collect();
-        assert_eq!(streams, [(Lsn(1), theirs), (Lsn(2), mine)]);
-    }
-
-    #[test]
-    fn an_append_stored_by_another_before_its_store_is_a_duplicate() {
-        let s = stream(1, "a");
-        let mut log = Raced {
-            log: memory_log(),
-            first: Some(appending(s.clone(), one("line\n"))),
-        };
-        let appended = log.append(&s, one("line\n"), &Unredacted).unwrap();
-
-        let head = log.log.head(&s).unwrap().unwrap();
-        assert_eq!(appended, Appended::Duplicate(head));
-        assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
+        for (other, theirs) in [(theirs.clone(), theirs), (mine.clone(), mine.clone())] {
+            let mut log = Raced {
+                log: memory_log(),
+                first: Some(appending(other, one("first\n"))),
+            };
+            let failed = log.append(&mine, one("first\n"), &Unredacted);
+            assert!(
+                matches!(&failed, Err(AppendError::Storage(error))
+                    if error.to_string().contains("only writer")),
+                "{failed:?}"
+            );
+            let streams: Vec<(Lsn, StreamId)> = log
+                .log
+                .read(Lsn(0), ReadLimit::UNLIMITED)
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.lsn, entry.stream))
+                .collect();
+            assert_eq!(streams, [(Lsn(1), theirs)]);
+        }
     }
 
     /// A log that fails every call to `failing` and answers the others.
