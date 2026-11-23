@@ -1189,6 +1189,7 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
     backup.abandon();
     fails.set("");
     assert_eq!(backup.store(records[0].clone()), Err(Failure::Unavailable));
+    assert_eq!(backup.poll(), Err(Failure::Unavailable));
 
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in records.iter().take(4) {
