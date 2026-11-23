@@ -73,3 +73,10 @@ path = "fuzz_targets/backup_reader.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wire_backup_server"
+path = "fuzz_targets/wire_backup_server.rs"
+test = false
+doc = false
+bench = false
