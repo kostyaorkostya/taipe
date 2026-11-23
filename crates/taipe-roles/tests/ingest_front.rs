@@ -468,10 +468,6 @@ impl LogWrite for ReportingLog {
         self.log.store(commit)
     }
 
-    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
-        self.log.store_dictionary(trained, bytes)
-    }
-
     fn stop(
         &mut self,
         operation: taipe_core::registry::OperationId,

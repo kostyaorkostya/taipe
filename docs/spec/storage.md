@@ -138,8 +138,7 @@ each has exactly one writing process
   also holds dictionaries trained on its own entries
   ([log.md](log.md)). An entry records the dictionary it was compressed
   with, and its frame carries neither the dictionary's id nor the content
-  size, which the row holds. A dictionary records the LSN of the last
-  entry before it, so that a backup places it among the entries.
+  size, which the row holds.
 - The log of a topic being archived records the LSN and topic chain at
   which its writer stopped, and the id of the operation it stopped for.
   While the log holds that record the writer stores nothing and trains no

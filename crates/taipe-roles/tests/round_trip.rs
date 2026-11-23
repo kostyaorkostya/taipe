@@ -4,7 +4,6 @@
 use std::time::Duration;
 use taipe_roles::Mode;
 
-use bytes::Bytes;
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{push, stream};
@@ -286,10 +285,7 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     drop(admin);
     let log = Logs::create(&mut logs, ids[0]).unwrap();
     let s = stream(1, "a");
-    push(log, &s, "h", &["one\n", "two\n"]);
-    log.store_dictionary(10, Bytes::from_static(b"dictionary"))
-        .unwrap();
-    push(log, &s, "h", &["three\n", "four\n", "five\n"]);
+    push(log, &s, "h", &["one\n", "two\n", "three\n", "four\n", "five\n"]);
     Logs::create(&mut logs, ids[1]).unwrap();
 
     let first = backup(&mut registry, &logs);

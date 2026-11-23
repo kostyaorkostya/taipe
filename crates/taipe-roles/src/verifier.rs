@@ -323,13 +323,6 @@ mod tests {
             LogRead::end(self.log)
         }
 
-        fn dictionaries(
-            &self,
-            after: Range<Lsn>,
-        ) -> Result<Vec<taipe_core::log::Dictionary>, StorageError> {
-            self.log.dictionaries(after)
-        }
-
         fn stopped(&self) -> Result<Option<taipe_core::log::Stopped>, StorageError> {
             LogRead::stopped(self.log)
         }

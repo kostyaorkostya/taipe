@@ -4,11 +4,10 @@ use std::path::Path;
 
 use std::collections::HashMap;
 
-use bytes::Bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::Commit;
 use taipe_core::log::{
-    Dictionary, Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn,
+    Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn,
     ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
     Trainable, Trained,
 };
@@ -191,22 +190,22 @@ impl SqliteLog {
             })?)
     }
 
-    /// Places `dictionary` at the log's end and compresses the lines stored
-    /// from now on with it, or with none if it cannot be loaded.
-    fn insert_dictionary(&mut self, trained: u64, dictionary: &[u8], digest: Digest) -> Result<()> {
+    /// Keeps `dictionary` and compresses the lines stored from now on with
+    /// it, or with none if it cannot be loaded.
+    fn insert_dictionary(&mut self, trained: u64, dictionary: &[u8]) -> Result<()> {
         let id: DictionaryId = self
             .db
             .conn()
             .prepare_cached(
-                "INSERT INTO dictionaries (trained, after_lsn, bytes, digest)
-                 VALUES (:trained, (SELECT coalesce(max(lsn), 0) FROM entries), :bytes, :digest)
+                "INSERT INTO dictionaries (trained, bytes, digest)
+                 VALUES (:trained, :bytes, :digest)
                  RETURNING id",
             )?
             .query_row(
                 named_params! {
                     ":trained": trained,
                     ":bytes": dictionary,
-                    ":digest": digest.as_bytes(),
+                    ":digest": Digest::of(dictionary).as_bytes(),
                 },
                 |row| row.get("id"),
             )?;
@@ -216,22 +215,6 @@ impl SqliteLog {
         Ok(())
     }
 
-    /// Returns whether the log's end holds a dictionary trained at `trained`
-    /// with the digest `digest`.
-    fn ends_with_dictionary(&self, trained: u64, digest: Digest) -> Result<bool> {
-        Ok(self
-            .db
-            .conn()
-            .prepare_cached(
-                "SELECT 1 FROM dictionaries
-                 WHERE trained = :trained AND digest = :digest
-                   AND after_lsn = (SELECT coalesce(max(lsn), 0) FROM entries)",
-            )?
-            .exists(named_params! {
-                ":trained": trained,
-                ":digest": digest.as_bytes(),
-            })?)
-    }
 }
 
 impl LogWrite for SqliteLog {
@@ -262,17 +245,6 @@ impl LogWrite for SqliteLog {
 
     fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
         Ok(self.store_commit(commit)?)
-    }
-
-    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
-        if LogRead::stopped(&self.db)?.is_some() {
-            return Err(StorageError::new("the log is stopped"));
-        }
-        let digest = Digest::of(&bytes);
-        if !self.ends_with_dictionary(trained, digest)? {
-            self.insert_dictionary(trained, &bytes, digest)?;
-        }
-        Ok(())
     }
 
     fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError> {
@@ -309,7 +281,7 @@ impl LogWrite for SqliteLog {
         let mut taken = Sample::new(sample, trainable);
         self.db.fill(&mut taken)?;
         let (dictionary, trained) = taken.train()?;
-        self.insert_dictionary(trainable.bytes, &dictionary, Digest::of(&dictionary))?;
+        self.insert_dictionary(trainable.bytes, &dictionary)?;
         Ok(Some(trained))
     }
 }
@@ -330,10 +302,6 @@ impl LogRead for SqliteLog {
 
     fn end(&self) -> Result<End, StorageError> {
         LogRead::end(&self.db)
-    }
-
-    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
-        self.db.dictionaries(after)
     }
 
     fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
@@ -693,46 +661,6 @@ mod tests {
             .map(|record| Kept::Whole(Bytes::from(record)))
             .collect();
         assert_eq!(kept(&trained), written);
-    }
-
-    #[test]
-    fn a_training_places_its_dictionary_at_the_end() {
-        let mut log = in_memory();
-        push(&mut log, &stream(1, "a"), "claude-code", &records(0, 400));
-        let end = LogWrite::end(&log).unwrap();
-        let trainable = log.trainable().unwrap();
-        log.train(0, MIB).unwrap().expect("trained");
-
-        let placed = log.dictionaries(Lsn(0)..Lsn::MAX).unwrap();
-        let place: Vec<(Lsn, u64)> = placed.iter().map(|d| (d.after, d.trained)).collect();
-        assert_eq!(place, [(end.lsn, trainable.bytes)]);
-    }
-
-    #[test]
-    fn a_stored_dictionary_compresses_the_entries_after_it() {
-        let stream = stream(1, "a");
-        let mut trained = in_memory();
-        push(&mut trained, &stream, "claude-code", &records(0, 400));
-        trained.train(0, MIB).unwrap().expect("trained");
-        let [dictionary] =
-            <[_; 1]>::try_from(trained.dictionaries(Lsn(0)..Lsn::MAX).unwrap()).unwrap();
-
-        let mut log = in_memory();
-        push(&mut log, &stream, "claude-code", &records(0, 400));
-        log.store_dictionary(dictionary.trained, dictionary.bytes.clone())
-            .unwrap();
-        push(&mut log, &stream, "claude-code", &records(400, 100));
-
-        assert_eq!(
-            dictionaries_used(log.db.conn())[399..],
-            [[None].as_slice(), &[Some(1); 100]].concat()
-        );
-        assert_eq!(log.dictionaries(Lsn(0)..Lsn::MAX).unwrap(), [dictionary]);
-        let written: Vec<Kept> = records(0, 500)
-            .into_iter()
-            .map(|record| Kept::Whole(Bytes::from(record)))
-            .collect();
-        assert_eq!(kept(&log), written);
     }
 
     #[test]

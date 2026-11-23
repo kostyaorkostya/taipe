@@ -277,7 +277,7 @@ this contract, except for training:
   never re-encoded.
 - The log keeps a running total of trainable bytes, updated in each
   store's transaction, and each dictionary records the total it was
-  trained at and the LSN of the last entry before it. `trainable` returns both. What an entry adds is
+  trained at. `trainable` returns both. What an entry adds is
   `Kept::trainable` in `crates/taipe-core/src/log/mod.rs`: the bytes a
   whole entry keeps, up to a cap, and nothing for a stub. A training
   samples the start of each of the newest whole entries, up to the same

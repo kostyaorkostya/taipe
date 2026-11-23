@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Dictionary, Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped,
+    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped,
     StorageError, StreamId, TopicId,
 };
 
@@ -89,10 +89,6 @@ impl LogRead for SqliteReader {
         retry_recovery(|| self.db.end())
     }
 
-    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
-        retry_recovery(|| self.db.dictionaries(after.clone()))
-    }
-
     fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
         retry_recovery(|| self.db.stopped())
     }
@@ -112,12 +108,11 @@ impl Scrub for SqliteReader {
 mod tests {
     use std::ops::Range;
 
-    use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Dictionary, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind,
+        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind,
         ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem,
         TrainError, Trainable, Trained,
     };
@@ -156,10 +151,6 @@ mod tests {
 
         fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
             self.writer.store(commit)
-        }
-
-        fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
-            self.writer.store_dictionary(trained, bytes)
         }
 
         fn stop(
@@ -202,10 +193,6 @@ mod tests {
 
         fn end(&self) -> Result<End, StorageError> {
             LogRead::end(&self.reader)
-        }
-
-        fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
-            self.reader.dictionaries(after)
         }
 
         fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
@@ -502,26 +489,6 @@ mod tests {
         assert_eq!(report.entries, 5);
         assert!(reader.read(Lsn(2), ReadLimit::entries(1)).is_err());
         assert_eq!(reader.read(Lsn(4), ReadLimit::entries(2)).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn reading_a_damaged_dictionary_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("topic.sqlite");
-        log_with_dictionaries(&path);
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "UPDATE dictionaries SET bytes = zeroblob(length(bytes)) WHERE id = 1",
-                [],
-            )
-            .unwrap();
-
-        drop(SqliteLog::open(&path).unwrap());
-        let reader = SqliteReader::open(&path).unwrap();
-        assert_eq!(reader.dictionaries(Lsn(2)..Lsn::MAX).unwrap().len(), 1);
-        let damaged = reader.dictionaries(Lsn(0)..Lsn::MAX).unwrap_err();
-        assert!(damaged.to_string().contains("digest"), "{damaged}");
     }
 
     #[test]

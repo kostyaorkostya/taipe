@@ -53,16 +53,6 @@ pub trait LogWrite {
     /// stores nothing and returns where the log ends.
     fn store(&mut self, commit: &backend::Commit) -> Result<Stored, StorageError>;
 
-    /// Places a dictionary trained at `trained` trainable bytes at the log's
-    /// end, for the entries stored after it. Storing the dictionary the log's
-    /// end already holds does nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if another dictionary was trained at
-    /// `trained`, or the store fails.
-    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError>;
-
     /// Records that the log's writer stopped at the log's end for
     /// `operation`, in place of any such record. Until [`resume`](Self::resume)
     /// the log stores nothing and trains nothing.
@@ -240,15 +230,6 @@ pub trait LogRead {
 
     fn end(&self) -> Result<End, StorageError>;
 
-    /// Returns the dictionaries whose [`Dictionary::after`] is in `after`, in
-    /// that order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if a dictionary does not match its digest, or
-    /// the store fails.
-    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError>;
-
     fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
 
     /// Returns the topic chain up to and including `lsn`: the empty chain for
@@ -290,22 +271,6 @@ impl End {
             topic_chain: topic.seed(),
         }
     }
-}
-
-/// A dictionary as its log holds it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Dictionary {
-    /// The LSN of the last entry before the dictionary: it applies to the
-    /// entries after.
-    pub after: Lsn,
-    /// The log's trainable bytes when it was trained.
-    pub trained: u64,
-    pub bytes: Bytes,
-}
-
-impl Dictionary {
-    /// Bytes of the largest dictionary a log trains.
-    pub const LARGEST: usize = 112 << 10;
 }
 
 /// Where a log's writer stopped, and the operation it stopped for.

@@ -3,7 +3,6 @@ use std::rc::Rc;
 use std::time::Duration;
 use taipe_core::registry::conformance::Unreadable;
 
-use bytes::Bytes;
 use taipe_backup::Convert;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{push, stream};
@@ -1215,11 +1214,6 @@ impl LogWrite for FaultyLog {
     ) -> Result<taipe_core::log::Stored, StorageError> {
         fail(&self.fails, "store")?;
         self.log.store(commit)
-    }
-
-    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
-        fail(&self.fails, "store_dictionary")?;
-        self.log.store_dictionary(trained, bytes)
     }
 
     fn stop(&mut self, operation: OperationId) -> Result<taipe_core::log::Stopped, StorageError> {
