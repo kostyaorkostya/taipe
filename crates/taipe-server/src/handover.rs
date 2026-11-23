@@ -331,31 +331,8 @@ mod tests {
         assert_eq!(fs::read_dir(&incoming).unwrap().count(), 0);
     }
 
-    #[test]
-    fn removing_takes_the_batches_stored_and_those_of_other_operations() {
-        let (_data, mut handover) = handover();
-        for (operation, topic, number) in [
-            (OPERATION, TOPIC, 0),
-            (OPERATION, TOPIC, 1),
-            (OPERATION, TOPIC, 2),
-            (OPERATION, OTHER, 0),
-            (OTHER_OPERATION, TOPIC, 0),
-        ] {
-            handover.put(&batch(operation, topic, number)).unwrap();
-        }
-        handover.put_finish(OPERATION).unwrap();
-        handover.put_finish(OTHER_OPERATION).unwrap();
-        Handover::remove(&mut handover, OPERATION, TOPIC, 1).unwrap();
-        assert_eq!(
-            handover.list().unwrap(),
-            [
-                numbered(OPERATION, TOPIC, 2),
-                numbered(OPERATION, OTHER, 0),
-                Handed::Finish {
-                    operation: OPERATION
-                },
-            ]
-        );
+    mod conformance {
+        taipe_roles::handover_conformance!(super::handover);
     }
 
     #[test]
