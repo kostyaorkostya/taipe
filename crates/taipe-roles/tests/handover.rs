@@ -702,6 +702,14 @@ fn records_no_log_would_store_are_refused() {
             Err(Failure::Invalid(_))
         ));
     }
+
+    backup.begin_store(UNARCHIVING, section).unwrap();
+    backup.store(records[0].clone()).unwrap();
+    assert!(backup.flush().unwrap());
+    assert!(matches!(
+        backup.store(records[0].clone()),
+        Err(Failure::Invalid(_))
+    ));
 }
 
 const RESTORE: OperationId = OperationId([9; 16]);

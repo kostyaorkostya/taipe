@@ -69,6 +69,9 @@ struct Storing {
     last: Option<u64>,
     /// The number of the last batch the ingest worker stored, as last read.
     stored: Option<u64>,
+    /// The trainable total of the section's last dictionary, which each
+    /// next one must pass.
+    trained: Option<u64>,
 }
 
 impl<'a> Backup<'a> {
@@ -187,6 +190,7 @@ impl<'a> Backup<'a> {
             pending: None,
             last: None,
             stored: None,
+            trained: None,
         });
         Ok(())
     }
@@ -224,6 +228,13 @@ impl<'a> Backup<'a> {
             Some(record::Body::Dictionary(dictionary)) => {
                 let dictionary = section::Dictionary::from_record(dictionary)
                     .map_err(|error| invalid(&error))?;
+                if storing.trained >= Some(dictionary.trained) {
+                    return Err(Failure::Invalid(format!(
+                        "a dictionary trained at {} follows one trained no earlier",
+                        dictionary.trained
+                    )));
+                }
+                storing.trained = Some(dictionary.trained);
                 if storing.batch.dictionary.is_some() || !storing.batch.entries.is_empty() {
                     storing.end_batch(None);
                 }
