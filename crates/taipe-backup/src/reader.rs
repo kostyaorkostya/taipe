@@ -112,8 +112,7 @@ impl Reader {
     /// Returns [`ReadError::Truncated`] if bytes of a chunk are left, and
     /// [`ReadError::Order`] if strict and the file has no trailer.
     pub fn finish(&self) -> Result<(), ReadError> {
-        let left = !self.buf.is_empty() && !self.searching;
-        if left || self.header.is_some() || !self.records.is_empty() {
+        if !self.buf.is_empty() && !self.searching {
             return Err(ReadError::Truncated);
         }
         if let Some(order) = &self.order {

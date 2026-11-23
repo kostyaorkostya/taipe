@@ -158,4 +158,24 @@ mod tests {
         header[8..40].copy_from_slice(digest.as_bytes());
         assert_eq!(Header::decode(&header), Err(ChunkError::Codec(7)));
     }
+
+    #[test]
+    fn a_chunk_of_two_gibibytes_is_the_largest_admitted() {
+        let largest = Header {
+            codec: Codec::None,
+            records: 1,
+            data_len: Header::MAX_LEN,
+            decoded_len: Header::MAX_LEN,
+            data_digest: [0; 32],
+        };
+        assert_eq!(Header::decode(&largest.encode()), Ok(largest));
+        let larger = Header {
+            decoded_len: Header::MAX_LEN + 1,
+            ..largest
+        };
+        assert_eq!(
+            Header::decode(&larger.encode()),
+            Err(ChunkError::TooLarge(Header::MAX_LEN + 1))
+        );
+    }
 }
