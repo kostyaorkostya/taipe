@@ -1,10 +1,14 @@
 use taipe_core::index::Timestamp;
+use taipe_core::log::{Digest, End, Lsn};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, PublicKey, Refusal, RegistryWrite,
+    Access, Audited, Capabilities, Change, MemoryRegistry, Operation, PublicKey, Refusal,
+    RegistryRead, RegistryWrite, TopicState,
 };
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_wire::admin::{AdminAnswer, AdminRequest, Failure, Listed, PAGE};
+use taipe_wire::admin::{
+    AdminAnswer, AdminRequest, Begun, Failure, Listed, OperationRefusal, PAGE,
+};
 
 const SERVER_KEY: [u8; 32] = [42; 32];
 const STAMP: Stamp = Stamp {
@@ -13,7 +17,7 @@ const STAMP: Stamp = Stamp {
 };
 
 fn answer(registry: &mut MemoryRegistry, request: AdminRequest) -> Result<AdminAnswer, Failure> {
-    Admin::new(registry, SERVER_KEY).answer(request, STAMP)
+    Admin::new(registry, SERVER_KEY, false).answer(request, STAMP)
 }
 
 fn create(registry: &mut MemoryRegistry, name: &str) -> TopicId {
@@ -263,7 +267,7 @@ fn lists_come_a_page_at_a_time_in_id_order() {
 fn the_audit_log_records_who_made_each_change_and_when() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    Admin::new(&mut registry, SERVER_KEY)
+    Admin::new(&mut registry, SERVER_KEY, false)
         .answer(
             AdminRequest::RenameTopic {
                 name: "work".into(),
@@ -310,4 +314,235 @@ fn the_audit_log_records_who_made_each_change_and_when() {
     );
     let after = answer(&mut registry, AdminRequest::ReadAudit { after: 1 });
     assert!(matches!(after, Ok(AdminAnswer::Audit(listed)) if listed.items.len() == 1));
+}
+
+fn refused_as(refusal: OperationRefusal) -> Result<AdminAnswer, Failure> {
+    Err(Failure::Operation(Some(refusal)))
+}
+
+fn begun(answer: Result<AdminAnswer, Failure>) -> Begun {
+    match answer {
+        Ok(AdminAnswer::Begun(begun)) => begun,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn recorded(registry: &MemoryRegistry) -> Option<Operation> {
+    registry.reader().refresh().unwrap().unwrap().operation()
+}
+
+const END: End = End {
+    lsn: Lsn(4),
+    topic_chain: Digest::from_bytes([4; 32]),
+};
+
+#[test]
+fn a_backup_is_begun_once_per_connection_and_ends_with_it() {
+    let mut registry = MemoryRegistry::new();
+    let watched = registry.reader();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, false);
+    assert!(!admin.holds_operation());
+    let begun = begun(admin.answer(AdminRequest::BeginBackup, STAMP));
+    assert!(admin.holds_operation());
+    assert_eq!(begun.topic, None);
+    assert_eq!(
+        admin.answer(AdminRequest::BeginBackup, STAMP),
+        refused_as(OperationRefusal::InProgress)
+    );
+    assert_eq!(
+        admin.answer(AdminRequest::CreateTopic { name: "t".into() }, STAMP),
+        refused_as(OperationRefusal::ChangeInOperation)
+    );
+    assert!(matches!(
+        admin.answer(AdminRequest::ReadAudit { after: 0 }, STAMP),
+        Ok(AdminAnswer::Audit(_))
+    ));
+    assert_eq!(
+        admin.answer(AdminRequest::CompleteArchiving { end: END }, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    let mut watched = watched;
+    let seen = watched.refresh().unwrap().unwrap().operation();
+    assert_eq!(seen.map(Operation::id), Some(begun.operation));
+    drop(admin);
+    assert_eq!(recorded(&registry), None);
+}
+
+#[test]
+fn an_archiving_begins_for_a_live_topic_and_completes_with_its_end() {
+    let mut registry = MemoryRegistry::new();
+    let id = create(&mut registry, "work");
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, false);
+    assert_eq!(
+        admin.answer(
+            AdminRequest::BeginArchiving {
+                name: "none".into()
+            },
+            STAMP
+        ),
+        refused(Refusal::UnknownTopic)
+    );
+    assert_eq!(
+        admin.answer(AdminRequest::CompleteUnarchiving, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    let begun = begun(admin.answer(
+        AdminRequest::BeginArchiving {
+            name: "work".into(),
+        },
+        STAMP,
+    ));
+    assert_eq!((begun.topic, begun.archived_end), (Some(id), None));
+    assert_eq!(
+        admin.answer(AdminRequest::CompleteUnarchiving, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    let archived = admin.answer(AdminRequest::CompleteArchiving { end: END }, STAMP);
+    assert!(matches!(
+        archived,
+        Ok(AdminAnswer::Topic(topic)) if topic.state == TopicState::Archived(END)
+    ));
+    assert!(!admin.holds_operation());
+    assert_eq!(
+        admin.answer(
+            AdminRequest::BeginArchiving {
+                name: "work".into()
+            },
+            STAMP
+        ),
+        refused(Refusal::TopicArchived)
+    );
+    drop(admin);
+    assert_eq!(recorded(&registry), None);
+}
+
+#[test]
+fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes() {
+    let mut registry = MemoryRegistry::new();
+    let id = create(&mut registry, "work");
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, false);
+    assert_eq!(
+        admin.answer(
+            AdminRequest::BeginUnarchiving {
+                name: "work".into()
+            },
+            STAMP
+        ),
+        refused(Refusal::TopicNotArchived)
+    );
+    begun(admin.answer(
+        AdminRequest::BeginArchiving {
+            name: "work".into(),
+        },
+        STAMP,
+    ));
+    admin
+        .answer(AdminRequest::CompleteArchiving { end: END }, STAMP)
+        .unwrap();
+    let begun = begun(admin.answer(
+        AdminRequest::BeginUnarchiving {
+            name: "work".into(),
+        },
+        STAMP,
+    ));
+    assert_eq!((begun.topic, begun.archived_end), (Some(id), Some(END)));
+    assert_eq!(
+        admin.answer(AdminRequest::CompleteArchiving { end: END }, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    let unarchived = admin.answer(AdminRequest::CompleteUnarchiving, STAMP);
+    assert!(matches!(
+        unarchived,
+        Ok(AdminAnswer::Topic(topic)) if topic.state == TopicState::Live
+    ));
+    assert!(!admin.holds_operation());
+}
+
+#[test]
+fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() {
+    let mut registry = MemoryRegistry::new();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, false);
+    assert_eq!(
+        admin.answer(AdminRequest::BeginRestore, STAMP),
+        refused_as(OperationRefusal::NotRestoreMode)
+    );
+    assert_eq!(
+        admin.answer(
+            AdminRequest::Replay {
+                records: Vec::new()
+            },
+            STAMP
+        ),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    drop(admin);
+
+    let records: Vec<Audited> = (1..=2u8)
+        .map(|n| Audited {
+            seq: u64::from(n),
+            at: Timestamp(i64::from(n)),
+            uid: Some(7),
+            change: Change::CreateTopic {
+                id: TopicId([n; 16]),
+                name: format!("t{n}"),
+            },
+        })
+        .collect();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, true);
+    for refused_in_restore_mode in [
+        AdminRequest::BeginBackup,
+        AdminRequest::BeginArchiving { name: "t1".into() },
+        AdminRequest::BeginUnarchiving { name: "t1".into() },
+        AdminRequest::CreateTopic { name: "t".into() },
+    ] {
+        assert_eq!(
+            admin.answer(refused_in_restore_mode, STAMP),
+            refused_as(OperationRefusal::RestoreMode)
+        );
+    }
+    begun(admin.answer(AdminRequest::BeginRestore, STAMP));
+    assert_eq!(
+        admin.answer(
+            AdminRequest::Replay {
+                records: Vec::new()
+            },
+            STAMP
+        ),
+        Ok(AdminAnswer::Replayed { last: 0 })
+    );
+    assert_eq!(
+        admin.answer(
+            AdminRequest::Replay {
+                records: records.clone()
+            },
+            STAMP
+        ),
+        Ok(AdminAnswer::Replayed { last: 2 })
+    );
+    assert_eq!(
+        admin.answer(
+            AdminRequest::Replay {
+                records: records[..1].to_vec()
+            },
+            STAMP
+        ),
+        refused(Refusal::OutOfOrder)
+    );
+    assert_eq!(
+        admin.answer(
+            AdminRequest::Replay {
+                records: Vec::new()
+            },
+            STAMP
+        ),
+        Ok(AdminAnswer::Replayed { last: 2 })
+    );
+    drop(admin);
+    assert_eq!(registry.audit(0, 10).unwrap(), records);
+
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, true);
+    assert_eq!(
+        admin.answer(AdminRequest::BeginRestore, STAMP),
+        refused_as(OperationRefusal::AuditNotEmpty)
+    );
 }

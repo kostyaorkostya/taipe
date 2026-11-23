@@ -1,5 +1,6 @@
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
+use taipe_core::registry::OperationId;
 use taipe_core::registry::{
     Audited, Capabilities, Change, Identity, MAX_NAME_BYTES, PublicKey, Refusal, Topic, TopicState,
 };
@@ -8,8 +9,8 @@ use taipe_proto::admin::v1::{
     admin_server_message, change,
 };
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, AdminServer, Error, Event, Failure, Issued, Listed,
-    PAGE, Reason, Reply, SendError, Violation,
+    AdminAnswer, AdminClient, AdminRequest, AdminServer, Begun, Error, Event, Failure, Issued,
+    Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation,
 };
 use taipe_wire::message::write_message;
 use zeroize::Zeroizing;
@@ -171,6 +172,24 @@ fn requests() -> Vec<AdminRequest> {
         },
         AdminRequest::ReadAudit { after: 0 },
         AdminRequest::ReadAudit { after: u64::MAX },
+        AdminRequest::BeginBackup,
+        AdminRequest::BeginArchiving {
+            name: "work".into(),
+        },
+        AdminRequest::CompleteArchiving {
+            end: End {
+                lsn: Lsn(u64::MAX),
+                topic_chain: Digest::from_bytes([3; 32]),
+            },
+        },
+        AdminRequest::BeginUnarchiving {
+            name: "work".into(),
+        },
+        AdminRequest::CompleteUnarchiving,
+        AdminRequest::BeginRestore,
+        AdminRequest::Replay {
+            records: (0..100).map(audited).collect(),
+        },
     ]
 }
 
@@ -181,7 +200,28 @@ fn answer_to(request: &AdminRequest) -> AdminAnswer {
     match request {
         AdminRequest::CreateTopic { .. }
         | AdminRequest::RenameTopic { .. }
-        | AdminRequest::DeleteTopic { .. } => AdminAnswer::Topic(topic(1)),
+        | AdminRequest::DeleteTopic { .. }
+        | AdminRequest::CompleteArchiving { .. }
+        | AdminRequest::CompleteUnarchiving => AdminAnswer::Topic(topic(1)),
+        AdminRequest::BeginBackup | AdminRequest::BeginRestore => AdminAnswer::Begun(Begun {
+            operation: OperationId([1; 16]),
+            topic: None,
+            archived_end: None,
+        }),
+        AdminRequest::BeginArchiving { .. } => AdminAnswer::Begun(Begun {
+            operation: OperationId([2; 16]),
+            topic: Some(TopicId([3; 16])),
+            archived_end: None,
+        }),
+        AdminRequest::BeginUnarchiving { .. } => AdminAnswer::Begun(Begun {
+            operation: OperationId([4; 16]),
+            topic: Some(TopicId([3; 16])),
+            archived_end: Some(End {
+                lsn: Lsn(9),
+                topic_chain: Digest::from_bytes([5; 32]),
+            }),
+        }),
+        AdminRequest::Replay { .. } => AdminAnswer::Replayed { last: u64::MAX },
         AdminRequest::ListTopics { .. } => AdminAnswer::Topics(Listed {
             items: page(PAGE).map(topic).collect(),
             more: true,
@@ -259,6 +299,13 @@ fn every_refusal_and_failure_arrives_as_sent() {
             Failure::Unsupported,
             Failure::Invalid("why".into()),
             Failure::Unspecified,
+            Failure::Operation(None),
+            Failure::Operation(Some(OperationRefusal::InProgress)),
+            Failure::Operation(Some(OperationRefusal::NoOperation)),
+            Failure::Operation(Some(OperationRefusal::ChangeInOperation)),
+            Failure::Operation(Some(OperationRefusal::RestoreMode)),
+            Failure::Operation(Some(OperationRefusal::NotRestoreMode)),
+            Failure::Operation(Some(OperationRefusal::AuditNotEmpty)),
         ]);
     let mut client = AdminClient::new();
     let mut server = AdminServer::new();
@@ -520,4 +567,19 @@ fn an_archiving_audited_without_its_end_breaks_the_protocol() {
         answered_with(AdminRequest::ReadAudit { after: 0 }, page),
         Err(Error::Violation(Violation::Missing("end")))
     ));
+}
+
+#[test]
+fn a_server_busy_with_another_connection_ends_this_one_so() {
+    let mut server = AdminServer::new();
+    server.close(Reason::Busy);
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    let mut client = AdminClient::new();
+    client.push(&out);
+    assert_eq!(client.next_event().unwrap(), Some(Event::End(Reason::Busy)));
+    assert_eq!(
+        Reason::Busy.to_string(),
+        "the server serves another connection"
+    );
 }

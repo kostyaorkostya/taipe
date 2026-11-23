@@ -5,7 +5,9 @@ package taipe.admin.v1;
 // Carried over the admin Unix socket without Noise: whoever can open the
 // socket holds every capability, so its file permissions are the access
 // control. The server sends no hello and reads a request only once it has
-// answered the one before.
+// answered the one before. A connection holds at most one operation, a
+// backup, a restore, an archiving or an unarchiving, which ends with the
+// connection or with the change that completes it.
 message AdminClientMessage {
   oneof body {
     AdminRequest request = 1;
@@ -34,6 +36,13 @@ message AdminRequest {
     RevokeIdentity revoke_identity = 9;
     ListIdentities list_identities = 10;
     ReadAudit read_audit = 11;
+    BeginBackup begin_backup = 12;
+    BeginArchiving begin_archiving = 13;
+    CompleteArchiving complete_archiving = 14;
+    BeginUnarchiving begin_unarchiving = 15;
+    CompleteUnarchiving complete_unarchiving = 16;
+    BeginRestore begin_restore = 17;
+    Replay replay = 18;
   }
 }
 
@@ -51,7 +60,58 @@ message AdminResponse {
     IdentityPage identities = 6;
     AuditPage audit = 7;
     Failure failure = 8;
+    // Answers each request that begins an operation.
+    Begun begun = 9;
+    Replayed replayed = 10;
   }
+}
+
+// Begins a backup, outside restore mode.
+message BeginBackup {}
+
+// Begins the archiving of a live topic: from now on its collectors are
+// denied, and the backup socket answers its end once its log has stopped.
+message BeginArchiving {
+  string name = 1;
+}
+
+// Completes the archiving this connection holds: the topic is marked
+// archived, its log having ended at `end`. Answered with the topic.
+message CompleteArchiving {
+  LogEnd end = 1;
+}
+
+// Begins the unarchiving of an archived topic.
+message BeginUnarchiving {
+  string name = 1;
+}
+
+// Completes the unarchiving this connection holds, once its log is in
+// place: the topic is marked live. Answered with the topic.
+message CompleteUnarchiving {}
+
+// Begins a restore, in restore mode, while the audit log is empty.
+message BeginRestore {}
+
+// Applies audit records as recorded, in order, within a restore. The
+// records before one refused stay applied.
+message Replay {
+  repeated AuditRecord records = 1;
+}
+
+message Begun {
+  // The operation's id, 16 bytes.
+  bytes operation = 1;
+  // The topic archived or unarchived, 16 bytes; empty for a backup or a
+  // restore.
+  bytes topic = 2;
+  // For an unarchiving, where the topic's log ended when it was archived.
+  LogEnd archived_end = 3;
+}
+
+message Replayed {
+  // The `seq` of the last record applied.
+  uint64 last = 1;
 }
 
 // A name is at most 128 bytes. A topic's is unique among the topics not
@@ -279,10 +339,34 @@ message Failure {
     REASON_INVALID = 3;
     // The registry refuses the change for `refusal`; nothing changed.
     REASON_REFUSED = 4;
+    // The request does not fit the operation in progress or the server's
+    // mode, for `operation_refusal`; nothing changed.
+    REASON_OPERATION = 5;
   }
   Reason reason = 1;
   Refusal refusal = 2;
   string detail = 3;
+  OperationRefusal operation_refusal = 4;
+}
+
+// Why a request does not fit the operation in progress or the server's
+// mode. A value the client does not know is a refusal of unknown cause.
+enum OperationRefusal {
+  OPERATION_REFUSAL_UNSPECIFIED = 0;
+  // This connection already holds an operation.
+  OPERATION_REFUSAL_IN_PROGRESS = 1;
+  // This connection holds no operation the request completes or belongs
+  // to.
+  OPERATION_REFUSAL_NO_OPERATION = 2;
+  // No change but the one that completes it is taken within an operation.
+  OPERATION_REFUSAL_CHANGE_IN_OPERATION = 3;
+  // The server runs in restore mode, which takes no other operation and no
+  // change.
+  OPERATION_REFUSAL_RESTORE_MODE = 4;
+  // A restore needs the server in restore mode.
+  OPERATION_REFUSAL_NOT_RESTORE_MODE = 5;
+  // A restore needs an empty audit log.
+  OPERATION_REFUSAL_AUDIT_NOT_EMPTY = 6;
 }
 
 // Why the registry refuses a change. A value the client does not know is a
@@ -331,6 +415,8 @@ message End {
     REASON_PROTOCOL = 3;
     // The connection sent no request for the server's idle timeout.
     REASON_IDLE = 4;
+    // The server serves another connection; try again once it is done.
+    REASON_BUSY = 5;
   }
   Reason reason = 1;
 }

@@ -2,20 +2,26 @@
 //! topic registry, the only writer of it.
 
 use taipe_core::index::Timestamp;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{
-    Capabilities, Change, ChangeError, Identity, PublicKey, Refusal, Registry, RegistryWrite,
-    Topic, TopicState,
+    Audited, Capabilities, Change, ChangeError, Identity, Operation, OperationId, PublicKey,
+    Refusal, Registry, RegistryWrite, Topic, TopicState,
 };
-use taipe_wire::admin::{AdminAnswer, AdminRequest, Failure, Issued, Listed, PAGE};
+use taipe_wire::admin::{
+    AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
+};
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
-/// Carries out admin requests on `registry`, issuing credentials that pin
-/// `server_key`, the server's static public key.
+/// Carries out one admin connection's requests on `registry`, issuing
+/// credentials that pin `server_key`, the server's static public key. It
+/// holds the connection's operation, if one is begun, and ends it when
+/// dropped.
 pub struct Admin<'a> {
     registry: &'a mut dyn RegistryWrite,
     server_key: [u8; 32],
+    restore_mode: bool,
+    operation: Option<Operation>,
 }
 
 /// Who made a request and when, as the audit log records each change.
@@ -27,16 +33,46 @@ pub struct Stamp {
 }
 
 impl<'a> Admin<'a> {
-    pub fn new(registry: &'a mut dyn RegistryWrite, server_key: [u8; 32]) -> Self {
+    /// Serves a connection, of a server in restore mode if `restore_mode`.
+    pub fn new(
+        registry: &'a mut dyn RegistryWrite,
+        server_key: [u8; 32],
+        restore_mode: bool,
+    ) -> Self {
         Self {
             registry,
             server_key,
+            restore_mode,
+            operation: None,
         }
+    }
+
+    /// Returns whether the connection holds an operation.
+    #[must_use]
+    pub fn holds_operation(&self) -> bool {
+        self.operation.is_some()
     }
 
     /// Carries out `request`, sent as `stamp` says, and returns its answer.
     pub fn answer(&mut self, request: AdminRequest, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        if request.changes() {
+            if self.restore_mode {
+                return Err(Failure::Operation(Some(OperationRefusal::RestoreMode)));
+            }
+            if self.operation.is_some() {
+                return Err(Failure::Operation(Some(
+                    OperationRefusal::ChangeInOperation,
+                )));
+            }
+        }
         match request {
+            AdminRequest::BeginBackup => self.begin_backup(),
+            AdminRequest::BeginArchiving { name } => self.begin_archiving(&name),
+            AdminRequest::CompleteArchiving { end } => self.complete_archiving(end, stamp),
+            AdminRequest::BeginUnarchiving { name } => self.begin_unarchiving(&name),
+            AdminRequest::CompleteUnarchiving => self.complete_unarchiving(stamp),
+            AdminRequest::BeginRestore => self.begin_restore(),
+            AdminRequest::Replay { records } => self.replay(records),
             AdminRequest::CreateTopic { name } => self.create_topic(name, stamp),
             AdminRequest::RenameTopic { name, new_name } => {
                 self.rename_topic(&name, new_name, stamp)
@@ -99,6 +135,143 @@ impl<'a> Admin<'a> {
                 Ok(AdminAnswer::Audit(Listed::first(records)))
             }
         }
+    }
+
+    fn begin_backup(&mut self) -> Result<AdminAnswer, Failure> {
+        self.check_begin(false)?;
+        let id = OperationId(random()?);
+        self.begin(Operation::Backup { id }, None, None)
+    }
+
+    fn begin_archiving(&mut self, name: &str) -> Result<AdminAnswer, Failure> {
+        self.check_begin(false)?;
+        let topic = self.topic(name)?;
+        let state = self.state(topic)?;
+        if let TopicState::Archived(_) = state {
+            return Err(Failure::Refused(Some(Refusal::TopicArchived)));
+        }
+        let id = OperationId(random()?);
+        self.begin(Operation::Archiving { id, topic }, Some(topic), None)
+    }
+
+    fn begin_unarchiving(&mut self, name: &str) -> Result<AdminAnswer, Failure> {
+        self.check_begin(false)?;
+        let topic = self.topic(name)?;
+        let TopicState::Archived(end) = self.state(topic)? else {
+            return Err(Failure::Refused(Some(Refusal::TopicNotArchived)));
+        };
+        let id = OperationId(random()?);
+        self.begin(Operation::Unarchiving { id, topic }, Some(topic), Some(end))
+    }
+
+    fn begin_restore(&mut self) -> Result<AdminAnswer, Failure> {
+        self.check_begin(true)?;
+        let audited = self.registry.audit(0, 1).map_err(|error| {
+            error!(%error, "cannot read the audit log");
+            Failure::Unavailable
+        })?;
+        if !audited.is_empty() {
+            return Err(Failure::Operation(Some(OperationRefusal::AuditNotEmpty)));
+        }
+        let id = OperationId(random()?);
+        self.begin(Operation::Restore { id }, None, None)
+    }
+
+    /// Refuses to begin an operation while the connection holds one, or
+    /// unless the server's mode is the one a restore, if `restore`, or any
+    /// other operation needs.
+    fn check_begin(&self, restore: bool) -> Result<(), Failure> {
+        let refusal = if self.operation.is_some() {
+            OperationRefusal::InProgress
+        } else if restore && !self.restore_mode {
+            OperationRefusal::NotRestoreMode
+        } else if !restore && self.restore_mode {
+            OperationRefusal::RestoreMode
+        } else {
+            return Ok(());
+        };
+        Err(Failure::Operation(Some(refusal)))
+    }
+
+    fn begin(
+        &mut self,
+        operation: Operation,
+        topic: Option<TopicId>,
+        archived_end: Option<End>,
+    ) -> Result<AdminAnswer, Failure> {
+        self.registry.begin(operation).map_err(|error| {
+            error!(%error, "cannot record the operation");
+            Failure::Unavailable
+        })?;
+        self.operation = Some(operation);
+        info!(?operation, "began an operation");
+        Ok(AdminAnswer::Begun(Begun {
+            operation: operation.id(),
+            topic,
+            archived_end,
+        }))
+    }
+
+    fn complete_archiving(&mut self, end: End, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        let Some(Operation::Archiving { topic, .. }) = self.operation else {
+            return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
+        };
+        self.apply(Change::ArchiveTopic { id: topic, end }, stamp)?;
+        self.operation = None;
+        self.answer_topic(topic)
+    }
+
+    fn complete_unarchiving(&mut self, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        let Some(Operation::Unarchiving { topic, .. }) = self.operation else {
+            return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
+        };
+        self.apply(Change::UnarchiveTopic { id: topic }, stamp)?;
+        self.operation = None;
+        self.answer_topic(topic)
+    }
+
+    fn replay(&mut self, records: Vec<Audited>) -> Result<AdminAnswer, Failure> {
+        let Some(Operation::Restore { .. }) = self.operation else {
+            return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
+        };
+        let mut last = None;
+        for record in records {
+            let seq = record.seq;
+            self.registry.replay(record).map_err(|error| match error {
+                ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
+                ChangeError::Storage(error) => {
+                    error!(%error, "cannot replay an audit record");
+                    Failure::Unavailable
+                }
+            })?;
+            last = Some(seq);
+        }
+        let last = match last {
+            Some(last) => last,
+            None => self.last_seq()?,
+        };
+        Ok(AdminAnswer::Replayed { last })
+    }
+
+    fn last_seq(&self) -> Result<u64, Failure> {
+        let mut last = 0;
+        loop {
+            let page = self.registry.audit(last, PAGE).map_err(|error| {
+                error!(%error, "cannot read the audit log");
+                Failure::Unavailable
+            })?;
+            match page.last() {
+                Some(audited) => last = audited.seq,
+                None => return Ok(last),
+            }
+        }
+    }
+
+    fn state(&self, topic: TopicId) -> Result<TopicState, Failure> {
+        self.registry()?
+            .topic(topic)
+            .map(|topic| topic.state)
+            .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }
 
     fn create_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
@@ -227,6 +400,17 @@ impl<'a> Admin<'a> {
 }
 
 /// Returns random bytes from the operating system, for an id or a key.
+impl Drop for Admin<'_> {
+    fn drop(&mut self) {
+        if let Some(operation) = self.operation.take() {
+            match self.registry.end_operation() {
+                Ok(()) => info!(?operation, "ended the operation with its connection"),
+                Err(error) => error!(%error, ?operation, "cannot end the operation"),
+            }
+        }
+    }
+}
+
 fn random<const N: usize>() -> Result<[u8; N], Failure> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| {

@@ -7,8 +7,10 @@ mod server;
 
 pub use convert::Wire;
 
-use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Audited, Capabilities, Identity, PublicKey, Refusal, Topic};
+use taipe_core::log::{End, IdentityId, TopicId};
+use taipe_core::registry::{
+    Audited, Capabilities, Identity, OperationId, PublicKey, Refusal, Topic,
+};
 use taipe_proto::admin::v1::{self, end, failure};
 use zeroize::Zeroizing;
 
@@ -63,6 +65,42 @@ pub enum AdminRequest {
     ReadAudit {
         after: u64,
     },
+    BeginBackup,
+    BeginArchiving {
+        name: String,
+    },
+    /// Completes the archiving the connection holds, the topic's log having
+    /// ended at `end`.
+    CompleteArchiving {
+        end: End,
+    },
+    BeginUnarchiving {
+        name: String,
+    },
+    CompleteUnarchiving,
+    BeginRestore,
+    /// Applies `records` as recorded, in order, within a restore.
+    Replay {
+        records: Vec<Audited>,
+    },
+}
+
+impl AdminRequest {
+    /// Returns whether the request changes the registry other than by
+    /// completing an operation.
+    #[must_use]
+    pub fn changes(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateTopic { .. }
+                | Self::RenameTopic { .. }
+                | Self::DeleteTopic { .. }
+                | Self::IssueIdentity { .. }
+                | Self::GrantIdentity { .. }
+                | Self::SetCapabilities { .. }
+                | Self::RevokeIdentity { .. }
+        )
+    }
 }
 
 /// What a request that was carried out answers.
@@ -74,6 +112,21 @@ pub enum AdminAnswer {
     Identity(Identity),
     Identities(Listed<Identity>),
     Audit(Listed<Audited>),
+    Begun(Begun),
+    /// The `seq` of the last record a replay applied.
+    Replayed {
+        last: u64,
+    },
+}
+
+/// The operation a request began.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Begun {
+    pub operation: OperationId,
+    /// The topic archived or unarchived.
+    pub topic: Option<TopicId>,
+    /// For an unarchiving, where the topic's log ended when it was archived.
+    pub archived_end: Option<End>,
 }
 
 /// Takes the value each kind of answer holds, giving back an answer of
@@ -100,6 +153,7 @@ answer_holds!(
     Identity(Identity),
     Identities(Listed<Identity>),
     Audit(Listed<Audited>),
+    Begun(Begun),
 );
 
 /// One page of a list, and whether more follows its last item.
@@ -146,6 +200,53 @@ pub enum Failure {
     /// not know.
     #[error("refused: {}", .0.map_or_else(|| "for a reason this build does not know".to_owned(), |refusal| refusal.to_string()))]
     Refused(Option<Refusal>),
+    /// The request does not fit the operation in progress or the server's
+    /// mode; `None` for a reason this build does not know.
+    #[error("refused: {}", .0.map_or_else(|| "for a reason this build does not know".to_owned(), |refusal| refusal.to_string()))]
+    Operation(Option<OperationRefusal>),
+}
+
+/// Why a request does not fit the operation in progress or the server's
+/// mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum OperationRefusal {
+    #[error("the connection already holds an operation")]
+    InProgress,
+    #[error("the connection holds no operation the request belongs to")]
+    NoOperation,
+    #[error("no change but the one that completes it is taken within an operation")]
+    ChangeInOperation,
+    #[error("the server runs in restore mode, which takes no other operation and no change")]
+    RestoreMode,
+    #[error("a restore needs the server in restore mode")]
+    NotRestoreMode,
+    #[error("a restore needs an empty audit log")]
+    AuditNotEmpty,
+}
+
+impl OperationRefusal {
+    fn into_wire(self) -> v1::OperationRefusal {
+        match self {
+            Self::InProgress => v1::OperationRefusal::InProgress,
+            Self::NoOperation => v1::OperationRefusal::NoOperation,
+            Self::ChangeInOperation => v1::OperationRefusal::ChangeInOperation,
+            Self::RestoreMode => v1::OperationRefusal::RestoreMode,
+            Self::NotRestoreMode => v1::OperationRefusal::NotRestoreMode,
+            Self::AuditNotEmpty => v1::OperationRefusal::AuditNotEmpty,
+        }
+    }
+
+    fn from_wire(refusal: i32) -> Option<Self> {
+        Some(match v1::OperationRefusal::try_from(refusal) {
+            Ok(v1::OperationRefusal::InProgress) => Self::InProgress,
+            Ok(v1::OperationRefusal::NoOperation) => Self::NoOperation,
+            Ok(v1::OperationRefusal::ChangeInOperation) => Self::ChangeInOperation,
+            Ok(v1::OperationRefusal::RestoreMode) => Self::RestoreMode,
+            Ok(v1::OperationRefusal::NotRestoreMode) => Self::NotRestoreMode,
+            Ok(v1::OperationRefusal::AuditNotEmpty) => Self::AuditNotEmpty,
+            Ok(v1::OperationRefusal::Unspecified) | Err(_) => return None,
+        })
+    }
 }
 
 /// Why a side ended the connection.
@@ -157,6 +258,8 @@ pub enum Reason {
     Shutdown,
     Protocol,
     Idle,
+    /// The server serves another connection.
+    Busy,
 }
 
 impl std::fmt::Display for Reason {
@@ -167,6 +270,7 @@ impl std::fmt::Display for Reason {
             Self::Shutdown => "shutting down",
             Self::Protocol => "the protocol was broken",
             Self::Idle => "idle for too long",
+            Self::Busy => "the server serves another connection",
         })
     }
 }
@@ -211,17 +315,28 @@ pub enum Violation {
 
 impl From<Failure> for v1::Failure {
     fn from(failure: Failure) -> Self {
+        let mut operation = None;
         let (reason, refusal, detail) = match failure {
             Failure::Unspecified => (failure::Reason::Unspecified, None, String::new()),
             Failure::Unavailable => (failure::Reason::Unavailable, None, String::new()),
             Failure::Unsupported => (failure::Reason::Unsupported, None, String::new()),
             Failure::Invalid(detail) => (failure::Reason::Invalid, None, detail),
             Failure::Refused(refusal) => (failure::Reason::Refused, refusal, String::new()),
+            Failure::Operation(refusal) => {
+                operation = refusal;
+                (failure::Reason::Operation, None, String::new())
+            }
         };
         Self {
             reason: reason.into(),
             refusal: refusal.map_or(v1::Refusal::Unspecified.into(), Wire::into_wire),
             detail,
+            operation_refusal: operation
+                .map_or(
+                    v1::OperationRefusal::Unspecified,
+                    OperationRefusal::into_wire,
+                )
+                .into(),
         }
     }
 }
@@ -233,6 +348,9 @@ impl From<v1::Failure> for Failure {
             Ok(failure::Reason::Unsupported) => Self::Unsupported,
             Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
             Ok(failure::Reason::Refused) => Self::Refused(Wire::from_wire(failure.refusal).ok()),
+            Ok(failure::Reason::Operation) => {
+                Self::Operation(OperationRefusal::from_wire(failure.operation_refusal))
+            }
             Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
         }
     }
@@ -246,6 +364,7 @@ impl From<Reason> for v1::End {
             Reason::Shutdown => end::Reason::Shutdown,
             Reason::Protocol => end::Reason::Protocol,
             Reason::Idle => end::Reason::Idle,
+            Reason::Busy => end::Reason::Busy,
         };
         Self {
             reason: reason.into(),
@@ -260,6 +379,7 @@ impl From<v1::End> for Reason {
             Ok(end::Reason::Shutdown) => Self::Shutdown,
             Ok(end::Reason::Protocol) => Self::Protocol,
             Ok(end::Reason::Idle) => Self::Idle,
+            Ok(end::Reason::Busy) => Self::Busy,
             Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
         }
     }

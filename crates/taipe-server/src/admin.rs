@@ -86,7 +86,7 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(timeout))?;
     let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-    let mut admin = Admin::new(registry, server_key);
+    let mut admin = Admin::new(registry, server_key, false);
     let mut connection = Connection {
         stream,
         server: AdminServer::new(),

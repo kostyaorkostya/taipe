@@ -5,12 +5,12 @@ use bytes::Bytes;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::{
-    Audited, Capabilities, Change, Identity, PublicKey, Refusal, Topic, TopicState,
+    Audited, Capabilities, Change, Identity, OperationId, PublicKey, Refusal, Topic, TopicState,
 };
 use taipe_proto::admin::v1::{self, admin_request, admin_response, change};
 use zeroize::Zeroizing;
 
-use super::{AdminAnswer, AdminRequest, Failure, Issued, Listed, Violation};
+use super::{AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, Violation};
 
 /// Converts a core type to the message the admin protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -476,6 +476,25 @@ impl AdminRequest {
                 })
             }
             Self::ReadAudit { after } => admin_request::Body::ReadAudit(v1::ReadAudit { after }),
+            Self::BeginBackup => admin_request::Body::BeginBackup(v1::BeginBackup {}),
+            Self::BeginArchiving { name } => {
+                admin_request::Body::BeginArchiving(v1::BeginArchiving { name })
+            }
+            Self::CompleteArchiving { end } => {
+                admin_request::Body::CompleteArchiving(v1::CompleteArchiving {
+                    end: Some(end.into_wire()),
+                })
+            }
+            Self::BeginUnarchiving { name } => {
+                admin_request::Body::BeginUnarchiving(v1::BeginUnarchiving { name })
+            }
+            Self::CompleteUnarchiving => {
+                admin_request::Body::CompleteUnarchiving(v1::CompleteUnarchiving {})
+            }
+            Self::BeginRestore => admin_request::Body::BeginRestore(v1::BeginRestore {}),
+            Self::Replay { records } => admin_request::Body::Replay(v1::Replay {
+                records: records.into_iter().map(Wire::into_wire).collect(),
+            }),
         }
     }
 
@@ -512,6 +531,25 @@ impl AdminRequest {
                 after: Wire::from_wire(list.after)?,
             },
             admin_request::Body::ReadAudit(read) => Self::ReadAudit { after: read.after },
+            admin_request::Body::BeginBackup(v1::BeginBackup {}) => Self::BeginBackup,
+            admin_request::Body::BeginArchiving(begin) => Self::BeginArchiving { name: begin.name },
+            admin_request::Body::CompleteArchiving(complete) => Self::CompleteArchiving {
+                end: Wire::from_required(complete.end, "end")?,
+            },
+            admin_request::Body::BeginUnarchiving(begin) => {
+                Self::BeginUnarchiving { name: begin.name }
+            }
+            admin_request::Body::CompleteUnarchiving(v1::CompleteUnarchiving {}) => {
+                Self::CompleteUnarchiving
+            }
+            admin_request::Body::BeginRestore(v1::BeginRestore {}) => Self::BeginRestore,
+            admin_request::Body::Replay(replay) => Self::Replay {
+                records: replay
+                    .records
+                    .into_iter()
+                    .map(Wire::from_wire)
+                    .collect::<Result<_, _>>()?,
+            },
         })
     }
 }
@@ -529,6 +567,12 @@ impl AdminAnswer {
             Self::Identity(identity) => admin_response::Body::Identity(identity.into_wire()),
             Self::Identities(listed) => admin_response::Body::Identities(listed.into_wire()),
             Self::Audit(listed) => admin_response::Body::Audit(listed.into_wire()),
+            Self::Begun(begun) => admin_response::Body::Begun(v1::Begun {
+                operation: begun.operation.0.into_wire(),
+                topic: begun.topic.into_wire(),
+                archived_end: begun.archived_end.map(Wire::into_wire),
+            }),
+            Self::Replayed { last } => admin_response::Body::Replayed(v1::Replayed { last }),
         }
     }
 
@@ -547,6 +591,14 @@ impl AdminAnswer {
             admin_response::Body::Identity(identity) => Self::Identity(Wire::from_wire(identity)?),
             admin_response::Body::Identities(page) => Self::Identities(Wire::from_wire(page)?),
             admin_response::Body::Audit(page) => Self::Audit(Wire::from_wire(page)?),
+            admin_response::Body::Begun(begun) => Self::Begun(Begun {
+                operation: OperationId(Wire::from_wire(begun.operation)?),
+                topic: Wire::from_wire(begun.topic)?,
+                archived_end: begun.archived_end.map(Wire::from_wire).transpose()?,
+            }),
+            admin_response::Body::Replayed(replayed) => Self::Replayed {
+                last: replayed.last,
+            },
         }))
     }
 }

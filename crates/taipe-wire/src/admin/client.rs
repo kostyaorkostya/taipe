@@ -27,6 +27,8 @@ enum Expected {
     Identity,
     Identities,
     Audit,
+    Begun,
+    Replayed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +113,14 @@ impl AdminClient {
             | AdminRequest::RevokeIdentity { .. } => Expected::Identity,
             AdminRequest::ListIdentities { .. } => Expected::Identities,
             AdminRequest::ReadAudit { .. } => Expected::Audit,
+            AdminRequest::BeginBackup
+            | AdminRequest::BeginArchiving { .. }
+            | AdminRequest::BeginUnarchiving { .. }
+            | AdminRequest::BeginRestore => Expected::Begun,
+            AdminRequest::CompleteArchiving { .. } | AdminRequest::CompleteUnarchiving => {
+                Expected::Topic
+            }
+            AdminRequest::Replay { .. } => Expected::Replayed,
         };
         let id = self.next_id;
         let message = AdminClientMessage {
@@ -208,6 +218,8 @@ impl AdminClient {
                 | (Expected::Identity, admin_response::Body::Identity(_))
                 | (Expected::Identities, admin_response::Body::Identities(_))
                 | (Expected::Audit, admin_response::Body::Audit(_))
+                | (Expected::Begun, admin_response::Body::Begun(_))
+                | (Expected::Replayed, admin_response::Body::Replayed(_))
         );
         if !fits {
             return Err(Violation::WrongKind { id });
