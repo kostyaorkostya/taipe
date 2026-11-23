@@ -130,10 +130,7 @@ impl DirectoryHandover {
     }
 
     fn remove(path: &Path) -> Result<(), StorageError> {
-        match fs::remove_file(path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(failed_at(path, &error)),
-            _ => Ok(()),
-        }
+        fs::remove_file(path).map_err(|error| failed_at(path, &error))
     }
 
     fn outcome_of(
@@ -169,11 +166,9 @@ impl Handover for DirectoryHandover {
         let mut waiting = 0;
         for name in Self::names(&self.incoming)? {
             let path = self.incoming.join(name);
-            match fs::metadata(&path) {
-                Ok(metadata) => waiting += metadata.len(),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(failed_at(&path, &error)),
-            }
+            waiting += fs::metadata(&path)
+                .map_err(|error| failed_at(&path, &error))?
+                .len();
         }
         Ok(waiting)
     }
