@@ -6,20 +6,29 @@ use taipe_core::index::{IndexRead, Opened, ScrubbedLog, Verifiable};
 use taipe_core::log::{LogRead, StorageError, TopicId};
 use taipe_core::search::{Readers, SearchIndex, started};
 
-use crate::layout::{is_file, log_topics};
+use crate::layout::{file_id, is_file, log_topics};
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 
 /// Every topic's log and index under a data directory, opened read-only and
 /// kept open while their files are there. Never creates either.
 ///
 /// Each lookup first closes every log and index it holds whose file is
-/// gone, whichever topic it is for: a deleted topic is never asked for
-/// again, since the ACL server refuses it, so its files would otherwise stay
-/// open and keep their disk space until a restart.
+/// gone, or is another file by device and inode, whichever topic it is for:
+/// a deleted topic is never asked for again, since the ACL server refuses
+/// it, so its files would otherwise stay open and keep their disk space
+/// until a restart, and a log removed by archiving and moved back by an
+/// unarchiving is another file.
 pub struct SqliteReaders {
     data: PathBuf,
-    logs: HashMap<TopicId, SqliteReader>,
-    indexes: HashMap<TopicId, SqliteIndexReader>,
+    logs: HashMap<TopicId, Held<SqliteReader>>,
+    indexes: HashMap<TopicId, Held<SqliteIndexReader>>,
+    one_log: bool,
+}
+
+/// A database held open, with the file it was opened on.
+struct Held<T> {
+    database: T,
+    file: (u64, u64),
 }
 
 impl SqliteReaders {
@@ -28,17 +37,35 @@ impl SqliteReaders {
             data: data.into(),
             logs: HashMap::new(),
             indexes: HashMap::new(),
+            one_log: false,
         }
     }
 
-    /// Closes the logs and indexes whose files are gone. One that cannot be
-    /// checked stays open, to be checked on the next lookup.
+    /// Returns readers of the logs alone that hold one log open at a time,
+    /// the one last asked for.
+    pub fn one_log_at_a_time(data: impl Into<PathBuf>) -> Self {
+        Self {
+            one_log: true,
+            ..Self::new(data)
+        }
+    }
+
+    /// Closes the logs and indexes whose files are gone or replaced. One
+    /// that cannot be checked stays open, to be checked on the next lookup.
     fn close_removed(&mut self) {
         let data = &self.data;
+        let same =
+            |path: &std::path::Path, file| file_id(path).map_or(true, |found| found == Some(file));
         self.logs
-            .retain(|&topic, _| is_file(&log_path(data, topic)).unwrap_or(true));
+            .retain(|&topic, held| same(&log_path(data, topic), held.file));
         self.indexes
-            .retain(|&topic, _| is_file(&index_path(data, topic)).unwrap_or(true));
+            .retain(|&topic, held| same(&index_path(data, topic), held.file));
+    }
+
+    /// Returns the file at `path`, refusing a missing one, so that the
+    /// database opened is known to be this file or a newer one.
+    fn file_at(path: &std::path::Path) -> Result<(u64, u64), StorageError> {
+        file_id(path)?.ok_or_else(|| StorageError::new(format!("{} vanished", path.display())))
     }
 }
 
@@ -49,9 +76,13 @@ impl Readers for SqliteReaders {
         if !is_file(&path)? {
             return Ok(None);
         }
+        if self.one_log {
+            self.logs.retain(|&open, _| open == topic);
+        }
         let log = match self.logs.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
+                let file = Self::file_at(&path)?;
                 let log = SqliteReader::open(&path)?;
                 if log.topic() != topic {
                     return Err(StorageError::new(format!(
@@ -59,10 +90,13 @@ impl Readers for SqliteReaders {
                         path.display()
                     )));
                 }
-                entry.insert(log)
+                entry.insert(Held {
+                    database: log,
+                    file,
+                })
             }
         };
-        Ok(Some(log))
+        Ok(Some(&log.database))
     }
 
     fn index(&mut self, topic: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
@@ -73,9 +107,15 @@ impl Readers for SqliteReaders {
         }
         let index = match self.indexes.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(SqliteIndexReader::open(&path)?),
+            Entry::Vacant(entry) => {
+                let file = Self::file_at(&path)?;
+                entry.insert(Held {
+                    database: SqliteIndexReader::open(&path)?,
+                    file,
+                })
+            }
         };
-        Ok(started(&*index, topic)?.map(|index| index as &dyn SearchIndex))
+        Ok(started(&index.database, topic)?.map(|index| index as &dyn SearchIndex))
     }
 }
 
@@ -95,12 +135,12 @@ impl Verifiable for SqliteReaders {
             .indexes
             .get(&topic)
             .filter(|_| indexed)
-            .map(|index| index as &dyn IndexRead);
+            .map(|index| &index.database as &dyn IndexRead);
         Ok(self
             .logs
             .get(&topic)
             .filter(|_| logged)
-            .map(|log| (log as &dyn ScrubbedLog, index)))
+            .map(|log| (&log.database as &dyn ScrubbedLog, index)))
     }
 }
 
@@ -353,5 +393,35 @@ mod tests {
         let mut readers = SqliteReaders::new(data.path());
         assert!(readers.index(TOPIC).is_err());
         assert_eq!(reads(&mut readers), 1);
+    }
+
+    #[test]
+    fn a_log_replaced_by_another_file_is_read_anew() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        let mut readers = SqliteReaders::new(data.path());
+        assert_eq!(reads(&mut readers), 1);
+
+        let mut logs = SqliteLogs::new(data.path());
+        let lines = ["one\n", "two\n"];
+        push(
+            logs.staged(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &lines,
+        );
+        logs.move_staged(TOPIC).unwrap();
+        assert_eq!(reads(&mut readers), 2);
+    }
+
+    #[test]
+    fn readers_of_one_log_at_a_time_close_the_others() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        SqliteLogs::new(data.path()).create(OTHER).unwrap();
+        let mut readers = SqliteReaders::one_log_at_a_time(data.path());
+        assert_eq!(reads(&mut readers), 1);
+        assert!(readers.log(OTHER).unwrap().is_some());
+        assert_eq!(readers.logs.keys().copied().collect::<Vec<_>>(), [OTHER]);
     }
 }
