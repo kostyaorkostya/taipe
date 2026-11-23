@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod admin;
+pub mod backup;
 mod fair;
 mod front;
 pub mod indexer;
