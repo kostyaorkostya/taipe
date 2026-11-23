@@ -303,7 +303,8 @@ mode ([operations.md](../operations.md),
    unarchives that topic, in a new log in the staging directory
    `logs/.unarchive-<topic id in hex>`, which it alone makes and removes.
    When the entries end at the end the registry recorded, it moves the
-   log into place and records the outcome; otherwise it removes the
+   log into place, in place of a log still there from before the topic
+   was archived, and records the outcome; otherwise it removes the
    staged log and records the refusal.
 3. Once the backup server answers that the log is in place, the admin CLI
    completes the unarchiving. The admin server applies `UnarchiveTopic`,
@@ -315,6 +316,14 @@ mode ([operations.md](../operations.md),
   log, only while the operation in progress unarchives that topic. An
   unarchiving that ends before step 3, for whatever reason, therefore
   leaves the topic archived with no log.
+- An unarchiving can begin before the ingest worker has removed the log
+  of the archiving before it. That log is then kept as the unarchiving's
+  would be, and is replaced when the staged log is moved into place.
+- An unarchived log holds the entries the archived one held, under the
+  same LSNs and topic chains, so an index, a checkpoint and an entry
+  reference made before the topic was archived stay good. It is another
+  file, which every process holding the old one closes
+  ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing

@@ -373,7 +373,11 @@ archive then unarchive gives back every entry, head, chain and trainable
 total, and collectors append again from the heads; an archive file of
 another topic, one with an entry changed, and one cut short are each
 refused with the topic still archived and no log left; an unarchive
-whose CLI is killed mid-section leaves the same.
+whose CLI is killed mid-section leaves the same; an unarchive begun
+before the ingest worker removed the archived log replaces it; archive,
+unarchive, archive and unarchive again in a row, with the indexer and
+the query worker running and holding the log, after which a search and
+a `show` answer from the new file and an entry appended since is found.
 
 ### Stage 11: restore mode
 
