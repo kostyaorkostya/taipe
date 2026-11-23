@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Duration;
 
-use taipe_backup::{Convert, Event, Kind, Reader, Writer};
+use taipe_backup::{Convert, Kind, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::section::Section;
 use taipe_core::log::{self, IdentityId};
@@ -20,90 +20,14 @@ mod support;
 /// audit records take more than one replay.
 const IDENTITIES: u16 = 300;
 
-use support::{BIN, Collector, Server, WITHIN, register};
-
-fn admin(dir: &Path) -> Command {
-    let mut command = Command::new(BIN);
-    command
-        .arg("admin")
-        .arg("--socket")
-        .arg(dir.join("admin.sock"))
-        .arg("--backup-socket")
-        .arg(dir.join("backup.sock"));
-    command
-}
-
-fn ran(command: &mut Command) -> Output {
-    command.stdin(Stdio::null()).output().unwrap()
-}
-
-fn succeeded(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + WITHIN;
-    while !done() {
-        assert!(Instant::now() < deadline, "no {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+use support::{
+    Collector, Server, admin, noise, ran, records, register, rewritten, succeeded, wait_for,
+};
 
 /// Waits until `server` reports it is starting, past which its sockets
 /// take connections.
 fn ready(server: &Server) {
     server.reported("starting", 1);
-}
-
-/// Returns a line of about `len` letters no compressor shortens much,
-/// different for each `seed`.
-fn noise(seed: u64, len: usize) -> String {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(b'a' + u8::try_from(state % 26).unwrap())
-        })
-        .collect()
-}
-
-/// Returns every record of the file at `path`, read strictly.
-fn records(path: &Path) -> Vec<Record> {
-    let mut reader = Reader::new();
-    reader.push(&fs::read(path).unwrap());
-    let mut records = Vec::new();
-    while let Some(event) = reader.next_event().unwrap() {
-        let Event::Record(record) = event else {
-            panic!("{event:?}");
-        };
-        records.push(record);
-    }
-    reader.finish().unwrap();
-    records
-}
-
-/// Writes `records` at `path` as a backup, with a header and a trailer of
-/// the writer's own in place of theirs.
-fn rewritten(path: &Path, records: &[Record]) {
-    let mut writer = Writer::new(Kind::Backup).unwrap();
-    for record in records {
-        if !matches!(
-            record.body,
-            Some(record::Body::Header(_) | record::Body::Trailer(_))
-        ) {
-            writer.push(record).unwrap();
-        }
-    }
-    writer.finish().unwrap();
-    let mut out = Vec::new();
-    writer.drain_output(&mut out);
-    fs::write(path, out).unwrap();
 }
 
 /// Makes a backup at `file` of a server holding the topic of [`register`],
@@ -237,7 +161,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     let missing = source.path().join("missing.backup");
     let mut without = records.clone();
     without.drain(first_section..=first_end);
-    rewritten(&missing, &without);
+    rewritten(&missing, Kind::Backup, &without);
     let short = source.path().join("short.backup");
     let mut shortened = records.clone();
     let last_entry = (first_section..first_end)
@@ -245,7 +169,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         .find(|&at| matches!(shortened[at].body, Some(record::Body::Entry(_))))
         .unwrap();
     shortened.remove(last_entry);
-    rewritten(&short, &shortened);
+    rewritten(&short, Kind::Backup, &shortened);
     let cut = source.path().join("cut.backup");
     let whole = fs::read(&file).unwrap();
     assert!(whole.len() > 1 << 20, "{} bytes", whole.len());

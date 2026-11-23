@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,10 +17,12 @@ use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
 use hex::FromHex;
 use rustix::io::{FdFlags, fcntl_setfd};
+use taipe_backup::{Event as FileEvent, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{self, Appended, Harness};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::ingest::{Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, Transport};
@@ -482,4 +484,82 @@ pub fn prompt(uuid: &str, ts: &str, text: &str) -> String {
     format!(
         r#"{{"type":"user","uuid":"{uuid}","sessionId":"s-1","timestamp":"{ts}","version":"2.1.285","message":{{"role":"user","content":"{text}"}}}}"#
     ) + "\n"
+}
+
+pub fn admin(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .arg("admin")
+        .arg("--socket")
+        .arg(dir.join("admin.sock"))
+        .arg("--backup-socket")
+        .arg(dir.join("backup.sock"));
+    command
+}
+
+pub fn ran(command: &mut Command) -> Output {
+    command.stdin(Stdio::null()).output().unwrap()
+}
+
+pub fn succeeded(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+pub fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + WITHIN;
+    while !done() {
+        assert!(Instant::now() < deadline, "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns every record of the file at `path`, read strictly.
+pub fn records(path: &Path) -> Vec<Record> {
+    let mut reader = Reader::new();
+    reader.push(&std::fs::read(path).unwrap());
+    let mut records = Vec::new();
+    while let Some(event) = reader.next_event().unwrap() {
+        let FileEvent::Record(record) = event else {
+            panic!("{event:?}");
+        };
+        records.push(record);
+    }
+    reader.finish().unwrap();
+    records
+}
+
+/// Returns a line of about `len` letters no compressor shortens much,
+/// different for each `seed`.
+pub fn noise(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + u8::try_from(state % 26).unwrap())
+        })
+        .collect()
+}
+
+/// Writes `records` at `path` as a file of `kind`, with a header and a
+/// trailer of the writer's own in place of theirs.
+pub fn rewritten(path: &Path, kind: Kind, records: &[Record]) {
+    let mut writer = Writer::new(kind).unwrap();
+    for record in records {
+        if !matches!(
+            record.body,
+            Some(record::Body::Header(_) | record::Body::Trailer(_))
+        ) {
+            writer.push(record).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    let mut out = Vec::new();
+    writer.drain_output(&mut out);
+    std::fs::write(path, out).unwrap();
 }

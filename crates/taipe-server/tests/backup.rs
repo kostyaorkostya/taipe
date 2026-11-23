@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use taipe_backup::{Convert, Event, Kind, Reader, Writer};
+use taipe_backup::{Convert, Kind};
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{self, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Audited, RegistryWrite, TopicState};
@@ -15,30 +15,10 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::{BIN, Collector, Polling, Server, TOPIC, WITHIN, prompt, query_cli, register};
-
-fn admin(dir: &Path) -> Command {
-    let mut command = Command::new(BIN);
-    command
-        .arg("admin")
-        .arg("--socket")
-        .arg(dir.join("admin.sock"))
-        .arg("--backup-socket")
-        .arg(dir.join("backup.sock"));
-    command
-}
-
-fn ran(command: &mut Command) -> Output {
-    command.stdin(Stdio::null()).output().unwrap()
-}
-
-fn succeeded(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+use support::{
+    BIN, Collector, Polling, Server, TOPIC, WITHIN, admin, noise, prompt, query_cli, ran, records,
+    register, rewritten, succeeded, wait_for,
+};
 
 /// Starts a server with a backup server on a fresh data directory holding
 /// the topic and its writer of [`register`].
@@ -54,14 +34,6 @@ fn serving() -> (TempDir, Server) {
     (dir, server)
 }
 
-fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + WITHIN;
-    while !done() {
-        assert!(Instant::now() < deadline, "no {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Appends `count` lines to the topic, numbered from `first`, after `head`.
 async fn append(server: &Server, head: log::Head, first: usize, count: usize) -> log::Head {
     let mut collector = Collector::connect(server).await;
@@ -71,21 +43,6 @@ async fn append(server: &Server, head: log::Head, first: usize, count: usize) ->
     }
     collector.finish().await;
     head
-}
-
-/// Returns every record of the file at `path`, read strictly.
-fn records(path: &Path) -> Vec<Record> {
-    let mut reader = Reader::new();
-    reader.push(&fs::read(path).unwrap());
-    let mut records = Vec::new();
-    while let Some(event) = reader.next_event().unwrap() {
-        let Event::Record(record) = event else {
-            panic!("{event:?}");
-        };
-        records.push(record);
-    }
-    reader.finish().unwrap();
-    records
 }
 
 /// Returns the sections of `records`, each with the entries it holds.
@@ -462,24 +419,6 @@ async fn an_unarchiving_gives_back_every_entry_and_head_it_archived() {
     append(&server, head, 10, 1).await;
 }
 
-/// Writes `records` at `path` as an archive file, with a header and a
-/// trailer of the writer's own in place of theirs.
-fn rewritten(path: &Path, records: &[Record]) {
-    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
-    for record in records {
-        if !matches!(
-            record.body,
-            Some(record::Body::Header(_) | record::Body::Trailer(_))
-        ) {
-            writer.push(record).unwrap();
-        }
-    }
-    writer.finish().unwrap();
-    let mut out = Vec::new();
-    writer.drain_output(&mut out);
-    fs::write(path, out).unwrap();
-}
-
 /// Waits until no operation is in progress, and checks that the topic is
 /// archived with no log left of it, staged or in place.
 fn still_archived(dir: &Path) {
@@ -531,8 +470,8 @@ async fn an_archive_file_of_another_topic_changed_or_cut_short_is_refused() {
     ] {
         let path = dir.path().join(name);
         match name {
-            "elsewhere" => rewritten(&path, &elsewhere),
-            "changed" => rewritten(&path, &changed),
+            "elsewhere" => rewritten(&path, Kind::ArchiveFile, &elsewhere),
+            "changed" => rewritten(&path, Kind::ArchiveFile, &changed),
             _ => fs::write(&path, &whole[..whole.len() / 2]).unwrap(),
         }
         let refused = unarchive(dir.path(), &path);
@@ -543,20 +482,6 @@ async fn an_archive_file_of_another_topic_changed_or_cut_short_is_refused() {
     }
     succeeded(&unarchive(dir.path(), &file));
     append(&server, head, 5, 1).await;
-}
-
-/// Returns a line of about `len` letters no compressor shortens much,
-/// different for each `seed`.
-fn noise(seed: u64, len: usize) -> String {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(b'a' + u8::try_from(state % 26).unwrap())
-        })
-        .collect()
 }
 
 #[compio::test]
