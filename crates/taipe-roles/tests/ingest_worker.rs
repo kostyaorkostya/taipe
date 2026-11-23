@@ -973,3 +973,68 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
     assert_eq!(synced.removed_staged, [TOPIC]);
     assert_eq!(synced.ended_elsewhere.len(), 1);
 }
+
+/// Logs that list `OTHER` as staged and fail to remove it, or fail to list
+/// any staged log at all.
+struct StagedUnremovable {
+    logs: MemoryLogs,
+    listable: bool,
+}
+
+impl Logs for StagedUnremovable {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        self.logs.log(topic)
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Logs::create(&mut self.logs, topic)
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(topic)
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.topics()
+    }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        self.logs.staged(topic)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.move_staged(topic)
+    }
+
+    fn remove_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("busy"))
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        if self.listable {
+            Ok(vec![OTHER])
+        } else {
+            Err(StorageError::new("unlistable"))
+        }
+    }
+}
+
+#[test]
+fn staged_logs_that_cannot_be_listed_or_removed_fail_the_sync_and_are_tried_again() {
+    for listable in [true, false] {
+        let mut logs = StagedUnremovable {
+            logs: memory(&[TOPIC]),
+            listable,
+        };
+        let mut reader = registry(&[TOPIC]).reader();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+        let failed: Vec<Option<TopicId>> = worker
+            .sync()
+            .failed
+            .into_iter()
+            .map(|(topic, _)| topic)
+            .collect();
+        assert_eq!(failed, [listable.then_some(OTHER)]);
+        assert_eq!(worker.sync().failed.len(), 1);
+    }
+}
