@@ -183,6 +183,25 @@ async fn a_backup_restored_and_backed_up_again_is_the_same_bytes() {
     assert!(audit_records > usize::from(IDENTITIES));
     assert_eq!(printed["audit_records"], audit_records);
     wait_for(|| !marker.exists(), "the marker's removal");
+    let worker = server.pid_of("ingest-worker");
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(worker).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    wait_for(
+        || {
+            server.reported("spawned", 1).iter().any(|line| {
+                line["fields"]["role"] == "ingest-worker" && line["fields"]["pid"] != worker
+            })
+        },
+        "the ingest worker spawned again",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !marker.exists(),
+        "a restarted worker marked the restore again"
+    );
     drop(server);
 
     let again = Server::start_restoring(dir.path(), "");

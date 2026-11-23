@@ -77,10 +77,53 @@ pub fn control_path(data: &Path) -> PathBuf {
     control(data).join("registry").join(CONTROL_FILE)
 }
 
-/// Returns the marker the ingest worker makes when a restore begins under
-/// `data` and removes once it is finished.
+/// Returns the marker the starter makes when a restore begins under
+/// `data`, which the ingest worker removes once it is finished.
 pub fn restoring_marker(data: &Path) -> PathBuf {
     logs(data).join(".restoring")
+}
+
+/// Makes the marker of a restore under `data`, durably, before anything of
+/// the restore is stored.
+///
+/// # Errors
+///
+/// Returns the error of making or syncing it.
+pub fn mark_restoring(data: &Path) -> Result<(), StorageError> {
+    let marker = restoring_marker(data);
+    fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| StorageError::new(format!("{}: {error}", marker.display())))?;
+    sync_dir(&logs(data))
+}
+
+/// Removes the marker of a restore under `data`, durably.
+///
+/// # Errors
+///
+/// Returns the error of removing it or syncing its directory.
+pub fn unmark_restoring(data: &Path) -> Result<(), StorageError> {
+    let marker = restoring_marker(data);
+    match fs::remove_file(&marker) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(StorageError::new(format!("{}: {error}", marker.display())));
+        }
+        _ => {}
+    }
+    sync_dir(&logs(data))
+}
+
+/// Returns whether a restore under `data` is unfinished.
+///
+/// # Errors
+///
+/// Returns the error of looking for the marker, rather than take a marker
+/// that cannot be looked for as absent.
+pub fn is_restoring(data: &Path) -> Result<bool, StorageError> {
+    let marker = restoring_marker(data);
+    marker
+        .try_exists()
+        .map_err(|error| StorageError::new(format!("{}: {error}", marker.display())))
 }
 
 /// Returns where the log of `topic` lives under `data`.

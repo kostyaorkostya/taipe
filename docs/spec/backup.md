@@ -236,9 +236,10 @@ mode ([operations.md](../operations.md),
 [processes.md](processes.md)):
 
 1. The starter refuses restore mode unless the data directory is missing
-   or empty, and makes the trees. The ingest worker makes the marker
-   `logs/.restoring`. The starter refuses to start the server other than
-   in restore mode while the marker is there.
+   or empty, and makes the trees and the marker `logs/.restoring`, synced,
+   before it starts any process. The starter refuses to start the server
+   other than in restore mode while the marker is there, or cannot tell
+   whether it is.
 2. The admin CLI begins a restore, which the admin server admits only in
    restore mode and only while the audit log is empty. In restore mode
    the admin server admits no other operation and no change.

@@ -28,7 +28,7 @@ use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_log::report_failure;
-use taipe_sqlite::{Trees, restoring_marker};
+use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
 use tracing::{debug, error, info, warn};
@@ -276,6 +276,9 @@ impl Starter {
         config.validate()?;
         Self::check_mode(&config.data, restore)?;
         Trees::of(&config.data).create()?;
+        if restore {
+            mark_restoring(&config.data)?;
+        }
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
@@ -366,7 +369,7 @@ impl Starter {
             if held {
                 return Err(StartError::NotEmpty(data.to_owned()));
             }
-        } else if restoring_marker(data).exists() {
+        } else if is_restoring(data)? {
             return Err(StartError::Restoring(data.to_owned()));
         }
         Ok(())

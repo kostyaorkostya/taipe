@@ -130,8 +130,8 @@ pub enum RunError {
     Checkpointer(io::Error),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
-    #[error("cannot make or remove the marker of a restore: {0}")]
-    Marker(io::Error),
+    #[error("cannot remove the marker of a restore: {0}")]
+    Marker(StorageError),
 }
 
 fn report_checkpoint(path: &Path, error: &StorageError) {
@@ -173,23 +173,23 @@ pub fn ingest(
 }
 
 /// Runs the ingest worker of restore mode on the logs under `config.data`,
-/// with no front: makes the marker of a restore in progress, ticks every
-/// `config.ingest.sync` to store what the backup server hands over, and
-/// removes the marker once the restore is finished, until `stopped`
-/// receives or its sender is gone.
+/// with no front: ticks every `config.ingest.sync` to store what the backup
+/// server hands over, and removes the marker of the restore the starter
+/// made once the restore is finished, until `stopped` receives or its
+/// sender is gone.
 ///
 /// # Errors
 ///
 /// Returns [`RunError`] if a redaction rule is refused, the checkpointer
-/// does not start, or the marker cannot be made or removed.
+/// does not start, or the marker cannot be removed.
 pub fn ingest_restoring(
     config: IngestConfig,
     stopped: &std::sync::mpsc::Receiver<()>,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
-    let marker = taipe_sqlite::restoring_marker(&config.data);
     let mut registry = SqliteRegistryReader::new(&config.data);
     let mut handover = handover::DirectoryHandover::new(&config.data);
+    let data = config.data.clone();
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
         .checkpointer(
@@ -202,19 +202,12 @@ pub fn ingest_restoring(
     let mut worker =
         ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.restoring();
     let mut finished = false;
-    if !marker.exists() {
-        std::fs::File::create(&marker).map_err(RunError::Marker)?;
-        info!("restoring");
-    }
     loop {
         let taken = worker.tick_alone(Instant::now());
         let wait = worker.next_tick().unwrap_or(every);
         if taken.finished && !finished {
-            match std::fs::remove_file(&marker) {
-                Ok(()) => info!("restored"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(RunError::Marker(error)),
-            }
+            taipe_sqlite::unmark_restoring(&data).map_err(RunError::Marker)?;
+            info!("restored");
             finished = true;
         }
         match stopped.recv_timeout(wait) {
