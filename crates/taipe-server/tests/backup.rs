@@ -265,7 +265,7 @@ async fn an_archiving_not_confirmed_leaves_the_topic_written() {
         .registry()
         .unwrap();
     assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
-    append(&server, head, 5, 1).await;
+    written_again(dir.path(), &server, head).await;
 }
 
 /// Returns the two ends of a fresh pseudo-terminal: the side a test drives,
