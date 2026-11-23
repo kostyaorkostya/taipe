@@ -76,7 +76,11 @@ impl BackupClient {
 
     /// Takes what is to be sent to the server.
     pub fn drain_output(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.out);
+        if out.is_empty() {
+            std::mem::swap(out, &mut self.out);
+        } else {
+            out.append(&mut self.out);
+        }
     }
 
     /// Returns whether the server's `End` arrived.
@@ -135,9 +139,9 @@ impl BackupClient {
         if record.encoded_len() as u64 > self.max_record {
             return Err(SendError::TooLarge);
         }
-        let mut out = Vec::new();
-        framing::write(
-            &mut out,
+        let before = self.out.len();
+        let written = framing::write(
+            &mut self.out,
             record,
             |header| BackupClientMessage {
                 body: Some(backup_client_message::Body::Record(header)),
@@ -145,9 +149,11 @@ impl BackupClient {
             |data| BackupClientMessage {
                 body: Some(backup_client_message::Body::Data(data)),
             },
-        )
-        .map_err(|_| SendError::TooLarge)?;
-        self.out.append(&mut out);
+        );
+        if written.is_err() {
+            self.out.truncate(before);
+            return Err(SendError::TooLarge);
+        }
         if matches!(record.body, Some(record::Body::SectionEnd(_))) {
             self.storing = false;
         }

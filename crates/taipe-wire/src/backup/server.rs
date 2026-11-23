@@ -73,7 +73,11 @@ impl BackupServer {
 
     /// Takes what is to be sent to the client.
     pub fn drain_output(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.out);
+        if out.is_empty() {
+            std::mem::swap(out, &mut self.out);
+        } else {
+            out.append(&mut self.out);
+        }
     }
 
     /// Returns whether the server sent its last message, or the stream was
@@ -211,9 +215,9 @@ impl BackupServer {
         {
             return Ok(());
         }
-        let mut out = Vec::new();
-        framing::write(
-            &mut out,
+        let before = self.out.len();
+        let written = framing::write(
+            &mut self.out,
             record,
             |header| BackupServerMessage {
                 body: Some(backup_server_message::Body::Record(header)),
@@ -221,9 +225,11 @@ impl BackupServer {
             |data| BackupServerMessage {
                 body: Some(backup_server_message::Body::Data(data)),
             },
-        )?;
-        self.out.append(&mut out);
-        Ok(())
+        );
+        if written.is_err() {
+            self.out.truncate(before);
+        }
+        written
     }
 
     /// Reads the end of the client's stream.
