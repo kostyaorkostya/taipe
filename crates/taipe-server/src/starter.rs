@@ -46,6 +46,7 @@ use crate::{ConfigError, Process, Role, ServerConfig};
 const INGEST: &str = "ingest";
 const QUERY: &str = "query";
 const ADMIN: &str = "admin";
+const BACKUP: &str = "backup";
 /// Names of the sockets socket activation hands the starter, in the order
 /// systemfd passes them when it names none.
 pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN];
@@ -144,6 +145,8 @@ struct Shared {
     /// The admin socket, and its path if the starter bound it, to remove
     /// when it stops.
     admin: Option<(UnixListener, Option<PathBuf>)>,
+    /// The backup socket, and its path if the starter bound it.
+    backup: Option<(UnixListener, Option<PathBuf>)>,
     build: BuildId,
 }
 
@@ -157,6 +160,7 @@ enum Kind {
     Indexer,
     Verifier,
     Admin,
+    Backup,
 }
 
 impl Kind {
@@ -171,6 +175,7 @@ impl Kind {
             Process::Indexer => Self::Indexer,
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
+            Process::Backup => Self::Backup,
         }
     }
 }
@@ -259,7 +264,8 @@ impl Starter {
         let (key, public_key) = Self::open_keys(path, &config, credentials.as_deref())?;
         let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
         let query = listener(&mut activated, QUERY, config.listen.query)?;
-        let admin = admin_listener(&mut activated, config.listen.admin.as_deref())?;
+        let admin = unix_listener(&mut activated, ADMIN, config.listen.admin.as_deref())?;
+        let backup = unix_listener(&mut activated, BACKUP, config.listen.backup.as_deref())?;
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
@@ -275,14 +281,17 @@ impl Starter {
             ingest,
             query,
             admin,
+            backup,
             build: BuildId(build),
         };
         let has_admin = shared.admin.is_some();
+        let has_backup = shared.backup.is_some();
         let verifies = shared.config.verifier.enabled;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
             let runs = match kind {
                 Kind::Admin => has_admin,
+                Kind::Backup => has_backup,
                 Kind::Verifier => verifies,
                 Kind::Ingest | Kind::Query | Kind::Indexer => true,
             };
@@ -470,13 +479,16 @@ impl Starter {
             ingest = %self.shared.ingest.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
             query = %self.shared.query.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
             admin = self.shared.admin.is_some(),
+            backup = self.shared.backup.is_some(),
             "starting"
         );
         let ended = self.supervise();
-        if let Some((_, Some(path))) = &self.shared.admin
-            && let Err(error) = fs::remove_file(path)
-        {
-            warn!(%error, path = %path.display(), "cannot remove the admin socket");
+        for (name, socket) in [(ADMIN, &self.shared.admin), (BACKUP, &self.shared.backup)] {
+            if let Some((_, Some(path))) = socket
+                && let Err(error) = fs::remove_file(path)
+            {
+                warn!(%error, path = %path.display(), socket = name, "cannot remove the socket");
+            }
         }
         ended
     }
@@ -902,6 +914,12 @@ impl Starter {
                             .push(self.spawn(Process::Admin, &[(fds::LISTENER, admin.as_fd())])?);
                     }
                 }
+                Kind::Backup => {
+                    if let Some((backup, _)) = &shared.backup {
+                        members
+                            .push(self.spawn(Process::Backup, &[(fds::LISTENER, backup.as_fd())])?);
+                    }
+                }
             }
             Ok(())
         })();
@@ -1038,7 +1056,11 @@ impl Starter {
             for member in &mut group.members {
                 if matches!(
                     member.role,
-                    Process::IngestFront | Process::QueryFront | Process::Admin | Process::Verifier
+                    Process::IngestFront
+                        | Process::QueryFront
+                        | Process::Admin
+                        | Process::Backup
+                        | Process::Verifier
                 ) {
                     member.send_stop();
                 }
@@ -1262,27 +1284,28 @@ impl KeyFile {
     }
 }
 
-/// Returns the admin socket: the one socket activation handed over, or else
-/// one bound at `configured`, and then its path, to remove once the server
-/// stops; `None` if neither gives one.
-fn admin_listener(
+/// Returns the Unix socket `name`, the admin or the backup socket: the one
+/// socket activation handed over, or else one bound at `configured`, and then
+/// its path, to remove once the server stops; `None` if neither gives one.
+fn unix_listener(
     activated: &mut Inherited,
+    name: &'static str,
     configured: Option<&Path>,
 ) -> Result<Option<(UnixListener, Option<PathBuf>)>, StartError> {
-    if activated.has(ADMIN) {
-        return Ok(Some((activated.take_unix_listener(ADMIN)?, None)));
+    if activated.has(name) {
+        return Ok(Some((activated.take_unix_listener(name)?, None)));
     }
     let Some(path) = configured else {
         return Ok(None);
     };
-    let bound = bind_admin(path).map_err(|error| StartError::Listen { name: ADMIN, error })?;
+    let bound = bind_unix(path).map_err(|error| StartError::Listen { name, error })?;
     Ok(Some((bound, Some(path.to_owned()))))
 }
 
-/// Binds the admin socket at `path`, readable and writable by its owner
-/// alone, in place of a stale one a server left there. A socket another
-/// server still listens on is left alone, and binding fails.
-fn bind_admin(path: &Path) -> io::Result<UnixListener> {
+/// Binds a Unix socket at `path`, readable and writable by its owner alone,
+/// in place of a stale one a server left there. A socket another server
+/// still listens on is left alone, and binding fails.
+fn bind_unix(path: &Path) -> io::Result<UnixListener> {
     if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
         match UnixStream::connect(path) {
             Ok(_) => {
@@ -1441,7 +1464,8 @@ mod tests {
                 Kind::Query,
                 Kind::Indexer,
                 Kind::Verifier,
-                Kind::Admin
+                Kind::Admin,
+                Kind::Backup,
             ]
         );
     }
@@ -1482,20 +1506,20 @@ mod tests {
         }
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("admin.sock");
-        let live = bind_admin(&path).unwrap();
+        let live = bind_unix(&path).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let refused = bind_admin(&path).unwrap_err();
+        let refused = bind_unix(&path).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
         UnixStream::connect(&path).unwrap();
         drop(live);
-        let taken = bind_admin(&path).unwrap();
+        let taken = bind_unix(&path).unwrap();
         UnixStream::connect(&path).unwrap();
         drop(taken);
         fs::write(dir.path().join("file"), b"").unwrap();
-        assert!(bind_admin(&dir.path().join("file")).is_err());
+        assert!(bind_unix(&dir.path().join("file")).is_err());
         assert!(dir.path().join("file").is_file());
     }
 

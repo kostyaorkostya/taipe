@@ -192,6 +192,8 @@ impl Process {
             Self::QueryWorker => {
                 (config.query.worker.lanes.get() as u64).saturating_mul(Self::LANE_MEMORY)
             }
+            Self::Backup => taipe_roles::backup::Backup::READ_BYTES
+                .saturating_add(config.ingest.front.line_ceiling.get()),
             Self::IngestWorker | Self::IngestAcl | Self::QueryAcl | Self::Admin => 0,
         };
         Self::IDLE_MEMORY.saturating_add(held)

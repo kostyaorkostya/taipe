@@ -121,6 +121,9 @@ pub struct Listen {
     /// The path of the admin socket, which the starter makes readable and
     /// writable by its own user alone; unset for no admin server.
     pub admin: Option<PathBuf>,
+    /// The path of the backup socket, made as the admin socket is; unset
+    /// for no backup server.
+    pub backup: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]

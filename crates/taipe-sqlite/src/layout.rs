@@ -31,11 +31,18 @@ pub(crate) fn control(data: &Path) -> PathBuf {
     data.join("control")
 }
 
+/// Returns the tree holding the batches a restore or an unarchiving hands
+/// the ingest worker.
+pub(crate) fn incoming(data: &Path) -> PathBuf {
+    data.join("incoming")
+}
+
 /// The trees of a data directory, each with one writer.
 pub struct Trees {
     pub logs: PathBuf,
     pub indexes: PathBuf,
     pub control: PathBuf,
+    pub incoming: PathBuf,
 }
 
 impl Trees {
@@ -45,6 +52,7 @@ impl Trees {
             logs: logs(data),
             indexes: indexes(data),
             control: control(data),
+            incoming: incoming(data),
         }
     }
 
@@ -55,7 +63,7 @@ impl Trees {
     ///
     /// Returns the error of making a tree.
     pub fn create(&self) -> Result<(), StorageError> {
-        for tree in [&self.logs, &self.indexes, &self.control] {
+        for tree in [&self.logs, &self.indexes, &self.control, &self.incoming] {
             fs::create_dir_all(tree)
                 .map_err(|error| StorageError::new(format!("{}: {error}", tree.display())))?;
         }

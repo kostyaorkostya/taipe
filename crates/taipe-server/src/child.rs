@@ -224,6 +224,12 @@ impl Child {
                 )?;
                 Ok(())
             }
+            Process::Backup => {
+                let listener = self.fds.take_unix_listener(fds::LISTENER)?;
+                let ceiling = self.config.ingest.front.line_ceiling.get();
+                crate::backup(&self.config.data, &listener, ceiling, &self.control)?;
+                Ok(())
+            }
         }
     }
 

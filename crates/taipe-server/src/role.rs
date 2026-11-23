@@ -48,6 +48,7 @@ pub enum Process {
     Indexer,
     Verifier,
     Admin,
+    Backup,
 }
 
 impl Process {
@@ -65,6 +66,7 @@ impl Process {
     pub(crate) fn oom_score_adj(self, starter: i32) -> i32 {
         let rank = match self {
             Self::Verifier => 900,
+            Self::Backup => 850,
             Self::Indexer => 800,
             Self::QueryWorker => 600,
             Self::QueryFront => 400,
@@ -103,7 +105,8 @@ impl Process {
 
     /// Returns what this process keeps of the data directory at `data` and
     /// of the system, reporting to `sink`: each tree has one writer, and
-    /// only the fronts and the admin server accept connections.
+    /// only the fronts, the admin server and the backup server accept
+    /// connections.
     pub(crate) fn sandbox(self, data: &Path, sink: Sink) -> Sandbox {
         let trees = Trees::of(data);
         let sandbox = match self {
@@ -127,6 +130,12 @@ impl Process {
                 .allow(Syscalls::Files),
             Self::Admin => Sandbox::new()
                 .tree(trees.control, Tree::Write)
+                .allow(Syscalls::Files)
+                .allow(Syscalls::Accept),
+            Self::Backup => Sandbox::new()
+                .tree(trees.logs, Tree::Read)
+                .tree(trees.control, Tree::Read)
+                .tree(trees.incoming, Tree::Write)
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
         };
@@ -178,7 +187,7 @@ mod tests {
             Some((Process::Verifier, 200))
         );
         let indexer_within = |process| match process {
-            Process::Verifier | Process::Indexer => Some(100),
+            Process::Verifier | Process::Backup | Process::Indexer => Some(100),
             Process::QueryWorker => None,
             _ => Some(150),
         };
@@ -196,6 +205,7 @@ mod tests {
             Process::expendable(),
             [
                 Process::Verifier,
+                Process::Backup,
                 Process::Indexer,
                 Process::QueryWorker,
                 Process::QueryFront,
