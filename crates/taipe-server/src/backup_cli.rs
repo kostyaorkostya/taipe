@@ -254,6 +254,7 @@ pub(crate) fn unarchive(
         name: name.to_owned(),
     })?;
     let topic = begun.topic.ok_or(CliError::OtherKind)?;
+    let archived = begun.archived_end.ok_or(CliError::OtherKind)?;
     let mut file = Records::new(input.open()?);
     let not_archive = || CliError::NotArchive(input.name());
     if !file.starts_as(Kind::ArchiveFile)? {
@@ -263,7 +264,7 @@ pub(crate) fn unarchive(
         Some(record::Body::SectionStart(start)) => Section::from_record(start)?,
         _ => return Err(not_archive()),
     };
-    if section.topic != topic {
+    if section.topic != topic || section.end != archived {
         return Err(not_archive());
     }
     let mut backup = BackupConnection::open(backup_socket)?;

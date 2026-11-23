@@ -440,23 +440,29 @@ fn still_archived(dir: &Path) {
 }
 
 #[compio::test]
-async fn an_archive_file_of_another_topic_changed_or_cut_short_is_refused() {
+async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused() {
     let (dir, server) = serving();
     let head = append(&server, log::Head::empty(0), 0, 5).await;
     let file = dir.path().join("topic.archive");
     archived(dir.path(), &file);
     let records = records(&file);
 
-    let mut elsewhere = records.clone();
-    for record in &mut elsewhere {
-        if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
-            &mut record.body
-        {
-            let mut moved = Section::from_record(section.clone()).unwrap();
-            moved.topic = TopicId([2; 16]);
-            *section = moved.into_record();
+    let moved = |change: fn(&mut Section)| {
+        let mut moved = records.clone();
+        for record in &mut moved {
+            if let Some(
+                record::Body::SectionStart(section) | record::Body::SectionEnd(section),
+            ) = &mut record.body
+            {
+                let mut changed = Section::from_record(section.clone()).unwrap();
+                change(&mut changed);
+                *section = changed.into_record();
+            }
         }
-    }
+        moved
+    };
+    let elsewhere = moved(|section| section.topic = TopicId([2; 16]));
+    let earlier = moved(|section| section.end.lsn = Lsn(4));
     let mut changed = records.clone();
     let Some(record::Body::Entry(entry)) = &mut changed[3].body else {
         panic!("{:?}", changed[3]);
@@ -465,12 +471,14 @@ async fn an_archive_file_of_another_topic_changed_or_cut_short_is_refused() {
     let whole = fs::read(&file).unwrap();
     for (name, said) in [
         ("elsewhere", "not an archive file of the topic"),
+        ("earlier", "not an archive file of the topic"),
         ("changed", "does not end at LSN 5"),
         ("short", "not an archive file of the topic"),
     ] {
         let path = dir.path().join(name);
         match name {
             "elsewhere" => rewritten(&path, Kind::ArchiveFile, &elsewhere),
+            "earlier" => rewritten(&path, Kind::ArchiveFile, &earlier),
             "changed" => rewritten(&path, Kind::ArchiveFile, &changed),
             _ => fs::write(&path, &whole[..whole.len() / 2]).unwrap(),
         }
