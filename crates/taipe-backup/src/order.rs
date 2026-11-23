@@ -78,11 +78,6 @@ impl Order {
         Self::default()
     }
 
-    #[must_use]
-    pub fn kind(&self) -> Option<Kind> {
-        self.kind
-    }
-
     /// Returns the records taken so far.
     #[must_use]
     pub fn records(&self) -> u64 {
@@ -197,5 +192,154 @@ impl Order {
         } else {
             Err(OrderError::NoTrailer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use taipe_proto::admin::v1::{AuditRecord, LogEnd};
+    use taipe_proto::backup::v1::{Dictionary, Entry, Header, Trailer};
+
+    use super::*;
+
+    fn body(body: record::Body) -> Record {
+        Record { body: Some(body) }
+    }
+
+    fn section(topic: u8, lsn: u64) -> Section {
+        Section {
+            topic: Bytes::from(vec![topic; 16]),
+            end: Some(LogEnd {
+                lsn,
+                topic_chain: Bytes::from(vec![0; 32]),
+            }),
+        }
+    }
+
+    fn audit(seq: u64) -> Record {
+        body(record::Body::AuditRecord(AuditRecord {
+            seq,
+            ..AuditRecord::default()
+        }))
+    }
+
+    fn start(topic: u8) -> Record {
+        body(record::Body::SectionStart(section(topic, 1)))
+    }
+
+    fn end(topic: u8, lsn: u64) -> Record {
+        body(record::Body::SectionEnd(section(topic, lsn)))
+    }
+
+    fn trailer(records: u64) -> Record {
+        body(record::Body::Trailer(Trailer { records }))
+    }
+
+    /// Takes `records` after a header of `kind`, returning the error of the
+    /// first refused.
+    fn after_header(kind: Kind, records: &[Record]) -> Result<Order, OrderError> {
+        let mut order = Order::new();
+        order.push(&kind.header())?;
+        for record in records {
+            order.push(record)?;
+        }
+        Ok(order)
+    }
+
+    #[test]
+    fn a_file_starts_with_a_header_of_a_known_kind_and_version() {
+        let mut order = Order::new();
+        assert_eq!(order.push(&start(1)), Err(OrderError::NoHeader));
+        assert_eq!(
+            order.push(&Record { body: None }),
+            Err(OrderError::UnknownBody)
+        );
+        for header in [
+            Header {
+                kind: 0,
+                version: 1,
+            },
+            Header {
+                kind: 1,
+                version: 2,
+            },
+        ] {
+            assert_eq!(
+                order.push(&body(record::Body::Header(header))),
+                Err(OrderError::UnknownHeader)
+            );
+        }
+        assert_eq!(order.records(), 0);
+        order.push(&Kind::Backup.header()).unwrap();
+        assert_eq!(
+            order.push(&Kind::Backup.header()),
+            Err(OrderError::OutOfPlace("header"))
+        );
+    }
+
+    #[test]
+    fn audit_records_follow_each_other_from_one_and_precede_the_sections() {
+        assert_eq!(
+            after_header(Kind::Backup, &[audit(1), audit(3)]).err(),
+            Some(OrderError::AuditSeq { seq: 3, last: 1 })
+        );
+        assert_eq!(
+            after_header(Kind::Backup, &[audit(2)]).err(),
+            Some(OrderError::AuditSeq { seq: 2, last: 0 })
+        );
+        assert_eq!(
+            after_header(Kind::Backup, &[start(1), end(1, 1), audit(1)]).err(),
+            Some(OrderError::OutOfPlace("audit record"))
+        );
+    }
+
+    #[test]
+    fn sections_follow_in_topic_order_and_end_as_they_started() {
+        assert_eq!(
+            after_header(Kind::Backup, &[start(2), end(2, 1), start(2)]).err(),
+            Some(OrderError::TopicOrder)
+        );
+        assert_eq!(
+            after_header(Kind::Backup, &[start(2), end(2, 1), start(1)]).err(),
+            Some(OrderError::TopicOrder)
+        );
+        assert_eq!(
+            after_header(Kind::Backup, &[start(1), end(1, 2)]).err(),
+            Some(OrderError::SectionEnd)
+        );
+        assert_eq!(
+            after_header(Kind::Backup, &[start(1), start(2)]).err(),
+            Some(OrderError::OutOfPlace("section start"))
+        );
+        for misplaced in [
+            body(record::Body::Dictionary(Dictionary::default())),
+            body(record::Body::Entry(Entry::default())),
+            end(1, 1),
+        ] {
+            assert!(matches!(
+                after_header(Kind::Backup, &[misplaced]),
+                Err(OrderError::OutOfPlace(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_trailer_counts_the_records_before_it_and_ends_the_file() {
+        assert_eq!(
+            after_header(Kind::Backup, &[audit(1), trailer(3)]).err(),
+            Some(OrderError::TrailerCount {
+                counted: 3,
+                read: 2
+            })
+        );
+        let mut order = after_header(Kind::Backup, &[audit(1)]).unwrap();
+        assert_eq!(order.finish(), Err(OrderError::NoTrailer));
+        order.push(&trailer(2)).unwrap();
+        assert_eq!(order.finish(), Ok(()));
+        assert_eq!(
+            order.push(&trailer(3)),
+            Err(OrderError::OutOfPlace("trailer"))
+        );
     }
 }

@@ -446,4 +446,46 @@ fn records_convert_to_the_core_types_and_back() {
     let mut endless = section(1).into_record();
     endless.end = None;
     assert!(Section::from_record(endless).is_err());
+    let mut nameless = section(1).into_record();
+    nameless.topic = Bytes::from_static(&[1; 15]);
+    assert!(Section::from_record(nameless).is_err());
+    let mut anonymous = entry(0, 10).into_record();
+    anonymous.identity = Bytes::from_static(&[1; 17]);
+    assert!(section::Entry::from_record(anonymous).is_err());
+}
+
+#[test]
+fn a_zstd_chunk_decoding_to_another_length_than_declared_is_refused() {
+    let mut data = Vec::new();
+    prost::Message::encode_length_delimited(&Kind::Backup.header(), &mut data).unwrap();
+    let frame = zstd::bulk::compress(&data, 3).unwrap();
+    for declared in [data.len() as u64 - 1, data.len() as u64 + 1] {
+        let header = Header::of(Codec::Zstd, 1, &frame, declared);
+        let mut reader = Reader::default();
+        reader.push(&[header.encode().as_slice(), &frame].concat());
+        assert!(
+            matches!(
+                reader.next_event(),
+                Err(ReadError::Chunk {
+                    error: ChunkError::Decode(_),
+                    ..
+                })
+            ),
+            "declared {declared}"
+        );
+    }
+}
+
+#[test]
+fn no_chunk_is_empty_when_a_part_ends_as_its_chunk_fills() {
+    let start = prost::Message::encoded_len(&records(0, &[vec![]])[0]);
+    let below = Writer::CHUNK_BYTES - start;
+    for len in below - 200..below {
+        let (bytes, written) = write(&records(0, &[vec![len], vec![3]]), false);
+        assert!(
+            chunks(&bytes).iter().all(|(.., header)| header.records > 0),
+            "{len}"
+        );
+        assert_eq!(read_records(&bytes).unwrap(), written);
+    }
 }

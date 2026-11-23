@@ -169,3 +169,65 @@ fn a_file_cut_short_fails_the_print_after_what_it_holds() {
     let said = String::from_utf8(output.stderr).unwrap();
     assert!(said.contains("cut short"), "{said}");
 }
+
+#[test]
+fn a_missing_file_fails_the_print() {
+    let dir = TempDir::new().unwrap();
+    let output = print(&dir.path().join("absent"), false);
+    assert_eq!(output.status.code(), Some(1));
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("absent"), "{said}");
+}
+
+#[test]
+fn an_archive_file_is_printed_as_one() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("archive");
+    let section = Section {
+        topic: TopicId([1; 16]),
+        end: End {
+            lsn: Lsn(0),
+            topic_chain: TopicId([1; 16]).seed(),
+        },
+    }
+    .into_record();
+    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
+    writer
+        .push(&body(record::Body::SectionStart(section.clone())))
+        .unwrap();
+    writer
+        .push(&body(record::Body::SectionEnd(section)))
+        .unwrap();
+    writer.finish().unwrap();
+    let mut bytes = Vec::new();
+    writer.drain_output(&mut bytes);
+    std::fs::write(&file, bytes).unwrap();
+    let output = print(&file, false);
+    assert!(output.status.success());
+    assert_eq!(lines(&output)[0]["header"]["kind"], "archive_file");
+}
+
+#[test]
+fn a_record_that_does_not_convert_fails_the_print() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("backup");
+    let mut data = Vec::new();
+    for record in [
+        Kind::Backup.header(),
+        body(record::Body::AuditRecord(
+            taipe_proto::admin::v1::AuditRecord {
+                seq: 1,
+                ..Default::default()
+            },
+        )),
+    ] {
+        prost::Message::encode_length_delimited(&record, &mut data).unwrap();
+    }
+    let header = taipe_backup::Header::of(taipe_backup::Codec::None, 2, &data, data.len() as u64);
+    std::fs::write(&file, [header.encode().as_slice(), &data].concat()).unwrap();
+    let output = print(&file, false);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(lines(&output).len(), 1);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("missing"), "{said}");
+}

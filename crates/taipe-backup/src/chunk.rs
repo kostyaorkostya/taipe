@@ -145,3 +145,17 @@ impl Header {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_naming_an_unknown_codec_is_refused() {
+        let mut header = Header::of(Codec::None, 1, b"x", 1).encode();
+        header[40..44].copy_from_slice(&7u32.to_le_bytes());
+        let digest = blake3::keyed_hash(&HEADER_KEY, &header[40..]);
+        header[8..40].copy_from_slice(digest.as_bytes());
+        assert_eq!(Header::decode(&header), Err(ChunkError::Codec(7)));
+    }
+}

@@ -18,6 +18,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+zstd.workspace = true
 proptest.workspace = true
 
 [lints]

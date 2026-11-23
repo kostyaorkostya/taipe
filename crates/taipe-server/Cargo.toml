@@ -38,6 +38,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+prost.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
 taipe.workspace = true
