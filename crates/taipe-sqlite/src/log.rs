@@ -9,9 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use taipe_core::log::backend::Commit;
 use taipe_core::log::{
     Dictionary, Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn,
-    ReadLimit, Report, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
-    Trained,
+    ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
+    Trainable, Trained,
 };
+use taipe_core::registry::OperationId;
 use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -90,7 +91,7 @@ impl SqliteLog {
     fn store_commit(&mut self, commit: &Commit) -> Result<Stored> {
         let writer = Writer::begin(&mut self.db)?;
         let stored = writer.store(&mut self.encoder, commit)?;
-        if matches!(stored, Stored::Committed(_)) {
+        if let Stored::Committed(_) = stored {
             writer.commit()?;
         }
         Ok(stored)
@@ -128,6 +129,31 @@ impl SqliteLog {
             return Ok(None);
         }
         Ok(Some(rows.into_iter().map(|(_, digest)| digest).collect()))
+    }
+
+    /// Records the log's end as where its writer stopped for `operation`,
+    /// reading the end in the same transaction.
+    fn record_stop(&mut self, operation: OperationId) -> Result<Stopped> {
+        let seed = self.db.seed();
+        let tx = self
+            .db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stopped = Stopped {
+            end: LogDb::end_of(&tx, seed)?,
+            operation,
+        };
+        tx.prepare_cached(
+            "UPDATE topic
+             SET stopped_lsn = :lsn, stopped_chain = :chain, stopped_operation = :operation",
+        )?
+        .execute(named_params! {
+            ":lsn": stopped.end.lsn.0,
+            ":chain": stopped.end.topic_chain.as_bytes(),
+            ":operation": stopped.operation.0,
+        })?;
+        tx.commit()?;
+        Ok(stopped)
     }
 
     fn stored_trainable(&self) -> Result<Trainable> {
@@ -214,10 +240,33 @@ impl LogWrite for SqliteLog {
     }
 
     fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+        if LogRead::stopped(&self.db)?.is_some() {
+            return Err(StorageError::new("the log is stopped"));
+        }
         if !self.ends_with_dictionary(trained, Digest::of(&bytes))? {
             self.insert_dictionary(trained, &bytes)?;
         }
         Ok(())
+    }
+
+    fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError> {
+        Ok(self.record_stop(operation)?)
+    }
+
+    fn resume(&mut self) -> Result<(), StorageError> {
+        self.db
+            .conn()
+            .prepare_cached(
+                "UPDATE topic
+                 SET stopped_lsn = NULL, stopped_chain = NULL, stopped_operation = NULL",
+            )
+            .and_then(|mut statement| statement.execute([]))
+            .map_err(crate::error::Error::from)?;
+        Ok(())
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        LogRead::stopped(&self.db)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError> {
@@ -228,7 +277,7 @@ impl LogWrite for SqliteLog {
     /// on with it.
     fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
         let trainable = self.stored_trainable()?;
-        if !trainable.trains_at(trained) {
+        if LogRead::stopped(&self.db)?.is_some() || !trainable.trains_at(trained) {
             return Ok(None);
         }
         let mut taken = Sample::new(sample, trainable);
@@ -259,6 +308,10 @@ impl LogRead for SqliteLog {
 
     fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
         self.db.dictionaries(after)
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        LogRead::stopped(&self.db)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
@@ -329,6 +382,9 @@ impl<'c> Writer<'c> {
     /// rather than from a cache, so a rolled-back append leaves nothing ahead
     /// of the database.
     fn store(&self, encoder: &mut Encoder, commit: &Commit) -> Result<Stored> {
+        if let Some(stopped) = LogDb::stopped_on(&self.tx)? {
+            return Ok(Stored::Stopped(stopped));
+        }
         let end = LogDb::end_of(&self.tx, self.seed)?;
         if end != commit.after() {
             return Ok(Stored::Moved(end));

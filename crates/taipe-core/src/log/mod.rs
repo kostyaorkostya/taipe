@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 
+use crate::registry::OperationId;
+
 pub use chain::Digest;
 pub use memory::{MemoryLog, MemoryLogs};
 pub use redact::{PLACEHOLDER, Redact, Unredacted};
@@ -60,6 +62,16 @@ pub trait LogWrite {
     /// `trained`, or the store fails.
     fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError>;
 
+    /// Records that the log's writer stopped at the log's end for
+    /// `operation`, in place of any such record. Until [`resume`](Self::resume)
+    /// the log stores nothing and trains nothing.
+    fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError>;
+
+    /// Removes the record [`stop`](Self::stop) made, if there is one.
+    fn resume(&mut self) -> Result<(), StorageError>;
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
+
     /// Appends `append` to `stream` if it continues the stream's current
     /// generation or starts the next one. Each line is redacted with
     /// `redact` before it is stored.
@@ -69,8 +81,9 @@ pub trait LogWrite {
     /// Returns [`AppendError::Corrupt`] if the chain over `append.lines`
     /// starting from `append.before` is not `append.after`,
     /// [`AppendError::InvalidStub`] if a stub keeps no fewer bytes than its
-    /// line, and [`AppendError::Storage`] if the store fails. In every case
-    /// nothing is stored.
+    /// line, [`AppendError::Stopped`] if the log is stopped, and
+    /// [`AppendError::Storage`] if the store fails. In every case nothing is
+    /// stored.
     fn append(
         &mut self,
         stream: &StreamId,
@@ -79,6 +92,9 @@ pub trait LogWrite {
     ) -> Result<Appended, AppendError> {
         let verified = append.verify(redact)?;
         loop {
+            if let Some(stopped) = self.stopped()? {
+                return Err(AppendError::Stopped(stopped));
+            }
             let end = self.end()?;
             let head = self.head(stream)?;
             let verdict = verified.decide(head, |offset, count| {
@@ -91,7 +107,7 @@ pub trait LogWrite {
             };
             match self.store(&verified.commit(stream, head, end))? {
                 Stored::Committed(_) => return Ok(Appended::Committed(verified.end(base))),
-                Stored::Moved(_) => {}
+                Stored::Moved(_) | Stored::Stopped(_) => {}
             }
         }
     }
@@ -100,7 +116,8 @@ pub trait LogWrite {
 
     /// Trains how the log stores the lines appended from now on, on what
     /// [`Sampling`] takes of its entries within `sample` bytes. Returns
-    /// `None` without training unless [`Trainable::trains_at`] `trained`.
+    /// `None` without training unless [`Trainable::trains_at`] `trained` and
+    /// the log is not stopped.
     ///
     /// # Errors
     ///
@@ -161,6 +178,8 @@ pub trait LogRead {
     /// the store fails.
     fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError>;
 
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
+
     /// Returns the topic chain up to and including `lsn`: the empty chain for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
@@ -202,12 +221,22 @@ pub struct Dictionary {
     pub bytes: Bytes,
 }
 
+/// Where a log's writer stopped, and the operation it stopped for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Stopped {
+    pub end: End,
+    pub operation: OperationId,
+}
+
 /// The outcome of [`LogWrite::store`]: where the log ends after the commit,
-/// or, when it ended elsewhere and nothing was stored, where it ends.
+/// or why nothing was stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stored {
     Committed(End),
+    /// The log ends elsewhere, or a stream is at another head.
     Moved(End),
+    Stopped(Stopped),
 }
 
 /// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the
@@ -595,6 +624,8 @@ pub enum AppendError {
     Corrupt(#[from] Corrupt),
     #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
     InvalidStub { kept: u64, len: u64 },
+    #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
+    Stopped(Stopped),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

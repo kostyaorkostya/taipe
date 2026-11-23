@@ -330,6 +330,10 @@ mod tests {
             self.log.dictionaries(after)
         }
 
+        fn stopped(&self) -> Result<Option<taipe_core::log::Stopped>, StorageError> {
+            LogRead::stopped(self.log)
+        }
+
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
             self.log.topic_chain(lsn)
         }

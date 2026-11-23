@@ -515,6 +515,10 @@ mod tests {
             Err(StorageError::new("failing"))
         }
 
+        fn stopped(&self) -> Result<Option<crate::log::Stopped>, StorageError> {
+            Err(StorageError::new("failing"))
+        }
+
         fn topic_chain(&self, _: Lsn) -> Result<Option<Digest>, StorageError> {
             Err(StorageError::new("failing"))
         }

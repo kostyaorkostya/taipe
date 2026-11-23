@@ -235,7 +235,12 @@ CREATE TABLE entries (
 
 CREATE TABLE topic (
     id BLOB NOT NULL CHECK (length(id) = 16),
-    trainable INTEGER NOT NULL DEFAULT 0
+    trainable INTEGER NOT NULL DEFAULT 0,
+    stopped_lsn INTEGER,
+    stopped_chain BLOB CHECK (length(stopped_chain) = 32),
+    stopped_operation BLOB CHECK (length(stopped_operation) = 16),
+    CHECK ((stopped_lsn IS NULL) = (stopped_chain IS NULL)
+           AND (stopped_lsn IS NULL) = (stopped_operation IS NULL))
 ) STRICT;
 ",
 );

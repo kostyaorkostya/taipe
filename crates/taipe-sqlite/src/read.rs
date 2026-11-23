@@ -8,8 +8,9 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
     Dictionary, Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem,
-    ReadLimit, Report, Scrub, StorageError, StreamId, TopicId, TopicProblem,
+    ReadLimit, Report, Scrub, Stopped, StorageError, StreamId, TopicId, TopicProblem,
 };
+use taipe_core::registry::OperationId;
 
 use crate::codec::{Decoder, DictionaryId};
 use crate::error::Result;
@@ -79,6 +80,24 @@ impl LogDb {
                 lsn: Lsn(0),
                 topic_chain: seed,
             }))
+    }
+
+    /// Returns where the writer of the log on `conn` stopped, if it did.
+    pub fn stopped_on(conn: &Connection) -> rusqlite::Result<Option<Stopped>> {
+        conn.prepare_cached(
+            "SELECT stopped_lsn, stopped_chain, stopped_operation FROM topic
+             WHERE stopped_lsn IS NOT NULL",
+        )?
+        .query_row([], |row| {
+            Ok(Stopped {
+                end: End {
+                    lsn: Lsn(row.get("stopped_lsn")?),
+                    topic_chain: row.digest("stopped_chain")?,
+                },
+                operation: OperationId(row.get("stopped_operation")?),
+            })
+        })
+        .optional()
     }
 
     pub fn latest_dictionary(&self) -> Result<Option<(DictionaryId, Vec<u8>)>> {
@@ -469,6 +488,10 @@ impl LogRead for LogDb {
 
     fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
         Ok(self.placed_dictionaries(after)?)
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        Ok(Self::stopped_on(&self.conn).map_err(crate::error::Error::from)?)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

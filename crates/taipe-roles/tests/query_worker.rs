@@ -378,6 +378,10 @@ impl LogRead for RolledBack {
         self.before.dictionaries(after)
     }
 
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        LogRead::stopped(&self.before)
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.before.topic_chain(lsn)
     }

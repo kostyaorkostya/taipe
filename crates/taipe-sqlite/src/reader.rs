@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Dictionary, Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub,
+    Dictionary, Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped,
     StorageError, StreamId, TopicId,
 };
 
@@ -75,6 +75,10 @@ impl LogRead for SqliteReader {
         retry_recovery(|| self.db.dictionaries(after.clone()))
     }
 
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        retry_recovery(|| self.db.stopped())
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         retry_recovery(|| self.db.topic_chain(lsn))
     }
@@ -96,7 +100,7 @@ mod tests {
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
         Dictionary, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind,
-        ReadLimit, Report, Scrub, StorageError, Stored, StreamId, TopicId, TopicProblem,
+        ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem,
         TrainError, Trainable, Trained,
     };
     use tempfile::TempDir;
@@ -140,6 +144,21 @@ mod tests {
             self.writer.store_dictionary(trained, bytes)
         }
 
+        fn stop(
+            &mut self,
+            operation: taipe_core::registry::OperationId,
+        ) -> Result<Stopped, StorageError> {
+            self.writer.stop(operation)
+        }
+
+        fn resume(&mut self) -> Result<(), StorageError> {
+            self.writer.resume()
+        }
+
+        fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+            LogWrite::stopped(&self.writer)
+        }
+
         fn trainable(&self) -> Result<Trainable, StorageError> {
             self.writer.trainable()
         }
@@ -169,6 +188,10 @@ mod tests {
 
         fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
             self.reader.dictionaries(after)
+        }
+
+        fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+            LogRead::stopped(&self.reader)
         }
 
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

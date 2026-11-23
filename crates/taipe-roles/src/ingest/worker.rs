@@ -354,6 +354,9 @@ impl From<log::AppendError> for AppendError {
             log::AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
             log::AppendError::InvalidStub { kept, len } => Self::InvalidStub { kept, len },
             log::AppendError::Storage(error) => error.into(),
+            stopped @ log::AppendError::Stopped(_) => {
+                Self::Log(LogError::Storage(stopped.to_string()))
+            }
         }
     }
 }

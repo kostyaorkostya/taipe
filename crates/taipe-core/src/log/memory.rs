@@ -4,10 +4,12 @@ use std::ops::Range;
 use super::backend::{Commit, GenerationCheck, TopicCheck};
 use bytes::Bytes;
 
+use crate::registry::OperationId;
+
 use super::{
     Dictionary, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit,
-    Report, Sampling, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
-    Trained,
+    Report, Sampling, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
+    Trainable, Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -66,6 +68,7 @@ pub struct MemoryLog {
     streams: HashMap<StreamId, Vec<Generation>>,
     trainable: Trainable,
     dictionaries: Vec<Dictionary>,
+    stopped: Option<Stopped>,
 }
 
 #[derive(Debug)]
@@ -83,6 +86,7 @@ impl MemoryLog {
             streams: HashMap::new(),
             trainable: Trainable::default(),
             dictionaries: Vec::new(),
+            stopped: None,
         }
     }
 
@@ -154,6 +158,9 @@ impl LogWrite for MemoryLog {
     }
 
     fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+        if let Some(stopped) = self.stopped {
+            return Ok(Stored::Stopped(stopped));
+        }
         let end = self.current_end();
         if end != commit.after()
             || commit
@@ -185,6 +192,9 @@ impl LogWrite for MemoryLog {
 
     /// Keeps the dictionary without compressing anything with it.
     fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+        if self.stopped.is_some() {
+            return Err(StorageError::new("the log is stopped"));
+        }
         let dictionary = Dictionary {
             after: self.current_end().lsn,
             trained,
@@ -207,13 +217,31 @@ impl LogWrite for MemoryLog {
         Ok(())
     }
 
+    fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError> {
+        let stopped = Stopped {
+            end: self.current_end(),
+            operation,
+        };
+        self.stopped = Some(stopped);
+        Ok(stopped)
+    }
+
+    fn resume(&mut self) -> Result<(), StorageError> {
+        self.stopped = None;
+        Ok(())
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        Ok(self.stopped)
+    }
+
     fn trainable(&self) -> Result<Trainable, StorageError> {
         Ok(self.trainable)
     }
 
     /// Makes no dictionary, but samples and keeps the numbers as a store does.
     fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
-        if !self.trainable.trains_at(trained) {
+        if self.stopped.is_some() || !self.trainable.trains_at(trained) {
             return Ok(None);
         }
         let mut sampling = Sampling::new(sample);
@@ -263,6 +291,10 @@ impl LogRead for MemoryLog {
             .filter(|dictionary| after.contains(&dictionary.after))
             .cloned()
             .collect())
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        Ok(self.stopped)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
@@ -334,7 +366,8 @@ mod tests {
     use crate::log::conformance::stream;
     use crate::log::{
         Append, Appended, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
-        StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained, Unredacted,
+        Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
+        Unredacted,
     };
 
     fn memory_log() -> MemoryLog {
@@ -382,6 +415,21 @@ mod tests {
 
         fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
             self.log.store_dictionary(trained, bytes)
+        }
+
+        fn stop(
+            &mut self,
+            operation: crate::registry::OperationId,
+        ) -> Result<Stopped, StorageError> {
+            self.log.stop(operation)
+        }
+
+        fn resume(&mut self) -> Result<(), StorageError> {
+            self.log.resume()
+        }
+
+        fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+            LogWrite::stopped(&self.log)
         }
 
         fn trainable(&self) -> Result<Trainable, StorageError> {
@@ -477,6 +525,21 @@ mod tests {
 
         fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
             self.log.store_dictionary(trained, bytes)
+        }
+
+        fn stop(
+            &mut self,
+            operation: crate::registry::OperationId,
+        ) -> Result<Stopped, StorageError> {
+            self.log.stop(operation)
+        }
+
+        fn resume(&mut self) -> Result<(), StorageError> {
+            self.log.resume()
+        }
+
+        fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+            LogWrite::stopped(&self.log)
         }
 
         fn trainable(&self) -> Result<Trainable, StorageError> {

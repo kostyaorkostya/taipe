@@ -454,6 +454,21 @@ impl LogWrite for ReportingLog {
         self.log.store_dictionary(trained, bytes)
     }
 
+    fn stop(
+        &mut self,
+        operation: taipe_core::registry::OperationId,
+    ) -> Result<log::Stopped, StorageError> {
+        self.log.stop(operation)
+    }
+
+    fn resume(&mut self) -> Result<(), StorageError> {
+        self.log.resume()
+    }
+
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        LogWrite::stopped(&self.log)
+    }
+
     fn trainable(&self) -> Result<log::Trainable, StorageError> {
         self.log.trainable()
     }

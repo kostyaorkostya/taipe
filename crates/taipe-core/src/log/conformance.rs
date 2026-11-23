@@ -16,8 +16,9 @@ use super::backend::{Commit, Verified};
 use super::{
     Append, AppendError, Appended, Corrupt, Dictionary, Digest, End, Entry, EntryMeta, Harness,
     Head, IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
-    Redact, Report, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
+    Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
 };
+use crate::registry::OperationId;
 
 #[macro_export]
 macro_rules! log_conformance {
@@ -67,6 +68,9 @@ macro_rules! log_conformance {
             a_commit_of_several_streams_stores_as_their_appends,
             a_dictionary_is_read_back_where_it_was_placed,
             a_dictionary_placed_twice_is_placed_once,
+            a_stopped_log_stores_and_trains_nothing_and_still_reads,
+            a_resumed_log_stores_again,
+            a_second_stop_names_the_later_operation,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -1028,7 +1032,10 @@ pub fn a_dictionary_is_read_back_where_it_was_placed(log: &mut dyn Log) {
         trained: 7,
         bytes,
     };
-    assert_eq!(dictionaries(log, Lsn(0)..Lsn::MAX), std::slice::from_ref(&placed));
+    assert_eq!(
+        dictionaries(log, Lsn(0)..Lsn::MAX),
+        std::slice::from_ref(&placed)
+    );
     assert_eq!(dictionaries(log, Lsn(3)..Lsn(4)), [placed]);
     assert_eq!(dictionaries(log, Lsn(0)..Lsn(3)), []);
     assert_eq!(dictionaries(log, Lsn(4)..Lsn::MAX), []);
@@ -1057,6 +1064,75 @@ pub fn a_dictionary_placed_twice_is_placed_once(log: &mut dyn Log) {
         .collect();
     assert_eq!(placed, [(Lsn(3), 7), (Lsn(5), 9)]);
     assert_eq!(trainable(log).trained, 9);
+}
+
+const OPERATION: OperationId = OperationId([0x0e; 16]);
+
+fn stopped(log: &dyn Log) -> Option<Stopped> {
+    let stopped = LogRead::stopped(log).expect("stopped");
+    assert_eq!(LogWrite::stopped(log).expect("stopped"), stopped);
+    stopped
+}
+
+pub fn a_stopped_log_stores_and_trains_nothing_and_still_reads(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    push_records(log, &records(0, 400));
+    let end = end_of(log);
+    let before = (all(log), trainable(log));
+    assert_eq!(stopped(log), None);
+
+    let stop = log.stop(OPERATION).expect("stop");
+    assert_eq!(
+        stop,
+        Stopped {
+            end,
+            operation: OPERATION
+        }
+    );
+    assert_eq!(stopped(log), Some(stop));
+    let next = Append::continuing(head_of(log, &s).expect("head"), harness("test"), lines(B));
+    assert!(matches!(
+        log.append(&s, next.clone(), &RedactSecret),
+        Err(AppendError::Stopped(found)) if found == stop
+    ));
+    let laid = verified(next).commit(&s, head_of(log, &s), end);
+    assert_eq!(store(log, &laid), Stored::Stopped(stop));
+    assert!(matches!(log.train(0, MIB), Ok(None)));
+    assert!(log.store_dictionary(1, dictionary("stopped ")).is_err());
+
+    assert_eq!((all(log), trainable(log)), before);
+    assert_eq!(end_of(log), end);
+    assert_eq!(dictionaries(log, Lsn(0)..Lsn::MAX), []);
+    log.resume().expect("resume");
+    assert!(matches!(log.train(0, MIB), Ok(Some(_))));
+}
+
+pub fn a_resumed_log_stores_again(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    log.stop(OPERATION).expect("stop");
+    log.resume().expect("resume");
+    assert_eq!(stopped(log), None);
+    commit(log, &s, after(head, B));
+    assert_eq!(all(log).len(), A.len() + B.len());
+    log.resume().expect("resume");
+    assert_eq!(stopped(log), None);
+}
+
+pub fn a_second_stop_names_the_later_operation(log: &mut dyn Log) {
+    seed_stream(log);
+    let end = end_of(log);
+    log.stop(OPERATION).expect("stop");
+    let later = OperationId([0x0f; 16]);
+    let stop = log.stop(later).expect("stop");
+    assert_eq!(
+        stop,
+        Stopped {
+            end,
+            operation: later
+        }
+    );
+    assert_eq!(stopped(log), Some(stop));
 }
 
 const TOPIC_A: TopicId = TopicId([0xa; 16]);

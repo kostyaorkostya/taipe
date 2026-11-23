@@ -384,6 +384,21 @@ impl LogWrite for UnreadableLog {
         self.0.store_dictionary(trained, bytes)
     }
 
+    fn stop(
+        &mut self,
+        operation: taipe_core::registry::OperationId,
+    ) -> Result<log::Stopped, StorageError> {
+        self.0.stop(operation)
+    }
+
+    fn resume(&mut self) -> Result<(), StorageError> {
+        self.0.resume()
+    }
+
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        LogWrite::stopped(&self.0)
+    }
+
     fn trainable(&self) -> Result<Trainable, StorageError> {
         Err(StorageError::new("unreadable"))
     }
