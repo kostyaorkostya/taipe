@@ -835,3 +835,41 @@ fn a_server_sends_records_only_for_a_read_and_answers_none_after_a_violation() {
     server.drain_output(&mut after);
     assert_eq!(after, []);
 }
+
+#[test]
+fn a_client_sends_its_end_once_and_nothing_after_it() {
+    let mut client = BackupClient::new(BOUND);
+    assert!(!client.is_ended());
+    client.finish();
+    client.finish();
+    assert!(matches!(
+        client.send(OPERATION, BackupRequest::FinishRestore),
+        Err(SendError::Ended)
+    ));
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    let mut reader = MessageReader::new();
+    reader.push(&out);
+    let mut ends = 0;
+    while let Some(message) = reader.next_message::<BackupClientMessage>().unwrap() {
+        assert!(matches!(
+            message.body,
+            Some(backup_client_message::Body::End(_))
+        ));
+        ends += 1;
+    }
+    assert_eq!(ends, 1);
+
+    let mut ended = BackupClient::new(BOUND);
+    ended.push(&server_bytes(&[backup_server_message::Body::End(
+        taipe_proto::admin::v1::End::from(Reason::Shutdown),
+    )]));
+    assert_eq!(
+        ended.next_event().unwrap(),
+        Some(Event::End(Reason::Shutdown))
+    );
+    ended.finish();
+    let mut out = Vec::new();
+    ended.drain_output(&mut out);
+    assert_eq!(out, []);
+}
