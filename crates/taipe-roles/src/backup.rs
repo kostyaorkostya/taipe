@@ -143,7 +143,7 @@ impl<'a> Backup<'a> {
     /// for the operation before, and [`Failure::Unavailable`] if the
     /// handover fails.
     pub fn begin_store(&mut self, operation: OperationId, section: Section) -> Result<(), Failure> {
-        self.storing = None;
+        self.abandon();
         let operation = self.operation(operation)?;
         let state = self.seen.topic(section.topic).map(|topic| topic.state);
         match (operation, state) {
@@ -200,14 +200,13 @@ impl<'a> Backup<'a> {
     ///
     /// Returns [`Failure::Invalid`] for a record no log would store where it
     /// stands, or a section that does not end at its end, and
-    /// [`Failure::Unavailable`] if no section is being stored.
-    ///
-    /// # Panics
-    ///
-    /// If a batch ended before waits to be handed over.
+    /// [`Failure::Unavailable`], taking nothing, if no section is being
+    /// stored or a batch ended before still waits for room.
     pub fn store(&mut self, record: Record) -> Result<(), Failure> {
         let storing = self.storing.as_mut().ok_or(Failure::Unavailable)?;
-        assert!(storing.pending.is_none(), "a batch waits to be handed over");
+        if storing.pending.is_some() {
+            return Err(Failure::Unavailable);
+        }
         let invalid = |error: &dyn std::fmt::Display| Failure::Invalid(error.to_string());
         match record.body {
             Some(record::Body::Entry(entry)) => {
@@ -355,7 +354,7 @@ impl<'a> Backup<'a> {
     /// `operation` is in progress, and [`Failure::Unavailable`] if the
     /// handover fails.
     pub fn begin_finish(&mut self, operation: OperationId) -> Result<(), Failure> {
-        self.storing = None;
+        self.abandon();
         let Operation::Restore { id } = self.operation(operation)? else {
             return Err(Failure::NoSuchOperation);
         };

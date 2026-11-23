@@ -1578,3 +1578,29 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
     assert_eq!(worker.tick_alone(std::time::Instant::now()).failed.len(), 1);
     assert_eq!(worker.next_tick(), None);
 }
+
+#[test]
+fn a_store_neither_takes_a_record_while_a_batch_waits_nor_leaves_its_batches_behind() {
+    let (records, section) = section();
+    let registry = unarchiving(section.end);
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let handover = MemoryHandover::default();
+    let mut lent = handover.clone();
+    let narrow = Batching {
+        batch_bytes: 5,
+        incoming_bytes: 1,
+    };
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut lent, narrow);
+    backup.begin_store(UNARCHIVING, section).unwrap();
+    let mut records = records.into_iter();
+    while backup.flush().unwrap() {
+        backup.store(records.next().unwrap()).unwrap();
+    }
+    assert_eq!(
+        backup.store(records.next().unwrap()),
+        Err(Failure::Unavailable)
+    );
+    backup.begin_store(UNARCHIVING, section).unwrap();
+    assert_eq!(Batches::list(&handover).unwrap(), []);
+}
