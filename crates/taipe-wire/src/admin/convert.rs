@@ -3,8 +3,10 @@
 
 use bytes::Bytes;
 use taipe_core::index::Timestamp;
-use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Refusal, Topic};
+use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
+use taipe_core::registry::{
+    Audited, Capabilities, Change, Identity, PublicKey, Refusal, Topic, TopicState,
+};
 use taipe_proto::admin::v1::{self, admin_request, admin_response, change};
 use zeroize::Zeroizing;
 
@@ -140,22 +142,70 @@ impl Wire for Capabilities {
     }
 }
 
+impl Wire for Digest {
+    type Message = Bytes;
+
+    fn into_wire(self) -> Bytes {
+        Bytes::copy_from_slice(self.as_bytes())
+    }
+
+    fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
+        let bytes: [u8; 32] = bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| Violation::DigestLength)?;
+        Ok(Self::from_bytes(bytes))
+    }
+}
+
+impl Wire for End {
+    type Message = v1::LogEnd;
+
+    fn into_wire(self) -> v1::LogEnd {
+        v1::LogEnd {
+            lsn: self.lsn.0,
+            topic_chain: self.topic_chain.into_wire(),
+        }
+    }
+
+    fn from_wire(end: v1::LogEnd) -> Result<Self, Violation> {
+        Ok(Self {
+            lsn: Lsn(end.lsn),
+            topic_chain: Wire::from_wire(end.topic_chain)?,
+        })
+    }
+}
+
 impl Wire for Topic {
     type Message = v1::Topic;
 
     fn into_wire(self) -> v1::Topic {
+        let (state, archived_end) = match self.state {
+            TopicState::Live => (v1::TopicState::Live, None),
+            TopicState::Archived(end) => (v1::TopicState::Archived, Some(end.into_wire())),
+            TopicState::Deleted => (v1::TopicState::Deleted, None),
+        };
         v1::Topic {
             id: self.id.into_wire(),
             name: self.name,
-            deleted: self.deleted,
+            state: state.into(),
+            archived_end,
         }
     }
 
     fn from_wire(topic: v1::Topic) -> Result<Self, Violation> {
+        let state = match v1::TopicState::try_from(topic.state) {
+            Ok(v1::TopicState::Live) => TopicState::Live,
+            Ok(v1::TopicState::Archived) => {
+                TopicState::Archived(Wire::from_required(topic.archived_end, "archived_end")?)
+            }
+            Ok(v1::TopicState::Deleted) => TopicState::Deleted,
+            Ok(v1::TopicState::Unspecified) | Err(_) => return Err(Violation::Missing("state")),
+        };
         Ok(Self {
             id: Wire::from_wire(topic.id)?,
             name: topic.name,
-            deleted: topic.deleted,
+            state,
         })
     }
 }

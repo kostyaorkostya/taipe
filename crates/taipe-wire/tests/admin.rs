@@ -1,7 +1,7 @@
 use taipe_core::index::Timestamp;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::{
-    Audited, Capabilities, Change, Identity, MAX_NAME_BYTES, PublicKey, Refusal, Topic,
+    Audited, Capabilities, Change, Identity, MAX_NAME_BYTES, PublicKey, Refusal, Topic, TopicState,
 };
 use taipe_proto::admin::v1::{self, AdminClientMessage, admin_client_message, admin_request};
 use taipe_wire::admin::{
@@ -46,7 +46,14 @@ fn topic(n: u8) -> Topic {
     Topic {
         id: TopicId([n; 16]),
         name: longest(n.into()),
-        deleted: n.is_multiple_of(2),
+        state: match n % 3 {
+            0 => TopicState::Live,
+            1 => TopicState::Archived(End {
+                lsn: Lsn(u64::MAX),
+                topic_chain: Digest::from_bytes([n; 32]),
+            }),
+            _ => TopicState::Deleted,
+        },
     }
 }
 

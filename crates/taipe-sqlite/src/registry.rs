@@ -5,10 +5,10 @@ use std::time::Duration;
 use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, Row, TransactionBehavior, named_params};
 use taipe_core::index::Timestamp;
-use taipe_core::log::{IdentityId, StorageError, TopicId};
+use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
 use taipe_core::registry::{
     Audited, Capabilities, Change, ChangeError, Identity, PublicKey, Registry, RegistryRead,
-    RegistryWrite, Topic,
+    RegistryWrite, Topic, TopicState,
 };
 
 use crate::Checkpointer;
@@ -26,10 +26,14 @@ const SCHEMA: Schema = Schema::new(
 CREATE TABLE topics (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     name TEXT NOT NULL,
-    deleted INTEGER NOT NULL CHECK (deleted IN (0, 1))
+    state INTEGER NOT NULL CHECK (state IN (0, 1, 2)),
+    archived_lsn INTEGER,
+    archived_chain BLOB CHECK (length(archived_chain) = 32),
+    CHECK ((state = 1) = (archived_lsn IS NOT NULL)
+           AND (state = 1) = (archived_chain IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 
-CREATE UNIQUE INDEX live_topic_names ON topics (name) WHERE deleted = 0;
+CREATE UNIQUE INDEX undeleted_topic_names ON topics (name) WHERE state != 2;
 
 CREATE TABLE identities (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -251,12 +255,12 @@ impl Tables<'_> {
     fn load(self) -> Result<Registry> {
         let Self(conn) = self;
         let topics = conn
-            .prepare_cached("SELECT id, name, deleted FROM topics")?
+            .prepare_cached("SELECT id, name, state, archived_lsn, archived_chain FROM topics")?
             .query_map([], |row| {
                 Ok(Topic {
                     id: TopicId(row.get("id")?),
                     name: row.get("name")?,
-                    deleted: row.get("deleted")?,
+                    state: Self::state(row)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -280,6 +284,25 @@ impl Tables<'_> {
         Ok(Registry::new(topics, identities))
     }
 
+    fn state(row: &Row<'_>) -> rusqlite::Result<TopicState> {
+        match row.get::<_, i64>("state")? {
+            Self::LIVE => Ok(TopicState::Live),
+            Self::ARCHIVED => Ok(TopicState::Archived(End {
+                lsn: Lsn(row.get("archived_lsn")?),
+                topic_chain: Digest::from_bytes(row.get("archived_chain")?),
+            })),
+            Self::DELETED => Ok(TopicState::Deleted),
+            state => Err(rusqlite::Error::IntegralValueOutOfRange(
+                row.as_ref().column_index("state")?,
+                state,
+            )),
+        }
+    }
+
+    const LIVE: i64 = 0;
+    const ARCHIVED: i64 = 1;
+    const DELETED: i64 = 2;
+
     fn capabilities(row: &Row<'_>) -> rusqlite::Result<Capabilities> {
         Ok(Capabilities {
             read: row.get("can_read")?,
@@ -295,17 +318,21 @@ impl Tables<'_> {
         match change {
             Change::CreateTopic { id, name } => {
                 conn.prepare_cached(
-                    "INSERT INTO topics (id, name, deleted) VALUES (:id, :name, 0)",
+                    "INSERT INTO topics (id, name, state) VALUES (:id, :name, :live)",
                 )?
-                .execute(named_params! { ":id": id.0, ":name": name })?;
+                .execute(named_params! { ":id": id.0, ":name": name, ":live": Self::LIVE })?;
             }
             Change::RenameTopic { id, name } => {
                 conn.prepare_cached("UPDATE topics SET name = :name WHERE id = :id")?
                     .execute(named_params! { ":id": id.0, ":name": name })?;
             }
             Change::DeleteTopic { id } => {
-                conn.prepare_cached("UPDATE topics SET deleted = 1 WHERE id = :id")?
-                    .execute(named_params! { ":id": id.0 })?;
+                conn.prepare_cached(
+                    "UPDATE topics
+                     SET state = :deleted, archived_lsn = NULL, archived_chain = NULL
+                     WHERE id = :id",
+                )?
+                .execute(named_params! { ":id": id.0, ":deleted": Self::DELETED })?;
                 conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
                     .execute(named_params! { ":id": id.0 })?;
             }
@@ -647,7 +674,7 @@ mod tests {
                 .refresh()
                 .unwrap()
                 .unwrap()
-                .live_topic("live")
+                .topic_named("live")
                 .is_some()
         );
 
@@ -661,9 +688,9 @@ mod tests {
 
         writer.apply(create_topic(3, "after"), AT).unwrap();
         let restored = reader.refresh().unwrap().expect("the restored database");
-        assert!(restored.live_topic("restored").is_some());
-        assert!(restored.live_topic("after").is_some());
-        assert!(restored.live_topic("live").is_none());
+        assert!(restored.topic_named("restored").is_some());
+        assert!(restored.topic_named("after").is_some());
+        assert!(restored.topic_named("live").is_none());
         assert_eq!(writer.registry().unwrap(), restored);
     }
 

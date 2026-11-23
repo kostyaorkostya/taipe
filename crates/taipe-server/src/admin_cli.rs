@@ -13,7 +13,7 @@ use argh::FromArgs;
 use hex::FromHex;
 use serde_json::{Value, json};
 use taipe_core::log::TopicId;
-use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic};
+use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
 };
@@ -428,7 +428,19 @@ fn caps_json(capabilities: Capabilities) -> Value {
 }
 
 fn topic_json(topic: &Topic) -> Value {
-    json!({ "id": hex::encode(topic.id.0), "name": topic.name, "deleted": topic.deleted })
+    let mut json = json!({ "id": hex::encode(topic.id.0), "name": topic.name });
+    json["state"] = match topic.state {
+        TopicState::Live => json!("live"),
+        TopicState::Archived(end) => {
+            json["end"] = json!({
+                "lsn": end.lsn.0,
+                "topic_chain": hex::encode(end.topic_chain.as_bytes()),
+            });
+            json!("archived")
+        }
+        TopicState::Deleted => json!("deleted"),
+    };
+    json
 }
 
 fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Value {

@@ -957,7 +957,7 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
         .registry()
         .unwrap();
     assert_eq!(
-        stored.live_topic("work").map(|topic| topic.id),
+        stored.topic_named("work").map(|topic| topic.id),
         Some(topic.id)
     );
 
@@ -1006,7 +1006,7 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
     let created = json(cli(&socket, &["topic", "create", "work"]));
     assert_eq!(created["name"], "work");
-    assert_eq!(created["deleted"], false);
+    assert_eq!(created["state"], "live");
     let credential = json(cli(
         &socket,
         &[

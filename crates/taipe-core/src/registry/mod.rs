@@ -8,7 +8,7 @@ mod memory;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::index::Timestamp;
-use crate::log::{IdentityId, StorageError, TopicId};
+use crate::log::{End, IdentityId, StorageError, TopicId};
 
 pub use memory::{MemoryRegistry, MemoryRegistryReader};
 
@@ -101,7 +101,29 @@ pub struct OperationId(pub [u8; 16]);
 pub struct Topic {
     pub id: TopicId,
     pub name: String,
-    pub deleted: bool,
+    pub state: TopicState,
+}
+
+impl Topic {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.state == TopicState::Live
+    }
+
+    #[must_use]
+    pub fn is_deleted(&self) -> bool {
+        self.state == TopicState::Deleted
+    }
+}
+
+/// Where a topic is in its life: only a live topic is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TopicState {
+    Live,
+    /// Archived, with where its log ended.
+    Archived(End),
+    Deleted,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -365,10 +387,10 @@ impl Registry {
     }
 
     /// Returns the topic named `name` that is not deleted.
-    pub fn live_topic(&self, name: &str) -> Option<&Topic> {
+    pub fn topic_named(&self, name: &str) -> Option<&Topic> {
         self.topics
             .values()
-            .find(|topic| !topic.deleted && topic.name == name)
+            .find(|topic| !topic.is_deleted() && topic.name == name)
     }
 
     pub fn identity(&self, id: IdentityId) -> Option<&Identity> {
@@ -401,7 +423,7 @@ impl Registry {
             .topic
             .filter(|_| identity.capabilities.allows(access))
             .ok_or(Denied::Lacks(access))?;
-        if self.topic(topic).is_none_or(|topic| topic.deleted) {
+        if self.topic(topic).is_none_or(Topic::is_deleted) {
             return Err(Denied::TopicDeleted);
         }
         Ok(topic)
@@ -424,10 +446,10 @@ impl Registry {
             }
             Change::RenameTopic { id, name } => {
                 Self::check_name(name)?;
-                self.live_topic_of(*id)?;
+                self.undeleted_topic_of(*id)?;
                 self.check_topic_name(name, Some(*id))
             }
-            Change::DeleteTopic { id } => self.live_topic_of(*id).map(drop),
+            Change::DeleteTopic { id } => self.undeleted_topic_of(*id).map(drop),
             Change::AddIdentity {
                 id,
                 name,
@@ -453,7 +475,7 @@ impl Registry {
                     return Err(Refusal::TopicNotAllowed);
                 }
                 match topic {
-                    Some(topic) => self.live_topic_of(*topic).map(drop),
+                    Some(topic) => self.undeleted_topic_of(*topic).map(drop),
                     None => Ok(()),
                 }
             }
@@ -474,7 +496,7 @@ impl Registry {
                     Topic {
                         id: *id,
                         name: name.clone(),
-                        deleted: false,
+                        state: TopicState::Live,
                     },
                 );
             }
@@ -485,7 +507,7 @@ impl Registry {
             }
             Change::DeleteTopic { id } => {
                 if let Some(topic) = self.topics.get_mut(id) {
-                    topic.deleted = true;
+                    topic.state = TopicState::Deleted;
                 }
                 for identity in self.identities.values_mut() {
                     if identity.topic == Some(*id) {
@@ -526,9 +548,9 @@ impl Registry {
         }
     }
 
-    fn live_topic_of(&self, id: TopicId) -> Result<&Topic, Refusal> {
+    fn undeleted_topic_of(&self, id: TopicId) -> Result<&Topic, Refusal> {
         let topic = self.topic(id).ok_or(Refusal::UnknownTopic)?;
-        if topic.deleted {
+        if topic.is_deleted() {
             return Err(Refusal::TopicDeleted);
         }
         Ok(topic)
@@ -553,7 +575,7 @@ impl Registry {
     }
 
     fn check_topic_name(&self, name: &str, renamed: Option<TopicId>) -> Result<(), Refusal> {
-        match self.live_topic(name) {
+        match self.topic_named(name) {
             Some(topic) if Some(topic.id) != renamed => Err(Refusal::TopicNameTaken),
             _ => Ok(()),
         }

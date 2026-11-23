@@ -190,6 +190,8 @@ pub enum Violation {
     IdLength,
     #[error("a key is not 32 bytes")]
     KeyLength,
+    #[error("a digest is not 32 bytes")]
+    DigestLength,
     #[error("a required field is missing: {0}")]
     Missing(&'static str),
     #[error("response {id} answers no request in flight")]

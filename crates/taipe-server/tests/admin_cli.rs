@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::thread;
 
 use taipe_core::log::TopicId;
-use taipe_core::registry::{Refusal, Topic};
+use taipe_core::registry::{Refusal, Topic, TopicState};
 use taipe_wire::admin::{AdminAnswer, AdminServer, Failure};
 use tempfile::TempDir;
 
@@ -58,7 +58,7 @@ fn an_answer_printed_stands_however_the_connection_ends() {
         Ok(AdminAnswer::Topic(Topic {
             id: TopicId([3; 16]),
             name: "work".into(),
-            deleted: false,
+            state: TopicState::Live,
         })),
     );
     let run = admin(&socket, &["topic", "create", "work"]);

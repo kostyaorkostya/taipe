@@ -65,9 +65,11 @@ fn topics_are_created_renamed_and_deleted_by_name() {
             name: "jobs".into(),
         },
     );
-    assert!(matches!(deleted, Ok(AdminAnswer::Topic(topic)) if topic.id == id && topic.deleted));
+    assert!(
+        matches!(deleted, Ok(AdminAnswer::Topic(topic)) if topic.id == id && topic.is_deleted())
+    );
     let snapshot = registry.registry().unwrap();
-    assert!(snapshot.topic(id).unwrap().deleted);
+    assert!(snapshot.topic(id).unwrap().is_deleted());
     assert_ne!(create(&mut registry, "jobs"), id);
 }
 

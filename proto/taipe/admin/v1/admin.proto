@@ -54,8 +54,8 @@ message AdminResponse {
   }
 }
 
-// Names are those of live topics and identities, at most 128 bytes and
-// unique among them.
+// A name is at most 128 bytes. A topic's is unique among the topics not
+// deleted, and an identity's among the identities not revoked.
 message CreateTopic {
   string name = 1;
 }
@@ -82,7 +82,26 @@ message Topic {
   // 16 bytes.
   bytes id = 1;
   string name = 2;
-  bool deleted = 3;
+  TopicState state = 3;
+  // Where the log of an archived topic ended; unset in any other state.
+  LogEnd archived_end = 4;
+}
+
+// Only a live topic is written. A value the client does not know is a
+// state of unknown meaning.
+enum TopicState {
+  TOPIC_STATE_UNSPECIFIED = 0;
+  TOPIC_STATE_LIVE = 1;
+  TOPIC_STATE_ARCHIVED = 2;
+  TOPIC_STATE_DELETED = 3;
+}
+
+// Where a log ends: the LSN of its last entry and the topic chain there,
+// or LSN 0 and the topic's seed.
+message LogEnd {
+  uint64 lsn = 1;
+  // 32 bytes.
+  bytes topic_chain = 2;
 }
 
 // Holds at most 200 topics.
@@ -105,8 +124,8 @@ message Capabilities {
 message IssueIdentity {
   string name = 1;
   Capabilities capabilities = 2;
-  // The live topic it reads, searches or writes, by name; empty for an
-  // identity that does none of these.
+  // The topic, not deleted, that it reads, searches or writes, by name;
+  // empty for an identity that does none of these.
   string topic = 3;
 }
 
@@ -261,7 +280,7 @@ enum Refusal {
   REFUSAL_EMPTY_NAME = 1;
   REFUSAL_NAME_TOO_LONG = 2;
   REFUSAL_TOPIC_NAME_TAKEN = 3;
-  // No live topic has the name.
+  // No topic that is not deleted has the name.
   REFUSAL_UNKNOWN_TOPIC = 4;
   REFUSAL_TOPIC_DELETED = 5;
   REFUSAL_IDENTITY_NAME_TAKEN = 6;

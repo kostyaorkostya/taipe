@@ -8,7 +8,7 @@
 
 use super::{
     Access, Audited, Capabilities, Change, ChangeError, Denied, Identity, MAX_NAME_BYTES,
-    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic,
+    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
 };
 use crate::index::Timestamp;
 use crate::log::{IdentityId, TopicId};
@@ -156,10 +156,10 @@ pub fn created_topic_is_listed(registries: &mut dyn Registries) {
     let topic = Topic {
         id: topic_id(1),
         name: "a".into(),
-        deleted: false,
+        state: TopicState::Live,
     };
     assert_eq!(registry.topic(topic_id(1)), Some(&topic));
-    assert_eq!(registry.live_topic("a"), Some(&topic));
+    assert_eq!(registry.topic_named("a"), Some(&topic));
     assert_eq!(registry.topics().collect::<Vec<_>>(), [&topic]);
 }
 
@@ -201,7 +201,7 @@ pub fn deleted_topic_frees_its_name(registries: &mut dyn Registries) {
     apply(registries, create_topic(2, "a"));
     let registry = registry(registries);
     assert_eq!(
-        registry.live_topic("a").map(|topic| topic.id),
+        registry.topic_named("a").map(|topic| topic.id),
         Some(topic_id(2))
     );
     assert_eq!(
@@ -220,9 +220,9 @@ pub fn renamed_topic_keeps_its_id(registries: &mut dyn Registries) {
         },
     );
     let registry = registry(registries);
-    assert_eq!(registry.live_topic("a"), None);
+    assert_eq!(registry.topic_named("a"), None);
     assert_eq!(
-        registry.live_topic("b").map(|topic| topic.id),
+        registry.topic_named("b").map(|topic| topic.id),
         Some(topic_id(1))
     );
     assert_eq!(
@@ -241,7 +241,7 @@ pub fn rename_to_its_own_name_is_admitted(registries: &mut dyn Registries) {
         },
     );
     assert_eq!(
-        registry(registries).live_topic("a").map(|topic| topic.id),
+        registry(registries).topic_named("a").map(|topic| topic.id),
         Some(topic_id(1))
     );
 }
@@ -329,10 +329,10 @@ pub fn deleted_topic_keeps_its_row_and_revokes_its_identities(registries: &mut d
         Some(&Topic {
             id: topic_id(1),
             name: "a".into(),
-            deleted: true,
+            state: TopicState::Deleted,
         })
     );
-    assert_eq!(registry.live_topic("a"), None);
+    assert_eq!(registry.topic_named("a"), None);
     let revoked = |n| {
         registry
             .identity(identity_id(n))

@@ -4,7 +4,8 @@
 use taipe_core::index::Timestamp;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{
-    Capabilities, Change, ChangeError, Identity, PublicKey, Refusal, Registry, RegistryWrite, Topic,
+    Capabilities, Change, ChangeError, Identity, PublicKey, Refusal, Registry, RegistryWrite,
+    Topic, TopicState,
 };
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Failure, Issued, Listed, PAGE};
 use tracing::{error, info};
@@ -40,7 +41,7 @@ impl<'a> Admin<'a> {
             AdminRequest::RenameTopic { name, new_name } => {
                 self.rename_topic(&name, new_name, stamp)
             }
-            AdminRequest::DeleteTopic { name } => self.delete_topic(name, stamp),
+            AdminRequest::DeleteTopic { name } => self.delete_topic(&name, stamp),
             AdminRequest::ListTopics { after } => Ok(AdminAnswer::Topics(Listed::first(
                 self.registry()?
                     .topics()
@@ -110,7 +111,7 @@ impl<'a> Admin<'a> {
         Ok(AdminAnswer::Topic(Topic {
             id,
             name,
-            deleted: false,
+            state: TopicState::Live,
         }))
     }
 
@@ -121,26 +122,15 @@ impl<'a> Admin<'a> {
         stamp: Stamp,
     ) -> Result<AdminAnswer, Failure> {
         let id = self.topic(name)?;
-        let renamed = Change::RenameTopic {
-            id,
-            name: new_name.clone(),
-        };
+        let renamed = Change::RenameTopic { id, name: new_name };
         self.apply(renamed, stamp)?;
-        Ok(AdminAnswer::Topic(Topic {
-            id,
-            name: new_name,
-            deleted: false,
-        }))
+        self.answer_topic(id)
     }
 
-    fn delete_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
-        let id = self.topic(&name)?;
+    fn delete_topic(&mut self, name: &str, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+        let id = self.topic(name)?;
         self.apply(Change::DeleteTopic { id }, stamp)?;
-        Ok(AdminAnswer::Topic(Topic {
-            id,
-            name,
-            deleted: true,
-        }))
+        self.answer_topic(id)
     }
 
     /// Adds an identity under a fresh key pair, whose private key goes back
@@ -212,9 +202,18 @@ impl<'a> Admin<'a> {
         })
     }
 
+    /// Answers with topic `id` as the registry holds it now.
+    fn answer_topic(&self, id: TopicId) -> Result<AdminAnswer, Failure> {
+        let topic = self.registry()?.topic(id).cloned().ok_or_else(|| {
+            error!(?id, "the topic just changed is gone from the registry");
+            Failure::Unavailable
+        })?;
+        Ok(AdminAnswer::Topic(topic))
+    }
+
     fn topic(&self, name: &str) -> Result<TopicId, Failure> {
         self.registry()?
-            .live_topic(name)
+            .topic_named(name)
             .map(|topic| topic.id)
             .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }

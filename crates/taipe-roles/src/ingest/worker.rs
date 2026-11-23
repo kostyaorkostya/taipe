@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained};
-use taipe_core::registry::{Registry, RegistryRead};
+use taipe_core::registry::{Registry, RegistryRead, TopicState};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use tracing::{debug, error, info, warn};
@@ -143,17 +143,17 @@ impl Topics<'_> {
         };
         for topic in self.seen.topics() {
             let present = existing.binary_search(&topic.id).is_ok();
-            let result = match (topic.deleted, present) {
-                (false, false) => self
+            let result = match (topic.state, present) {
+                (TopicState::Live, false) => self
                     .logs
                     .create(topic.id)
                     .map(|_| synced.created.push(topic.id)),
-                (true, present) => self.logs.remove(topic.id).map(|()| {
+                (TopicState::Deleted, present) => self.logs.remove(topic.id).map(|()| {
                     if present {
                         synced.removed.push(topic.id);
                     }
                 }),
-                (false, true) => Ok(()),
+                (TopicState::Live | TopicState::Archived(_), _) => Ok(()),
             };
             if let Err(error) = result {
                 synced.failed.push((Some(topic.id), error));
@@ -175,22 +175,22 @@ impl Topics<'_> {
         Ok(())
     }
 
-    fn deleted(&self, topic: TopicId) -> bool {
-        self.seen.topic(topic).is_some_and(|topic| topic.deleted)
+    fn not_live(&self, topic: TopicId) -> bool {
+        self.seen.topic(topic).is_some_and(|topic| !topic.is_live())
     }
 
     /// Returns the log of `topic`, creating it if the registry lists the
-    /// topic and it has none yet. A topic the registry marks deleted is
-    /// refused, whether or not its log is still there.
+    /// topic live and it has none yet. A topic the registry marks deleted or
+    /// archived is refused, whether or not its log is still there.
     fn log(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, LogError> {
         if self.logs.log(topic)?.is_none() {
             self.refresh()?;
-            if self.seen.topic(topic).is_none() || self.deleted(topic) {
+            if self.seen.topic(topic).is_none() || self.not_live(topic) {
                 return Err(LogError::UnknownTopic);
             }
             self.logs.create(topic)?;
         }
-        if self.deleted(topic) {
+        if self.not_live(topic) {
             return Err(LogError::UnknownTopic);
         }
         self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
