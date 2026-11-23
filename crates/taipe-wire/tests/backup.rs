@@ -412,6 +412,10 @@ fn data_outside_a_record_or_past_its_length_breaks_the_protocol() {
     for (bodies, expected) in [
         (vec![store_request(0), data(b"x")], "outside"),
         (vec![store_request(0), header(2), data(b"xyz")], "past"),
+        (
+            vec![store_request(0), header(4), data(b"xyz"), data(b"xyz")],
+            "past",
+        ),
         (vec![data(b"x")], "may not"),
         (vec![header(1)], "may not"),
         (
@@ -872,4 +876,20 @@ fn a_client_sends_its_end_once_and_nothing_after_it() {
     let mut out = Vec::new();
     ended.drain_output(&mut out);
     assert_eq!(out, []);
+}
+
+#[test]
+fn records_are_read_only_while_a_store_waits_for_them() {
+    let mut server = BackupServer::new(BOUND);
+    server.push(&client_bytes(&[read_end_request(0)]));
+    assert!(matches!(server.next_record(), Ok(None)));
+    let (_, request, reply) = server.next_request().unwrap().unwrap();
+    assert_eq!(
+        request,
+        BackupRequest::ReadEnd {
+            topic: TopicId([1; 16])
+        }
+    );
+    assert!(matches!(server.next_record(), Ok(None)));
+    server.answer(reply, Err(Failure::Unavailable));
 }
