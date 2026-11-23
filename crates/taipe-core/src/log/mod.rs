@@ -122,6 +122,9 @@ pub trait LogWrite {
                 "the log moved under its only writer: read at LSN {}, it ends at LSN {}",
                 end.lsn.0, moved.lsn.0
             )))),
+            Stored::HeadMoved => Err(AppendError::Storage(StorageError::new(
+                "the stream's head moved under the log's only writer",
+            ))),
             Stored::Stopped(stopped) => Err(AppendError::Stopped(stopped)),
         }
     }
@@ -155,6 +158,7 @@ pub trait LogWrite {
         match self.store(&fold.take())? {
             Stored::Committed(end) => Ok(end),
             Stored::Moved(end) => Err(section::RestoreError::Moved { after, end }),
+            Stored::HeadMoved => Err(section::RestoreError::HeadMoved),
             Stored::Stopped(stopped) => Err(section::RestoreError::Stopped(stopped)),
         }
     }
@@ -317,8 +321,10 @@ pub struct Stopped {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stored {
     Committed(End),
-    /// The log ends elsewhere, or a stream is at another head.
+    /// The log ends elsewhere.
     Moved(End),
+    /// A stream is at another head than the commit continues.
+    HeadMoved,
     Stopped(Stopped),
 }
 

@@ -402,7 +402,7 @@ impl<'c> Writer<'c> {
                 None => None,
             };
             if head != at {
-                return Ok(Stored::Moved(end));
+                return Ok(Stored::HeadMoved);
             }
         }
 

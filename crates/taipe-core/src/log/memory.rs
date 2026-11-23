@@ -206,12 +206,14 @@ impl LogWrite for MemoryLog {
             return Ok(Stored::Stopped(stopped));
         }
         let end = self.current_end();
-        if end != commit.after()
-            || commit
-                .streams()
-                .any(|(stream, at)| self.current_head(stream) != at)
-        {
+        if end != commit.after() {
             return Ok(Stored::Moved(end));
+        }
+        if commit
+            .streams()
+            .any(|(stream, at)| self.current_head(stream) != at)
+        {
+            return Ok(Stored::HeadMoved);
         }
         for entry in commit.entries() {
             let leaf = entry.leaf;

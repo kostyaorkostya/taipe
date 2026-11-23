@@ -69,6 +69,8 @@ pub enum RestoreError {
     Altered { stream: StreamId },
     #[error("the entries continue LSN {}, but the log ends at LSN {}", .after.lsn.0, .end.lsn.0)]
     Moved { after: End, end: End },
+    #[error("a stream's head moved while the entries were laid out")]
+    HeadMoved,
     #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
     Stopped(Stopped),
     #[error(transparent)]

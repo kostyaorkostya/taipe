@@ -976,10 +976,10 @@ pub fn store_after_a_moved_head_stores_nothing(log: &mut dyn Log) {
     let entries = all(log);
 
     let unknown = verified(after(Head::empty(0), B)).commit(&s, None, end);
-    assert_eq!(store(log, &unknown), Stored::Moved(end));
+    assert_eq!(store(log, &unknown), Stored::HeadMoved);
     let first = Head::empty(0).extended(&lines(&A[..1]));
     let behind = verified(after(first, B)).commit(&s, Some(first), end);
-    assert_eq!(store(log, &behind), Stored::Moved(end));
+    assert_eq!(store(log, &behind), Stored::HeadMoved);
 
     assert_eq!(all(log), entries);
     assert_eq!(head_of(log, &s), Some(head));

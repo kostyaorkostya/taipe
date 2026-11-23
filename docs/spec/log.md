@@ -178,7 +178,8 @@ Entries reach a log in one way, `LogWrite::store`, which an append and a
 restore both end in. It takes lines that `crates/taipe-core` has verified,
 and stores them only if the log still ends at the LSN and topic chain they
 were verified against and each stream is at the head they continue;
-otherwise it stores nothing and returns where the log now ends. It
+otherwise it stores nothing and returns where the log now ends, or that
+a stream's head moved. It
 assigns their LSNs, links both chains, updates the heads and trainable
 bytes and compresses the lines, in one transaction.
 
