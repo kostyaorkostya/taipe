@@ -12,11 +12,16 @@ use std::time::Duration;
 use argh::FromArgs;
 use hex::FromHex;
 use serde_json::{Value, json};
+use taipe_backup::{ReadError, WriteError};
+use taipe_core::log::section::RestoreError;
 use taipe_core::log::{End, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
+    Violation,
 };
+
+use crate::backup_cli::{self, Output};
 
 /// How long the CLI waits for the admin server's answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,6 +34,9 @@ pub struct AdminArgs {
     /// the admin socket, /run/taipe/admin.sock unless given
     #[argh(option, default = "PathBuf::from(\"/run/taipe/admin.sock\")")]
     socket: PathBuf,
+    /// the backup socket, /run/taipe/backup.sock unless given
+    #[argh(option, default = "PathBuf::from(\"/run/taipe/backup.sock\")")]
+    backup_socket: PathBuf,
     #[argh(subcommand)]
     command: AdminCommand,
 }
@@ -39,6 +47,18 @@ enum AdminCommand {
     Topic(TopicArgs),
     Identity(IdentityArgs),
     Audit(AuditArgs),
+    Backup(BackupArgs),
+}
+
+/// Writes a backup of the registry and every live topic's log to a file, or
+/// to standard output for `-- -`.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "backup")]
+struct BackupArgs {
+    /// the file, which must not exist yet, or - for standard output, given
+    /// after --
+    #[argh(positional)]
+    file: PathBuf,
 }
 
 /// Creates, renames, deletes and lists topics.
@@ -56,6 +76,23 @@ enum TopicCommand {
     Rename(TopicRename),
     Delete(TopicDelete),
     List(TopicList),
+    Archive(TopicArchive),
+}
+
+/// Writes a topic's log to an archive file and, once it is read back and
+/// the removal confirmed, archives the topic: its log and index are removed
+/// and every access to it denied.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "archive")]
+struct TopicArchive {
+    #[argh(positional)]
+    name: String,
+    /// the archive file, which must not exist yet
+    #[argh(positional)]
+    file: PathBuf,
+    /// remove the log without asking
+    #[argh(switch)]
+    yes: bool,
 }
 
 /// Creates a topic.
@@ -177,9 +214,15 @@ fn public_key(hex: &str) -> Result<PublicKey, String> {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum CliError {
-    #[error("cannot reach the admin server at {path}: {error}")]
-    Connect { path: String, error: io::Error },
+pub(crate) enum CliError {
+    #[error("cannot reach the {what} server at {path}: {error}")]
+    Connect {
+        what: &'static str,
+        path: String,
+        error: io::Error,
+    },
+    #[error("cannot write {path}: {error}")]
+    File { path: String, error: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("the admin server broke the protocol: {0}")]
@@ -192,6 +235,20 @@ enum CliError {
     Ended(Reason),
     #[error(transparent)]
     Failed(#[from] Failure),
+    #[error("the backup server refused: {0}")]
+    Backup(#[from] taipe_wire::backup::Failure),
+    #[error("the backup server sent a record that holds no {0}")]
+    Record(#[from] Violation),
+    #[error("cannot write the file: {0}")]
+    Write(#[from] WriteError),
+    #[error("cannot read the file back: {0}")]
+    Read(#[from] ReadError),
+    #[error("an entry does not follow the one before it: {0}")]
+    Entry(#[from] RestoreError),
+    #[error("{0} does not end where its log does")]
+    Unchecked(String),
+    #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
+    Declined,
 }
 
 impl AdminArgs {
@@ -209,6 +266,20 @@ impl AdminArgs {
     fn carry_out(self) -> Result<(), CliError> {
         let mut admin = Connection::open(&self.socket)?;
         let printed = match self.command {
+            AdminCommand::Backup(backup) => {
+                return backup_cli::backup(admin, &self.backup_socket, &Output::of(backup.file));
+            }
+            AdminCommand::Topic(TopicArgs {
+                command: TopicCommand::Archive(archive),
+            }) => {
+                return backup_cli::archive(
+                    admin,
+                    &self.backup_socket,
+                    &archive.name,
+                    &archive.file,
+                    archive.yes,
+                );
+            }
             AdminCommand::Topic(topic) => {
                 let request = match topic.command {
                     TopicCommand::Create(create) => AdminRequest::CreateTopic { name: create.name },
@@ -222,6 +293,7 @@ impl AdminArgs {
                         admin.print(&Value::Array(topics.iter().map(topic_json).collect()));
                         return Ok(());
                     }
+                    TopicCommand::Archive(_) => unreachable!("carried out above"),
                 };
                 topic_json(&admin.ask(request)?)
             }
@@ -281,7 +353,7 @@ impl AdminArgs {
 }
 
 /// One connection to the admin server, a request at a time.
-struct Connection {
+pub(crate) struct Connection {
     stream: UnixStream,
     client: AdminClient,
     chunk: Vec<u8>,
@@ -290,6 +362,7 @@ struct Connection {
 impl Connection {
     fn open(path: &std::path::Path) -> Result<Self, CliError> {
         let stream = UnixStream::connect(path).map_err(|error| CliError::Connect {
+            what: "admin",
             path: path.display().to_string(),
             error,
         })?;
@@ -303,12 +376,14 @@ impl Connection {
     }
 
     /// Sends `request` and returns its answer, of the kind it asks for.
-    fn ask<T>(&mut self, request: AdminRequest) -> Result<T, CliError>
+    pub(crate) fn ask<T>(&mut self, request: AdminRequest) -> Result<T, CliError>
     where
         T: TryFrom<AdminAnswer, Error = AdminAnswer>,
     {
         let id = self.client.send(request)?;
-        self.flush()?;
+        if let Err(error) = self.flush() {
+            return Err(self.ended_first(error));
+        }
         loop {
             match self.next()? {
                 Event::Answer {
@@ -325,7 +400,10 @@ impl Connection {
 
     /// Returns every item of a list, asking for each page with the request
     /// `page` makes from the last item before it.
-    fn all<T>(&mut self, page: impl Fn(Option<&T>) -> AdminRequest) -> Result<Vec<T>, CliError>
+    pub(crate) fn all<T>(
+        &mut self,
+        page: impl Fn(Option<&T>) -> AdminRequest,
+    ) -> Result<Vec<T>, CliError>
     where
         Listed<T>: TryFrom<AdminAnswer, Error = AdminAnswer>,
     {
@@ -342,8 +420,14 @@ impl Connection {
     /// Prints `answer` and ends the connection. Once printed, the answer
     /// stands: a change it reports is made, and a credential it holds is the
     /// only copy, so a connection that ends badly is only warned of.
-    fn print(self, answer: &Value) {
+    pub(crate) fn print(self, answer: &Value) {
         println!("{answer}");
+        self.end();
+    }
+
+    /// Ends the connection, and with it any operation it holds; what the
+    /// command did stands however it ends.
+    pub(crate) fn end(self) {
         if let Err(error) = self.finish() {
             eprintln!("taipe-server admin: the answer stands, but {error}");
         }
@@ -375,6 +459,19 @@ impl Connection {
         }
     }
 
+    /// Returns why the server ended the connection, if it said so before
+    /// `error` cut sending off, as a server busy with another connection
+    /// does at once; else `error`.
+    fn ended_first(&mut self, error: CliError) -> CliError {
+        loop {
+            match self.next() {
+                Ok(Event::End(reason)) => return CliError::Ended(reason),
+                Ok(Event::Answer { .. }) => {}
+                Err(_) => return error,
+            }
+        }
+    }
+
     fn flush(&mut self) -> Result<(), CliError> {
         let mut out = Vec::new();
         self.client.drain_output(&mut out);
@@ -382,7 +479,7 @@ impl Connection {
         Ok(())
     }
 
-    fn all_topics(&mut self) -> Result<Vec<Topic>, CliError> {
+    pub(crate) fn all_topics(&mut self) -> Result<Vec<Topic>, CliError> {
         self.all(|last: Option<&Topic>| AdminRequest::ListTopics {
             after: last.map(|topic| topic.id),
         })
@@ -427,7 +524,7 @@ fn caps_json(capabilities: Capabilities) -> Value {
     })
 }
 
-fn topic_json(topic: &Topic) -> Value {
+pub(crate) fn topic_json(topic: &Topic) -> Value {
     let mut json = json!({ "id": hex::encode(topic.id.0), "name": topic.name });
     json["state"] = match topic.state {
         TopicState::Live => json!("live"),

@@ -4,6 +4,7 @@
 mod admin;
 mod admin_cli;
 mod backup;
+mod backup_cli;
 mod cgroup;
 mod chaos;
 pub mod child;

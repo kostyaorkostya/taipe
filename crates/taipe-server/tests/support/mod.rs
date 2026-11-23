@@ -71,6 +71,13 @@ impl Server {
         Self::launch(data, "", extra, activated)
     }
 
+    /// Starts the server as [`Self::start`] does, with a backup server on
+    /// `backup.sock` beside the admin socket.
+    pub fn start_with_backup(data: &Path, extra: &str) -> Self {
+        let listen = format!("backup = \"{}\"\n", data.join("backup.sock").display());
+        Self::launch_listening(data, "", &listen, extra, None)
+    }
+
     /// Starts the server as [`Self::start`] does, holding besides its fresh
     /// key the previous keys in the files `previous`, each written afresh
     /// beside the configuration.
@@ -84,11 +91,22 @@ impl Server {
     }
 
     fn launch(data: &Path, top: &str, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
+        Self::launch_listening(data, top, "", extra, activated)
+    }
+
+    fn launch_listening(
+        data: &Path,
+        top: &str,
+        listening: &str,
+        extra: &str,
+        activated: Option<[TcpListener; 2]>,
+    ) -> Self {
         write_key(&data.join("server.key"));
         let mut command = Command::new(BIN);
         let listen = match &activated {
             None => format!(
-                "[listen]\ningest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\nadmin = \"{}\"\n",
+                "[listen]\ningest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\nadmin = \"{}\"\n\
+                 {listening}",
                 data.join("admin.sock").display()
             ),
             Some([ingest, query]) => {

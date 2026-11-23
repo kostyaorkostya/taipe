@@ -1,0 +1,398 @@
+//! The admin CLI's commands that read the backup socket: `admin backup` and
+//! `admin topic archive`.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use taipe_backup::{Convert, Event as FileEvent, Kind, Reader, Writer};
+use taipe_core::log::section::{self, Fold, Section};
+use taipe_core::log::{End, Lsn, TopicId};
+use taipe_core::registry::{Audited, OperationId, Topic, TopicState};
+use taipe_proto::backup::v1::{Record, record};
+use taipe_wire::admin::{AdminRequest, Begun};
+use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
+
+use crate::admin_cli::{CliError, Connection, topic_json};
+
+/// Bytes of one record the CLI takes at most from the backup server.
+const MAX_RECORD: u64 = 1 << 30;
+/// How long an archiving waits for the topic's log to stop, and how often it
+/// asks meanwhile.
+const PENDING_END: Duration = Duration::from_secs(60);
+const PENDING_POLL: Duration = Duration::from_millis(100);
+/// How long the CLI waits for the backup server's answer.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Where a backup goes: a file, or standard output for `-`.
+pub(crate) enum Output {
+    File(PathBuf),
+    Stdout,
+}
+
+impl Output {
+    pub(crate) fn of(path: PathBuf) -> Self {
+        if path.as_os_str() == "-" {
+            Self::Stdout
+        } else {
+            Self::File(path)
+        }
+    }
+}
+
+/// Writes a backup of every live topic and the registry to `output`,
+/// holding the admin connection `admin` throughout.
+pub(crate) fn backup(
+    mut admin: Connection,
+    backup_socket: &Path,
+    output: &Output,
+) -> Result<(), CliError> {
+    let Begun { operation, .. } = admin.ask(AdminRequest::BeginBackup)?;
+    let audited = admin.all(|last: Option<&Audited>| AdminRequest::ReadAudit {
+        after: last.map_or(0, |record| record.seq),
+    })?;
+    let topics = admin.all_topics()?;
+    let mut backup = BackupConnection::open(backup_socket)?;
+    let (mut sink, path): (Box<dyn Write>, _) = match output {
+        Output::File(path) => (Box::new(create(path)?), Some(path.clone())),
+        Output::Stdout => (Box::new(io::stdout().lock()), None),
+    };
+    let mut writer = Written::new(Kind::Backup, &mut *sink)?;
+    for record in audited {
+        writer.push(&body(record::Body::AuditRecord(record.into_record())))?;
+    }
+    let mut sections = 0;
+    for topic in topics
+        .iter()
+        .filter(|topic| topic.state == TopicState::Live)
+    {
+        let end = backup.end(operation, topic.id)??;
+        backup.section(
+            operation,
+            Section {
+                topic: topic.id,
+                end,
+            },
+            &mut writer,
+        )?;
+        sections += 1;
+    }
+    writer.finish()?;
+    drop(writer);
+    sink.flush()?;
+    drop(sink);
+    if let Some(path) = &path {
+        sync(path)?;
+    }
+    backup.finish();
+    match path {
+        Some(path) => admin.print(&json!({
+            "backup": path.display().to_string(),
+            "sections": sections,
+        })),
+        None => admin.end(),
+    }
+    Ok(())
+}
+
+/// Archives the topic named `name` to `file`, removing its log once the
+/// file is written, read back and confirmed, or if `yes`.
+pub(crate) fn archive(
+    mut admin: Connection,
+    backup_socket: &Path,
+    name: &str,
+    file: &Path,
+    yes: bool,
+) -> Result<(), CliError> {
+    let begun: Begun = admin.ask(AdminRequest::BeginArchiving {
+        name: name.to_owned(),
+    })?;
+    let topic = begun.topic.ok_or(CliError::OtherKind)?;
+    let mut backup = BackupConnection::open(backup_socket)?;
+    let end = backup.pending_end(begun.operation, topic)?;
+    let section = Section { topic, end };
+    {
+        let mut sink = create(file)?;
+        let mut writer = Written::new(Kind::ArchiveFile, &mut sink)?;
+        backup.section(begun.operation, section, &mut writer)?;
+        writer.finish()?;
+    }
+    sync(file)?;
+    backup.finish();
+    check_archive_file(file, section)?;
+    if !yes && !confirmed(name, file)? {
+        admin.end();
+        return Err(CliError::Declined);
+    }
+    let archived: Topic = admin.ask(AdminRequest::CompleteArchiving { end })?;
+    admin.print(&topic_json(&archived));
+    Ok(())
+}
+
+/// Creates `path` for a file the CLI writes, refusing one already there.
+fn create(path: &Path) -> Result<File, CliError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| CliError::File {
+            path: path.display().to_string(),
+            error,
+        })
+}
+
+/// Syncs the file at `path` and the directory that holds it, since a file's
+/// own sync does not make its name durable (fsync(2)).
+fn sync(path: &Path) -> Result<(), CliError> {
+    File::open(path)?.sync_all()?;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Reads the archive file at `path` back, checking every chunk and record
+/// and that it holds `section` alone, ending where it should.
+fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
+    let mut file = File::open(path)?;
+    let mut reader = Reader::new();
+    let mut piece = vec![0; 64 << 10];
+    let mut fold = Fold::new(End {
+        lsn: Lsn(0),
+        topic_chain: section.topic.seed(),
+    });
+    let mut sections = Vec::new();
+    loop {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            break;
+        }
+        reader.push(&piece[..read]);
+        while let Some(event) = reader.next_event()? {
+            let FileEvent::Record(record) = event else {
+                continue;
+            };
+            match record.body {
+                Some(record::Body::Entry(entry)) => {
+                    fold.check(section::Entry::from_record(entry)?)?;
+                }
+                Some(record::Body::SectionStart(start) | record::Body::SectionEnd(start)) => {
+                    sections.push(Section::from_record(start)?);
+                }
+                _ => {}
+            }
+        }
+    }
+    reader.finish()?;
+    if sections != [section, section] || fold.end() != section.end {
+        return Err(CliError::Unchecked(path.display().to_string()));
+    }
+    Ok(())
+}
+
+/// Asks on the terminal whether to remove the log of the topic `name` now
+/// that `file` holds it; anything but yes, or no terminal, is no.
+fn confirmed(name: &str, file: &Path) -> Result<bool, CliError> {
+    if !rustix::termios::isatty(io::stdin()) {
+        return Ok(false);
+    }
+    eprint!(
+        "{} holds topic {name}. Remove the topic's log and archive it? [y/N] ",
+        file.display()
+    );
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "yes"))
+}
+
+fn body(body: record::Body) -> Record {
+    Record { body: Some(body) }
+}
+
+/// A file's writer, with where its chunks go as each is written, so that
+/// the CLI holds one chunk at a time.
+struct Written<'a> {
+    writer: Writer,
+    sink: &'a mut dyn Write,
+    out: Vec<u8>,
+}
+
+impl<'a> Written<'a> {
+    fn new(kind: Kind, sink: &'a mut dyn Write) -> Result<Self, CliError> {
+        let mut written = Self {
+            writer: Writer::new(kind)?,
+            sink,
+            out: Vec::new(),
+        };
+        written.drain()?;
+        Ok(written)
+    }
+
+    fn push(&mut self, record: &Record) -> Result<(), CliError> {
+        self.writer.push(record)?;
+        self.drain()
+    }
+
+    fn finish(&mut self) -> Result<(), CliError> {
+        self.writer.finish()?;
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Result<(), CliError> {
+        self.out.clear();
+        self.writer.drain_output(&mut self.out);
+        self.sink.write_all(&self.out)?;
+        Ok(())
+    }
+}
+
+/// One connection to the backup server, a request at a time.
+struct BackupConnection {
+    stream: UnixStream,
+    client: BackupClient,
+    chunk: Vec<u8>,
+}
+
+impl BackupConnection {
+    fn open(path: &Path) -> Result<Self, CliError> {
+        let stream = UnixStream::connect(path).map_err(|error| CliError::Connect {
+            what: "backup",
+            path: path.display().to_string(),
+            error,
+        })?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        Ok(Self {
+            stream,
+            client: BackupClient::new(MAX_RECORD),
+            chunk: vec![0; 1 << 16],
+        })
+    }
+
+    /// Asks where `topic`'s log ends, returning a failure as the server
+    /// answered it.
+    fn end(
+        &mut self,
+        operation: OperationId,
+        topic: TopicId,
+    ) -> Result<Result<End, Failure>, CliError> {
+        let answer = self.ask(operation, BackupRequest::ReadEnd { topic }, &mut |_| Ok(()))?;
+        Ok(answer.and_then(|answer| match answer {
+            BackupAnswer::End(end) => Ok(end),
+            _ => Err(Failure::Unspecified),
+        }))
+    }
+
+    /// Asks where `topic`'s log ends until it has stopped for the archiving,
+    /// at most for [`PENDING_END`].
+    fn pending_end(&mut self, operation: OperationId, topic: TopicId) -> Result<End, CliError> {
+        let deadline = Instant::now() + PENDING_END;
+        loop {
+            match self.end(operation, topic)? {
+                Ok(end) => return Ok(end),
+                Err(Failure::EndPending) if Instant::now() < deadline => {
+                    thread::sleep(PENDING_POLL);
+                }
+                Err(failure) => return Err(failure.into()),
+            }
+        }
+    }
+
+    /// Writes `section` to `writer`: its start, its entries and dictionaries,
+    /// read in batches and checked against the topic chain as they arrive,
+    /// and its end.
+    fn section(
+        &mut self,
+        operation: OperationId,
+        section: Section,
+        writer: &mut Written<'_>,
+    ) -> Result<(), CliError> {
+        writer.push(&body(record::Body::SectionStart(section.into_record())))?;
+        let mut fold = Fold::new(End {
+            lsn: Lsn(0),
+            topic_chain: section.topic.seed(),
+        });
+        let mut after = Lsn(0);
+        while after < section.end.lsn {
+            let read = BackupRequest::ReadSection {
+                topic: section.topic,
+                after,
+                upto: section.end.lsn,
+            };
+            let answer = self.ask(operation, read, &mut |record| {
+                if let Some(record::Body::Entry(entry)) = &record.body {
+                    fold.check(section::Entry::from_record(entry.clone())?)?;
+                }
+                writer.push(&record)
+            })?;
+            let stopped = match answer? {
+                BackupAnswer::Read { stopped } if stopped > after => stopped,
+                _ => return Err(CliError::Unchecked(format!("topic {}", hex(section.topic)))),
+            };
+            after = stopped;
+        }
+        if fold.end() != section.end {
+            return Err(CliError::Unchecked(format!("topic {}", hex(section.topic))));
+        }
+        writer.push(&body(record::Body::SectionEnd(section.into_record())))
+    }
+
+    /// Sends `request` and returns its answer, handing each record before it
+    /// to `record`.
+    fn ask(
+        &mut self,
+        operation: OperationId,
+        request: BackupRequest,
+        record: &mut dyn FnMut(Record) -> Result<(), CliError>,
+    ) -> Result<Result<BackupAnswer, Failure>, CliError> {
+        let id = self.client.send(operation, request)?;
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        self.stream.write_all(&out)?;
+        loop {
+            match self.next()? {
+                Event::Record { record: read, .. } => record(read)?,
+                Event::Answer {
+                    id: answered,
+                    answer,
+                } if answered == id => return Ok(answer),
+                Event::Answer { .. } => {}
+                Event::End(reason) => return Err(CliError::Ended(reason)),
+            }
+        }
+    }
+
+    fn next(&mut self) -> Result<Event, CliError> {
+        loop {
+            if let Some(event) = self.client.next_event()? {
+                return Ok(event);
+            }
+            let read = self.stream.read(&mut self.chunk)?;
+            if read == 0 {
+                self.client.eof()?;
+                return Err(CliError::Ended(taipe_wire::admin::Reason::Unspecified));
+            }
+            self.client.push(&self.chunk[..read]);
+        }
+    }
+
+    /// Ends the connection; once a file is written, how it ends changes
+    /// nothing.
+    fn finish(mut self) {
+        self.client.finish();
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        let _ = self.stream.write_all(&out);
+    }
+}
+
+fn hex(topic: TopicId) -> String {
+    hex::encode(topic.0)
+}

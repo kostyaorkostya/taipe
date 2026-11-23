@@ -1,0 +1,398 @@
+//! Backups and archiving through the admin CLI, against a running server.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use taipe_backup::{Convert, Event, Reader};
+use taipe_core::log::section::{self, Section};
+use taipe_core::log::{self, LogRead, Lsn, ReadLimit, TopicId};
+use taipe_core::registry::{Audited, RegistryWrite, TopicState};
+use taipe_proto::backup::v1::{Record, record};
+use taipe_sqlite::{SqliteReader, SqliteRegistry, index_path, log_path};
+use tempfile::TempDir;
+
+mod support;
+
+use support::{BIN, Collector, Server, TOPIC, WITHIN, register};
+
+fn admin(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .arg("admin")
+        .arg("--socket")
+        .arg(dir.join("admin.sock"))
+        .arg("--backup-socket")
+        .arg(dir.join("backup.sock"));
+    command
+}
+
+fn ran(command: &mut Command) -> Output {
+    command.stdin(Stdio::null()).output().unwrap()
+}
+
+fn succeeded(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Starts a server with a backup server on a fresh data directory holding
+/// the topic and its writer of [`register`].
+fn serving() -> (TempDir, Server) {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start_with_backup(dir.path(), "");
+    wait_for(
+        || dir.path().join("backup.sock").exists(),
+        "a backup socket",
+    );
+    (dir, server)
+}
+
+fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + WITHIN;
+    while !done() {
+        assert!(Instant::now() < deadline, "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Appends `count` lines to the topic, numbered from `first`, after `head`.
+async fn append(server: &Server, head: log::Head, first: usize, count: usize) -> log::Head {
+    let mut collector = Collector::connect(server).await;
+    let mut head = head;
+    for n in first..first + count {
+        head = collector.append(head, &format!("{{\"n\":{n}}}\n")).await;
+    }
+    collector.finish().await;
+    head
+}
+
+/// Returns every record of the file at `path`, read strictly.
+fn records(path: &Path) -> Vec<Record> {
+    let mut reader = Reader::new();
+    reader.push(&fs::read(path).unwrap());
+    let mut records = Vec::new();
+    while let Some(event) = reader.next_event().unwrap() {
+        let Event::Record(record) = event else {
+            panic!("{event:?}");
+        };
+        records.push(record);
+    }
+    reader.finish().unwrap();
+    records
+}
+
+/// Returns the sections of `records`, each with the entries it holds.
+fn sections(records: &[Record]) -> Vec<(Section, Vec<section::Entry>)> {
+    let mut sections = Vec::new();
+    for record in records {
+        match &record.body {
+            Some(record::Body::SectionStart(start)) => {
+                sections.push((Section::from_record(start.clone()).unwrap(), Vec::new()));
+            }
+            Some(record::Body::Entry(entry)) => {
+                let entry = section::Entry::from_record(entry.clone()).unwrap();
+                sections.last_mut().unwrap().1.push(entry);
+            }
+            _ => {}
+        }
+    }
+    sections
+}
+
+fn audited(records: &[Record]) -> Vec<Audited> {
+    records
+        .iter()
+        .filter_map(|record| match &record.body {
+            Some(record::Body::AuditRecord(audited)) => {
+                Some(Audited::from_record(audited.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns the entries of the topic's log up to `lsn`, as a section holds
+/// them.
+fn logged(dir: &Path, topic: TopicId, upto: Lsn) -> Vec<section::Entry> {
+    let reader = SqliteReader::open(log_path(&dir.join("data"), topic)).unwrap();
+    reader
+        .read(Lsn(1), ReadLimit::UNLIMITED)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.lsn <= upto)
+        .map(section::Entry::from)
+        .collect()
+}
+
+#[compio::test]
+async fn a_backup_of_a_serving_server_holds_the_registry_and_each_log_up_to_its_end() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 20).await;
+    let file = dir.path().join("backup");
+    let mut backing_up = admin(dir.path())
+        .arg("backup")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    append(&server, head, 20, 20).await;
+    let output = wait_output(&mut backing_up);
+    succeeded(&output);
+
+    let records = records(&file);
+    let registry = SqliteRegistry::open(dir.path().join("data")).unwrap();
+    assert_eq!(audited(&records), registry.audit(0, 100).unwrap());
+    let sections = sections(&records);
+    assert_eq!(sections.len(), 1);
+    let (section, entries) = &sections[0];
+    assert_eq!(section.topic, TOPIC);
+    assert!(section.end.lsn >= Lsn(20));
+    assert_eq!(*entries, logged(dir.path(), TOPIC, section.end.lsn));
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["sections"], 1);
+}
+
+fn wait_output(child: &mut Child) -> Output {
+    let deadline = Instant::now() + WITHIN;
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the admin CLI did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    std::io::Read::read_to_end(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    Output {
+        status: child.wait().unwrap(),
+        stdout,
+        stderr,
+    }
+}
+
+#[compio::test]
+async fn two_backups_of_unchanged_storage_are_the_same_bytes() {
+    let (dir, server) = serving();
+    append(&server, log::Head::empty(0), 0, 30).await;
+    let files: Vec<PathBuf> = ["one", "two"]
+        .iter()
+        .map(|name| dir.path().join(name))
+        .collect();
+    for file in &files {
+        succeeded(&ran(admin(dir.path()).arg("backup").arg(file)));
+    }
+    assert_eq!(fs::read(&files[0]).unwrap(), fs::read(&files[1]).unwrap());
+    let stdout = ran(admin(dir.path()).args(["backup", "--", "-"]));
+    succeeded(&stdout);
+    assert_eq!(stdout.stdout, fs::read(&files[0]).unwrap());
+}
+
+#[compio::test]
+async fn an_archiving_removes_the_log_and_index_and_denies_every_access() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 10).await;
+    let data = dir.path().join("data");
+    wait_for(|| index_path(&data, TOPIC).exists(), "index");
+    let file = dir.path().join("topic.archive");
+    let archived = ran(admin(dir.path())
+        .args(["topic", "archive", "topic"])
+        .arg(&file)
+        .arg("--yes"));
+    succeeded(&archived);
+    let printed: serde_json::Value = serde_json::from_slice(&archived.stdout).unwrap();
+    assert_eq!(printed["state"], "archived");
+    assert_eq!(printed["end"]["lsn"], 10);
+
+    let records = records(&file);
+    let sections = sections(&records);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].1.len(), 10);
+    let registry = SqliteRegistry::open(&data).unwrap().registry().unwrap();
+    assert_eq!(
+        registry.topic(TOPIC).unwrap().state,
+        TopicState::Archived(sections[0].0.end)
+    );
+    assert_eq!(registry.operation(), None);
+    wait_for(|| !log_path(&data, TOPIC).exists(), "removal of the log");
+    wait_for(
+        || !index_path(&data, TOPIC).exists(),
+        "removal of the index",
+    );
+
+    let mut collector = Collector::connect(&server).await;
+    let append = log::Append::continuing(
+        head,
+        log::Harness::from("claude-code"),
+        vec![log::Line::Whole("{}\n".into())],
+    );
+    collector
+        .client
+        .append(Path::new("/s.jsonl"), &append)
+        .unwrap();
+    assert!(matches!(
+        collector.event().await,
+        Some(taipe_wire::ingest::Event::Append {
+            answer: Err(taipe_wire::ingest::AppendFailure::Failure(
+                taipe_wire::ingest::Failure::Denied
+            )),
+            ..
+        })
+    ));
+}
+
+#[compio::test]
+async fn an_archiving_not_confirmed_leaves_the_topic_written() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 5).await;
+    let file = dir.path().join("topic.archive");
+    let declined = ran(admin(dir.path())
+        .args(["topic", "archive", "topic"])
+        .arg(&file));
+    assert_eq!(declined.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&declined.stderr);
+    assert!(said.contains("not confirmed"), "{said}");
+    assert!(file.exists());
+    let registry = SqliteRegistry::open(dir.path().join("data"))
+        .unwrap()
+        .registry()
+        .unwrap();
+    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    append(&server, head, 5, 1).await;
+}
+
+/// Returns the two ends of a fresh pseudo-terminal: the side a test drives,
+/// and the terminal a command reads as its standard input.
+fn terminal() -> (fs::File, fs::File) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&controller).unwrap();
+    unlockpt(&controller).unwrap();
+    let name = ptsname(&controller, Vec::new()).unwrap();
+    let terminal = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    (fs::File::from(controller), terminal)
+}
+
+/// Starts an archiving of the topic to `file` on a terminal, and returns
+/// it once it asks whether to go on, with the terminal's side to answer on.
+fn asking(dir: &Path, file: &Path) -> (Child, fs::File) {
+    let (controller, terminal) = terminal();
+    let mut archiving = admin(dir)
+        .args(["topic", "archive", "topic"])
+        .arg(file)
+        .stdin(Stdio::from(terminal))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = archiving.stderr.take().unwrap();
+    let mut said = Vec::new();
+    let deadline = Instant::now() + WITHIN;
+    while !String::from_utf8_lossy(&said).contains("[y/N]") {
+        assert!(Instant::now() < deadline, "the CLI never asked");
+        let mut chunk = [0; 256];
+        let read = std::io::Read::read(&mut stderr, &mut chunk).unwrap();
+        assert_ne!(read, 0, "the CLI ended: {}", String::from_utf8_lossy(&said));
+        said.extend_from_slice(&chunk[..read]);
+    }
+    std::thread::spawn(move || {
+        let mut chunk = [0; 256];
+        while std::io::Read::read(&mut stderr, &mut chunk).is_ok_and(|read| read > 0) {}
+    });
+    (archiving, controller)
+}
+
+/// Waits until the topic's log holds no record of a stop, and appends to
+/// it after `head`.
+async fn written_again(dir: &Path, server: &Server, head: log::Head) {
+    let path = log_path(&dir.join("data"), TOPIC);
+    wait_for(
+        || {
+            SqliteReader::open(&path)
+                .and_then(|reader| LogRead::stopped(&reader))
+                .is_ok_and(|stopped| stopped.is_none())
+        },
+        "the log resumed",
+    );
+    let registry = SqliteRegistry::open(dir.join("data"))
+        .unwrap()
+        .registry()
+        .unwrap();
+    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(registry.operation(), None);
+    append(server, head, 100, 1).await;
+}
+
+#[compio::test]
+async fn an_archiving_whose_cli_is_killed_once_its_file_is_written_leaves_the_topic_written() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 5).await;
+    let file = dir.path().join("topic.archive");
+    let (mut archiving, _controller) = asking(dir.path(), &file);
+    assert_eq!(sections(&records(&file))[0].1.len(), 5);
+    archiving.kill().unwrap();
+    archiving.wait().unwrap();
+    written_again(dir.path(), &server, head).await;
+}
+
+#[compio::test]
+async fn an_archiving_whose_admin_server_is_killed_leaves_the_topic_written() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 5).await;
+    let file = dir.path().join("topic.archive");
+    let (mut archiving, mut controller) = asking(dir.path(), &file);
+    let admin_server = server.pid_of("admin");
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(admin_server).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    wait_for(
+        || server.pid_of("admin") != admin_server,
+        "a new admin server",
+    );
+    written_again(dir.path(), &server, head).await;
+    std::io::Write::write_all(&mut controller, b"y\n").unwrap();
+    let status = archiving.wait().unwrap();
+    assert_eq!(status.code(), Some(1));
+    let registry = SqliteRegistry::open(dir.path().join("data"))
+        .unwrap()
+        .registry()
+        .unwrap();
+    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+}
+
+#[compio::test]
+async fn a_command_during_a_backup_is_refused_as_busy() {
+    use taipe_wire::admin::{AdminClient, AdminRequest};
+    let (dir, _server) = serving();
+    let mut held = std::os::unix::net::UnixStream::connect(dir.path().join("admin.sock")).unwrap();
+    let mut client = AdminClient::new();
+    client.send(AdminRequest::BeginBackup).unwrap();
+    let mut out = Vec::new();
+    client.drain_output(&mut out);
+    std::io::Write::write_all(&mut held, &out).unwrap();
+    let mut chunk = [0; 4096];
+    while client.next_event().unwrap().is_none() {
+        let read = std::io::Read::read(&mut held, &mut chunk).unwrap();
+        assert_ne!(read, 0);
+        client.push(&chunk[..read]);
+    }
+
+    let refused = ran(admin(dir.path()).args(["topic", "list"]));
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("serves another connection"), "{said}");
+    drop(held);
+}
