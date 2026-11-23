@@ -28,11 +28,11 @@ pub struct Verified {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct VerifiedLine {
-    len: u64,
-    digest: Digest,
-    kept: Kept,
-    redacted: bool,
+pub(super) struct VerifiedLine {
+    pub(super) len: u64,
+    pub(super) digest: Digest,
+    pub(super) kept: Kept,
+    pub(super) redacted: bool,
 }
 
 impl VerifiedLine {
@@ -246,7 +246,7 @@ impl Commit {
 
     /// Lays `line` out as the next entry of `stream`, in `generation`, which
     /// the caller decided may follow `at`, the stream's head in the log.
-    fn push(
+    pub(super) fn push(
         &mut self,
         stream: &StreamId,
         at: Option<Head>,
@@ -300,6 +300,13 @@ impl Commit {
             topic_chain: laid.topic_chain,
         };
         self.entries.push(laid);
+    }
+
+    /// Returns the head `stream` is at after the commit's entries, or before
+    /// them if it holds none.
+    pub(super) fn head(&self, stream: &StreamId) -> Option<Head> {
+        let continued = &self.streams[*self.positions.get(stream)?];
+        continued.heads.last().copied().or(continued.at)
     }
 
     fn leaf<'a>(&'a self, laid: &'a Laid) -> Leaf<'a> {

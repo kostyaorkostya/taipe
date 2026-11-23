@@ -7,9 +7,10 @@ use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, MemoryIndex,
 };
 use taipe_core::log::conformance::RedactSecret;
+use taipe_core::log::section::{self, RestoreError};
 use taipe_core::log::{
-    Append, AppendError, Digest, Entry, Harness, Head, IdentityId, Kept, Line, LogRead, LogWrite,
-    Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
+    Append, AppendError, Digest, End, Entry, Harness, Head, IdentityId, Kept, Line, LogRead,
+    LogWrite, Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog};
 
@@ -51,6 +52,41 @@ enum LogOp {
         start: u64,
         lines: Vec<Vec<u8>>,
     },
+    /// Restores section entries after the log's end, or after `Lsn(0)` if
+    /// `stale`.
+    Restore {
+        entries: Vec<SectionSpec>,
+        stale: bool,
+    },
+}
+
+/// A section entry of a stream, in its current generation or `skip`
+/// generations past it, kept whole or as a stub of `prefix` and `suffix`
+/// bytes.
+#[derive(Clone, Debug)]
+struct SectionSpec {
+    stream: usize,
+    skip: u32,
+    line: Vec<u8>,
+    stub: Option<(usize, usize)>,
+    redacted: bool,
+}
+
+fn section_spec() -> impl Strategy<Value = SectionSpec> {
+    (
+        0..STREAMS.len(),
+        prop_oneof![6 => Just(0u32), 2 => Just(1u32), 1 => Just(2u32)],
+        line(),
+        prop::option::of((0..6usize, 0..6usize)),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(stream, skip, line, stub, redacted)| SectionSpec {
+            stream,
+            skip,
+            line,
+            stub,
+            redacted,
+        })
 }
 
 fn line() -> impl Strategy<Value = Vec<u8>> {
@@ -84,6 +120,8 @@ fn log_op() -> impl Strategy<Value = LogOp> {
         1 => (stream, 0..3u32, 0..20u64, lines()).prop_map(|(stream, generation, start, lines)| {
             LogOp::Arbitrary { stream, generation, start, lines }
         }),
+        2 => (prop::collection::vec(section_spec(), 0..5), prop::bool::weighted(0.1))
+            .prop_map(|(entries, stale)| LogOp::Restore { entries, stale }),
     ]
 }
 
@@ -108,6 +146,46 @@ fn stored_line(entry: &Entry) -> Line {
             digest: entry.digest,
         },
         Kept::Whole(bytes) => Line::Whole(bytes.clone()),
+    }
+}
+
+/// Turns `specs` into section entries, reading the generations they refer to
+/// from `log`.
+fn section_entries(log: &MemoryLog, specs: &[SectionSpec]) -> Vec<section::Entry> {
+    specs
+        .iter()
+        .map(|spec| {
+            let s = stream(spec.stream);
+            let current = log.head(&s).unwrap().map_or(0, |head| head.generation);
+            let kept = match spec.stub {
+                None => Kept::Whole(Bytes::copy_from_slice(&spec.line)),
+                Some((prefix, suffix)) => {
+                    let prefix = prefix.min(spec.line.len());
+                    let suffix = suffix.min(spec.line.len() - prefix);
+                    Kept::Stub {
+                        prefix: Bytes::copy_from_slice(&spec.line[..prefix]),
+                        suffix: Bytes::copy_from_slice(&spec.line[spec.line.len() - suffix..]),
+                    }
+                }
+            };
+            section::Entry {
+                stream: s,
+                harness: Harness::from(HARNESSES[0]),
+                generation: current + spec.skip,
+                len: spec.line.len() as u64,
+                digest: Digest::of(&spec.line),
+                kept,
+                redacted: spec.redacted,
+            }
+        })
+        .collect()
+}
+
+fn restored(result: Result<End, RestoreError>) -> String {
+    match result {
+        Ok(end) => format!("{end:?}"),
+        Err(RestoreError::Storage(error)) => panic!("storage failed: {error}"),
+        Err(error) => format!("{error:?}"),
     }
 }
 
@@ -202,6 +280,7 @@ fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
             };
             (s, append)
         }
+        LogOp::Restore { .. } => unreachable!("a restore is no append"),
     }
 }
 
@@ -360,6 +439,17 @@ proptest! {
         let mut memory = MemoryLog::new(TopicId([9; 16]));
         let mut sqlite = SqliteLog::create_in_memory(TopicId([9; 16])).unwrap();
         for op in &ops {
+            if let LogOp::Restore { entries, stale } = op {
+                let entries = section_entries(&memory, entries);
+                let after = if *stale {
+                    End { lsn: Lsn(0), topic_chain: TopicId([9; 16]).seed() }
+                } else {
+                    LogWrite::end(&memory).unwrap()
+                };
+                let expected = restored(memory.restore(after, entries.clone()));
+                prop_assert_eq!(expected, restored(sqlite.restore(after, entries)), "{:?}", op);
+                continue;
+            }
             let (stream, append) = resolve(&memory, op);
             let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret));
             prop_assert_eq!(

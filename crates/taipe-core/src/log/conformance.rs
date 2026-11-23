@@ -13,6 +13,7 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::backend::{Commit, Verified};
+use super::section;
 use super::{
     Append, AppendError, Appended, Corrupt, Dictionary, Digest, End, Entry, EntryMeta, Harness,
     Head, IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
@@ -72,6 +73,12 @@ macro_rules! log_conformance {
             a_stopped_log_stores_and_trains_nothing_and_still_reads,
             a_resumed_log_stores_again,
             a_second_stop_names_the_later_operation,
+            a_section_restored_into_an_empty_log_reads_back_entry_for_entry,
+            a_restore_in_several_batches_equals_one_in_one,
+            a_generation_that_skips_is_not_restored,
+            a_stub_that_keeps_too_much_is_not_restored,
+            a_batch_that_does_not_continue_the_end_is_not_restored,
+            a_stopped_log_restores_nothing,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -1150,6 +1157,162 @@ pub fn a_second_stop_names_the_later_operation(log: &mut dyn Log) {
     assert_eq!(stopped(log), Some(stop));
 }
 
+/// Returns a log of two identities' streams in two harnesses, with a
+/// stream's second generation, a stub and a redacted line.
+#[must_use]
+pub fn source() -> MemoryLog {
+    let mut log = MemoryLog::new(TopicId([0x5; 16]));
+    let (a, b) = (stream(1, "a"), stream(2, "b"));
+    let head = push(&mut log, &a, "claude-code", &["one\n", "two\n"]);
+    push(&mut log, &b, "other", &[format!("key {SECRET} here\n")]);
+    commit(&mut log, &a, append_lines(head, vec![stub(LONG, 8, 6)]));
+    restart(&mut log, &a, "claude-code", &["three\n"]);
+    push(&mut log, &b, "other", &["four\n"]);
+    log
+}
+
+/// Returns the entries of `log` as a section of a backup holds them.
+#[must_use]
+pub fn section_of(log: &dyn LogRead) -> Vec<section::Entry> {
+    log.read(Lsn(0), ReadLimit::UNLIMITED)
+        .expect("read")
+        .into_iter()
+        .map(section::Entry::from)
+        .collect()
+}
+
+/// Returns `entries` with their topic chain linked again from `seed`.
+fn rechained(entries: Vec<Entry>, seed: Digest) -> Vec<Entry> {
+    let mut chain = seed;
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            chain = chain.link_leaf(entry.leaf().digest());
+            entry.topic_chain = chain;
+            entry
+        })
+        .collect()
+}
+
+fn restore(log: &mut dyn Log, after: End, entries: Vec<section::Entry>) -> End {
+    log.restore(after, entries).expect("restore")
+}
+
+fn assert_restored_from(log: &dyn Log, source: &MemoryLog) {
+    let seed = topic_chain_at(log, Lsn(0)).expect("seed");
+    let expected = rechained(all(source), seed);
+    assert_eq!(all(log), expected);
+    let last = expected.last().expect("entries");
+    assert_eq!(
+        end_of(log),
+        End {
+            lsn: last.lsn,
+            topic_chain: last.topic_chain
+        }
+    );
+    for entry in &expected {
+        assert_eq!(head_of(log, &entry.stream), head_of(source, &entry.stream));
+    }
+    assert_eq!(trainable(log).bytes, trainable(source).bytes);
+    let report = log.scrub().expect("scrub");
+    assert_eq!(report.problems, Vec::new());
+    assert_eq!(report.topic_problems, Vec::new());
+}
+
+pub fn a_section_restored_into_an_empty_log_reads_back_entry_for_entry(log: &mut dyn Log) {
+    let source = source();
+    let end = end_of(log);
+    let restored = restore(log, end, section_of(&source));
+    assert_eq!(restored, end_of(log));
+    assert_restored_from(log, &source);
+    assert!(all(log).iter().any(|entry| entry.redacted));
+    assert!(all(log).iter().any(Entry::is_stub));
+}
+
+pub fn a_restore_in_several_batches_equals_one_in_one(log: &mut dyn Log) {
+    let source = source();
+    let mut end = end_of(log);
+    for batch in section_of(&source).chunks(2) {
+        end = restore(log, end, batch.to_vec());
+    }
+    assert_restored_from(log, &source);
+}
+
+/// Returns a whole, unredacted entry of `stream` in `generation`.
+fn kept_whole(stream: &StreamId, generation: u32, text: &str) -> section::Entry {
+    section::Entry {
+        stream: stream.clone(),
+        harness: harness("test"),
+        generation,
+        len: text.len() as u64,
+        digest: Digest::of(text.as_bytes()),
+        kept: Kept::Whole(Bytes::copy_from_slice(text.as_bytes())),
+        redacted: false,
+    }
+}
+
+fn assert_not_restored(log: &mut dyn Log, entries: Vec<section::Entry>) -> section::RestoreError {
+    let end = end_of(log);
+    let before = all(log);
+    let refused = log.restore(end, entries).expect_err("refused");
+    assert_eq!(all(log), before);
+    assert_eq!(end_of(log), end);
+    refused
+}
+
+pub fn a_generation_that_skips_is_not_restored(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let skipped = vec![kept_whole(&s, 0, "one\n"), kept_whole(&s, 2, "two\n")];
+    assert!(matches!(
+        assert_not_restored(log, skipped),
+        section::RestoreError::Generation { generation: 2, .. }
+    ));
+    let late = vec![kept_whole(&s, 1, "one\n")];
+    assert!(matches!(
+        assert_not_restored(log, late),
+        section::RestoreError::Generation { generation: 1, .. }
+    ));
+    seed(log, &s, A);
+    let behind = vec![kept_whole(&s, 2, "two\n")];
+    assert!(matches!(
+        assert_not_restored(log, behind),
+        section::RestoreError::Generation { generation: 2, .. }
+    ));
+}
+
+pub fn a_stub_that_keeps_too_much_is_not_restored(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let mut whole = kept_whole(&s, 0, LONG);
+    whole.kept = kept(LONG, LONG.len() - 3, 3);
+    let entries = vec![kept_whole(&s, 0, "one\n"), whole];
+    assert!(matches!(
+        assert_not_restored(log, entries),
+        section::RestoreError::InvalidStub { .. }
+    ));
+}
+
+pub fn a_batch_that_does_not_continue_the_end_is_not_restored(log: &mut dyn Log) {
+    let source = source();
+    let section = section_of(&source);
+    let start = end_of(log);
+    let end = restore(log, start, section[..2].to_vec());
+    let before = all(log);
+
+    let refused = log.restore(start, section[2..].to_vec());
+    assert!(matches!(
+        refused,
+        Err(section::RestoreError::Moved { after, end: found }) if after == start && found == end
+    ));
+    assert_eq!(all(log), before);
+    assert_eq!(end_of(log), end);
+}
+
+pub fn a_stopped_log_restores_nothing(log: &mut dyn Log) {
+    let stop = log.stop(OPERATION).expect("stop");
+    let refused = assert_not_restored(log, section_of(&source()));
+    assert!(matches!(refused, section::RestoreError::Stopped(found) if found == stop));
+}
+
 const TOPIC_A: TopicId = TopicId([0xa; 16]);
 const TOPIC_B: TopicId = TopicId([0xb; 16]);
 
@@ -1234,6 +1397,7 @@ impl<L: LogWrite> Logs for OneTopic<L> {
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         Ok(vec![self.0])
     }
+
 }
 
 pub const MIB: u64 = 1 << 20;

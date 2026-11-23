@@ -58,6 +58,7 @@ impl Logs for MemoryLogs {
         topics.sort_unstable();
         Ok(topics)
     }
+
 }
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].

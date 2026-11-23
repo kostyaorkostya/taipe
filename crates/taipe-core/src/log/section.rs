@@ -1,0 +1,211 @@
+//! A log as a backup or an archive file holds it: sections of entries and
+//! dictionaries, and the fold that lays a section's entries out as a log
+//! stores them.
+
+use std::collections::HashMap;
+
+use bytes::Bytes;
+
+use super::backend::Commit;
+use super::rules::VerifiedLine;
+use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, TopicId};
+
+/// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
+/// topic chain follow from its place in its section and what it keeps.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub stream: StreamId,
+    pub harness: Harness,
+    pub generation: u32,
+    pub len: u64,
+    pub digest: Digest,
+    pub kept: Kept,
+    pub redacted: bool,
+}
+
+impl From<super::Entry> for Entry {
+    fn from(entry: super::Entry) -> Self {
+        Self {
+            stream: entry.stream,
+            harness: entry.harness,
+            generation: entry.generation,
+            len: entry.len,
+            digest: entry.digest,
+            kept: entry.kept,
+            redacted: entry.redacted,
+        }
+    }
+}
+
+/// A dictionary as a backup holds it: its place is where it stands among
+/// its section's entries.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Dictionary {
+    pub trained: u64,
+    pub bytes: Bytes,
+}
+
+/// What a section's start and its end both name: its topic, and where its
+/// log ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Section {
+    pub topic: TopicId,
+    pub end: End,
+}
+
+/// Why a restore stored nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError {
+    #[error(
+        "an entry of generation {generation} follows neither its stream's generation nor the next"
+    )]
+    Generation { stream: StreamId, generation: u32 },
+    #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
+    InvalidStub { kept: u64, len: u64 },
+    #[error("the entries continue LSN {}, but the log ends at LSN {}", .after.lsn.0, .end.lsn.0)]
+    Moved { after: End, end: End },
+    #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
+    Stopped(Stopped),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// Lays a section's entries out after an end, deriving what a backup does
+/// not hold by the rules a log stores entries by. It holds one head for each
+/// stream it has seen.
+#[derive(Debug)]
+pub struct Fold {
+    heads: HashMap<StreamId, Option<Head>>,
+    commit: Commit,
+}
+
+impl Fold {
+    /// Starts a fold at `end`: `Lsn(0)` and the seed for a whole section.
+    #[must_use]
+    pub fn new(end: End) -> Self {
+        Self {
+            heads: HashMap::new(),
+            commit: Commit::new(end),
+        }
+    }
+
+    /// Returns where the entries folded so far end.
+    #[must_use]
+    pub fn end(&self) -> End {
+        self.commit.end()
+    }
+
+    /// Folds `entry` as the next of a section that no log holds any of.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestoreError::Generation`] or
+    /// [`RestoreError::InvalidStub`] if no log would store it.
+    pub fn check(&mut self, entry: Entry) -> Result<(), RestoreError> {
+        self.push(entry, |_| Ok(None))?;
+        self.take();
+        Ok(())
+    }
+
+    /// Folds `entry`, asking `head` for the head of a stream the fold has
+    /// not seen.
+    pub(super) fn push(
+        &mut self,
+        entry: Entry,
+        head: impl FnOnce(&StreamId) -> Result<Option<Head>, StorageError>,
+    ) -> Result<(), RestoreError> {
+        let at = match self.heads.get(&entry.stream) {
+            Some(&at) => at,
+            None => head(&entry.stream)?,
+        };
+        let follows = match at {
+            None => entry.generation == 0,
+            Some(at) => {
+                entry.generation == at.generation
+                    || at.generation.checked_add(1) == Some(entry.generation)
+            }
+        };
+        if !follows {
+            return Err(RestoreError::Generation {
+                stream: entry.stream,
+                generation: entry.generation,
+            });
+        }
+        if entry.kept.is_stub() && entry.kept.len() >= entry.len {
+            return Err(RestoreError::InvalidStub {
+                kept: entry.kept.len(),
+                len: entry.len,
+            });
+        }
+        let line = VerifiedLine {
+            len: entry.len,
+            digest: entry.digest,
+            kept: entry.kept,
+            redacted: entry.redacted,
+        };
+        self.commit
+            .push(&entry.stream, at, entry.generation, &entry.harness, line);
+        let now = self.commit.head(&entry.stream);
+        self.heads.insert(entry.stream, now);
+        Ok(())
+    }
+
+    /// Returns the entries folded since the last call, to store, and goes on
+    /// from where they end.
+    pub(super) fn take(&mut self) -> Commit {
+        let end = self.commit.end();
+        std::mem::replace(&mut self.commit, Commit::new(end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fold, RestoreError};
+    use crate::log::conformance::{section_of, source};
+    use crate::log::{End, LogRead, LogWrite, Lsn};
+
+    fn start(source: &crate::log::MemoryLog) -> End {
+        End {
+            lsn: Lsn(0),
+            topic_chain: source.topic_chain(Lsn(0)).unwrap().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_whole_section_checks_to_the_end_of_its_log() {
+        let source = source();
+        let mut fold = Fold::new(start(&source));
+        for entry in section_of(&source) {
+            fold.check(entry).unwrap();
+        }
+        assert_eq!(fold.end(), LogWrite::end(&source).unwrap());
+    }
+
+    #[test]
+    fn a_section_with_an_entry_changed_checks_to_another_end() {
+        let source = source();
+        let mut section = section_of(&source);
+        section[1].redacted = !section[1].redacted;
+        let mut fold = Fold::new(start(&source));
+        for entry in section {
+            fold.check(entry).unwrap();
+        }
+        assert_eq!(fold.end().lsn, LogWrite::end(&source).unwrap().lsn);
+        assert_ne!(fold.end(), LogWrite::end(&source).unwrap());
+    }
+
+    #[test]
+    fn a_section_whose_stream_skips_a_generation_does_not_check() {
+        let source = source();
+        let mut section = section_of(&source);
+        let last = section.len() - 2;
+        section[last].generation += 1;
+        let mut fold = Fold::new(start(&source));
+        let checked: Result<(), RestoreError> =
+            section.into_iter().try_for_each(|entry| fold.check(entry));
+        assert!(matches!(
+            checked,
+            Err(RestoreError::Generation { generation: 2, .. })
+        ));
+    }
+}

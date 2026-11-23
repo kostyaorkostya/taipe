@@ -5,6 +5,7 @@ mod memory;
 mod redact;
 mod rules;
 mod scrub;
+pub mod section;
 mod topic;
 mod training;
 
@@ -112,6 +113,39 @@ pub trait LogWrite {
         }
     }
 
+    /// Stores `entries`, the next of a section after `after`, as the section
+    /// holds them: each keeps its redaction and is not redacted again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestoreError::Moved`](section::RestoreError::Moved) if the log
+    /// does not end at `after`, [`RestoreError::Stopped`](section::RestoreError::Stopped)
+    /// if it is stopped, the error of an entry no log would store, and
+    /// [`RestoreError::Storage`](section::RestoreError::Storage) if the store
+    /// fails. In every case nothing is stored.
+    fn restore(
+        &mut self,
+        after: End,
+        entries: Vec<section::Entry>,
+    ) -> Result<End, section::RestoreError> {
+        if let Some(stopped) = self.stopped()? {
+            return Err(section::RestoreError::Stopped(stopped));
+        }
+        let end = self.end()?;
+        if end != after {
+            return Err(section::RestoreError::Moved { after, end });
+        }
+        let mut fold = section::Fold::new(after);
+        for entry in entries {
+            fold.push(entry, |stream| self.head(stream))?;
+        }
+        match self.store(&fold.take())? {
+            Stored::Committed(end) => Ok(end),
+            Stored::Moved(end) => Err(section::RestoreError::Moved { after, end }),
+            Stored::Stopped(stopped) => Err(section::RestoreError::Stopped(stopped)),
+        }
+    }
+
     fn trainable(&self) -> Result<Trainable, StorageError>;
 
     /// Trains how the log stores the lines appended from now on, on what
@@ -151,6 +185,7 @@ pub trait Logs {
 
     /// Returns every topic that has a log, in order.
     fn topics(&self) -> Result<Vec<TopicId>, StorageError>;
+
 }
 
 pub trait LogRead {
