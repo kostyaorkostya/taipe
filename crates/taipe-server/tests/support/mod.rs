@@ -11,19 +11,27 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
 use hex::FromHex;
 use rustix::io::{FdFlags, fcntl_setfd};
 use taipe_core::index::Timestamp;
+use taipe_core::log::{self, Appended, Harness};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_sqlite::SqliteRegistry;
+use taipe_wire::ingest::{Event, IngestClient, Reason};
+use taipe_wire::noise::{ClientHandshake, Transport};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 pub const TOPIC: TopicId = TopicId([1; 16]);
 pub const WRITER: IdentityId = IdentityId([7; 16]);
 pub const WRITER_KEY: [u8; 32] = [7; 32];
 pub const WITHIN: Duration = Duration::from_secs(20);
+/// How long a collector waits for the reply to its hello.
+pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 
 /// A server started from the binary, with what it reported so far.
 pub struct Server {
@@ -256,4 +264,134 @@ pub fn write_key(path: &Path) {
         .open(path)
         .unwrap();
     file.write_all(&key).unwrap();
+}
+
+/// A collector's connection, past its handshake.
+pub struct Collector {
+    pub client: IngestClient,
+    pub transport: Transport,
+    pub stream: TcpStream,
+}
+
+impl Collector {
+    /// Connects to `server` as the identity of [`WRITER_KEY`], retrying
+    /// while it is not serving yet.
+    pub async fn connect(server: &Server) -> Self {
+        Self::connect_as(server, &WRITER_KEY).await
+    }
+
+    /// Connects to `server` as the identity of `key`, retrying while it is
+    /// not serving yet.
+    pub async fn connect_as(server: &Server, key: &[u8; 32]) -> Self {
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            if let Some(collector) = Self::try_connect(server, key).await {
+                return collector;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server never answered; it reported {:#?}",
+                server.lines.lock().unwrap()
+            );
+            compio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Connects once. A hello the server does not answer, such as one an
+    /// ACL server that started after it was made refuses, gets no reply at
+    /// all, so a collector gives up on it after a while and sends a new one.
+    pub async fn try_connect(server: &Server, key: &[u8; 32]) -> Option<Self> {
+        Self::try_connect_pinning(server, key, &server.public()).await
+    }
+
+    /// Connects once as [`Self::try_connect`] does, pinning `pinned` as the
+    /// server's key.
+    pub async fn try_connect_pinning(
+        server: &Server,
+        key: &[u8; 32],
+        pinned: &[u8; 32],
+    ) -> Option<Self> {
+        compio::time::timeout(HANDSHAKE_WAIT, Self::handshake(server, key, pinned))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn handshake(server: &Server, key: &[u8; 32], pinned: &[u8; 32]) -> Option<Self> {
+        let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
+        let (mut handshake, hello) = ClientHandshake::start(
+            taipe_wire::ingest::SERVICE,
+            key,
+            pinned,
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        let BufResult(written, _) = stream.write_all(hello).await;
+        written.ok()?;
+        let transport = loop {
+            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.ok()? == 0 {
+                return None;
+            }
+            handshake.push(&chunk);
+            if let Some(transport) = handshake.finish().ok()? {
+                break transport;
+            }
+        };
+        let mut collector = Self {
+            client: IngestClient::new(),
+            transport,
+            stream,
+        };
+        match collector.event().await? {
+            Event::Hello(_) => Some(collector),
+            _ => None,
+        }
+    }
+
+    pub async fn event(&mut self) -> Option<Event> {
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        if !out.is_empty() {
+            let mut frames = Vec::new();
+            self.transport.seal(&out, &mut frames).unwrap();
+            let BufResult(written, _) = self.stream.write_all(frames).await;
+            written.ok()?;
+        }
+        loop {
+            let mut data = Vec::new();
+            self.transport.open(&mut data).ok()?;
+            self.client.push(&data);
+            if let Some(event) = self.client.next_event().unwrap() {
+                return Some(event);
+            }
+            let BufResult(read, chunk) = self.stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.ok()? == 0 {
+                return None;
+            }
+            self.transport.push(&chunk);
+        }
+    }
+
+    /// Appends `line` after `head` and returns the new head.
+    pub async fn append(&mut self, head: log::Head, line: &str) -> log::Head {
+        let append = log::Append::continuing(
+            head,
+            Harness::from("claude-code"),
+            vec![log::Line::Whole(line.to_owned().into())],
+        );
+        let id = self.client.append(Path::new("/s.jsonl"), &append).unwrap();
+        match self.event().await {
+            Some(Event::Append {
+                id: answered,
+                answer: Ok(Appended::Committed(head)),
+            }) if answered == id => head,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub async fn finish(mut self) {
+        self.client.finish();
+        assert_eq!(self.event().await, Some(Event::End(Reason::Done)));
+    }
 }
