@@ -682,17 +682,19 @@ impl Topics<'_> {
 
     /// Returns the log of `topic`, creating it if the registry lists the
     /// topic live and it has none yet. A topic the registry marks deleted or
-    /// archived is refused, whether or not its log is still there.
+    /// archived is refused, whether or not its log is still there. The
+    /// registry is read again before a refusal, as a topic may have been
+    /// unarchived since it was last read.
     fn log(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, LogError> {
-        if self.logs.log(topic)?.is_none() {
+        let present = self.logs.log(topic)?.is_some();
+        if !present || self.not_live(topic) {
             self.refresh()?;
-            if self.seen.topic(topic).is_none() || self.not_live(topic) {
-                return Err(LogError::UnknownTopic);
-            }
-            self.logs.create(topic)?;
         }
-        if self.not_live(topic) {
+        if self.not_live(topic) || (!present && self.seen.topic(topic).is_none()) {
             return Err(LogError::UnknownTopic);
+        }
+        if !present {
+            self.logs.create(topic)?;
         }
         self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
     }

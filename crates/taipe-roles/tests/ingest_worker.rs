@@ -920,6 +920,37 @@ fn a_stopped_log_is_removed_once_its_topic_is_archived_at_its_end() {
 }
 
 #[test]
+fn a_topic_unarchived_since_the_worker_last_read_the_registry_is_written() {
+    let mut logs = memory(&[TOPIC]);
+    let mut writer = registry(&[TOPIC]);
+    let mut reader = writer.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let s = stream("a.jsonl");
+    let head = committed(worker.append(append(TOPIC, &s, after(log::Head::empty(0), &["one\n"]))));
+    let end = log::End {
+        lsn: Lsn(99),
+        topic_chain: TOPIC.seed(),
+    };
+    writer
+        .apply(Change::ArchiveTopic { id: TOPIC, end }, Timestamp(1))
+        .unwrap();
+    assert_eq!(worker.sync().ended_elsewhere.len(), 1);
+    writer
+        .begin(Operation::Unarchiving {
+            id: OperationId([9; 16]),
+            topic: TOPIC,
+        })
+        .unwrap();
+    writer
+        .apply(Change::UnarchiveTopic { id: TOPIC }, Timestamp(2))
+        .unwrap();
+    writer.end_operation().unwrap();
+
+    committed(worker.append(append(TOPIC, &s, after(head, &["two\n"]))));
+}
+
+#[test]
 fn an_archived_topics_log_that_ends_elsewhere_is_kept_and_reported() {
     let mut logs = memory(&[TOPIC]);
     let mut writer = registry(&[TOPIC]);
