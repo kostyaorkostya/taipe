@@ -87,7 +87,9 @@ pub(crate) fn backup(
     };
     let mut writer = Written::new(Kind::Backup, &mut *sink)?;
     for record in audited {
-        writer.push(&Record::from(record::Body::AuditRecord(record.into_record())))?;
+        writer.push(&Record::from(record::Body::AuditRecord(
+            record.into_record(),
+        )))?;
     }
     let mut sections = 0;
     for topic in topics
@@ -281,18 +283,26 @@ pub(crate) fn unarchive(
 }
 
 /// A file's records as its reader checks them, read a piece at a time.
-struct Records {
+pub(crate) struct Records {
     source: Box<dyn Read>,
-    reader: Reader,
+    pub(crate) reader: Reader,
     piece: Vec<u8>,
 }
 
 impl Records {
+    /// Bytes read from the file at a time.
+    const PIECE: usize = 64 << 10;
+
     fn new(source: Box<dyn Read>) -> Self {
+        Self::reading(source, Reader::new())
+    }
+
+    /// Returns the records of `source` as `reader` reads them.
+    pub(crate) fn reading(source: Box<dyn Read>, reader: Reader) -> Self {
         Self {
             source,
-            reader: Reader::new(),
-            piece: vec![0; 64 << 10],
+            reader,
+            piece: vec![0; Self::PIECE],
         }
     }
 
@@ -302,11 +312,24 @@ impl Records {
         Ok(self.next()?.is_some_and(|record| record == header))
     }
 
-    /// Returns the next record, or `None` at the end of the file.
+    /// Returns the next record, or `None` at the end of the file, passing
+    /// over a damaged chunk, which only a salvaging reader reports.
     fn next(&mut self) -> Result<Option<Record>, CliError> {
         loop {
-            if let Some(FileEvent::Record(record)) = self.reader.next_event()? {
-                return Ok(Some(record));
+            match self.next_event()? {
+                Some(FileEvent::Record(record)) => return Ok(Some(record)),
+                Some(FileEvent::Damaged { .. }) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Returns the next record or damaged chunk, or `None` at the end of
+    /// the file.
+    pub(crate) fn next_event(&mut self) -> Result<Option<FileEvent>, CliError> {
+        loop {
+            if let Some(event) = self.reader.next_event()? {
+                return Ok(Some(event));
             }
             let read = match self.source.read(&mut self.piece) {
                 Ok(read) => read,
@@ -384,7 +407,6 @@ fn confirmed(name: &str, file: &Path) -> Result<bool, CliError> {
     io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "yes"))
 }
-
 
 /// A file's writer, with where its chunks go as each is written, so that
 /// the CLI holds one chunk at a time.
@@ -491,7 +513,9 @@ impl BackupConnection {
         section: Section,
         writer: &mut Written<'_>,
     ) -> Result<(), CliError> {
-        writer.push(&Record::from(record::Body::SectionStart(section.into_record())))?;
+        writer.push(&Record::from(record::Body::SectionStart(
+            section.into_record(),
+        )))?;
         let mut fold = Fold::new(End::start(section.topic));
         let mut after = Lsn(0);
         while after < section.end.lsn {
@@ -523,7 +547,9 @@ impl BackupConnection {
                 hex::encode(section.topic.0)
             )));
         }
-        writer.push(&Record::from(record::Body::SectionEnd(section.into_record())))
+        writer.push(&Record::from(record::Body::SectionEnd(
+            section.into_record(),
+        )))
     }
 
     /// Stores `section` from `file`'s records up to its end, which the server

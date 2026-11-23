@@ -1,7 +1,7 @@
 //! `taipe-server print`: a backup or an archive file as JSON lines.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,6 +17,7 @@ use taipe_proto::backup::v1::{Record, header, record};
 use taipe_wire::admin::Violation;
 
 use crate::admin_cli::{audited_json, end_json};
+use crate::backup_cli::Records;
 
 /// Prints a backup or an archive file as JSON lines, one per record.
 #[derive(FromArgs)]
@@ -31,9 +32,6 @@ pub struct PrintArgs {
 }
 
 impl PrintArgs {
-    /// Bytes read from the file at a time.
-    const PIECE: usize = 64 << 10;
-
     pub fn run(self) -> ExitCode {
         match self.print(&mut BufWriter::new(io::stdout().lock())) {
             Ok(()) => ExitCode::SUCCESS,
@@ -45,31 +43,23 @@ impl PrintArgs {
     }
 
     fn print(&self, out: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
-        let mut file = File::open(&self.file)?;
-        let mut reader = if self.salvage {
+        let reader = if self.salvage {
             Reader::salvaging()
         } else {
             Reader::new()
         };
-        let mut piece = vec![0; Self::PIECE];
-        loop {
-            let read = file.read(&mut piece)?;
-            if read == 0 {
-                break;
-            }
-            reader.push(&piece[..read]);
-            while let Some(event) = reader.next_event()? {
-                let line = match event {
-                    Event::Record(record) => Self::record_json(record)?,
-                    Event::Damaged { offset, error } => {
-                        json!({ "damaged": { "offset": offset, "error": error.to_string() } })
-                    }
-                };
-                writeln!(out, "{line}")?;
-            }
+        let mut records = Records::reading(Box::new(File::open(&self.file)?), reader);
+        while let Some(event) = records.next_event()? {
+            let line = match event {
+                Event::Record(record) => Self::record_json(record)?,
+                Event::Damaged { offset, error } => {
+                    json!({ "damaged": { "offset": offset, "error": error.to_string() } })
+                }
+            };
+            writeln!(out, "{line}")?;
         }
         out.flush()?;
-        reader.finish()?;
+        records.reader.finish()?;
         Ok(())
     }
 

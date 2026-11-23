@@ -265,7 +265,7 @@ pub(crate) enum CliError {
     Record(#[from] Violation),
     #[error("cannot write the file: {0}")]
     Write(#[from] WriteError),
-    #[error("cannot read the file back: {0}")]
+    #[error("cannot read the file: {0}")]
     Read(#[from] ReadError),
     #[error("an entry does not follow the one before it: {0}")]
     Entry(#[from] RestoreError),

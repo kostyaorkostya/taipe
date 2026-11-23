@@ -196,7 +196,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         (&archive, "is not a backup"),
         (&missing, "has no section stored to its end"),
         (&short, "does not end at LSN"),
-        (&cut, "cannot read the file back"),
+        (&cut, "cannot read the file"),
     ] {
         let (dir, server) = restoring();
         let refused = restore(dir.path(), path);
