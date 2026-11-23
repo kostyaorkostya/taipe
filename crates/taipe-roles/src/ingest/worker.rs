@@ -679,20 +679,16 @@ impl Topics<'_> {
         if !self.seen.topic(topic).is_some_and(Topic::is_live) {
             return Err(NotTaken::Refused("the topic is not live".into()));
         }
-        if self.logs.log(topic)?.is_none() {
-            if batch.number != 0 {
+        let end = batch.end;
+        let (held, ended) = match self.logs.log(topic)? {
+            Some(log) => Self::store(log, batch)?,
+            None if batch.number == 0 => Self::store(self.logs.create(topic)?, batch)?,
+            None => {
                 return Err(NotTaken::Refused(
                     "the topic has no log for the batch to continue".into(),
                 ));
             }
-            self.logs.create(topic)?;
-        }
-        let log = self
-            .logs
-            .log(topic)?
-            .ok_or_else(|| StorageError::new("the log just created is gone"))?;
-        let end = batch.end;
-        let (held, ended) = Self::store(log, batch)?;
+        };
         match end {
             Some(end) if end != ended => Err(NotTaken::Refused(format!(
                 "the section ends at LSN {}, not at LSN {} as it names",
