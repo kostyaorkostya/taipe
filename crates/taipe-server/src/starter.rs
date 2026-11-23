@@ -323,6 +323,7 @@ impl Starter {
         };
         let has_admin = shared.admin.is_some();
         let has_backup = shared.backup.is_some();
+        let has_query = shared.query.is_some();
         let verifies = shared.config.verifier.enabled;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
@@ -330,7 +331,7 @@ impl Starter {
                 Kind::Admin => has_admin,
                 Kind::Backup => has_backup,
                 Kind::Verifier => verifies,
-                Kind::Query => !restore,
+                Kind::Query => has_query,
                 Kind::Ingest | Kind::Indexer => true,
             };
             Group::new(kind, runs.then(Instant::now))
@@ -907,11 +908,11 @@ impl Starter {
         let mut members = Vec::new();
         let started = (|| -> io::Result<()> {
             match kind {
-                Kind::Ingest if shared.mode == Mode::Restore => {
-                    members.push(self.spawn(Process::IngestWorker, &[])?);
-                }
                 Kind::Ingest => {
-                    let ingest = shared.ingest.as_ref().ok_or(io::ErrorKind::NotFound)?;
+                    let Some(ingest) = &shared.ingest else {
+                        members.push(self.spawn(Process::IngestWorker, &[])?);
+                        return Ok(());
+                    };
                     let (front_worker, worker) = UnixStream::pair()?;
                     let (front_acl, acl) = UnixStream::pair()?;
                     members
@@ -927,7 +928,9 @@ impl Starter {
                     members.push(self.spawn(Process::IngestFront, &front_fds)?);
                 }
                 Kind::Query => {
-                    let query = shared.query.as_ref().ok_or(io::ErrorKind::NotFound)?;
+                    let Some(query) = &shared.query else {
+                        return Ok(());
+                    };
                     let lanes = shared.config.query.worker.lanes.get();
                     let mut front_ends = Vec::with_capacity(lanes);
                     let mut worker_ends = Vec::with_capacity(lanes);
