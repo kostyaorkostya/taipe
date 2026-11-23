@@ -216,7 +216,8 @@ impl Connection<'_, '_> {
     /// the ingest worker stored the last. After a failure, the records left
     /// are read and dropped, so that the answer follows the section's end.
     /// A worker that stores nothing more for the timeout fails the store as
-    /// unavailable.
+    /// unavailable, and the peer's idle time counts only while the store
+    /// waits for it.
     fn store(&mut self, operation: OperationId, section: Section) -> io::Result<Stored> {
         let mut failed = self.role.begin_store(operation, section).err();
         let mut ended = false;
@@ -235,6 +236,7 @@ impl Connection<'_, '_> {
                             Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
                             Waited::TooLong => failed = Some(Failure::Unavailable),
                         }
+                        heard = Instant::now();
                         continue;
                     }
                     Ok(Handing::Stored) => return Ok(Stored::Answer(Ok(BackupAnswer::Stored))),
@@ -776,6 +778,31 @@ mod tests {
         send_store(&mut client, &mut sent, section, &records);
         assert_eq!(answer_of(&mut client, &mut sent), Ok(BackupAnswer::Stored));
         assert!(started.elapsed() > SHORT, "{:?}", started.elapsed());
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_store_counts_the_peer_idle_only_while_it_waits_for_the_peer() {
+        let (records, section, registry) = unarchiving();
+        let handover = MemoryHandover::default();
+        let narrow = Batching {
+            batch_bytes: 1,
+            incoming_bytes: 1,
+        };
+        let timeout = Duration::from_secs(1);
+        let (mut client, _stopper, _ended) = served_with(timeout, &registry, &handover, narrow);
+        let (stop, worker) = working(&registry, &handover, timeout * 4 / 5);
+        let mut sent = BackupClient::new(1 << 20);
+        send_store(&mut client, &mut sent, section, &records[..2]);
+        thread::sleep(timeout * 13 / 10);
+        for record in &records[2..] {
+            sent.send_record(record).unwrap();
+        }
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        assert_eq!(answer_of(&mut client, &mut sent), Ok(BackupAnswer::Stored));
         stop.send(()).unwrap();
         worker.join().unwrap();
     }
