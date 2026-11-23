@@ -68,7 +68,7 @@ fn tick(
     root: &Path,
     file: &str,
     wal_limit: u64,
-    conns: &mut HashMap<PathBuf, Connection>,
+    conns: &mut HashMap<PathBuf, Held>,
     on_error: &mut impl FnMut(&Path, StorageError),
 ) {
     let dirs = match fs::read_dir(root) {
@@ -83,10 +83,15 @@ fn tick(
             Ok(dir) => dir.path().join(file),
             Err(error) => return on_error(root, StorageError::new(error)),
         };
-        if !path.is_file() {
-            continue;
-        }
-        if let Err(error) = checkpoint_past(&path, wal_limit, conns) {
+        let file = match layout::file_id(&path) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(error) => {
+                on_error(&path, error);
+                continue;
+            }
+        };
+        if let Err(error) = checkpoint_past(&path, file, wal_limit, conns) {
             conns.remove(&path);
             on_error(&path, error.into());
         }
@@ -95,19 +100,30 @@ fn tick(
     conns.retain(|path, _| present.contains(path));
 }
 
+/// A connection of the checkpointer, and the device and inode of the file
+/// it opened.
+struct Held {
+    conn: Connection,
+    file: (u64, u64),
+}
+
 fn checkpoint_past(
     path: &Path,
+    file: (u64, u64),
     wal_limit: u64,
-    conns: &mut HashMap<PathBuf, Connection>,
+    conns: &mut HashMap<PathBuf, Held>,
 ) -> Result<()> {
+    if conns.get(path).is_some_and(|held| held.file != file) {
+        conns.remove(path);
+    }
     let conn = match conns.entry(path.to_owned()) {
-        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Occupied(entry) => &entry.into_mut().conn,
         Entry::Vacant(entry) => {
             let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
             let conn = Connection::open_with_flags(path, flags)?;
             conn.busy_timeout(BUSY_TIMEOUT)?;
             wal::persist_wal(&conn)?;
-            entry.insert(conn)
+            &entry.insert(Held { conn, file }).conn
         }
     };
     checkpoint(conn, CheckpointMode::Passive)?;
@@ -408,6 +424,47 @@ mod tests {
             Logs::remove(&mut logs, TOPIC).unwrap();
             tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
             assert!(conns.is_empty());
+        }
+
+        #[test]
+        fn a_directory_without_its_database_is_passed_over() {
+            let data = TempDir::new().unwrap();
+            let path = log_path(data.path(), TOPIC);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut conns = HashMap::new();
+            let mut on_error =
+                |path: &Path, error: StorageError| panic!("{}: {error}", path.display());
+            tick(
+                &data.path().join("logs"),
+                LOG_FILE,
+                0,
+                &mut conns,
+                &mut on_error,
+            );
+            assert!(conns.is_empty());
+        }
+
+        #[test]
+        fn a_database_replaced_in_place_is_checkpointed_through_a_new_connection() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            append(logs.create(TOPIC).unwrap(), 1);
+            let root = data.path().join("logs");
+            let path = log_path(data.path(), TOPIC);
+            let mut conns = HashMap::new();
+            let mut on_error =
+                |path: &Path, error: StorageError| panic!("{}: {error}", path.display());
+            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+
+            Logs::remove(&mut logs, TOPIC).unwrap();
+            append(logs.create(TOPIC).unwrap(), 50);
+            assert!(wal_len(&path) > 0);
+            tick(&root, LOG_FILE, 0, &mut conns, &mut on_error);
+            assert_eq!(wal_len(&path), 0);
+            assert_eq!(
+                Some(conns[&path].file),
+                crate::layout::file_id(&path).unwrap()
+            );
         }
     }
 }
