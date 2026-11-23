@@ -11,8 +11,9 @@ use crate::{Checkpointer, SqliteIndex, SqliteReader, create_index, index_path, l
 
 /// Every topic's log, read-only, and index, read-write, under a data
 /// directory, as the indexer reaches them. Opens a topic's log and index the
-/// first time it is asked for and keeps them open; creates the index if the
-/// topic has none.
+/// first time it is asked for and keeps them open while the log's file is
+/// the one opened, by device and inode: an unarchiving moves another file
+/// into its place. Creates the index if the topic has none.
 pub struct SqliteIndexes {
     data: PathBuf,
     topics: BTreeMap<TopicId, Opened>,
@@ -20,6 +21,8 @@ pub struct SqliteIndexes {
 
 struct Opened {
     log: SqliteReader,
+    /// The log's file, by device and inode.
+    file: (u64, u64),
     index: SqliteIndex,
     data_version: Option<u64>,
 }
@@ -53,16 +56,32 @@ impl SqliteIndexes {
     }
 }
 
+impl SqliteIndexes {
+    /// Closes the log and index of `topic` if the log's file is gone or
+    /// another file, to be opened afresh.
+    fn close_replaced(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        if let Some(opened) = self.topics.get(&topic)
+            && layout::file_id(&log_path(&self.data, topic))? != Some(opened.file)
+        {
+            self.topics.remove(&topic);
+        }
+        Ok(())
+    }
+}
+
 impl Indexes for SqliteIndexes {
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
         layout::log_topics(&self.data)
     }
 
     fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {
+        self.close_replaced(topic)?;
         let opened = match self.topics.entry(topic) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let path = log_path(&self.data, topic);
+                let file = layout::file_id(&path)?
+                    .ok_or_else(|| StorageError::new(format!("{} vanished", path.display())))?;
                 let log = SqliteReader::open(&path)?;
                 if log.topic() != topic {
                     return Err(StorageError::new(format!(
@@ -78,6 +97,7 @@ impl Indexes for SqliteIndexes {
                 };
                 entry.insert(Opened {
                     log,
+                    file,
                     index,
                     data_version: None,
                 })
@@ -90,6 +110,7 @@ impl Indexes for SqliteIndexes {
     }
 
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError> {
+        self.close_replaced(topic)?;
         let Some(opened) = self.topics.get_mut(&topic) else {
             return Ok(true);
         };
@@ -118,8 +139,8 @@ mod tests {
     use std::fs;
 
     use taipe_core::index::Indexes;
-    use taipe_core::log::TopicId;
     use taipe_core::log::conformance::{push, stream};
+    use taipe_core::log::{Logs, Lsn, TopicId};
     use tempfile::TempDir;
 
     use super::SqliteIndexes;
@@ -174,6 +195,31 @@ mod tests {
         push(log, &stream(1, "a"), "lines", &["one\n"]);
         assert!(topics.grown(TOPIC).unwrap());
         assert!(!topics.grown(TOPIC).unwrap());
+    }
+
+    #[test]
+    fn a_log_replaced_by_another_file_is_read_from_that_file() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        push(
+            logs.create(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &["one\n"],
+        );
+        let mut topics = SqliteIndexes::new(data.path());
+        assert_eq!(topics.open(TOPIC).unwrap().log.end().unwrap().lsn, Lsn(1));
+        topics.grown(TOPIC).unwrap();
+
+        push(
+            logs.staged(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &["one\n", "two\n"],
+        );
+        logs.move_staged(TOPIC).unwrap();
+        assert!(topics.grown(TOPIC).unwrap());
+        assert_eq!(topics.open(TOPIC).unwrap().log.end().unwrap().lsn, Lsn(2));
     }
 
     #[test]
