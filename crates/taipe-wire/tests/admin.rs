@@ -3,10 +3,13 @@ use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::{
     Audited, Capabilities, Change, Identity, MAX_NAME_BYTES, PublicKey, Refusal, Topic, TopicState,
 };
-use taipe_proto::admin::v1::{self, AdminClientMessage, admin_client_message, admin_request};
+use taipe_proto::admin::v1::{
+    self, AdminClientMessage, admin_client_message, admin_request, admin_response,
+    admin_server_message, change,
+};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, AdminServer, Error, Event, Failure, Issued, Listed,
-    PAGE, Reason, Reply, SendError,
+    PAGE, Reason, Reply, SendError, Violation,
 };
 use taipe_wire::message::write_message;
 use zeroize::Zeroizing;
@@ -422,4 +425,99 @@ fn a_credential_shows_no_private_key_when_debugged() {
     let shown = format!("{issued:?} {:?}", AdminAnswer::Issued(issued.clone()));
     assert!(!shown.contains("171"), "{shown}");
     assert!(shown.contains("private_key"), "{shown}");
+}
+
+/// Returns how a client that sent `request` takes an answer of `body`.
+fn answered_with(request: AdminRequest, body: admin_response::Body) -> Result<Event, Error> {
+    let mut client = AdminClient::new();
+    client.send(request).unwrap();
+    client.drain_output(&mut Vec::new());
+    let mut bytes = Vec::new();
+    let response = v1::AdminResponse {
+        id: 0,
+        body: Some(body),
+    };
+    write_message(
+        &mut bytes,
+        &v1::AdminServerMessage {
+            body: Some(admin_server_message::Body::Response(response)),
+        },
+    )
+    .unwrap();
+    client.push(&bytes);
+    client.next_event().map(Option::unwrap)
+}
+
+fn wire_topic(state: v1::TopicState, archived_end: Option<v1::LogEnd>) -> admin_response::Body {
+    admin_response::Body::Topic(v1::Topic {
+        id: vec![1; 16].into(),
+        name: "t".into(),
+        state: state.into(),
+        archived_end,
+    })
+}
+
+#[test]
+fn a_topic_without_a_state_or_an_archived_end_breaks_the_protocol() {
+    let delete = || AdminRequest::DeleteTopic { name: "t".into() };
+    let end = |chain: usize| v1::LogEnd {
+        lsn: 3,
+        topic_chain: vec![2; chain].into(),
+    };
+    assert!(matches!(
+        answered_with(delete(), wire_topic(v1::TopicState::Unspecified, None)),
+        Err(Error::Violation(Violation::Missing("state")))
+    ));
+    assert!(matches!(
+        answered_with(delete(), wire_topic(v1::TopicState::Archived, None)),
+        Err(Error::Violation(Violation::Missing("archived_end")))
+    ));
+    assert!(matches!(
+        answered_with(
+            delete(),
+            wire_topic(v1::TopicState::Archived, Some(end(31)))
+        ),
+        Err(Error::Violation(Violation::DigestLength))
+    ));
+    let archived = answered_with(
+        delete(),
+        wire_topic(v1::TopicState::Archived, Some(end(32))),
+    );
+    let Ok(Event::Answer {
+        answer: Ok(AdminAnswer::Topic(topic)),
+        ..
+    }) = archived
+    else {
+        panic!("{archived:?}");
+    };
+    assert_eq!(
+        topic.state,
+        TopicState::Archived(End {
+            lsn: Lsn(3),
+            topic_chain: Digest::from_bytes([2; 32]),
+        })
+    );
+}
+
+#[test]
+fn an_archiving_audited_without_its_end_breaks_the_protocol() {
+    let record = v1::AuditRecord {
+        seq: 1,
+        at_ms: 0,
+        uid: None,
+        change: Some(v1::Change {
+            body: Some(change::Body::TopicArchived(v1::TopicArchived {
+                id: vec![1; 16].into(),
+                end: None,
+            })),
+        }),
+    };
+    let page = admin_response::Body::Audit(v1::AuditPage {
+        records: vec![record],
+        more: false,
+    });
+    assert!(matches!(
+        answered_with(AdminRequest::ReadAudit { after: 0 }, page),
+        Err(Error::Violation(Violation::Missing("end")))
+    ));
 }

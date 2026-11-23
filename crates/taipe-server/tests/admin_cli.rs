@@ -154,3 +154,22 @@ fn archiving_and_unarchiving_are_printed_from_the_audit_log() {
     assert_eq!(printed[0]["change"]["end"]["lsn"], 7);
     assert_eq!(printed[1]["change"]["kind"], "unarchive_topic");
 }
+
+#[test]
+fn a_deleted_topic_is_printed_with_its_state() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let server = answer_then_vanish(
+        &socket,
+        Ok(AdminAnswer::Topic(Topic {
+            id: TopicId([3; 16]),
+            name: "work".into(),
+            state: TopicState::Deleted,
+        })),
+    );
+    let run = admin(&socket, &["topic", "delete", "work"]);
+    server.join().unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(printed["state"], "deleted");
+    assert_eq!(printed.get("end"), None);
+}

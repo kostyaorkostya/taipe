@@ -712,6 +712,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_change_for_its_topic_completes_an_archiving_or_an_unarchiving() {
+        let (id, topic, other) = (OperationId([1; 16]), TopicId([1; 16]), TopicId([2; 16]));
+        let end = End {
+            lsn: crate::log::Lsn(1),
+            topic_chain: crate::log::Digest::EMPTY_CHAIN,
+        };
+        let archive = |id| Change::ArchiveTopic { id, end };
+        let unarchive = |id| Change::UnarchiveTopic { id };
+        let archiving = Operation::Archiving { id, topic };
+        let unarchiving = Operation::Unarchiving { id, topic };
+        assert!(archiving.is_completed_by(&archive(topic)));
+        assert!(!archiving.is_completed_by(&archive(other)));
+        assert!(!archiving.is_completed_by(&unarchive(topic)));
+        assert!(unarchiving.is_completed_by(&unarchive(topic)));
+        assert!(!unarchiving.is_completed_by(&unarchive(other)));
+        assert!(!unarchiving.is_completed_by(&archive(topic)));
+        for operation in [Operation::Backup { id }, Operation::Restore { id }] {
+            assert!(!operation.is_completed_by(&archive(topic)));
+            assert!(!operation.is_completed_by(&unarchive(topic)));
+            assert_eq!(operation.id(), id);
+        }
+    }
+
+    #[test]
     fn capabilities_parse_from_a_comma_separated_list() {
         assert_eq!("".parse(), Ok(Capabilities::NONE));
         assert_eq!(
