@@ -146,10 +146,9 @@ each has exactly one writing process
   dictionary, and it removes the record once no operation archives the
   topic ([backup.md](backup.md)).
 - A batch in `incoming/` is written whole under a staging name and
-  renamed into place, so the ingest worker never reads one half written.
-  It names its operation, its topic and the LSN and topic chain it
-  continues, and the ingest worker stores it only where the log ends
-  there.
+  renamed into place, so the ingest worker never reads one half written,
+  and so is an outcome in `logs/.outcomes/`. [backup.md](backup.md)
+  states their names and what each holds.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).

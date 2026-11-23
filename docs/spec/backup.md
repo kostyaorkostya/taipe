@@ -185,17 +185,40 @@ reads what the other writes
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 
 - The backup server checks what a request stores as a section and writes
-  it to `incoming/` as batches, numbered in the section's order, each
-  naming its operation and topic. It holds a bounded number at once.
+  it to `incoming/` as batches, numbered from 0 in the section's order.
+- A batch names its operation, its topic, its number and the LSN and
+  topic chain it continues. It holds at most one dictionary, then
+  entries as a backup holds them, and the last batch of a section names
+  the section's end.
+- The backup server ends a batch before each dictionary, and after the
+  entry that brings what its entries keep to `backup.batch_bytes` or
+  more. It writes a batch only while the batches in `incoming/` hold
+  less than `backup.incoming_bytes` in all, or none is there, and
+  otherwise waits for the ingest worker ([operations.md](../operations.md)).
 - The ingest worker reads `incoming/` at each of its ticks, and stores
-  every batch there of the operation in progress, in order, in the
-  topic's log. It ignores a batch of any other operation, and checks
-  every batch itself.
+  every batch there of the operation in progress, each topic's in the
+  order of their numbers, in the topic's log. It stores a batch where the
+  log ends at the LSN and topic chain it continues, counts one stored
+  where the log already ends that batch's entries past them, and refuses
+  any other. It ignores a batch of any other operation, and checks every
+  batch itself.
 - For each operation and topic, the ingest worker records the outcome
   under `logs/.outcomes/`: the last batch stored, or the batch it refused
   and why. The backup server reads it, removes the batches stored or of
   no operation in progress, and answers the request once the section is
   stored, or with the refusal.
+- Finishing a restore is a batch of a kind of its own, which names its
+  operation and nothing else. The ingest worker takes it once no other
+  batch of the operation is there, and records its outcome as it does a
+  topic's.
+- A batch is the file `incoming/<operation>-<topic>-<number>`, and
+  finishing is `incoming/<operation>-finish`; an outcome is
+  `logs/.outcomes/<operation>-<topic>` or
+  `logs/.outcomes/<operation>-finish`. Ids are in hex, and a number is 16
+  hex digits. Each is one value encoded as a channel's messages are, under
+  the same rules for its types ([processes.md](processes.md)), and is
+  written whole under a name that starts with `.` and renamed into
+  place.
 - The backup server empties `incoming/` when it starts, and the ingest
   worker removes an operation's outcomes once it reads a registry
   without that operation.
@@ -223,7 +246,8 @@ mode ([operations.md](../operations.md),
    topic live, and stores the section's entries and dictionaries in order
    ([log.md](log.md)). A section that does not end at its end fails the
    restore.
-5. The admin CLI finishes the restore. The ingest worker checks that
+5. The admin CLI finishes the restore, which the backup server hands
+   over as a batch of its own. The ingest worker checks that
    every topic the registry marks live has a log that ended at the end
    its section named, records the outcome, and on success removes the
    marker.

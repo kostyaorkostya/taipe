@@ -31,12 +31,14 @@ and how to turn each on.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
+| `data` | Directory holding `logs/`, `indexes/`, `control/` and `incoming/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving. | unset |
+| `backup.batch_bytes` | Bytes of entries past which the backup server ends a batch of a restore or an unarchiving. A batch holds at least one entry, so one can pass it by an entry at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
+| `backup.incoming_bytes` | Bytes of batches the backup server lets wait in `incoming/` for the ingest worker, on disk. At least `backup.batch_bytes`. With `ingest.worker.sync` it bounds how fast a restore and an unarchiving go. | 64 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
@@ -191,7 +193,8 @@ starter.
   down. The starter kills what remains 10 s past the longer
   drain timeout, and at once on a second stop signal. systemd kills what
   remains after `TimeoutStopSec=`.
-- Data. The starter creates `logs/`, `indexes/` and `control/` under
+- Data. The starter creates `logs/`, `indexes/`, `control/` and
+  `incoming/` under
   `data`. The databases need one host and a local file system.
 
 ## Backups, restores and archiving
