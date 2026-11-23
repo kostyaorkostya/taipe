@@ -79,7 +79,7 @@ impl<'a> Admin<'a> {
             AdminRequest::BeginUnarchiving { name } => self.begin_unarchiving(&name),
             AdminRequest::CompleteUnarchiving => self.complete_unarchiving(stamp),
             AdminRequest::BeginRestore => self.begin_restore(),
-            AdminRequest::Replay { records } => self.replay(records),
+            AdminRequest::Replay { records } => self.replay(&records),
             AdminRequest::CreateTopic { name } => self.create_topic(name, stamp),
             AdminRequest::RenameTopic { name, new_name } => {
                 self.rename_topic(&name, new_name, stamp)
@@ -254,48 +254,21 @@ impl<'a> Admin<'a> {
         self.answer_topic(topic)
     }
 
-    fn replay(&mut self, records: Vec<Audited>) -> Result<AdminAnswer, Failure> {
+    fn replay(&mut self, records: &[Audited]) -> Result<AdminAnswer, Failure> {
         let Some(Operation::Restore { .. }) = self.operation else {
             return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
         };
-        let mut last = None;
-        for record in records {
-            let seq = record.seq;
-            self.registry.replay(record).map_err(|error| match error {
+        let last = self
+            .registry
+            .replay(records)
+            .map_err(|error| match error {
                 ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
                 ChangeError::Storage(error) => {
-                    error!(%error, "cannot replay an audit record");
+                    error!(%error, "cannot replay the audit records");
                     Failure::Unavailable
                 }
             })?;
-            last = Some(seq);
-        }
-        let last = match last {
-            Some(last) => last,
-            None => self.last_seq()?,
-        };
         Ok(AdminAnswer::Replayed { last })
-    }
-
-    fn last_seq(&self) -> Result<u64, Failure> {
-        let mut last = 0;
-        loop {
-            let page = self.registry.audit(last, PAGE).map_err(|error| {
-                error!(%error, "cannot read the audit log");
-                Failure::Unavailable
-            })?;
-            match page.last() {
-                Some(audited) => last = audited.seq,
-                None => return Ok(last),
-            }
-        }
-    }
-
-    fn state(&self, topic: TopicId) -> Result<TopicState, Failure> {
-        self.registry()?
-            .topic(topic)
-            .map(|topic| topic.state)
-            .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }
 
     fn create_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
@@ -406,6 +379,13 @@ impl<'a> Admin<'a> {
             Failure::Unavailable
         })?;
         Ok(AdminAnswer::Topic(topic))
+    }
+
+    fn state(&self, topic: TopicId) -> Result<TopicState, Failure> {
+        self.registry()?
+            .topic(topic)
+            .map(|topic| topic.state)
+            .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }
 
     fn topic(&self, name: &str) -> Result<TopicId, Failure> {

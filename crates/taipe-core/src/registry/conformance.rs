@@ -66,6 +66,7 @@ macro_rules! registry_conformance {
             operation_is_ended_by_the_change_that_completes_it,
             operation_is_ended_alone,
             replay_applies_records_in_order_as_recorded,
+            a_replay_with_a_record_refused_applies_none_of_its_records,
             replay_out_of_order_is_refused,
             replay_refused_by_check_changes_nothing,
             replay_leaves_the_operation,
@@ -1095,8 +1096,8 @@ fn audited(seq: u64, change: Change) -> Audited {
 }
 
 fn replay(registries: &mut dyn Registries, record: Audited) -> Result<(), Refusal> {
-    match registries.writer().replay(record) {
-        Ok(()) => Ok(()),
+    match registries.writer().replay(&[record]) {
+        Ok(_) => Ok(()),
         Err(ChangeError::Refused(refusal)) => Err(refusal),
         Err(error) => panic!("replay failed: {error}"),
     }
@@ -1122,6 +1123,28 @@ pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registri
 
     apply(registries, unarchive_topic(1));
     assert_eq!(registries.writer().audit(3, 10).expect("audit")[0].seq, 4);
+}
+
+pub fn a_replay_with_a_record_refused_applies_none_of_its_records(
+    registries: &mut dyn Registries,
+) {
+    assert_eq!(registries.writer().replay(&[]).expect("replayed"), 0);
+    let batch = [
+        audited(1, create_topic(1, "a")),
+        audited(2, create_topic(2, "a")),
+    ];
+    assert!(matches!(
+        registries.writer().replay(&batch),
+        Err(ChangeError::Refused(_))
+    ));
+    assert_eq!(registries.writer().audit(0, 10).expect("audit"), []);
+    let batch = [
+        audited(1, create_topic(1, "a")),
+        audited(2, create_topic(2, "b")),
+    ];
+    assert_eq!(registries.writer().replay(&batch).expect("replayed"), 2);
+    assert_eq!(registries.writer().replay(&[]).expect("replayed"), 2);
+    assert_eq!(registries.writer().audit(0, 10).expect("audit"), batch);
 }
 
 pub fn replay_out_of_order_is_refused(registries: &mut dyn Registries) {

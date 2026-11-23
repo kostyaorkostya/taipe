@@ -51,16 +51,18 @@ pub trait RegistryWrite {
     /// `limit` of them. The first change has `seq` 1.
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
 
-    /// Applies `audited` as recorded, with its `seq`, time and user, if its
-    /// `seq` is one past the last applied and [`Registry::check`] admits its
-    /// change. It leaves the operation in progress as it is.
+    /// Applies each of `records` in order, as recorded, with its `seq`, time
+    /// and user, if its `seq` is one past the last applied and
+    /// [`Registry::check`] admits its change, all in one transaction, and
+    /// returns the `seq` of the last change applied, 0 if none ever was. It
+    /// leaves the operation in progress as it is.
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal::OutOfOrder`] if `audited` does not follow the last
-    /// change, the refusal of its change, and [`ChangeError::Storage`] if the
-    /// store fails. In every case nothing is changed or recorded.
-    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError>;
+    /// Returns [`Refusal::OutOfOrder`] if a record does not follow the one
+    /// before, the refusal of a record's change, and [`ChangeError::Storage`]
+    /// if the store fails. In every case nothing is changed or recorded.
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError>;
 
     /// Records `operation` as the one in progress. The audit log does not
     /// hold it.

@@ -249,7 +249,8 @@ mode ([operations.md](../operations.md),
 3. The admin CLI replays the backup's audit records through the admin
    socket, in order. The admin server applies a record as recorded, with
    its `seq`, time and user, if its `seq` is one past the last applied and
-   `check` admits its change, and only within a restore.
+   `check` admits its change, and only within a restore. The records of
+   one request are applied all or none.
 4. The admin CLI sends each section through the backup socket. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first batch, if the registry marks the

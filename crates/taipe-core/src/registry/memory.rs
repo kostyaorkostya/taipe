@@ -85,16 +85,24 @@ impl RegistryWrite for MemoryRegistry {
             .collect())
     }
 
-    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError> {
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
         let mut shared = self.shared();
-        if audited.seq != shared.audit.len() as u64 + 1 {
-            return Err(Refusal::OutOfOrder.into());
+        let mut registry = shared.registry.clone();
+        let mut last = shared.audit.len() as u64;
+        for audited in records {
+            if audited.seq != last + 1 {
+                return Err(Refusal::OutOfOrder.into());
+            }
+            registry.check(&audited.change)?;
+            registry.apply(&audited.change);
+            last = audited.seq;
         }
-        shared.registry.check(&audited.change)?;
-        shared.registry.apply(&audited.change);
-        shared.version += 1;
-        shared.audit.push(audited);
-        Ok(())
+        if !records.is_empty() {
+            shared.registry = registry;
+            shared.audit.extend_from_slice(records);
+            shared.version += 1;
+        }
+        Ok(last)
     }
 
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {

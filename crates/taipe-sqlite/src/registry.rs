@@ -193,21 +193,30 @@ impl RegistryWrite for SqliteRegistry {
         Ok(Tables(&self.current()?.conn).audit(after, limit)?)
     }
 
-    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError> {
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
         let mut opened = self.current()?;
         let tx = opened
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
-        if audited.seq != tables.last_seq()? + 1 {
-            return Err(Refusal::OutOfOrder.into());
+        let mut last = tables.last_seq()?;
+        if records.is_empty() {
+            return Ok(last);
         }
-        tables.load()?.check(&audited.change)?;
-        tables.write(&audited.change)?;
-        tables.record(audited.seq, &audited.change, audited.at, audited.uid)?;
+        let mut registry = tables.load()?;
+        for audited in records {
+            if audited.seq != last + 1 {
+                return Err(Refusal::OutOfOrder.into());
+            }
+            registry.check(&audited.change)?;
+            registry.apply(&audited.change);
+            tables.write(&audited.change)?;
+            tables.record(audited.seq, &audited.change, audited.at, audited.uid)?;
+            last = audited.seq;
+        }
         tx.commit().map_err(Error::from)?;
-        Ok(())
+        Ok(last)
     }
 
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
