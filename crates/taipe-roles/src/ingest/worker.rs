@@ -332,7 +332,9 @@ impl From<log::TrainError> for TrainError {
 fn report_refusal(topic: TopicId, method: &str, error: &LogError) {
     match error {
         LogError::Storage(_) => error!(?topic, method, %error, "request failed"),
-        LogError::UnknownTopic => debug!(?topic, method, %error, "request refused"),
+        LogError::UnknownTopic | LogError::Stopped => {
+            debug!(?topic, method, %error, "request refused");
+        }
     }
 }
 
@@ -354,9 +356,7 @@ impl From<log::AppendError> for AppendError {
             log::AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
             log::AppendError::InvalidStub { kept, len } => Self::InvalidStub { kept, len },
             log::AppendError::Storage(error) => error.into(),
-            stopped @ log::AppendError::Stopped(_) => {
-                Self::Log(LogError::Storage(stopped.to_string()))
-            }
+            log::AppendError::Stopped(_) => Self::Log(LogError::Stopped),
         }
     }
 }

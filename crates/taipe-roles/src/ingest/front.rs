@@ -670,6 +670,10 @@ impl LogError {
                 debug!(?topic, error = %self, "request refused");
                 (Err(Failure::Denied), Some(Reason::Denied))
             }
+            Self::Stopped => {
+                debug!(?topic, error = %self, "request refused for now");
+                (Err(Failure::Unavailable), None)
+            }
             Self::Storage(_) => (Err(Failure::Unavailable), None),
         }
     }

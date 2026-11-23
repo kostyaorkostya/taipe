@@ -20,13 +20,13 @@ use taipe_core::log::{
     MemoryLogs, ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
+    Access, Capabilities, Change, MemoryRegistry, OperationId, PublicKey, RegistryWrite,
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
-use taipe_wire::ingest::{Event, Failure, Hello, IngestClient, Reason};
+use taipe_wire::ingest::{AppendFailure, Event, Failure, Hello, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use zeroize::Zeroizing;
 
@@ -1223,4 +1223,38 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
         "took {took:?}"
     );
     assert_eq!(collector.event().await, None);
+}
+
+#[compio::test]
+async fn an_append_to_a_stopped_log_is_answered_unavailable_on_an_open_connection() {
+    let mut logs = MemoryLogs::default();
+    logs.create(TOPIC).stop(OperationId([9; 16])).unwrap();
+    let (stream, served) = worker_with(logs);
+    let (front, _running) = front_over(stream, served).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.hello().await;
+    let path = Path::new("/a");
+
+    let id = collector
+        .client
+        .append(path, &after(log::Head::empty(0), "one\n"))
+        .unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Append {
+            id,
+            answer: Err(AppendFailure::Failure(Failure::Unavailable))
+        })
+    );
+    let id = collector.client.head(path).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id,
+            answer: Ok(None)
+        })
+    );
 }

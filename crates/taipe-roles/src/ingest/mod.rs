@@ -116,6 +116,8 @@ pub fn dispatch<'a>(
 pub enum LogError {
     #[error("the topic has no log")]
     UnknownTopic,
+    #[error("the topic's log is stopped for an archiving")]
+    Stopped,
     #[error("storage failed: {0}")]
     Storage(String),
 }
