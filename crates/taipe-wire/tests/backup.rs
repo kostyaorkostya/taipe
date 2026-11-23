@@ -606,3 +606,232 @@ fn a_stream_cut_at_any_byte_is_truncated_unless_it_ended() {
         );
     }
 }
+
+fn record_bodies(record: &Record) -> [backup_server_message::Body; 2] {
+    let bytes = record.encode_to_vec();
+    [
+        backup_server_message::Body::Record(RecordHeader {
+            length: bytes.len() as u64,
+        }),
+        backup_server_message::Body::Data(RecordData {
+            data: Bytes::from(bytes),
+        }),
+    ]
+}
+
+/// Returns what a client waiting for the answer to `request` makes of
+/// `bodies` from the server.
+fn client_takes(
+    request: BackupRequest,
+    bodies: &[backup_server_message::Body],
+) -> Result<Vec<Event>, Error> {
+    let mut client = BackupClient::new(BOUND);
+    client.send(OPERATION, request).unwrap();
+    client.push(&server_bytes(bodies));
+    let mut events = Vec::new();
+    while let Some(event) = client.next_event()? {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn read_section() -> BackupRequest {
+    BackupRequest::ReadSection {
+        topic: TopicId([1; 16]),
+        after: Lsn(0),
+        upto: Lsn(1),
+    }
+}
+
+#[test]
+fn a_client_refuses_what_its_requests_cannot_be_answered_with() {
+    let response =
+        |id, body| backup_server_message::Body::Response(v1::BackupResponse { id, body });
+    let header = |length| backup_server_message::Body::Record(RecordHeader { length });
+    let data = |data: &'static [u8]| {
+        backup_server_message::Body::Data(RecordData {
+            data: Bytes::from_static(data),
+        })
+    };
+    let end_with = |topic_chain: Vec<u8>| {
+        response(
+            0,
+            Some(v1::backup_response::Body::End(
+                taipe_proto::admin::v1::LogEnd {
+                    lsn: 1,
+                    topic_chain: Bytes::from(topic_chain),
+                },
+            )),
+        )
+    };
+    let [section_header, section_data] = record_bodies(&section_end(1));
+    for (request, bodies, expected) in [
+        (read_section(), vec![response(0, None)], "body"),
+        (read_section(), vec![header(2), data(b"xyz")], "past"),
+        (read_section(), vec![header(1), data(b"\xff")], "decode"),
+        (
+            read_section(),
+            vec![section_header, section_data],
+            "may not",
+        ),
+        (
+            read_section(),
+            vec![header(5), response(0, None)],
+            "may not",
+        ),
+        (read_section(), vec![response(1, None)], "no request"),
+        (
+            BackupRequest::ReadEnd {
+                topic: TopicId([1; 16]),
+            },
+            vec![end_with(vec![1; 31])],
+            "digest",
+        ),
+    ] {
+        let said = client_takes(request, &bodies).unwrap_err().to_string();
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+
+    let mut client = BackupClient::new(BOUND);
+    client.push(&[0x05, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    assert!(client.next_event().is_err());
+    assert!(client.is_ended());
+    assert_eq!(client.next_event().unwrap(), None);
+    let mut client = BackupClient::new(BOUND);
+    client.push(&[0x00]);
+    assert!(matches!(
+        client.next_event(),
+        Err(Error::Violation(Violation::UnknownBody))
+    ));
+}
+
+#[test]
+fn a_client_sends_no_request_while_a_stores_records_are_being_sent() {
+    let mut client = BackupClient::new(BOUND);
+    client
+        .send(
+            OPERATION,
+            BackupRequest::StoreSection {
+                section: section(1),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        client.send(OPERATION, BackupRequest::FinishRestore),
+        Err(SendError::Ended)
+    ));
+    client.send_record(&section_end(1)).unwrap();
+    client
+        .send(OPERATION, BackupRequest::FinishRestore)
+        .unwrap();
+}
+
+#[test]
+fn a_server_answers_requests_naming_no_valid_topic_or_section_as_invalid() {
+    let request = |id, body| {
+        backup_client_message::Body::Request(v1::BackupRequest {
+            id,
+            operation: OPERATION.0.into_wire(),
+            body: Some(body),
+        })
+    };
+    let short = || Bytes::from_static(&[1; 15]);
+    let mut server = BackupServer::new(BOUND);
+    server.push(&client_bytes(&[
+        request(
+            0,
+            v1::backup_request::Body::ReadEnd(v1::ReadEnd { topic: short() }),
+        ),
+        request(
+            1,
+            v1::backup_request::Body::ReadSection(v1::ReadSection {
+                topic: short(),
+                after: 0,
+                upto: 1,
+            }),
+        ),
+        request(
+            2,
+            v1::backup_request::Body::StoreSection(v1::StoreSection { section: None }),
+        ),
+    ]));
+    assert!(server.next_request().unwrap().is_none());
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    let mut client = BackupClient::new(BOUND);
+    for _ in 0..3 {
+        client
+            .send(OPERATION, BackupRequest::FinishRestore)
+            .unwrap();
+    }
+    client.push(&out);
+    let events: Vec<Event> = std::iter::from_fn(|| client.next_event().unwrap()).collect();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|event| matches!(
+        event,
+        Event::Answer {
+            answer: Err(Failure::Invalid(_)),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_server_breaks_off_a_stream_it_cannot_read() {
+    let mut server = BackupServer::new(BOUND);
+    server.push(&[0x00]);
+    assert!(matches!(
+        server.next_request(),
+        Err(Error::Violation(Violation::UnknownBody))
+    ));
+    assert!(server.is_finished());
+    assert_eq!(server_end(&mut server), Reason::Protocol);
+    let mut server = BackupServer::new(BOUND);
+    server.push(&[0x05, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    assert!(server.next_request().is_err());
+    assert!(server.is_finished());
+}
+
+#[test]
+fn a_client_that_ends_during_a_store_is_answered_then_ended() {
+    let mut server = BackupServer::new(BOUND);
+    let end = backup_client_message::Body::End(taipe_proto::admin::v1::End::from(Reason::Done));
+    server.push(&client_bytes(&[store_request(0), end]));
+    let (_, _, reply) = server.next_request().unwrap().unwrap();
+    assert_eq!(server.next_record().unwrap(), None);
+    assert!(!server.is_finished());
+    server.answer(reply, Err(Failure::Refused("cut short".into())));
+    assert!(server.is_finished());
+    assert_eq!(server_end(&mut server), Reason::Done);
+}
+
+#[test]
+fn a_server_sends_records_only_for_a_read_and_answers_none_after_a_violation() {
+    let mut server = BackupServer::new(BOUND);
+    server.push(&client_bytes(&[read_end_request(0)]));
+    let (_, _, reply) = server.next_request().unwrap().unwrap();
+    server.send_record(&entry(1)).unwrap();
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    assert_eq!(out, []);
+    server.answer(reply, Ok(BackupAnswer::End(section(1).end)));
+    server.close(Reason::Shutdown);
+    server.drain_output(&mut out);
+    let sent = out.len();
+    server.send_record(&entry(1)).unwrap();
+    server.close(Reason::Idle);
+    server.drain_output(&mut out);
+    assert_eq!(out.len(), sent);
+    assert_eq!(server.eof().ok(), Some(()));
+
+    let mut server = BackupServer::new(BOUND);
+    server.push(&client_bytes(&[store_request(0), data(b"x")]));
+    let (_, _, reply) = server.next_request().unwrap().unwrap();
+    assert!(server.next_record().is_err());
+    let mut ended = Vec::new();
+    server.drain_output(&mut ended);
+    server.answer(reply, Ok(BackupAnswer::Stored));
+    let mut after = Vec::new();
+    server.drain_output(&mut after);
+    assert_eq!(after, []);
+}
