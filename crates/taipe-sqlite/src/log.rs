@@ -193,7 +193,7 @@ impl SqliteLog {
 
     /// Places `dictionary` at the log's end and compresses the lines stored
     /// from now on with it, or with none if it cannot be loaded.
-    fn insert_dictionary(&mut self, trained: u64, dictionary: &[u8]) -> Result<()> {
+    fn insert_dictionary(&mut self, trained: u64, dictionary: &[u8], digest: Digest) -> Result<()> {
         let id: DictionaryId = self
             .db
             .conn()
@@ -206,7 +206,7 @@ impl SqliteLog {
                 named_params! {
                     ":trained": trained,
                     ":bytes": dictionary,
-                    ":digest": Digest::of(dictionary).as_bytes(),
+                    ":digest": digest.as_bytes(),
                 },
                 |row| row.get("id"),
             )?;
@@ -268,8 +268,9 @@ impl LogWrite for SqliteLog {
         if LogRead::stopped(&self.db)?.is_some() {
             return Err(StorageError::new("the log is stopped"));
         }
-        if !self.ends_with_dictionary(trained, Digest::of(&bytes))? {
-            self.insert_dictionary(trained, &bytes)?;
+        let digest = Digest::of(&bytes);
+        if !self.ends_with_dictionary(trained, digest)? {
+            self.insert_dictionary(trained, &bytes, digest)?;
         }
         Ok(())
     }
@@ -308,7 +309,7 @@ impl LogWrite for SqliteLog {
         let mut taken = Sample::new(sample, trainable);
         self.db.fill(&mut taken)?;
         let (dictionary, trained) = taken.train()?;
-        self.insert_dictionary(trainable.bytes, &dictionary)?;
+        self.insert_dictionary(trainable.bytes, &dictionary, Digest::of(&dictionary))?;
         Ok(Some(trained))
     }
 }
@@ -414,17 +415,21 @@ impl<'c> Writer<'c> {
         if end != commit.after() {
             return Ok(Stored::Moved(end));
         }
+        let mut streams = HashMap::new();
         for (stream, at) in commit.streams() {
-            let head = match self.tx.stream_row(stream)? {
+            let row = self.tx.stream_row(stream)?;
+            let head = match row {
                 Some(row) => self.tx.current_head(row)?,
                 None => None,
             };
             if head != at {
                 return Ok(Stored::HeadMoved);
             }
+            if let Some(row) = row {
+                streams.insert(stream, row);
+            }
         }
 
-        let mut streams = HashMap::new();
         for (stream, head) in commit.heads() {
             let row = if let Some(&row) = streams.get(stream) {
                 row
