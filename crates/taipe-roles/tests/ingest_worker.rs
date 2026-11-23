@@ -695,7 +695,7 @@ fn a_deleted_topic_is_refused_while_its_log_remains() {
 }
 
 #[test]
-fn a_deleted_topic_without_a_log_is_still_asked_to_be_removed() {
+fn a_deleted_or_archived_topic_without_a_log_is_still_asked_to_be_removed() {
     struct Removals(MemoryLogs, Vec<TopicId>);
 
     impl Logs for Removals {
@@ -733,18 +733,28 @@ fn a_deleted_topic_without_a_log_is_still_asked_to_be_removed() {
         }
     }
 
+    const ARCHIVED: TopicId = TopicId([3; 16]);
     let mut logs = Removals(MemoryLogs::default(), Vec::new());
-    let mut writer = registry(&[TOPIC]);
+    let mut writer = registry(&[TOPIC, ARCHIVED]);
     writer
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    let end = log::End {
+        lsn: Lsn(0),
+        topic_chain: ARCHIVED.seed(),
+    };
+    writer
+        .apply(Change::ArchiveTopic { id: ARCHIVED, end }, Timestamp(2))
         .unwrap();
     let mut registry = writer.reader();
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!(synced.removed, []);
+    assert_eq!(synced.removed_archived, []);
     drop(worker);
-    assert_eq!(logs.1, [TOPIC]);
+    logs.1.sort_unstable();
+    assert_eq!(logs.1, [TOPIC, ARCHIVED]);
 }
 
 #[test]

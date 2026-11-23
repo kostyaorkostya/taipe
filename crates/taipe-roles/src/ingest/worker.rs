@@ -573,11 +573,11 @@ impl Topics<'_> {
                 Ok(())
             }
             TopicState::Archived(end) => {
-                if !present || Self::unarchiving(operation) == Some(topic.id) {
+                if Self::unarchiving(operation) == Some(topic.id) {
                     return Ok(());
                 }
                 let Some(log) = logs.log(topic.id)? else {
-                    return Ok(());
+                    return logs.remove(topic.id);
                 };
                 let ended = log.end()?;
                 if ended == end {
