@@ -144,9 +144,8 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 ///
 /// # Errors
 ///
-/// Returns [`RunError`] if `config.ingest.sync` is zero, which a read
-/// timeout cannot be ([`ServerConfig::validate`] refuses it), a redaction
-/// rule is refused, the checkpointer does not start, or the channel fails.
+/// Returns [`RunError`] if a redaction rule is refused, the checkpointer
+/// does not start, or the channel fails.
 pub fn ingest(
     config: IngestConfig,
     stream: &mut UnixStream,
@@ -154,9 +153,6 @@ pub fn ingest(
     max_frame: usize,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
-    stream
-        .set_read_timeout(Some(config.ingest.sync))
-        .map_err(taipe_ipc::Error::from)?;
     let mut registry = SqliteRegistryReader::new(&config.data);
     let mut handover = handover::DirectoryHandover::new(&config.data);
     let mut logs = SqliteLogs::new(config.data);
@@ -198,13 +194,12 @@ pub fn ingest_restoring(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    let every = config.ingest.sync;
     let mut worker =
         ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.restoring();
     let mut finished = false;
     loop {
         let taken = worker.tick_alone(Instant::now());
-        let wait = worker.next_tick().unwrap_or(every);
+        let wait = worker.next_tick(Instant::now());
         if taken.finished && !finished {
             taipe_sqlite::unmark_restoring(&data).map_err(RunError::Marker)?;
             info!("restored");

@@ -1583,18 +1583,22 @@ fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come(
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
-    assert_eq!(worker.next_tick(), None);
     let now = std::time::Instant::now();
+    let later = |millis| now + Duration::from_millis(millis);
+    assert_eq!(worker.next_tick(now), Duration::ZERO);
     assert_eq!(worker.tick_alone(now).stored.len(), 4);
-    assert_eq!(worker.next_tick(), Some(Duration::ZERO));
+    assert_eq!(worker.next_tick(now), Duration::ZERO);
     assert_eq!(worker.tick_alone(now).stored, []);
-    assert_eq!(worker.next_tick(), Some(Worker::STORING_TICK));
+    assert_eq!(worker.next_tick(now), Worker::STORING_TICK);
+    assert_eq!(worker.next_tick(later(990)), Duration::from_millis(10));
     drop(worker);
     let mut registry = registry;
     registry.end_operation().unwrap();
     let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     worker.tick_alone(now);
-    assert_eq!(worker.next_tick(), None);
+    assert_eq!(worker.next_tick(now), config().sync);
+    assert_eq!(worker.next_tick(later(400)), Duration::from_millis(600));
+    assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
 }
 
 #[test]
@@ -1608,8 +1612,9 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, &mut failing, config()).unwrap();
-    assert_eq!(worker.tick_alone(std::time::Instant::now()).failed.len(), 1);
-    assert_eq!(worker.next_tick(), None);
+    let now = std::time::Instant::now();
+    assert_eq!(worker.tick_alone(now).failed.len(), 1);
+    assert_eq!(worker.next_tick(now), config().sync);
 }
 
 #[test]

@@ -151,14 +151,16 @@ impl Handler<Echo> for Ticking {
         self.ticks.push(now);
         Ok(())
     }
+
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        let due = self.ticks.last().map(|&last| last + Duration::from_millis(5));
+        Some(due.map_or(Duration::ZERO, |due| due.saturating_duration_since(now)))
+    }
 }
 
 #[compio::test]
-async fn ticks_come_on_read_timeouts_and_after_requests_in_time_order() {
+async fn ticks_come_when_due_and_after_requests_in_time_order() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    theirs
-        .set_read_timeout(Some(Duration::from_millis(5)))
-        .unwrap();
     let server = thread::spawn(move || {
         let mut ticking = Ticking::default();
         serve_with(&mut theirs, None, BUILD, MAX, &mut ticking).map(|()| ticking)
@@ -199,7 +201,7 @@ impl Handler<Echo> for Busy {
         Ok(())
     }
 
-    fn next_tick(&self) -> Option<Duration> {
+    fn next_tick(&self, _: Instant) -> Option<Duration> {
         (self.ticks < self.working_ticks).then_some(Duration::ZERO)
     }
 }
@@ -207,9 +209,6 @@ impl Handler<Echo> for Busy {
 #[compio::test]
 async fn a_busy_handler_ticks_again_at_once_and_still_answers_what_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    theirs
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
     let server = thread::spawn(move || {
         let mut busy = Busy {
             working_ticks: usize::MAX,

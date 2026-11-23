@@ -830,9 +830,6 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
     let mut writer = registry(&[]);
     let mut registry = writer.reader();
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    theirs
-        .set_read_timeout(Some(Duration::from_millis(5)))
-        .unwrap();
     let server = thread::spawn(move || {
         let mut logs = MemoryLogs::default();
         let config = Config {

@@ -56,10 +56,10 @@ pub trait Handler<P: Protocol> {
     /// An error ends serving with it.
     fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error>;
 
-    /// Runs after each request it answers, and whenever reading the stream
-    /// times out, which it does once a read timeout is set on it. `now` is
-    /// when it runs: [`serve_with`] owns the clock, as it owns the stream, so
-    /// that a handler takes the time as an input.
+    /// Runs after each request it answers, and whenever
+    /// [`next_tick`](Self::next_tick) comes due with no request waiting.
+    /// `now` is when it runs: [`serve_with`] owns the clock, as it owns the
+    /// stream, so that a handler takes the time as an input.
     ///
     /// # Errors
     ///
@@ -69,9 +69,11 @@ pub trait Handler<P: Protocol> {
         Ok(())
     }
 
-    /// Returns how soon the next tick is due, if sooner than a read times
-    /// out: [`serve_with`] waits that long for a request, then ticks.
-    fn next_tick(&self) -> Option<Duration> {
+    /// Returns how soon after `now` the next tick is due: [`serve_with`]
+    /// waits that long for a request, then ticks. `None` waits for a request
+    /// alone.
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        let _ = now;
         None
     }
 }
@@ -89,9 +91,8 @@ where
 }
 
 /// Serves as [`serve`] does, answering with `handler`, and runs
-/// [`Handler::tick`] after each request, whenever reading `stream` times
-/// out, and whenever [`Handler::next_tick`] comes due with no request
-/// waiting.
+/// [`Handler::tick`] after each request and whenever [`Handler::next_tick`]
+/// comes due with no request waiting.
 ///
 /// # Errors
 ///
@@ -127,7 +128,7 @@ fn serve_ticking<P: Protocol, S: Read + Write>(
     let mut frames = FrameReader::new(max_frame);
     let mut greeted = false;
     loop {
-        if let Some(wait) = handler.next_tick()
+        if let Some(wait) = handler.next_tick(Instant::now())
             && !readable(stream, wait)?
         {
             handler.tick(Instant::now())?;
@@ -136,10 +137,6 @@ fn serve_ticking<P: Protocol, S: Read + Write>(
         let read = match stream.read(frames.spare(READ_CHUNK)) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                handler.tick(Instant::now())?;
-                continue;
-            }
             Err(error) => return Err(error.into()),
         };
         if read == 0 {

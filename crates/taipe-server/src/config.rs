@@ -188,7 +188,7 @@ pub enum ConfigError {
          cannot look up its working directory"
     )]
     RelativeData,
-    #[error("ingest.worker.sync must be longer than zero, as a read timeout is")]
+    #[error("ingest.worker.sync must be longer than zero")]
     ZeroSync,
     #[error(
         "starter.heartbeat_timeout must be at least twice indexer.poll, as an idle indexer beats \

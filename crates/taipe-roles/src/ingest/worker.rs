@@ -195,18 +195,21 @@ impl<'a> Worker<'a> {
     /// unarchiving is in progress.
     pub const STORING_TICK: Duration = Duration::from_millis(20);
 
-    /// Returns how soon the worker ticks again, if sooner than `config.sync`:
-    /// at once after a tick that stored or found a batch, and every
-    /// [`STORING_TICK`](Self::STORING_TICK) while a restore or an
+    /// Returns how soon after `now` the worker ticks again: when its next
+    /// sync is due, at once after a tick that stored or found a batch, and
+    /// within [`STORING_TICK`](Self::STORING_TICK) while a restore or an
     /// unarchiving is in progress, unless the last tick failed.
     #[must_use]
-    pub fn next_tick(&self) -> Option<Duration> {
+    pub fn next_tick(&self, now: Instant) -> Duration {
+        let sync = self.synced.map_or(Duration::ZERO, |synced| {
+            (synced + self.every).saturating_duration_since(now)
+        });
         if self.busy {
-            Some(Duration::ZERO)
+            Duration::ZERO
         } else if self.storing {
-            Some(Self::STORING_TICK)
+            sync.min(Self::STORING_TICK)
         } else {
-            None
+            sync
         }
     }
 
@@ -219,9 +222,8 @@ impl<'a> Worker<'a> {
     }
 
     /// Answers the ingest front's requests on `stream` until it closes, and
-    /// runs [`sync_at`](Self::sync_at) after each request and whenever
-    /// reading `stream` times out: the caller sets a read timeout of about
-    /// `config.sync` on it.
+    /// ticks after each request and whenever
+    /// [`next_tick`](Self::next_tick) comes due.
     ///
     /// # Errors
     ///
@@ -875,8 +877,8 @@ impl Handler<Ingest> for Worker<'_> {
         Ok(())
     }
 
-    fn next_tick(&self) -> Option<Duration> {
-        Worker::next_tick(self)
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        Some(Worker::next_tick(self, now))
     }
 }
 
