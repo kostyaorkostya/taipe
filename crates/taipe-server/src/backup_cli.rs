@@ -17,16 +17,7 @@ use taipe_proto::backup::v1::{Record, record};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun};
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
 
-use crate::admin_cli::{CliError, Connection, topic_json};
-
-/// Bytes of one record the CLI takes at most from the backup server.
-const MAX_RECORD: u64 = taipe_backup::Writer::MAX_RECORD;
-/// How long an archiving waits for the topic's log to stop, and how often it
-/// asks meanwhile.
-const PENDING_END: Duration = Duration::from_secs(60);
-const PENDING_POLL: Duration = Duration::from_millis(100);
-/// How long the CLI waits for the backup server's answer.
-const TIMEOUT: Duration = Duration::from_secs(60);
+use crate::admin_cli::{CliError, Connection, TIMEOUT, topic_json};
 
 /// Where a backup goes: a file, or standard output for `-`.
 pub(crate) enum Output {
@@ -193,10 +184,8 @@ pub(crate) fn restore(
     let Begun { operation, .. } = admin.ask(AdminRequest::BeginRestore)?;
     let mut file = Records::new(input.open()?);
     let not_backup = || CliError::NotBackup(input.name());
-    match file.next()?.and_then(|record| record.body) {
-        Some(record::Body::Header(header))
-            if header.kind == taipe_proto::backup::v1::header::Kind::Backup as i32 => {}
-        _ => return Err(not_backup()),
+    if !file.starts_as(Kind::Backup)? {
+        return Err(not_backup());
     }
     let mut backup = BackupConnection::open(backup_socket)?;
     let mut waiting = Vec::new();
@@ -265,10 +254,8 @@ pub(crate) fn unarchive(
     let topic = begun.topic.ok_or(CliError::OtherKind)?;
     let mut file = Records::new(input.open()?);
     let not_archive = || CliError::NotArchive(input.name());
-    match file.next()?.and_then(|record| record.body) {
-        Some(record::Body::Header(header))
-            if header.kind == taipe_proto::backup::v1::header::Kind::ArchiveFile as i32 => {}
-        _ => return Err(not_archive()),
+    if !file.starts_as(Kind::ArchiveFile)? {
+        return Err(not_archive());
     }
     let section = match file.next()?.and_then(|record| record.body) {
         Some(record::Body::SectionStart(start)) => Section::from_record(start)?,
@@ -307,6 +294,12 @@ impl Records {
             reader: Reader::new(),
             piece: vec![0; 64 << 10],
         }
+    }
+
+    /// Returns whether the file starts with the header of a file of `kind`.
+    fn starts_as(&mut self, kind: Kind) -> Result<bool, CliError> {
+        let header = kind.header();
+        Ok(self.next()?.is_some_and(|record| record == header))
     }
 
     /// Returns the next record, or `None` at the end of the file.
@@ -355,33 +348,21 @@ fn sync(path: &Path) -> Result<(), CliError> {
 /// Reads the archive file at `path` back, checking every chunk and record
 /// and that it holds `section` alone, ending where it should.
 fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
-    let mut file = File::open(path)?;
-    let mut reader = Reader::new();
-    let mut piece = vec![0; 64 << 10];
+    let mut file = Records::new(Box::new(File::open(path)?));
     let mut fold = Fold::new(End::start(section.topic));
     let mut sections = Vec::new();
-    loop {
-        let read = file.read(&mut piece)?;
-        if read == 0 {
-            break;
-        }
-        reader.push(&piece[..read]);
-        while let Some(event) = reader.next_event()? {
-            let FileEvent::Record(record) = event else {
-                continue;
-            };
-            match record.body {
-                Some(record::Body::Entry(entry)) => {
-                    fold.check(section::Entry::from_record(entry)?)?;
-                }
-                Some(record::Body::SectionStart(start) | record::Body::SectionEnd(start)) => {
-                    sections.push(Section::from_record(start)?);
-                }
-                _ => {}
+    while let Some(record) = file.next()? {
+        match record.body {
+            Some(record::Body::Entry(entry)) => {
+                fold.check(section::Entry::from_record(entry)?)?;
             }
+            Some(record::Body::SectionStart(start) | record::Body::SectionEnd(start)) => {
+                sections.push(Section::from_record(start)?);
+            }
+            _ => {}
         }
     }
-    reader.finish()?;
+    file.reader.finish()?;
     if sections != [section, section] || fold.end() != section.end {
         return Err(CliError::Unchecked(path.display().to_string()));
     }
@@ -453,6 +434,13 @@ struct BackupConnection {
 }
 
 impl BackupConnection {
+    /// Bytes of one record the CLI takes at most from the backup server.
+    const MAX_RECORD: u64 = taipe_backup::Writer::MAX_RECORD;
+    /// How long an archiving waits for the topic's log to stop, and how often
+    /// it asks meanwhile.
+    const PENDING_END: Duration = Duration::from_secs(60);
+    const PENDING_POLL: Duration = Duration::from_millis(100);
+
     fn open(path: &Path) -> Result<Self, CliError> {
         let stream = UnixStream::connect(path).map_err(|error| CliError::Connect {
             what: "backup",
@@ -463,7 +451,7 @@ impl BackupConnection {
         stream.set_write_timeout(Some(TIMEOUT))?;
         Ok(Self {
             stream,
-            client: BackupClient::new(MAX_RECORD),
+            client: BackupClient::new(Self::MAX_RECORD),
             chunk: vec![0; 1 << 16],
         })
     }
@@ -483,14 +471,14 @@ impl BackupConnection {
     }
 
     /// Asks where `topic`'s log ends until it has stopped for the archiving,
-    /// at most for [`PENDING_END`].
+    /// at most for [`PENDING_END`](Self::PENDING_END).
     fn pending_end(&mut self, operation: OperationId, topic: TopicId) -> Result<End, CliError> {
-        let deadline = Instant::now() + PENDING_END;
+        let deadline = Instant::now() + Self::PENDING_END;
         loop {
             match self.end(operation, topic)? {
                 Ok(end) => return Ok(end),
                 Err(Failure::EndPending) if Instant::now() < deadline => {
-                    thread::sleep(PENDING_POLL);
+                    thread::sleep(Self::PENDING_POLL);
                 }
                 Err(failure) => return Err(failure.into()),
             }
@@ -523,12 +511,20 @@ impl BackupConnection {
             })?;
             let stopped = match answer? {
                 BackupAnswer::Read { stopped } if stopped > after => stopped,
-                _ => return Err(CliError::Unchecked(format!("topic {}", hex(section.topic)))),
+                _ => {
+                    return Err(CliError::Unchecked(format!(
+                        "topic {}",
+                        hex::encode(section.topic.0)
+                    )));
+                }
             };
             after = stopped;
         }
         if fold.end() != section.end {
-            return Err(CliError::Unchecked(format!("topic {}", hex(section.topic))));
+            return Err(CliError::Unchecked(format!(
+                "topic {}",
+                hex::encode(section.topic.0)
+            )));
         }
         writer.push(&body(record::Body::SectionEnd(section.into_record())))
     }
@@ -556,20 +552,9 @@ impl BackupConnection {
                 break;
             }
         }
-        loop {
-            match self.next()? {
-                Event::Answer {
-                    id: answered,
-                    answer,
-                } if answered == id => {
-                    return match answer? {
-                        BackupAnswer::Stored => Ok(()),
-                        _ => Err(Failure::Unspecified.into()),
-                    };
-                }
-                Event::Answer { .. } | Event::Record { .. } => {}
-                Event::End(reason) => return Err(CliError::Ended(reason)),
-            }
+        match self.answer_to(id, &mut |_| Ok(()))?? {
+            BackupAnswer::Stored => Ok(()),
+            _ => Err(Failure::Unspecified.into()),
         }
     }
 
@@ -585,6 +570,16 @@ impl BackupConnection {
         let mut out = Vec::new();
         self.client.drain_output(&mut out);
         self.stream.write_all(&out)?;
+        self.answer_to(id, record)
+    }
+
+    /// Returns the answer to the request numbered `id`, handing each record
+    /// before it to `record`.
+    fn answer_to(
+        &mut self,
+        id: u64,
+        record: &mut dyn FnMut(Record) -> Result<(), CliError>,
+    ) -> Result<Result<BackupAnswer, Failure>, CliError> {
         loop {
             match self.next()? {
                 Event::Record { record: read, .. } => record(read)?,
@@ -620,8 +615,4 @@ impl BackupConnection {
         self.client.drain_output(&mut out);
         let _ = self.stream.write_all(&out);
     }
-}
-
-fn hex(topic: TopicId) -> String {
-    hex::encode(topic.0)
 }

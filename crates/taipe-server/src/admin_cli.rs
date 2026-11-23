@@ -23,8 +23,8 @@ use taipe_wire::admin::{
 
 use crate::backup_cli::{self, Input, Output};
 
-/// How long the CLI waits for the admin server's answer.
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the CLI waits for a server's answer.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Manages topics and identities through the admin server, on its host, and
 /// prints the outcome as JSON.
