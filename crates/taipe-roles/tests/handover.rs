@@ -1602,3 +1602,19 @@ fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come(
     worker.tick_alone(now);
     assert_eq!(worker.next_tick(), None);
 }
+
+#[test]
+fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
+    let source = source();
+    let (records, section) = section(&source);
+    let registry = unarchiving(section.end);
+    let mut memory = MemoryHandover::default();
+    hand_over(&registry, &mut memory, records);
+    let (mut failing, fails) = Failing::new(&memory);
+    fails.set("list");
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut failing, config()).unwrap();
+    assert_eq!(worker.tick_alone(std::time::Instant::now()).failed.len(), 1);
+    assert_eq!(worker.next_tick(), None);
+}

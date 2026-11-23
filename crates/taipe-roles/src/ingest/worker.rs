@@ -171,10 +171,11 @@ impl<'a> Worker<'a> {
         let taken = self.take();
         taken.report();
         self.busy = !taken.stored.is_empty() || !taken.held.is_empty();
-        self.storing = matches!(
-            self.topics.seen.operation(),
-            Some(Operation::Unarchiving { .. } | Operation::Restore { .. })
-        );
+        self.storing = taken.failed.is_empty()
+            && matches!(
+                self.topics.seen.operation(),
+                Some(Operation::Unarchiving { .. } | Operation::Restore { .. })
+            );
         taken
     }
 
@@ -185,7 +186,7 @@ impl<'a> Worker<'a> {
     /// Returns how soon the worker ticks again, if sooner than `config.sync`:
     /// at once after a tick that stored or found a batch, and every
     /// [`STORING_TICK`](Self::STORING_TICK) while a restore or an
-    /// unarchiving is in progress.
+    /// unarchiving is in progress, unless the last tick failed.
     #[must_use]
     pub fn next_tick(&self) -> Option<Duration> {
         if self.busy {
