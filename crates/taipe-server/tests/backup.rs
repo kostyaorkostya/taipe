@@ -325,12 +325,14 @@ async fn written_again(dir: &Path, server: &Server, head: log::Head) {
         },
         "the log resumed",
     );
-    let registry = SqliteRegistry::open(dir.join("data"))
-        .unwrap()
-        .registry()
-        .unwrap();
-    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
-    assert_eq!(registry.operation(), None);
+    let registry = || {
+        SqliteRegistry::open(dir.join("data"))
+            .unwrap()
+            .registry()
+            .unwrap()
+    };
+    wait_for(|| registry().operation().is_none(), "the operation's end");
+    assert_eq!(registry().topic(TOPIC).unwrap().state, TopicState::Live);
     append(server, head, 100, 1).await;
 }
 
@@ -395,4 +397,32 @@ async fn a_command_during_a_backup_is_refused_as_busy() {
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(said.contains("serves another connection"), "{said}");
     drop(held);
+}
+
+#[compio::test]
+async fn an_archiving_to_a_file_already_there_or_without_a_backup_server_leaves_the_topic_written()
+{
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 2).await;
+    let file = dir.path().join("taken");
+    fs::write(&file, b"kept").unwrap();
+    let refused = ran(admin(dir.path())
+        .args(["topic", "archive", "topic", "--yes"])
+        .arg(&file));
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("taken"), "{said}");
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+
+    let unreachable = ran(Command::new(BIN)
+        .arg("admin")
+        .arg("--socket")
+        .arg(dir.path().join("admin.sock"))
+        .arg("--backup-socket")
+        .arg(dir.path().join("absent.sock"))
+        .args(["backup", "elsewhere"]));
+    assert_eq!(unreachable.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&unreachable.stderr);
+    assert!(said.contains("backup server"), "{said}");
+    written_again(dir.path(), &server, head).await;
 }

@@ -170,3 +170,91 @@ impl Serving<'_> {
         stream.write_all(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use taipe_core::registry::{MemoryRegistry, OperationId};
+    use taipe_core::search::MemoryReaders;
+    use taipe_wire::backup::{BackupClient, BackupRequest, Event};
+
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(300);
+    const LONG: Duration = Duration::from_secs(60);
+    const WITHIN: Duration = Duration::from_secs(5);
+
+    /// Serves one end of a fresh pair on a thread, with `timeout` for a
+    /// request, and returns the other end, the stop channel's writing end,
+    /// and how serving ended once it does.
+    fn served(timeout: Duration) -> (UnixStream, UnixStream, mpsc::Receiver<io::Result<()>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (stopper, stop) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let mut readers = MemoryReaders::default();
+            let mut registry = MemoryRegistry::new().reader();
+            let serving = Serving {
+                max_record: 1 << 20,
+                stop: stop.as_fd(),
+                timeout,
+            };
+            let _ = done.send(serving.serve(server, &mut readers, &mut registry));
+        });
+        (client, stopper, ended)
+    }
+
+    /// Reads what the server sent on `client` until it ends, and returns
+    /// why it did, with the answers before.
+    fn end_of(mut client: UnixStream, sent: &mut BackupClient) -> (Vec<Event>, Reason) {
+        let mut events = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            match sent.next_event().unwrap() {
+                Some(Event::End(reason)) => return (events, reason),
+                Some(event) => events.push(event),
+                None => {
+                    let read = client.read(&mut chunk).unwrap();
+                    assert_ne!(read, 0, "the server hung up without an end");
+                    sent.push(&chunk[..read]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_is_answered_and_a_stop_ends_the_connection() {
+        let (mut client, mut stopper, ended) = served(LONG);
+        let mut sent = BackupClient::new(1 << 20);
+        sent.send(OperationId([1; 16]), BackupRequest::FinishRestore)
+            .unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        thread::sleep(SHORT);
+        stopper.write_all(&[0]).unwrap();
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
+        let (answers, reason) = end_of(client, &mut sent);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(reason, Reason::Shutdown);
+    }
+
+    #[test]
+    fn an_idle_connection_is_ended() {
+        let (client, _stopper, ended) = served(SHORT);
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
+        assert_eq!(
+            end_of(client, &mut BackupClient::new(1 << 20)).1,
+            Reason::Idle
+        );
+    }
+
+    #[test]
+    fn a_connection_cut_short_ends_serving_it() {
+        let (client, _stopper, ended) = served(LONG);
+        drop(client);
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
+    }
+}

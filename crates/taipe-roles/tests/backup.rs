@@ -317,3 +317,33 @@ fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
         Err(Failure::Unavailable)
     );
 }
+
+struct Unopenable;
+
+impl taipe_core::search::Readers for Unopenable {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn taipe_core::log::LogRead>, StorageError> {
+        Err(StorageError::new("unopenable"))
+    }
+
+    fn index(
+        &mut self,
+        _: TopicId,
+    ) -> Result<Option<&dyn taipe_core::search::SearchIndex>, StorageError> {
+        Err(StorageError::new("unopenable"))
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_opened_fails_the_request_as_unavailable() {
+    let mut registry = registry(&[TOPIC]);
+    backup(&mut registry);
+    let mut reader = registry.reader();
+    let mut unopenable = Unopenable;
+    let mut backup = Backup::new(&mut unopenable, &mut reader);
+    for request in [read_end(TOPIC), read(TOPIC, 0, 1)] {
+        assert_eq!(
+            backup.answer(OPERATION, &request, &mut |_| {}),
+            Err(Failure::Unavailable)
+        );
+    }
+}
