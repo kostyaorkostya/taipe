@@ -36,6 +36,7 @@ macro_rules! log_conformance {
             overlap_past_end_conflicts,
             wrong_before_conflicts,
             next_generation_restarts_offsets,
+            resend_in_a_later_generation_is_duplicate,
             next_generation_with_nonempty_before_conflicts,
             skipped_generation_conflicts,
             earlier_generation_conflicts,
@@ -403,6 +404,14 @@ pub fn next_generation_restarts_offsets(log: &mut dyn Log) {
     let second = entries_of(log, &s, 1, 0..u64::MAX);
     let positions: Vec<(u64, u64)> = second.iter().map(|e| (e.seq, e.offset)).collect();
     assert_eq!(positions, [(0, 0), (1, len(&B[..1]))]);
+}
+
+pub fn resend_in_a_later_generation_is_duplicate(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    seed(log, &s, B);
+    let head = commit(log, &s, append(1, 0, Digest::EMPTY_CHAIN, A));
+    let resend = append(1, 0, Digest::EMPTY_CHAIN, &A[..2]);
+    assert_eq!(apply(log, &s, resend), Appended::Duplicate(head));
 }
 
 pub fn next_generation_with_nonempty_before_conflicts(log: &mut dyn Log) {
@@ -973,7 +982,13 @@ pub fn a_commit_of_several_streams_stores_as_their_appends(log: &mut dyn Log) {
     let appends = [
         (&a, append(0, 0, Digest::EMPTY_CHAIN, &A[..1])),
         (&a, after(Head::empty(0).extended(&lines(&A[..1])), &A[1..])),
-        (&b, append(0, 0, Digest::EMPTY_CHAIN, B)),
+        (
+            &b,
+            Append {
+                harness: harness("other"),
+                ..append(0, 0, Digest::EMPTY_CHAIN, B)
+            },
+        ),
         (&a, append(1, 0, Digest::EMPTY_CHAIN, &A[..2])),
         (&b, after(Head::empty(0).extended(&lines(B)), &A[2..])),
     ];
