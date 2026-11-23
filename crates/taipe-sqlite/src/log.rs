@@ -259,6 +259,7 @@ impl<'c> Writer<'c> {
             generation: head.map_or(0, |head| head.generation),
         };
         Ok(match verified.decide(head, &stored)? {
+            Verdict::Commit { base } if verified.is_empty() => Appended::Committed(base),
             Verdict::Commit { base } => {
                 let row = match row {
                     Some(row) => row,

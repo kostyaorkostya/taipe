@@ -157,6 +157,11 @@ impl Verified {
         Ok(Verdict::Conflict(current))
     }
 
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
     /// Returns the head the lines leave behind when they continue `base`.
     #[must_use]
     pub fn end(&self, base: Head) -> Head {

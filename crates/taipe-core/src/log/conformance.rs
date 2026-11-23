@@ -59,6 +59,7 @@ macro_rules! log_conformance {
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
+            empty_append_starting_a_generation_stores_no_head,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -865,6 +866,21 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
 
     assert_eq!(topic_chain_at(log, last), chain);
     assert_eq!(topic_chain_at(log, last.next()), None);
+}
+
+pub fn empty_append_starting_a_generation_stores_no_head(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let entries = all(log);
+    let empty = append(1, 0, Digest::EMPTY_CHAIN, &[]);
+    assert_eq!(commit(log, &s, empty), Head::empty(1));
+    assert_eq!(head_of(log, &s), Some(head));
+
+    let unknown = stream(1, "b");
+    let empty = append(0, 0, Digest::EMPTY_CHAIN, &[]);
+    assert_eq!(commit(log, &unknown, empty), Head::empty(0));
+    assert_eq!(head_of(log, &unknown), None);
+    assert_eq!(all(log), entries);
 }
 
 const TOPIC_A: TopicId = TopicId([0xa; 16]);

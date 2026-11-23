@@ -133,6 +133,7 @@ impl LogWrite for MemoryLog {
             generation: self.generations(stream).last(),
         };
         Ok(match verified.decide(self.current_head(stream), &stored)? {
+            Verdict::Commit { base } if verified.is_empty() => Appended::Committed(base),
             Verdict::Commit { base } => Appended::Committed(self.commit(stream, base, &verified)),
             Verdict::Duplicate(head) => Appended::Duplicate(head),
             Verdict::Conflict(head) => Appended::Conflict(head),
