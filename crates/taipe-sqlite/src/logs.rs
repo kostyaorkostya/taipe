@@ -272,6 +272,10 @@ mod tests {
         let mut logs = SqliteLogs::new(data.path());
         assert_eq!(logs.topics().unwrap(), []);
         assert_eq!(logs.staged_topics().unwrap(), [TOPIC]);
+        let found = logs.staged(TOPIC).unwrap();
+        assert_eq!(found.head(&stream).unwrap(), Some(head));
+        let again = logs.staged(TOPIC).unwrap();
+        assert_eq!(again.head(&stream).unwrap(), Some(head));
         logs.move_staged(TOPIC).unwrap();
         assert!(!staged.exists());
         let log = logs.log(TOPIC).unwrap().unwrap();
@@ -292,6 +296,18 @@ mod tests {
         logs.remove_staged(TOPIC).unwrap();
         assert_eq!(logs.staged_topics().unwrap(), []);
         assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_staged_log_holding_another_topic_is_refused() {
+        let data = TempDir::new().unwrap();
+        assert_eq!(SqliteLogs::new(data.path()).staged_topics().unwrap(), []);
+        let path = staged_log_path(data.path(), TOPIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(SqliteLog::create(&path, TopicId([2; 16])).unwrap());
+
+        let refused = SqliteLogs::new(data.path()).staged(TOPIC).err().unwrap();
+        assert!(refused.to_string().contains("another topic"), "{refused}");
     }
 
     #[test]

@@ -391,12 +391,14 @@ mod tests {
 
     use super::MemoryLog;
     use crate::log::backend::Commit;
-    use crate::log::conformance::stream;
+    use crate::log::conformance::{section_of, source, stream};
+    use crate::log::section::RestoreError;
     use crate::log::{
         Append, Appended, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
         Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
         Unredacted,
     };
+    use crate::registry::OperationId;
 
     fn memory_log() -> MemoryLog {
         MemoryLog::new(TopicId([7; 16]))
@@ -412,7 +414,7 @@ mod tests {
     /// append and its store.
     struct Raced {
         log: MemoryLog,
-        first: Option<(StreamId, Append)>,
+        first: Option<BeforeStore>,
     }
 
     impl LogWrite for Raced {
@@ -435,8 +437,8 @@ mod tests {
         }
 
         fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
-            if let Some((stream, append)) = self.first.take() {
-                self.log.append(&stream, append, &Unredacted).unwrap();
+            if let Some(first) = self.first.take() {
+                first(&mut self.log);
             }
             self.log.store(commit)
         }
@@ -469,6 +471,14 @@ mod tests {
         }
     }
 
+    type BeforeStore = Box<dyn FnOnce(&mut MemoryLog)>;
+
+    fn appending(stream: StreamId, append: Append) -> BeforeStore {
+        Box::new(move |log| {
+            log.append(&stream, append, &Unredacted).unwrap();
+        })
+    }
+
     fn one(text: &str) -> Append {
         let line = Line::Whole(Bytes::copy_from_slice(text.as_bytes()));
         Append::continuing(Head::empty(0), Harness::from("test"), vec![line])
@@ -479,7 +489,7 @@ mod tests {
         let (mine, theirs) = (stream(1, "a"), stream(2, "a"));
         let mut log = Raced {
             log: memory_log(),
-            first: Some((theirs.clone(), one("first\n"))),
+            first: Some(appending(theirs.clone(), one("first\n"))),
         };
         let appended = log.append(&mine, one("second\n"), &Unredacted).unwrap();
 
@@ -500,7 +510,7 @@ mod tests {
         let s = stream(1, "a");
         let mut log = Raced {
             log: memory_log(),
-            first: Some((s.clone(), one("line\n"))),
+            first: Some(appending(s.clone(), one("line\n"))),
         };
         let appended = log.append(&s, one("line\n"), &Unredacted).unwrap();
 
@@ -602,6 +612,50 @@ mod tests {
             assert_eq!(failed.to_string(), failing);
             assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_restore_fails_with_each_call_its_log_fails() {
+        let section = section_of(&source());
+        for failing in ["stopped", "end", "head", "store"] {
+            let mut log = Failing {
+                log: memory_log(),
+                failing,
+            };
+            let after = LogWrite::end(&log.log).unwrap();
+            let failed = log.restore(after, section.clone()).unwrap_err();
+            assert!(
+                matches!(&failed, RestoreError::Storage(error) if error.to_string() == failing),
+                "{failed}"
+            );
+            assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), []);
+        }
+    }
+
+    #[test]
+    fn a_restore_is_refused_when_the_log_moves_or_stops_before_its_store() {
+        let section = section_of(&source());
+        let mut moved = Raced {
+            log: memory_log(),
+            first: Some(appending(stream(9, "x"), one("x\n"))),
+        };
+        let after = LogWrite::end(&moved.log).unwrap();
+        let refused = moved.restore(after, section.clone());
+        assert!(matches!(refused, Err(RestoreError::Moved { end, .. }) if end.lsn == Lsn(1)));
+        assert_eq!(
+            moved.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(),
+            1
+        );
+
+        let mut stopped = Raced {
+            log: memory_log(),
+            first: Some(Box::new(|log: &mut MemoryLog| {
+                log.stop(OperationId([1; 16])).unwrap();
+            })),
+        };
+        let refused = stopped.restore(after, section);
+        assert!(matches!(refused, Err(RestoreError::Stopped(_))));
+        assert_eq!(stopped.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), []);
     }
 
     #[test]
