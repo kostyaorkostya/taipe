@@ -1,5 +1,5 @@
-//! The admin CLI's commands that read the backup socket: `admin backup` and
-//! `admin topic archive`.
+//! The admin CLI's commands that use the backup socket: `admin backup`,
+//! `admin topic archive` and `admin topic unarchive`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use taipe_backup::{Convert, Event as FileEvent, Kind, Reader, Writer};
+use taipe_backup::{Convert, Event as FileEvent, Kind, ReadError, Reader, Writer};
 use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, Lsn, TopicId};
 use taipe_core::registry::{Audited, OperationId, Topic, TopicState};
@@ -41,6 +41,39 @@ impl Output {
         } else {
             Self::File(path)
         }
+    }
+}
+
+/// Where a file is read from: a file, or standard input for `-`.
+pub(crate) enum Input {
+    File(PathBuf),
+    Stdin,
+}
+
+impl Input {
+    pub(crate) fn of(path: PathBuf) -> Self {
+        if path.as_os_str() == "-" {
+            Self::Stdin
+        } else {
+            Self::File(path)
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::File(path) => path.display().to_string(),
+            Self::Stdin => "standard input".to_owned(),
+        }
+    }
+
+    fn open(&self) -> Result<Box<dyn Read>, CliError> {
+        Ok(match self {
+            Self::File(path) => Box::new(File::open(path).map_err(|error| CliError::File {
+                path: path.display().to_string(),
+                error,
+            })?),
+            Self::Stdin => Box::new(io::stdin().lock()),
+        })
     }
 }
 
@@ -131,6 +164,84 @@ pub(crate) fn archive(
     let archived: Topic = admin.ask(AdminRequest::CompleteArchiving { end })?;
     admin.print(&topic_json(&archived));
     Ok(())
+}
+
+/// Unarchives the topic named `name` from the archive file `input`, in one
+/// pass: the backup server checks each record as it stores it, and the
+/// topic is unarchived only once the file ends where it should.
+pub(crate) fn unarchive(
+    mut admin: Connection,
+    backup_socket: &Path,
+    name: &str,
+    input: &Input,
+) -> Result<(), CliError> {
+    let begun: Begun = admin.ask(AdminRequest::BeginUnarchiving {
+        name: name.to_owned(),
+    })?;
+    let topic = begun.topic.ok_or(CliError::OtherKind)?;
+    let mut file = Records::new(input.open()?);
+    let not_archive = || CliError::NotArchive(input.name());
+    match file.next()?.and_then(|record| record.body) {
+        Some(record::Body::Header(header))
+            if header.kind == taipe_proto::backup::v1::header::Kind::ArchiveFile as i32 => {}
+        _ => return Err(not_archive()),
+    }
+    let section = match file.next()?.and_then(|record| record.body) {
+        Some(record::Body::SectionStart(start)) => Section::from_record(start)?,
+        _ => return Err(not_archive()),
+    };
+    if section.topic != topic {
+        return Err(not_archive());
+    }
+    let mut backup = BackupConnection::open(backup_socket)?;
+    backup.store(begun.operation, section, &mut file)?;
+    if !matches!(
+        file.next()?.and_then(|record| record.body),
+        Some(record::Body::Trailer(_))
+    ) || file.next()?.is_some()
+    {
+        return Err(not_archive());
+    }
+    file.reader.finish()?;
+    backup.finish();
+    let unarchived: Topic = admin.ask(AdminRequest::CompleteUnarchiving)?;
+    admin.print(&topic_json(&unarchived));
+    Ok(())
+}
+
+/// A file's records as its reader checks them, read a piece at a time.
+struct Records {
+    source: Box<dyn Read>,
+    reader: Reader,
+    piece: Vec<u8>,
+}
+
+impl Records {
+    fn new(source: Box<dyn Read>) -> Self {
+        Self {
+            source,
+            reader: Reader::new(),
+            piece: vec![0; 64 << 10],
+        }
+    }
+
+    /// Returns the next record, or `None` at the end of the file.
+    fn next(&mut self) -> Result<Option<Record>, CliError> {
+        loop {
+            if let Some(FileEvent::Record(record)) = self.reader.next_event()? {
+                return Ok(Some(record));
+            }
+            let read = match self.source.read(&mut self.piece) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if read == 0 {
+                return Ok(None);
+            }
+            self.reader.push(&self.piece[..read]);
+        }
+    }
 }
 
 /// Creates `path` for a file the CLI writes, refusing one already there.
@@ -342,6 +453,46 @@ impl BackupConnection {
             return Err(CliError::Unchecked(format!("topic {}", hex(section.topic))));
         }
         writer.push(&body(record::Body::SectionEnd(section.into_record())))
+    }
+
+    /// Stores `section` from `file`'s records up to its end, which the server
+    /// answers only once every one is stored.
+    fn store(
+        &mut self,
+        operation: OperationId,
+        section: Section,
+        file: &mut Records,
+    ) -> Result<(), CliError> {
+        let id = self
+            .client
+            .send(operation, BackupRequest::StoreSection { section })?;
+        let mut out = Vec::new();
+        loop {
+            let record = file.next()?.ok_or(ReadError::Truncated)?;
+            let end = matches!(record.body, Some(record::Body::SectionEnd(_)));
+            self.client.send_record(&record)?;
+            out.clear();
+            self.client.drain_output(&mut out);
+            self.stream.write_all(&out)?;
+            if end {
+                break;
+            }
+        }
+        loop {
+            match self.next()? {
+                Event::Answer {
+                    id: answered,
+                    answer,
+                } if answered == id => {
+                    return match answer? {
+                        BackupAnswer::Stored => Ok(()),
+                        _ => Err(Failure::Unspecified.into()),
+                    };
+                }
+                Event::Answer { .. } | Event::Record { .. } => {}
+                Event::End(reason) => return Err(CliError::Ended(reason)),
+            }
+        }
     }
 
     /// Sends `request` and returns its answer, handing each record before it

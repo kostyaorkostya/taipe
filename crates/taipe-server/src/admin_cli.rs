@@ -21,7 +21,7 @@ use taipe_wire::admin::{
     Violation,
 };
 
-use crate::backup_cli::{self, Output};
+use crate::backup_cli::{self, Input, Output};
 
 /// How long the CLI waits for the admin server's answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,6 +77,7 @@ enum TopicCommand {
     Delete(TopicDelete),
     List(TopicList),
     Archive(TopicArchive),
+    Unarchive(TopicUnarchive),
 }
 
 /// Writes a topic's log to an archive file and, once it is read back and
@@ -93,6 +94,18 @@ struct TopicArchive {
     /// remove the log without asking
     #[argh(switch)]
     yes: bool,
+}
+
+/// Stores the log an archive file holds and unarchives the topic: it is
+/// live again, with every entry, head and dictionary it was archived with.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "unarchive")]
+struct TopicUnarchive {
+    #[argh(positional)]
+    name: String,
+    /// the archive file, or - after -- for standard input
+    #[argh(positional)]
+    file: PathBuf,
 }
 
 /// Creates a topic.
@@ -247,6 +260,8 @@ pub(crate) enum CliError {
     Entry(#[from] RestoreError),
     #[error("{0} does not end where its log does")]
     Unchecked(String),
+    #[error("{0} is not an archive file of the topic")]
+    NotArchive(String),
     #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
     Declined,
 }
@@ -280,6 +295,16 @@ impl AdminArgs {
                     archive.yes,
                 );
             }
+            AdminCommand::Topic(TopicArgs {
+                command: TopicCommand::Unarchive(unarchive),
+            }) => {
+                return backup_cli::unarchive(
+                    admin,
+                    &self.backup_socket,
+                    &unarchive.name,
+                    &Input::of(unarchive.file),
+                );
+            }
             AdminCommand::Topic(topic) => {
                 let request = match topic.command {
                     TopicCommand::Create(create) => AdminRequest::CreateTopic { name: create.name },
@@ -293,7 +318,9 @@ impl AdminArgs {
                         admin.print(&Value::Array(topics.iter().map(topic_json).collect()));
                         return Ok(());
                     }
-                    TopicCommand::Archive(_) => unreachable!("carried out above"),
+                    TopicCommand::Archive(_) | TopicCommand::Unarchive(_) => {
+                        unreachable!("carried out above")
+                    }
                 };
                 topic_json(&admin.ask(request)?)
             }

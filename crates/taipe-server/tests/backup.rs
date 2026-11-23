@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use taipe_backup::{Convert, Event, Reader};
+use taipe_backup::{Convert, Event, Kind, Reader, Writer};
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{self, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Audited, RegistryWrite, TopicState};
@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::{BIN, Collector, Server, TOPIC, WITHIN, register};
+use support::{BIN, Collector, Polling, Server, TOPIC, WITHIN, prompt, query_cli, register};
 
 fn admin(dir: &Path) -> Command {
     let mut command = Command::new(BIN);
@@ -425,4 +425,304 @@ async fn an_archiving_to_a_file_already_there_or_without_a_backup_server_leaves_
     let said = String::from_utf8_lossy(&unreachable.stderr);
     assert!(said.contains("backup server"), "{said}");
     written_again(dir.path(), &server, head).await;
+}
+
+/// Archives the topic to `file`, waiting until its log is removed.
+fn archived(dir: &Path, file: &Path) {
+    succeeded(&ran(admin(dir)
+        .args(["topic", "archive", "topic", "--yes"])
+        .arg(file)));
+    let data = dir.join("data");
+    wait_for(|| !log_path(&data, TOPIC).exists(), "removal of the log");
+}
+
+fn unarchive(dir: &Path, file: &Path) -> Output {
+    ran(admin(dir).args(["topic", "unarchive", "topic"]).arg(file))
+}
+
+#[compio::test]
+async fn an_unarchiving_gives_back_every_entry_and_head_it_archived() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 10).await;
+    let file = dir.path().join("topic.archive");
+    archived(dir.path(), &file);
+
+    let unarchived = unarchive(dir.path(), &file);
+    succeeded(&unarchived);
+    let printed: serde_json::Value = serde_json::from_slice(&unarchived.stdout).unwrap();
+    assert_eq!(printed["state"], "live");
+    let (section, entries) = sections(&records(&file)).remove(0);
+    assert_eq!(logged(dir.path(), TOPIC, Lsn::MAX), entries);
+    let data = dir.path().join("data");
+    let reader = SqliteReader::open(log_path(&data, TOPIC)).unwrap();
+    assert_eq!(LogRead::end(&reader).unwrap(), section.end);
+    let registry = SqliteRegistry::open(&data).unwrap().registry().unwrap();
+    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(registry.operation(), None);
+    append(&server, head, 10, 1).await;
+}
+
+/// Writes `records` at `path` as an archive file, with a header and a
+/// trailer of the writer's own in place of theirs.
+fn rewritten(path: &Path, records: &[Record]) {
+    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
+    for record in records {
+        if !matches!(
+            record.body,
+            Some(record::Body::Header(_) | record::Body::Trailer(_))
+        ) {
+            writer.push(record).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    let mut out = Vec::new();
+    writer.drain_output(&mut out);
+    fs::write(path, out).unwrap();
+}
+
+/// Waits until no operation is in progress, and checks that the topic is
+/// archived with no log left of it, staged or in place.
+fn still_archived(dir: &Path) {
+    let data = dir.join("data");
+    let registry = || SqliteRegistry::open(&data).unwrap().registry().unwrap();
+    wait_for(|| registry().operation().is_none(), "the operation's end");
+    assert!(matches!(
+        registry().topic(TOPIC).unwrap().state,
+        TopicState::Archived(_)
+    ));
+    let left = || -> Vec<_> {
+        fs::read_dir(data.join("logs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != ".outcomes")
+            .collect()
+    };
+    wait_for(|| left().is_empty(), "no log left");
+}
+
+#[compio::test]
+async fn an_archive_file_of_another_topic_changed_or_cut_short_is_refused() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 5).await;
+    let file = dir.path().join("topic.archive");
+    archived(dir.path(), &file);
+    let records = records(&file);
+
+    let mut elsewhere = records.clone();
+    for record in &mut elsewhere {
+        if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
+            &mut record.body
+        {
+            let mut moved = Section::from_record(section.clone()).unwrap();
+            moved.topic = TopicId([2; 16]);
+            *section = moved.into_record();
+        }
+    }
+    let mut changed = records.clone();
+    let Some(record::Body::Entry(entry)) = &mut changed[3].body else {
+        panic!("{:?}", changed[3]);
+    };
+    entry.redacted = !entry.redacted;
+    let whole = fs::read(&file).unwrap();
+    for (name, said) in [
+        ("elsewhere", "not an archive file of the topic"),
+        ("changed", "does not end at LSN 5"),
+        ("short", "not an archive file of the topic"),
+    ] {
+        let path = dir.path().join(name);
+        match name {
+            "elsewhere" => rewritten(&path, &elsewhere),
+            "changed" => rewritten(&path, &changed),
+            _ => fs::write(&path, &whole[..whole.len() / 2]).unwrap(),
+        }
+        let refused = unarchive(dir.path(), &path);
+        assert_eq!(refused.status.code(), Some(1), "{name}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(said), "{name}: {stderr}");
+        still_archived(dir.path());
+    }
+    succeeded(&unarchive(dir.path(), &file));
+    append(&server, head, 5, 1).await;
+}
+
+/// Returns a line of about `len` letters no compressor shortens much,
+/// different for each `seed`.
+fn noise(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + u8::try_from(state % 26).unwrap())
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn an_unarchiving_whose_cli_is_killed_mid_section_leaves_the_topic_archived() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start_with_backup(dir.path(), "[backup]\nbatch_bytes = 65536\n");
+    wait_for(
+        || dir.path().join("backup.sock").exists(),
+        "a backup socket",
+    );
+    let mut collector = Collector::connect(&server).await;
+    let mut head = log::Head::empty(0);
+    for n in 0..40 {
+        let line = format!("{{\"n\":{n},\"pad\":\"{}\"}}\n", noise(n, 60_000));
+        head = collector.append(head, &line).await;
+    }
+    collector.finish().await;
+    let file = dir.path().join("topic.archive");
+    archived(dir.path(), &file);
+    let whole = fs::read(&file).unwrap();
+    assert!(whole.len() > 1 << 20, "{} bytes", whole.len());
+
+    let mut unarchiving = admin(dir.path())
+        .args(["topic", "unarchive", "topic", "--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = unarchiving.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, &whole[..whole.len() / 2]).unwrap();
+    let logs = dir.path().join("data/logs");
+    let staged = || {
+        fs::read_dir(&logs).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("unarchive")
+        })
+    };
+    wait_for(staged, "a staged log");
+    unarchiving.kill().unwrap();
+    unarchiving.wait().unwrap();
+    drop(stdin);
+    still_archived(dir.path());
+
+    succeeded(&unarchive(dir.path(), &file));
+    let (_, entries) = sections(&records(&file)).remove(0);
+    assert_eq!(logged(dir.path(), TOPIC, Lsn::MAX), entries);
+    append(&server, head, 40, 1).await;
+}
+
+/// Stops or continues the process `pid` with `signal`.
+fn signal(pid: i32, signal: rustix::process::Signal) {
+    rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), signal).unwrap();
+}
+
+#[compio::test]
+async fn an_unarchiving_begun_before_the_archived_log_was_removed_replaces_it() {
+    let (dir, server) = serving();
+    let head = append(&server, log::Head::empty(0), 0, 5).await;
+    let file = dir.path().join("topic.archive");
+    let (mut archiving, mut terminal) = asking(dir.path(), &file);
+    let worker = server.pid_of("ingest-worker");
+    signal(worker, rustix::process::Signal::STOP);
+    std::io::Write::write_all(&mut terminal, b"y\n").unwrap();
+    assert!(archiving.wait().unwrap().success());
+    let data = dir.path().join("data");
+    let registry = || SqliteRegistry::open(&data).unwrap().registry().unwrap();
+    assert!(matches!(
+        registry().topic(TOPIC).unwrap().state,
+        TopicState::Archived(_)
+    ));
+    assert!(log_path(&data, TOPIC).exists());
+
+    let unarchiving = admin(dir.path())
+        .args(["topic", "unarchive", "topic"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| registry().operation().is_some(), "the unarchiving");
+    signal(worker, rustix::process::Signal::CONT);
+    succeeded(&unarchiving.wait_with_output().unwrap());
+    let (_, entries) = sections(&records(&file)).remove(0);
+    assert_eq!(logged(dir.path(), TOPIC, Lsn::MAX), entries);
+    assert_eq!(registry().topic(TOPIC).unwrap().state, TopicState::Live);
+    append(&server, head, 5, 1).await;
+}
+
+/// Searches the topic for `text` until a hit shows it, and returns the
+/// first hit's line.
+fn found(dial: &mut Polling, text: &str) -> String {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let (ok, out, err) = query_cli(dial, &["search", text]);
+        if ok && out.contains(text) {
+            return out.lines().next().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "{text} never found: {out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[compio::test]
+async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
+    let (dir, server) = serving();
+    let issued = ran(admin(dir.path()).args([
+        "identity",
+        "issue",
+        "agent",
+        "--caps",
+        "read,search",
+        "--topic",
+        "topic",
+    ]));
+    succeeded(&issued);
+    let credential = dir.path().join("agent.json");
+    fs::write(&credential, &issued.stdout).unwrap();
+    let address = server.address("query");
+    let mut dial = Polling(taipe::TcpDial {
+        server: address.to_string(),
+        addresses: vec![address],
+        credential: taipe_client::Credential::load(&credential).unwrap(),
+    });
+
+    let mut collector = Collector::connect_as(&server, &support::WRITER_KEY).await;
+    let mut head = log::Head::empty(0);
+    for (uuid, ts, text) in [
+        ("u-1", "2026-11-09T10:00:00Z", "set up the build"),
+        (
+            "u-2",
+            "2026-11-09T10:01:00Z",
+            "zigbuild says connection refused",
+        ),
+        ("u-3", "2026-11-09T10:02:00Z", "try the other port"),
+    ] {
+        head = collector.append(head, &prompt(uuid, ts, text)).await;
+    }
+    collector.finish().await;
+    found(&mut dial, "other port");
+
+    for round in 0..2 {
+        let file = dir.path().join(format!("topic-{round}.archive"));
+        archived(dir.path(), &file);
+        succeeded(&unarchive(dir.path(), &file));
+        let hit = found(&mut dial, "connection refused");
+        let named = hit.split(' ').next().unwrap();
+        let (ok, shown, err) = query_cli(&mut dial, &["show", named, "-C", "1"]);
+        assert!(ok, "{err}");
+        assert!(shown.contains("set up the build"), "{shown}");
+        assert!(shown.contains("try the other port"), "{shown}");
+    }
+
+    let mut collector = Collector::connect_as(&server, &support::WRITER_KEY).await;
+    collector
+        .append(
+            head,
+            &prompt("u-4", "2026-11-09T10:03:00Z", "the port was taken"),
+        )
+        .await;
+    collector.finish().await;
+    found(&mut dial, "port was taken");
 }
