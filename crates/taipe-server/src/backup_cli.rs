@@ -20,7 +20,7 @@ use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failu
 use crate::admin_cli::{CliError, Connection, topic_json};
 
 /// Bytes of one record the CLI takes at most from the backup server.
-const MAX_RECORD: u64 = 1 << 30;
+const MAX_RECORD: u64 = taipe_backup::Writer::MAX_RECORD;
 /// How long an archiving waits for the topic's log to stop, and how often it
 /// asks meanwhile.
 const PENDING_END: Duration = Duration::from_secs(60);

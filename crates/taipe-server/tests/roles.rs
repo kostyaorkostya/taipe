@@ -603,6 +603,22 @@ fn a_verifier_waits_between_passes() {
 }
 
 #[test]
+fn a_line_ceiling_leaves_every_entry_room_in_a_backup() {
+    let config = |ceiling: u64| {
+        server_config(&format!(
+            "{LEAST}[ingest.front]\nline_ceiling = {ceiling}\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    assert!(config(1 << 20).is_ok());
+    assert!(matches!(
+        config(16 << 20),
+        Err(ConfigError::LineCeilingPastBackups)
+    ));
+}
+
+#[test]
 fn the_batches_waiting_for_the_ingest_worker_hold_one_at_least() {
     let config = |batch: u64, incoming: u64| {
         server_config(&format!(

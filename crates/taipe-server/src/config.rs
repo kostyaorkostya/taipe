@@ -208,6 +208,11 @@ pub enum ConfigError {
     #[error("backup.batch_bytes must be more than zero")]
     ZeroBatch,
     #[error(
+        "ingest.front.line_ceiling must leave an entry room in a backup's record, of {} bytes",
+        taipe_backup::Writer::MAX_RECORD
+    )]
+    LineCeilingPastBackups,
+    #[error(
         "backup.incoming_bytes must be at least backup.batch_bytes, as a batch must fit what waits"
     )]
     IncomingBelowBatch,
@@ -223,6 +228,11 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.data.is_relative() {
             return Err(ConfigError::RelativeData);
+        }
+        if crate::backup::max_record(self.ingest.front.line_ceiling.get())
+            > taipe_backup::Writer::MAX_RECORD
+        {
+            return Err(ConfigError::LineCeilingPastBackups);
         }
         self.ingest.front.validate()?;
         self.query.front.validate()?;

@@ -59,7 +59,7 @@ pub fn backup(
     }
     listener.set_nonblocking(true)?;
     let serving = Serving {
-        max_record: Serving::max_record(line_ceiling),
+        max_record: max_record(line_ceiling),
         stop: stop.as_fd(),
         timeout: TIMEOUT,
         batching,
@@ -95,6 +95,14 @@ pub fn backup(
             debug!(%error, "backup connection failed");
         }
     }
+}
+
+/// Returns the bytes a record may take encoded: an entry keeps at most
+/// `line_ceiling` bytes, and a dictionary at most
+/// [`Dictionary::LARGEST`](taipe_core::log::Dictionary::LARGEST).
+pub(crate) fn max_record(line_ceiling: u64) -> u64 {
+    let largest = taipe_core::log::Dictionary::LARGEST as u64;
+    line_ceiling.max(largest).saturating_add(RECORD_OVERHEAD)
 }
 
 /// What serving one connection takes besides it and the stores.
@@ -137,14 +145,6 @@ struct Connection<'s, 'r> {
 }
 
 impl Serving<'_> {
-    /// Returns the bytes a record may take encoded: an entry keeps at most
-    /// `line_ceiling` bytes, and a dictionary at most
-    /// [`Dictionary::LARGEST`](taipe_core::log::Dictionary::LARGEST).
-    fn max_record(line_ceiling: u64) -> u64 {
-        let largest = taipe_core::log::Dictionary::LARGEST as u64;
-        line_ceiling.max(largest).saturating_add(RECORD_OVERHEAD)
-    }
-
     /// Answers the requests on `stream` until either side ends it, `stop`
     /// turns readable, or the peer takes longer than `timeout` to complete
     /// its next request or to send the next record of a store.
@@ -923,7 +923,7 @@ mod tests {
             )),
         };
         let encoded = prost::Message::encoded_len(&dictionary) as u64;
-        assert!(Serving::max_record(1) >= encoded);
-        assert!(Serving::max_record(1 << 30) > 1 << 30);
+        assert!(max_record(1) >= encoded);
+        assert!(max_record(1 << 30) > 1 << 30);
     }
 }
