@@ -11,7 +11,7 @@ use super::{
     PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
 };
 use crate::index::Timestamp;
-use crate::log::{IdentityId, TopicId};
+use crate::log::{Digest, End, IdentityId, Lsn, TopicId};
 
 #[macro_export]
 macro_rules! registry_conformance {
@@ -53,6 +53,13 @@ macro_rules! registry_conformance {
             reader_sees_the_registry_on_first_refresh,
             reader_sees_each_change_once,
             reader_ignores_refused_changes,
+            archived_topic_holds_its_end_and_is_audited,
+            archiving_is_refused_unless_the_topic_is_live,
+            unarchived_topic_is_live_again,
+            unarchiving_is_refused_unless_the_topic_is_archived,
+            archived_topic_keeps_its_name_and_is_renamed,
+            archived_topic_is_deleted,
+            identity_is_added_to_an_archived_topic,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -826,4 +833,133 @@ pub fn reader_ignores_refused_changes(registries: &mut dyn Registries) {
     read(registries);
     refused(registries, create_topic(1, "b"));
     assert_eq!(read(registries), None);
+}
+
+/// Returns where the log of topic `n` ended when it was archived.
+#[must_use]
+pub fn end(n: u8) -> End {
+    End {
+        lsn: Lsn(u64::from(n) * 10),
+        topic_chain: Digest::from_bytes([n; 32]),
+    }
+}
+
+#[must_use]
+pub fn archive_topic(n: u8) -> Change {
+    Change::ArchiveTopic {
+        id: topic_id(n),
+        end: end(n),
+    }
+}
+
+#[must_use]
+pub fn unarchive_topic(n: u8) -> Change {
+    Change::UnarchiveTopic { id: topic_id(n) }
+}
+
+fn state(registries: &mut dyn Registries, n: u8) -> TopicState {
+    registry(registries)
+        .topic(topic_id(n))
+        .expect("topic")
+        .state
+}
+
+pub fn archived_topic_holds_its_end_and_is_audited(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    read(registries);
+    apply(registries, archive_topic(1));
+
+    assert_eq!(state(registries, 1), TopicState::Archived(end(1)));
+    let seen = read(registries).expect("changed");
+    assert_eq!(
+        seen.topic(topic_id(1)).expect("topic").state,
+        TopicState::Archived(end(1))
+    );
+    let audit = registries.writer().audit(1, 10).expect("audit");
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].change, archive_topic(1));
+}
+
+pub fn archiving_is_refused_unless_the_topic_is_live(registries: &mut dyn Registries) {
+    assert_eq!(refused(registries, archive_topic(1)), Refusal::UnknownTopic);
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    assert_eq!(
+        refused(registries, archive_topic(1)),
+        Refusal::TopicArchived
+    );
+    apply(registries, create_topic(2, "b"));
+    apply(registries, Change::DeleteTopic { id: topic_id(2) });
+    assert_eq!(refused(registries, archive_topic(2)), Refusal::TopicDeleted);
+}
+
+pub fn unarchived_topic_is_live_again(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    apply(registries, unarchive_topic(1));
+    assert_eq!(state(registries, 1), TopicState::Live);
+    let audit = registries.writer().audit(2, 10).expect("audit");
+    assert_eq!(audit[0].change, unarchive_topic(1));
+    apply(registries, archive_topic(1));
+    assert_eq!(state(registries, 1), TopicState::Archived(end(1)));
+}
+
+pub fn unarchiving_is_refused_unless_the_topic_is_archived(registries: &mut dyn Registries) {
+    assert_eq!(
+        refused(registries, unarchive_topic(1)),
+        Refusal::UnknownTopic
+    );
+    apply(registries, create_topic(1, "a"));
+    assert_eq!(
+        refused(registries, unarchive_topic(1)),
+        Refusal::TopicNotArchived
+    );
+    apply(registries, archive_topic(1));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(
+        refused(registries, unarchive_topic(1)),
+        Refusal::TopicDeleted
+    );
+}
+
+pub fn archived_topic_keeps_its_name_and_is_renamed(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    assert_eq!(
+        refused(registries, create_topic(2, "a")),
+        Refusal::TopicNameTaken
+    );
+    apply(
+        registries,
+        Change::RenameTopic {
+            id: topic_id(1),
+            name: "b".to_owned(),
+        },
+    );
+    let registry = registry(registries);
+    let renamed = registry.topic_named("b").expect("renamed");
+    assert_eq!(renamed.id, topic_id(1));
+    assert_eq!(renamed.state, TopicState::Archived(end(1)));
+}
+
+pub fn archived_topic_is_deleted(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, archive_topic(1));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(state(registries, 1), TopicState::Deleted);
+    let registry = registry(registries);
+    assert!(registry.identity(identity_id(1)).expect("identity").revoked);
+    assert_eq!(registry.topic_named("a"), None);
+}
+
+pub fn identity_is_added_to_an_archived_topic(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    apply(
+        registries,
+        add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
+    );
+    let registry = registry(registries);
+    let identity = registry.identity(identity_id(1)).expect("identity");
+    assert_eq!(identity.topic, Some(topic_id(1)));
 }

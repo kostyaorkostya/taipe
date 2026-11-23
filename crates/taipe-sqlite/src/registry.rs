@@ -53,8 +53,10 @@ CREATE TABLE audit (
     seq INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
     uid INTEGER CHECK (uid BETWEEN 0 AND 4294967295),
-    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 5),
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 7),
     topic BLOB,
+    lsn INTEGER,
+    topic_chain BLOB CHECK (length(topic_chain) = 32),
     identity BLOB,
     name TEXT,
     public_key BLOB,
@@ -336,6 +338,27 @@ impl Tables<'_> {
                 conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
                     .execute(named_params! { ":id": id.0 })?;
             }
+            Change::ArchiveTopic { id, end } => {
+                conn.prepare_cached(
+                    "UPDATE topics
+                     SET state = :archived, archived_lsn = :lsn, archived_chain = :chain
+                     WHERE id = :id",
+                )?
+                .execute(named_params! {
+                    ":id": id.0,
+                    ":archived": Self::ARCHIVED,
+                    ":lsn": end.lsn.0,
+                    ":chain": end.topic_chain.as_bytes(),
+                })?;
+            }
+            Change::UnarchiveTopic { id } => {
+                conn.prepare_cached(
+                    "UPDATE topics
+                     SET state = :live, archived_lsn = NULL, archived_chain = NULL
+                     WHERE id = :id",
+                )?
+                .execute(named_params! { ":id": id.0, ":live": Self::LIVE })?;
+            }
             Change::AddIdentity {
                 id,
                 name,
@@ -388,9 +411,9 @@ impl Tables<'_> {
         let row = AuditRow::from(change);
         conn.prepare_cached(
             "INSERT INTO audit
-                 (at, uid, kind, topic, identity, name, public_key,
+                 (at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
                   can_read, can_search, can_write, can_admin)
-             VALUES (:at, :uid, :kind, :topic, :identity, :name, :key,
+             VALUES (:at, :uid, :kind, :topic, :lsn, :topic_chain, :identity, :name, :key,
                      :read, :search, :write, :admin)",
         )?
         .execute(named_params! {
@@ -398,6 +421,8 @@ impl Tables<'_> {
             ":uid": uid,
             ":kind": row.kind,
             ":topic": row.topic,
+            ":lsn": row.end.map(|end| end.lsn.0),
+            ":topic_chain": row.end.map(|end| *end.topic_chain.as_bytes()),
             ":identity": row.identity,
             ":name": row.name,
             ":key": row.key,
@@ -411,7 +436,7 @@ impl Tables<'_> {
 
     fn audit(self, after: u64, limit: usize) -> Result<Vec<Audited>> {
         let mut stmt = self.0.prepare_cached(
-            "SELECT seq, at, uid, kind, topic, identity, name, public_key,
+            "SELECT seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
                     can_read, can_search, can_write, can_admin
              FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
         )?;
@@ -430,6 +455,7 @@ impl Tables<'_> {
 struct AuditRow {
     kind: i64,
     topic: Option<[u8; 16]>,
+    end: Option<End>,
     identity: Option<[u8; 16]>,
     name: Option<String>,
     key: Option<[u8; 32]>,
@@ -456,6 +482,17 @@ impl From<&Change> for AuditRow {
                 topic: Some(id.0),
                 ..Self::default()
             },
+            Change::ArchiveTopic { id, end } => Self {
+                kind: 6,
+                topic: Some(id.0),
+                end: Some(*end),
+                ..Self::default()
+            },
+            Change::UnarchiveTopic { id } => Self {
+                kind: 7,
+                topic: Some(id.0),
+                ..Self::default()
+            },
             Change::AddIdentity {
                 id,
                 name,
@@ -469,6 +506,7 @@ impl From<&Change> for AuditRow {
                 name: Some(name.clone()),
                 key: Some(key.0),
                 capabilities: Some(*capabilities),
+                end: None,
             },
             Change::SetCapabilities { id, capabilities } => Self {
                 kind: 4,
@@ -511,6 +549,11 @@ impl AuditRow {
                 capabilities: self.capabilities?,
             },
             5 => Change::RevokeIdentity { id: identity? },
+            6 => Change::ArchiveTopic {
+                id: topic?,
+                end: self.end?,
+            },
+            7 => Change::UnarchiveTopic { id: topic? },
             _ => return None,
         })
     }
@@ -520,9 +563,17 @@ impl AuditRow {
             .get::<_, Option<bool>>("can_read")?
             .map(|_| Tables::capabilities(row))
             .transpose()?;
+        let end = match (row.get("lsn")?, row.get("topic_chain")?) {
+            (Some(lsn), Some(chain)) => Some(End {
+                lsn: Lsn(lsn),
+                topic_chain: Digest::from_bytes(chain),
+            }),
+            _ => None,
+        };
         let change = Self {
             kind: row.get("kind")?,
             topic: row.get("topic")?,
+            end,
             identity: row.get("identity")?,
             name: row.get("name")?,
             key: row.get("public_key")?,

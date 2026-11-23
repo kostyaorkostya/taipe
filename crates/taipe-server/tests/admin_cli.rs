@@ -6,9 +6,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::thread;
 
-use taipe_core::log::TopicId;
-use taipe_core::registry::{Refusal, Topic, TopicState};
-use taipe_wire::admin::{AdminAnswer, AdminServer, Failure};
+use taipe_core::index::Timestamp;
+use taipe_core::log::{Digest, End, Lsn, TopicId};
+use taipe_core::registry::{Audited, Change, Refusal, Topic, TopicState};
+use taipe_wire::admin::{AdminAnswer, AdminServer, Failure, Listed};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
@@ -97,4 +98,59 @@ fn an_unreachable_socket_is_a_failure() {
     assert!(run.stdout.is_empty(), "{:?}", run.stdout);
     let said = String::from_utf8(run.stderr).unwrap();
     assert!(said.contains("absent.sock"), "{said}");
+}
+
+#[test]
+fn an_archived_topic_is_printed_with_its_state_and_end() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let end = End {
+        lsn: Lsn(7),
+        topic_chain: Digest::from_bytes([9; 32]),
+    };
+    let server = answer_then_vanish(
+        &socket,
+        Ok(AdminAnswer::Topic(Topic {
+            id: TopicId([3; 16]),
+            name: "work".into(),
+            state: TopicState::Archived(end),
+        })),
+    );
+    let run = admin(&socket, &["topic", "rename", "old", "work"]);
+    server.join().unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(printed["state"], "archived");
+    assert_eq!(printed["end"]["lsn"], 7);
+    assert_eq!(printed["end"]["topic_chain"], "09".repeat(32));
+}
+
+#[test]
+fn archiving_and_unarchiving_are_printed_from_the_audit_log() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let topic = TopicId([3; 16]);
+    let end = End {
+        lsn: Lsn(7),
+        topic_chain: Digest::from_bytes([9; 32]),
+    };
+    let records = [
+        Change::ArchiveTopic { id: topic, end },
+        Change::UnarchiveTopic { id: topic },
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(change, seq)| Audited {
+        seq,
+        at: Timestamp(0),
+        uid: None,
+        change,
+    });
+    let server = answer_then_vanish(&socket, Ok(AdminAnswer::Audit(Listed::first(records))));
+    let run = admin(&socket, &["audit"]);
+    server.join().unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(printed[0]["change"]["kind"], "archive_topic");
+    assert_eq!(printed[0]["change"]["topic"], "03".repeat(16));
+    assert_eq!(printed[0]["change"]["end"]["lsn"], 7);
+    assert_eq!(printed[1]["change"]["kind"], "unarchive_topic");
 }

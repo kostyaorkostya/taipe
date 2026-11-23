@@ -216,6 +216,8 @@ message Change {
     IdentityAdded identity_added = 4;
     CapabilitiesSet capabilities_set = 5;
     IdentityRevoked identity_revoked = 6;
+    TopicArchived topic_archived = 7;
+    TopicUnarchived topic_unarchived = 8;
   }
 }
 
@@ -230,6 +232,16 @@ message TopicRenamed {
 }
 
 message TopicDeleted {
+  bytes id = 1;
+}
+
+message TopicArchived {
+  bytes id = 1;
+  // Where the topic's log ended.
+  LogEnd end = 2;
+}
+
+message TopicUnarchived {
   bytes id = 1;
 }
 
@@ -300,6 +312,8 @@ enum Refusal {
   REFUSAL_TOPIC_EXISTS = 14;
   // The id the server drew is, or was, another identity's.
   REFUSAL_IDENTITY_EXISTS = 15;
+  REFUSAL_TOPIC_ARCHIVED = 16;
+  REFUSAL_TOPIC_NOT_ARCHIVED = 17;
 }
 
 // Last message from either side; a connection that stops without one was

@@ -74,7 +74,7 @@ fn identity(n: u8) -> Identity {
 }
 
 fn audited(n: u8) -> Audited {
-    let change = match n % 6 {
+    let change = match n % 8 {
         0 => Change::CreateTopic {
             id: TopicId([n; 16]),
             name: longest(n.into()),
@@ -97,8 +97,18 @@ fn audited(n: u8) -> Audited {
             id: IdentityId([n; 16]),
             capabilities: Capabilities::WRITE,
         },
-        _ => Change::RevokeIdentity {
+        5 => Change::RevokeIdentity {
             id: IdentityId([n; 16]),
+        },
+        6 => Change::ArchiveTopic {
+            id: TopicId([n; 16]),
+            end: End {
+                lsn: Lsn(u64::MAX - u64::from(n)),
+                topic_chain: Digest::from_bytes([n; 32]),
+            },
+        },
+        _ => Change::UnarchiveTopic {
+            id: TopicId([n; 16]),
         },
     };
     Audited {
@@ -225,6 +235,8 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::TopicNameTaken,
         Refusal::UnknownTopic,
         Refusal::TopicDeleted,
+        Refusal::TopicArchived,
+        Refusal::TopicNotArchived,
         Refusal::IdentityExists,
         Refusal::IdentityNameTaken,
         Refusal::KeyTaken,

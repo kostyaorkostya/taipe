@@ -252,6 +252,13 @@ impl Wire for Audited {
             Change::DeleteTopic { id } => {
                 change::Body::TopicDeleted(v1::TopicDeleted { id: id.into_wire() })
             }
+            Change::ArchiveTopic { id, end } => change::Body::TopicArchived(v1::TopicArchived {
+                id: id.into_wire(),
+                end: Some(end.into_wire()),
+            }),
+            Change::UnarchiveTopic { id } => {
+                change::Body::TopicUnarchived(v1::TopicUnarchived { id: id.into_wire() })
+            }
             Change::AddIdentity {
                 id,
                 name,
@@ -300,6 +307,13 @@ impl Wire for Audited {
             change::Body::TopicDeleted(deleted) => Change::DeleteTopic {
                 id: Wire::from_wire(deleted.id)?,
             },
+            change::Body::TopicArchived(archived) => Change::ArchiveTopic {
+                id: Wire::from_wire(archived.id)?,
+                end: Wire::from_required(archived.end, "end")?,
+            },
+            change::Body::TopicUnarchived(unarchived) => Change::UnarchiveTopic {
+                id: Wire::from_wire(unarchived.id)?,
+            },
             change::Body::IdentityAdded(added) => Change::AddIdentity {
                 id: Wire::from_wire(added.id)?,
                 name: added.name,
@@ -337,6 +351,8 @@ impl Wire for Refusal {
             Self::UnknownTopic => v1::Refusal::UnknownTopic,
             Self::TopicExists => v1::Refusal::TopicExists,
             Self::TopicDeleted => v1::Refusal::TopicDeleted,
+            Self::TopicArchived => v1::Refusal::TopicArchived,
+            Self::TopicNotArchived => v1::Refusal::TopicNotArchived,
             Self::IdentityNameTaken => v1::Refusal::IdentityNameTaken,
             Self::KeyTaken => v1::Refusal::KeyTaken,
             Self::IdentityExists => v1::Refusal::IdentityExists,
@@ -357,6 +373,8 @@ impl Wire for Refusal {
             Ok(v1::Refusal::TopicNameTaken) => Self::TopicNameTaken,
             Ok(v1::Refusal::UnknownTopic) => Self::UnknownTopic,
             Ok(v1::Refusal::TopicDeleted) => Self::TopicDeleted,
+            Ok(v1::Refusal::TopicArchived) => Self::TopicArchived,
+            Ok(v1::Refusal::TopicNotArchived) => Self::TopicNotArchived,
             Ok(v1::Refusal::IdentityNameTaken) => Self::IdentityNameTaken,
             Ok(v1::Refusal::KeyTaken) => Self::KeyTaken,
             Ok(v1::Refusal::SmallOrderKey) => Self::SmallOrderKey,

@@ -12,7 +12,7 @@ use std::time::Duration;
 use argh::FromArgs;
 use hex::FromHex;
 use serde_json::{Value, json};
-use taipe_core::log::TopicId;
+use taipe_core::log::{End, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
@@ -432,15 +432,16 @@ fn topic_json(topic: &Topic) -> Value {
     json["state"] = match topic.state {
         TopicState::Live => json!("live"),
         TopicState::Archived(end) => {
-            json["end"] = json!({
-                "lsn": end.lsn.0,
-                "topic_chain": hex::encode(end.topic_chain.as_bytes()),
-            });
+            json["end"] = end_json(end);
             json!("archived")
         }
         TopicState::Deleted => json!("deleted"),
     };
     json
+}
+
+fn end_json(end: End) -> Value {
+    json!({ "lsn": end.lsn.0, "topic_chain": hex::encode(end.topic_chain.as_bytes()) })
 }
 
 fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Value {
@@ -464,6 +465,14 @@ fn audited_json(record: &Audited) -> Value {
             json!({ "kind": "rename_topic", "topic": hex::encode(id.0), "name": name })
         }
         Change::DeleteTopic { id } => json!({ "kind": "delete_topic", "topic": hex::encode(id.0) }),
+        Change::ArchiveTopic { id, end } => json!({
+            "kind": "archive_topic",
+            "topic": hex::encode(id.0),
+            "end": end_json(*end),
+        }),
+        Change::UnarchiveTopic { id } => {
+            json!({ "kind": "unarchive_topic", "topic": hex::encode(id.0) })
+        }
         Change::AddIdentity {
             id,
             name,

@@ -263,6 +263,15 @@ pub enum Change {
     DeleteTopic {
         id: TopicId,
     },
+    /// Marks the topic archived, its log having ended at `end`.
+    ArchiveTopic {
+        id: TopicId,
+        end: End,
+    },
+    /// Marks the archived topic live again.
+    UnarchiveTopic {
+        id: TopicId,
+    },
     AddIdentity {
         id: IdentityId,
         name: String,
@@ -306,6 +315,10 @@ pub enum Refusal {
     UnknownTopic,
     #[error("the topic is deleted")]
     TopicDeleted,
+    #[error("the topic is archived")]
+    TopicArchived,
+    #[error("the topic is not archived")]
+    TopicNotArchived,
     #[error("an identity with this id exists or existed")]
     IdentityExists,
     #[error("another identity has this name")]
@@ -450,6 +463,14 @@ impl Registry {
                 self.check_topic_name(name, Some(*id))
             }
             Change::DeleteTopic { id } => self.undeleted_topic_of(*id).map(drop),
+            Change::ArchiveTopic { id, .. } => match self.undeleted_topic_of(*id)?.state {
+                TopicState::Archived(_) => Err(Refusal::TopicArchived),
+                TopicState::Live | TopicState::Deleted => Ok(()),
+            },
+            Change::UnarchiveTopic { id } => match self.undeleted_topic_of(*id)?.state {
+                TopicState::Archived(_) => Ok(()),
+                TopicState::Live | TopicState::Deleted => Err(Refusal::TopicNotArchived),
+            },
             Change::AddIdentity {
                 id,
                 name,
@@ -513,6 +534,16 @@ impl Registry {
                     if identity.topic == Some(*id) {
                         identity.revoked = true;
                     }
+                }
+            }
+            Change::ArchiveTopic { id, end } => {
+                if let Some(topic) = self.topics.get_mut(id) {
+                    topic.state = TopicState::Archived(*end);
+                }
+            }
+            Change::UnarchiveTopic { id } => {
+                if let Some(topic) = self.topics.get_mut(id) {
+                    topic.state = TopicState::Live;
                 }
             }
             Change::AddIdentity {
