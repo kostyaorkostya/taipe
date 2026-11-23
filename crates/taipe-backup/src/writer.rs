@@ -28,6 +28,8 @@ pub struct Writer {
     records: u32,
     out: Vec<u8>,
     compressor: Compressor<'static>,
+    /// The last chunk's data compressed, kept for the next one's room.
+    compressed: Vec<u8>,
 }
 
 /// The part of a file a record belongs to; a chunk holds one part's records.
@@ -66,6 +68,7 @@ impl Writer {
             records: 0,
             out: Vec::new(),
             compressor,
+            compressed: Vec::new(),
         };
         writer.push(&kind.header())?;
         Ok(writer)
@@ -132,9 +135,13 @@ impl Writer {
         if self.records == 0 {
             return Ok(());
         }
-        let compressed = self.compressor.compress(&self.data)?;
-        let (codec, data) = if compressed.len() < self.data.len() {
-            (Codec::Zstd, compressed.as_slice())
+        self.compressed.clear();
+        self.compressed
+            .reserve(zstd::zstd_safe::compress_bound(self.data.len()));
+        self.compressor
+            .compress_to_buffer(self.data.as_slice(), &mut self.compressed)?;
+        let (codec, data) = if self.compressed.len() < self.data.len() {
+            (Codec::Zstd, self.compressed.as_slice())
         } else {
             (Codec::None, self.data.as_slice())
         };

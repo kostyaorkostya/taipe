@@ -92,7 +92,16 @@ impl Order {
     /// takes nothing.
     pub fn push(&mut self, record: &Record) -> Result<(), OrderError> {
         let body = record.body.as_ref().ok_or(OrderError::UnknownBody)?;
-        self.state = self.next(self.state.clone(), body)?;
+        let unchanged = matches!(
+            (&self.state, body),
+            (
+                State::InSection(_),
+                record::Body::Entry(_) | record::Body::Dictionary(_)
+            )
+        );
+        if !unchanged {
+            self.state = self.next(self.state.clone(), body)?;
+        }
         self.records += 1;
         Ok(())
     }
@@ -131,7 +140,7 @@ impl Order {
                 if self
                     .last_topic
                     .as_ref()
-                    .is_some_and(|last| *last >= start.topic.to_vec())
+                    .is_some_and(|last| last.as_slice() >= &start.topic[..])
                 {
                     return Err(OrderError::TopicOrder);
                 }
@@ -202,7 +211,6 @@ mod tests {
     use taipe_proto::backup::v1::{Dictionary, Entry, Header, Trailer};
 
     use super::*;
-
 
     fn section(topic: u8, lsn: u64) -> Section {
         Section {
