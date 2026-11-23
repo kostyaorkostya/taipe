@@ -481,10 +481,7 @@ fn first_batch(section: Section) -> Batch {
         operation: UNARCHIVING,
         topic: TOPIC,
         number: 0,
-        after: End {
-            lsn: Lsn(0),
-            topic_chain: TOPIC.seed(),
-        },
+        after: End::start(TOPIC),
         dictionary: None,
         entries: Vec::new(),
         end: Some(section.end),
@@ -730,10 +727,7 @@ fn restoring() -> MemoryRegistry {
 fn empty_section() -> (Vec<Record>, Section) {
     let section = Section {
         topic: OTHER,
-        end: End {
-            lsn: Lsn(0),
-            topic_chain: OTHER.seed(),
-        },
+        end: End::start(OTHER),
     };
     (vec![section_end(section)], section)
 }
@@ -896,10 +890,7 @@ fn a_restore_finishes_only_once_no_batch_waits_and_every_log_ends_as_its_section
     handover.put_finish(RESTORE).unwrap();
     let at_start = Outcome::Stored {
         number: 0,
-        end: Some(End {
-            lsn: Lsn(0),
-            topic_chain: TOPIC.seed(),
-        }),
+        end: Some(End::start(TOPIC)),
     };
     handover.record(RESTORE, Some(TOPIC), &at_start).unwrap();
     let unended = Outcome::Stored {

@@ -993,10 +993,7 @@ fn a_live_topic_being_archived_without_a_log_gets_one_stopped_at_its_start() {
     assert_eq!(
         stopped(&logs, TOPIC),
         Some(log::Stopped {
-            end: log::End {
-                lsn: Lsn(0),
-                topic_chain: TOPIC.seed(),
-            },
+            end: log::End::start(TOPIC),
             operation: OperationId([9; 16]),
         })
     );

@@ -107,10 +107,7 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
         BackupRequest::StoreSection {
             section: taipe_core::log::section::Section {
                 topic: TOPIC,
-                end: End {
-                    lsn: Lsn(0),
-                    topic_chain: TOPIC.seed(),
-                },
+                end: End::start(TOPIC),
             },
         },
     ] {
@@ -183,10 +180,7 @@ fn a_backup_reads_where_each_live_topic_ends() {
     );
     assert_eq!(
         answer(&mut readers, &registry, OPERATION, &read_end(OTHER)).1,
-        Ok(BackupAnswer::End(End {
-            lsn: Lsn(0),
-            topic_chain: OTHER.seed(),
-        }))
+        Ok(BackupAnswer::End(End::start(OTHER)))
     );
     assert_eq!(
         answer(&mut readers, &registry, OPERATION, &read(OTHER, 0, 0)),

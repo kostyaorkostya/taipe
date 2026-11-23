@@ -179,10 +179,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
     let empty = Section {
         topic: support::TOPIC,
-        end: log::End {
-            lsn: log::Lsn(0),
-            topic_chain: support::TOPIC.seed(),
-        },
+        end: log::End::start(support::TOPIC),
     };
     for body in [
         record::Body::SectionStart(empty.into_record()),

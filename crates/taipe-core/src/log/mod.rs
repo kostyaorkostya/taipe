@@ -277,6 +277,17 @@ pub struct End {
     pub topic_chain: Digest,
 }
 
+impl End {
+    /// Returns where the log of `topic` ends before its first entry.
+    #[must_use]
+    pub fn start(topic: TopicId) -> Self {
+        Self {
+            lsn: Lsn(0),
+            topic_chain: topic.seed(),
+        }
+    }
+}
+
 /// A dictionary as its log holds it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Dictionary {

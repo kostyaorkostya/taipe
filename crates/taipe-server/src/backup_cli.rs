@@ -358,10 +358,7 @@ fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
     let mut file = File::open(path)?;
     let mut reader = Reader::new();
     let mut piece = vec![0; 64 << 10];
-    let mut fold = Fold::new(End {
-        lsn: Lsn(0),
-        topic_chain: section.topic.seed(),
-    });
+    let mut fold = Fold::new(End::start(section.topic));
     let mut sections = Vec::new();
     loop {
         let read = file.read(&mut piece)?;
@@ -510,10 +507,7 @@ impl BackupConnection {
         writer: &mut Written<'_>,
     ) -> Result<(), CliError> {
         writer.push(&body(record::Body::SectionStart(section.into_record())))?;
-        let mut fold = Fold::new(End {
-            lsn: Lsn(0),
-            topic_chain: section.topic.seed(),
-        });
+        let mut fold = Fold::new(End::start(section.topic));
         let mut after = Lsn(0);
         while after < section.end.lsn {
             let read = BackupRequest::ReadSection {

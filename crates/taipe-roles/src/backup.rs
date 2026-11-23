@@ -170,10 +170,7 @@ impl<'a> Backup<'a> {
                 "the operation stored the section before".into(),
             ));
         }
-        let start = End {
-            lsn: Lsn(0),
-            topic_chain: section.topic.seed(),
-        };
+        let start = End::start(section.topic);
         self.storing = Some(Storing {
             section,
             fold: Fold::new(start),
@@ -453,10 +450,7 @@ impl<'a> Backup<'a> {
             }
             (Operation::Archiving { .. }, None) => return Err(Failure::EndPending),
             (_, Some(log)) => LogRead::end(log).map_err(Self::unavailable)?,
-            (_, None) => End {
-                lsn: Lsn(0),
-                topic_chain: topic.seed(),
-            },
+            (_, None) => End::start(topic),
         };
         Ok(BackupAnswer::End(end))
     }
