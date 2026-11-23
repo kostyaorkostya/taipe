@@ -616,7 +616,10 @@ impl Topics<'_> {
 
     /// Stores `batch` of an unarchiving into its topic's staged log, and at
     /// the section's end moves that log into place if it ends where the
-    /// registry recorded, or removes it.
+    /// registry recorded, or removes it. A last batch whose log is in place
+    /// already, at that end and not stopped, was moved before its outcome
+    /// was recorded; an archived log left in place is stopped, and is
+    /// replaced.
     fn unarchive(&mut self, batch: Batch) -> Result<Took, NotTaken> {
         let topic = batch.topic;
         let Some(TopicState::Archived(archived)) = self.seen.topic(topic).map(|topic| topic.state)
@@ -627,6 +630,7 @@ impl Topics<'_> {
             && self.logs.staged_topics()?.binary_search(&topic).is_err()
             && let Some(log) = self.logs.log(topic)?
             && log.end()? == archived
+            && log.stopped()?.is_none()
         {
             return Ok(Took {
                 held: true,

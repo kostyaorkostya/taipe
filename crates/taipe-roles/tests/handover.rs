@@ -1590,3 +1590,24 @@ fn a_store_neither_takes_a_record_while_a_batch_waits_nor_leaves_its_batches_beh
     backup.begin_store(UNARCHIVING, section).unwrap();
     assert_eq!(Batches::list(&handover).unwrap(), []);
 }
+
+#[test]
+fn an_unarchived_section_of_one_batch_replaces_the_archived_log_still_in_place() {
+    let source = source();
+    let (_, section) = section();
+    let registry = unarchiving(section.end);
+    let mut logs = MemoryLogs::default();
+    let old = Logs::create(&mut logs, TOPIC).unwrap();
+    for entry in taipe_core::log::conformance::section_of(&source) {
+        old.restore(LogWrite::end(old).unwrap(), vec![entry]).unwrap();
+    }
+    old.stop(OperationId([3; 16])).unwrap();
+    let whole = Batch {
+        entries: taipe_core::log::conformance::section_of(&source),
+        ..first_batch(section)
+    };
+    let mut handover = handing(&whole);
+    let taken = take_from(&mut logs, &registry, &mut handover);
+    assert_eq!((taken.stored, taken.moved), (vec![(TOPIC, 0)], vec![TOPIC]));
+    assert_eq!(LogWrite::stopped(logs.get(TOPIC).unwrap()).unwrap(), None);
+}
