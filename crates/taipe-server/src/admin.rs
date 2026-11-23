@@ -21,7 +21,7 @@ use tracing::{debug, info_span};
 
 /// How long a connection may take to complete its next request, or to take
 /// what the server sends, before the server ends it.
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes read from a connection at once.
 const READ_CHUNK: usize = 16 << 10;
 
@@ -48,6 +48,35 @@ pub fn admin(
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
     registry.end_operation().map_err(io::Error::other)?;
     let outcomes = DirectoryHandover::new(data);
+    accept_each(listener, &stop, |stream| {
+        let serving = Serving {
+            outcomes: &outcomes,
+            server_key,
+            restore_mode,
+            listener,
+            stop: stop.as_fd(),
+            timeout: TIMEOUT,
+        };
+        if let Err(error) = serving.serve(stream, &mut registry) {
+            debug!(%error, "admin connection failed");
+        }
+    })
+}
+
+/// Accepts each connection on `listener` and hands it to `serve`, until
+/// `stop` turns readable.
+///
+/// # Errors
+///
+/// Returns the error of waiting on `listener` or `stop`, or of accepting a
+/// connection other than one that passes, such as a client that gave up:
+/// running out of descriptors would fail every accept at once, so the
+/// starter restarts the process instead.
+pub(crate) fn accept_each(
+    listener: &UnixListener,
+    stop: &impl AsFd,
+    mut serve: impl FnMut(UnixStream),
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     loop {
         let mut polled = [
@@ -76,17 +105,7 @@ pub fn admin(
             }
             Err(error) => return Err(error),
         };
-        let serving = Serving {
-            outcomes: &outcomes,
-            server_key,
-            restore_mode,
-            listener,
-            stop: stop.as_fd(),
-            timeout: TIMEOUT,
-        };
-        if let Err(error) = serving.serve(stream, &mut registry) {
-            debug!(%error, "admin connection failed");
-        }
+        serve(stream);
     }
 }
 

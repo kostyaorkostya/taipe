@@ -20,12 +20,9 @@ use taipe_wire::admin::Reason;
 use taipe_wire::backup::{BackupAnswer, BackupRequest, BackupServer, Failure};
 use tracing::{debug, info_span, warn};
 
-use crate::admin::Wait;
+use crate::admin::{TIMEOUT, Wait, accept_each};
 use crate::handover::DirectoryHandover;
 
-/// How long a connection may take to complete its next request, or to take
-/// what the server sends, before the server ends it.
-const TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes read from a connection at once.
 const READ_CHUNK: usize = 64 << 10;
 /// Bytes of a read's records the server gathers before it writes them.
@@ -57,44 +54,17 @@ pub fn backup(
     if let Err(error) = handover.clear() {
         warn!(%error, "cannot empty what waits for the ingest worker");
     }
-    listener.set_nonblocking(true)?;
     let serving = Serving {
         max_record: max_record(line_ceiling),
         stop: stop.as_fd(),
         timeout: TIMEOUT,
         batching,
     };
-    loop {
-        let mut polled = [
-            PollFd::new(listener, PollFlags::IN),
-            PollFd::new(&stop, PollFlags::IN),
-        ];
-        match poll(&mut polled, None) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        if !polled[1].revents().is_empty() {
-            return Ok(());
-        }
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
+    accept_each(listener, &stop, |stream| {
         if let Err(error) = serving.serve(stream, &mut readers, &mut registry, &mut handover) {
             debug!(%error, "backup connection failed");
         }
-    }
+    })
 }
 
 /// Returns the bytes a record may take encoded: an entry keeps at most
