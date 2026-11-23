@@ -583,3 +583,78 @@ fn a_server_busy_with_another_connection_ends_this_one_so() {
         "the server serves another connection"
     );
 }
+
+#[test]
+fn a_completion_without_its_end_or_a_replay_of_a_bad_record_is_invalid() {
+    let request = |id, body| AdminClientMessage {
+        body: Some(admin_client_message::Body::Request(v1::AdminRequest {
+            id,
+            body: Some(body),
+        })),
+    };
+    let mut bytes = Vec::new();
+    for message in [
+        request(
+            0,
+            admin_request::Body::CompleteArchiving(v1::CompleteArchiving { end: None }),
+        ),
+        request(
+            1,
+            admin_request::Body::Replay(v1::Replay {
+                records: vec![v1::AuditRecord::default()],
+            }),
+        ),
+    ] {
+        write_message(&mut bytes, &message).unwrap();
+    }
+    let mut server = AdminServer::new();
+    server.push(&bytes);
+    assert!(server.next_request().unwrap().is_none());
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    let mut client = AdminClient::new();
+    client.send(AdminRequest::CompleteUnarchiving).unwrap();
+    client.send(AdminRequest::BeginRestore).unwrap();
+    client.drain_output(&mut Vec::new());
+    client.push(&out);
+    let events: Vec<Event> = std::iter::from_fn(|| client.next_event().unwrap()).collect();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| matches!(
+        event,
+        Event::Answer {
+            answer: Err(Failure::Invalid(_)),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_begun_answer_naming_no_valid_operation_topic_or_end_breaks_the_protocol() {
+    let begun = |operation: usize, topic: usize, chain: usize| {
+        admin_response::Body::Begun(v1::Begun {
+            operation: vec![1; operation].into(),
+            topic: vec![2; topic].into(),
+            archived_end: Some(v1::LogEnd {
+                lsn: 1,
+                topic_chain: vec![3; chain].into(),
+            }),
+        })
+    };
+    for (body, expected) in [
+        (begun(15, 16, 32), "16 bytes"),
+        (begun(16, 15, 32), "16 bytes"),
+        (begun(16, 16, 31), "digest"),
+    ] {
+        let answered = answered_with(AdminRequest::BeginBackup, body);
+        let said = answered.unwrap_err().to_string();
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+    let fine = answered_with(AdminRequest::BeginBackup, begun(16, 0, 32));
+    assert!(matches!(
+        fine,
+        Ok(Event::Answer {
+            answer: Ok(AdminAnswer::Begun(Begun { topic: None, .. })),
+            ..
+        })
+    ));
+}

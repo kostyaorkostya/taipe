@@ -430,6 +430,15 @@ fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes() {
         ),
         refused(Refusal::TopicNotArchived)
     );
+    assert_eq!(
+        admin.answer(
+            AdminRequest::BeginUnarchiving {
+                name: "none".into()
+            },
+            STAMP
+        ),
+        refused(Refusal::UnknownTopic)
+    );
     begun(admin.answer(
         AdminRequest::BeginArchiving {
             name: "work".into(),
