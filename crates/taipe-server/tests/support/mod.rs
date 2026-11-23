@@ -75,7 +75,20 @@ impl Server {
     /// `backup.sock` beside the admin socket.
     pub fn start_with_backup(data: &Path, extra: &str) -> Self {
         let listen = format!("backup = \"{}\"\n", data.join("backup.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None)
+        Self::launch_listening(data, "", &listen, extra, None, false)
+    }
+
+    /// Starts the server as [`Self::start_with_backup`] does, in restore
+    /// mode.
+    pub fn start_restoring(data: &Path, extra: &str) -> Self {
+        let listen = format!("backup = \"{}\"\n", data.join("backup.sock").display());
+        Self::start_restoring_listening(data, &listen, extra)
+    }
+
+    /// Starts the server in restore mode, listening besides the admin
+    /// socket as `listening` says, in the `listen` section.
+    pub fn start_restoring_listening(data: &Path, listening: &str, extra: &str) -> Self {
+        Self::launch_listening(data, "", listening, extra, None, true)
     }
 
     /// Starts the server as [`Self::start`] does, holding besides its fresh
@@ -91,7 +104,7 @@ impl Server {
     }
 
     fn launch(data: &Path, top: &str, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
-        Self::launch_listening(data, top, "", extra, activated)
+        Self::launch_listening(data, top, "", extra, activated, false)
     }
 
     fn launch_listening(
@@ -100,8 +113,12 @@ impl Server {
         listening: &str,
         extra: &str,
         activated: Option<[TcpListener; 2]>,
+        restore: bool,
     ) -> Self {
-        write_key(&data.join("server.key"));
+        let key = data.join("server.key");
+        if !key.exists() {
+            write_key(&key);
+        }
         let mut command = Command::new(BIN);
         let listen = match &activated {
             None => format!(
@@ -141,6 +158,7 @@ impl Server {
         let mut starter = command
             .args(["run", "--config"])
             .arg(&config)
+            .args(restore.then_some("--restore"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

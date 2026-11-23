@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
@@ -38,7 +38,7 @@ use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
 use taipe_wire::noise::ServerKeys;
-use tracing::{info_span, warn};
+use tracing::{info, info_span, warn};
 
 pub use admin::admin;
 pub use admin_cli::AdminArgs;
@@ -130,6 +130,8 @@ pub enum RunError {
     Checkpointer(io::Error),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
+    #[error("cannot make or remove the marker of a restore: {0}")]
+    Marker(io::Error),
 }
 
 fn report_checkpoint(path: &Path, error: &StorageError) {
@@ -168,6 +170,57 @@ pub fn ingest(
     ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?
         .serve(stream, build, max_frame)?;
     Ok(())
+}
+
+/// Runs the ingest worker of restore mode on the logs under `config.data`,
+/// with no front: makes the marker of a restore in progress, ticks every
+/// `config.ingest.sync` to store what the backup server hands over, and
+/// removes the marker once the restore is finished, until `stopped`
+/// receives or its sender is gone.
+///
+/// # Errors
+///
+/// Returns [`RunError`] if a redaction rule is refused, the checkpointer
+/// does not start, or the marker cannot be made or removed.
+pub fn ingest_restoring(
+    config: IngestConfig,
+    stopped: &std::sync::mpsc::Receiver<()>,
+) -> Result<(), RunError> {
+    let _span = info_span!("ingest").entered();
+    let marker = taipe_sqlite::restoring_marker(&config.data);
+    let mut registry = SqliteRegistryReader::new(&config.data);
+    let mut handover = handover::DirectoryHandover::new(&config.data);
+    let mut logs = SqliteLogs::new(config.data);
+    let _checkpointer = logs
+        .checkpointer(
+            config.checkpoints.every,
+            config.checkpoints.wal_limit,
+            |path, error| report_checkpoint(path, &error),
+        )
+        .map_err(RunError::Checkpointer)?;
+    let every = config.ingest.sync;
+    let mut worker =
+        ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.restoring();
+    let mut finished = false;
+    if !marker.exists() {
+        std::fs::File::create(&marker).map_err(RunError::Marker)?;
+        info!("restoring");
+    }
+    loop {
+        let taken = worker.tick_alone(Instant::now());
+        if taken.finished && !finished {
+            match std::fs::remove_file(&marker) {
+                Ok(()) => info!("restored"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(RunError::Marker(error)),
+            }
+            finished = true;
+        }
+        match stopped.recv_timeout(every) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            _ => return Ok(()),
+        }
+    }
 }
 
 /// Runs the query worker on the logs and indexes under `config.data`, a

@@ -32,6 +32,8 @@ pub(crate) const BUILD_VAR: &str = "TAIPE_BUILD";
 /// Holds the server's static public key, in hex, for the admin server to
 /// put in the credentials it issues.
 pub(crate) const SERVER_KEY_VAR: &str = "TAIPE_SERVER_KEY";
+/// Set when the server runs in restore mode.
+pub(crate) const RESTORE_VAR: &str = "TAIPE_RESTORE";
 
 /// Names of the descriptors the starter hands its processes.
 pub(crate) mod fds {
@@ -151,6 +153,14 @@ impl Child {
         }
         let _span = tracing::info_span!("process", role = self.process.name()).entered();
         match self.process {
+            Process::IngestWorker if env::var_os(RESTORE_VAR).is_some() => {
+                let (stop, stopped) = std::sync::mpsc::channel();
+                self.watch_stop(move || {
+                    let _ = stop.send(());
+                })?;
+                crate::ingest_restoring(self.config.into_ingest_worker(), &stopped)?;
+                Ok(())
+            }
             Process::IngestWorker => {
                 let frame = self.config.ingest_frame();
                 let mut front = self.fds.take_stream(fds::FRONT)?;
@@ -220,7 +230,7 @@ impl Child {
                     &listener,
                     server_key,
                     &self.control,
-                    false,
+                    env::var_os(RESTORE_VAR).is_some(),
                 )?;
                 Ok(())
             }

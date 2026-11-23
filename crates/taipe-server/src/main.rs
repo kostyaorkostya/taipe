@@ -41,6 +41,10 @@ struct Run {
     /// the configuration file
     #[argh(option)]
     config: PathBuf,
+    /// run in restore mode, on a missing or empty data directory, for a
+    /// restore through the admin socket and the backup socket alone
+    #[argh(switch)]
+    restore: bool,
 }
 
 /// Runs one of the server's processes, as `run` starts each; not to be
@@ -61,7 +65,7 @@ fn main() -> ExitCode {
             // SAFETY: nothing before this opened a descriptor or started a
             // thread: parsing the arguments does neither.
             let activated = unsafe { Inherited::from_activation(starter::ACTIVATED) };
-            starter::run(&run.config, activated)
+            starter::run(&run.config, activated, run.restore)
         }
         Command::Admin(admin) => admin.run(),
         Command::PublicKey(public) => starter::print_public_key(&public.key),

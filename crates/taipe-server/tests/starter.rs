@@ -18,7 +18,7 @@ use strum::VariantArray;
 use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_core::registry::{Capabilities, PublicKey, RegistryWrite};
 use taipe_server::Process;
-use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path};
+use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
     Reason as AdminReason,
@@ -1323,4 +1323,56 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         .cloned()
         .collect();
     assert!(killed.is_empty(), "{killed:#?}");
+}
+
+#[test]
+fn restore_mode_runs_without_listeners_and_until_it_finishes_no_other_mode_runs() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_restoring(dir.path(), "");
+    let starting = &server.reported("starting", 1)[0]["fields"];
+    assert_eq!(
+        (
+            &starting["ingest"],
+            &starting["query"],
+            &starting["restore"]
+        ),
+        (&"none".into(), &"none".into(), &true.into())
+    );
+    let marker = restoring_marker(&dir.path().join("data"));
+    let deadline = Instant::now() + WITHIN;
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "no marker of a restore");
+        thread::sleep(Duration::from_millis(10));
+    }
+    for role in ["ingest-worker", "admin", "backup", "indexer"] {
+        server.pid_of(role);
+    }
+    let spawned: Vec<String> = server
+        .reported("spawned", 4)
+        .iter()
+        .map(|line| line["fields"]["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !spawned
+            .iter()
+            .any(|role| role.starts_with("query") || role == "ingest-front"),
+        "{spawned:?}"
+    );
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    assert!(server.wait().success());
+
+    let again = Server::start_restoring(dir.path(), "");
+    let error = again.error_of("the server did not start");
+    assert!(error.contains("missing or empty"), "{error}");
+    drop(again);
+    let serving = Server::start(dir.path(), "");
+    let error = serving.error_of("the server did not start");
+    assert!(error.contains("was not finished"), "{error}");
+    drop(serving);
+
+    let empty = TempDir::new().unwrap();
+    let unreachable = Server::start_restoring_listening(empty.path(), "", "");
+    let error = unreachable.error_of("the server did not start");
+    assert!(error.contains("for backup"), "{error}");
 }

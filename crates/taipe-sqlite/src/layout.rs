@@ -77,6 +77,12 @@ pub fn control_path(data: &Path) -> PathBuf {
     control(data).join("registry").join(CONTROL_FILE)
 }
 
+/// Returns the marker the ingest worker makes when a restore begins under
+/// `data` and removes once it is finished.
+pub fn restoring_marker(data: &Path) -> PathBuf {
+    logs(data).join(".restoring")
+}
+
 /// Returns where the log of `topic` lives under `data`.
 pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
     logs(data).join(hex(topic)).join(LOG_FILE)

@@ -28,7 +28,7 @@ use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_log::report_failure;
-use taipe_sqlite::Trees;
+use taipe_sqlite::{Trees, restoring_marker};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
 use tracing::{debug, error, info, warn};
@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
-use crate::child::{BUILD_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
+use crate::child::{BUILD_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
@@ -87,6 +87,16 @@ pub enum StartError {
     Key(PathBuf),
     #[error("the key {0} is the same as a key named before it")]
     RepeatedKey(PathBuf),
+    #[error(
+        "restore mode needs a missing or empty data directory, and {} holds something",
+        .0.display()
+    )]
+    NotEmpty(PathBuf),
+    #[error(
+        "a restore into {} was not finished; empty it and run the restore again, in restore mode",
+        .0.display()
+    )]
+    Restoring(PathBuf),
     #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
     NoListener(&'static str),
     #[error("cannot listen for {name}: {error}")]
@@ -107,9 +117,9 @@ pub enum StartError {
 }
 
 /// Runs the server configured by the file at `path`, with the sockets
-/// socket activation handed it, until it is told to stop, and returns how
-/// it ended.
-pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode {
+/// socket activation handed it, in restore mode if `restore`, until it is
+/// told to stop, and returns how it ended.
+pub fn run(path: &Path, activated: Result<Inherited, InheritError>, restore: bool) -> ExitCode {
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
@@ -119,7 +129,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>) -> ExitCode 
     };
     match activated
         .map_err(StartError::from)
-        .and_then(|activated| Starter::new(path, signals, activated))
+        .and_then(|activated| Starter::new(path, signals, activated, restore))
     {
         Ok(starter) => starter.run(),
         Err(error) => {
@@ -140,14 +150,16 @@ struct Shared {
     /// The server's static public key, which the admin server puts in the
     /// credentials it issues.
     public_key: [u8; 32],
-    ingest: TcpListener,
-    query: TcpListener,
+    /// The network listeners, which restore mode has none of.
+    ingest: Option<TcpListener>,
+    query: Option<TcpListener>,
     /// The admin socket, and its path if the starter bound it, to remove
     /// when it stops.
     admin: Option<(UnixListener, Option<PathBuf>)>,
     /// The backup socket, and its path if the starter bound it.
     backup: Option<(UnixListener, Option<PathBuf>)>,
     build: BuildId,
+    restore: bool,
 }
 
 /// Processes that hold the two ends of each other's channels, and so start,
@@ -239,7 +251,12 @@ impl Lasting {
 }
 
 impl Starter {
-    fn new(path: &Path, signals: SignalFd, mut activated: Inherited) -> Result<Self, StartError> {
+    fn new(
+        path: &Path,
+        signals: SignalFd,
+        mut activated: Inherited,
+        restore: bool,
+    ) -> Result<Self, StartError> {
         let read = |path: &Path| {
             fs::read_to_string(path).map_err(|error| StartError::Read {
                 path: path.to_owned(),
@@ -257,15 +274,29 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
+        Self::check_mode(&config.data, restore)?;
         Trees::of(&config.data).create()?;
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let (key, public_key) = Self::open_keys(path, &config, credentials.as_deref())?;
-        let ingest = listener(&mut activated, INGEST, config.listen.ingest)?;
-        let query = listener(&mut activated, QUERY, config.listen.query)?;
+        let (ingest, query) = if restore {
+            (None, None)
+        } else {
+            (
+                Some(listener(&mut activated, INGEST, config.listen.ingest)?),
+                Some(listener(&mut activated, QUERY, config.listen.query)?),
+            )
+        };
         let admin = unix_listener(&mut activated, ADMIN, config.listen.admin.as_deref())?;
         let backup = unix_listener(&mut activated, BACKUP, config.listen.backup.as_deref())?;
+        if restore {
+            for (name, socket) in [(ADMIN, &admin), (BACKUP, &backup)] {
+                if socket.is_none() {
+                    return Err(StartError::NoListener(name));
+                }
+            }
+        }
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
@@ -283,6 +314,7 @@ impl Starter {
             admin,
             backup,
             build: BuildId(build),
+            restore,
         };
         let has_admin = shared.admin.is_some();
         let has_backup = shared.backup.is_some();
@@ -293,7 +325,8 @@ impl Starter {
                 Kind::Admin => has_admin,
                 Kind::Backup => has_backup,
                 Kind::Verifier => verifies,
-                Kind::Ingest | Kind::Query | Kind::Indexer => true,
+                Kind::Query => !restore,
+                Kind::Ingest | Kind::Indexer => true,
             };
             Group::new(kind, runs.then(Instant::now))
         });
@@ -319,6 +352,24 @@ impl Starter {
             lasting: Vec::new(),
             pressed_at: None,
         })
+    }
+
+    /// Refuses restore mode unless `data` is missing or empty, and any other
+    /// mode while a restore into `data` is unfinished.
+    fn check_mode(data: &Path, restore: bool) -> Result<(), StartError> {
+        if restore {
+            let held = match fs::read_dir(data) {
+                Ok(mut held) => held.next().is_some(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if held {
+                return Err(StartError::NotEmpty(data.to_owned()));
+            }
+        } else if restoring_marker(data).exists() {
+            return Err(StartError::Restoring(data.to_owned()));
+        }
+        Ok(())
     }
 
     fn chaos(config: &ServerConfig, cgroups: Option<&Cgroups>) -> io::Result<Option<Chaos>> {
@@ -476,8 +527,9 @@ impl Starter {
 
     fn run(mut self) -> ExitCode {
         info!(
-            ingest = %self.shared.ingest.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
-            query = %self.shared.query.local_addr().map_or_else(|error| error.to_string(), |at| at.to_string()),
+            ingest = %address(self.shared.ingest.as_ref()),
+            query = %address(self.shared.query.as_ref()),
+            restore = self.shared.restore,
             admin = self.shared.admin.is_some(),
             backup = self.shared.backup.is_some(),
             "starting"
@@ -850,7 +902,11 @@ impl Starter {
         let mut members = Vec::new();
         let started = (|| -> io::Result<()> {
             match kind {
+                Kind::Ingest if shared.restore => {
+                    members.push(self.spawn(Process::IngestWorker, &[])?);
+                }
                 Kind::Ingest => {
+                    let ingest = shared.ingest.as_ref().ok_or(io::ErrorKind::NotFound)?;
                     let (front_worker, worker) = UnixStream::pair()?;
                     let (front_acl, acl) = UnixStream::pair()?;
                     members
@@ -859,13 +915,14 @@ impl Starter {
                     let previous = shared.previous_key_names();
                     let mut front_fds = shared.key_fds(&previous);
                     front_fds.extend([
-                        (fds::LISTENER, shared.ingest.as_fd()),
+                        (fds::LISTENER, ingest.as_fd()),
                         (fds::WORKER, front_worker.as_fd()),
                         (fds::ACL, front_acl.as_fd()),
                     ]);
                     members.push(self.spawn(Process::IngestFront, &front_fds)?);
                 }
                 Kind::Query => {
+                    let query = shared.query.as_ref().ok_or(io::ErrorKind::NotFound)?;
                     let lanes = shared.config.query.worker.lanes.get();
                     let mut front_ends = Vec::with_capacity(lanes);
                     let mut worker_ends = Vec::with_capacity(lanes);
@@ -892,7 +949,7 @@ impl Starter {
                         front_fds.push((&cancels[lane], tables[lane].as_fd()));
                     }
                     let (front_acl, acl) = UnixStream::pair()?;
-                    front_fds.push((fds::LISTENER, shared.query.as_fd()));
+                    front_fds.push((fds::LISTENER, query.as_fd()));
                     front_fds.push((fds::ACL, front_acl.as_fd()));
                     members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
                     members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
@@ -963,6 +1020,11 @@ impl Starter {
             .env(BUILD_VAR, hex::encode(self.shared.build.0))
             .env(SERVER_KEY_VAR, hex::encode(self.shared.public_key))
             .stdin(Stdio::null());
+        if self.shared.restore {
+            command.env(RESTORE_VAR, "1");
+        } else {
+            command.env_remove(RESTORE_VAR);
+        }
         for var in STARTER_ONLY_VARS {
             command.env_remove(var);
         }
@@ -1051,17 +1113,21 @@ impl Starter {
         self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
         self.end_faults(|_| true);
+        let restore = self.shared.restore;
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
-                if matches!(
-                    member.role,
-                    Process::IngestFront
-                        | Process::QueryFront
-                        | Process::Admin
-                        | Process::Backup
-                        | Process::Verifier
-                ) {
+                let without_front = restore && member.role == Process::IngestWorker;
+                if without_front
+                    || matches!(
+                        member.role,
+                        Process::IngestFront
+                            | Process::QueryFront
+                            | Process::Admin
+                            | Process::Backup
+                            | Process::Verifier
+                    )
+                {
                     member.send_stop();
                 }
             }
@@ -1287,6 +1353,15 @@ impl KeyFile {
 /// Returns the Unix socket `name`, the admin or the backup socket: the one
 /// socket activation handed over, or else one bound at `configured`, and then
 /// its path, to remove once the server stops; `None` if neither gives one.
+/// Returns where `listener` listens, for the report of a start.
+fn address(listener: Option<&TcpListener>) -> String {
+    match listener.map(TcpListener::local_addr) {
+        None => "none".to_owned(),
+        Some(Ok(at)) => at.to_string(),
+        Some(Err(error)) => error.to_string(),
+    }
+}
+
 fn unix_listener(
     activated: &mut Inherited,
     name: &'static str,

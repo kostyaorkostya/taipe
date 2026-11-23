@@ -154,6 +154,18 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Does what the worker does between requests, at `now`: syncs if due,
+    /// and takes what is handed over, reporting both. Returns what it took,
+    /// for a worker that serves no front.
+    pub fn tick_alone(&mut self, now: Instant) -> Taken {
+        if let Some(synced) = self.sync_at(now) {
+            synced.report();
+        }
+        let taken = self.take();
+        taken.report();
+        taken
+    }
+
     /// Runs the worker as the server's restore mode needs it: it creates no
     /// log of its own accord, and stores the sections of a restore.
     #[must_use]
@@ -763,10 +775,7 @@ impl Handler<Ingest> for Worker<'_> {
     }
 
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        if let Some(synced) = self.sync_at(now) {
-            synced.report();
-        }
-        self.take().report();
+        self.tick_alone(now);
         Ok(())
     }
 }
