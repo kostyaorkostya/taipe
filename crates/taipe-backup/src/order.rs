@@ -203,9 +203,6 @@ mod tests {
 
     use super::*;
 
-    fn body(body: record::Body) -> Record {
-        Record { body: Some(body) }
-    }
 
     fn section(topic: u8, lsn: u64) -> Section {
         Section {
@@ -218,22 +215,22 @@ mod tests {
     }
 
     fn audit(seq: u64) -> Record {
-        body(record::Body::AuditRecord(AuditRecord {
+        Record::from(record::Body::AuditRecord(AuditRecord {
             seq,
             ..AuditRecord::default()
         }))
     }
 
     fn start(topic: u8) -> Record {
-        body(record::Body::SectionStart(section(topic, 1)))
+        Record::from(record::Body::SectionStart(section(topic, 1)))
     }
 
     fn end(topic: u8, lsn: u64) -> Record {
-        body(record::Body::SectionEnd(section(topic, lsn)))
+        Record::from(record::Body::SectionEnd(section(topic, lsn)))
     }
 
     fn trailer(records: u64) -> Record {
-        body(record::Body::Trailer(Trailer { records }))
+        Record::from(record::Body::Trailer(Trailer { records }))
     }
 
     /// Takes `records` after a header of `kind`, returning the error of the
@@ -266,7 +263,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                order.push(&body(record::Body::Header(header))),
+                order.push(&Record::from(record::Body::Header(header))),
                 Err(OrderError::UnknownHeader)
             );
         }
@@ -313,8 +310,8 @@ mod tests {
             Some(OrderError::OutOfPlace("section start"))
         );
         for misplaced in [
-            body(record::Body::Dictionary(Dictionary::default())),
-            body(record::Body::Entry(Entry::default())),
+            Record::from(record::Body::Dictionary(Dictionary::default())),
+            Record::from(record::Body::Entry(Entry::default())),
             end(1, 1),
         ] {
             assert!(matches!(

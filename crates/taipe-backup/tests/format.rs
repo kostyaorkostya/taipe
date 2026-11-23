@@ -65,31 +65,28 @@ fn audited(seq: u64) -> Audited {
     }
 }
 
-fn body(body: record::Body) -> Record {
-    Record { body: Some(body) }
-}
 
 /// The records of a backup of `audits` audit records and a section for each
 /// of `sections`, each holding entries of the lengths given, a dictionary
 /// before the second.
 fn records(audits: u64, sections: &[Vec<usize>]) -> Vec<Record> {
     let mut records: Vec<Record> = (1..=audits)
-        .map(|seq| body(record::Body::AuditRecord(audited(seq).into_record())))
+        .map(|seq| Record::from(record::Body::AuditRecord(audited(seq).into_record())))
         .collect();
     for (topic, lens) in (1..).zip(sections) {
         let section = section(topic).into_record();
-        records.push(body(record::Body::SectionStart(section.clone())));
+        records.push(Record::from(record::Body::SectionStart(section.clone())));
         for (n, &len) in lens.iter().enumerate() {
             if n == 1 {
                 let dictionary = section::Dictionary {
                     trained: 9,
                     bytes: Bytes::from_static(b"dictionary"),
                 };
-                records.push(body(record::Body::Dictionary(dictionary.into_record())));
+                records.push(Record::from(record::Body::Dictionary(dictionary.into_record())));
             }
-            records.push(body(record::Body::Entry(entry(n, len).into_record())));
+            records.push(Record::from(record::Body::Entry(entry(n, len).into_record())));
         }
-        records.push(body(record::Body::SectionEnd(section)));
+        records.push(Record::from(record::Body::SectionEnd(section)));
     }
     records
 }
@@ -109,7 +106,7 @@ fn write(records: &[Record], drain: bool) -> (Vec<u8>, Vec<Record>) {
     writer.drain_output(&mut bytes);
     let mut written = vec![Kind::Backup.header()];
     written.extend_from_slice(records);
-    written.push(body(record::Body::Trailer(
+    written.push(Record::from(record::Body::Trailer(
         taipe_proto::backup::v1::Trailer {
             records: written.len() as u64,
         },
@@ -369,7 +366,7 @@ fn a_chunk_whose_records_do_not_fill_it_exactly_does_not_decode() {
 
 #[test]
 fn records_out_of_order_are_refused_by_the_writer_and_the_strict_reader() {
-    let entry = body(record::Body::Entry(entry(0, 5).into_record()));
+    let entry = Record::from(record::Body::Entry(entry(0, 5).into_record()));
     let mut writer = Writer::new(Kind::Backup).unwrap();
     assert!(matches!(
         writer.push(&entry),
@@ -390,9 +387,9 @@ fn records_out_of_order_are_refused_by_the_writer_and_the_strict_reader() {
 
 #[test]
 fn an_archive_file_holds_one_section_and_no_audit_record() {
-    let start = body(record::Body::SectionStart(section(1).into_record()));
-    let end = body(record::Body::SectionEnd(section(1).into_record()));
-    let audit = body(record::Body::AuditRecord(audited(1).into_record()));
+    let start = Record::from(record::Body::SectionStart(section(1).into_record()));
+    let end = Record::from(record::Body::SectionEnd(section(1).into_record()));
+    let audit = Record::from(record::Body::AuditRecord(audited(1).into_record()));
     let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
     assert!(matches!(
         writer.push(&audit),

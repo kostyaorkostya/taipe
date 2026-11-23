@@ -16,9 +16,6 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
-fn body(body: record::Body) -> Record {
-    Record { body: Some(body) }
-}
 
 /// Returns a backup of one audit record and one section, holding a whole
 /// entry and a stub whose path and kept bytes are not UTF-8, with a
@@ -78,7 +75,7 @@ fn backup() -> Vec<u8> {
         record::Body::Entry(stub.into_record()),
         record::Body::SectionEnd(section),
     ] {
-        writer.push(&body(record)).unwrap();
+        writer.push(&Record::from(record)).unwrap();
     }
     writer.finish().unwrap();
     let mut bytes = Vec::new();
@@ -193,10 +190,10 @@ fn an_archive_file_is_printed_as_one() {
     .into_record();
     let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
     writer
-        .push(&body(record::Body::SectionStart(section.clone())))
+        .push(&Record::from(record::Body::SectionStart(section.clone())))
         .unwrap();
     writer
-        .push(&body(record::Body::SectionEnd(section)))
+        .push(&Record::from(record::Body::SectionEnd(section)))
         .unwrap();
     writer.finish().unwrap();
     let mut bytes = Vec::new();
@@ -214,7 +211,7 @@ fn a_record_that_does_not_convert_fails_the_print() {
     let mut data = Vec::new();
     for record in [
         Kind::Backup.header(),
-        body(record::Body::AuditRecord(
+        Record::from(record::Body::AuditRecord(
             taipe_proto::admin::v1::AuditRecord {
                 seq: 1,
                 ..Default::default()

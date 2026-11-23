@@ -4,3 +4,9 @@ mod generated {
 }
 
 pub use generated::taipe::{admin, backup, ingest, query};
+
+impl From<backup::v1::record::Body> for backup::v1::Record {
+    fn from(body: backup::v1::record::Body) -> Self {
+        Self { body: Some(body) }
+    }
+}

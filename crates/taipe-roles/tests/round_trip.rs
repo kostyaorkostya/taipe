@@ -59,9 +59,6 @@ impl Readers for LogsOf<'_> {
     }
 }
 
-fn record(body: record::Body) -> Record {
-    Record { body: Some(body) }
-}
 
 /// Returns every page of what `list` asks, as `ask` answers it.
 fn all<T: Clone>(
@@ -114,7 +111,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut writer = Writer::new(Kind::Backup).unwrap();
     for audited in audited {
         writer
-            .push(&record(record::Body::AuditRecord(audited.into_record())))
+            .push(&Record::from(record::Body::AuditRecord(audited.into_record())))
             .unwrap();
     }
     let mut readers = LogsOf(logs);
@@ -137,7 +134,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             end,
         };
         writer
-            .push(&record(record::Body::SectionStart(section.into_record())))
+            .push(&Record::from(record::Body::SectionStart(section.into_record())))
             .unwrap();
         let mut after = Lsn(0);
         while after < end.lsn {
@@ -157,7 +154,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             after = stopped;
         }
         writer
-            .push(&record(record::Body::SectionEnd(section.into_record())))
+            .push(&Record::from(record::Body::SectionEnd(section.into_record())))
             .unwrap();
     }
     writer.finish().unwrap();

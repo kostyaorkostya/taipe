@@ -87,7 +87,7 @@ pub(crate) fn backup(
     };
     let mut writer = Written::new(Kind::Backup, &mut *sink)?;
     for record in audited {
-        writer.push(&body(record::Body::AuditRecord(record.into_record())))?;
+        writer.push(&Record::from(record::Body::AuditRecord(record.into_record())))?;
     }
     let mut sections = 0;
     for topic in topics
@@ -385,9 +385,6 @@ fn confirmed(name: &str, file: &Path) -> Result<bool, CliError> {
     Ok(matches!(answer.trim(), "y" | "yes"))
 }
 
-fn body(body: record::Body) -> Record {
-    Record { body: Some(body) }
-}
 
 /// A file's writer, with where its chunks go as each is written, so that
 /// the CLI holds one chunk at a time.
@@ -494,7 +491,7 @@ impl BackupConnection {
         section: Section,
         writer: &mut Written<'_>,
     ) -> Result<(), CliError> {
-        writer.push(&body(record::Body::SectionStart(section.into_record())))?;
+        writer.push(&Record::from(record::Body::SectionStart(section.into_record())))?;
         let mut fold = Fold::new(End::start(section.topic));
         let mut after = Lsn(0);
         while after < section.end.lsn {
@@ -526,7 +523,7 @@ impl BackupConnection {
                 hex::encode(section.topic.0)
             )));
         }
-        writer.push(&body(record::Body::SectionEnd(section.into_record())))
+        writer.push(&Record::from(record::Body::SectionEnd(section.into_record())))
     }
 
     /// Stores `section` from `file`'s records up to its end, which the server

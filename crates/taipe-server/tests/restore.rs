@@ -185,7 +185,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         record::Body::SectionStart(empty.into_record()),
         record::Body::SectionEnd(empty.into_record()),
     ] {
-        writer.push(&Record { body: Some(body) }).unwrap();
+        writer.push(&Record::from(body)).unwrap();
     }
     writer.finish().unwrap();
     let mut out = Vec::new();
