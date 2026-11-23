@@ -413,3 +413,55 @@ impl Collector {
         assert_eq!(self.event().await, Some(Event::End(Reason::Done)));
     }
 }
+
+/// Connects as [`taipe::TcpDial`] does, but waits a second at most for each
+/// handshake: a hello from an identity the query ACL server has not loaded
+/// yet goes unanswered, and the next one is answered once it has.
+pub struct Polling(pub taipe::TcpDial);
+
+impl taipe::Dial for Polling {
+    type Stream = std::net::TcpStream;
+
+    fn dial(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<taipe_client::Connection<std::net::TcpStream>, taipe_client::ConnectError> {
+        self.0.dial(deadline.min(Instant::now() + HANDSHAKE_WAIT))
+    }
+
+    fn wait(&mut self, wait: std::time::Duration) {
+        thread::sleep(wait.min(Duration::from_millis(100)));
+    }
+
+    fn server(&self) -> &str {
+        self.0.server()
+    }
+}
+
+/// Runs the query CLI with `args` and returns whether it succeeded, with
+/// what it printed.
+pub fn query_cli(dial: &mut Polling, args: &[&str]) -> (bool, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let request = taipe::args::parse("taipe", args)
+        .unwrap()
+        .command
+        .request(jiff::Timestamp::now())
+        .unwrap();
+    let invocation = taipe::Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+    };
+    let code = taipe::execute(request, &invocation, dial, &mut out, &mut err);
+    (
+        code == std::process::ExitCode::SUCCESS,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// Returns a line of a Claude Code session `s-1`, a prompt saying `text`.
+pub fn prompt(uuid: &str, ts: &str, text: &str) -> String {
+    format!(
+        r#"{{"type":"user","uuid":"{uuid}","sessionId":"s-1","timestamp":"{ts}","version":"2.1.285","message":{{"role":"user","content":"{text}"}}}}"#
+    ) + "\n"
+}
