@@ -128,8 +128,17 @@ pub struct OperationId(pub [u8; 16]);
 pub enum Operation {
     Backup { id: OperationId },
     Restore { id: OperationId },
-    Archiving { id: OperationId, topic: TopicId },
-    Unarchiving { id: OperationId, topic: TopicId },
+    Archiving {
+        id: OperationId,
+        topic: TopicId,
+    },
+    /// An unarchiving of `topic`, which the registry marks archived at
+    /// `end` for as long as the unarchiving is in progress.
+    Unarchiving {
+        id: OperationId,
+        topic: TopicId,
+        end: End,
+    },
 }
 
 impl Operation {
@@ -158,6 +167,8 @@ impl Operation {
 pub enum BeginError {
     #[error("another operation is in progress")]
     Busy(Operation),
+    #[error("refused: {0}")]
+    Refused(#[from] Refusal),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -385,6 +396,8 @@ pub enum Refusal {
     TopicArchived,
     #[error("the topic is not archived")]
     TopicNotArchived,
+    #[error("the operation in progress archives or unarchives the topic")]
+    TopicInOperation,
     #[error("an identity with this id exists or existed")]
     IdentityExists,
     #[error("another identity has this name")]
@@ -558,7 +571,16 @@ impl Registry {
                 self.undeleted_topic_of(*id)?;
                 self.check_topic_name(name, Some(*id))
             }
-            Change::DeleteTopic { id } => self.undeleted_topic_of(*id).map(drop),
+            Change::DeleteTopic { id } => {
+                if let Some(
+                    Operation::Archiving { topic, .. } | Operation::Unarchiving { topic, .. },
+                ) = self.operation
+                    && topic == *id
+                {
+                    return Err(Refusal::TopicInOperation);
+                }
+                self.undeleted_topic_of(*id).map(drop)
+            }
             Change::ArchiveTopic { id, .. } => match self.undeleted_topic_of(*id)?.state {
                 TopicState::Archived(_) => Err(Refusal::TopicArchived),
                 TopicState::Live | TopicState::Deleted => Ok(()),
@@ -601,6 +623,36 @@ impl Registry {
                 capabilities.check(identity.topic.is_some())
             }
             Change::RevokeIdentity { id } => self.live_identity_of(*id).map(drop),
+        }
+    }
+
+    /// Decides whether `operation` may begin in this registry. Every store
+    /// decides through this, so they refuse alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BeginError::Busy`] if another operation is in progress, and
+    /// [`BeginError::Refused`] for an archiving of a topic that is not live
+    /// or an unarchiving of one that is not archived at its end.
+    pub fn check_begin(&self, operation: Operation) -> Result<(), BeginError> {
+        if let Some(busy) = self.operation {
+            return Err(BeginError::Busy(busy));
+        }
+        match operation {
+            Operation::Backup { .. } | Operation::Restore { .. } => Ok(()),
+            Operation::Archiving { topic, .. } => match self.undeleted_topic_of(topic)?.state {
+                TopicState::Live => Ok(()),
+                TopicState::Archived(_) | TopicState::Deleted => {
+                    Err(Refusal::TopicArchived.into())
+                }
+            },
+            Operation::Unarchiving { topic, end, .. } => {
+                if self.undeleted_topic_of(topic)?.state == TopicState::Archived(end) {
+                    Ok(())
+                } else {
+                    Err(Refusal::TopicNotArchived.into())
+                }
+            }
         }
     }
 
@@ -723,7 +775,7 @@ mod tests {
         let archive = |id| Change::ArchiveTopic { id, end };
         let unarchive = |id| Change::UnarchiveTopic { id };
         let archiving = Operation::Archiving { id, topic };
-        let unarchiving = Operation::Unarchiving { id, topic };
+        let unarchiving = Operation::Unarchiving { id, topic, end };
         assert!(archiving.is_completed_by(&archive(topic)));
         assert!(!archiving.is_completed_by(&archive(other)));
         assert!(!archiving.is_completed_by(&unarchive(topic)));

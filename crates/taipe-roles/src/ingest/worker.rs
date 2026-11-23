@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained, section};
+use taipe_core::log::{self, Appended, End, LogWrite, Logs, StorageError, TopicId, Trained, section};
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
@@ -345,8 +345,8 @@ impl<'a> Worker<'a> {
                 Err(NotTaken::Refused(
                     "the batch is not the one its name says".into(),
                 ))
-            } else if let Operation::Unarchiving { .. } = operation {
-                self.topics.unarchive(batch)
+            } else if let Operation::Unarchiving { end, .. } = operation {
+                self.topics.unarchive(batch, end)
             } else {
                 self.topics.restore(batch)
             };
@@ -597,17 +597,12 @@ impl Topics<'_> {
 
     /// Stores `batch` of an unarchiving into its topic's staged log, made
     /// anew for the section's first batch, and at the section's end moves
-    /// that log into place if it ends where the registry recorded, or
-    /// removes it. A last batch whose log is in place
-    /// already, at that end and not stopped, was moved before its outcome
+    /// that log into place if it ends at `archived`, or removes it. A last
+    /// batch whose log is in place already, at that end and not stopped, was moved before its outcome
     /// was recorded; an archived log left in place is stopped, and is
     /// replaced.
-    fn unarchive(&mut self, batch: Batch) -> Result<Took, NotTaken> {
+    fn unarchive(&mut self, batch: Batch, archived: End) -> Result<Took, NotTaken> {
         let topic = batch.topic;
-        let Some(TopicState::Archived(archived)) = self.seen.topic(topic).map(|topic| topic.state)
-        else {
-            return Err(NotTaken::Refused("the topic is not archived".into()));
-        };
         if batch.end.is_some_and(|end| end == archived)
             && self.logs.staged_topics()?.binary_search(&topic).is_err()
             && let Some(log) = self.logs.log(topic)?

@@ -280,6 +280,7 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::TopicDeleted,
         Refusal::TopicArchived,
         Refusal::TopicNotArchived,
+        Refusal::TopicInOperation,
         Refusal::IdentityExists,
         Refusal::IdentityNameTaken,
         Refusal::KeyTaken,

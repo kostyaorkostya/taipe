@@ -120,6 +120,7 @@ fn unarchiving(end: End) -> MemoryRegistry {
         .begin(Operation::Unarchiving {
             id: UNARCHIVING,
             topic: TOPIC,
+            end,
         })
         .unwrap();
     registry
@@ -568,6 +569,7 @@ fn an_unarchiving_begun_again_before_the_worker_removed_the_last_ones_staged_log
         .begin(Operation::Unarchiving {
             id: AGAIN,
             topic: TOPIC,
+            end: section.end,
         })
         .unwrap();
     let mut handover = handing(&Batch {
@@ -1565,26 +1567,6 @@ fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
     let mut logs = MemoryLogs::default();
     let taken = take_from(&mut logs, &registry, &mut memory);
     assert_eq!(taken.stored.len(), 4, "a finishing batch is passed over");
-}
-
-#[test]
-fn a_batch_for_a_topic_not_archived_is_refused() {
-    let (_, section) = section();
-    let mut registry = MemoryRegistry::new();
-    create(&mut registry, TOPIC);
-    registry
-        .begin(Operation::Unarchiving {
-            id: UNARCHIVING,
-            topic: TOPIC,
-        })
-        .unwrap();
-    let mut handover = handing(&first_batch(section));
-    let mut logs = MemoryLogs::default();
-    let taken = take_from(&mut logs, &registry, &mut handover);
-    assert_eq!(
-        taken.refused,
-        [(TOPIC, 0, "the topic is not archived".to_owned())]
-    );
 }
 
 #[test]

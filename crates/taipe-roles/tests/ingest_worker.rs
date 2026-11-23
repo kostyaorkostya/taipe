@@ -946,6 +946,7 @@ fn a_topic_unarchived_since_the_worker_last_read_the_registry_is_written() {
         .begin(Operation::Unarchiving {
             id: OperationId([9; 16]),
             topic: TOPIC,
+            end,
         })
         .unwrap();
     writer
@@ -1023,6 +1024,10 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
         .begin(Operation::Unarchiving {
             id: OperationId([9; 16]),
             topic: TOPIC,
+            end: log::End {
+                lsn: Lsn(7),
+                topic_chain: TOPIC.seed(),
+            },
         })
         .unwrap();
 

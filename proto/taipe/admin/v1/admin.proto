@@ -403,6 +403,8 @@ enum Refusal {
   REFUSAL_TOPIC_NOT_ARCHIVED = 17;
   // A replayed record's `seq` is not one past the last change applied.
   REFUSAL_OUT_OF_ORDER = 18;
+  // The operation in progress archives or unarchives the topic.
+  REFUSAL_TOPIC_IN_OPERATION = 19;
 }
 
 // Last message from either side; a connection that stops without one was

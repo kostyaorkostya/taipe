@@ -107,9 +107,7 @@ impl RegistryWrite for MemoryRegistry {
 
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
         let mut shared = self.shared();
-        if let Some(busy) = shared.registry.operation() {
-            return Err(BeginError::Busy(busy));
-        }
+        shared.registry.check_begin(operation)?;
         shared.registry.set_operation(Some(operation));
         shared.version += 1;
         Ok(())

@@ -226,9 +226,7 @@ impl RegistryWrite for SqliteRegistry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
-        if let Some(busy) = tables.operation()? {
-            return Err(BeginError::Busy(busy));
-        }
+        tables.load()?.check_begin(operation)?;
         tables.begin(operation)?;
         tx.commit().map_err(Error::from)?;
         Ok(())
@@ -355,7 +353,10 @@ impl Tables<'_> {
     fn operation(self) -> Result<Option<Operation>> {
         Ok(self
             .0
-            .prepare_cached("SELECT id, kind, topic FROM operation")?
+            .prepare_cached(
+                "SELECT operation.id, kind, topic, archived_lsn, archived_chain \
+                 FROM operation LEFT JOIN topics ON topics.id = operation.topic",
+            )?
             .query_row([], |row| {
                 let id = OperationId(row.get("id")?);
                 let topic = || row.get("topic").map(TopicId);
@@ -369,6 +370,10 @@ impl Tables<'_> {
                     Self::UNARCHIVING => Operation::Unarchiving {
                         id,
                         topic: topic()?,
+                        end: End {
+                            lsn: Lsn(row.get("archived_lsn")?),
+                            topic_chain: Digest::from_bytes(row.get("archived_chain")?),
+                        },
                     },
                     kind => {
                         return Err(rusqlite::Error::IntegralValueOutOfRange(

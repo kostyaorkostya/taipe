@@ -132,11 +132,16 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
     );
     registry.end_operation().unwrap();
 
+    let end = End::start(OTHER);
+    registry
+        .apply(Change::ArchiveTopic { id: OTHER, end }, Timestamp(1))
+        .unwrap();
     for operation in [
         Operation::Restore { id: OPERATION },
         Operation::Unarchiving {
             id: OPERATION,
-            topic: TOPIC,
+            topic: OTHER,
+            end,
         },
     ] {
         registry.begin(operation).unwrap();

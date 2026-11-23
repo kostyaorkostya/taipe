@@ -58,7 +58,7 @@ refuse alike, and a refused change stores nothing. The changes and what
 |---|---|
 | `CreateTopic` | the name is valid; the registry never held the id; no topic not deleted has the name |
 | `RenameTopic` | the name is valid; the topic is not deleted; no other topic not deleted has the name |
-| `DeleteTopic` | the topic is not deleted |
+| `DeleteTopic` | the topic is not deleted; the operation in progress does not archive or unarchive it |
 | `ArchiveTopic` | the topic is live |
 | `UnarchiveTopic` | the topic is archived |
 | `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; a topic is named exactly when the capabilities include `read`, `search` or `write`, and it is not deleted |
@@ -109,6 +109,13 @@ archiving or an unarchiving in progress is an operation
 - It begins a backup at any time outside restore mode, an archiving for
   a live topic, an unarchiving for an archived one, and a restore only
   in restore mode and only while the audit log is empty.
+- `Registry::check_begin` decides every beginning for every store: it
+  refuses one while another operation is in progress, an archiving of a
+  topic that is not live, and an unarchiving of a topic that is not
+  archived at the end the unarchiving names. With `check`, it keeps an
+  archiving's topic live, and an unarchiving's archived at that end,
+  until the change that completes the operation. The record does not
+  hold the end: a store reads it from the topic.
 - The record is not a change. The audit log does not hold it, and
   neither does a backup. A `Registry` value carries the operation in
   progress beside the topics and identities, so every reader of the

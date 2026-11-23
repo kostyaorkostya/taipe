@@ -4,7 +4,8 @@
 use taipe_core::index::Timestamp;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{
-    Audited, Capabilities, Change, ChangeError, Identity, Operation, OperationId, PublicKey,
+    Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
+    PublicKey,
     Refusal, Registry, RegistryWrite, Topic, TopicState,
 };
 use taipe_wire::admin::{
@@ -155,22 +156,23 @@ impl<'a> Admin<'a> {
     fn begin_archiving(&mut self, name: &str) -> Result<AdminAnswer, Failure> {
         self.check_begin(false)?;
         let topic = self.topic(name)?;
-        let state = self.state(topic)?;
-        if let TopicState::Archived(_) = state {
-            return Err(Failure::Refused(Some(Refusal::TopicArchived)));
-        }
         let id = OperationId(random()?);
         self.begin(Operation::Archiving { id, topic }, Some(topic), None)
     }
 
     fn begin_unarchiving(&mut self, name: &str) -> Result<AdminAnswer, Failure> {
         self.check_begin(false)?;
-        let topic = self.topic(name)?;
-        let TopicState::Archived(end) = self.state(topic)? else {
+        let topic = self.named(name)?;
+        let TopicState::Archived(end) = topic.state else {
             return Err(Failure::Refused(Some(Refusal::TopicNotArchived)));
         };
         let id = OperationId(random()?);
-        self.begin(Operation::Unarchiving { id, topic }, Some(topic), Some(end))
+        let unarchiving = Operation::Unarchiving {
+            id,
+            topic: topic.id,
+            end,
+        };
+        self.begin(unarchiving, Some(topic.id), Some(end))
     }
 
     fn begin_restore(&mut self) -> Result<AdminAnswer, Failure> {
@@ -208,9 +210,12 @@ impl<'a> Admin<'a> {
         topic: Option<TopicId>,
         archived_end: Option<End>,
     ) -> Result<AdminAnswer, Failure> {
-        self.registry.begin(operation).map_err(|error| {
-            error!(%error, "cannot record the operation");
-            Failure::Unavailable
+        self.registry.begin(operation).map_err(|error| match error {
+            BeginError::Refused(refusal) => Failure::Refused(Some(refusal)),
+            error => {
+                error!(%error, "cannot record the operation");
+                Failure::Unavailable
+            }
         })?;
         self.operation = Some(operation);
         info!(?operation, "began an operation");
@@ -233,12 +238,8 @@ impl<'a> Admin<'a> {
     /// Completes the unarchiving the connection holds once the ingest
     /// worker recorded its section stored to the end the registry recorded.
     fn complete_unarchiving(&mut self, stamp: Stamp) -> Result<AdminAnswer, Failure> {
-        let Some(Operation::Unarchiving { id, topic }) = self.operation else {
+        let Some(Operation::Unarchiving { id, topic, end }) = self.operation else {
             return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
-        };
-        let archived = match self.registry()?.topic(topic).map(|topic| topic.state) {
-            Some(TopicState::Archived(end)) => Some(end),
-            _ => None,
         };
         let stored = self.outcomes.outcome(id, Some(topic)).map_err(|error| {
             error!(%error, "cannot read what the ingest worker stored");
@@ -248,7 +249,7 @@ impl<'a> Admin<'a> {
             Some(Outcome::Stored { end, .. }) => end,
             _ => None,
         };
-        if archived.is_none() || ended != archived {
+        if ended != Some(end) {
             return Err(Failure::Operation(Some(OperationRefusal::NotStored)));
         }
         self.apply(Change::UnarchiveTopic { id: topic }, stamp)?;
@@ -380,18 +381,15 @@ impl<'a> Admin<'a> {
         Ok(AdminAnswer::Topic(topic))
     }
 
-    fn state(&self, topic: TopicId) -> Result<TopicState, Failure> {
+    fn named(&self, name: &str) -> Result<Topic, Failure> {
         self.registry()?
-            .topic(topic)
-            .map(|topic| topic.state)
+            .topic_named(name)
+            .cloned()
             .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
     }
 
     fn topic(&self, name: &str) -> Result<TopicId, Failure> {
-        self.registry()?
-            .topic_named(name)
-            .map(|topic| topic.id)
-            .ok_or(Failure::Refused(Some(Refusal::UnknownTopic)))
+        self.named(name).map(|topic| topic.id)
     }
 
     fn identity(&self, name: &str) -> Result<Identity, Failure> {

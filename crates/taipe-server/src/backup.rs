@@ -538,6 +538,7 @@ mod tests {
             .begin(Operation::Unarchiving {
                 id: UNARCHIVING,
                 topic: TOPIC,
+                end: section.end,
             })
             .unwrap();
         (records, section, registry)

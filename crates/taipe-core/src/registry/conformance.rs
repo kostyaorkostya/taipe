@@ -65,6 +65,8 @@ macro_rules! registry_conformance {
             second_operation_is_refused_while_one_is_in_progress,
             operation_is_ended_by_the_change_that_completes_it,
             operation_is_ended_alone,
+            an_operation_begins_only_on_a_topic_in_the_state_it_needs,
+            a_topic_an_operation_names_is_not_deleted,
             replay_applies_records_in_order_as_recorded,
             a_replay_with_a_record_refused_applies_none_of_its_records,
             replay_out_of_order_is_refused,
@@ -1048,6 +1050,7 @@ pub fn operation_is_ended_by_the_change_that_completes_it(registries: &mut dyn R
     let unarchiving = Operation::Unarchiving {
         id: operation_id(2),
         topic: topic_id(1),
+        end: end(1),
     };
     begin(registries, unarchiving);
     assert_eq!(
@@ -1084,6 +1087,79 @@ pub fn operation_is_ended_alone(registries: &mut dyn Registries) {
             id: operation_id(2),
         },
     );
+}
+
+fn refused_begin(registries: &mut dyn Registries, operation: Operation) -> Refusal {
+    match registries.writer().begin(operation) {
+        Err(BeginError::Refused(refusal)) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+pub fn an_operation_begins_only_on_a_topic_in_the_state_it_needs(
+    registries: &mut dyn Registries,
+) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, create_topic(2, "b"));
+    apply(registries, archive_topic(2));
+    apply(registries, create_topic(3, "c"));
+    apply(registries, Change::DeleteTopic { id: topic_id(3) });
+    let archiving = |n| Operation::Archiving {
+        id: operation_id(1),
+        topic: topic_id(n),
+    };
+    let unarchiving = |n, at| Operation::Unarchiving {
+        id: operation_id(1),
+        topic: topic_id(n),
+        end: end(at),
+    };
+    let before = registry(registries);
+    for (operation, refusal) in [
+        (archiving(2), Refusal::TopicArchived),
+        (archiving(3), Refusal::TopicDeleted),
+        (archiving(4), Refusal::UnknownTopic),
+        (unarchiving(1, 1), Refusal::TopicNotArchived),
+        (unarchiving(2, 1), Refusal::TopicNotArchived),
+        (unarchiving(3, 3), Refusal::TopicDeleted),
+        (unarchiving(4, 4), Refusal::UnknownTopic),
+    ] {
+        assert_eq!(refused_begin(registries, operation), refusal, "{operation:?}");
+    }
+    assert_eq!(registry(registries), before);
+    begin(registries, unarchiving(2, 2));
+    registries.writer().end_operation().expect("end_operation");
+    begin(registries, archiving(1));
+}
+
+pub fn a_topic_an_operation_names_is_not_deleted(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, create_topic(2, "b"));
+    apply(registries, create_topic(3, "c"));
+    apply(registries, archive_topic(2));
+    let delete = |n| Change::DeleteTopic { id: topic_id(n) };
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(1),
+            topic: topic_id(1),
+        },
+    );
+    assert_eq!(refused(registries, delete(1)), Refusal::TopicInOperation);
+    registries.writer().end_operation().expect("end_operation");
+    begin(
+        registries,
+        Operation::Unarchiving {
+            id: operation_id(2),
+            topic: topic_id(2),
+            end: end(2),
+        },
+    );
+    assert_eq!(refused(registries, delete(2)), Refusal::TopicInOperation);
+    assert_eq!(state(registries, 2), TopicState::Archived(end(2)));
+    apply(registries, delete(3));
+    registries.writer().end_operation().expect("end_operation");
+    apply(registries, delete(1));
+    apply(registries, delete(2));
 }
 
 fn audited(seq: u64, change: Change) -> Audited {
@@ -1248,6 +1324,7 @@ pub fn authorize_denies_every_access_to_an_archived_topic(registries: &mut dyn R
         Operation::Unarchiving {
             id: operation_id(1),
             topic: topic_id(1),
+            end: end(1),
         },
     );
     for access in [Access::Read, Access::Search, Access::Write] {

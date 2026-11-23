@@ -162,11 +162,8 @@ impl<'a> Backup<'a> {
     pub fn begin_store(&mut self, operation: OperationId, section: Section) -> Result<(), Failure> {
         self.abandon();
         let operation = self.operation(operation)?;
-        let state = self.seen.topic(section.topic).map(|topic| topic.state);
-        match (operation, state) {
-            (Operation::Unarchiving { topic, .. }, Some(TopicState::Archived(end)))
-                if topic == section.topic =>
-            {
+        match operation {
+            Operation::Unarchiving { topic, end, .. } if topic == section.topic => {
                 if end != section.end {
                     return Err(Failure::Invalid(format!(
                         "the section ends at LSN {}, not where the topic was archived, LSN {}",
@@ -174,7 +171,11 @@ impl<'a> Backup<'a> {
                     )));
                 }
             }
-            (Operation::Restore { .. }, Some(TopicState::Live)) => {}
+            Operation::Restore { .. }
+                if self
+                    .seen
+                    .topic(section.topic)
+                    .is_some_and(|topic| topic.state == TopicState::Live) => {}
             _ => return Err(Failure::NoSuchOperation),
         }
         if self
