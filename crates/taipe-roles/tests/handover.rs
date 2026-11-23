@@ -1570,3 +1570,27 @@ fn a_batch_for_a_topic_not_archived_is_refused() {
         [(TOPIC, 0, "the topic is not archived".to_owned())]
     );
 }
+
+#[test]
+fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come() {
+    let source = source();
+    let (records, section) = section(&source);
+    let registry = unarchiving(section.end);
+    let mut handover = MemoryHandover::default();
+    hand_over(&registry, &mut handover, records);
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    assert_eq!(worker.next_tick(), None);
+    let now = std::time::Instant::now();
+    assert_eq!(worker.tick_alone(now).stored.len(), 4);
+    assert_eq!(worker.next_tick(), Some(Duration::ZERO));
+    assert_eq!(worker.tick_alone(now).stored, []);
+    assert_eq!(worker.next_tick(), Some(Worker::STORING_TICK));
+    drop(worker);
+    let mut registry = registry;
+    registry.end_operation().unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    worker.tick_alone(now);
+    assert_eq!(worker.next_tick(), None);
+}

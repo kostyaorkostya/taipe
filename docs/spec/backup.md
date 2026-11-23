@@ -198,10 +198,13 @@ reads what the other writes
   A worker that stores no more of the section for as long as a connection
   may idle fails the request as unavailable, and the batches of the
   section are removed.
-- The ingest worker reads `incoming/` at each of its ticks, and stores
-  every batch there of the operation in progress, each topic's in the
-  order of their numbers, in the topic's log. It stores a batch where the
-  log ends at the LSN and topic chain it continues, counts one stored
+- The ingest worker reads `incoming/` at each of its ticks. While a
+  restore or an unarchiving is in progress it ticks every 20 ms, and
+  again at once after a tick that stored a batch, answering any request
+  that waits first. It stores every batch there of the operation in
+  progress, each topic's in the order of their numbers, in the topic's
+  log. It stores a batch where the log ends at the LSN and topic chain
+  it continues, counts one stored
   where the log already ends that batch's entries past them, and refuses
   any other. It ignores a batch of any other operation, and checks every
   batch itself.

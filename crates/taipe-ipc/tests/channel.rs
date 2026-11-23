@@ -180,6 +180,61 @@ async fn ticks_come_on_read_timeouts_and_after_requests_in_time_order() {
     assert!(ticking.ticks.is_sorted());
 }
 
+/// A handler busy for its first `working_ticks` ticks, which counts its ticks
+/// and the ticks before its first request.
+struct Busy {
+    working_ticks: usize,
+    ticks: usize,
+    before_request: Option<usize>,
+}
+
+impl Handler<Echo> for Busy {
+    fn handle<'a>(&mut self, request: Request, reply: Reply<'a, Echo>) -> Result<Sent<'a>, Error> {
+        self.before_request.get_or_insert(self.ticks);
+        dispatch(echo)(request, reply)
+    }
+
+    fn tick(&mut self, _: Instant) -> Result<(), Error> {
+        self.ticks += 1;
+        Ok(())
+    }
+
+    fn next_tick(&self) -> Option<Duration> {
+        (self.ticks < self.working_ticks).then_some(Duration::ZERO)
+    }
+}
+
+#[compio::test]
+async fn a_busy_handler_ticks_again_at_once_and_still_answers_what_waits() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let server = thread::spawn(move || {
+        let mut busy = Busy {
+            working_ticks: usize::MAX,
+            ticks: 0,
+            before_request: None,
+        };
+        let started = Instant::now();
+        let served = serve_with(&mut theirs, None, BUILD, MAX, &mut busy);
+        served.map(|()| (busy, started.elapsed()))
+    });
+    let (client, driver) = Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    compio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+    drop(client);
+    driver.await.unwrap().unwrap();
+    let (busy, took) = server.join().unwrap().unwrap();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert!(busy.before_request.unwrap() > 1, "no tick again at once");
+    assert!(busy.ticks > busy.before_request.unwrap());
+}
+
 #[compio::test]
 async fn a_channel_runs_over_any_splittable_stream() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

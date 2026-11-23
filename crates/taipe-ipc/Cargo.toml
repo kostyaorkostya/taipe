@@ -13,7 +13,7 @@ futures-util.workspace = true
 hex.workspace = true
 local-event.workspace = true
 postcard.workspace = true
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["event", "time"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

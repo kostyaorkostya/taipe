@@ -42,6 +42,11 @@ pub struct Worker<'a> {
     rules: RedactionRules,
     every: Duration,
     synced: Option<Instant>,
+    /// Whether the last tick stored or found a batch, so that more may wait.
+    busy: bool,
+    /// Whether the last tick read a registry with a restore or an
+    /// unarchiving in progress, whose batches may come at any time.
+    storing: bool,
 }
 
 /// The logs, with the registry they follow.
@@ -151,6 +156,8 @@ impl<'a> Worker<'a> {
             rules: RedactionRules::new(config.rules)?,
             every: config.sync,
             synced: None,
+            busy: false,
+            storing: false,
         })
     }
 
@@ -163,7 +170,31 @@ impl<'a> Worker<'a> {
         }
         let taken = self.take();
         taken.report();
+        self.busy = !taken.stored.is_empty() || !taken.held.is_empty();
+        self.storing = matches!(
+            self.topics.seen.operation(),
+            Some(Operation::Unarchiving { .. } | Operation::Restore { .. })
+        );
         taken
+    }
+
+    /// How often the worker looks for batches while a restore or an
+    /// unarchiving is in progress, as the backup server looks for room.
+    pub const STORING_TICK: Duration = Duration::from_millis(20);
+
+    /// Returns how soon the worker ticks again, if sooner than `config.sync`:
+    /// at once after a tick that stored or found a batch, and every
+    /// [`STORING_TICK`](Self::STORING_TICK) while a restore or an
+    /// unarchiving is in progress.
+    #[must_use]
+    pub fn next_tick(&self) -> Option<Duration> {
+        if self.busy {
+            Some(Duration::ZERO)
+        } else if self.storing {
+            Some(Self::STORING_TICK)
+        } else {
+            None
+        }
     }
 
     /// Runs the worker as the server's restore mode needs it: it creates no
@@ -184,7 +215,7 @@ impl<'a> Worker<'a> {
     /// Returns what [`serve_with`] returns.
     pub fn serve(
         &mut self,
-        stream: &mut (impl Read + Write),
+        stream: &mut (impl Read + Write + std::os::fd::AsFd),
         build: BuildId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
@@ -779,6 +810,10 @@ impl Handler<Ingest> for Worker<'_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
         self.tick_alone(now);
         Ok(())
+    }
+
+    fn next_tick(&self) -> Option<Duration> {
+        Worker::next_tick(self)
     }
 }
 

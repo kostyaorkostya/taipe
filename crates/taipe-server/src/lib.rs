@@ -208,6 +208,7 @@ pub fn ingest_restoring(
     }
     loop {
         let taken = worker.tick_alone(Instant::now());
+        let wait = worker.next_tick().unwrap_or(every);
         if taken.finished && !finished {
             match std::fs::remove_file(&marker) {
                 Ok(()) => info!("restored"),
@@ -216,7 +217,7 @@ pub fn ingest_restoring(
             }
             finished = true;
         }
-        match stopped.recv_timeout(every) {
+        match stopped.recv_timeout(wait) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => return Ok(()),
         }

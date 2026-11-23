@@ -275,9 +275,10 @@ The starter runs the server in restore mode when told to
   ingest front nor its ACL server, so no collector writes while the logs
   are restored.
 - The ingest worker runs as a group of its own, with no channel but its
-  control channel, and ticks every `ingest.worker.sync`. At each tick it
-  reads the registry and `incoming/`, as it does between requests
-  outside restore mode.
+  control channel, and ticks every `ingest.worker.sync`, or as it does
+  outside restore mode while a restore is in progress
+  ([backup.md](backup.md)). At each tick it reads the registry and
+  `incoming/`, as it does between requests outside restore mode.
 - The admin server begins a restore and takes the replay of a backup's
   audit log, both of which it refuses outside restore mode, and no other
   operation or change.

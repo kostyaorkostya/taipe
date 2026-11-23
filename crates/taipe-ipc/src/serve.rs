@@ -1,6 +1,9 @@
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsFd;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::marker::PhantomData;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, debug_span};
 
@@ -35,7 +38,14 @@ pub fn serve<P: Protocol>(
     max_frame: usize,
     handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
-    serve_with(stream, cancels, build, max_frame, &mut Closure(handle))
+    serve_ticking(
+        stream,
+        |_, _| Ok(true),
+        cancels,
+        build,
+        max_frame,
+        &mut Closure(handle),
+    )
 }
 
 /// What [`serve_with`] answers requests with, and tells the time.
@@ -59,6 +69,12 @@ pub trait Handler<P: Protocol> {
         let _ = now;
         Ok(())
     }
+
+    /// Returns how soon the next tick is due, if sooner than a read times
+    /// out: [`serve_with`] waits that long for a request, then ticks.
+    fn next_tick(&self) -> Option<Duration> {
+        None
+    }
 }
 
 struct Closure<F>(F);
@@ -74,14 +90,28 @@ where
 }
 
 /// Serves as [`serve`] does, answering with `handler`, and runs
-/// [`Handler::tick`] after each request and whenever reading `stream` times
-/// out.
+/// [`Handler::tick`] after each request, whenever reading `stream` times
+/// out, and whenever [`Handler::next_tick`] comes due with no request
+/// waiting.
 ///
 /// # Errors
 ///
 /// Returns what [`serve`] returns, and the errors of `handler`.
 pub fn serve_with<P: Protocol>(
-    stream: &mut (impl Read + Write),
+    stream: &mut (impl Read + Write + AsFd),
+    cancels: Option<&Cancels>,
+    build: BuildId,
+    max_frame: usize,
+    handler: &mut impl Handler<P>,
+) -> Result<(), Error> {
+    serve_ticking(stream, readable, cancels, build, max_frame, handler)
+}
+
+/// Serves as [`serve_with`] does, asking `readable` whether a request
+/// arrives within the time to the handler's next tick.
+fn serve_ticking<P: Protocol, S: Read + Write>(
+    stream: &mut S,
+    readable: impl Fn(&S, Duration) -> Result<bool, Error>,
     cancels: Option<&Cancels>,
     build: BuildId,
     max_frame: usize,
@@ -98,6 +128,12 @@ pub fn serve_with<P: Protocol>(
     let mut frames = FrameReader::new(max_frame);
     let mut greeted = false;
     loop {
+        if let Some(wait) = handler.next_tick()
+            && !readable(stream, wait)?
+        {
+            handler.tick(Instant::now())?;
+            continue;
+        }
         let read = match stream.read(frames.spare(READ_CHUNK)) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -146,6 +182,22 @@ pub fn serve_with<P: Protocol>(
             }
             stream.write_all(&out)?;
             handler.tick(Instant::now())?;
+        }
+    }
+}
+
+/// Returns whether `stream` has something to read within `wait`.
+fn readable(stream: &impl AsFd, wait: Duration) -> Result<bool, Error> {
+    let wait = Timespec::try_from(wait).unwrap_or(Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    });
+    let mut polled = [PollFd::new(stream, PollFlags::IN)];
+    loop {
+        match poll(&mut polled, Some(&wait)) {
+            Ok(_) => return Ok(!polled[0].revents().is_empty()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
         }
     }
 }
