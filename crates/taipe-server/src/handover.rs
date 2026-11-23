@@ -12,9 +12,7 @@ use serde::de::DeserializeOwned;
 use taipe_core::log::{StorageError, TopicId};
 use taipe_core::registry::OperationId;
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, Outcome, Outcomes};
-use taipe_sqlite::Trees;
-
-const FINISH: &str = "finish";
+use taipe_sqlite::{Trees, failed_at, sync_dir};
 
 /// Both sides of the handover under one data directory.
 pub struct DirectoryHandover {
@@ -23,6 +21,9 @@ pub struct DirectoryHandover {
 }
 
 impl DirectoryHandover {
+    /// What names finishing a restore in place of a topic.
+    const FINISH: &str = "finish";
+
     #[must_use]
     pub fn new(data: &Path) -> Self {
         let trees = Trees::of(data);
@@ -41,7 +42,7 @@ impl DirectoryHandover {
     }
 
     fn finish_name(operation: OperationId) -> String {
-        format!("{}-{FINISH}", hex::encode(operation.0))
+        format!("{}-{}", hex::encode(operation.0), Self::FINISH)
     }
 
     fn outcome_name(operation: OperationId, topic: Option<TopicId>) -> String {
@@ -68,7 +69,7 @@ impl DirectoryHandover {
         let mut parts = name.split('-');
         let operation = OperationId(<[u8; 16]>::from_hex(parts.next()?).ok()?);
         let handed = match (parts.next()?, parts.next()) {
-            (FINISH, None) => Handed::Finish { operation },
+            (Self::FINISH, None) => Handed::Finish { operation },
             (topic, Some(number)) if number.len() == 16 => Handed::Batch {
                 operation,
                 topic: TopicId(<[u8; 16]>::from_hex(topic).ok()?),
@@ -90,11 +91,11 @@ impl DirectoryHandover {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(failed(dir, &error)),
+            Err(error) => return Err(failed_at(dir, &error)),
         };
         let mut names = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|error| failed(dir, &error))?;
+            let entry = entry.map_err(|error| failed_at(dir, &error))?;
             if let Ok(name) = entry.file_name().into_string() {
                 names.push(name);
             }
@@ -106,17 +107,15 @@ impl DirectoryHandover {
     /// Writes `value` whole as `dir/name`, under a staging name first.
     fn write(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), StorageError> {
         let bytes = postcard::to_allocvec(value).map_err(StorageError::new)?;
-        fs::create_dir_all(dir).map_err(|error| failed(dir, &error))?;
+        fs::create_dir_all(dir).map_err(|error| failed_at(dir, &error))?;
         let staging = dir.join(format!(".{name}"));
         let path = dir.join(name);
-        let mut file = fs::File::create(&staging).map_err(|error| failed(&staging, &error))?;
+        let mut file = fs::File::create(&staging).map_err(|error| failed_at(&staging, &error))?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
-            .map_err(|error| failed(&staging, &error))?;
-        fs::rename(&staging, &path).map_err(|error| failed(&path, &error))?;
-        fs::File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| failed(dir, &error))
+            .map_err(|error| failed_at(&staging, &error))?;
+        fs::rename(&staging, &path).map_err(|error| failed_at(&path, &error))?;
+        sync_dir(dir)
     }
 
     /// Reads the value in `path`, or `None` if there is none.
@@ -124,15 +123,15 @@ impl DirectoryHandover {
         match fs::read(path) {
             Ok(bytes) => postcard::from_bytes(&bytes)
                 .map(Some)
-                .map_err(|error| failed(path, &error)),
+                .map_err(|error| failed_at(path, &error)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(failed(path, &error)),
+            Err(error) => Err(failed_at(path, &error)),
         }
     }
 
     fn remove(path: &Path) -> Result<(), StorageError> {
         match fs::remove_file(path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, &error)),
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(failed_at(path, &error)),
             _ => Ok(()),
         }
     }
@@ -144,10 +143,6 @@ impl DirectoryHandover {
     ) -> Result<Option<Outcome>, StorageError> {
         Self::read(&self.outcomes.join(Self::outcome_name(operation, topic)))
     }
-}
-
-fn failed(path: &Path, error: &dyn std::fmt::Display) -> StorageError {
-    StorageError::new(format!("{}: {error}", path.display()))
 }
 
 impl Outcomes for DirectoryHandover {
@@ -177,7 +172,7 @@ impl Handover for DirectoryHandover {
             match fs::metadata(&path) {
                 Ok(metadata) => waiting += metadata.len(),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(failed(&path, &error)),
+                Err(error) => return Err(failed_at(&path, &error)),
             }
         }
         Ok(waiting)

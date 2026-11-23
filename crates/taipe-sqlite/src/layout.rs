@@ -64,8 +64,7 @@ impl Trees {
     /// Returns the error of making a tree.
     pub fn create(&self) -> Result<(), StorageError> {
         for tree in [&self.logs, &self.indexes, &self.control, &self.incoming] {
-            fs::create_dir_all(tree)
-                .map_err(|error| StorageError::new(format!("{}: {error}", tree.display())))?;
+            fs::create_dir_all(tree).map_err(|error| failed_at(tree, &error))?;
         }
         Ok(())
     }
@@ -93,7 +92,7 @@ pub fn mark_restoring(data: &Path) -> Result<(), StorageError> {
     let marker = restoring_marker(data);
     fs::File::create(&marker)
         .and_then(|file| file.sync_all())
-        .map_err(|error| StorageError::new(format!("{}: {error}", marker.display())))?;
+        .map_err(|error| failed_at(&marker, &error))?;
     sync_dir(&logs(data))
 }
 
@@ -106,7 +105,7 @@ pub fn unmark_restoring(data: &Path) -> Result<(), StorageError> {
     let marker = restoring_marker(data);
     match fs::remove_file(&marker) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(StorageError::new(format!("{}: {error}", marker.display())));
+            return Err(failed_at(&marker, &error));
         }
         _ => {}
     }
@@ -123,7 +122,12 @@ pub fn is_restoring(data: &Path) -> Result<bool, StorageError> {
     let marker = restoring_marker(data);
     marker
         .try_exists()
-        .map_err(|error| StorageError::new(format!("{}: {error}", marker.display())))
+        .map_err(|error| failed_at(&marker, &error))
+}
+
+/// Returns `error`, met at `path`, as a storage error naming the path.
+pub fn failed_at(path: &Path, error: &dyn std::fmt::Display) -> StorageError {
+    StorageError::new(format!("{}: {error}", path.display()))
 }
 
 /// Returns where the log of `topic` lives under `data`.
@@ -179,8 +183,7 @@ pub(crate) fn move_in_place(from: &Path, to: &Path) -> Result<(), StorageError> 
     let (to_dir, _) = staging_of(to)?;
     sync_dir(&from_dir)?;
     remove_in_place(to)?;
-    fs::rename(&from_dir, &to_dir)
-        .map_err(|error| StorageError::new(format!("{}: {error}", from_dir.display())))?;
+    fs::rename(&from_dir, &to_dir).map_err(|error| failed_at(&from_dir, &error))?;
     if let Some(root) = to_dir.parent() {
         sync_dir(root)?;
     }
@@ -214,7 +217,7 @@ pub(crate) fn is_file(path: &Path) -> Result<bool, StorageError> {
             path.display()
         ))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(StorageError::new(format!("{}: {error}", path.display()))),
+        Err(error) => Err(failed_at(path, &error)),
     }
 }
 
@@ -264,10 +267,10 @@ pub(crate) fn create_in_place(
 
 /// Syncs the entries of the directory at `path`: a file's own sync does
 /// not make its name in a directory, or a rename, durable (fsync(2)).
-fn sync_dir(path: &Path) -> Result<(), StorageError> {
+pub fn sync_dir(path: &Path) -> Result<(), StorageError> {
     fs::File::open(path)
         .and_then(|dir| dir.sync_all())
-        .map_err(|error| StorageError::new(format!("{}: {error}", path.display())))
+        .map_err(|error| failed_at(path, &error))
 }
 
 /// Identifies the file at `path` by device and inode, or returns `None` if
@@ -277,7 +280,7 @@ pub(crate) fn file_id(path: &Path) -> Result<Option<(u64, u64)>, StorageError> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(StorageError::new(format!("{}: {error}", path.display()))),
+        Err(error) => Err(failed_at(path, &error)),
     }
 }
 
@@ -306,14 +309,12 @@ pub(crate) fn remove_in_place(path: &Path) -> Result<(), StorageError> {
     let (dir, staging) = staging_of(path)?;
     match fs::rename(&dir, &staging) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(StorageError::new(format!("{}: {error}", dir.display())));
+            return Err(failed_at(&dir, &error));
         }
         _ => {}
     }
     match fs::remove_dir_all(&staging) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(StorageError::new(format!("{}: {error}", staging.display())))
-        }
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(failed_at(&staging, &error)),
         _ => Ok(()),
     }
 }
