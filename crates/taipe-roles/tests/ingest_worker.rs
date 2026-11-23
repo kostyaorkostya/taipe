@@ -14,7 +14,7 @@ use taipe_core::log::{
 };
 
 use taipe_core::index::Timestamp;
-use taipe_core::registry::{Change, MemoryRegistry, RegistryWrite};
+use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
 use taipe_roles::ingest::{
@@ -813,4 +813,163 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
     let (logs, served) = server.join().unwrap();
     served.unwrap();
     assert!(logs.get(TOPIC).is_some());
+}
+
+fn archiving(topic: TopicId) -> Operation {
+    Operation::Archiving {
+        id: OperationId([9; 16]),
+        topic,
+    }
+}
+
+fn stopped(logs: &MemoryLogs, topic: TopicId) -> Option<log::Stopped> {
+    LogRead::stopped(logs.get(topic).unwrap()).unwrap()
+}
+
+#[test]
+fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
+    let mut logs = memory(&[TOPIC]);
+    let mut writer = registry(&[TOPIC]);
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let s = stream("a.jsonl");
+    let first = committed(worker.append(append(TOPIC, &s, after(log::Head::empty(0), &["one\n"]))));
+
+    writer.begin(archiving(TOPIC)).unwrap();
+    assert_eq!(worker.sync().stopped, [TOPIC]);
+    assert_eq!(worker.sync().stopped, []);
+    let authorized_before = append(TOPIC, &s, after(first, &["two\n"]));
+    assert_eq!(
+        appended(worker.append(authorized_before)),
+        Err(AppendError::Log(LogError::Stopped))
+    );
+    assert_eq!(worker.head(head(TOPIC, &s)), Ok(Some(first)));
+
+    writer.end_operation().unwrap();
+    assert_eq!(worker.sync().resumed, [TOPIC]);
+    committed(worker.append(append(TOPIC, &s, after(first, &["two\n"]))));
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC).len(), 2);
+    assert_eq!(stopped(&logs, TOPIC), None);
+}
+
+/// Stops the log of `TOPIC`, holding one entry, for an archiving, and
+/// returns where it stopped.
+fn stopped_with_an_entry(logs: &mut MemoryLogs, writer: &mut MemoryRegistry) -> log::End {
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(logs, &mut reader, config()).unwrap();
+    let s = stream("a.jsonl");
+    committed(worker.append(append(TOPIC, &s, after(log::Head::empty(0), &["one\n"]))));
+    writer.begin(archiving(TOPIC)).unwrap();
+    assert_eq!(worker.sync().stopped, [TOPIC]);
+    drop(worker);
+    stopped(logs, TOPIC).unwrap().end
+}
+
+#[test]
+fn a_stopped_log_is_removed_once_its_topic_is_archived_at_its_end() {
+    let mut logs = memory(&[TOPIC]);
+    let mut writer = registry(&[TOPIC]);
+    let end = stopped_with_an_entry(&mut logs, &mut writer);
+    writer
+        .apply(Change::ArchiveTopic { id: TOPIC, end }, Timestamp(1))
+        .unwrap();
+
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    assert_eq!(worker.sync().removed_archived, [TOPIC]);
+    assert_eq!(
+        worker.head(head(TOPIC, &stream("a.jsonl"))),
+        Err(LogError::UnknownTopic)
+    );
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
+#[test]
+fn an_archived_topics_log_that_ends_elsewhere_is_kept_and_reported() {
+    let mut logs = memory(&[TOPIC]);
+    let mut writer = registry(&[TOPIC]);
+    let end = stopped_with_an_entry(&mut logs, &mut writer);
+    let elsewhere = log::End {
+        lsn: Lsn(99),
+        ..end
+    };
+    writer
+        .apply(
+            Change::ArchiveTopic {
+                id: TOPIC,
+                end: elsewhere,
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.ended_elsewhere, [(TOPIC, end)]);
+    assert_eq!(synced.removed_archived, []);
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC).len(), 1);
+}
+
+#[test]
+fn a_live_topic_being_archived_without_a_log_gets_one_stopped_at_its_start() {
+    let mut logs = MemoryLogs::default();
+    let mut writer = registry(&[TOPIC]);
+    writer.begin(archiving(TOPIC)).unwrap();
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!((synced.created, synced.stopped), (vec![TOPIC], vec![TOPIC]));
+    drop(worker);
+    assert_eq!(
+        stopped(&logs, TOPIC),
+        Some(log::Stopped {
+            end: log::End {
+                lsn: Lsn(0),
+                topic_chain: TOPIC.seed(),
+            },
+            operation: OperationId([9; 16]),
+        })
+    );
+}
+
+#[test]
+fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
+    let mut logs = memory(&[TOPIC]);
+    let mut writer = registry(&[TOPIC, OTHER]);
+    for topic in [TOPIC, OTHER] {
+        let end = log::End {
+            lsn: Lsn(7),
+            topic_chain: topic.seed(),
+        };
+        writer
+            .apply(Change::ArchiveTopic { id: topic, end }, Timestamp(1))
+            .unwrap();
+        logs.staged(topic).unwrap();
+    }
+    writer
+        .begin(Operation::Unarchiving {
+            id: OperationId([9; 16]),
+            topic: TOPIC,
+        })
+        .unwrap();
+
+    let mut reader = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.removed_staged, [OTHER]);
+    assert_eq!(synced.removed_archived, []);
+    assert_eq!(synced.ended_elsewhere, []);
+    drop(worker);
+    assert_eq!(logs.staged_topics().unwrap(), [TOPIC]);
+    assert!(logs.get(TOPIC).is_some());
+
+    writer.end_operation().unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.removed_staged, [TOPIC]);
+    assert_eq!(synced.ended_elsewhere.len(), 1);
 }

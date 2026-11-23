@@ -628,7 +628,7 @@ impl log::Logs for ReportingLogs {
     }
 
     fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
-        Err(StorageError::new("these logs stage no log"))
+        Ok(Vec::new())
     }
 }
 

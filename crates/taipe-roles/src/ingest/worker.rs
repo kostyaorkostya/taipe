@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained};
-use taipe_core::registry::{Registry, RegistryRead, TopicState};
+use taipe_core::registry::{Operation, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use tracing::{debug, error, info, warn};
@@ -53,7 +53,20 @@ struct Topics<'a> {
 #[derive(Debug, Default)]
 pub struct Synced {
     pub created: Vec<TopicId>,
+    /// Topics whose writer stopped for an archiving.
+    pub stopped: Vec<TopicId>,
+    /// Topics whose writer stopped for an archiving that ended without
+    /// completing.
+    pub resumed: Vec<TopicId>,
+    /// Deleted topics whose log was removed.
     pub removed: Vec<TopicId>,
+    /// Archived topics whose log was removed.
+    pub removed_archived: Vec<TopicId>,
+    /// Archived topics whose log ends elsewhere than the registry recorded,
+    /// with where it ends, whose logs are kept.
+    pub ended_elsewhere: Vec<(TopicId, log::End)>,
+    /// Topics whose staged log was removed, as no unarchiving went on.
+    pub removed_staged: Vec<TopicId>,
     /// Topics with a log that the registry has never held, whose logs are
     /// kept.
     pub orphans: Vec<TopicId>,
@@ -141,23 +154,27 @@ impl Topics<'_> {
                 return synced;
             }
         };
+        let operation = self.seen.operation();
         for topic in self.seen.topics() {
             let present = existing.binary_search(&topic.id).is_ok();
-            let result = match (topic.state, present) {
-                (TopicState::Live, false) => self
-                    .logs
-                    .create(topic.id)
-                    .map(|_| synced.created.push(topic.id)),
-                (TopicState::Deleted, present) => self.logs.remove(topic.id).map(|()| {
-                    if present {
-                        synced.removed.push(topic.id);
-                    }
-                }),
-                (TopicState::Live | TopicState::Archived(_), _) => Ok(()),
-            };
-            if let Err(error) = result {
+            if let Err(error) = Self::sync_topic(self.logs, topic, present, operation, &mut synced)
+            {
                 synced.failed.push((Some(topic.id), error));
             }
+        }
+        match self.logs.staged_topics() {
+            Ok(staged) => {
+                for topic in staged {
+                    if Self::unarchiving(operation) == Some(topic) {
+                        continue;
+                    }
+                    match self.logs.remove_staged(topic) {
+                        Ok(()) => synced.removed_staged.push(topic),
+                        Err(error) => synced.failed.push((Some(topic), error)),
+                    }
+                }
+            }
+            Err(error) => synced.failed.push((None, error)),
         }
         synced.orphans = existing
             .into_iter()
@@ -165,6 +182,77 @@ impl Topics<'_> {
             .collect();
         self.unsynced = !synced.failed.is_empty();
         synced
+    }
+
+    /// Brings the log of `topic` in line with the registry and `operation`,
+    /// the operation in progress.
+    fn sync_topic(
+        logs: &mut dyn Logs,
+        topic: &Topic,
+        present: bool,
+        operation: Option<Operation>,
+        synced: &mut Synced,
+    ) -> Result<(), StorageError> {
+        match topic.state {
+            TopicState::Live => {
+                if !present {
+                    logs.create(topic.id)?;
+                    synced.created.push(topic.id);
+                }
+                let Some(log) = logs.log(topic.id)? else {
+                    return Ok(());
+                };
+                let stopped = log.stopped()?.map(|stopped| stopped.operation);
+                match operation {
+                    Some(Operation::Archiving {
+                        id,
+                        topic: archived,
+                    }) if archived == topic.id => {
+                        if stopped != Some(id) {
+                            log.stop(id)?;
+                            synced.stopped.push(topic.id);
+                        }
+                    }
+                    _ if stopped.is_some() => {
+                        log.resume()?;
+                        synced.resumed.push(topic.id);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            TopicState::Archived(end) => {
+                if !present || Self::unarchiving(operation) == Some(topic.id) {
+                    return Ok(());
+                }
+                let Some(log) = logs.log(topic.id)? else {
+                    return Ok(());
+                };
+                let ended = log.end()?;
+                if ended == end {
+                    logs.remove(topic.id)?;
+                    synced.removed_archived.push(topic.id);
+                } else {
+                    synced.ended_elsewhere.push((topic.id, ended));
+                }
+                Ok(())
+            }
+            TopicState::Deleted => {
+                logs.remove(topic.id)?;
+                if present {
+                    synced.removed.push(topic.id);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the topic that `operation` unarchives, if it is an unarchiving.
+    fn unarchiving(operation: Option<Operation>) -> Option<TopicId> {
+        match operation {
+            Some(Operation::Unarchiving { topic, .. }) => Some(topic),
+            _ => None,
+        }
     }
 
     fn refresh(&mut self) -> Result<(), StorageError> {
@@ -202,8 +290,30 @@ impl Synced {
         for topic in &self.created {
             info!(?topic, "created the log");
         }
+        for topic in &self.stopped {
+            info!(?topic, "stopped the log for an archiving");
+        }
+        for topic in &self.resumed {
+            info!(
+                ?topic,
+                "resumed the log of a topic no longer being archived"
+            );
+        }
         for topic in &self.removed {
             info!(?topic, "removed the log of a deleted topic");
+        }
+        for topic in &self.removed_archived {
+            info!(?topic, "removed the log of an archived topic");
+        }
+        for (topic, end) in &self.ended_elsewhere {
+            warn!(
+                ?topic,
+                lsn = end.lsn.0,
+                "the log of an archived topic ends elsewhere than the registry recorded"
+            );
+        }
+        for topic in &self.removed_staged {
+            info!(?topic, "removed the staged log of no unarchiving");
         }
         for topic in &self.orphans {
             warn!(?topic, "the log belongs to no topic in the registry");
