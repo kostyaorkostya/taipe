@@ -351,13 +351,12 @@ topic written again; a second command during a backup refused as busy.
   a batch, reads outcomes and removes batches; the ingest worker's side
   lists batches and records outcomes. The directory implementation
   writes each batch whole under a staging name and renames it.
-- A batch and an outcome are Rust types encoded with postcard, as
-  channel messages are, under the same two rules (`processes.md`,
-  "Message types"). A batch names its operation, its topic, its number
-  in the section, the end it continues, at most one dictionary and then
-  entries, and whether it ends the section and where. The backup server
-  cuts a batch at each dictionary and at a bound of bytes, and holds a
-  bounded number in `incoming/`.
+- A batch, the finishing batch and an outcome as `backup.md` states them
+  under "Handing over": their content, their file names, their encoding
+  and where the backup server ends a batch.
+- `backup.batch_bytes` and `backup.incoming_bytes` in a `backup` section
+  of the configuration, with the defaults of `operations.md`, both
+  refused at 0 and the second refused below the first.
 - The ingest worker, at each tick: for each batch of the operation in
   progress, in order, stores it where the log ends at the end it
   continues, counts it stored where the log already ends past it by its
@@ -430,14 +429,13 @@ state in a test or an assertion where one fits:
 Raise these in the report of the stage that meets them, rather than
 settling them silently.
 
-- How fast an unarchive and a restore go is bounded by the batches held
-  in `incoming/` and the ingest worker's tick. Outside restore mode the
-  worker also ticks after each request. Decide after measuring, and
-  report the throughput measured.
+- How fast an unarchive and a restore go is bounded by
+  `backup.incoming_bytes` and the ingest worker's tick. Outside restore
+  mode the worker also ticks after each request. Measure it with the
+  defaults and report the throughput.
 - What "empty" means for the data directory when a restore starts, given
   that the starter makes the trees: the spec's rule stands unless it
   cannot be kept.
 - The docs leave to the code the bounds they call bounded: the bytes of
-  one read, the batches held in `incoming/`, how long the admin CLI asks
-  for a pending end. Choose each as an associated constant and name it
+  one read and how long the admin CLI asks for a pending end. Choose each as an associated constant and name it
   in the report.
