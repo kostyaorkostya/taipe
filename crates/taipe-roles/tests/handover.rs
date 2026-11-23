@@ -978,6 +978,16 @@ fn a_restore_refuses_a_section_of_a_topic_not_live_or_not_from_its_start() {
     }
 }
 
+/// Fails if `fails` names `method`, as each fake below does the method it
+/// is set to fail.
+fn fail(fails: &Cell<&'static str>, method: &str) -> Result<(), StorageError> {
+    if fails.get() == method {
+        Err(StorageError::new(format!("{method} failed")))
+    } else {
+        Ok(())
+    }
+}
+
 /// Both sides of a memory handover, failing the method named in `fails`.
 struct Failing {
     handover: MemoryHandover,
@@ -993,14 +1003,6 @@ impl Failing {
         };
         (failing, fails)
     }
-
-    fn check(&self, method: &str) -> Result<(), StorageError> {
-        if self.fails.get() == method {
-            Err(StorageError::new(format!("{method} failed")))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 impl Outcomes for Failing {
@@ -1009,14 +1011,14 @@ impl Outcomes for Failing {
         operation: OperationId,
         topic: Option<TopicId>,
     ) -> Result<Option<Outcome>, StorageError> {
-        self.check("outcome")?;
+        fail(&self.fails, "outcome")?;
         Outcomes::outcome(&self.handover, operation, topic)
     }
 }
 
 impl Handover for Failing {
     fn put(&mut self, batch: &Batch) -> Result<(), StorageError> {
-        self.check("put")?;
+        fail(&self.fails, "put")?;
         self.handover.put(batch)
     }
 
@@ -1025,7 +1027,7 @@ impl Handover for Failing {
     }
 
     fn waiting(&self) -> Result<u64, StorageError> {
-        self.check("waiting")?;
+        fail(&self.fails, "waiting")?;
         self.handover.waiting()
     }
 
@@ -1035,7 +1037,7 @@ impl Handover for Failing {
         topic: TopicId,
         upto: u64,
     ) -> Result<(), StorageError> {
-        self.check("remove")?;
+        fail(&self.fails, "remove")?;
         Handover::remove(&mut self.handover, operation, topic, upto)
     }
 
@@ -1046,12 +1048,12 @@ impl Handover for Failing {
 
 impl Batches for Failing {
     fn list(&self) -> Result<Vec<Handed>, StorageError> {
-        self.check("list")?;
+        fail(&self.fails, "list")?;
         self.handover.list()
     }
 
     fn read(&self, handed: Handed) -> Result<Option<Batch>, StorageError> {
-        self.check("read")?;
+        fail(&self.fails, "read")?;
         let read = self.handover.read(handed)?;
         Ok(match self.fails.get() {
             "vanish" => None,
@@ -1069,12 +1071,12 @@ impl Batches for Failing {
         topic: Option<TopicId>,
         outcome: &Outcome,
     ) -> Result<(), StorageError> {
-        self.check("record")?;
+        fail(&self.fails, "record")?;
         self.handover.record(operation, topic, outcome)
     }
 
     fn remove_outcomes(&mut self, keep: Option<OperationId>) -> Result<(), StorageError> {
-        self.check("remove_outcomes")?;
+        fail(&self.fails, "remove_outcomes")?;
         self.handover.remove_outcomes(keep)
     }
 }
@@ -1245,15 +1247,7 @@ struct FaultyLog {
     fails: Rc<Cell<&'static str>>,
 }
 
-impl FaultyLog {
-    fn check(&self, method: &str) -> Result<(), StorageError> {
-        if self.fails.get() == method {
-            Err(StorageError::new(format!("{method} failed")))
-        } else {
-            Ok(())
-        }
-    }
-}
+impl FaultyLog {}
 
 impl LogWrite for FaultyLog {
     fn head(
@@ -1264,7 +1258,7 @@ impl LogWrite for FaultyLog {
     }
 
     fn end(&self) -> Result<End, StorageError> {
-        self.check("end")?;
+        fail(&self.fails, "end")?;
         LogWrite::end(&self.log)
     }
 
@@ -1282,12 +1276,12 @@ impl LogWrite for FaultyLog {
         &mut self,
         commit: &taipe_core::log::backend::Commit,
     ) -> Result<taipe_core::log::Stored, StorageError> {
-        self.check("store")?;
+        fail(&self.fails, "store")?;
         self.log.store(commit)
     }
 
     fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
-        self.check("store_dictionary")?;
+        fail(&self.fails, "store_dictionary")?;
         self.log.store_dictionary(trained, bytes)
     }
 
@@ -1334,19 +1328,11 @@ impl FaultyLogs {
         };
         (logs, fails)
     }
-
-    fn check(&self, method: &str) -> Result<(), StorageError> {
-        if self.fails.get() == method {
-            Err(StorageError::new(format!("{method} failed")))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 impl Logs for FaultyLogs {
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
-        self.check("log")?;
+        fail(&self.fails, "log")?;
         self.logs.log(topic)
     }
 
@@ -1363,7 +1349,7 @@ impl Logs for FaultyLogs {
     }
 
     fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
-        self.check("staged")?;
+        fail(&self.fails, "staged")?;
         let fails = self.fails.clone();
         Ok(self.staged.get_or_insert_with(|| FaultyLog {
             log: MemoryLog::new(topic),
@@ -1372,7 +1358,7 @@ impl Logs for FaultyLogs {
     }
 
     fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
-        self.check("move_staged")?;
+        fail(&self.fails, "move_staged")?;
         let staged = self
             .staged
             .take()
@@ -1382,13 +1368,13 @@ impl Logs for FaultyLogs {
     }
 
     fn remove_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
-        self.check("remove_staged")?;
+        fail(&self.fails, "remove_staged")?;
         self.staged = None;
         Ok(())
     }
 
     fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
-        self.check("staged_topics")?;
+        fail(&self.fails, "staged_topics")?;
         Ok(self.staged.iter().map(|_| TOPIC).collect())
     }
 }
