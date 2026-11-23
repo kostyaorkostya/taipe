@@ -109,6 +109,9 @@ macro_rules! logs_conformance {
             topics_logs_are_apart,
             removed_log_is_gone_with_its_entries,
             removing_a_topic_without_a_log_changes_nothing,
+            a_staged_log_moved_into_place_is_the_topics_log,
+            a_staged_log_removed_leaves_nothing,
+            moving_a_topic_without_a_staged_log_is_refused,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -1378,6 +1381,56 @@ pub fn removing_a_topic_without_a_log_changes_nothing(logs: &mut dyn Logs) {
     assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
 }
 
+fn entries_in(log: &mut dyn LogWrite, stream: &StreamId) -> Option<Head> {
+    log.head(stream).expect("head")
+}
+
+pub fn a_staged_log_moved_into_place_is_the_topics_log(logs: &mut dyn Logs) {
+    let s = stream(1, "a");
+    let old = push(logs.create(TOPIC_A).expect("create"), &s, "h", &["old\n"]);
+    let staged = logs.staged(TOPIC_A).expect("staged");
+    assert_eq!(entries_in(staged, &s), None);
+    let new = push(staged, &s, "h", &["new\n", "newer\n"]);
+    assert_eq!(logs.staged_topics().unwrap(), [TOPIC_A]);
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A]);
+    let log = logs.log(TOPIC_A).expect("log").expect("a log");
+    assert_eq!(entries_in(log, &s), Some(old));
+
+    logs.move_staged(TOPIC_A).expect("move_staged");
+    assert_eq!(logs.staged_topics().unwrap(), []);
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A]);
+    let log = logs.log(TOPIC_A).expect("log").expect("a log");
+    assert_eq!(entries_in(log, &s), Some(new));
+
+    let staged = logs.staged(TOPIC_B).expect("staged");
+    let moved = push(staged, &s, "h", &["b\n"]);
+    logs.move_staged(TOPIC_B).expect("move_staged");
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A, TOPIC_B]);
+    let log = logs.log(TOPIC_B).expect("log").expect("a log");
+    assert_eq!(entries_in(log, &s), Some(moved));
+}
+
+pub fn a_staged_log_removed_leaves_nothing(logs: &mut dyn Logs) {
+    let s = stream(1, "a");
+    push(logs.staged(TOPIC_A).expect("staged"), &s, "h", &["one\n"]);
+    logs.remove_staged(TOPIC_A).expect("remove_staged");
+    assert_eq!(logs.staged_topics().unwrap(), []);
+    assert_eq!(logs.topics().unwrap(), []);
+    assert!(!has_log(logs, TOPIC_A));
+    let staged = logs.staged(TOPIC_A).expect("staged");
+    assert_eq!(entries_in(staged, &s), None);
+    logs.remove_staged(TOPIC_A).expect("remove_staged");
+    logs.remove_staged(TOPIC_A).expect("remove_staged");
+}
+
+pub fn moving_a_topic_without_a_staged_log_is_refused(logs: &mut dyn Logs) {
+    let s = stream(1, "a");
+    let head = push(logs.create(TOPIC_A).expect("create"), &s, "h", &["one\n"]);
+    assert!(logs.move_staged(TOPIC_A).is_err());
+    let log = logs.log(TOPIC_A).expect("log").expect("a log");
+    assert_eq!(entries_in(log, &s), Some(head));
+}
+
 /// Logs holding one topic's log, which create and remove none.
 pub struct OneTopic<L>(pub TopicId, pub L);
 
@@ -1398,6 +1451,21 @@ impl<L: LogWrite> Logs for OneTopic<L> {
         Ok(vec![self.0])
     }
 
+    fn staged(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("these logs hold one topic only"))
+    }
+
+    fn move_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs hold one topic only"))
+    }
+
+    fn remove_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs hold one topic only"))
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(Vec::new())
+    }
 }
 
 pub const MIB: u64 = 1 << 20;

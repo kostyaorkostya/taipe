@@ -206,6 +206,22 @@ impl Logs for Broken {
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         Err(StorageError::new("the disk is gone"))
     }
+
+    fn staged(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn move_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn remove_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
 }
 
 #[test]
@@ -612,6 +628,22 @@ impl Logs for Unremovable {
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         self.0.topics()
     }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        self.0.staged(topic)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.0.move_staged(topic)
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.0.remove_staged(topic)
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.0.staged_topics()
+    }
 }
 
 #[test]
@@ -661,6 +693,22 @@ fn a_deleted_topic_without_a_log_is_still_asked_to_be_removed() {
 
         fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
             self.0.topics()
+        }
+
+        fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+            self.0.staged(topic)
+        }
+
+        fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+            self.0.move_staged(topic)
+        }
+
+        fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+            self.0.remove_staged(topic)
+        }
+
+        fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+            self.0.staged_topics()
         }
     }
 

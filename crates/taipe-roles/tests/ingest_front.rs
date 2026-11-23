@@ -409,6 +409,22 @@ impl<L: log::Logs> log::Logs for Gated<L> {
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         self.logs.topics()
     }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        self.logs.staged(topic)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.move_staged(topic)
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove_staged(topic)
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.staged_topics()
+    }
 }
 
 /// A log that reports how each training it is asked for ends, failing the
@@ -597,6 +613,22 @@ impl log::Logs for ReportingLogs {
 
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         Ok(self.0.iter().map(|(id, _)| *id).collect())
+    }
+
+    fn staged(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Err(StorageError::new("these logs stage no log"))
+    }
+
+    fn move_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs stage no log"))
+    }
+
+    fn remove_staged(&mut self, _: TopicId) -> Result<(), StorageError> {
+        Err(StorageError::new("these logs stage no log"))
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        Err(StorageError::new("these logs stage no log"))
     }
 }
 

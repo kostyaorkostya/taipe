@@ -17,6 +17,7 @@ use super::{
 #[derive(Debug, Default)]
 pub struct MemoryLogs {
     logs: HashMap<TopicId, MemoryLog>,
+    staged: HashMap<TopicId, MemoryLog>,
 }
 
 impl MemoryLogs {
@@ -59,6 +60,32 @@ impl Logs for MemoryLogs {
         Ok(topics)
     }
 
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Ok(self
+            .staged
+            .entry(topic)
+            .or_insert_with(|| MemoryLog::new(topic)))
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        let staged = self
+            .staged
+            .remove(&topic)
+            .ok_or_else(|| StorageError::new("the topic has no staged log"))?;
+        self.logs.insert(topic, staged);
+        Ok(())
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.staged.remove(&topic);
+        Ok(())
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        let mut topics: Vec<_> = self.staged.keys().copied().collect();
+        topics.sort_unstable();
+        Ok(topics)
+    }
 }
 
 /// Reference implementation of [`LogWrite`] and [`LogRead`].

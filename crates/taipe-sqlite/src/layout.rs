@@ -74,6 +74,62 @@ pub fn log_path(data: &Path, topic: TopicId) -> PathBuf {
     logs(data).join(hex(topic)).join(LOG_FILE)
 }
 
+/// Returns where an unarchive of `topic` builds its log under `data`, before
+/// moving it into place at [`log_path`].
+pub fn staged_log_path(data: &Path, topic: TopicId) -> PathBuf {
+    logs(data)
+        .join(format!("{STAGED_LOG_PREFIX}{}", hex(topic)))
+        .join(LOG_FILE)
+}
+
+const STAGED_LOG_PREFIX: &str = ".unarchive-";
+
+/// Returns every topic with a staged log under `data`, or with what a
+/// creation or removal cut short left of one, in order.
+pub(crate) fn staged_log_topics(data: &Path) -> Result<Vec<TopicId>, StorageError> {
+    let dirs = match fs::read_dir(logs(data)) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StorageError::new(error)),
+    };
+    let mut topics = Vec::new();
+    for dir in dirs {
+        let name = dir.map_err(StorageError::new)?.file_name();
+        let name = name.as_encoded_bytes();
+        let name = name
+            .strip_prefix(b".")
+            .filter(|removed| removed.starts_with(b"."))
+            .unwrap_or(name);
+        if let Some(topic) = name
+            .strip_prefix(STAGED_LOG_PREFIX.as_bytes())
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| topic_of(hex.as_ref()))
+        {
+            topics.push(topic);
+        }
+    }
+    topics.sort_unstable();
+    topics.dedup();
+    Ok(topics)
+}
+
+/// Moves the database directory holding `from` into place as the one
+/// holding `to`, in place of any database there: that one is removed as
+/// [`remove_in_place`] does first, so that a move cut short leaves either
+/// database or none, never two.
+pub(crate) fn move_in_place(from: &Path, to: &Path) -> Result<(), StorageError> {
+    let (from_dir, _) = staging_of(from)?;
+    let (to_dir, _) = staging_of(to)?;
+    sync_dir(&from_dir)?;
+    remove_in_place(to)?;
+    fs::rename(&from_dir, &to_dir)
+        .map_err(|error| StorageError::new(format!("{}: {error}", from_dir.display())))?;
+    if let Some(root) = to_dir.parent() {
+        sync_dir(root)?;
+    }
+    Ok(())
+}
+
 /// Returns where the index of `topic` lives under `data`.
 pub fn index_path(data: &Path, topic: TopicId) -> PathBuf {
     indexes(data).join(hex(topic)).join(INDEX_FILE)

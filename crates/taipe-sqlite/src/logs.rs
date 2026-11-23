@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
 
-use crate::layout::{self, LOG_FILE, create_in_place};
+use crate::checkpoint::CheckpointMode;
+use crate::layout::{self, LOG_FILE, create_in_place, staged_log_path};
 use crate::{Checkpointer, SqliteLog, log_path};
 
 /// Every topic's log under a data directory, at
@@ -16,6 +17,7 @@ use crate::{Checkpointer, SqliteLog, log_path};
 pub struct SqliteLogs {
     data: PathBuf,
     logs: HashMap<TopicId, SqliteLog>,
+    staged: HashMap<TopicId, SqliteLog>,
 }
 
 impl SqliteLogs {
@@ -23,6 +25,7 @@ impl SqliteLogs {
         Self {
             data: data.into(),
             logs: HashMap::new(),
+            staged: HashMap::new(),
         }
     }
 
@@ -72,6 +75,50 @@ impl Logs for SqliteLogs {
 
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
         layout::log_topics(&self.data)
+    }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        let log = match self.staged.entry(topic) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let path = staged_log_path(&self.data, topic);
+                if !layout::is_file(&path)? {
+                    create_in_place(&path, |staging| SqliteLog::create(staging, topic).map(drop))?;
+                }
+                let log = SqliteLog::open(&path)?;
+                if log.topic() != topic {
+                    return Err(StorageError::new(format!(
+                        "{} holds the log of another topic",
+                        path.display()
+                    )));
+                }
+                entry.insert(log)
+            }
+        };
+        Ok(log)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        let staged = staged_log_path(&self.data, topic);
+        if let Some(log) = self.staged.remove(&topic) {
+            log.checkpoint(CheckpointMode::Truncate)?;
+        } else if !layout::is_file(&staged)? {
+            return Err(StorageError::new(format!(
+                "{} does not exist",
+                staged.display()
+            )));
+        }
+        self.logs.remove(&topic);
+        layout::move_in_place(&staged, &log_path(&self.data, topic))
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.staged.remove(&topic);
+        layout::remove_in_place(&staged_log_path(&self.data, topic))
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        layout::staged_log_topics(&self.data)
     }
 
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
@@ -127,6 +174,22 @@ mod tests {
             fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
                 self.logs.topics()
             }
+
+            fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+                self.logs.staged(topic)
+            }
+
+            fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+                self.logs.move_staged(topic)
+            }
+
+            fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+                self.logs.remove_staged(topic)
+            }
+
+            fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+                self.logs.staged_topics()
+            }
         }
 
         fn in_dir() -> InDir {
@@ -144,7 +207,7 @@ mod tests {
     use taipe_core::log::{Logs, TopicId};
     use tempfile::TempDir;
 
-    use super::{SqliteLogs, log_path};
+    use super::{SqliteLogs, log_path, staged_log_path};
     use crate::SqliteLog;
 
     const TOPIC: TopicId = TopicId([1; 16]);
@@ -190,6 +253,45 @@ mod tests {
         let data = TempDir::new().unwrap();
         SqliteLogs::new(data.path()).create(TOPIC).unwrap();
         assert!(SqliteLogs::new(data.path()).create(TOPIC).is_err());
+    }
+
+    #[test]
+    fn a_staged_log_is_found_after_a_restart_and_moved_unopened() {
+        let data = TempDir::new().unwrap();
+        let stream = stream(1, "a");
+        let head = push(
+            SqliteLogs::new(data.path()).staged(TOPIC).unwrap(),
+            &stream,
+            "claude-code",
+            &["one\n"],
+        );
+        let staged = staged_log_path(data.path(), TOPIC);
+        assert!(staged.ends_with("logs/.unarchive-01010101010101010101010101010101/log.db"));
+        assert!(staged.is_file());
+
+        let mut logs = SqliteLogs::new(data.path());
+        assert_eq!(logs.topics().unwrap(), []);
+        assert_eq!(logs.staged_topics().unwrap(), [TOPIC]);
+        logs.move_staged(TOPIC).unwrap();
+        assert!(!staged.exists());
+        let log = logs.log(TOPIC).unwrap().unwrap();
+        assert_eq!(log.head(&stream).unwrap(), Some(head));
+    }
+
+    #[test]
+    fn what_a_cut_removal_of_a_staged_log_left_is_listed_and_removed() {
+        let data = TempDir::new().unwrap();
+        let left = data
+            .path()
+            .join("logs/..unarchive-01010101010101010101010101010101");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(data.path().join("logs/.unarchive-not-a-topic")).unwrap();
+
+        let mut logs = SqliteLogs::new(data.path());
+        assert_eq!(logs.staged_topics().unwrap(), [TOPIC]);
+        logs.remove_staged(TOPIC).unwrap();
+        assert_eq!(logs.staged_topics().unwrap(), []);
+        assert!(!left.exists());
     }
 
     #[test]

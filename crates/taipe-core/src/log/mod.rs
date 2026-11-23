@@ -186,6 +186,25 @@ pub trait Logs {
     /// Returns every topic that has a log, in order.
     fn topics(&self) -> Result<Vec<TopicId>, StorageError>;
 
+    /// Returns the log an unarchive of `topic` stores into, apart from the
+    /// topic's log, creating it empty if there is none.
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError>;
+
+    /// Moves the staged log of `topic` into place as the topic's log, in
+    /// place of any log the topic has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the topic has no staged log, or the move
+    /// fails.
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError>;
+
+    /// Removes the staged log of `topic` and every entry in it, if it has
+    /// one, or what a removal cut short left of it.
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError>;
+
+    /// Returns every topic that has a staged log, in order.
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError>;
 }
 
 pub trait LogRead {
