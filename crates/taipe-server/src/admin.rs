@@ -133,7 +133,7 @@ impl Serving<'_> {
                 return Ok(());
             }
             let deadline = (!admin.holds_operation()).then(|| answered + self.timeout);
-            match connection.wait(self.stop, self.listener, deadline)? {
+            match Wait::on(&connection.stream, self.stop, Some(self.listener), deadline)? {
                 Wait::Readable => {}
                 Wait::Arrived => {
                     self.end_as_busy();
@@ -181,7 +181,7 @@ struct Connection {
 }
 
 /// What happened while the server waited on a connection.
-enum Wait {
+pub(crate) enum Wait {
     Readable,
     /// Another connection arrived on the listener.
     Arrived,
@@ -201,45 +201,52 @@ impl Connection {
         self.server.close(reason);
         self.send()
     }
+}
 
-    /// Waits until the stream has something to read, `stop` turns
-    /// readable, another connection arrives on `listener`, or `deadline`
-    /// passes, if there is one.
-    fn wait(
-        &self,
+impl Wait {
+    /// Waits until `stream` has something to read, `stop` turns readable,
+    /// another connection arrives on `listener` if one is given, or
+    /// `deadline` passes, if there is one.
+    pub(crate) fn on(
+        stream: &UnixStream,
         stop: BorrowedFd<'_>,
-        listener: &UnixListener,
+        listener: Option<&UnixListener>,
         deadline: Option<Instant>,
-    ) -> io::Result<Wait> {
+    ) -> io::Result<Self> {
         loop {
             let left = match deadline {
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Ok(Wait::Late);
+                        return Ok(Self::Late);
                     }
                     Some(Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?)
                 }
                 None => None,
             };
-            let mut polled = [
-                PollFd::new(&self.stream, PollFlags::IN),
+            let mut polled = vec![
+                PollFd::new(stream, PollFlags::IN),
                 PollFd::new(&stop, PollFlags::IN),
-                PollFd::new(listener, PollFlags::IN),
             ];
+            if let Some(listener) = listener {
+                polled.push(PollFd::new(listener, PollFlags::IN));
+            }
             match poll(&mut polled, left.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
             }
             if !polled[1].revents().is_empty() {
-                return Ok(Wait::Stop);
+                return Ok(Self::Stop);
             }
             if !polled[0].revents().is_empty() {
-                return Ok(Wait::Readable);
+                return Ok(Self::Readable);
             }
-            if !polled[2].revents().is_empty() {
-                return Ok(Wait::Arrived);
+            if polled
+                .get(2)
+                .is_some_and(|arrived| !arrived.revents().is_empty())
+            {
+                return Ok(Self::Arrived);
             }
         }
     }
