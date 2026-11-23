@@ -186,13 +186,13 @@ reads what the other writes
 - The backup server checks what a request stores as a section and writes
   it to `incoming/` as batches, numbered from 0 in the section's order.
 - A batch names its operation, its topic, its number and the LSN and
-  topic chain it continues. It holds
-  entries as a backup holds them, and the last batch of a section names
-  the section's end.
-- The backup server ends a batch after the entry that brings what its entries keep to `backup.batch_bytes` or
-  more. It writes a batch only while the batches in `incoming/` hold
-  less than `backup.incoming_bytes` in all, or none is there, and
-  otherwise waits for the ingest worker ([operations.md](../operations.md)).
+  topic chain it continues. It holds entries as a backup holds them, and
+  the last batch of a section names the section's end.
+- The backup server ends a batch after the entry that brings its entries,
+  encoded, to `backup.batch_bytes` or more. It writes a batch only while
+  the batches in `incoming/` hold less than `backup.incoming_bytes` in
+  all, or none is there, and otherwise waits for the ingest worker
+  ([operations.md](../operations.md)).
   A worker that stores no more of the section for as long as a connection
   may idle fails the request as unavailable, and the batches of the
   section are removed.

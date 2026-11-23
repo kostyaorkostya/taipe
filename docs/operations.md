@@ -37,7 +37,7 @@ and how to turn each on.
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving. | unset |
-| `backup.batch_bytes` | Bytes of entries past which the backup server ends a batch of a restore or an unarchiving. A batch passes it by at most its last entry, at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
+| `backup.batch_bytes` | Bytes of encoded entries past which the backup server ends a batch of a restore or an unarchiving. A batch passes it by at most its last entry, at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
 | `backup.incoming_bytes` | Bytes of batches the backup server lets wait in `incoming/` for the ingest worker, on disk. At least `backup.batch_bytes`. | 64 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |

@@ -29,7 +29,7 @@ pub struct Backup<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Batching {
-    /// Bytes of kept entries past which a batch ends.
+    /// Bytes of encoded entries past which a batch ends.
     #[serde(default = "Batching::default_batch_bytes")]
     pub batch_bytes: u64,
     /// Bytes of batches that may wait in the handover.
@@ -74,7 +74,8 @@ struct Storing {
     section: Section,
     fold: Fold,
     batch: Batch,
-    kept: u64,
+    /// Bytes of the batch's entries, encoded.
+    bytes: u64,
     /// A batch ended and not yet handed over, for want of room.
     pending: Option<Batch>,
     /// The number of the section's last batch, once its end arrived.
@@ -190,7 +191,7 @@ impl<'a> Backup<'a> {
                 entries: Vec::new(),
                 end: None,
             },
-            kept: 0,
+            bytes: 0,
             pending: None,
             last: None,
             stored: None,
@@ -220,9 +221,11 @@ impl<'a> Backup<'a> {
                     .fold
                     .check(&entry)
                     .map_err(|error| invalid(&error))?;
-                storing.kept = storing.kept.saturating_add(entry.kept.len());
+                let encoded = postcard::experimental::serialized_size(&entry)
+                    .map_err(|error| Self::unavailable(StorageError::new(error)))?;
+                storing.bytes = storing.bytes.saturating_add(encoded as u64);
                 storing.batch.entries.push(entry);
-                if storing.kept >= self.batching.batch_bytes {
+                if storing.bytes >= self.batching.batch_bytes {
                     storing.end_batch(None);
                 }
             }
@@ -465,7 +468,7 @@ impl Storing {
             self.last = Some(ended.number);
         }
         ended.end = end;
-        self.kept = 0;
+        self.bytes = 0;
         self.pending = Some(ended);
     }
 }
