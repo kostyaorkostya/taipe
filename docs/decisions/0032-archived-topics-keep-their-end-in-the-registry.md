@@ -23,15 +23,17 @@ either archived or live. [spec/backup.md](../spec/backup.md) and
 - Leaving the unarchived topic read-only. An unarchived topic is live,
   written as before.
 - Removing the log as soon as the archive file is written. The admin CLI
-  asks first, and without an answer leaves the topic archiving with its
-  log, to be completed later against the same file.
+  asks first, and without a yes ends the archiving, which leaves the
+  topic live with its log
+  ([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
 
 ## Consequences
 
 - An archived topic's entries are in the operator's keeping, not the
   server's, and no backup holds them.
-- An archiving topic is still read and searched, and its collectors are
-  denied. An archived or unarchiving topic is neither read nor searched.
+- A topic being archived is still read and searched, and its collectors
+  are denied. An archived topic is neither read nor searched, also while
+  it is being unarchived.
 - The record of each archive is a change in the audit log, so a backup of
   the registry can check every archive file.
 - A log is removed for an archived topic only when it ends at the record
@@ -39,8 +41,8 @@ either archived or live. [spec/backup.md](../spec/backup.md) and
 
 ## Invariants
 
-- No entry is stored in a topic that is not live, except by a restore or
-  an unarchive, and an unarchived log becomes the topic's only by a
-  change to the registry.
-- A `CompleteArchive` completes only the `ArchiveTopic` whose number it
-  names, which is the one the ingest worker stopped for.
+- No entry is stored in a topic that is not live, except by an
+  unarchive, and an unarchived log becomes the topic's only by a change
+  to the registry.
+- The end an `ArchiveTopic` records is one the ingest worker stopped at
+  for the operation that the change completes.

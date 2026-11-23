@@ -134,7 +134,7 @@ Log:
 
 Backups and archives:
 
-- A backup reads the registry after every log's end, so the registry it
+- The registry does not change during a backup, so the registry a backup
   holds names every identity and topic its logs hold
   ([spec/backup.md](spec/backup.md),
   [ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
@@ -144,10 +144,14 @@ Backups and archives:
   [ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - With one build, unchanged storage backs up to the same bytes, and so
   does what a backup restored ([spec/backup.md](spec/backup.md)).
-- Only a live topic is written, except by a restore, which also writes an
-  archiving topic's log, and an unarchive, which writes an unarchiving
-  topic's staged log ([spec/registry.md](spec/registry.md),
+- Only a live topic is written, except by an unarchive, which writes an
+  archived topic's staged log ([spec/registry.md](spec/registry.md),
   [spec/backup.md](spec/backup.md)).
+- The server runs one operation at a time, and the registry does not
+  change during one but by the change that completes it. An archiving or
+  an unarchiving that does not complete leaves its topic as it was
+  ([spec/registry.md](spec/registry.md),
+  [ADR 0033](decisions/0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
 
 Index and search:
 

@@ -41,6 +41,7 @@ server's place.
 Requests on the backup socket are not authorized by an ACL server: its
 file permissions are the access control, as for the admin socket
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
-What it may write is bounded by the registry and the server's mode
-instead: an unarchive only into a topic the registry marks unarchiving,
-and a restore only in restore mode.
+What it may read and write is bounded by the operation in progress and
+the server's mode instead: an unarchive only of the topic the operation
+names, and a restore only in restore mode
+([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)).

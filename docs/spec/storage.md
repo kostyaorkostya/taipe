@@ -140,14 +140,16 @@ each has exactly one writing process
   with, and its frame carries neither the dictionary's id nor the content
   size, which the row holds. A dictionary records the LSN of the last
   entry before it, so that a backup places it among the entries.
-- A log of an archiving topic records the LSN and topic chain at which
-  its writer stopped, and the number of the `ArchiveTopic` it stopped
-  for. The writer stores nothing past them and trains no dictionary;
-  cancelling the archive removes the record ([backup.md](backup.md)).
+- The log of a topic being archived records the LSN and topic chain at
+  which its writer stopped, and the id of the operation it stopped for.
+  While the log holds that record the writer stores nothing and trains no
+  dictionary, and it removes the record once no operation archives the
+  topic ([backup.md](backup.md)).
 - A batch in `incoming/` is written whole under a staging name and
   renamed into place, so the ingest worker never reads one half written.
-  It names its topic and the LSN and topic chain it continues, and the
-  ingest worker stores it only where the log ends there.
+  It names its operation, its topic and the LSN and topic chain it
+  continues, and the ingest worker stores it only where the log ends
+  there.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).
@@ -174,6 +176,8 @@ each has exactly one writing process
   inode, and open the new one if not. A control database restored from a
   backup while the server runs is read and written at once.
 - A reader tells a change by `PRAGMA data_version`.
+- The operation in progress is a row of its own, outside the tables the
+  audit log folds into ([registry.md](registry.md)).
 
 ## Index database
 

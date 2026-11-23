@@ -20,10 +20,10 @@ decision records; this file states the positions and links both.
 - The server host and whoever can open the admin socket there. That holder
   has every capability; the socket's file permissions are the access
   control ([ADR 0022](decisions/0022-admin-is-a-unix-socket.md)).
-- Whoever can open the backup socket. That holder reads every topic's log,
-  and writes only what the registry and the server's mode admit: a
-  restore in restore mode, and an unarchive of a topic the admin socket
-  marked unarchiving
+- Whoever can open the backup socket. That holder reads and writes only
+  within an operation, which only the admin socket begins: it reads the
+  logs a backup or an archiving covers, and writes a restore in restore
+  mode and an unarchive of the topic the operation names
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - The backup a restore is given. A full restore stores what it holds,
   checked only against the ends it names itself.
@@ -134,12 +134,11 @@ is not done.
 
 ### Compromised backup server
 
-Reads every log and the control database, which whoever opens the backup
-socket can already read through it, and writes only `incoming/`. The
-ingest worker stores its batches only as a restore in restore mode, when
-no network listener runs, or as an unarchive into a topic the admin
-socket marked unarchiving, where nothing but the archived entries end at
-the recorded topic chain. It cannot change the registry, and the network
+Reads every log and the control database, and writes only `incoming/`.
+The ingest worker stores its batches only within an operation the admin
+server recorded: as a restore in restore mode, when no network listener
+runs, or as an unarchive of the topic the operation names, where nothing
+but the archived entries end at the recorded topic chain. It cannot change the registry, and the network
 does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 

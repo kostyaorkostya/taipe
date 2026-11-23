@@ -15,16 +15,18 @@ from the backup rather than done again.
 
 ## Considered options
 
-- One point in time across every database. Not needed: the registry never
-  drops a row, so one read after every log's end is fixed holds every
-  identity and topic those logs name, and each log is consistent on its
-  own.
+- One point in time across every database. Not needed: the registry does
+  not change while a backup is made
+  ([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)),
+  so it holds every identity and topic the logs name, and each log is
+  consistent on its own.
 - Restoring through the ingest listener, with an identity allowed to write
   every topic. An empty data directory holds no identity, and such an
   identity would reach across topics
   ([ADR 0001](0001-topic-is-the-isolation-unit.md)).
-- The admin server serving a backup's entries. It serves one connection at
-  a time, so a long backup would hold up a revocation.
+- The admin server serving a backup's entries. The writer of the control
+  database would then open every log; the backup server is a unit of
+  isolation.
 - The ingest front serving the backup socket and the ingest worker
   answering it. A compromised ingest front, which the network reaches,
   could then read every topic.
@@ -51,9 +53,9 @@ from the backup rather than done again.
   to see them stored
   ([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 - Bulk reads stay off the ingest worker.
-- A backup keeps each log open from reading its end until it has read
-  the log, so a topic deleted or archived meanwhile is still backed up
-  whole, and no change to the registry waits for a backup.
+- A change to the registry waits for a backup, or takes interrupting it,
+  so no topic is deleted or archived while it is backed up and a backup
+  holds no log open between its requests.
 - A dictionary is backed up with its log, so restored entries compress as
   the originals did and the log's trainable bytes are the same.
 - Indexes are not backed up: the indexer rebuilds them from the restored
@@ -69,4 +71,4 @@ from the backup rather than done again.
 
 - With one build, backing up unchanged storage twice gives the same
   bytes, and so does backing up what a backup restored.
-- The registry of a backup is read after every log's end is fixed.
+- The registry does not change while a backup is made.

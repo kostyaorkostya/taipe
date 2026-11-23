@@ -195,6 +195,10 @@ bytes and compresses the lines, in one transaction.
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken
   from a log.
+- A log that records where its writer stopped, for a topic being
+  archived, stores nothing and trains nothing: an append to it fails
+  with an error of its own, and it still answers reads
+  ([backup.md](backup.md)).
 
 ## Stubs
 

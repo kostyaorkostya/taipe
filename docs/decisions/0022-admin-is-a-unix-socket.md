@@ -29,9 +29,11 @@ topic takes an identity, as for any other client.
 
 ## Update, 2026-11-22
 
-The admin socket also takes the changes that archive and unarchive a
-topic, and the replay of a backup's audit log in restore mode. Topics'
-content is read and written without an identity, but through the backup
-socket, not this one, so that a holder of one socket need not hold the
-other ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md),
+The admin socket also begins every operation, takes the changes that
+archive and unarchive a topic, and the replay of a backup's audit log in
+restore mode. Topics' content is read and written without an identity,
+but through the backup socket, not this one, and only within an
+operation this one began
+([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md),
+[ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md),
 [ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md)).

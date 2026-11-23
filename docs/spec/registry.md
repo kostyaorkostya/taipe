@@ -18,8 +18,8 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 - An id is 16 random bytes from the operating system's random source,
   made by whoever applies the change
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
-- A topic is in one of five states: live, archiving, archived,
-  unarchiving or deleted. Only a live topic is written
+- A topic is in one of three states: live, archived or deleted. Only a
+  live topic is written, and not while it is being archived
   ([backup.md](backup.md)).
 - A name is not empty and is at most 128 bytes (`MAX_NAME_BYTES`). Names
   are unique among topics not deleted and among live identities, so the
@@ -60,28 +60,18 @@ refuse alike, and a refused change stores nothing. The changes and what
 | `RenameTopic` | the name is valid; the topic is not deleted; no other topic not deleted has the name |
 | `DeleteTopic` | the topic is not deleted |
 | `ArchiveTopic` | the topic is live |
-| `CompleteArchive` | the topic is archiving, under the number the change names |
-| `CancelArchive` | the topic is archiving |
 | `UnarchiveTopic` | the topic is archived |
-| `CompleteUnarchive` | the topic is unarchiving |
-| `CancelUnarchive` | the topic is unarchiving |
 | `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; a topic is named exactly when the capabilities include `read`, `search` or `write`, and it is not deleted |
 | `SetCapabilities` | the identity is live; the capabilities are not empty; they include `read`, `search` or `write` only if the identity has a topic |
 | `RevokeIdentity` | the identity is live |
 
 - `DeleteTopic` marks the topic deleted and revokes every identity of it,
   as one change.
-- `ArchiveTopic` marks a topic archiving and `CancelArchive` live again.
-  `CompleteArchive` marks it archived and records the LSN and topic chain
-  at which its log ended. `UnarchiveTopic` marks it unarchiving,
-  `CancelUnarchive` archived again, and `CompleteUnarchive` live. The
-  recorded end stays with the topic from `CompleteArchive` until
-  `CompleteUnarchive`. [backup.md](backup.md) states what each process
-  does at each.
-- The registry numbers the `ArchiveTopic` changes of each topic from 1,
-  and its `UnarchiveTopic` changes likewise. `CompleteArchive` names the
-  number of the `ArchiveTopic` it completes, so an archive file written
-  before a `CancelArchive` cannot complete a later one.
+- `ArchiveTopic` marks a topic archived and records the LSN and topic
+  chain it names, at which the topic's log ended. `UnarchiveTopic` marks
+  it live and drops the recorded end. Each completes an operation (see
+  Operations), and [backup.md](backup.md) states what each process does
+  before and after it.
 - An id or a key that the registry ever held is refused, including those
   of deleted topics and revoked identities.
 - A public key of small order is refused whether the identity is issued
@@ -102,8 +92,41 @@ refuse alike, and a refused change stores nothing. The changes and what
   change, or one the store fails to apply, changes and records nothing.
 - A restore replays a backup's audit records: each is applied with its
   own `seq`, time and user, if its `seq` is one past the last applied and
-  `check` admits its change. The admin server takes a replay only in
-  restore mode, and no other change there ([backup.md](backup.md)).
+  `check` admits its change. The admin server takes a replay only within
+  a restore, and no other change in restore mode
+  ([backup.md](backup.md)).
+
+## Operations
+
+The operator runs one command at a time, and a backup, a restore, an
+archiving or an unarchiving in progress is an operation
+([ADR 0033](../decisions/0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
+
+- The admin server begins an operation on a request of the connection it
+  serves, and records it in the control database: an id of 16 random
+  bytes, its kind and, for an archiving or an unarchiving, its topic. At
+  most one is recorded.
+- It begins a backup at any time outside restore mode, an archiving for
+  a live topic, an unarchiving for an archived one, and a restore only
+  in restore mode and only while the audit log is empty.
+- The record is not a change. The audit log does not hold it, and
+  neither does a backup. A `Registry` value carries the operation in
+  progress beside the topics and identities, so every reader of the
+  control database reads it with the registry it belongs to.
+- An operation ends when its connection ends, however it ends, and when
+  the change that completes it commits, in that change's transaction.
+  The admin server removes an operation it finds recorded when it
+  starts, since no connection holds it.
+- A connection holds at most one operation. Within it the admin server
+  takes reads, and no change but the one that completes it:
+  `ArchiveTopic` for an archiving of that topic, `UnarchiveTopic` for an
+  unarchiving of it, replays for a restore, none for a backup. It takes
+  `ArchiveTopic`, `UnarchiveTopic` and replays in no other way.
+- That a change completes an operation is the admin server's rule and
+  not `check`'s, so that a replayed `ArchiveTopic` is admitted by the
+  topic's state alone.
+- [wire.md](wire.md) states what a second connection gets while one is
+  served.
 
 ## Issuing and granting
 
@@ -128,8 +151,8 @@ or denies:
 - a revoked identity;
 - an identity that lacks the capability;
 - an identity whose topic is deleted;
-- `Write` on a topic that is not live, and every access on a topic that
-  is archived or unarchiving.
+- `Write` on a topic that the operation in progress archives, and every
+  access on a topic that is archived.
 
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
@@ -178,12 +201,12 @@ A topic exists when the registry holds it, and is deleted by the
 - Removal is asked of every deleted topic, so one cut short is finished
   later; it is idempotent.
 - The ingest worker creates a log only for a live topic the registry
-  holds, besides a restore's log of an archiving topic and an unarchive's
-  staged log, and in restore mode only for a section it is sent
-  ([backup.md](backup.md)). No request can make it create one for any
-  other topic.
-- A log is also removed for a topic marked archived, once the log ends at
-  the recorded end; one that ends elsewhere is reported and kept
+  holds, besides an unarchive's staged log, and in restore mode only for
+  a section it is sent ([backup.md](backup.md)). No request can make it
+  create one for any other topic.
+- A log is also removed for a topic marked archived that no operation in
+  progress unarchives, once the log ends at the recorded end; one that
+  ends elsewhere is reported and kept
   ([ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - No message carries a registry change between processes: each reader
   sees it by reading the control database

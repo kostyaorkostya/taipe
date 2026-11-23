@@ -46,6 +46,9 @@ what a restore or an unarchive stores, as batches the ingest worker reads
 and stores in the logs; the backup server reads the logs to see them
 stored, and no message passes between the two
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
-The ingest worker acknowledges that an archiving topic is no longer
+The ingest worker acknowledges that a topic being archived is no longer
 written by a record in its log
 ([ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md)).
+The operation in progress reaches the backup server and the ingest
+worker the same way, as a row of the control database that each reads
+([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)).

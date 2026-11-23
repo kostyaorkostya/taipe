@@ -280,8 +280,8 @@ are removed.
 _Avoid_: tombstone, removed topic
 
 **Live topic**:
-A topic that is not deleted, archived, or being archived or unarchived:
-the only kind that collectors write.
+A topic that is neither deleted nor archived: the only kind that
+collectors write, and not while it is being archived.
 _Avoid_: live for a topic that is merely not deleted
 
 **Orphan**:
@@ -290,9 +290,8 @@ A log whose topic the registry does not hold. It is reported and kept.
 ### Backup and archive
 
 **Backup**:
-A file holding the registry and the log of every live or archiving
-topic, each as it
-was at a point of its own, from which the whole storage is restored.
+A file holding the registry and the log of every live topic, each log as
+it was at a point of its own, from which the whole storage is restored.
 _Avoid_: snapshot, dump
 
 **Restore**:
@@ -302,6 +301,12 @@ _Avoid_: recovery, import, restore for an unarchive
 **Restore mode**:
 The server started for a restore: it serves the admin socket and the
 backup socket, and no listener on the network.
+
+**Operation**:
+A backup, a restore, an archiving or an unarchiving in progress, which
+one admin connection holds. The server runs one at a time.
+_Avoid_: job, task, session, attempt, operation for a change to the
+registry
 
 **Archive**:
 To take a topic out of the server: its writes stop, its log is written to
@@ -553,6 +558,8 @@ _Avoid_: ingestion for the ingest service
   which form a **Group**.
 - A **Front** answers one **Listener**; the **Admin server** answers the
   **Admin socket**, and the **Backup server** the **Backup socket**.
+- An **Operation** begins and ends on the **Admin socket**; the **Backup
+  socket** serves only requests of the operation in progress.
 - A **Backup** holds the **Registry** and the **Log** of every **Live
   topic** and of every topic being archived; an **Archive file** holds the log of one topic, which the
   registry then marks an **Archived topic**.

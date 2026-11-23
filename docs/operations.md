@@ -175,11 +175,11 @@ starter.
   the server stops. A stale socket at that path, one where connecting is
   refused, is removed first; one another server still listens on stops the
   start.
-- The backup socket. Whoever can open it reads every topic's log, and
-  writes logs only in restore mode or for a topic being unarchived, so
-  its file permissions are the access control, as the admin socket's
-  are. It may be given to a user that makes backups and holds no admin
-  socket. A socket the starter binds at `listen.backup` is kept as the
+- The backup socket. Whoever can open it reads and writes topics' logs
+  within an operation, so its file permissions are the access control,
+  as the admin socket's are. Every operation begins on the admin socket,
+  so a backup needs both. A socket the starter binds at `listen.backup`
+  is kept as the
   one at `listen.admin` is.
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
@@ -200,14 +200,15 @@ starter.
 backup socket; its `--help` has the commands. What they hold and do is in
 [spec/backup.md](spec/backup.md).
 
+- One command runs at a time. A backup, a restore, an archiving and an
+  unarchiving each hold the admin socket until they end, and any other
+  `taipe-server admin` command is refused as busy meanwhile. A change
+  that cannot wait, such as a revocation, takes interrupting the command
+  in progress, which leaves nothing behind but a file to delete.
 - A backup runs while the server serves, and writes to a file or to
   standard output, so it can be piped to an encrypting tool. Encrypting
   and signing backups and archive files is the operator's job: they hold
   every entry, and the secrets redaction missed.
-- A backup keeps open three files of each topic's log until it has read
-  the log, so the backup server raises its soft limit on open files to
-  its hard limit; a data directory of many topics needs a hard limit
-  above three times their number (`LimitNOFILE=`).
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket and the backup socket and no network listener.
@@ -219,13 +220,14 @@ backup socket; its `--help` has the commands. What they hold and do is in
 - Archiving writes the archive file to a path, not to standard output,
   since the topic's log is removed once the file is written and checked.
   On a terminal the admin CLI asks before it lets the log be removed;
-  `--yes` answers for it. Without either it stops with the file written
-  and checked and the topic archiving, and completing the archive later
-  checks the same file again first. The archive file is then the only
-  copy of the topic's entries; no backup holds them.
+  `--yes` answers for it. Without either, and whenever the command is
+  interrupted or fails, the topic is live and written as before, and the
+  file archives nothing. Once archived, the archive file is the only copy
+  of the topic's entries; no backup holds them.
 - Unarchiving runs while the server serves. The topic stays denied until
   the archive file's entries are stored and end where the registry says,
-  and is then read, searched and written as before.
+  and is then read, searched and written as before. An unarchiving that
+  is interrupted or fails leaves the topic archived.
 - `taipe-server print <file>` prints a backup or an archive file as JSON
   lines, and `--salvage` goes on past chunks that do not check.
 

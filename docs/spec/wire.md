@@ -309,19 +309,29 @@ Rules common to every protocol:
 - A request the registry refuses is answered with the refusal and changes
   nothing. One the server cannot read as sent is answered `INVALID` and
   never carried out. [Registry](registry.md) states the refusals.
-- The server serves one connection at a time. It ends with `IDLE` one
-  that has not completed its next request 30 s after it connected or was
-  last answered, or that takes 30 s to read what it is sent. Told to
-  stop, it ends the connection in progress with `SHUTDOWN`.
+- The server serves one connection at a time, and while it serves one it
+  accepts any other and ends it at once with `BUSY`
+  ([ADR 0033](../decisions/0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
+- It ends with `IDLE` a connection that has not completed its next
+  request 30 s after it connected or was last answered, unless the
+  connection holds an operation ([registry.md](registry.md)), and one
+  that takes 30 s to read what it is sent. Told to stop, it ends the
+  connection in progress with `SHUTDOWN`.
 
 ### Backup
 
 - The backup socket carries the same messages and request layer as the
   admin socket, without Noise, and the server sends no hello.
-- A request names the topic it reads or stores, and an entry names its
-  stream's identity ([backup.md](backup.md)).
-- An entry longer than a message travels in pieces, as an append's lines
-  do, both in what the server sends and in what a restore stores.
+- A request names its operation and the topic it reads or stores, and an
+  entry names its stream's identity ([backup.md](backup.md)).
+- A record travels as a message declaring its encoded length, then data
+  messages holding exactly that many bytes, as an append's lines do, both
+  in what the server sends and in what a restore or an unarchiving
+  stores. A receiver refuses a length above its bound before it buffers
+  any of it.
+- A read is answered with the records it yields and then its response,
+  which says where it stopped. A store is its request, the section's
+  records, and one response.
 - The server serves one connection at a time, and ends one that is idle
   as the admin server does.
 
