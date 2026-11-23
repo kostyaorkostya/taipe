@@ -23,6 +23,24 @@ impl SqliteReader {
     ///
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
+    /// Opens the log at `path` as [`open`](Self::open) does, refusing one
+    /// that holds another topic's log than `topic`'s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if it cannot be opened or holds another
+    /// topic's log.
+    pub fn open_for(path: &Path, topic: TopicId) -> Result<Self, StorageError> {
+        let log = Self::open(path)?;
+        if log.topic() != topic {
+            return Err(StorageError::new(format!(
+                "{} holds the log of another topic",
+                path.display()
+            )));
+        }
+        Ok(log)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
         retry_recovery(|| {

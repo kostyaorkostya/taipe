@@ -83,13 +83,7 @@ impl Readers for SqliteReaders {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let file = Self::file_at(&path)?;
-                let log = SqliteReader::open(&path)?;
-                if log.topic() != topic {
-                    return Err(StorageError::new(format!(
-                        "{} holds the log of another topic",
-                        path.display()
-                    )));
-                }
+                let log = SqliteReader::open_for(&path, topic)?;
                 entry.insert(Held {
                     database: log,
                     file,

@@ -82,13 +82,7 @@ impl Indexes for SqliteIndexes {
                 let path = log_path(&self.data, topic);
                 let file = layout::file_id(&path)?
                     .ok_or_else(|| StorageError::new(format!("{} vanished", path.display())))?;
-                let log = SqliteReader::open(&path)?;
-                if log.topic() != topic {
-                    return Err(StorageError::new(format!(
-                        "{} holds the log of another topic",
-                        path.display()
-                    )));
-                }
+                let log = SqliteReader::open_for(&path, topic)?;
                 let index_path = index_path(&self.data, topic);
                 let index = if layout::is_file(&index_path)? {
                     SqliteIndex::open(&index_path)?

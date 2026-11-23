@@ -85,13 +85,7 @@ impl Logs for SqliteLogs {
                 if !layout::is_file(&path)? {
                     create_in_place(&path, |staging| SqliteLog::create(staging, topic).map(drop))?;
                 }
-                let log = SqliteLog::open(&path)?;
-                if log.topic() != topic {
-                    return Err(StorageError::new(format!(
-                        "{} holds the log of another topic",
-                        path.display()
-                    )));
-                }
+                let log = SqliteLog::open_for(&path, topic)?;
                 entry.insert(log)
             }
         };
@@ -129,13 +123,7 @@ impl Logs for SqliteLogs {
                 if !layout::is_file(&path)? {
                     return Ok(None);
                 }
-                let log = SqliteLog::open(&path)?;
-                if log.topic() != topic {
-                    return Err(StorageError::new(format!(
-                        "{} holds the log of another topic",
-                        path.display()
-                    )));
-                }
+                let log = SqliteLog::open_for(&path, topic)?;
                 entry.insert(log)
             }
         };
