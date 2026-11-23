@@ -19,10 +19,6 @@ pub struct SqliteReader {
 }
 
 impl SqliteReader {
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if the database does not exist, cannot be
-    /// opened, or has a schema other than the current one.
     /// Opens the log at `path` as [`open`](Self::open) does, refusing one
     /// that holds another topic's log than `topic`'s.
     ///
@@ -41,6 +37,10 @@ impl SqliteReader {
         Ok(log)
     }
 
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database does not exist, cannot be
+    /// opened, or has a schema other than the current one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
         retry_recovery(|| {

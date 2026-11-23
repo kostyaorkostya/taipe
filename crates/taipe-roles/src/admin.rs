@@ -402,7 +402,6 @@ impl<'a> Admin<'a> {
     }
 }
 
-/// Returns random bytes from the operating system, for an id or a key.
 impl Drop for Admin<'_> {
     fn drop(&mut self) {
         if let Some(operation) = self.operation.take() {
@@ -414,6 +413,7 @@ impl Drop for Admin<'_> {
     }
 }
 
+/// Returns random bytes from the operating system, for an id or a key.
 fn random<const N: usize>() -> Result<[u8; N], Failure> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| {

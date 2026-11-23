@@ -1355,9 +1355,6 @@ impl KeyFile {
     }
 }
 
-/// Returns the Unix socket `name`, the admin or the backup socket: the one
-/// socket activation handed over, or else one bound at `configured`, and then
-/// its path, to remove once the server stops; `None` if neither gives one.
 /// Returns where `listener` listens, or `none` without one.
 fn address(listener: Option<&TcpListener>) -> String {
     match listener.map(TcpListener::local_addr) {
@@ -1367,6 +1364,9 @@ fn address(listener: Option<&TcpListener>) -> String {
     }
 }
 
+/// Returns the Unix socket `name`, the admin or the backup socket: the one
+/// socket activation handed over, or else one bound at `configured`, and then
+/// its path, to remove once the server stops; `None` if neither gives one.
 fn unix_listener(
     activated: &mut Inherited,
     name: &'static str,

@@ -60,8 +60,6 @@ pub enum Handed {
     },
 }
 
-/// The backup server's side of the handover: it puts batches and reads the
-/// ingest worker's outcomes.
 /// What the ingest worker recorded of an operation's batches, which the
 /// backup server and the admin server read.
 pub trait Outcomes {
@@ -74,6 +72,8 @@ pub trait Outcomes {
     ) -> Result<Option<Outcome>, StorageError>;
 }
 
+/// The backup server's side of the handover: it puts batches and reads the
+/// ingest worker's outcomes.
 pub trait Handover: Outcomes {
     /// # Errors
     ///

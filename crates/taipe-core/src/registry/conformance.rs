@@ -92,7 +92,6 @@ pub trait Registries {
 
 const AT: Timestamp = Timestamp(1_000);
 
-#[must_use]
 /// A registry whose every read fails.
 pub struct Unreadable;
 
@@ -102,6 +101,7 @@ impl super::RegistryRead for Unreadable {
     }
 }
 
+#[must_use]
 pub fn topic_id(n: u8) -> TopicId {
     TopicId([n; 16])
 }
