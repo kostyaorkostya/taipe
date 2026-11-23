@@ -20,6 +20,7 @@ use taipe_core::search::{Interrupt, Query, Search};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
+use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::front::{self, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
@@ -369,8 +370,10 @@ fn a_log_removal_cut_short_is_finished_by_the_next_sync() {
     let staged = interrupt_removal(&log_path(data.path(), TOPIC));
 
     let mut reader = SqliteRegistryReader::new(data.path());
+    let mut handover = MemoryHandover::default();
     let mut worker =
-        taipe_roles::ingest::Worker::new(&mut logs, &mut reader, ingest_config()).unwrap();
+        taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, ingest_config())
+            .unwrap();
     let synced = worker.sync();
     assert!(synced.failed.is_empty(), "{:?}", synced.failed);
     assert!(!staged.exists());
@@ -597,6 +600,25 @@ fn a_verifier_waits_between_passes() {
     };
     assert!(config("1s").is_ok());
     assert!(matches!(config("0s"), Err(ConfigError::VerifierEvery)));
+}
+
+#[test]
+fn the_batches_waiting_for_the_ingest_worker_hold_one_at_least() {
+    let config = |batch: u64, incoming: u64| {
+        server_config(&format!(
+            "{LEAST}[backup]\nbatch_bytes = {batch}\nincoming_bytes = {incoming}\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    assert!(config(1, 1).is_ok());
+    assert!(matches!(config(0, 1), Err(ConfigError::ZeroBatch)));
+    assert!(matches!(config(2, 1), Err(ConfigError::IncomingBelowBatch)));
+    let defaults = server_config(LEAST).unwrap().backup;
+    assert_eq!(
+        (defaults.batch_bytes, defaults.incoming_bytes),
+        (1 << 20, 64 << 20)
+    );
 }
 
 #[test]

@@ -7,12 +7,17 @@ use taipe_core::registry::{
 };
 use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
-use taipe_roles::backup::Backup;
+use taipe_roles::backup::{Backup, Batching};
+use taipe_roles::handover::MemoryHandover;
 use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
 const OPERATION: OperationId = OperationId([7; 16]);
+const BATCHING: Batching = Batching {
+    batch_bytes: 1 << 20,
+    incoming_bytes: 64 << 20,
+};
 
 fn registry(topics: &[TopicId]) -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
@@ -39,7 +44,8 @@ fn answer(
     request: &BackupRequest,
 ) -> (Vec<Record>, Result<BackupAnswer, Failure>) {
     let mut reader = registry.reader();
-    let mut backup = Backup::new(readers, &mut reader);
+    let mut handover = MemoryHandover::default();
+    let mut backup = Backup::new(readers, &mut reader, &mut handover, BATCHING);
     let mut yielded = Vec::new();
     let answer = backup.answer(operation, request, &mut |record| yielded.push(record));
     (yielded, answer)
@@ -311,7 +317,8 @@ impl RegistryRead for Unreadable {
 fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
     let mut readers = MemoryReaders::default();
     let mut unreadable = Unreadable;
-    let mut backup = Backup::new(&mut readers, &mut unreadable);
+    let mut handover = MemoryHandover::default();
+    let mut backup = Backup::new(&mut readers, &mut unreadable, &mut handover, BATCHING);
     assert_eq!(
         backup.answer(OPERATION, &read_end(TOPIC), &mut |_| {}),
         Err(Failure::Unavailable)
@@ -339,7 +346,8 @@ fn a_log_that_cannot_be_opened_fails_the_request_as_unavailable() {
     backup(&mut registry);
     let mut reader = registry.reader();
     let mut unopenable = Unopenable;
-    let mut backup = Backup::new(&mut unopenable, &mut reader);
+    let mut handover = MemoryHandover::default();
+    let mut backup = Backup::new(&mut unopenable, &mut reader, &mut handover, BATCHING);
     for request in [read_end(TOPIC), read(TOPIC, 0, 1)] {
         assert_eq!(
             backup.answer(OPERATION, &request, &mut |_| {}),

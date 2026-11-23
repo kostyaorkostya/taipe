@@ -17,6 +17,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_ipc::{BuildId, Client};
 use taipe_redact::Rule;
+use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{
     Append, AppendError, Config, Head, Ingest, LogError, Service, Stored, Train, TrainError, Worker,
 };
@@ -110,7 +111,8 @@ fn entries(logs: &MemoryLogs, topic: TopicId) -> Vec<Entry> {
 fn appends_continue_the_head_they_report() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
@@ -128,7 +130,8 @@ fn appends_continue_the_head_they_report() {
 fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
     let sent = after(log::Head::empty(0), &["one\n"]);
     let head = committed(worker.append(append(TOPIC, &stream, sent.clone())));
@@ -149,7 +152,8 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
 fn a_corrupt_append_is_refused() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let mut corrupt = after(log::Head::empty(0), &["one\n"]);
     let computed = corrupt.after;
     corrupt.after = Digest::of(b"something else");
@@ -169,7 +173,8 @@ fn a_corrupt_append_is_refused() {
 fn a_topic_without_a_log_is_refused() {
     let mut logs = memory(&[]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(
@@ -228,7 +233,8 @@ impl Logs for Broken {
 fn storage_failures_reach_the_caller() {
     let mut broken = Broken;
     let mut registry = registry(&[TOPIC]).reader();
-    let mut worker = Worker::new(&mut broken, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut broken, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
     let failed = LogError::Storage("the disk is gone".to_owned());
 
@@ -263,7 +269,8 @@ fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) 
 fn appends_report_the_topics_trainable_bytes() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stored = worker
         .append(append(
             TOPIC,
@@ -284,7 +291,8 @@ fn appends_report_the_topics_trainable_bytes() {
 fn a_topic_trains_when_asked_and_reports_it_in_later_appends() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let trainable = append_records(&mut worker, TOPIC, &records(0, 400))
         .trainable
         .unwrap();
@@ -314,7 +322,8 @@ fn a_topic_trains_when_asked_and_reports_it_in_later_appends() {
 fn training_refusals_reach_the_front() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     append_records(&mut worker, TOPIC, &records(0, 5));
 
     assert!(matches!(
@@ -339,7 +348,8 @@ fn training_refusals_reach_the_front() {
 fn a_training_samples_no_more_than_the_largest_sample() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let wide: Vec<Vec<u8>> = (0..600)
         .map(|i| format!("{i:016 }\n").repeat(1 << 10).into_bytes())
         .collect();
@@ -359,7 +369,8 @@ fn a_training_samples_no_more_than_the_largest_sample() {
 fn an_append_stands_when_its_trainable_bytes_cannot_be_read() {
     let mut logs = OneTopic(TOPIC, UnreadableLog(MemoryLog::new(TOPIC)));
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stored = worker
         .append(append(
             TOPIC,
@@ -428,7 +439,8 @@ impl LogWrite for UnreadableLog {
 fn topics_keep_their_entries_apart() {
     let mut logs = memory(&[TOPIC, OTHER]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
     committed(worker.append(append(
         TOPIC,
@@ -450,7 +462,8 @@ fn topics_keep_their_entries_apart() {
 fn lines_are_redacted_before_they_are_stored() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     committed(worker.append(append(
         TOPIC,
         &stream("a.jsonl"),
@@ -471,7 +484,15 @@ fn an_invalid_rule_is_refused_at_start() {
     let mut config = config();
     config.rules.push(Rule::new("short", "ab"));
     let mut registry = MemoryRegistry::new().reader();
-    assert!(Worker::new(&mut MemoryLogs::default(), &mut registry, config).is_err());
+    assert!(
+        Worker::new(
+            &mut MemoryLogs::default(),
+            &mut registry,
+            &mut MemoryHandover::default(),
+            config
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -495,7 +516,8 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
     let server = thread::spawn(move || {
         let mut logs = memory(topics);
         let mut registry = MemoryRegistry::new().reader();
-        let served = Worker::new(&mut logs, &mut registry, config())
+        let mut handover = MemoryHandover::default();
+        let served = Worker::new(&mut logs, &mut registry, &mut handover, config())
             .unwrap()
             .serve(&mut theirs, BUILD, MAX_FRAME);
         (logs, served)
@@ -575,7 +597,8 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
 fn a_registered_topic_gets_its_log_on_its_first_request() {
     let mut logs = MemoryLogs::default();
     let mut registry = registry(&[TOPIC]).reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(worker.head(head(TOPIC, &stream)), Ok(None));
@@ -598,7 +621,8 @@ fn a_topic_refused_before_it_was_registered_is_found_after() {
     let mut logs = MemoryLogs::default();
     let mut writer = registry(&[]);
     let mut registry = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
     assert_eq!(
@@ -651,7 +675,8 @@ fn a_deleted_topic_is_refused_while_its_log_remains() {
     let mut logs = Unremovable(MemoryLogs::default());
     let mut writer = registry(&[TOPIC]);
     let mut registry = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
     committed(worker.append(append(
         TOPIC,
@@ -718,7 +743,8 @@ fn a_deleted_topic_without_a_log_is_still_asked_to_be_removed() {
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
     let mut registry = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!(synced.removed, []);
     drop(worker);
@@ -735,7 +761,8 @@ fn sync_creates_new_topics_logs_and_removes_deleted_ones_only() {
         .apply(Change::DeleteTopic { id: DELETED }, Timestamp(1))
         .unwrap();
     let mut registry = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
 
     let synced = worker.sync();
     assert_eq!(synced.created, [TOPIC]);
@@ -755,7 +782,8 @@ fn sync_creates_new_topics_logs_and_removes_deleted_ones_only() {
 fn a_failed_sync_is_tried_again_without_a_change() {
     let mut broken = Broken;
     let mut registry = registry(&[TOPIC]).reader();
-    let mut worker = Worker::new(&mut broken, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut broken, &mut registry, &mut handover, config()).unwrap();
     assert_eq!(worker.sync().failed.len(), 1);
     assert_eq!(worker.sync().failed.len(), 1);
 }
@@ -765,7 +793,8 @@ fn sync_at_waits_out_the_interval_from_the_last_sync() {
     let mut logs = MemoryLogs::default();
     let mut writer = registry(&[]);
     let mut registry = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let start = Instant::now();
 
     assert!(worker.sync_at(start).is_some());
@@ -794,7 +823,8 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
             sync: Duration::from_millis(1),
             ..config()
         };
-        let served = Worker::new(&mut logs, &mut registry, config)
+        let mut handover = MemoryHandover::default();
+        let served = Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
             .serve(&mut theirs, BUILD, MAX_FRAME);
         (logs, served)
@@ -831,7 +861,8 @@ fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
     let mut logs = memory(&[TOPIC]);
     let mut writer = registry(&[TOPIC]);
     let mut reader = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     let s = stream("a.jsonl");
     let first = committed(worker.append(append(TOPIC, &s, after(log::Head::empty(0), &["one\n"]))));
 
@@ -857,7 +888,8 @@ fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
 /// returns where it stopped.
 fn stopped_with_an_entry(logs: &mut MemoryLogs, writer: &mut MemoryRegistry) -> log::End {
     let mut reader = writer.reader();
-    let mut worker = Worker::new(logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(logs, &mut reader, &mut handover, config()).unwrap();
     let s = stream("a.jsonl");
     committed(worker.append(append(TOPIC, &s, after(log::Head::empty(0), &["one\n"]))));
     writer.begin(archiving(TOPIC)).unwrap();
@@ -876,7 +908,8 @@ fn a_stopped_log_is_removed_once_its_topic_is_archived_at_its_end() {
         .unwrap();
 
     let mut reader = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     assert_eq!(worker.sync().removed_archived, [TOPIC]);
     assert_eq!(
         worker.head(head(TOPIC, &stream("a.jsonl"))),
@@ -906,7 +939,8 @@ fn an_archived_topics_log_that_ends_elsewhere_is_kept_and_reported() {
         .unwrap();
 
     let mut reader = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!(synced.ended_elsewhere, [(TOPIC, end)]);
     assert_eq!(synced.removed_archived, []);
@@ -920,7 +954,8 @@ fn a_live_topic_being_archived_without_a_log_gets_one_stopped_at_its_start() {
     let mut writer = registry(&[TOPIC]);
     writer.begin(archiving(TOPIC)).unwrap();
     let mut reader = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!((synced.created, synced.stopped), (vec![TOPIC], vec![TOPIC]));
     drop(worker);
@@ -958,7 +993,8 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
         .unwrap();
 
     let mut reader = writer.reader();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!(synced.removed_staged, [OTHER]);
     assert_eq!(synced.removed_archived, []);
@@ -968,7 +1004,8 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
     assert!(logs.get(TOPIC).is_some());
 
     writer.end_operation().unwrap();
-    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
     let synced = worker.sync();
     assert_eq!(synced.removed_staged, [TOPIC]);
     assert_eq!(synced.ended_elsewhere.len(), 1);
@@ -1027,7 +1064,8 @@ fn staged_logs_that_cannot_be_listed_or_removed_fail_the_sync_and_are_tried_agai
             listable,
         };
         let mut reader = registry(&[TOPIC]).reader();
-        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+        let mut handover = MemoryHandover::default();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
         let failed: Vec<Option<TopicId>> = worker
             .sync()
             .failed

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use taipe_core::log::ReadLimit;
 use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
+use taipe_roles::backup::Batching;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 
 use crate::Process;
@@ -53,6 +54,10 @@ pub struct ServerConfig {
     pub chaos: ChaosConfig,
     #[serde(default)]
     pub verifier: verifier::Config,
+    /// How the backup server hands a restore or an unarchiving to the
+    /// ingest worker.
+    #[serde(default)]
+    pub backup: Batching,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -200,6 +205,12 @@ pub enum ConfigError {
     VerifierEvery,
     #[error("chaos weighs the verifier, which verifier.enabled = false leaves off")]
     ChaosWithoutVerifier,
+    #[error("backup.batch_bytes must be more than zero")]
+    ZeroBatch,
+    #[error(
+        "backup.incoming_bytes must be at least backup.batch_bytes, as a batch must fit what waits"
+    )]
+    IncomingBelowBatch,
 }
 
 impl ServerConfig {
@@ -238,6 +249,12 @@ impl ServerConfig {
             && self.chaos.weighs(Process::Verifier)
         {
             return Err(ConfigError::ChaosWithoutVerifier);
+        }
+        if self.backup.batch_bytes == 0 {
+            return Err(ConfigError::ZeroBatch);
+        }
+        if self.backup.incoming_bytes < self.backup.batch_bytes {
+            return Err(ConfigError::IncomingBelowBatch);
         }
         Ok(())
     }

@@ -24,6 +24,7 @@ use taipe_core::registry::{
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
+use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_wire::ingest::{AppendFailure, Event, Failure, Hello, IngestClient, Reason};
@@ -170,11 +171,12 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = thread::spawn(move || {
         let mut registry = MemoryRegistry::new().reader();
+        let mut handover = MemoryHandover::default();
         let config = ingest::Config {
             rules: Vec::new(),
             sync: Duration::from_secs(1),
         };
-        Worker::new(&mut logs, &mut registry, config)
+        Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
             .serve(&mut theirs, BUILD, MAX_FRAME)
             .unwrap();

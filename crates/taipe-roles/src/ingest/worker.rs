@@ -2,8 +2,8 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained};
-use taipe_core::registry::{Operation, Registry, RegistryRead, Topic, TopicState};
+use taipe_core::log::{self, Appended, LogWrite, Logs, StorageError, TopicId, Trained, section};
+use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use tracing::{debug, error, info, warn};
@@ -12,6 +12,7 @@ use super::{
     Append, AppendError, Head, Ingest, LogError, Request, Service, Stored, Train, TrainError,
     dispatch,
 };
+use crate::handover::{Batch, Batches, Handed, Outcome};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,10 +33,12 @@ fn default_sync() -> Duration {
 }
 
 /// Appends to every topic's log in `logs`, one request at a time, redacting
-/// each line with its rules, and keeps the logs in line with the topic
-/// registry.
+/// each line with its rules, keeps the logs in line with the topic
+/// registry, and stores the batches handed over in `batches`.
 pub struct Worker<'a> {
     topics: Topics<'a>,
+    batches: &'a mut dyn Batches,
+    outcomes: Outcomes,
     rules: RedactionRules,
     every: Duration,
     synced: Option<Instant>,
@@ -73,6 +76,46 @@ pub struct Synced {
     pub failed: Vec<(Option<TopicId>, StorageError)>,
 }
 
+/// What a [`Worker::take`] did with the batches handed over.
+#[derive(Debug, Default)]
+pub struct Taken {
+    /// Batches stored, by topic and number.
+    pub stored: Vec<(TopicId, u64)>,
+    /// Batches the log held already, as a worker restarted before it
+    /// recorded their outcome finds them.
+    pub held: Vec<(TopicId, u64)>,
+    pub refused: Vec<(TopicId, u64, String)>,
+    /// Topics whose staged log was moved into place.
+    pub moved: Vec<TopicId>,
+    pub failed: Vec<(Option<TopicId>, StorageError)>,
+}
+
+/// Whose outcomes the handover holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcomes {
+    Unknown,
+    /// Those of this operation alone, or none.
+    Of(Option<OperationId>),
+}
+
+/// How a batch was taken.
+enum Took {
+    Stored,
+    Held,
+}
+
+/// Why a batch was not taken.
+enum NotTaken {
+    Refused(String),
+    Storage(StorageError),
+}
+
+impl From<StorageError> for NotTaken {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 impl<'a> Worker<'a> {
     const MAX_SAMPLE: u64 = 8 << 20;
 
@@ -82,6 +125,7 @@ impl<'a> Worker<'a> {
     pub fn new(
         logs: &'a mut dyn Logs,
         registry: &'a mut dyn RegistryRead,
+        batches: &'a mut dyn Batches,
         config: Config,
     ) -> Result<Self, RuleError> {
         Ok(Self {
@@ -91,6 +135,8 @@ impl<'a> Worker<'a> {
                 seen: Registry::default(),
                 unsynced: true,
             },
+            batches,
+            outcomes: Outcomes::Unknown,
             rules: RedactionRules::new(config.rules)?,
             every: config.sync,
             synced: None,
@@ -135,6 +181,100 @@ impl<'a> Worker<'a> {
         }
         self.synced = Some(now);
         Some(self.sync())
+    }
+
+    /// Stores the batches handed over for the unarchiving in progress, each
+    /// in order after the last one stored, and records the outcome. Removes
+    /// the outcomes of every operation but the one in progress.
+    pub fn take(&mut self) -> Taken {
+        let mut taken = Taken::default();
+        if let Err(error) = self.topics.refresh() {
+            taken.failed.push((None, error));
+            return taken;
+        }
+        let operation = self.topics.seen.operation();
+        let keep = operation.map(Operation::id);
+        if self.outcomes != Outcomes::Of(keep) {
+            match self.batches.remove_outcomes(keep) {
+                Ok(()) => self.outcomes = Outcomes::Of(keep),
+                Err(error) => taken.failed.push((None, error)),
+            }
+        }
+        if let Some(Operation::Unarchiving { id, topic }) = operation
+            && let Err(error) = self.take_topic(id, topic, &mut taken)
+        {
+            taken.failed.push((Some(topic), error));
+        }
+        taken
+    }
+
+    /// Takes the batches of `topic` for `operation`.
+    fn take_topic(
+        &mut self,
+        operation: OperationId,
+        topic: TopicId,
+        taken: &mut Taken,
+    ) -> Result<(), StorageError> {
+        let mut next = match self.batches.outcome(operation, Some(topic))? {
+            None => 0,
+            Some(Outcome::Stored { number }) => number + 1,
+            Some(_) => return Ok(()),
+        };
+        for handed in self.batches.list()? {
+            let Handed::Batch {
+                operation: of,
+                topic: from,
+                number,
+            } = handed
+            else {
+                continue;
+            };
+            if of != operation || from != topic || number < next {
+                continue;
+            }
+            if number > next {
+                break;
+            }
+            let Some(batch) = self.batches.read(handed)? else {
+                break;
+            };
+            let outcome =
+                if batch.operation == operation && batch.topic == topic && batch.number == number {
+                    self.topics.unarchive(batch)
+                } else {
+                    Err(NotTaken::Refused(
+                        "the batch is not the one its name says".into(),
+                    ))
+                };
+            match outcome {
+                Ok((took, moved)) => {
+                    if moved {
+                        taken.moved.push(topic);
+                    }
+                    self.batches
+                        .record(operation, Some(topic), &Outcome::Stored { number })?;
+                    match took {
+                        Took::Stored => taken.stored.push((topic, number)),
+                        Took::Held => taken.held.push((topic, number)),
+                    }
+                    next = number + 1;
+                }
+                Err(NotTaken::Refused(reason)) => {
+                    self.batches.record(
+                        operation,
+                        Some(topic),
+                        &Outcome::Refused {
+                            number,
+                            reason: reason.clone(),
+                        },
+                    )?;
+                    taken.refused.push((topic, number, reason));
+                    break;
+                }
+                Err(NotTaken::Storage(error)) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -263,6 +403,62 @@ impl Topics<'_> {
         Ok(())
     }
 
+    /// Stores `batch` of an unarchiving into its topic's staged log, and at
+    /// the section's end moves that log into place if it ends where the
+    /// registry recorded, or removes it. Returns how it took the batch, and
+    /// whether it moved the log.
+    fn unarchive(&mut self, batch: Batch) -> Result<(Took, bool), NotTaken> {
+        let topic = batch.topic;
+        let Some(TopicState::Archived(archived)) = self.seen.topic(topic).map(|topic| topic.state)
+        else {
+            return Err(NotTaken::Refused("the topic is not archived".into()));
+        };
+        if batch.end.is_some_and(|end| end == archived)
+            && self.logs.staged_topics()?.binary_search(&topic).is_err()
+            && let Some(log) = self.logs.log(topic)?
+            && log.end()? == archived
+        {
+            return Ok((Took::Held, false));
+        }
+        let log = self.logs.staged(topic)?;
+        let ended = log.end()?;
+        let (took, ended) = if ended == batch.after {
+            if let Some(dictionary) = batch.dictionary {
+                log.store_dictionary(dictionary.trained, dictionary.bytes)?;
+            }
+            let ended = if batch.entries.is_empty() {
+                ended
+            } else {
+                log.restore(batch.after, batch.entries)
+                    .map_err(|error| match error {
+                        section::RestoreError::Storage(error) => NotTaken::Storage(error),
+                        refused => NotTaken::Refused(refused.to_string()),
+                    })?
+            };
+            (Took::Stored, ended)
+        } else if ended.lsn.0.checked_sub(batch.after.lsn.0) == Some(batch.entries.len() as u64) {
+            (Took::Held, ended)
+        } else {
+            return Err(NotTaken::Refused(format!(
+                "the staged log ends at LSN {}, not at LSN {} that the batch continues",
+                ended.lsn.0, batch.after.lsn.0
+            )));
+        };
+        let Some(end) = batch.end else {
+            return Ok((took, false));
+        };
+        if ended == end && end == archived {
+            self.logs.move_staged(topic)?;
+            Ok((took, true))
+        } else {
+            self.logs.remove_staged(topic)?;
+            Err(NotTaken::Refused(format!(
+                "the section ends at LSN {}, not where the topic was archived, LSN {}",
+                ended.lsn.0, archived.lsn.0
+            )))
+        }
+    }
+
     fn not_live(&self, topic: TopicId) -> bool {
         self.seen.topic(topic).is_some_and(|topic| !topic.is_live())
     }
@@ -328,6 +524,30 @@ impl Synced {
     }
 }
 
+impl Taken {
+    fn report(&self) {
+        for (topic, number) in &self.stored {
+            debug!(?topic, number, "stored a batch");
+        }
+        for (topic, number) in &self.held {
+            info!(?topic, number, "the log held a batch already");
+        }
+        for (topic, number, reason) in &self.refused {
+            warn!(?topic, number, reason, "refused a batch");
+        }
+        for topic in &self.moved {
+            info!(?topic, "moved the unarchived log into place");
+        }
+        for (topic, error) in &self.failed {
+            if let Some(topic) = topic {
+                warn!(?topic, %error, "storing a batch failed");
+            } else {
+                warn!(%error, "taking the batches failed");
+            }
+        }
+    }
+}
+
 impl Handler<Ingest> for Worker<'_> {
     fn handle<'a>(
         &mut self,
@@ -341,6 +561,7 @@ impl Handler<Ingest> for Worker<'_> {
         if let Some(synced) = self.sync_at(now) {
             synced.report();
         }
+        self.take().report();
         Ok(())
     }
 }

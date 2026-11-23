@@ -10,6 +10,7 @@ mod chaos;
 pub mod child;
 mod config;
 mod control;
+mod handover;
 mod pressure;
 mod print;
 mod resources;
@@ -155,6 +156,7 @@ pub fn ingest(
         .set_read_timeout(Some(config.ingest.sync))
         .map_err(taipe_ipc::Error::from)?;
     let mut registry = SqliteRegistryReader::new(&config.data);
+    let mut handover = handover::DirectoryHandover::new(&config.data);
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
         .checkpointer(
@@ -163,7 +165,7 @@ pub fn ingest(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    ingest::Worker::new(&mut logs, &mut registry, config.ingest)?
+    ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?
         .serve(stream, build, max_frame)?;
     Ok(())
 }

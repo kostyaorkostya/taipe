@@ -1,5 +1,6 @@
 //! The backup server as it runs: one connection at a time on the backup
-//! socket, each request answered from the logs and the control database.
+//! socket, each read answered from the logs and the control database, and
+//! each store handed to the ingest worker.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -7,16 +8,20 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, poll};
-use taipe_core::registry::RegistryRead;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use taipe_core::log::section::Section;
+use taipe_core::registry::{OperationId, RegistryRead};
 use taipe_core::search::Readers;
-use taipe_roles::backup::Backup;
+use taipe_proto::backup::v1::record;
+use taipe_roles::backup::{Backup, Batching};
+use taipe_roles::handover::Handover;
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
 use taipe_wire::admin::Reason;
-use taipe_wire::backup::BackupServer;
-use tracing::{debug, info_span};
+use taipe_wire::backup::{BackupAnswer, BackupRequest, BackupServer, Failure};
+use tracing::{debug, info_span, warn};
 
 use crate::admin::Wait;
+use crate::handover::DirectoryHandover;
 
 /// How long a connection may take to complete its next request, or to take
 /// what the server sends, before the server ends it.
@@ -29,7 +34,8 @@ const RECORD_OVERHEAD: u64 = 8 << 10;
 
 /// Serves `listener` with the logs and the control database under `data`,
 /// whose entries keep at most `line_ceiling` bytes, until `stop` turns
-/// readable.
+/// readable. Hands what a store holds to the ingest worker as `batching`
+/// says, after emptying what an earlier run left.
 ///
 /// # Errors
 ///
@@ -39,16 +45,22 @@ pub fn backup(
     data: &Path,
     listener: &UnixListener,
     line_ceiling: u64,
+    batching: Batching,
     stop: impl AsFd,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
     let mut readers = SqliteReaders::one_log_at_a_time(data);
     let mut registry = SqliteRegistryReader::new(data);
+    let mut handover = DirectoryHandover::new(data);
+    if let Err(error) = handover.clear() {
+        warn!(%error, "cannot empty what waits for the ingest worker");
+    }
     listener.set_nonblocking(true)?;
     let serving = Serving {
         max_record: line_ceiling.saturating_add(RECORD_OVERHEAD),
         stop: stop.as_fd(),
         timeout: TIMEOUT,
+        batching,
     };
     loop {
         let mut polled = [
@@ -77,7 +89,7 @@ pub fn backup(
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) = serving.serve(stream, &mut readers, &mut registry) {
+        if let Err(error) = serving.serve(stream, &mut readers, &mut registry, &mut handover) {
             debug!(%error, "backup connection failed");
         }
     }
@@ -88,86 +100,229 @@ struct Serving<'a> {
     max_record: u64,
     stop: BorrowedFd<'a>,
     timeout: Duration,
+    batching: Batching,
+}
+
+/// How a store ended.
+enum Stored {
+    Answer(Result<BackupAnswer, Failure>),
+    /// The server ends the connection for `Reason` before it answers.
+    Ended(Reason),
+}
+
+/// What serving one connection holds.
+struct Connection<'s, 'r> {
+    stream: UnixStream,
+    server: BackupServer,
+    role: Backup<'r>,
+    out: Vec<u8>,
+    chunk: Vec<u8>,
+    serving: &'s Serving<'s>,
 }
 
 impl Serving<'_> {
     /// Answers the requests on `stream` until either side ends it, `stop`
     /// turns readable, or the peer takes longer than `timeout` to complete
-    /// its next request.
+    /// its next request or to send the next record of a store.
     fn serve(
         &self,
-        mut stream: UnixStream,
+        stream: UnixStream,
         readers: &mut dyn Readers,
         registry: &mut dyn RegistryRead,
+        handover: &mut dyn Handover,
     ) -> io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
-        let mut role = Backup::new(readers, registry);
-        let mut server = BackupServer::new(self.max_record);
-        let mut out = Vec::new();
-        let mut chunk = vec![0; READ_CHUNK];
+        let mut connection = Connection {
+            stream,
+            server: BackupServer::new(self.max_record),
+            role: Backup::new(readers, registry, handover, self.batching),
+            out: Vec::new(),
+            chunk: vec![0; READ_CHUNK],
+            serving: self,
+        };
+        connection.serve()
+    }
+}
+
+impl Connection<'_, '_> {
+    fn serve(&mut self) -> io::Result<()> {
         let mut answered = Instant::now();
         loop {
-            match server.next_request() {
+            match self.server.next_request() {
                 Ok(Some((operation, request, reply))) => {
-                    let mut unsent = None;
-                    let answer = role.answer(operation, &request, &mut |record| {
-                        if let Err(error) = server.send_record(&record) {
-                            unsent.get_or_insert(error);
+                    let answer = match request {
+                        BackupRequest::StoreSection { section } => {
+                            match self.store(operation, section)? {
+                                Stored::Answer(answer) => answer,
+                                Stored::Ended(reason) => {
+                                    self.server.answer(reply, Err(Failure::Unavailable));
+                                    return self.end(reason);
+                                }
+                            }
                         }
-                    });
-                    if let Some(error) = unsent {
-                        return Err(io::Error::other(error));
-                    }
-                    server.answer(reply, answer);
-                    Self::send(&mut stream, &mut server, &mut out)?;
+                        request => self.answer(operation, &request)?,
+                    };
+                    self.server.answer(reply, answer);
+                    self.send()?;
                     answered = Instant::now();
                     continue;
                 }
-                Ok(None) => Self::send(&mut stream, &mut server, &mut out)?,
+                Ok(None) => self.send()?,
                 Err(error) => {
-                    Self::send(&mut stream, &mut server, &mut out)?;
+                    self.send()?;
                     return Err(io::Error::other(error));
                 }
             }
-            if server.is_finished() {
+            if self.server.is_finished() {
                 return Ok(());
             }
-            let deadline = Some(answered + self.timeout);
-            match Wait::on(&stream, self.stop, None, deadline)? {
-                Wait::Readable | Wait::Arrived => {}
-                Wait::Stop => {
-                    server.close(Reason::Shutdown);
-                    return Self::send(&mut stream, &mut server, &mut out);
-                }
-                Wait::Late => {
-                    server.close(Reason::Idle);
-                    return Self::send(&mut stream, &mut server, &mut out);
-                }
+            if let Some(reason) = self.read(answered + self.serving.timeout)? {
+                return self.end(reason);
             }
-            let read = match stream.read(&mut chunk) {
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            if read == 0 {
-                let cut = server.eof();
-                Self::send(&mut stream, &mut server, &mut out)?;
-                return cut.map_err(io::Error::other);
-            }
-            server.push(&chunk[..read]);
         }
     }
 
+    /// Carries out `request`, sending the records a read yields.
+    fn answer(
+        &mut self,
+        operation: OperationId,
+        request: &BackupRequest,
+    ) -> io::Result<Result<BackupAnswer, Failure>> {
+        let mut unsent = None;
+        let server = &mut self.server;
+        let answer = self.role.answer(operation, request, &mut |record| {
+            if let Err(error) = server.send_record(&record) {
+                unsent.get_or_insert(error);
+            }
+        });
+        match unsent {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(answer),
+        }
+    }
+
+    /// Stores `section` for `operation` from the records that follow,
+    /// handing each batch over once there is room for it, and answers once
+    /// the ingest worker stored the last. After a failure, the records left
+    /// are read and dropped, so that the answer follows the section's end.
+    /// Waiting for the ingest worker is not idling: only the stop ends it.
+    fn store(&mut self, operation: OperationId, section: Section) -> io::Result<Stored> {
+        let mut failed = self.role.begin_store(operation, section).err();
+        let mut ended = false;
+        let mut heard = Instant::now();
+        loop {
+            if failed.is_none() {
+                match self.role.flush() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.pause()? {
+                            return Ok(self.abandon(Reason::Shutdown));
+                        }
+                        continue;
+                    }
+                    Err(failure) => failed = Some(failure),
+                }
+            }
+            if ended {
+                if let Some(failure) = failed {
+                    self.role.abandon();
+                    return Ok(Stored::Answer(Err(failure)));
+                }
+                match self.role.stored() {
+                    Ok(Some(answer)) => return Ok(Stored::Answer(Ok(answer))),
+                    Ok(None) => {
+                        if self.pause()? {
+                            return Ok(self.abandon(Reason::Shutdown));
+                        }
+                    }
+                    Err(failure) => failed = Some(failure),
+                }
+                continue;
+            }
+            match self.server.next_record() {
+                Ok(Some(record)) => {
+                    heard = Instant::now();
+                    ended = matches!(record.body, Some(record::Body::SectionEnd(_)));
+                    if failed.is_none()
+                        && let Err(failure) = self.role.store(record)
+                    {
+                        failed = Some(failure);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.role.abandon();
+                    self.send()?;
+                    return Err(io::Error::other(error));
+                }
+            }
+            if !self.server.wants_input() {
+                self.role.abandon();
+                return Ok(Stored::Answer(Err(Failure::Unavailable)));
+            }
+            if let Some(reason) = self.read(heard + self.serving.timeout)? {
+                return Ok(self.abandon(reason));
+            }
+        }
+    }
+
+    fn abandon(&mut self, reason: Reason) -> Stored {
+        self.role.abandon();
+        Stored::Ended(reason)
+    }
+
+    /// Waits [`Backup::HANDOVER_POLL`] for the ingest worker, and returns
+    /// whether the stop turned readable meanwhile.
+    fn pause(&self) -> io::Result<bool> {
+        let left = Timespec::try_from(Backup::HANDOVER_POLL).map_err(io::Error::other)?;
+        let mut polled = [PollFd::new(&self.serving.stop, PollFlags::IN)];
+        match poll(&mut polled, Some(&left)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(!polled[0].revents().is_empty())
+    }
+
+    /// Reads what the peer sent, waiting until `deadline` at most. Returns
+    /// why the connection is to end, if the stop turned readable or the
+    /// deadline passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading, or of a peer that hung up without its
+    /// end.
+    fn read(&mut self, deadline: Instant) -> io::Result<Option<Reason>> {
+        match Wait::on(&self.stream, self.serving.stop, None, Some(deadline))? {
+            Wait::Readable | Wait::Arrived => {}
+            Wait::Stop => return Ok(Some(Reason::Shutdown)),
+            Wait::Late => return Ok(Some(Reason::Idle)),
+        }
+        let read = match self.stream.read(&mut self.chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            let cut = self.server.eof();
+            self.send()?;
+            return cut.map(|()| None).map_err(io::Error::other);
+        }
+        self.server.push(&self.chunk[..read]);
+        Ok(None)
+    }
+
+    fn end(&mut self, reason: Reason) -> io::Result<()> {
+        self.server.close(reason);
+        self.send()
+    }
+
     /// Writes what the server has to send.
-    fn send(
-        stream: &mut UnixStream,
-        server: &mut BackupServer,
-        out: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        out.clear();
-        server.drain_output(out);
-        stream.write_all(out)
+    fn send(&mut self) -> io::Result<()> {
+        self.out.clear();
+        self.server.drain_output(&mut self.out);
+        self.stream.write_all(&self.out)
     }
 }
 
@@ -176,8 +331,14 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use taipe_core::registry::{MemoryRegistry, OperationId};
+    use taipe_backup::Convert;
+    use taipe_core::index::Timestamp;
+    use taipe_core::log::conformance::{push, section_of, stream};
+    use taipe_core::log::{LogWrite, MemoryLog, MemoryLogs, TopicId};
+    use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
     use taipe_core::search::MemoryReaders;
+    use taipe_proto::backup::v1::{Record, backup_client_message};
+    use taipe_roles::handover::{Batches, MemoryHandover};
     use taipe_wire::backup::{BackupClient, BackupRequest, Event};
 
     use super::*;
@@ -190,18 +351,36 @@ mod tests {
     /// request, and returns the other end, the stop channel's writing end,
     /// and how serving ended once it does.
     fn served(timeout: Duration) -> (UnixStream, UnixStream, mpsc::Receiver<io::Result<()>>) {
+        served_with(
+            timeout,
+            &MemoryRegistry::new(),
+            &MemoryHandover::default(),
+            Batching::default(),
+        )
+    }
+
+    /// Serves as [`served`] does, over `registry` and `handover`, cutting
+    /// batches as `batching` says.
+    fn served_with(
+        timeout: Duration,
+        registry: &MemoryRegistry,
+        handover: &MemoryHandover,
+        batching: Batching,
+    ) -> (UnixStream, UnixStream, mpsc::Receiver<io::Result<()>>) {
         let (client, server) = UnixStream::pair().unwrap();
         let (stopper, stop) = UnixStream::pair().unwrap();
         let (done, ended) = mpsc::channel();
+        let mut registry = registry.reader();
+        let mut handover = handover.clone();
         thread::spawn(move || {
             let mut readers = MemoryReaders::default();
-            let mut registry = MemoryRegistry::new().reader();
             let serving = Serving {
                 max_record: 1 << 20,
                 stop: stop.as_fd(),
                 timeout,
+                batching,
             };
-            let _ = done.send(serving.serve(server, &mut readers, &mut registry));
+            let _ = done.send(serving.serve(server, &mut readers, &mut registry, &mut handover));
         });
         (client, stopper, ended)
     }
@@ -256,5 +435,248 @@ mod tests {
         let (client, _stopper, ended) = served(LONG);
         drop(client);
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
+    }
+
+    const TOPIC: TopicId = TopicId([1; 16]);
+    const UNARCHIVING: OperationId = OperationId([8; 16]);
+
+    /// Returns a log of `TOPIC` with three entries, as records of a section,
+    /// and the registry of an unarchiving of the topic archived at its end.
+    fn unarchiving() -> (Vec<Record>, Section, MemoryRegistry) {
+        let mut log = MemoryLog::new(TOPIC);
+        push(
+            &mut log,
+            &stream(1, "a"),
+            "h",
+            &["one\n", "two\n", "three\n"],
+        );
+        let section = Section {
+            topic: TOPIC,
+            end: LogWrite::end(&log).unwrap(),
+        };
+        let mut records: Vec<_> = section_of(&log)
+            .into_iter()
+            .map(|entry| Record {
+                body: Some(record::Body::Entry(entry.into_record())),
+            })
+            .collect();
+        records.push(Record {
+            body: Some(record::Body::SectionEnd(section.into_record())),
+        });
+        let mut registry = MemoryRegistry::new();
+        let created = Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+        let archived = Change::ArchiveTopic {
+            id: TOPIC,
+            end: section.end,
+        };
+        registry.apply(archived, Timestamp(1)).unwrap();
+        registry
+            .begin(Operation::Unarchiving {
+                id: UNARCHIVING,
+                topic: TOPIC,
+            })
+            .unwrap();
+        (records, section, registry)
+    }
+
+    /// Sends a store of `section` with `records` on `client`.
+    fn send_store(
+        client: &mut UnixStream,
+        sent: &mut BackupClient,
+        section: Section,
+        records: &[Record],
+    ) {
+        sent.send(UNARCHIVING, BackupRequest::StoreSection { section })
+            .unwrap();
+        for record in records {
+            sent.send_record(record).unwrap();
+        }
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+    }
+
+    /// Reads what the server sent on `client` until it answers.
+    fn answer_of(
+        client: &mut UnixStream,
+        sent: &mut BackupClient,
+    ) -> Result<BackupAnswer, Failure> {
+        let mut chunk = [0; 4096];
+        loop {
+            match sent.next_event().unwrap() {
+                Some(Event::Answer { answer, .. }) => return answer,
+                Some(event) => panic!("{event:?}"),
+                None => {
+                    let read = client.read(&mut chunk).unwrap();
+                    assert_ne!(read, 0, "the server hung up without an answer");
+                    sent.push(&chunk[..read]);
+                }
+            }
+        }
+    }
+
+    /// Takes what is handed over, as the ingest worker does at its ticks,
+    /// until `stop` is sent, and returns the logs.
+    fn working(
+        registry: &MemoryRegistry,
+        handover: &MemoryHandover,
+    ) -> (mpsc::Sender<()>, thread::JoinHandle<MemoryLogs>) {
+        let (stop, stopped) = mpsc::channel();
+        let mut reader = registry.reader();
+        let mut handover = handover.clone();
+        let worker = thread::spawn(move || {
+            let mut logs = MemoryLogs::default();
+            let config = taipe_roles::ingest::Config {
+                rules: Vec::new(),
+                sync: Duration::from_secs(1),
+            };
+            let mut worker =
+                taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, config)
+                    .unwrap();
+            while stopped.recv_timeout(Duration::from_millis(5)).is_err() {
+                worker.take();
+            }
+            drop(worker);
+            logs
+        });
+        (stop, worker)
+    }
+
+    #[test]
+    fn a_store_waits_for_room_and_for_the_ingest_worker_to_store_it() {
+        let (records, section, registry) = unarchiving();
+        let handover = MemoryHandover::default();
+        let narrow = Batching {
+            batch_bytes: 1,
+            incoming_bytes: 1,
+        };
+        let (mut client, _stopper, _ended) = served_with(LONG, &registry, &handover, narrow);
+        let (stop, worker) = working(&registry, &handover);
+        let mut sent = BackupClient::new(1 << 20);
+        send_store(&mut client, &mut sent, section, &records);
+        assert_eq!(answer_of(&mut client, &mut sent), Ok(BackupAnswer::Stored));
+        stop.send(()).unwrap();
+        let logs = worker.join().unwrap();
+        assert_eq!(
+            LogWrite::end(logs.get(TOPIC).unwrap()).unwrap(),
+            section.end
+        );
+    }
+
+    #[test]
+    fn a_store_that_fails_reads_its_section_to_the_end_and_serves_on() {
+        let (mut records, section, registry) = unarchiving();
+        let Some(record::Body::Entry(entry)) = &mut records[1].body else {
+            panic!("{:?}", records[1]);
+        };
+        entry.generation = 5;
+        let handover = MemoryHandover::default();
+        let (mut client, _stopper, _ended) =
+            served_with(LONG, &registry, &handover, Batching::default());
+        let mut sent = BackupClient::new(1 << 20);
+        send_store(&mut client, &mut sent, section, &records);
+        assert!(matches!(
+            answer_of(&mut client, &mut sent),
+            Err(Failure::Invalid(_))
+        ));
+        let read = BackupRequest::ReadEnd { topic: TOPIC };
+        sent.send(UNARCHIVING, read).unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        assert_eq!(
+            answer_of(&mut client, &mut sent),
+            Err(Failure::NoSuchOperation)
+        );
+        assert_eq!(Batches::list(&handover).unwrap(), []);
+    }
+
+    #[test]
+    fn a_stop_while_a_store_waits_answers_it_unavailable_and_ends_the_connection() {
+        let (records, section, registry) = unarchiving();
+        for incoming_bytes in [1, 1 << 20] {
+            let handover = MemoryHandover::default();
+            let batching = Batching {
+                batch_bytes: 1,
+                incoming_bytes,
+            };
+            let (mut client, mut stopper, ended) =
+                served_with(LONG, &registry, &handover, batching);
+            let mut sent = BackupClient::new(1 << 20);
+            send_store(&mut client, &mut sent, section, &records);
+            let waiting = Instant::now() + WITHIN;
+            while Batches::list(&handover).unwrap().is_empty() {
+                assert!(Instant::now() < waiting, "nothing handed over");
+                thread::sleep(Duration::from_millis(5));
+            }
+            stopper.write_all(&[0]).unwrap();
+            assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
+            let (events, reason) = end_of(client, &mut sent);
+            assert_eq!(reason, Reason::Shutdown);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [Event::Answer {
+                        answer: Err(Failure::Unavailable),
+                        ..
+                    }]
+                ),
+                "{events:?}"
+            );
+            assert_eq!(Batches::list(&handover).unwrap(), [], "{incoming_bytes}");
+        }
+    }
+
+    #[test]
+    fn a_store_cut_short_by_idling_ending_or_breaking_the_protocol_is_abandoned() {
+        let (records, section, registry) = unarchiving();
+        for cut in ["idle", "end", "broken"] {
+            let handover = MemoryHandover::default();
+            let batching = Batching {
+                batch_bytes: 1,
+                incoming_bytes: 1 << 20,
+            };
+            let (mut client, _stopper, ended) = served_with(SHORT, &registry, &handover, batching);
+            let mut sent = BackupClient::new(1 << 20);
+            send_store(&mut client, &mut sent, section, &records[..2]);
+            match cut {
+                "end" => {
+                    sent.finish();
+                    let mut out = Vec::new();
+                    sent.drain_output(&mut out);
+                    client.write_all(&out).unwrap();
+                }
+                "broken" => {
+                    let mut out = Vec::new();
+                    taipe_wire::message::write_message(
+                        &mut out,
+                        &taipe_proto::backup::v1::BackupClientMessage {
+                            body: Some(backup_client_message::Body::Data(
+                                taipe_proto::backup::v1::RecordData {
+                                    data: vec![1].into(),
+                                },
+                            )),
+                        },
+                    )
+                    .unwrap();
+                    client.write_all(&out).unwrap();
+                }
+                _ => {}
+            }
+            let served = ended.recv_timeout(WITHIN).unwrap();
+            assert_eq!(served.is_err(), cut == "broken", "{cut}: {served:?}");
+            let (events, reason) = end_of(client, &mut sent);
+            let expected = match cut {
+                "idle" => Reason::Idle,
+                "end" => Reason::Done,
+                _ => reason,
+            };
+            assert_eq!(reason, expected, "{cut}: {events:?}");
+            assert_eq!(Batches::list(&handover).unwrap(), [], "{cut}");
+        }
     }
 }

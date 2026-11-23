@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use taipe_core::log::{self, Appended, Corrupt, StreamId, TopicId, Trainable, Trained};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
 
-pub use worker::{Config, Synced, Worker};
+pub use worker::{Config, Synced, Taken, Worker};
 
 /// The channel between the ingest front and the ingest worker.
 pub struct Ingest;

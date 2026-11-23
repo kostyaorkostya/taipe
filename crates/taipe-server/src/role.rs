@@ -116,6 +116,7 @@ impl Process {
             Self::IngestWorker => Sandbox::new()
                 .tree(trees.logs, Tree::Write)
                 .tree(trees.control, Tree::Read)
+                .tree(trees.incoming, Tree::Read)
                 .allow(Syscalls::Files),
             Self::Indexer => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
