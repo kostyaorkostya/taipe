@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -173,7 +174,10 @@ fn store_rest(
 }
 
 fn assert_holds(logs: &mut MemoryLogs, source: &MemoryLog) {
-    let log = logs.get(TOPIC).expect("the log is in place");
+    assert_log_holds(logs.get(TOPIC).expect("the log is in place"), source);
+}
+
+fn assert_log_holds(log: &MemoryLog, source: &MemoryLog) {
     assert_eq!(
         log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(),
         source.read(Lsn(0), ReadLimit::UNLIMITED).unwrap()
@@ -778,6 +782,38 @@ fn a_restore_stores_each_live_topics_section_and_finishes() {
 }
 
 #[test]
+fn a_restore_whose_log_fails_to_sync_is_finished_only_once_it_syncs() {
+    let (empty, nothing) = empty_section();
+    let mut registry = restoring();
+    registry
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    let (mut logs, fails) = FaultyLogs::new();
+    let mut handover = MemoryHandover::default();
+    let mut reader = registry.reader();
+    let mut taker = handover.clone();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config())
+        .unwrap()
+        .restoring();
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    assert_eq!(
+        store_for(RESTORE, &mut backup, &mut worker, nothing, empty),
+        Ok(BackupAnswer::Stored)
+    );
+    backup.begin_finish(RESTORE).unwrap();
+    fails.set("sync");
+    let failed = worker.take();
+    assert_eq!(failed.failed.len(), 1, "{failed:?}");
+    assert!(!failed.finished);
+    assert_eq!(backup.finished(RESTORE), Ok(None));
+    fails.set("");
+    assert!(worker.take().finished);
+    assert_eq!(backup.finished(RESTORE), Ok(Some(BackupAnswer::Finished)));
+}
+
+#[test]
 fn a_restore_without_a_live_topics_section_is_refused_its_finish() {
     let (empty, nothing) = empty_section();
     let registry = restoring();
@@ -1306,12 +1342,17 @@ impl LogWrite for FaultyLog {
     ) -> Result<Option<taipe_core::log::Trained>, taipe_core::log::TrainError> {
         self.log.train(trained, sample)
     }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        fail(&self.fails, "sync")?;
+        self.log.sync()
+    }
 }
 
-/// Memory logs of `TOPIC` whose staged log is a [`FaultyLog`], failing the
-/// method named in `fails`.
+/// Logs that are each a [`FaultyLog`], failing the method named in
+/// `fails`.
 struct FaultyLogs {
-    logs: MemoryLogs,
+    logs: BTreeMap<TopicId, FaultyLog>,
     staged: Option<FaultyLog>,
     fails: Rc<Cell<&'static str>>,
 }
@@ -1320,39 +1361,48 @@ impl FaultyLogs {
     fn new() -> (Self, Rc<Cell<&'static str>>) {
         let fails = Rc::new(Cell::new(""));
         let logs = Self {
-            logs: MemoryLogs::default(),
+            logs: BTreeMap::new(),
             staged: None,
             fails: fails.clone(),
         };
         (logs, fails)
+    }
+
+    fn faulty(&self, topic: TopicId) -> FaultyLog {
+        FaultyLog {
+            log: MemoryLog::new(topic),
+            fails: self.fails.clone(),
+        }
     }
 }
 
 impl Logs for FaultyLogs {
     fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
         fail(&self.fails, "log")?;
-        self.logs.log(topic)
+        Ok(self
+            .logs
+            .get_mut(&topic)
+            .map(|log| log as &mut dyn LogWrite))
     }
 
     fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
-        Logs::create(&mut self.logs, topic)
+        let log = self.faulty(topic);
+        Ok(self.logs.entry(topic).or_insert(log))
     }
 
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
-        self.logs.remove(topic)
+        self.logs.remove(&topic);
+        Ok(())
     }
 
     fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
-        self.logs.topics()
+        Ok(self.logs.keys().copied().collect())
     }
 
     fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
         fail(&self.fails, "staged")?;
-        let fails = self.fails.clone();
-        Ok(self.staged.get_or_insert_with(|| FaultyLog {
-            log: MemoryLog::new(topic),
-            fails,
-        }))
+        let log = self.faulty(topic);
+        Ok(self.staged.get_or_insert(log))
     }
 
     fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
@@ -1361,7 +1411,7 @@ impl Logs for FaultyLogs {
             .staged
             .take()
             .ok_or_else(|| StorageError::new("nothing staged"))?;
-        *self.logs.create(topic) = staged.log;
+        self.logs.insert(topic, staged);
         Ok(())
     }
 
@@ -1402,7 +1452,7 @@ fn a_storage_failure_while_taking_a_batch_is_tried_again_rather_than_refused() {
         fails.set("");
         let taken = take_from(&mut logs, &registry, &mut handover);
         assert_eq!(taken.moved, [TOPIC], "{method}: {taken:?}");
-        assert_holds(&mut logs.logs, &source);
+        assert_log_holds(&logs.logs[&TOPIC].log, &source);
     }
 }
 

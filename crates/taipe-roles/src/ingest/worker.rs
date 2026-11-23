@@ -416,9 +416,6 @@ impl<'a> Worker<'a> {
         } else {
             Some("the server is not in restore mode".to_owned())
         };
-        if refusal.is_none() {
-            self.sync_live()?;
-        }
         let outcome = match refusal {
             None => Outcome::Finished,
             Some(reason) => Outcome::FinishRefused { reason },
@@ -431,25 +428,9 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    /// Makes the log of every topic the registry marks live durable.
-    fn sync_live(&mut self) -> Result<(), StorageError> {
-        let live: Vec<TopicId> = self
-            .topics
-            .seen
-            .topics()
-            .filter(|topic| topic.is_live())
-            .map(|topic| topic.id)
-            .collect();
-        for topic in live {
-            if let Some(log) = self.topics.logs.log(topic)? {
-                log.sync()?;
-            }
-        }
-        Ok(())
-    }
-
     /// Returns why the restore `operation` is not done, if it is not: a live
-    /// topic without a section stored to its end.
+    /// topic without a section stored to its end. Makes the log of each live
+    /// topic durable once it finds it done.
     fn unfinished(&mut self, operation: OperationId) -> Result<Option<String>, StorageError> {
         let live: Vec<TopicId> = self
             .topics
@@ -467,16 +448,16 @@ impl<'a> Worker<'a> {
                     hex::encode(topic.0)
                 )));
             };
-            let ended = match self.topics.logs.log(topic)? {
-                Some(log) => Some(log.end()?),
-                None => None,
+            let done = match self.topics.logs.log(topic)? {
+                Some(log) if log.end()? == end => log,
+                _ => {
+                    return Ok(Some(format!(
+                        "the log of topic {} does not end where its section did",
+                        hex::encode(topic.0)
+                    )));
+                }
             };
-            if ended != Some(end) {
-                return Ok(Some(format!(
-                    "the log of topic {} does not end where its section did",
-                    hex::encode(topic.0)
-                )));
-            }
+            done.sync()?;
         }
         Ok(None)
     }
