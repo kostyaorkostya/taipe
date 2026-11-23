@@ -539,6 +539,7 @@ mod tests {
         }
 
         fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+            self.check("stopped")?;
             LogWrite::stopped(&self.log)
         }
 
@@ -554,7 +555,7 @@ mod tests {
     #[test]
     fn an_append_fails_with_the_log_and_stores_nothing() {
         let s = stream(1, "a");
-        for failing in ["end", "head", "digests", "store"] {
+        for failing in ["stopped", "end", "head", "digests", "store"] {
             let mut log = Failing {
                 log: memory_log(),
                 failing: "",

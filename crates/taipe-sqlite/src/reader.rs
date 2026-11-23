@@ -487,6 +487,26 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_damaged_dictionary_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        log_with_dictionaries(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE dictionaries SET bytes = zeroblob(length(bytes)) WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+        drop(SqliteLog::open(&path).unwrap());
+        let reader = SqliteReader::open(&path).unwrap();
+        assert_eq!(reader.dictionaries(Lsn(2)..Lsn::MAX).unwrap().len(), 1);
+        let damaged = reader.dictionaries(Lsn(0)..Lsn::MAX).unwrap_err();
+        assert!(damaged.to_string().contains("digest"), "{damaged}");
+    }
+
+    #[test]
     fn scrub_finds_a_missing_generation() {
         assert_eq!(
             scrub_after(
