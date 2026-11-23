@@ -1094,6 +1094,7 @@ fn replay(registries: &mut dyn Registries, record: Audited) -> Result<(), Refusa
 }
 
 pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registries) {
+    read(registries);
     let records = [
         audited(1, create_topic(1, "a")),
         audited(
