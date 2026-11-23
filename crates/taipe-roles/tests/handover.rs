@@ -1224,6 +1224,8 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
     fails.set("");
     assert_eq!(backup.poll(), Ok(Handing::Stored));
     assert_eq!(Batches::list(&memory).unwrap(), []);
+    assert_eq!(backup.poll(), Err(unavailable.clone()));
+    assert_eq!(backup.store(section_end(section)), Err(unavailable));
 }
 
 #[test]
