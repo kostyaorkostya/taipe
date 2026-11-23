@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
+use taipe_core::registry::conformance::Unreadable;
 
 use bytes::Bytes;
 use taipe_backup::Convert;
@@ -48,12 +49,13 @@ fn source() -> MemoryLog {
     log
 }
 
-/// Returns the records of `log`'s whole section, as a backup holds them,
-/// and where it ends.
-fn section(log: &MemoryLog) -> (Vec<Record>, Section) {
-    let end = LogWrite::end(log).unwrap();
+/// Returns the records of the whole section of [`source`]'s log, as a
+/// backup holds them, and where it ends.
+fn section() -> (Vec<Record>, Section) {
+    let log = source();
+    let end = LogWrite::end(&log).unwrap();
     let mut readers = MemoryReaders::default();
-    readers.insert(TOPIC, source(), None);
+    readers.insert(TOPIC, log, None);
     let mut registry = MemoryRegistry::new();
     create(&mut registry, TOPIC);
     registry.begin(Operation::Backup { id: BACKUP }).unwrap();
@@ -166,7 +168,7 @@ fn assert_holds(logs: &mut MemoryLogs, source: &MemoryLog) {
 #[test]
 fn an_unarchived_section_ends_up_in_place_as_its_source_was() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut logs = MemoryLogs::default();
     let mut handover = MemoryHandover::default();
@@ -206,7 +208,7 @@ fn handed(handover: &MemoryHandover) -> Vec<Batch> {
 #[test]
 fn a_batch_ends_before_each_dictionary_and_after_the_entry_that_brings_it_to_its_bytes() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -257,8 +259,7 @@ fn a_batch_ends_before_each_dictionary_and_after_the_entry_that_brings_it_to_its
 
 #[test]
 fn the_backup_server_waits_while_the_batches_handed_over_hold_its_bytes() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -280,8 +281,7 @@ fn the_backup_server_waits_while_the_batches_handed_over_hold_its_bytes() {
 
 #[test]
 fn the_backup_server_refuses_a_section_it_cannot_store() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -409,18 +409,10 @@ fn hand_over(registry: &MemoryRegistry, handover: &mut MemoryHandover, records: 
     assert!(backup.flush().unwrap());
 }
 
-/// Takes what is handed over with a worker started afresh.
-fn take(logs: &mut MemoryLogs, registry: &MemoryRegistry, batches: &mut dyn Batches) -> Taken {
-    let mut reader = registry.reader();
-    Worker::new(logs, &mut reader, batches, config())
-        .unwrap()
-        .take()
-}
-
 #[test]
 fn a_worker_restarted_before_recording_a_batch_finds_it_held() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut handover = MemoryHandover::default();
     hand_over(&registry, &mut handover, records);
@@ -429,11 +421,11 @@ fn a_worker_restarted_before_recording_a_batch_finds_it_held() {
         batches: handover.clone(),
         fail: 1,
     };
-    let taken = take(&mut logs, &registry, &mut killed);
+    let taken = take_from(&mut logs, &registry, &mut killed);
     assert_eq!(taken.failed.len(), 1, "{taken:?}");
     assert_eq!(taken.stored, [(TOPIC, 0)]);
 
-    let taken = take(&mut logs, &registry, &mut handover);
+    let taken = take_from(&mut logs, &registry, &mut handover);
     assert!(taken.failed.is_empty(), "{taken:?}");
     assert_eq!(taken.held, [(TOPIC, 1)]);
     assert_eq!(taken.stored, [(TOPIC, 2), (TOPIC, 3)]);
@@ -451,7 +443,7 @@ fn a_worker_restarted_before_recording_a_batch_finds_it_held() {
 #[test]
 fn a_worker_restarted_after_moving_the_log_finds_the_last_batch_held() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut handover = MemoryHandover::default();
     hand_over(&registry, &mut handover, records);
@@ -460,10 +452,10 @@ fn a_worker_restarted_after_moving_the_log_finds_the_last_batch_held() {
         batches: handover.clone(),
         fail: 3,
     };
-    let taken = take(&mut logs, &registry, &mut killed);
+    let taken = take_from(&mut logs, &registry, &mut killed);
     assert_eq!(taken.failed.len(), 1, "{taken:?}");
     assert_eq!(taken.moved, [TOPIC]);
-    let taken = take(&mut logs, &registry, &mut handover);
+    let taken = take_from(&mut logs, &registry, &mut handover);
     assert_eq!(taken.held, [(TOPIC, 3)]);
     assert_eq!(taken.moved, []);
     assert_holds(&mut logs, &source);
@@ -491,7 +483,7 @@ fn first_batch(section: Section) -> Batch {
 #[test]
 fn the_worker_refuses_a_batch_its_staged_log_would_not_take_and_records_why() {
     let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let registry = unarchiving(section.end);
     let entries: Vec<section::Entry> = taipe_core::log::conformance::section_of(&source);
 
@@ -520,7 +512,7 @@ fn the_worker_refuses_a_batch_its_staged_log_would_not_take_and_records_why() {
     for batch in [elsewhere, short, changed] {
         let mut logs = MemoryLogs::default();
         let mut handover = handing(&batch);
-        let taken = take(&mut logs, &registry, &mut handover);
+        let taken = take_from(&mut logs, &registry, &mut handover);
         assert_eq!(taken.refused.len(), 1, "{batch:?}: {taken:?}");
         assert!(matches!(
             Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
@@ -531,21 +523,20 @@ fn the_worker_refuses_a_batch_its_staged_log_would_not_take_and_records_why() {
             taken.refused[0].2.contains("LSN") || taken.refused[0].2.contains("generation"),
             "{taken:?}"
         );
-        let again = take(&mut logs, &registry, &mut handover);
+        let again = take_from(&mut logs, &registry, &mut handover);
         assert!(again.refused.is_empty() && again.stored.is_empty());
     }
     let mut logs = MemoryLogs::default();
     let mut handover = MemoryHandover::default();
     handover.put(&misnamed).unwrap();
-    let taken = take(&mut logs, &registry, &mut handover);
+    let taken = take_from(&mut logs, &registry, &mut handover);
     assert_eq!(taken.refused, []);
     assert_eq!(taken.stored, []);
 }
 
 #[test]
 fn a_batch_of_another_operation_or_out_of_order_waits_untaken() {
-    let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let registry = unarchiving(section.end);
     let mut logs = MemoryLogs::default();
     let mut handover = MemoryHandover::default();
@@ -561,7 +552,7 @@ fn a_batch_of_another_operation_or_out_of_order_waits_untaken() {
             ..first_batch(section)
         })
         .unwrap();
-    let taken = take(&mut logs, &registry, &mut handover);
+    let taken = take_from(&mut logs, &registry, &mut handover);
     assert!(
         taken.stored.is_empty() && taken.refused.is_empty(),
         "{taken:?}"
@@ -572,8 +563,7 @@ fn a_batch_of_another_operation_or_out_of_order_waits_untaken() {
 
 #[test]
 fn a_refused_batch_fails_the_store_and_its_batches_are_removed() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut logs = MemoryLogs::default();
     logs.staged(TOPIC).unwrap();
@@ -607,20 +597,19 @@ fn a_refused_batch_fails_the_store_and_its_batches_are_removed() {
 
 #[test]
 fn outcomes_of_an_operation_no_longer_in_progress_are_removed() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let mut registry = unarchiving(section.end);
     let mut handover = MemoryHandover::default();
     hand_over(&registry, &mut handover, records);
     let mut logs = MemoryLogs::default();
-    take(&mut logs, &registry, &mut handover);
+    take_from(&mut logs, &registry, &mut handover);
     assert!(
         Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC))
             .unwrap()
             .is_some()
     );
     registry.end_operation().unwrap();
-    take(&mut logs, &registry, &mut handover);
+    take_from(&mut logs, &registry, &mut handover);
     assert_eq!(
         Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
         None
@@ -629,8 +618,7 @@ fn outcomes_of_an_operation_no_longer_in_progress_are_removed() {
 
 #[test]
 fn a_batch_ends_before_a_dictionary_that_follows_entries() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let wide = Batching {
         batch_bytes: 1 << 20,
@@ -669,8 +657,7 @@ fn a_batch_ends_before_a_dictionary_that_follows_entries() {
 
 #[test]
 fn records_no_log_would_store_are_refused() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -748,7 +735,7 @@ fn finish(backup: &mut Backup<'_>, worker: &mut Worker<'_>) -> Result<BackupAnsw
 #[test]
 fn a_restore_stores_each_live_topics_section_and_finishes() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let (empty, nothing) = empty_section();
     let registry = restoring();
     let mut logs = MemoryLogs::default();
@@ -926,7 +913,7 @@ fn a_restore_finishes_only_once_no_batch_waits_and_every_log_ends_as_its_section
 #[test]
 fn a_restore_refuses_a_section_of_a_topic_not_live_or_not_from_its_start() {
     let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let mut registry = restoring();
     registry
         .apply(Change::DeleteTopic { id: OTHER }, Timestamp(1))
@@ -1094,8 +1081,7 @@ impl Batches for Failing {
 
 #[test]
 fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -1186,8 +1172,7 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
 
 #[test]
 fn a_store_abandoned_or_refused_holds_nothing_more() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
@@ -1228,8 +1213,7 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
 
 #[test]
 fn finishing_waits_in_the_handover_until_its_operation_ends_or_it_is_cleared() {
-    let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let mut handover = handing(&first_batch(section));
     handover.put_finish(UNARCHIVING).unwrap();
     handover.put_finish(BACKUP).unwrap();
@@ -1421,7 +1405,7 @@ fn take_from(logs: &mut dyn Logs, registry: &MemoryRegistry, batches: &mut dyn B
 #[test]
 fn a_storage_failure_while_taking_a_batch_is_tried_again_rather_than_refused() {
     let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     for method in [
         "staged",
@@ -1448,7 +1432,7 @@ fn a_storage_failure_while_taking_a_batch_is_tried_again_rather_than_refused() {
 #[test]
 fn a_storage_failure_at_a_sections_end_is_tried_again_rather_than_refused() {
     let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let registry = unarchiving(section.end);
     let entries = taipe_core::log::conformance::section_of(&source);
     let short = Batch {
@@ -1471,8 +1455,7 @@ fn a_storage_failure_at_a_sections_end_is_tried_again_rather_than_refused() {
 
 #[test]
 fn batches_that_fail_to_be_read_or_recorded_are_tried_again() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let elsewhere = Batch {
         after: section.end,
@@ -1504,18 +1487,9 @@ fn batches_that_fail_to_be_read_or_recorded_are_tried_again() {
     assert_eq!(taken.failed.len(), 1, "{taken:?}");
 }
 
-struct Unreadable;
-
-impl taipe_core::registry::RegistryRead for Unreadable {
-    fn refresh(&mut self) -> Result<Option<taipe_core::registry::Registry>, StorageError> {
-        Err(StorageError::new("unreadable"))
-    }
-}
-
 #[test]
 fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     for method in ["vanish", "misname"] {
         let mut memory = MemoryHandover::default();
@@ -1549,8 +1523,7 @@ fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
 
 #[test]
 fn a_batch_for_a_topic_not_archived_is_refused() {
-    let source = source();
-    let (_, section) = section(&source);
+    let (_, section) = section();
     let mut registry = MemoryRegistry::new();
     create(&mut registry, TOPIC);
     registry
@@ -1570,8 +1543,7 @@ fn a_batch_for_a_topic_not_archived_is_refused() {
 
 #[test]
 fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut handover = MemoryHandover::default();
     hand_over(&registry, &mut handover, records);
@@ -1594,8 +1566,7 @@ fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come(
 
 #[test]
 fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
-    let source = source();
-    let (records, section) = section(&source);
+    let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut memory = MemoryHandover::default();
     hand_over(&registry, &mut memory, records);

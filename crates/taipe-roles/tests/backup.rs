@@ -2,9 +2,8 @@ use bytes::Bytes;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{End, LogWrite, Lsn, MemoryLog, StorageError, TopicId};
-use taipe_core::registry::{
-    Change, MemoryRegistry, Operation, OperationId, Registry, RegistryRead, RegistryWrite,
-};
+use taipe_core::registry::conformance::Unreadable;
+use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{Backup, Batching};
@@ -297,14 +296,6 @@ fn a_read_stops_after_the_entry_that_brings_it_past_its_bytes() {
     };
     assert_eq!(stopped, Lsn(2));
     assert_eq!(yielded.len(), 2);
-}
-
-struct Unreadable;
-
-impl RegistryRead for Unreadable {
-    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
-        Err(StorageError::new("unreadable"))
-    }
 }
 
 #[test]

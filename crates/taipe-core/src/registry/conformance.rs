@@ -92,6 +92,15 @@ pub trait Registries {
 const AT: Timestamp = Timestamp(1_000);
 
 #[must_use]
+/// A registry whose every read fails.
+pub struct Unreadable;
+
+impl super::RegistryRead for Unreadable {
+    fn refresh(&mut self) -> Result<Option<super::Registry>, crate::log::StorageError> {
+        Err(crate::log::StorageError::new("unreadable"))
+    }
+}
+
 pub fn topic_id(n: u8) -> TopicId {
     TopicId([n; 16])
 }

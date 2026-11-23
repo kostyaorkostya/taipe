@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use taipe_core::index;
-use taipe_core::log::{IdentityId, StorageError, TopicId};
+use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{
     Access, Capabilities, Change, Denied, MemoryRegistry, Operation, OperationId, PublicKey,
-    Registry, RegistryRead, RegistryWrite,
+    RegistryWrite,
 };
 use taipe_roles::acl::{AclError, Authorize, Config, Hello, Refused, Server, Service};
 
@@ -298,14 +299,6 @@ fn a_missing_registry_denies_everything() {
         server.authorize(write(WRITER)),
         Err(AclError::Denied(Denied::UnknownIdentity))
     );
-}
-
-struct Unreadable;
-
-impl RegistryRead for Unreadable {
-    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
-        Err(StorageError::new("disk on fire"))
-    }
 }
 
 #[test]
