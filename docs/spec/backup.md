@@ -191,7 +191,7 @@ reads what the other writes
 - The backup server ends a batch after the entry that brings its entries,
   encoded, to `backup.batch_bytes` or more. It writes a batch only while
   the batches in `incoming/` hold less than `backup.incoming_bytes` in
-  all, or none is there, and otherwise waits for the ingest worker
+  all, and otherwise waits for the ingest worker
   ([operations.md](../operations.md)).
   A worker that stores no more of the section for as long as a connection
   may idle fails the request as unavailable, and the batches of the

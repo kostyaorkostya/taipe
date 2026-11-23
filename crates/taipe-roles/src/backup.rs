@@ -443,7 +443,7 @@ impl Storing {
         }
         if let Some(batch) = &self.pending {
             let waiting = handover.waiting().map_err(unavailable)?;
-            if waiting > 0 && waiting >= batching.incoming_bytes {
+            if waiting >= batching.incoming_bytes {
                 return Ok(Handing::Waiting {
                     stored: self.stored,
                 });
