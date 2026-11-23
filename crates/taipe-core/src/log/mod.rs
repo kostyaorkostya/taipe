@@ -106,17 +106,9 @@ pub trait LogWrite {
             backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
             backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
         };
-        match self.store(&verified.commit(stream, head, end))? {
-            Stored::Committed(_) => Ok(Appended::Committed(verified.end(base))),
-            Stored::Moved(moved) => Err(AppendError::Storage(StorageError::new(format!(
-                "the log moved under its only writer: read at LSN {}, it ends at LSN {}",
-                end.lsn.0, moved.lsn.0
-            )))),
-            Stored::HeadMoved => Err(AppendError::Storage(StorageError::new(
-                "the stream's head moved under the log's only writer",
-            ))),
-            Stored::Stopped(stopped) => Err(AppendError::Stopped(stopped)),
-        }
+        self.store(&verified.commit(stream, head, end))?
+            .committed(end)?;
+        Ok(Appended::Committed(verified.end(base)))
     }
 
     /// Stores `entries`, the next of a section after `after`, as the section
@@ -145,12 +137,7 @@ pub trait LogWrite {
         for entry in entries {
             fold.push(&entry, |stream| self.head(stream))?;
         }
-        match self.store(&fold.take())? {
-            Stored::Committed(end) => Ok(end),
-            Stored::Moved(end) => Err(section::RestoreError::Moved { after, end }),
-            Stored::HeadMoved => Err(section::RestoreError::HeadMoved),
-            Stored::Stopped(stopped) => Err(section::RestoreError::Stopped(stopped)),
-        }
+        Ok(self.store(&fold.take())?.committed(after)?)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError>;
@@ -291,6 +278,32 @@ pub enum Stored {
     /// A stream is at another head than the commit continues.
     HeadMoved,
     Stopped(Stopped),
+}
+
+impl Stored {
+    /// Returns where the log ends after a commit laid out by its only writer,
+    /// which read it to end at `read` and not stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if nothing was stored, which only another
+    /// writer could have caused.
+    pub fn committed(self, read: End) -> Result<End, StorageError> {
+        match self {
+            Self::Committed(end) => Ok(end),
+            Self::Moved(moved) => Err(StorageError::new(format!(
+                "the log moved under its only writer: read at LSN {}, it ends at LSN {}",
+                read.lsn.0, moved.lsn.0
+            ))),
+            Self::HeadMoved => Err(StorageError::new(
+                "a stream's head moved under the log's only writer",
+            )),
+            Self::Stopped(stopped) => Err(StorageError::new(format!(
+                "the log stopped at LSN {} under its only writer",
+                stopped.end.lsn.0
+            ))),
+        }
+    }
 }
 
 /// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the

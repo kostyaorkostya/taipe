@@ -482,6 +482,17 @@ mod tests {
                 .collect();
             assert_eq!(streams, [(Lsn(1), theirs)]);
         }
+        let mut log = Raced {
+            log: memory_log(),
+            first: Some(stopping()),
+        };
+        let failed = log.append(&mine, one("first\n"), &Unredacted);
+        assert!(
+            matches!(&failed, Err(AppendError::Storage(error))
+                if error.to_string().contains("only writer")),
+            "{failed:?}"
+        );
+        assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), []);
     }
 
     /// A log that fails every call to `failing` and answers the others.
@@ -593,30 +604,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_restore_is_refused_when_the_log_moves_or_stops_before_its_store() {
-        let section = section_of(&source());
-        let mut moved = Raced {
-            log: memory_log(),
-            first: Some(appending(stream(9, "x"), one("x\n"))),
-        };
-        let after = LogWrite::end(&moved.log).unwrap();
-        let refused = moved.restore(after, section.clone());
-        assert!(matches!(refused, Err(RestoreError::Moved { end, .. }) if end.lsn == Lsn(1)));
-        assert_eq!(
-            moved.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(),
-            1
-        );
+    fn stopping() -> BeforeStore {
+        Box::new(|log: &mut MemoryLog| {
+            log.stop(OperationId([1; 16])).unwrap();
+        })
+    }
 
-        let mut stopped = Raced {
-            log: memory_log(),
-            first: Some(Box::new(|log: &mut MemoryLog| {
-                log.stop(OperationId([1; 16])).unwrap();
-            })),
-        };
-        let refused = stopped.restore(after, section);
-        assert!(matches!(refused, Err(RestoreError::Stopped(_))));
-        assert_eq!(stopped.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(), []);
+    #[test]
+    fn a_restore_fails_and_stores_nothing_when_another_writer_moved_or_stopped_the_log() {
+        let section = section_of(&source());
+        for (first, kept) in [(appending(stream(9, "x"), one("x\n")), 1), (stopping(), 0)] {
+            let mut log = Raced {
+                log: memory_log(),
+                first: Some(first),
+            };
+            let after = LogWrite::end(&log.log).unwrap();
+            let failed = log.restore(after, section.clone());
+            assert!(
+                matches!(&failed, Err(RestoreError::Storage(error))
+                    if error.to_string().contains("only writer")),
+                "{failed:?}"
+            );
+            assert_eq!(
+                log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(),
+                kept
+            );
+        }
     }
 
     #[test]
