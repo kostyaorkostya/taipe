@@ -614,9 +614,10 @@ impl Topics<'_> {
         Ok(())
     }
 
-    /// Stores `batch` of an unarchiving into its topic's staged log, and at
-    /// the section's end moves that log into place if it ends where the
-    /// registry recorded, or removes it. A last batch whose log is in place
+    /// Stores `batch` of an unarchiving into its topic's staged log, made
+    /// anew for the section's first batch, and at the section's end moves
+    /// that log into place if it ends where the registry recorded, or
+    /// removes it. A last batch whose log is in place
     /// already, at that end and not stopped, was moved before its outcome
     /// was recorded; an archived log left in place is stopped, and is
     /// replaced.
@@ -639,6 +640,9 @@ impl Topics<'_> {
             });
         }
         let end = batch.end;
+        if batch.number == 0 {
+            self.logs.remove_staged(topic)?;
+        }
         let (held, ended) = Self::store(self.logs.staged(topic)?, batch)?;
         let Some(end) = end else {
             return Ok(Took {

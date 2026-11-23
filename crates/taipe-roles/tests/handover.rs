@@ -147,6 +147,16 @@ fn store_for(
     records: Vec<Record>,
 ) -> Result<BackupAnswer, Failure> {
     backup.begin_store(operation, section)?;
+    store_rest(backup, worker, records)
+}
+
+/// Stores `records`, the rest of the section `backup` stores, as [`store`]
+/// does.
+fn store_rest(
+    backup: &mut Backup<'_>,
+    worker: &mut Worker<'_>,
+    records: Vec<Record>,
+) -> Result<BackupAnswer, Failure> {
     for record in records {
         while backup.poll()? != Handing::Open {
             worker.take();
@@ -537,6 +547,39 @@ fn the_worker_refuses_a_batch_its_staged_log_would_not_take_and_records_why() {
 }
 
 #[test]
+fn an_unarchiving_begun_again_before_the_worker_removed_the_last_ones_staged_log_starts_anew() {
+    const AGAIN: OperationId = OperationId([9; 16]);
+    let source = source();
+    let (_, section) = section();
+    let entries = taipe_core::log::conformance::section_of(&source);
+    let mut registry = unarchiving(section.end);
+    let mut logs = MemoryLogs::default();
+    let mut handover = handing(&Batch {
+        entries: entries[..2].to_vec(),
+        end: None,
+        ..first_batch(section)
+    });
+    let taken = take_from(&mut logs, &registry, &mut handover);
+    assert_eq!(taken.stored, [(TOPIC, 0)]);
+
+    registry.end_operation().unwrap();
+    registry
+        .begin(Operation::Unarchiving {
+            id: AGAIN,
+            topic: TOPIC,
+        })
+        .unwrap();
+    let mut handover = handing(&Batch {
+        operation: AGAIN,
+        entries,
+        ..first_batch(section)
+    });
+    let taken = take_from(&mut logs, &registry, &mut handover);
+    assert_eq!(taken.moved, [TOPIC], "{taken:?}");
+    assert_holds(&mut logs, &source);
+}
+
+#[test]
 fn a_batch_of_another_operation_or_out_of_order_waits_untaken() {
     let (_, section) = section();
     let registry = unarchiving(section.end);
@@ -568,21 +611,27 @@ fn a_refused_batch_fails_the_store_and_its_batches_are_removed() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut logs = MemoryLogs::default();
-    logs.staged(TOPIC).unwrap();
+    let mut handover = MemoryHandover::default();
+    let mut taker = handover.clone();
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    backup.begin_store(UNARCHIVING, section).unwrap();
+    for record in &records[..3] {
+        assert_eq!(backup.poll(), Ok(Handing::Open));
+        backup.store(record.clone()).unwrap();
+    }
+    let first = take_from(&mut logs, &registry, &mut taker);
+    assert_eq!(first.stored, [(TOPIC, 0)]);
     push(
         logs.staged(TOPIC).unwrap(),
         &stream(2, "b"),
         "h",
         &["in the way\n"],
     );
-    let mut handover = MemoryHandover::default();
-    let mut reader = registry.reader();
-    let mut taker = handover.clone();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config()).unwrap();
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
-    let answer = store(&mut backup, &mut worker, section, records);
+    let mut worker_reader = registry.reader();
+    let mut worker = Worker::new(&mut logs, &mut worker_reader, &mut taker, config()).unwrap();
+    let answer = store_rest(&mut backup, &mut worker, records[3..].to_vec());
     assert!(
         matches!(&answer, Err(Failure::Refused(reason)) if reason.contains("LSN")),
         "{answer:?}"
