@@ -311,6 +311,13 @@ mod tests {
     }
 
     #[test]
+    fn staged_logs_that_cannot_be_listed_fail_the_listing() {
+        let data = TempDir::new().unwrap();
+        fs::write(data.path().join("logs"), "").unwrap();
+        assert!(SqliteLogs::new(data.path()).staged_topics().is_err());
+    }
+
+    #[test]
     fn a_log_holding_another_topic_is_refused() {
         let data = TempDir::new().unwrap();
         let path = log_path(data.path(), TOPIC);
