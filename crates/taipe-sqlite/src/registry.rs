@@ -8,7 +8,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
 use taipe_core::registry::{
     Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
-    PublicKey, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
+    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
 };
 
 use crate::Checkpointer;
@@ -177,7 +177,8 @@ impl RegistryWrite for SqliteRegistry {
         let registry = tables.load()?;
         registry.check(&change)?;
         tables.write(&change)?;
-        tables.record(&change, at, uid)?;
+        let seq = tables.last_seq()? + 1;
+        tables.record(seq, &change, at, uid)?;
         if registry
             .operation()
             .is_some_and(|operation| operation.is_completed_by(&change))
@@ -190,6 +191,23 @@ impl RegistryWrite for SqliteRegistry {
 
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
         Ok(Tables(&self.current()?.conn).audit(after, limit)?)
+    }
+
+    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError> {
+        let mut opened = self.current()?;
+        let tx = opened
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::from)?;
+        let tables = Tables(&tx);
+        if audited.seq != tables.last_seq()? + 1 {
+            return Err(Refusal::OutOfOrder.into());
+        }
+        tables.load()?.check(&audited.change)?;
+        tables.write(&audited.change)?;
+        tables.record(audited.seq, &audited.change, audited.at, audited.uid)?;
+        tx.commit().map_err(Error::from)?;
+        Ok(())
     }
 
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
@@ -500,17 +518,25 @@ impl Tables<'_> {
         Ok(())
     }
 
-    fn record(self, change: &Change, at: Timestamp, uid: Option<u32>) -> Result<()> {
+    fn last_seq(self) -> Result<u64> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT coalesce(max(seq), 0) FROM audit")?
+            .query_row([], |row| row.get(0))?)
+    }
+
+    fn record(self, seq: u64, change: &Change, at: Timestamp, uid: Option<u32>) -> Result<()> {
         let Self(conn) = self;
         let row = AuditRow::from(change);
         conn.prepare_cached(
             "INSERT INTO audit
-                 (at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
+                 (seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
                   can_read, can_search, can_write, can_admin)
-             VALUES (:at, :uid, :kind, :topic, :lsn, :topic_chain, :identity, :name, :key,
+             VALUES (:seq, :at, :uid, :kind, :topic, :lsn, :topic_chain, :identity, :name, :key,
                      :read, :search, :write, :admin)",
         )?
         .execute(named_params! {
+            ":seq": seq,
             ":at": at.0,
             ":uid": uid,
             ":kind": row.kind,

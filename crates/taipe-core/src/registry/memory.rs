@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{
-    Audited, BeginError, Change, ChangeError, Operation, Registry, RegistryRead, RegistryWrite,
+    Audited, BeginError, Change, ChangeError, Operation, Refusal, Registry, RegistryRead,
+    RegistryWrite,
 };
 use crate::index::Timestamp;
 use crate::log::StorageError;
@@ -82,6 +83,18 @@ impl RegistryWrite for MemoryRegistry {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError> {
+        let mut shared = self.shared();
+        if audited.seq != shared.audit.len() as u64 + 1 {
+            return Err(Refusal::OutOfOrder.into());
+        }
+        shared.registry.check(&audited.change)?;
+        shared.registry.apply(&audited.change);
+        shared.version += 1;
+        shared.audit.push(audited);
+        Ok(())
     }
 
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {

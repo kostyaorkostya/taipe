@@ -51,6 +51,17 @@ pub trait RegistryWrite {
     /// `limit` of them. The first change has `seq` 1.
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
 
+    /// Applies `audited` as recorded, with its `seq`, time and user, if its
+    /// `seq` is one past the last applied and [`Registry::check`] admits its
+    /// change. It leaves the operation in progress as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::OutOfOrder`] if `audited` does not follow the last
+    /// change, the refusal of its change, and [`ChangeError::Storage`] if the
+    /// store fails. In every case nothing is changed or recorded.
+    fn replay(&mut self, audited: Audited) -> Result<(), ChangeError>;
+
     /// Records `operation` as the one in progress. The audit log does not
     /// hold it.
     ///
@@ -390,6 +401,8 @@ pub enum Refusal {
     TopicRequired,
     #[error("only an identity that reads, searches or writes is issued a topic")]
     TopicNotAllowed,
+    #[error("the record does not follow the last change applied")]
+    OutOfOrder,
 }
 
 #[derive(Debug, thiserror::Error)]

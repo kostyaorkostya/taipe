@@ -362,6 +362,7 @@ impl Wire for Refusal {
             Self::NoCapabilities => v1::Refusal::NoCapabilities,
             Self::TopicRequired => v1::Refusal::TopicRequired,
             Self::TopicNotAllowed => v1::Refusal::TopicNotAllowed,
+            Self::OutOfOrder => v1::Refusal::OutOfOrder,
         };
         refusal.into()
     }
@@ -383,6 +384,7 @@ impl Wire for Refusal {
             Ok(v1::Refusal::NoCapabilities) => Self::NoCapabilities,
             Ok(v1::Refusal::TopicRequired) => Self::TopicRequired,
             Ok(v1::Refusal::TopicNotAllowed) => Self::TopicNotAllowed,
+            Ok(v1::Refusal::OutOfOrder) => Self::OutOfOrder,
             Ok(v1::Refusal::TopicExists) => Self::TopicExists,
             Ok(v1::Refusal::IdentityExists) => Self::IdentityExists,
             Ok(v1::Refusal::Unspecified) | Err(_) => return Err(Violation::Missing("refusal")),

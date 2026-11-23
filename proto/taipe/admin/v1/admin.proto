@@ -314,6 +314,8 @@ enum Refusal {
   REFUSAL_IDENTITY_EXISTS = 15;
   REFUSAL_TOPIC_ARCHIVED = 16;
   REFUSAL_TOPIC_NOT_ARCHIVED = 17;
+  // A replayed record's `seq` is not one past the last change applied.
+  REFUSAL_OUT_OF_ORDER = 18;
 }
 
 // Last message from either side; a connection that stops without one was

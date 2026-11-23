@@ -65,6 +65,10 @@ macro_rules! registry_conformance {
             second_operation_is_refused_while_one_is_in_progress,
             operation_is_ended_by_the_change_that_completes_it,
             operation_is_ended_alone,
+            replay_applies_records_in_order_as_recorded,
+            replay_out_of_order_is_refused,
+            replay_refused_by_check_changes_nothing,
+            replay_leaves_the_operation,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -1068,4 +1072,86 @@ pub fn operation_is_ended_alone(registries: &mut dyn Registries) {
             id: operation_id(2),
         },
     );
+}
+
+fn audited(seq: u64, change: Change) -> Audited {
+    Audited {
+        seq,
+        at: Timestamp(-7 * i64::try_from(seq).expect("small")),
+        uid: seq.is_multiple_of(2).then_some(1000),
+        change,
+    }
+}
+
+fn replay(registries: &mut dyn Registries, record: Audited) -> Result<(), Refusal> {
+    match registries.writer().replay(record) {
+        Ok(()) => Ok(()),
+        Err(ChangeError::Refused(refusal)) => Err(refusal),
+        Err(error) => panic!("replay failed: {error}"),
+    }
+}
+
+pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registries) {
+    let records = [
+        audited(1, create_topic(1, "a")),
+        audited(
+            2,
+            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
+        ),
+        audited(3, archive_topic(1)),
+    ];
+    for record in &records {
+        replay(registries, record.clone()).expect("replayed");
+    }
+    assert_eq!(registries.writer().audit(0, 10).expect("audit"), records);
+    assert_eq!(state(registries, 1), TopicState::Archived(end(1)));
+    let seen = read(registries).expect("changed");
+    assert_eq!(seen, registry(registries));
+
+    apply(registries, unarchive_topic(1));
+    assert_eq!(registries.writer().audit(3, 10).expect("audit")[0].seq, 4);
+}
+
+pub fn replay_out_of_order_is_refused(registries: &mut dyn Registries) {
+    assert_eq!(
+        replay(registries, audited(2, create_topic(1, "a"))),
+        Err(Refusal::OutOfOrder)
+    );
+    replay(registries, audited(1, create_topic(1, "a"))).expect("replayed");
+    assert_eq!(
+        replay(registries, audited(1, create_topic(2, "b"))),
+        Err(Refusal::OutOfOrder)
+    );
+    assert_eq!(
+        replay(registries, audited(3, create_topic(2, "b"))),
+        Err(Refusal::OutOfOrder)
+    );
+    assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
+    assert_eq!(registry(registries).topic(topic_id(2)), None);
+}
+
+pub fn replay_refused_by_check_changes_nothing(registries: &mut dyn Registries) {
+    replay(registries, audited(1, create_topic(1, "a"))).expect("replayed");
+    let before = registry(registries);
+    assert_eq!(
+        replay(registries, audited(2, create_topic(2, "a"))),
+        Err(Refusal::TopicNameTaken)
+    );
+    assert_eq!(
+        replay(registries, audited(2, unarchive_topic(1))),
+        Err(Refusal::TopicNotArchived)
+    );
+    assert_eq!(registry(registries), before);
+    assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
+}
+
+pub fn replay_leaves_the_operation(registries: &mut dyn Registries) {
+    replay(registries, audited(1, create_topic(1, "a"))).expect("replayed");
+    let archiving = Operation::Archiving {
+        id: operation_id(1),
+        topic: topic_id(1),
+    };
+    begin(registries, archiving);
+    replay(registries, audited(2, archive_topic(1))).expect("replayed");
+    assert_eq!(operation(registries), Some(archiving));
 }

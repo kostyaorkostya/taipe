@@ -246,6 +246,7 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::NoCapabilities,
         Refusal::TopicRequired,
         Refusal::TopicNotAllowed,
+        Refusal::OutOfOrder,
     ];
     let failures = refusals
         .into_iter()
