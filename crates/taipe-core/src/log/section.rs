@@ -13,6 +13,7 @@ use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, T
 /// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
 /// topic chain follow from its place in its section and what it keeps.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
     pub stream: StreamId,
     pub harness: Harness,
@@ -40,6 +41,7 @@ impl From<super::Entry> for Entry {
 /// A dictionary as a backup holds it: its place is where it stands among
 /// its section's entries.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Dictionary {
     pub trained: u64,
     pub bytes: Bytes,
@@ -48,6 +50,7 @@ pub struct Dictionary {
 /// What a section's start and its end both name: its topic, and where its
 /// log ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Section {
     pub topic: TopicId,
     pub end: End,

@@ -8,6 +8,7 @@ pub mod admin;
 pub mod backup;
 mod fair;
 mod front;
+pub mod handover;
 pub mod indexer;
 pub mod ingest;
 pub mod query;
