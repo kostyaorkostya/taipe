@@ -6,10 +6,13 @@ unarchiving is an operation that one admin connection holds from its
 first request to its end; the admin server serves one connection, refuses
 any other as busy, and records the operation in progress in the control
 database, where the backup server and the ingest worker read it and
-refuse whatever is not of it. Being archived or unarchived is therefore
-not a state of the registry: the registry changes once, by the change
-that completes the operation, and an operation that ends any other way
-leaves the topic as it was. [spec/registry.md](../spec/registry.md) and
+refuse whatever is not of it. Every reader of the control database reads
+the operation in progress with the registry, so the ACL servers deny
+writes to a topic from the commit that begins its archiving, and the
+ingest worker stops its log. Being archived or unarchived is therefore
+not a state a change gives a topic: the topics change once, by the
+change that completes the operation, and an operation that ends any
+other way leaves the topic as it was. [spec/registry.md](../spec/registry.md) and
 [spec/backup.md](../spec/backup.md) state the rules.
 
 ## Considered options
