@@ -63,7 +63,19 @@ pub enum Handed {
 
 /// The backup server's side of the handover: it puts batches and reads the
 /// ingest worker's outcomes.
-pub trait Handover {
+/// What the ingest worker recorded of an operation's batches, which the
+/// backup server and the admin server read.
+pub trait Outcomes {
+    /// Returns the outcome last recorded for `operation` and `topic`, or of
+    /// finishing if `topic` is `None`.
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError>;
+}
+
+pub trait Handover: Outcomes {
     /// # Errors
     ///
     /// Returns [`StorageError`] if the batch cannot be put whole.
@@ -74,14 +86,6 @@ pub trait Handover {
 
     /// Returns the bytes of what waits for the ingest worker.
     fn waiting(&self) -> Result<u64, StorageError>;
-
-    /// Returns the outcome of `topic`'s batches, or of finishing if `None`,
-    /// for `operation`.
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError>;
 
     /// Removes the batches of `operation` and `topic` numbered up to `upto`,
     /// and everything of any other operation.
@@ -98,19 +102,12 @@ pub trait Handover {
 
 /// The ingest worker's side of the handover: it takes what waits and
 /// records outcomes.
-pub trait Batches {
+pub trait Batches: Outcomes {
     /// Returns what waits, in order.
     fn list(&self) -> Result<Vec<Handed>, StorageError>;
 
     /// Returns the batch `handed` names, or `None` if it is gone.
     fn read(&self, handed: Handed) -> Result<Option<Batch>, StorageError>;
-
-    /// Returns the outcome last recorded for `operation` and `topic`.
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError>;
 
     /// Records `outcome` for `operation` and `topic`, in place of the one
     /// before.
@@ -154,6 +151,16 @@ impl MemoryHandover {
     }
 }
 
+impl Outcomes for MemoryHandover {
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError> {
+        Ok(self.shared().outcomes.get(&(operation, topic)).cloned())
+    }
+}
+
 impl Handover for MemoryHandover {
     fn put(&mut self, batch: &Batch) -> Result<(), StorageError> {
         let handed = Handed::Batch {
@@ -180,14 +187,6 @@ impl Handover for MemoryHandover {
             .flatten()
             .map(Self::encoded_len)
             .sum())
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        Ok(self.shared().outcomes.get(&(operation, topic)).cloned())
     }
 
     fn remove(
@@ -220,14 +219,6 @@ impl Batches for MemoryHandover {
 
     fn read(&self, handed: Handed) -> Result<Option<Batch>, StorageError> {
         Ok(self.shared().handed.get(&handed).cloned().flatten())
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        Handover::outcome(self, operation, topic)
     }
 
     fn record(

@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use taipe_core::log::{StorageError, TopicId};
 use taipe_core::registry::OperationId;
-use taipe_roles::handover::{Batch, Batches, Handed, Handover, Outcome};
+use taipe_roles::handover::{Batch, Batches, Handed, Handover, Outcome, Outcomes};
 use taipe_sqlite::Trees;
 
 const FINISH: &str = "finish";
@@ -150,6 +150,16 @@ fn failed(path: &Path, error: &dyn std::fmt::Display) -> StorageError {
     StorageError::new(format!("{}: {error}", path.display()))
 }
 
+impl Outcomes for DirectoryHandover {
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError> {
+        self.outcome_of(operation, topic)
+    }
+}
+
 impl Handover for DirectoryHandover {
     fn put(&mut self, batch: &Batch) -> Result<(), StorageError> {
         let name = Self::batch_name(batch.operation, batch.topic, batch.number);
@@ -171,14 +181,6 @@ impl Handover for DirectoryHandover {
             }
         }
         Ok(waiting)
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        self.outcome_of(operation, topic)
     }
 
     fn remove(
@@ -227,14 +229,6 @@ impl Batches for DirectoryHandover {
             Handed::Batch { .. } => Self::read(&self.incoming.join(Self::name(handed))),
             Handed::Finish { .. } => Ok(None),
         }
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        self.outcome_of(operation, topic)
     }
 
     fn record(
@@ -373,7 +367,7 @@ mod tests {
     fn outcomes_replace_the_one_before_and_go_with_their_operation() {
         let (data, mut handover) = handover();
         assert_eq!(
-            Batches::outcome(&handover, OPERATION, Some(TOPIC)).unwrap(),
+            Outcomes::outcome(&handover, OPERATION, Some(TOPIC)).unwrap(),
             None
         );
         for number in [0, 1] {
@@ -399,14 +393,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            Handover::outcome(&handover, OPERATION, Some(TOPIC)).unwrap(),
+            Outcomes::outcome(&handover, OPERATION, Some(TOPIC)).unwrap(),
             Some(Outcome::Stored {
                 number: 1,
                 end: None
             })
         );
         assert_eq!(
-            Handover::outcome(&handover, OPERATION, None).unwrap(),
+            Outcomes::outcome(&handover, OPERATION, None).unwrap(),
             Some(Outcome::Finished)
         );
         let outcomes = data.path().join("logs/.outcomes");
@@ -414,7 +408,7 @@ mod tests {
         fs::write(outcomes.join("stray"), b"").unwrap();
         handover.remove_outcomes(Some(OPERATION)).unwrap();
         assert_eq!(
-            Batches::outcome(&handover, OTHER_OPERATION, Some(OTHER)).unwrap(),
+            Outcomes::outcome(&handover, OTHER_OPERATION, Some(OTHER)).unwrap(),
             None
         );
         assert_eq!(fs::read_dir(&outcomes).unwrap().count(), 2);
@@ -423,7 +417,7 @@ mod tests {
 
         let name = DirectoryHandover::outcome_name(OPERATION, None);
         fs::write(outcomes.join(name), b"\xff").unwrap();
-        assert!(Handover::outcome(&handover, OPERATION, None).is_err());
+        assert!(Outcomes::outcome(&handover, OPERATION, None).is_err());
     }
 
     #[test]

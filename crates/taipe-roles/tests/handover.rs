@@ -14,7 +14,7 @@ use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, Regis
 use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{Backup, Batching};
-use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome};
+use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::{Config, Taken, Worker};
 use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
 
@@ -186,7 +186,7 @@ fn an_unarchived_section_ends_up_in_place_as_its_source_was() {
     assert_eq!(logs.staged_topics().unwrap(), []);
     assert_eq!(Batches::list(&handover).unwrap(), []);
     assert_eq!(
-        Handover::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
+        Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
         Some(Outcome::Stored {
             number: 3,
             end: Some(section.end)
@@ -354,6 +354,16 @@ struct Unrecorded {
     fail: u32,
 }
 
+impl Outcomes for Unrecorded {
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError> {
+        Outcomes::outcome(&self.batches, operation, topic)
+    }
+}
+
 impl Batches for Unrecorded {
     fn list(&self) -> Result<Vec<Handed>, StorageError> {
         self.batches.list()
@@ -361,14 +371,6 @@ impl Batches for Unrecorded {
 
     fn read(&self, handed: Handed) -> Result<Option<Batch>, StorageError> {
         self.batches.read(handed)
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        Batches::outcome(&self.batches, operation, topic)
     }
 
     fn record(
@@ -437,7 +439,7 @@ fn a_worker_restarted_before_recording_a_batch_finds_it_held() {
     assert_eq!(taken.stored, [(TOPIC, 2), (TOPIC, 3)]);
     assert_eq!(taken.moved, [TOPIC]);
     assert_eq!(
-        Batches::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
+        Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
         Some(Outcome::Stored {
             number: 3,
             end: Some(section.end)
@@ -524,7 +526,7 @@ fn the_worker_refuses_a_batch_its_staged_log_would_not_take_and_records_why() {
         let taken = take(&mut logs, &registry, &mut handover);
         assert_eq!(taken.refused.len(), 1, "{batch:?}: {taken:?}");
         assert!(matches!(
-            Batches::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
+            Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
             Some(Outcome::Refused { number: 0, .. })
         ));
         assert!(logs.log(TOPIC).unwrap().is_none());
@@ -616,14 +618,14 @@ fn outcomes_of_an_operation_no_longer_in_progress_are_removed() {
     let mut logs = MemoryLogs::default();
     take(&mut logs, &registry, &mut handover);
     assert!(
-        Batches::outcome(&handover, UNARCHIVING, Some(TOPIC))
+        Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC))
             .unwrap()
             .is_some()
     );
     registry.end_operation().unwrap();
     take(&mut logs, &registry, &mut handover);
     assert_eq!(
-        Batches::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
+        Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
         None
     );
 }
@@ -874,7 +876,7 @@ fn a_restore_finishes_only_once_no_batch_waits_and_every_log_ends_as_its_section
         .unwrap();
     let taken = take_from(&mut logs, &registry, &mut handover);
     assert_eq!((taken.finished, &taken.finish_refused), (false, &None));
-    assert_eq!(Batches::outcome(&handover, RESTORE, None).unwrap(), None);
+    assert_eq!(Outcomes::outcome(&handover, RESTORE, None).unwrap(), None);
 
     Handover::remove(&mut handover, RESTORE, OTHER, 0).unwrap();
     let mut reader = registry.reader();
@@ -1023,6 +1025,17 @@ impl Failing {
     }
 }
 
+impl Outcomes for Failing {
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError> {
+        self.check("outcome")?;
+        Outcomes::outcome(&self.handover, operation, topic)
+    }
+}
+
 impl Handover for Failing {
     fn put(&mut self, batch: &Batch) -> Result<(), StorageError> {
         self.check("put")?;
@@ -1036,15 +1049,6 @@ impl Handover for Failing {
     fn waiting(&self) -> Result<u64, StorageError> {
         self.check("waiting")?;
         self.handover.waiting()
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        self.check("outcome")?;
-        Handover::outcome(&self.handover, operation, topic)
     }
 
     fn remove(
@@ -1079,15 +1083,6 @@ impl Batches for Failing {
             }),
             _ => read,
         })
-    }
-
-    fn outcome(
-        &self,
-        operation: OperationId,
-        topic: Option<TopicId>,
-    ) -> Result<Option<Outcome>, StorageError> {
-        self.check("outcome")?;
-        Batches::outcome(&self.handover, operation, topic)
     }
 
     fn record(
