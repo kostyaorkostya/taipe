@@ -779,35 +779,54 @@ fn a_restore_stores_each_live_topics_section_and_finishes() {
 }
 
 #[test]
-fn a_restore_whose_log_fails_to_sync_is_finished_only_once_it_syncs() {
-    let (empty, nothing) = empty_section();
+fn a_restore_whose_log_fails_is_stored_and_finished_only_once_it_works() {
+    let (records, section) = section();
     let mut registry = restoring();
     registry
-        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .apply(Change::DeleteTopic { id: OTHER }, Timestamp(1))
         .unwrap();
-    let (mut logs, fails) = FaultyLogs::new();
-    let mut handover = MemoryHandover::default();
-    let mut reader = registry.reader();
-    let mut taker = handover.clone();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config())
-        .unwrap()
-        .restoring();
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
-    assert_eq!(
-        store_for(RESTORE, &mut backup, &mut worker, nothing, empty),
-        Ok(BackupAnswer::Stored)
-    );
-    backup.begin_finish(RESTORE).unwrap();
-    fails.set("sync");
-    let failed = worker.take();
-    assert_eq!(failed.failed.len(), 1, "{failed:?}");
-    assert!(!failed.finished);
-    assert_eq!(backup.finished(RESTORE), Ok(None));
-    fails.set("");
-    assert!(worker.take().finished);
-    assert_eq!(backup.finished(RESTORE), Ok(Some(BackupAnswer::Finished)));
+    for method in ["log", "create", "end", "store", "sync"] {
+        let (mut logs, fails) = FaultyLogs::new();
+        let mut handover = MemoryHandover::default();
+        let mut reader = registry.reader();
+        let mut taker = handover.clone();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config())
+            .unwrap()
+            .restoring();
+        let mut readers = MemoryReaders::default();
+        let mut reader = registry.reader();
+        let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+        backup.begin_store(RESTORE, section).unwrap();
+        for record in records.clone() {
+            assert_eq!(backup.poll(), Ok(Handing::Open));
+            backup.store(record).unwrap();
+        }
+        assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
+        fails.set(method);
+        let storing = worker.take();
+        assert_eq!(
+            storing.failed.is_empty(),
+            method == "sync",
+            "{method}: {storing:?}"
+        );
+        fails.set("");
+        assert_eq!(store_rest(&mut backup, &mut worker, Vec::new()), Ok(BackupAnswer::Stored));
+
+        backup.begin_finish(RESTORE).unwrap();
+        fails.set(method);
+        let finishing = worker.take();
+        assert_eq!(
+            finishing.finished,
+            ["create", "store"].contains(&method),
+            "{method}: {finishing:?}"
+        );
+        fails.set("");
+        if !finishing.finished {
+            assert_eq!(backup.finished(RESTORE), Ok(None), "{method}");
+            assert!(worker.take().finished, "{method}");
+        }
+        assert_eq!(backup.finished(RESTORE), Ok(Some(BackupAnswer::Finished)));
+    }
 }
 
 #[test]
@@ -1383,6 +1402,7 @@ impl Logs for FaultyLogs {
     }
 
     fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        fail(&self.fails, "create")?;
         let log = self.faulty(topic);
         Ok(self.logs.entry(topic).or_insert(log))
     }
