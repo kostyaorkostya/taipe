@@ -32,6 +32,20 @@ fn stamp(at: i64) -> Stamp {
     }
 }
 
+/// Outcomes of which the ingest worker recorded none, as an admin server
+/// that completes no unarchiving reads them.
+struct NoOutcomes;
+
+impl taipe_roles::handover::Outcomes for NoOutcomes {
+    fn outcome(
+        &self,
+        _: taipe_core::registry::OperationId,
+        _: Option<TopicId>,
+    ) -> Result<Option<taipe_roles::handover::Outcome>, StorageError> {
+        Ok(None)
+    }
+}
+
 /// Reads the logs of `MemoryLogs`, with no index.
 struct LogsOf<'a>(&'a MemoryLogs);
 
@@ -67,7 +81,7 @@ fn all<T: Clone>(
 /// Returns a backup of `registry` and `logs`, as the admin CLI makes one.
 fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut reader = registry.reader();
-    let mut admin = Admin::new(registry, SERVER_KEY, false);
+    let mut admin = Admin::new(registry, &NoOutcomes, SERVER_KEY, false);
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginBackup, stamp(9)).unwrap()
     else {
@@ -165,7 +179,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
     };
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, true);
+    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, true);
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginRestore, stamp(20)).unwrap()
     else {
@@ -242,7 +256,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
 fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     let mut registry = MemoryRegistry::new();
     let mut logs = MemoryLogs::default();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, false);
+    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, false);
     let mut ids = Vec::new();
     for (at, name) in ["work", "notes", "gone"].into_iter().enumerate() {
         let AdminAnswer::Topic(topic) = admin

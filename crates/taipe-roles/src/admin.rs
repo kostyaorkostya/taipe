@@ -13,12 +13,15 @@ use taipe_wire::admin::{
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
+use crate::handover::{Outcome, Outcomes};
+
 /// Carries out one admin connection's requests on `registry`, issuing
 /// credentials that pin `server_key`, the server's static public key. It
 /// holds the connection's operation, if one is begun, and ends it when
 /// dropped.
 pub struct Admin<'a> {
     registry: &'a mut dyn RegistryWrite,
+    outcomes: &'a dyn Outcomes,
     server_key: [u8; 32],
     restore_mode: bool,
     operation: Option<Operation>,
@@ -33,14 +36,18 @@ pub struct Stamp {
 }
 
 impl<'a> Admin<'a> {
-    /// Serves a connection, of a server in restore mode if `restore_mode`.
+    /// Serves a connection, of a server in restore mode if `restore_mode`,
+    /// reading in `outcomes` what the ingest worker stored of an
+    /// unarchiving.
     pub fn new(
         registry: &'a mut dyn RegistryWrite,
+        outcomes: &'a dyn Outcomes,
         server_key: [u8; 32],
         restore_mode: bool,
     ) -> Self {
         Self {
             registry,
+            outcomes,
             server_key,
             restore_mode,
             operation: None,
@@ -221,10 +228,27 @@ impl<'a> Admin<'a> {
         self.answer_topic(topic)
     }
 
+    /// Completes the unarchiving the connection holds once the ingest
+    /// worker recorded its section stored to the end the registry recorded.
     fn complete_unarchiving(&mut self, stamp: Stamp) -> Result<AdminAnswer, Failure> {
-        let Some(Operation::Unarchiving { topic, .. }) = self.operation else {
+        let Some(Operation::Unarchiving { id, topic }) = self.operation else {
             return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
         };
+        let archived = match self.registry()?.topic(topic).map(|topic| topic.state) {
+            Some(TopicState::Archived(end)) => Some(end),
+            _ => None,
+        };
+        let stored = self.outcomes.outcome(id, Some(topic)).map_err(|error| {
+            error!(%error, "cannot read what the ingest worker stored");
+            Failure::Unavailable
+        })?;
+        let ended = match stored {
+            Some(Outcome::Stored { end, .. }) => end,
+            _ => None,
+        };
+        if archived.is_none() || ended != archived {
+            return Err(Failure::Operation(Some(OperationRefusal::NotStored)));
+        }
         self.apply(Change::UnarchiveTopic { id: topic }, stamp)?;
         self.operation = None;
         self.answer_topic(topic)

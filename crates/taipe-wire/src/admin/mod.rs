@@ -222,6 +222,8 @@ pub enum OperationRefusal {
     NotRestoreMode,
     #[error("a restore needs an empty audit log")]
     AuditNotEmpty,
+    #[error("the archive file is not stored to where the topic was archived")]
+    NotStored,
 }
 
 impl OperationRefusal {
@@ -233,6 +235,7 @@ impl OperationRefusal {
             Self::RestoreMode => v1::OperationRefusal::RestoreMode,
             Self::NotRestoreMode => v1::OperationRefusal::NotRestoreMode,
             Self::AuditNotEmpty => v1::OperationRefusal::AuditNotEmpty,
+            Self::NotStored => v1::OperationRefusal::NotStored,
         }
     }
 
@@ -244,6 +247,7 @@ impl OperationRefusal {
             Ok(v1::OperationRefusal::RestoreMode) => Self::RestoreMode,
             Ok(v1::OperationRefusal::NotRestoreMode) => Self::NotRestoreMode,
             Ok(v1::OperationRefusal::AuditNotEmpty) => Self::AuditNotEmpty,
+            Ok(v1::OperationRefusal::NotStored) => Self::NotStored,
             Ok(v1::OperationRefusal::Unspecified) | Err(_) => return None,
         })
     }

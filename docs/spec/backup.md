@@ -318,7 +318,9 @@ mode ([operations.md](../operations.md),
    staged log and records the refusal.
 3. Once the backup server answers that the log is in place, the admin CLI
    completes the unarchiving. The admin server applies `UnarchiveTopic`,
-   which marks the topic live.
+   which marks the topic live, only if the outcome the ingest worker
+   recorded for the operation and topic is the section stored to the end
+   the registry recorded.
 
 - The topic is therefore archived until the commit of `UnarchiveTopic`,
   and live, read, searched and written from then on.

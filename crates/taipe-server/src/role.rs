@@ -131,6 +131,7 @@ impl Process {
                 .allow(Syscalls::Files),
             Self::Admin => Sandbox::new()
                 .tree(trees.control, Tree::Write)
+                .tree(trees.logs, Tree::Read)
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
             Self::Backup => Sandbox::new()

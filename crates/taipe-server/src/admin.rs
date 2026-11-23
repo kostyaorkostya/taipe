@@ -12,6 +12,9 @@ use rustix::net::sockopt::socket_peercred;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
 use taipe_roles::admin::{Admin, Stamp};
+use taipe_roles::handover::Outcomes;
+
+use crate::handover::DirectoryHandover;
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::admin::{AdminServer, Reason};
 use tracing::{debug, info_span};
@@ -44,6 +47,7 @@ pub fn admin(
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
     registry.end_operation().map_err(io::Error::other)?;
+    let outcomes = DirectoryHandover::new(data);
     listener.set_nonblocking(true)?;
     loop {
         let mut polled = [
@@ -73,6 +77,7 @@ pub fn admin(
             Err(error) => return Err(error),
         };
         let serving = Serving {
+            outcomes: &outcomes,
             server_key,
             restore_mode,
             listener,
@@ -87,6 +92,8 @@ pub fn admin(
 
 /// What serving one connection takes besides it and the control database.
 struct Serving<'a> {
+    /// What the ingest worker stored of an unarchiving.
+    outcomes: &'a dyn Outcomes,
     server_key: [u8; 32],
     restore_mode: bool,
     /// The admin socket, whose other connections are ended as busy.
@@ -105,7 +112,7 @@ impl Serving<'_> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
         let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-        let mut admin = Admin::new(registry, self.server_key, self.restore_mode);
+        let mut admin = Admin::new(registry, self.outcomes, self.server_key, self.restore_mode);
         let mut connection = Connection {
             stream,
             server: AdminServer::new(),
@@ -257,6 +264,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use taipe_roles::handover::MemoryHandover;
     use taipe_wire::admin::{AdminClient, AdminRequest, Event};
 
     use super::*;
@@ -293,6 +301,7 @@ mod tests {
             let mut registry = SqliteRegistry::open(&path).unwrap();
             began.send(()).unwrap();
             let serving = Serving {
+                outcomes: &MemoryHandover::default(),
                 server_key: [9; 32],
                 restore_mode: false,
                 listener: &listener,

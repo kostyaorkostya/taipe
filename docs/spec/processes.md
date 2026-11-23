@@ -20,12 +20,12 @@ The server is a starter and the processes it runs. A service, `ingest` or
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
 | ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
-| ingest worker | the logs read-write, the control database read-only | the ingest front |
+| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only | the ingest front |
 | ingest ACL server | the control database, read-only | the ingest front |
 | query front | the query listener | query CLIs, the query worker, the query ACL server |
 | query worker | the logs and the indexes, read-only | the query front |
 | query ACL server | the control database, read-only | the query front |
-| admin server | the admin socket, the control database read-write | admin CLIs |
+| admin server | the admin socket, the control database read-write, the outcomes under `logs/` read-only | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
@@ -70,7 +70,7 @@ the files.
 | query worker | read | read | none | none |
 | verifier | read | read | none | none |
 | ACL servers | none | none | read | none |
-| admin server | none | none | read, write, create, truncate, remove | none |
+| admin server | read | none | read, write, create, truncate, remove | none |
 | backup server | read | none | read | read, write, create, truncate, remove |
 | fronts | none | none | none | none |
 

@@ -367,6 +367,9 @@ enum OperationRefusal {
   OPERATION_REFUSAL_NOT_RESTORE_MODE = 5;
   // A restore needs an empty audit log.
   OPERATION_REFUSAL_AUDIT_NOT_EMPTY = 6;
+  // An unarchiving completes only once the ingest worker stored the
+  // archive file to the end the registry recorded.
+  OPERATION_REFUSAL_NOT_STORED = 7;
 }
 
 // Why the registry refuses a change. A value the client does not know is a
