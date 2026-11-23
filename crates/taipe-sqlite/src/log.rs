@@ -217,6 +217,13 @@ impl SqliteLog {
 }
 
 impl LogWrite for SqliteLog {
+    /// Checkpoints the log passively: a checkpoint syncs the WAL first, so
+    /// every commit before it is durable, and a passive one waits for no
+    /// reader.
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.checkpoint(CheckpointMode::Passive).map(drop)
+    }
+
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
         Ok(self.stored_head(stream)?)
     }

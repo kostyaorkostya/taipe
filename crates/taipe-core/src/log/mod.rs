@@ -71,6 +71,16 @@ pub trait LogWrite {
     /// Removes the record [`stop`](Self::stop) made, if there is one.
     fn resume(&mut self) -> Result<(), StorageError>;
 
+    /// Makes what the log stored durable, for a store whose commits are not
+    /// on their own: a restore records that it finished only past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store cannot make it durable.
+    fn sync(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current

@@ -97,6 +97,8 @@ pub struct MemoryLog {
     trainable: Trainable,
     dictionaries: Vec<Dictionary>,
     stopped: Option<Stopped>,
+    /// How many times the log was synced.
+    syncs: u64,
 }
 
 #[derive(Debug)]
@@ -115,6 +117,7 @@ impl MemoryLog {
             trainable: Trainable::default(),
             dictionaries: Vec::new(),
             stopped: None,
+            syncs: 0,
         }
     }
 
@@ -166,7 +169,20 @@ impl MemoryLog {
     }
 }
 
+impl MemoryLog {
+    /// Returns how many times the log was synced.
+    #[must_use]
+    pub fn syncs(&self) -> u64 {
+        self.syncs
+    }
+}
+
 impl LogWrite for MemoryLog {
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.syncs += 1;
+        Ok(())
+    }
+
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
         Ok(self.current_head(stream))
     }

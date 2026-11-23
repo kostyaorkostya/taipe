@@ -257,10 +257,10 @@ mode ([operations.md](../operations.md),
    ([log.md](log.md)). A section that does not end at its end fails the
    restore.
 5. The admin CLI finishes the restore, which the backup server hands
-   over as a batch of its own. The ingest worker checks that
-   every topic the registry marks live has a log that ended at the end
-   its section named, records the outcome, and on success removes the
-   marker.
+   over as a batch of its own. The ingest worker checks that every topic
+   the registry marks live has a log that ended at the end its section
+   named, and if so makes those logs durable. It records the outcome,
+   and on success removes the marker.
 
 - A restore that fails or is cut short leaves the data directory to be
   emptied and the restore run again from the start.

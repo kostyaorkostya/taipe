@@ -780,6 +780,9 @@ fn a_restore_stores_each_live_topics_section_and_finishes() {
     );
     drop(worker);
     assert_holds(&mut logs, &source);
+    for topic in [TOPIC, OTHER] {
+        assert_eq!(logs.get(topic).unwrap().syncs(), 1, "{topic:?}");
+    }
     assert_eq!(
         LogWrite::end(logs.get(OTHER).unwrap()).unwrap(),
         nothing.end

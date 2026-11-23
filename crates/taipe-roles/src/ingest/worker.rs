@@ -416,6 +416,9 @@ impl<'a> Worker<'a> {
         } else {
             Some("the server is not in restore mode".to_owned())
         };
+        if refusal.is_none() {
+            self.sync_live()?;
+        }
         let outcome = match refusal {
             None => Outcome::Finished,
             Some(reason) => Outcome::FinishRefused { reason },
@@ -424,6 +427,23 @@ impl<'a> Worker<'a> {
         match outcome {
             Outcome::FinishRefused { reason } => taken.finish_refused = Some(reason),
             _ => taken.finished = true,
+        }
+        Ok(())
+    }
+
+    /// Makes the log of every topic the registry marks live durable.
+    fn sync_live(&mut self) -> Result<(), StorageError> {
+        let live: Vec<TopicId> = self
+            .topics
+            .seen
+            .topics()
+            .filter(|topic| topic.is_live())
+            .map(|topic| topic.id)
+            .collect();
+        for topic in live {
+            if let Some(log) = self.topics.logs.log(topic)? {
+                log.sync()?;
+            }
         }
         Ok(())
     }
