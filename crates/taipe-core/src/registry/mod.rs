@@ -425,6 +425,10 @@ pub enum Denied {
     Lacks(Access),
     #[error("the identity's topic is deleted")]
     TopicDeleted,
+    #[error("the identity's topic is being archived")]
+    BeingArchived,
+    #[error("the identity's topic is archived")]
+    TopicArchived,
 }
 
 /// The registry at one point: every topic and identity it ever held, those
@@ -506,7 +510,8 @@ impl Registry {
     /// # Errors
     ///
     /// Returns [`Denied`] if the identity is unknown or revoked, lacks the
-    /// capability, or its topic is deleted.
+    /// capability, or its topic is deleted or archived, or is being archived
+    /// and `access` writes.
     pub fn authorize(&self, identity: IdentityId, access: Access) -> Result<TopicId, Denied> {
         let identity = self.identity(identity).ok_or(Denied::UnknownIdentity)?;
         if identity.revoked {
@@ -516,8 +521,17 @@ impl Registry {
             .topic
             .filter(|_| identity.capabilities.allows(access))
             .ok_or(Denied::Lacks(access))?;
-        if self.topic(topic).is_none_or(Topic::is_deleted) {
-            return Err(Denied::TopicDeleted);
+        match self.topic(topic).map(|topic| topic.state) {
+            None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
+            Some(TopicState::Archived(_)) => return Err(Denied::TopicArchived),
+            Some(TopicState::Live) => {}
+        }
+        let archiving = matches!(
+            self.operation,
+            Some(Operation::Archiving { topic: archived, .. }) if archived == topic
+        );
+        if archiving && access == Access::Write {
+            return Err(Denied::BeingArchived);
         }
         Ok(topic)
     }

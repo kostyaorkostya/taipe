@@ -4,8 +4,8 @@ use jiff::{SignedDuration, Timestamp};
 use taipe_core::index;
 use taipe_core::log::{IdentityId, StorageError, TopicId};
 use taipe_core::registry::{
-    Access, Capabilities, Change, Denied, MemoryRegistry, PublicKey, Registry, RegistryRead,
-    RegistryWrite,
+    Access, Capabilities, Change, Denied, MemoryRegistry, Operation, OperationId, PublicKey,
+    Registry, RegistryRead, RegistryWrite,
 };
 use taipe_roles::acl::{AclError, Authorize, Config, Hello, Refused, Server, Service};
 
@@ -268,6 +268,26 @@ fn a_change_to_the_registry_applies_to_the_next_request() {
         server.authorize(write(WRITER)),
         Err(AclError::Denied(Denied::Revoked))
     );
+}
+
+#[test]
+fn writes_are_denied_while_the_topic_is_being_archived() {
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = Server::new(&mut reader, ingest(), started());
+    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
+    registry
+        .begin(Operation::Archiving {
+            id: OperationId([1; 16]),
+            topic: TOPIC,
+        })
+        .unwrap();
+    assert_eq!(
+        server.authorize(write(WRITER)),
+        Err(AclError::Denied(Denied::BeingArchived))
+    );
+    registry.end_operation().unwrap();
+    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
 }
 
 #[test]

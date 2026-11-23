@@ -69,6 +69,8 @@ macro_rules! registry_conformance {
             replay_out_of_order_is_refused,
             replay_refused_by_check_changes_nothing,
             replay_leaves_the_operation,
+            authorize_denies_writing_a_topic_being_archived,
+            authorize_denies_every_access_to_an_archived_topic,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -1154,4 +1156,72 @@ pub fn replay_leaves_the_operation(registries: &mut dyn Registries) {
     begin(registries, archiving);
     replay(registries, audited(2, archive_topic(1))).expect("replayed");
     assert_eq!(operation(registries), Some(archiving));
+}
+
+/// Applies topic `1` and identity `1`, which reads, searches and writes it.
+fn topic_with_user(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    let all = Capabilities {
+        read: true,
+        search: true,
+        write: true,
+        admin: false,
+    };
+    apply(registries, add_identity(1, "u", all, Some(topic_id(1))));
+}
+
+fn authorized(registries: &mut dyn Registries, access: Access) -> Result<TopicId, Denied> {
+    registry(registries).authorize(identity_id(1), access)
+}
+
+pub fn authorize_denies_writing_a_topic_being_archived(registries: &mut dyn Registries) {
+    topic_with_user(registries);
+    apply(registries, create_topic(2, "b"));
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(1),
+            topic: topic_id(2),
+        },
+    );
+    assert_eq!(authorized(registries, Access::Write), Ok(topic_id(1)));
+    registries.writer().end_operation().expect("end_operation");
+
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(2),
+            topic: topic_id(1),
+        },
+    );
+    assert_eq!(
+        authorized(registries, Access::Write),
+        Err(Denied::BeingArchived)
+    );
+    assert_eq!(authorized(registries, Access::Read), Ok(topic_id(1)));
+    assert_eq!(authorized(registries, Access::Search), Ok(topic_id(1)));
+    registries.writer().end_operation().expect("end_operation");
+    assert_eq!(authorized(registries, Access::Write), Ok(topic_id(1)));
+}
+
+pub fn authorize_denies_every_access_to_an_archived_topic(registries: &mut dyn Registries) {
+    topic_with_user(registries);
+    apply(registries, archive_topic(1));
+    for access in [Access::Read, Access::Search, Access::Write] {
+        assert_eq!(authorized(registries, access), Err(Denied::TopicArchived));
+    }
+    begin(
+        registries,
+        Operation::Unarchiving {
+            id: operation_id(1),
+            topic: topic_id(1),
+        },
+    );
+    for access in [Access::Read, Access::Search, Access::Write] {
+        assert_eq!(authorized(registries, access), Err(Denied::TopicArchived));
+    }
+    apply(registries, unarchive_topic(1));
+    for access in [Access::Read, Access::Search, Access::Write] {
+        assert_eq!(authorized(registries, access), Ok(topic_id(1)));
+    }
 }
