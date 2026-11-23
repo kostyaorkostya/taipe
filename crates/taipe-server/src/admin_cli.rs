@@ -48,6 +48,7 @@ enum AdminCommand {
     Identity(IdentityArgs),
     Audit(AuditArgs),
     Backup(BackupArgs),
+    Restore(RestoreArgs),
 }
 
 /// Writes a backup of the registry and every live topic's log to a file, or
@@ -57,6 +58,16 @@ enum AdminCommand {
 struct BackupArgs {
     /// the file, which must not exist yet, or - for standard output, given
     /// after --
+    #[argh(positional)]
+    file: PathBuf,
+}
+
+/// Restores a backup into a server in restore mode, whose data directory
+/// was empty: the registry and the audit log, then every live topic's log.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "restore")]
+struct RestoreArgs {
+    /// the backup, or - after -- for standard input
     #[argh(positional)]
     file: PathBuf,
 }
@@ -262,6 +273,8 @@ pub(crate) enum CliError {
     Unchecked(String),
     #[error("{0} is not an archive file of the topic")]
     NotArchive(String),
+    #[error("{0} is not a backup")]
+    NotBackup(String),
     #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
     Declined,
 }
@@ -283,6 +296,9 @@ impl AdminArgs {
         let printed = match self.command {
             AdminCommand::Backup(backup) => {
                 return backup_cli::backup(admin, &self.backup_socket, &Output::of(backup.file));
+            }
+            AdminCommand::Restore(restore) => {
+                return backup_cli::restore(admin, &self.backup_socket, &Input::of(restore.file));
             }
             AdminCommand::Topic(TopicArgs {
                 command: TopicCommand::Archive(archive),

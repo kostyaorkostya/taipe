@@ -1,5 +1,5 @@
 //! The admin CLI's commands that use the backup socket: `admin backup`,
-//! `admin topic archive` and `admin topic unarchive`.
+//! `admin restore`, `admin topic archive` and `admin topic unarchive`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
@@ -14,7 +14,7 @@ use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, Lsn, TopicId};
 use taipe_core::registry::{Audited, OperationId, Topic, TopicState};
 use taipe_proto::backup::v1::{Record, record};
-use taipe_wire::admin::{AdminRequest, Begun};
+use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun};
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
 
 use crate::admin_cli::{CliError, Connection, topic_json};
@@ -164,6 +164,90 @@ pub(crate) fn archive(
     let archived: Topic = admin.ask(AdminRequest::CompleteArchiving { end })?;
     admin.print(&topic_json(&archived));
     Ok(())
+}
+
+/// Bytes of audit records one replay holds at most, well within a message.
+const REPLAY_BYTES: usize = 32 << 10;
+
+/// The `seq` of the last record a replay applied.
+struct Replayed;
+
+impl TryFrom<AdminAnswer> for Replayed {
+    type Error = AdminAnswer;
+
+    fn try_from(answer: AdminAnswer) -> Result<Self, AdminAnswer> {
+        match answer {
+            AdminAnswer::Replayed { .. } => Ok(Self),
+            other => Err(other),
+        }
+    }
+}
+
+/// Restores the backup `input` in one pass: begins a restore, replays the
+/// backup's audit records, stores each section, and finishes the restore.
+pub(crate) fn restore(
+    mut admin: Connection,
+    backup_socket: &Path,
+    input: &Input,
+) -> Result<(), CliError> {
+    let Begun { operation, .. } = admin.ask(AdminRequest::BeginRestore)?;
+    let mut file = Records::new(input.open()?);
+    let not_backup = || CliError::NotBackup(input.name());
+    match file.next()?.and_then(|record| record.body) {
+        Some(record::Body::Header(header))
+            if header.kind == taipe_proto::backup::v1::header::Kind::Backup as i32 => {}
+        _ => return Err(not_backup()),
+    }
+    let mut backup = BackupConnection::open(backup_socket)?;
+    let mut waiting = Vec::new();
+    let mut waiting_bytes = 0;
+    let (mut replayed, mut sections) = (0, 0);
+    loop {
+        match file.next()?.and_then(|record| record.body) {
+            Some(record::Body::AuditRecord(audited)) => {
+                let bytes = prost::Message::encoded_len(&audited);
+                if waiting_bytes + bytes > REPLAY_BYTES {
+                    replayed += replay(&mut admin, &mut waiting)?;
+                    waiting_bytes = 0;
+                }
+                waiting.push(Audited::from_record(audited)?);
+                waiting_bytes += bytes;
+            }
+            Some(record::Body::SectionStart(start)) => {
+                replayed += replay(&mut admin, &mut waiting)?;
+                backup.store(operation, Section::from_record(start)?, &mut file)?;
+                sections += 1;
+            }
+            Some(record::Body::Trailer(_)) => break,
+            _ => return Err(not_backup()),
+        }
+    }
+    replayed += replay(&mut admin, &mut waiting)?;
+    if file.next()?.is_some() {
+        return Err(not_backup());
+    }
+    file.reader.finish()?;
+    match backup.ask(operation, BackupRequest::FinishRestore, &mut |_| Ok(()))?? {
+        BackupAnswer::Finished => {}
+        _ => return Err(Failure::Unspecified.into()),
+    }
+    backup.finish();
+    admin.print(&json!({
+        "audit_records": replayed,
+        "sections": sections,
+    }));
+    Ok(())
+}
+
+/// Replays the audit records `waiting` holds, if any, and returns how many.
+fn replay(admin: &mut Connection, waiting: &mut Vec<Audited>) -> Result<usize, CliError> {
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+    let records = std::mem::take(waiting);
+    let count = records.len();
+    let Replayed = admin.ask(AdminRequest::Replay { records })?;
+    Ok(count)
 }
 
 /// Unarchives the topic named `name` from the archive file `input`, in one

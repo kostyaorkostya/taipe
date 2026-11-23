@@ -17,6 +17,7 @@ hex.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 postcard.workspace = true
+prost.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "system", "termios", "thread", "time"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -40,7 +41,6 @@ zeroize.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 rustix = { workspace = true, features = ["pty"] }
-prost.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
 taipe.workspace = true
