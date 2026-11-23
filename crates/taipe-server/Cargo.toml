@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 argh.workspace = true
+base64.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 fastrand.workspace = true
 futures-channel.workspace = true
@@ -19,10 +20,12 @@ rustix = { workspace = true, features = ["event", "fs", "net", "param", "process
 serde.workspace = true
 serde_json.workspace = true
 strum.workspace = true
+taipe-backup.workspace = true
 taipe-core.workspace = true
 taipe-ipc.workspace = true
 taipe-log.workspace = true
 taipe-parsers.workspace = true
+taipe-proto.workspace = true
 taipe-redact.workspace = true
 taipe-roles.workspace = true
 taipe-sqlite.workspace = true
@@ -34,6 +37,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
 taipe.workspace = true

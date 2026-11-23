@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use taipe_server::{AdminArgs, Process, child, starter};
+use taipe_server::{AdminArgs, PrintArgs, Process, child, starter};
 use taipe_sys::Inherited;
 
 #[global_allocator]
@@ -21,6 +21,7 @@ enum Command {
     Run(Run),
     Admin(AdminArgs),
     PublicKey(PublicKey),
+    Print(PrintArgs),
     Process(ProcessArgs),
 }
 
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         }
         Command::Admin(admin) => admin.run(),
         Command::PublicKey(public) => starter::print_public_key(&public.key),
+        Command::Print(print) => print.run(),
         Command::Process(process) => {
             #[allow(unsafe_code)]
             // SAFETY: as for `run`.

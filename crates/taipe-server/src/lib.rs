@@ -9,6 +9,7 @@ pub mod child;
 mod config;
 mod control;
 mod pressure;
+mod print;
 mod resources;
 mod role;
 pub mod starter;
@@ -43,6 +44,7 @@ pub use config::{
     CgroupMode, ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
     StarterSection,
 };
+pub use print::PrintArgs;
 pub use role::{Process, Role};
 pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
 

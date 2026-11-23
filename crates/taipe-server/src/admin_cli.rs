@@ -440,7 +440,7 @@ fn topic_json(topic: &Topic) -> Value {
     json
 }
 
-fn end_json(end: End) -> Value {
+pub(crate) fn end_json(end: End) -> Value {
     json!({ "lsn": end.lsn.0, "topic_chain": hex::encode(end.topic_chain.as_bytes()) })
 }
 
@@ -456,7 +456,7 @@ fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Valu
     })
 }
 
-fn audited_json(record: &Audited) -> Value {
+pub(crate) fn audited_json(record: &Audited) -> Value {
     let change = match &record.change {
         Change::CreateTopic { id, name } => {
             json!({ "kind": "create_topic", "topic": hex::encode(id.0), "name": name })

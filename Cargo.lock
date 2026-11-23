@@ -2434,6 +2434,8 @@ name = "taipe-server"
 version = "0.1.0"
 dependencies = [
  "argh",
+ "base64",
+ "bytes",
  "compio",
  "curve25519-dalek 5.0.0",
  "fastrand",
@@ -2447,12 +2449,14 @@ dependencies = [
  "serde_json",
  "strum",
  "taipe",
+ "taipe-backup",
  "taipe-client",
  "taipe-collector",
  "taipe-core",
  "taipe-ipc",
  "taipe-log",
  "taipe-parsers",
+ "taipe-proto",
  "taipe-redact",
  "taipe-roles",
  "taipe-sqlite",
