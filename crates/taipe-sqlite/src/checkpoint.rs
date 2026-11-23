@@ -125,6 +125,9 @@ fn checkpoint_past(
 pub enum CheckpointMode {
     /// Copies what it can without waiting for readers or writers.
     Passive,
+    /// Copies everything, syncing the WAL first. Waits for readers of older
+    /// snapshots, up to the busy timeout.
+    Full,
     /// Copies everything and truncates the WAL to zero bytes. Waits for
     /// readers of older snapshots, up to the busy timeout.
     Truncate,
@@ -132,7 +135,7 @@ pub enum CheckpointMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WalCheckpoint {
-    /// False if a `Truncate` gave up waiting for readers.
+    /// False if a `Full` or a `Truncate` gave up waiting for readers.
     pub completed: bool,
     pub wal_frames: u64,
     pub checkpointed: u64,
@@ -142,6 +145,7 @@ pub struct WalCheckpoint {
 pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> Result<Option<WalCheckpoint>> {
     let sql = match mode {
         CheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+        CheckpointMode::Full => "PRAGMA wal_checkpoint(FULL)",
         CheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
     };
     let (busy, wal_frames, checkpointed): (i64, i64, i64) =
@@ -193,8 +197,30 @@ mod tests {
 
     #[test]
     fn in_memory_database_has_no_wal() {
-        let log = SqliteLog::create_in_memory(TopicId([1; 16])).unwrap();
+        let mut log = SqliteLog::create_in_memory(TopicId([1; 16])).unwrap();
         assert_eq!(log.checkpoint(CheckpointMode::Passive).unwrap(), None);
+        log.sync().unwrap();
+    }
+
+    #[test]
+    fn a_sync_copies_every_frame_and_fails_while_a_reader_holds_an_older_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
+        append(&mut log, 10);
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let seen: i64 = reader
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, 10);
+        append(&mut log, 10);
+
+        assert!(log.sync().is_err());
+        reader.execute_batch("COMMIT").unwrap();
+        log.sync().unwrap();
+        let done = log.checkpoint(CheckpointMode::Passive).unwrap().unwrap();
+        assert_eq!(done.checkpointed, done.wal_frames);
     }
 
     #[test]

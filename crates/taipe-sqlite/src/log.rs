@@ -91,8 +91,9 @@ impl SqliteLog {
     /// Copies committed pages from the WAL back into the database, returning
     /// `None` if the database is not in WAL mode.
     ///
-    /// A [`CheckpointMode::Truncate`] can block this connection, and so the
-    /// writer, for up to the busy timeout while readers finish.
+    /// A [`CheckpointMode::Full`] or [`CheckpointMode::Truncate`] can block
+    /// this connection, and so the writer, for up to the busy timeout while
+    /// readers finish.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Option<WalCheckpoint>, StorageError> {
         Ok(checkpoint::checkpoint(self.db.conn(), mode)?)
     }
@@ -218,11 +219,18 @@ impl SqliteLog {
 }
 
 impl LogWrite for SqliteLog {
-    /// Checkpoints the log passively: a checkpoint syncs the WAL first, so
-    /// every commit before it is durable, and a passive one waits for no
-    /// reader.
+    /// Checkpoints the whole WAL, which syncs it first. A passive checkpoint
+    /// would not: SQLite syncs the WAL only when it copies frames, and a
+    /// reader can keep it from copying any.
     fn sync(&mut self) -> Result<(), StorageError> {
-        self.checkpoint(CheckpointMode::Passive).map(drop)
+        match self.checkpoint(CheckpointMode::Full)? {
+            Some(WalCheckpoint {
+                completed: false, ..
+            }) => Err(StorageError::new(
+                "readers kept the log from checkpointing, so it is not synced",
+            )),
+            Some(_) | None => Ok(()),
+        }
     }
 
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
