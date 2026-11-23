@@ -874,6 +874,12 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
         3,
         "batch 0 removed, as stored"
     );
+    assert_eq!(backup.stored_batch(), Some(0));
+    memory
+        .record(UNARCHIVING, Some(TOPIC), &Outcome::Stored { number: 1 })
+        .unwrap();
+    assert_eq!(backup.stored(), Ok(None));
+    assert_eq!(backup.stored_batch(), Some(1));
 
     memory
         .record(UNARCHIVING, Some(TOPIC), &Outcome::Stored { number: 3 })

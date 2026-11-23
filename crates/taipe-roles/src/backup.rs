@@ -67,6 +67,8 @@ struct Storing {
     pending: Option<Batch>,
     /// The number of the section's last batch, once its end arrived.
     last: Option<u64>,
+    /// The number of the last batch the ingest worker stored, as last read.
+    stored: Option<u64>,
 }
 
 impl<'a> Backup<'a> {
@@ -182,6 +184,7 @@ impl<'a> Backup<'a> {
             kept: 0,
             pending: None,
             last: None,
+            stored: None,
         });
         Ok(())
     }
@@ -260,10 +263,14 @@ impl<'a> Backup<'a> {
             .outcome(operation, Some(topic))
             .map_err(Self::unavailable)?
         {
-            Some(Outcome::Stored { number }) => self
-                .handover
-                .remove(operation, topic, number)
-                .map_err(Self::unavailable)?,
+            Some(Outcome::Stored { number }) => {
+                self.handover
+                    .remove(operation, topic, number)
+                    .map_err(Self::unavailable)?;
+                if let Some(storing) = self.storing.as_mut() {
+                    storing.stored = Some(number);
+                }
+            }
             Some(Outcome::Refused { reason, .. }) => return Err(self.refused(reason)),
             _ => {}
         }
@@ -310,8 +317,23 @@ impl<'a> Backup<'a> {
                 Ok(Some(BackupAnswer::Stored))
             }
             Some(Outcome::Refused { reason, .. }) => Err(self.refused(reason)),
+            Some(Outcome::Stored { number }) => {
+                if let Some(storing) = self.storing.as_mut() {
+                    storing.stored = Some(number);
+                }
+                Ok(None)
+            }
             _ => Ok(None),
         }
+    }
+
+    /// Returns the number of the last batch of the section being stored
+    /// that the ingest worker stored, as [`flush`](Self::flush) or
+    /// [`stored`](Self::stored) last read it, so that a wait on the worker
+    /// can tell whether it goes on.
+    #[must_use]
+    pub fn stored_batch(&self) -> Option<u64> {
+        self.storing.as_ref().and_then(|storing| storing.stored)
     }
 
     /// Gives up the section being stored, removing what of it waits for the

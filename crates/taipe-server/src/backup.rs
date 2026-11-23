@@ -103,6 +103,20 @@ struct Serving<'a> {
     batching: Batching,
 }
 
+/// How a wait on the ingest worker ended.
+enum Waited {
+    On,
+    Stop,
+    /// The worker stored nothing more for as long as a peer may idle.
+    TooLong,
+}
+
+/// When a store last went on, and how far the ingest worker had got.
+struct Progress {
+    at: Instant,
+    stored: Option<u64>,
+}
+
 /// How a store ended.
 enum Stored {
     Answer(Result<BackupAnswer, Failure>),
@@ -206,21 +220,25 @@ impl Connection<'_, '_> {
     /// handing each batch over once there is room for it, and answers once
     /// the ingest worker stored the last. After a failure, the records left
     /// are read and dropped, so that the answer follows the section's end.
-    /// Waiting for the ingest worker is not idling: only the stop ends it.
+    /// A worker that stores nothing more for the timeout fails the store as
+    /// unavailable.
     fn store(&mut self, operation: OperationId, section: Section) -> io::Result<Stored> {
         let mut failed = self.role.begin_store(operation, section).err();
         let mut ended = false;
         let mut heard = Instant::now();
+        let mut progress = Progress {
+            at: heard,
+            stored: None,
+        };
         loop {
             if failed.is_none() {
                 match self.role.flush() {
                     Ok(true) => {}
-                    Ok(false) => {
-                        if self.pause()? {
-                            return Ok(self.abandon(Reason::Shutdown));
-                        }
-                        continue;
-                    }
+                    Ok(false) => match self.wait_on_worker(&mut progress)? {
+                        Waited::On => continue,
+                        Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
+                        Waited::TooLong => failed = Some(Failure::Unavailable),
+                    },
                     Err(failure) => failed = Some(failure),
                 }
             }
@@ -231,11 +249,11 @@ impl Connection<'_, '_> {
                 }
                 match self.role.stored() {
                     Ok(Some(answer)) => return Ok(Stored::Answer(Ok(answer))),
-                    Ok(None) => {
-                        if self.pause()? {
-                            return Ok(self.abandon(Reason::Shutdown));
-                        }
-                    }
+                    Ok(None) => match self.wait_on_worker(&mut progress)? {
+                        Waited::On => {}
+                        Waited::Stop => return Ok(self.abandon(Reason::Shutdown)),
+                        Waited::TooLong => failed = Some(Failure::Unavailable),
+                    },
                     Err(failure) => failed = Some(failure),
                 }
                 continue;
@@ -243,6 +261,7 @@ impl Connection<'_, '_> {
             match self.server.next_record() {
                 Ok(Some(record)) => {
                     heard = Instant::now();
+                    progress.at = heard;
                     ended = matches!(record.body, Some(record::Body::SectionEnd(_)));
                     if failed.is_none()
                         && let Err(failure) = self.role.store(record)
@@ -266,6 +285,26 @@ impl Connection<'_, '_> {
                 return Ok(self.abandon(reason));
             }
         }
+    }
+
+    /// Waits a while for the ingest worker, giving the store up once the
+    /// worker has stored nothing more for the timeout.
+    fn wait_on_worker(&mut self, progress: &mut Progress) -> io::Result<Waited> {
+        if self.pause()? {
+            return Ok(Waited::Stop);
+        }
+        let stored = self.role.stored_batch();
+        if stored != progress.stored {
+            *progress = Progress {
+                at: Instant::now(),
+                stored,
+            };
+        } else if progress.at.elapsed() >= self.serving.timeout {
+            warn!("the ingest worker stored nothing of a section for too long");
+            self.role.abandon();
+            return Ok(Waited::TooLong);
+        }
+        Ok(Waited::On)
     }
 
     fn abandon(&mut self, reason: Reason) -> Stored {
@@ -519,11 +558,12 @@ mod tests {
         }
     }
 
-    /// Takes what is handed over, as the ingest worker does at its ticks,
+    /// Takes what is handed over every `tick`, as the ingest worker does,
     /// until `stop` is sent, and returns the logs.
     fn working(
         registry: &MemoryRegistry,
         handover: &MemoryHandover,
+        tick: Duration,
     ) -> (mpsc::Sender<()>, thread::JoinHandle<MemoryLogs>) {
         let (stop, stopped) = mpsc::channel();
         let mut reader = registry.reader();
@@ -537,7 +577,7 @@ mod tests {
             let mut worker =
                 taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, config)
                     .unwrap();
-            while stopped.recv_timeout(Duration::from_millis(5)).is_err() {
+            while stopped.recv_timeout(tick).is_err() {
                 worker.take();
             }
             drop(worker);
@@ -555,7 +595,7 @@ mod tests {
             incoming_bytes: 1,
         };
         let (mut client, _stopper, _ended) = served_with(LONG, &registry, &handover, narrow);
-        let (stop, worker) = working(&registry, &handover);
+        let (stop, worker) = working(&registry, &handover, Duration::from_millis(5));
         let mut sent = BackupClient::new(1 << 20);
         send_store(&mut client, &mut sent, section, &records);
         assert_eq!(answer_of(&mut client, &mut sent), Ok(BackupAnswer::Stored));
@@ -678,5 +718,54 @@ mod tests {
             assert_eq!(reason, expected, "{cut}: {events:?}");
             assert_eq!(Batches::list(&handover).unwrap(), [], "{cut}");
         }
+    }
+
+    #[test]
+    fn a_store_the_ingest_worker_stops_storing_fails_as_unavailable_and_serves_on() {
+        let (records, section, registry) = unarchiving();
+        for incoming_bytes in [1, 1 << 20] {
+            let handover = MemoryHandover::default();
+            let batching = Batching {
+                batch_bytes: 1,
+                incoming_bytes,
+            };
+            let (mut client, _stopper, _ended) = served_with(SHORT, &registry, &handover, batching);
+            let mut sent = BackupClient::new(1 << 20);
+            send_store(&mut client, &mut sent, section, &records);
+            assert_eq!(
+                answer_of(&mut client, &mut sent),
+                Err(Failure::Unavailable),
+                "{incoming_bytes}"
+            );
+            assert_eq!(Batches::list(&handover).unwrap(), [], "{incoming_bytes}");
+            sent.send(UNARCHIVING, BackupRequest::ReadEnd { topic: TOPIC })
+                .unwrap();
+            let mut out = Vec::new();
+            sent.drain_output(&mut out);
+            client.write_all(&out).unwrap();
+            assert_eq!(
+                answer_of(&mut client, &mut sent),
+                Err(Failure::NoSuchOperation)
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_the_ingest_worker_keeps_storing_waits_past_the_timeout() {
+        let (records, section, registry) = unarchiving();
+        let handover = MemoryHandover::default();
+        let narrow = Batching {
+            batch_bytes: 1,
+            incoming_bytes: 1,
+        };
+        let (mut client, _stopper, _ended) = served_with(SHORT, &registry, &handover, narrow);
+        let (stop, worker) = working(&registry, &handover, SHORT / 2);
+        let mut sent = BackupClient::new(1 << 20);
+        let started = Instant::now();
+        send_store(&mut client, &mut sent, section, &records);
+        assert_eq!(answer_of(&mut client, &mut sent), Ok(BackupAnswer::Stored));
+        assert!(started.elapsed() > SHORT, "{:?}", started.elapsed());
+        stop.send(()).unwrap();
+        worker.join().unwrap();
     }
 }

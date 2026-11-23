@@ -195,6 +195,9 @@ reads what the other writes
   more. It writes a batch only while the batches in `incoming/` hold
   less than `backup.incoming_bytes` in all, or none is there, and
   otherwise waits for the ingest worker ([operations.md](../operations.md)).
+  A worker that stores no more of the section for as long as a connection
+  may idle fails the request as unavailable, and the batches of the
+  section are removed.
 - The ingest worker reads `incoming/` at each of its ticks, and stores
   every batch there of the operation in progress, each topic's in the
   order of their numbers, in the topic's log. It stores a batch where the
