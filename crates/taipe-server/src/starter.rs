@@ -1356,7 +1356,7 @@ impl KeyFile {
 /// Returns the Unix socket `name`, the admin or the backup socket: the one
 /// socket activation handed over, or else one bound at `configured`, and then
 /// its path, to remove once the server stops; `None` if neither gives one.
-/// Returns where `listener` listens, for the report of a start.
+/// Returns where `listener` listens, or `none` without one.
 fn address(listener: Option<&TcpListener>) -> String {
     match listener.map(TcpListener::local_addr) {
         None => "none".to_owned(),

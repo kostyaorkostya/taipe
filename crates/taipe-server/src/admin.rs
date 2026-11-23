@@ -250,14 +250,14 @@ impl Wait {
                 }
                 None => None,
             };
-            let mut polled = vec![
+            let arrivals = listener.map_or(stop, AsFd::as_fd);
+            let mut all = [
                 PollFd::new(stream, PollFlags::IN),
                 PollFd::new(&stop, PollFlags::IN),
+                PollFd::new(&arrivals, PollFlags::IN),
             ];
-            if let Some(listener) = listener {
-                polled.push(PollFd::new(listener, PollFlags::IN));
-            }
-            match poll(&mut polled, left.as_ref()) {
+            let polled = &mut all[..if listener.is_some() { 3 } else { 2 }];
+            match poll(polled, left.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),

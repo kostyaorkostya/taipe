@@ -180,7 +180,7 @@ impl<'a> Worker<'a> {
     }
 
     /// How often the worker looks for batches while a restore or an
-    /// unarchiving is in progress, as the backup server looks for room.
+    /// unarchiving is in progress.
     pub const STORING_TICK: Duration = Duration::from_millis(20);
 
     /// Returns how soon the worker ticks again, if sooner than `config.sync`:

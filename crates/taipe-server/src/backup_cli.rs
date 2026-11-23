@@ -160,7 +160,7 @@ pub(crate) fn archive(
 /// Bytes of audit records one replay holds at most, well within a message.
 const REPLAY_BYTES: usize = 32 << 10;
 
-/// The `seq` of the last record a replay applied.
+/// That a replay was applied, whatever `seq` it reached.
 struct Replayed;
 
 impl TryFrom<AdminAnswer> for Replayed {

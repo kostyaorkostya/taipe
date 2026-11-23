@@ -1,10 +1,9 @@
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsFd;
-
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::marker::PhantomData;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tracing::{debug, debug_span};
 
 use crate::frame::{FrameReader, read_message, write_message};
