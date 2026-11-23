@@ -6,9 +6,8 @@ use super::backend::{Commit, GenerationCheck, TopicCheck};
 use crate::registry::OperationId;
 
 use super::{
-    Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit,
-    Report, Sampling, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
-    Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit, Report, Sampling,
+    Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in

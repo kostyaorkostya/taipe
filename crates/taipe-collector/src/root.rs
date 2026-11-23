@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::File;
 use std::io;
-use std::fmt;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -152,14 +152,19 @@ impl Root {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        let beneath: &'static dyn Beneath =
-            match openat2(&dir, ".", Self::DIRECTORY, Mode::empty(), Openat2::RESOLVE) {
-                Ok(_) => &Openat2,
-                Err(error) => {
-                    warn!(root = %config.name, %error, "openat2 fails; opening one component at a time");
-                    &ByComponent
-                }
-            };
+        let beneath: &'static dyn Beneath = match openat2(
+            &dir,
+            ".",
+            Self::DIRECTORY,
+            Mode::empty(),
+            Openat2::RESOLVE,
+        ) {
+            Ok(_) => &Openat2,
+            Err(error) => {
+                warn!(root = %config.name, %error, "openat2 fails; opening one component at a time");
+                &ByComponent
+            }
+        };
         Ok(Self {
             name: config.name.clone(),
             harness: config.harness,

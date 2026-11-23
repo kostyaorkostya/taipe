@@ -450,9 +450,8 @@ async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused
     let moved = |change: fn(&mut Section)| {
         let mut moved = records.clone();
         for record in &mut moved {
-            if let Some(
-                record::Body::SectionStart(section) | record::Body::SectionEnd(section),
-            ) = &mut record.body
+            if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
+                &mut record.body
             {
                 let mut changed = Section::from_record(section.clone()).unwrap();
                 change(&mut changed);

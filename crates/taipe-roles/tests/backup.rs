@@ -115,8 +115,14 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
             topic: TOPIC,
             end: End::start(TOPIC),
         };
-        assert_eq!(backup.begin_store(OPERATION, section), Err(Failure::NoSuchOperation));
-        assert_eq!(backup.begin_finish(OPERATION), Err(Failure::NoSuchOperation));
+        assert_eq!(
+            backup.begin_store(OPERATION, section),
+            Err(Failure::NoSuchOperation)
+        );
+        assert_eq!(
+            backup.begin_finish(OPERATION),
+            Err(Failure::NoSuchOperation)
+        );
     }
     registry.end_operation().unwrap();
 
@@ -300,10 +306,7 @@ fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
     let mut unreadable = Unreadable;
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(&mut readers, &mut unreadable, &mut handover, BATCHING);
-    assert_eq!(
-        backup.read_end(OPERATION, TOPIC),
-        Err(Failure::Unavailable)
-    );
+    assert_eq!(backup.read_end(OPERATION, TOPIC), Err(Failure::Unavailable));
 }
 
 struct Unopenable;

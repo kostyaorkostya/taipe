@@ -6,8 +6,8 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem,
-    ReadLimit, Report, Scrub, Stopped, StorageError, StreamId, TopicId, TopicProblem,
+    Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report,
+    Scrub, Stopped, StorageError, StreamId, TopicId, TopicProblem,
 };
 use taipe_core::registry::OperationId;
 

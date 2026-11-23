@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 use taipe_core::registry::conformance::Unreadable;
@@ -812,7 +812,10 @@ fn a_restore_whose_log_fails_is_stored_and_finished_only_once_it_works() {
             "{method}: {storing:?}"
         );
         fails.set("");
-        assert_eq!(store_rest(&mut backup, &mut worker, Vec::new()), Ok(BackupAnswer::Stored));
+        assert_eq!(
+            store_rest(&mut backup, &mut worker, Vec::new()),
+            Ok(BackupAnswer::Stored)
+        );
 
         backup.begin_finish(RESTORE).unwrap();
         fails.set(method);

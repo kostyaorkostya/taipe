@@ -2,7 +2,9 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, End, LogWrite, Logs, StorageError, TopicId, Trained, section};
+use taipe_core::log::{
+    self, Appended, End, LogWrite, Logs, StorageError, TopicId, Trained, section,
+};
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};

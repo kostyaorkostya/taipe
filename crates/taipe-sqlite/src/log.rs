@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::Commit;
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn,
-    ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
-    Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn, ReadLimit, Report,
+    Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 use taipe_core::registry::OperationId;
 use tracing::warn;
@@ -215,7 +214,6 @@ impl SqliteLog {
         }
         Ok(())
     }
-
 }
 
 impl LogWrite for SqliteLog {

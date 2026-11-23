@@ -1096,9 +1096,7 @@ fn refused_begin(registries: &mut dyn Registries, operation: Operation) -> Refus
     }
 }
 
-pub fn an_operation_begins_only_on_a_topic_in_the_state_it_needs(
-    registries: &mut dyn Registries,
-) {
+pub fn an_operation_begins_only_on_a_topic_in_the_state_it_needs(registries: &mut dyn Registries) {
     apply(registries, create_topic(1, "a"));
     apply(registries, create_topic(2, "b"));
     apply(registries, archive_topic(2));
@@ -1123,7 +1121,11 @@ pub fn an_operation_begins_only_on_a_topic_in_the_state_it_needs(
         (unarchiving(3, 3), Refusal::TopicDeleted),
         (unarchiving(4, 4), Refusal::UnknownTopic),
     ] {
-        assert_eq!(refused_begin(registries, operation), refusal, "{operation:?}");
+        assert_eq!(
+            refused_begin(registries, operation),
+            refusal,
+            "{operation:?}"
+        );
     }
     assert_eq!(registry(registries), before);
     begin(registries, unarchiving(2, 2));
@@ -1201,9 +1203,7 @@ pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registri
     assert_eq!(registries.writer().audit(3, 10).expect("audit")[0].seq, 4);
 }
 
-pub fn a_replay_with_a_record_refused_applies_none_of_its_records(
-    registries: &mut dyn Registries,
-) {
+pub fn a_replay_with_a_record_refused_applies_none_of_its_records(registries: &mut dyn Registries) {
     assert_eq!(registries.writer().replay(&[]).expect("replayed"), 0);
     let batch = [
         audited(1, create_topic(1, "a")),

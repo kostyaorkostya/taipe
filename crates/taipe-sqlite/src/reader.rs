@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped,
-    StorageError, StreamId, TopicId,
+    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped, StorageError,
+    StreamId, TopicId,
 };
 
 use crate::read::LogDb;
@@ -112,9 +112,9 @@ mod tests {
     use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind,
-        ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem,
-        TrainError, Trainable, Trained,
+        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
+        Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem, TrainError,
+        Trainable, Trained,
     };
     use tempfile::TempDir;
 

@@ -126,8 +126,12 @@ pub struct OperationId(pub [u8; 16]);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Operation {
-    Backup { id: OperationId },
-    Restore { id: OperationId },
+    Backup {
+        id: OperationId,
+    },
+    Restore {
+        id: OperationId,
+    },
     Archiving {
         id: OperationId,
         topic: TopicId,
@@ -642,9 +646,7 @@ impl Registry {
             Operation::Backup { .. } | Operation::Restore { .. } => Ok(()),
             Operation::Archiving { topic, .. } => match self.undeleted_topic_of(topic)?.state {
                 TopicState::Live => Ok(()),
-                TopicState::Archived(_) | TopicState::Deleted => {
-                    Err(Refusal::TopicArchived.into())
-                }
+                TopicState::Archived(_) | TopicState::Deleted => Err(Refusal::TopicArchived.into()),
             },
             Operation::Unarchiving { topic, end, .. } => {
                 if self.undeleted_topic_of(topic)?.state == TopicState::Archived(end) {

@@ -125,10 +125,9 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
         let mut after = Lsn(0);
         while after < end.lsn {
             let mut records = Vec::new();
-            let answered =
-                backup.read_section(operation, topic.id, after, end.lsn, &mut |read| {
-                    records.push(read);
-                });
+            let answered = backup.read_section(operation, topic.id, after, end.lsn, &mut |read| {
+                records.push(read);
+            });
             let Ok(BackupAnswer::Read { stopped }) = answered else {
                 panic!("{answered:?}");
             };
@@ -265,7 +264,12 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     drop(admin);
     let log = Logs::create(&mut logs, ids[0]).unwrap();
     let s = stream(1, "a");
-    push(log, &s, "h", &["one\n", "two\n", "three\n", "four\n", "five\n"]);
+    push(
+        log,
+        &s,
+        "h",
+        &["one\n", "two\n", "three\n", "four\n", "five\n"],
+    );
     Logs::create(&mut logs, ids[1]).unwrap();
 
     let first = backup(&mut registry, &logs);

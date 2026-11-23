@@ -272,7 +272,8 @@ impl Commit {
                 at,
                 heads: Vec::new(),
             });
-            self.positions.insert(stream.clone(), self.streams.len() - 1);
+            self.positions
+                .insert(stream.clone(), self.streams.len() - 1);
             self.streams.len() - 1
         };
         let harness = if let Some(index) = self.harnesses.iter().position(|known| known == harness)

@@ -196,22 +196,24 @@ impl Connection<'_, '_> {
         let mut unsent = None;
         let (server, stream, out) = (&mut self.server, &mut self.stream, &mut self.out);
         out.clear();
-        let answer = self.role.read_section(operation, topic, after, upto, &mut |record| {
-            if unsent.is_some() {
-                return;
-            }
-            if let Err(error) = server.send_record(&record) {
-                unsent = Some(io::Error::other(error));
-                return;
-            }
-            server.drain_output(out);
-            if out.len() >= SEND_CHUNK {
-                if let Err(error) = stream.write_all(out) {
-                    unsent = Some(error);
+        let answer = self
+            .role
+            .read_section(operation, topic, after, upto, &mut |record| {
+                if unsent.is_some() {
+                    return;
                 }
-                out.clear();
-            }
-        });
+                if let Err(error) = server.send_record(&record) {
+                    unsent = Some(io::Error::other(error));
+                    return;
+                }
+                server.drain_output(out);
+                if out.len() >= SEND_CHUNK {
+                    if let Err(error) = stream.write_all(out) {
+                        unsent = Some(error);
+                    }
+                    out.clear();
+                }
+            });
         if let Some(error) = unsent {
             return Err(error);
         }

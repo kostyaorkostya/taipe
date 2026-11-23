@@ -5,8 +5,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{
     Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
-    PublicKey,
-    Refusal, Registry, RegistryWrite, Topic, TopicState,
+    PublicKey, Refusal, Registry, RegistryWrite, Topic, TopicState,
 };
 use taipe_wire::admin::{
     AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
@@ -210,13 +209,15 @@ impl<'a> Admin<'a> {
         topic: Option<TopicId>,
         archived_end: Option<End>,
     ) -> Result<AdminAnswer, Failure> {
-        self.registry.begin(operation).map_err(|error| match error {
-            BeginError::Refused(refusal) => Failure::Refused(Some(refusal)),
-            error => {
-                error!(%error, "cannot record the operation");
-                Failure::Unavailable
-            }
-        })?;
+        self.registry
+            .begin(operation)
+            .map_err(|error| match error {
+                BeginError::Refused(refusal) => Failure::Refused(Some(refusal)),
+                error => {
+                    error!(%error, "cannot record the operation");
+                    Failure::Unavailable
+                }
+            })?;
         self.operation = Some(operation);
         info!(?operation, "began an operation");
         Ok(AdminAnswer::Begun(Begun {

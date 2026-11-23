@@ -16,7 +16,6 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
-
 /// Returns a backup of one audit record and one section, holding a whole
 /// entry and a stub whose path and kept bytes are not UTF-8.
 fn backup() -> Vec<u8> {

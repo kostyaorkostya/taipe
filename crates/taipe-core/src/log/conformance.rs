@@ -15,8 +15,8 @@ use bytes::Bytes;
 use super::backend::{Commit, Verified};
 use super::section;
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness,
-    Head, IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
+    Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
+    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
     Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
 };
 use crate::registry::OperationId;

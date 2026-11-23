@@ -65,7 +65,6 @@ fn audited(seq: u64) -> Audited {
     }
 }
 
-
 /// The records of a backup of `audits` audit records and a section for each
 /// of `sections`, each holding entries of the lengths given, a dictionary
 /// before the second.
@@ -77,7 +76,9 @@ fn records(audits: u64, sections: &[Vec<usize>]) -> Vec<Record> {
         let section = section(topic).into_record();
         records.push(Record::from(record::Body::SectionStart(section.clone())));
         for (n, &len) in lens.iter().enumerate() {
-            records.push(Record::from(record::Body::Entry(entry(n, len).into_record())));
+            records.push(Record::from(record::Body::Entry(
+                entry(n, len).into_record(),
+            )));
         }
         records.push(Record::from(record::Body::SectionEnd(section)));
     }
