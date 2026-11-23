@@ -206,6 +206,7 @@ CREATE TABLE heads (
 CREATE TABLE dictionaries (
     id INTEGER PRIMARY KEY,
     trained INTEGER NOT NULL UNIQUE,
+    after_lsn INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     digest BLOB NOT NULL CHECK (length(digest) = 32)
 ) STRICT;

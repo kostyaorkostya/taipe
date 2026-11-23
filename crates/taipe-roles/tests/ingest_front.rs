@@ -450,6 +450,10 @@ impl LogWrite for ReportingLog {
         self.log.store(commit)
     }
 
+    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+        self.log.store_dictionary(trained, bytes)
+    }
+
     fn trainable(&self) -> Result<log::Trainable, StorageError> {
         self.log.trainable()
     }

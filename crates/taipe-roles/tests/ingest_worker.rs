@@ -380,6 +380,10 @@ impl LogWrite for UnreadableLog {
         self.0.store(commit)
     }
 
+    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+        self.0.store_dictionary(trained, bytes)
+    }
+
     fn trainable(&self) -> Result<Trainable, StorageError> {
         Err(StorageError::new("unreadable"))
     }

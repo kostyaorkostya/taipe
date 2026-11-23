@@ -9,7 +9,8 @@ pub fn add_dictionary(path: &Path, trained: u64, bytes: &[u8]) {
     Connection::open(path)
         .unwrap()
         .execute(
-            "INSERT INTO dictionaries (trained, bytes, digest) VALUES (?1, ?2, ?3)",
+            "INSERT INTO dictionaries (trained, after_lsn, bytes, digest)
+             VALUES (?1, (SELECT coalesce(max(lsn), 0) FROM entries), ?2, ?3)",
             (trained, bytes, Digest::of(bytes).as_bytes()),
         )
         .unwrap();

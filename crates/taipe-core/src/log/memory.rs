@@ -2,9 +2,12 @@ use std::collections::{HashMap, hash_map};
 use std::ops::Range;
 
 use super::backend::{Commit, GenerationCheck, TopicCheck};
+use bytes::Bytes;
+
 use super::{
-    Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit, Report, Sampling,
-    Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
+    Dictionary, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit,
+    Report, Sampling, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
+    Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -62,6 +65,7 @@ pub struct MemoryLog {
     entries: Entries,
     streams: HashMap<StreamId, Vec<Generation>>,
     trainable: Trainable,
+    dictionaries: Vec<Dictionary>,
 }
 
 #[derive(Debug)]
@@ -78,6 +82,7 @@ impl MemoryLog {
             entries: Entries::default(),
             streams: HashMap::new(),
             trainable: Trainable::default(),
+            dictionaries: Vec::new(),
         }
     }
 
@@ -178,6 +183,30 @@ impl LogWrite for MemoryLog {
         Ok(Stored::Committed(self.current_end()))
     }
 
+    /// Keeps the dictionary without compressing anything with it.
+    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+        let dictionary = Dictionary {
+            after: self.current_end().lsn,
+            trained,
+            bytes,
+        };
+        if self.dictionaries.last() == Some(&dictionary) {
+            return Ok(());
+        }
+        if self
+            .dictionaries
+            .iter()
+            .any(|known| known.trained == trained)
+        {
+            return Err(StorageError::new(format!(
+                "a dictionary was trained at {trained} bytes already"
+            )));
+        }
+        self.trainable.trained = self.trainable.trained.max(trained);
+        self.dictionaries.push(dictionary);
+        Ok(())
+    }
+
     fn trainable(&self) -> Result<Trainable, StorageError> {
         Ok(self.trainable)
     }
@@ -225,6 +254,15 @@ impl LogRead for MemoryLog {
 
     fn end(&self) -> Result<End, StorageError> {
         Ok(self.current_end())
+    }
+
+    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
+        Ok(self
+            .dictionaries
+            .iter()
+            .filter(|dictionary| after.contains(&dictionary.after))
+            .cloned()
+            .collect())
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
@@ -342,6 +380,10 @@ mod tests {
             self.log.store(commit)
         }
 
+        fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+            self.log.store_dictionary(trained, bytes)
+        }
+
         fn trainable(&self) -> Result<Trainable, StorageError> {
             self.log.trainable()
         }
@@ -431,6 +473,10 @@ mod tests {
         fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
             self.check("store")?;
             self.log.store(commit)
+        }
+
+        fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+            self.log.store_dictionary(trained, bytes)
         }
 
         fn trainable(&self) -> Result<Trainable, StorageError> {

@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::io;
 use std::ops::Range;
 
+use bytes::Bytes;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report,
-    Scrub, StorageError, StreamId, TopicId, TopicProblem,
+    Dictionary, Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem,
+    ReadLimit, Report, Scrub, StorageError, StreamId, TopicId, TopicProblem,
 };
 
 use crate::codec::{Decoder, DictionaryId};
@@ -138,6 +139,30 @@ impl LogDb {
             return Err(invalid("does not match its digest"));
         }
         Ok(bytes)
+    }
+
+    fn placed_dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>> {
+        let rows: Vec<(DictionaryId, u64, u64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, after_lsn, trained FROM dictionaries
+                 WHERE after_lsn >= :start AND after_lsn < :end
+                 ORDER BY after_lsn, id",
+            )?
+            .query_map(
+                named_params! { ":start": bound(after.start.0), ":end": bound(after.end.0) },
+                |row| Ok((row.get("id")?, row.get("after_lsn")?, row.get("trained")?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter()
+            .map(|(id, after, trained)| {
+                Ok(Dictionary {
+                    after: Lsn(after),
+                    trained,
+                    bytes: Bytes::from(self.dictionary(id)?),
+                })
+            })
+            .collect()
     }
 
     fn damaged_dictionaries(&self) -> Result<Vec<DictionaryId>> {
@@ -440,6 +465,10 @@ impl LogRead for LogDb {
 
     fn end(&self) -> Result<End, StorageError> {
         Ok(Self::end_of(&self.conn, self.seed).map_err(crate::error::Error::from)?)
+    }
+
+    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
+        Ok(self.placed_dictionaries(after)?)
     }
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

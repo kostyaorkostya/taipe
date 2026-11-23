@@ -234,7 +234,13 @@ impl Commit {
     /// [`push`](Self::push) does each.
     pub(crate) fn extend(&mut self, stream: &StreamId, at: Option<Head>, verified: &Verified) {
         for line in &verified.lines {
-            self.push(stream, at, verified.generation, &verified.harness, line.clone());
+            self.push(
+                stream,
+                at,
+                verified.generation,
+                &verified.harness,
+                line.clone(),
+            );
         }
     }
 
@@ -256,7 +262,8 @@ impl Commit {
             });
             self.streams.len() - 1
         });
-        let harness = if let Some(index) = self.harnesses.iter().position(|known| known == harness) {
+        let harness = if let Some(index) = self.harnesses.iter().position(|known| known == harness)
+        {
             index
         } else {
             self.harnesses.push(harness.clone());

@@ -374,6 +374,10 @@ impl LogRead for RolledBack {
         LogRead::end(&self.before)
     }
 
+    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<log::Dictionary>, StorageError> {
+        self.before.dictionaries(after)
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.before.topic_chain(lsn)
     }

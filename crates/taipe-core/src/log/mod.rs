@@ -50,6 +50,16 @@ pub trait LogWrite {
     /// stores nothing and returns where the log ends.
     fn store(&mut self, commit: &backend::Commit) -> Result<Stored, StorageError>;
 
+    /// Places a dictionary trained at `trained` trainable bytes at the log's
+    /// end, for the entries stored after it. Storing the dictionary the log's
+    /// end already holds does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if another dictionary was trained at
+    /// `trained`, or the store fails.
+    fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError>;
+
     /// Appends `append` to `stream` if it continues the stream's current
     /// generation or starts the next one. Each line is redacted with
     /// `redact` before it is stored.
@@ -142,6 +152,15 @@ pub trait LogRead {
 
     fn end(&self) -> Result<End, StorageError>;
 
+    /// Returns the dictionaries whose [`Dictionary::after`] is in `after`, in
+    /// that order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if a dictionary does not match its digest, or
+    /// the store fails.
+    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError>;
+
     /// Returns the topic chain up to and including `lsn`: the empty chain for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
@@ -170,6 +189,17 @@ impl Lsn {
 pub struct End {
     pub lsn: Lsn,
     pub topic_chain: Digest,
+}
+
+/// A dictionary as its log holds it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Dictionary {
+    /// The LSN of the last entry before the dictionary: it applies to the
+    /// entries after.
+    pub after: Lsn,
+    /// The log's trainable bytes when it was trained.
+    pub trained: u64,
+    pub bytes: Bytes,
 }
 
 /// The outcome of [`LogWrite::store`]: where the log ends after the commit,

@@ -323,6 +323,13 @@ mod tests {
             LogRead::end(self.log)
         }
 
+        fn dictionaries(
+            &self,
+            after: Range<Lsn>,
+        ) -> Result<Vec<taipe_core::log::Dictionary>, StorageError> {
+            self.log.dictionaries(after)
+        }
+
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
             self.log.topic_chain(lsn)
         }

@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, StorageError, StreamId,
-    TopicId,
+    Dictionary, Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub,
+    StorageError, StreamId, TopicId,
 };
 
 use crate::read::LogDb;
@@ -71,6 +71,10 @@ impl LogRead for SqliteReader {
         retry_recovery(|| self.db.end())
     }
 
+    fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
+        retry_recovery(|| self.db.dictionaries(after.clone()))
+    }
+
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         retry_recovery(|| self.db.topic_chain(lsn))
     }
@@ -86,13 +90,14 @@ impl Scrub for SqliteReader {
 mod tests {
     use std::ops::Range;
 
+    use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
-        Report, Scrub, StorageError, Stored, StreamId, TopicId, TopicProblem, TrainError,
-        Trainable, Trained,
+        Dictionary, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind,
+        ReadLimit, Report, Scrub, StorageError, Stored, StreamId, TopicId, TopicProblem,
+        TrainError, Trainable, Trained,
     };
     use tempfile::TempDir;
 
@@ -131,6 +136,10 @@ mod tests {
             self.writer.store(commit)
         }
 
+        fn store_dictionary(&mut self, trained: u64, bytes: Bytes) -> Result<(), StorageError> {
+            self.writer.store_dictionary(trained, bytes)
+        }
+
         fn trainable(&self) -> Result<Trainable, StorageError> {
             self.writer.trainable()
         }
@@ -156,6 +165,10 @@ mod tests {
 
         fn end(&self) -> Result<End, StorageError> {
             LogRead::end(&self.reader)
+        }
+
+        fn dictionaries(&self, after: Range<Lsn>) -> Result<Vec<Dictionary>, StorageError> {
+            self.reader.dictionaries(after)
         }
 
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {

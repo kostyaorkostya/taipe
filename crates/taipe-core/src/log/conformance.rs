@@ -14,8 +14,8 @@ use bytes::Bytes;
 
 use super::backend::{Commit, Verified};
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
-    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
+    Append, AppendError, Appended, Corrupt, Dictionary, Digest, End, Entry, EntryMeta, Harness,
+    Head, IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
     Redact, Report, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
 };
 
@@ -65,6 +65,8 @@ macro_rules! log_conformance {
             store_after_another_end_stores_nothing,
             store_after_a_moved_head_stores_nothing,
             a_commit_of_several_streams_stores_as_their_appends,
+            a_dictionary_is_read_back_where_it_was_placed,
+            a_dictionary_placed_twice_is_placed_once,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -1003,6 +1005,58 @@ pub fn a_commit_of_several_streams_stores_as_their_appends(log: &mut dyn Log) {
     let report = log.scrub().expect("scrub");
     assert_eq!(report.problems, Vec::new());
     assert_eq!(report.topic_problems, Vec::new());
+}
+
+fn dictionary(text: &str) -> Bytes {
+    Bytes::from(text.repeat(16))
+}
+
+fn dictionaries(log: &dyn Log, after: Range<Lsn>) -> Vec<Dictionary> {
+    log.dictionaries(after).expect("dictionaries")
+}
+
+pub fn a_dictionary_is_read_back_where_it_was_placed(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let bytes = dictionary("{\"type\":\"user\",\"text\":\"");
+    log.store_dictionary(7, bytes.clone())
+        .expect("store_dictionary");
+    commit(log, &s, after(head, B));
+
+    let placed = Dictionary {
+        after: Lsn(3),
+        trained: 7,
+        bytes,
+    };
+    assert_eq!(dictionaries(log, Lsn(0)..Lsn::MAX), std::slice::from_ref(&placed));
+    assert_eq!(dictionaries(log, Lsn(3)..Lsn(4)), [placed]);
+    assert_eq!(dictionaries(log, Lsn(0)..Lsn(3)), []);
+    assert_eq!(dictionaries(log, Lsn(4)..Lsn::MAX), []);
+    assert_eq!(trainable(log).trained, 7);
+    let kept: Vec<Bytes> = all(log).iter().map(whole).collect();
+    assert_eq!(kept, bytes_of(&[A, B].concat()));
+}
+
+pub fn a_dictionary_placed_twice_is_placed_once(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let first = dictionary("first ");
+    log.store_dictionary(7, first.clone())
+        .expect("store_dictionary");
+    log.store_dictionary(7, first.clone())
+        .expect("store_dictionary");
+    assert_eq!(dictionaries(log, Lsn(0)..Lsn::MAX).len(), 1);
+
+    commit(log, &s, after(head, B));
+    assert!(log.store_dictionary(7, first).is_err());
+    log.store_dictionary(9, dictionary("second "))
+        .expect("store_dictionary");
+    let placed: Vec<(Lsn, u64)> = dictionaries(log, Lsn(0)..Lsn::MAX)
+        .into_iter()
+        .map(|dictionary| (dictionary.after, dictionary.trained))
+        .collect();
+    assert_eq!(placed, [(Lsn(3), 7), (Lsn(5), 9)]);
+    assert_eq!(trainable(log).trained, 9);
 }
 
 const TOPIC_A: TopicId = TopicId([0xa; 16]);
