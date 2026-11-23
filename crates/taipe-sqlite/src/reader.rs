@@ -87,11 +87,12 @@ mod tests {
     use std::ops::Range;
 
     use rusqlite::Connection;
+    use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn,
-        ProblemKind, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId,
-        TopicProblem, TrainError, Trainable, Trained,
+        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
+        Report, Scrub, StorageError, Stored, StreamId, TopicId, TopicProblem, TrainError,
+        Trainable, Trained,
     };
     use tempfile::TempDir;
 
@@ -116,13 +117,18 @@ mod tests {
             LogWrite::end(&self.writer)
         }
 
-        fn append(
-            &mut self,
+        fn digests(
+            &self,
             stream: &StreamId,
-            append: Append,
-            redact: &dyn Redact,
-        ) -> Result<Appended, AppendError> {
-            self.writer.append(stream, append, redact)
+            generation: u32,
+            offset: u64,
+            count: usize,
+        ) -> Result<Option<Vec<Digest>>, StorageError> {
+            self.writer.digests(stream, generation, offset, count)
+        }
+
+        fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+            self.writer.store(commit)
         }
 
         fn trainable(&self) -> Result<Trainable, StorageError> {

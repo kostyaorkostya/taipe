@@ -2,12 +2,13 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
-use taipe_core::log::backend::{StoredDigests, Verdict, Verified};
+use taipe_core::log::backend::Commit;
 use taipe_core::log::{
-    Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead,
-    LogWrite, Lsn, ReadLimit, Redact, Report, Scrub, StorageError, StreamId, TopicId, TrainError,
-    Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn, ReadLimit, Report,
+    Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 use tracing::warn;
 
@@ -84,11 +85,47 @@ impl SqliteLog {
         Ok(conn.current_head(row)?)
     }
 
-    fn append_verified(&mut self, stream: &StreamId, verified: &Verified) -> Result<Appended> {
+    fn store_commit(&mut self, commit: &Commit) -> Result<Stored> {
         let writer = Writer::begin(&mut self.db)?;
-        let appended = writer.append(&mut self.encoder, stream, verified)?;
-        writer.commit()?;
-        Ok(appended)
+        let stored = writer.store(&mut self.encoder, commit)?;
+        if matches!(stored, Stored::Committed(_)) {
+            writer.commit()?;
+        }
+        Ok(stored)
+    }
+
+    fn stored_digests(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<Digest>>> {
+        let conn = self.db.conn();
+        let Some(stream_row) = conn.stream_row(stream)? else {
+            return Ok(None);
+        };
+        let rows: Vec<(u64, Digest)> = conn
+            .prepare_cached(
+                "SELECT offset, digest FROM entries
+                 WHERE stream = :stream AND generation = :generation AND offset >= :offset
+                 ORDER BY offset
+                 LIMIT :count",
+            )?
+            .query_map(
+                named_params! {
+                    ":stream": stream_row,
+                    ":generation": generation,
+                    ":offset": offset,
+                    ":count": count,
+                },
+                |row| Ok((row.get("offset")?, row.digest("digest")?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.len() != count || rows.first().map(|&(first, _)| first) != Some(offset) {
+            return Ok(None);
+        }
+        Ok(Some(rows.into_iter().map(|(_, digest)| digest).collect()))
     }
 
     fn stored_trainable(&self) -> Result<Trainable> {
@@ -137,14 +174,18 @@ impl LogWrite for SqliteLog {
         LogRead::end(&self.db)
     }
 
-    fn append(
-        &mut self,
+    fn digests(
+        &self,
         stream: &StreamId,
-        append: Append,
-        redact: &dyn Redact,
-    ) -> Result<Appended, AppendError> {
-        let verified = append.verify(redact)?;
-        Ok(self.append_verified(stream, &verified)?)
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<Digest>>, StorageError> {
+        Ok(self.stored_digests(stream, generation, offset, count)?)
+    }
+
+    fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+        Ok(self.store_commit(commit)?)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError> {
@@ -250,62 +291,54 @@ impl<'c> Writer<'c> {
         Ok(self.tx.commit()?)
     }
 
-    fn append(
-        &self,
-        encoder: &mut Encoder,
-        stream: &StreamId,
-        verified: &Verified,
-    ) -> Result<Appended> {
-        let row = self.tx.stream_row(stream)?;
-        let head = match row {
-            Some(row) => self.tx.current_head(row)?,
-            None => None,
-        };
-        let stored = CurrentGeneration {
-            conn: &self.tx,
-            stream_row: row,
-            generation: head.map_or(0, |head| head.generation),
-        };
-        Ok(match verified.decide(head, &stored)? {
-            Verdict::Commit { base } if verified.is_empty() => Appended::Committed(base),
-            Verdict::Commit { base } => {
-                let row = match row {
+    /// Stores `commit` if the log ends where it continues and each of its
+    /// streams is at the head it names, reading both inside the transaction
+    /// rather than from a cache, so a rolled-back append leaves nothing ahead
+    /// of the database.
+    fn store(&self, encoder: &mut Encoder, commit: &Commit) -> Result<Stored> {
+        let end = LogDb::end_of(&self.tx, self.seed)?;
+        if end != commit.after() {
+            return Ok(Stored::Moved(end));
+        }
+        for (stream, at) in commit.streams() {
+            let head = match self.tx.stream_row(stream)? {
+                Some(row) => self.tx.current_head(row)?,
+                None => None,
+            };
+            if head != at {
+                return Ok(Stored::Moved(end));
+            }
+        }
+
+        let mut streams = HashMap::new();
+        for (stream, head) in commit.heads() {
+            let row = if let Some(&row) = streams.get(stream) {
+                row
+            } else {
+                let row = match self.tx.stream_row(stream)? {
                     Some(row) => row,
                     None => self.insert_stream(stream)?,
                 };
-                Appended::Committed(self.store(encoder, row, stream, base, verified)?)
-            }
-            Verdict::Duplicate(head) => Appended::Duplicate(head),
-            Verdict::Conflict(head) => Appended::Conflict(head),
-        })
-    }
+                streams.insert(stream, row);
+                row
+            };
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO heads (stream, generation, end, seq, chain)
+                     VALUES (:stream, :generation, :end, :seq, :chain)
+                     ON CONFLICT (stream, generation) DO UPDATE
+                     SET end = excluded.end, seq = excluded.seq, chain = excluded.chain",
+                )?
+                .execute(named_params! {
+                    ":stream": row,
+                    ":generation": head.generation,
+                    ":end": head.end,
+                    ":seq": head.seq,
+                    ":chain": head.chain.as_bytes(),
+                })?;
+        }
 
-    fn store(
-        &self,
-        encoder: &mut Encoder,
-        stream_row: i64,
-        stream: &StreamId,
-        base: Head,
-        verified: &Verified,
-    ) -> Result<Head> {
-        let harness = self.harness_row(verified.harness())?;
-        let (last, topic_chain) = self.last_entry()?;
-        let end = verified.end(base);
-        self.tx
-            .prepare_cached(
-                "INSERT INTO heads (stream, generation, end, seq, chain)
-                 VALUES (:stream, :generation, :end, :seq, :chain)
-                 ON CONFLICT (stream, generation) DO UPDATE
-                 SET end = excluded.end, seq = excluded.seq, chain = excluded.chain",
-            )?
-            .execute(named_params! {
-                ":stream": stream_row,
-                ":generation": end.generation,
-                ":end": end.end,
-                ":seq": end.seq,
-                ":chain": end.chain.as_bytes(),
-            })?;
-
+        let mut harnesses = HashMap::new();
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
                  (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
@@ -315,9 +348,17 @@ impl<'c> Writer<'c> {
                      :topic_chain)",
         )?;
         let mut trainable = 0;
-        for entry in verified.commit(stream, base, last, topic_chain) {
+        for entry in commit.entries() {
+            let leaf = entry.leaf;
+            let harness = if let Some(&row) = harnesses.get(leaf.harness) {
+                row
+            } else {
+                let row = self.harness_row(leaf.harness)?;
+                harnesses.insert(leaf.harness, row);
+                row
+            };
             trainable += entry.kept.trainable();
-            let (kept, suffix_len) = match &entry.kept {
+            let (kept, suffix_len) = match entry.kept {
                 Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None),
                 Kept::Stub { prefix, suffix } => (
                     Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat()),
@@ -325,11 +366,10 @@ impl<'c> Writer<'c> {
                 ),
             };
             let stored = encoder.encode(&kept)?;
-            let leaf = entry.leaf;
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
                 ":topic_chain": entry.topic_chain.as_bytes(),
-                ":stream": stream_row,
+                ":stream": streams[leaf.stream],
                 ":generation": leaf.generation,
                 ":seq": leaf.seq,
                 ":offset": leaf.offset,
@@ -348,21 +388,7 @@ impl<'c> Writer<'c> {
         self.tx
             .prepare_cached("UPDATE topic SET trainable = trainable + :trainable")?
             .execute(named_params! { ":trainable": trainable })?;
-        Ok(end)
-    }
-
-    /// Returns the last LSN and its topic chain, or `0` and the seed when there
-    /// are no entries. Read inside the transaction rather than cached, so a
-    /// rolled-back append leaves nothing ahead of the database.
-    fn last_entry(&self) -> rusqlite::Result<(Lsn, Digest)> {
-        Ok(self
-            .tx
-            .prepare_cached("SELECT lsn, topic_chain FROM entries ORDER BY lsn DESC LIMIT 1")?
-            .query_row([], |row| {
-                Ok((Lsn(row.get("lsn")?), row.digest("topic_chain")?))
-            })
-            .optional()?
-            .unwrap_or((Lsn(0), self.seed)))
+        Ok(Stored::Committed(commit.end()))
     }
 
     fn insert_stream(&self, stream: &StreamId) -> rusqlite::Result<i64> {
@@ -387,48 +413,6 @@ impl<'c> Writer<'c> {
                 .prepare_cached("INSERT INTO harnesses (name) VALUES (:name)")?
                 .insert(named_params! { ":name": harness.0 }),
         }
-    }
-}
-
-struct CurrentGeneration<'a> {
-    conn: &'a Connection,
-    stream_row: Option<i64>,
-    generation: u32,
-}
-
-impl CurrentGeneration<'_> {
-    fn lookup(&self, stream_row: i64, offset: u64, count: usize) -> Result<Option<Vec<Digest>>> {
-        let rows: Vec<(u64, Digest)> = self
-            .conn
-            .prepare_cached(
-                "SELECT offset, digest FROM entries
-                 WHERE stream = :stream AND generation = :generation AND offset >= :offset
-                 ORDER BY offset
-                 LIMIT :count",
-            )?
-            .query_map(
-                named_params! {
-                    ":stream": stream_row,
-                    ":generation": self.generation,
-                    ":offset": offset,
-                    ":count": count,
-                },
-                |row| Ok((row.get("offset")?, row.digest("digest")?)),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        if rows.len() != count || rows.first().map(|&(first, _)| first) != Some(offset) {
-            return Ok(None);
-        }
-        Ok(Some(rows.into_iter().map(|(_, digest)| digest).collect()))
-    }
-}
-
-impl StoredDigests for CurrentGeneration<'_> {
-    fn digests_from(&self, offset: u64, count: usize) -> Result<Option<Vec<Digest>>, StorageError> {
-        let Some(stream_row) = self.stream_row else {
-            return Ok(None);
-        };
-        Ok(self.lookup(stream_row, offset, count)?)
     }
 }
 

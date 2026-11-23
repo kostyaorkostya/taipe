@@ -436,13 +436,18 @@ impl LogWrite for ReportingLog {
         LogWrite::end(&self.log)
     }
 
-    fn append(
-        &mut self,
+    fn digests(
+        &self,
         stream: &StreamId,
-        append: log::Append,
-        redact: &dyn log::Redact,
-    ) -> Result<Appended, log::AppendError> {
-        self.log.append(stream, append, redact)
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<log::Digest>>, StorageError> {
+        self.log.digests(stream, generation, offset, count)
+    }
+
+    fn store(&mut self, commit: &log::backend::Commit) -> Result<log::Stored, StorageError> {
+        self.log.store(commit)
     }
 
     fn trainable(&self) -> Result<log::Trainable, StorageError> {

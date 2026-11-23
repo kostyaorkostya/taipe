@@ -12,10 +12,11 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
+use super::backend::{Commit, Verified};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
-    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, PLACEHOLDER, ReadLimit, Redact, Report,
-    Scrub, StorageError, StreamId, TopicId, TrainError, Trainable,
+    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
+    Redact, Report, Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
 };
 
 #[macro_export]
@@ -61,6 +62,9 @@ macro_rules! log_conformance {
             rejected_appends_leave_the_topic_chain_alone,
             empty_append_starting_a_generation_stores_no_head,
             end_follows_the_last_entry,
+            store_after_another_end_stores_nothing,
+            store_after_a_moved_head_stores_nothing,
+            a_commit_of_several_streams_stores_as_their_appends,
             a_new_log_has_nothing_trainable,
             the_start_of_each_whole_kept_line_is_trainable,
             training_on_too_small_a_sample_is_refused,
@@ -909,6 +913,96 @@ pub fn end_follows_the_last_entry(log: &mut dyn Log) {
             topic_chain: last.topic_chain
         }
     );
+}
+
+fn verified(append: Append) -> Verified {
+    append.verify(&RedactSecret).expect("verify")
+}
+
+fn store(log: &mut dyn Log, commit: &Commit) -> Stored {
+    log.store(commit).expect("store")
+}
+
+/// Returns `entry` without its topic chain, to compare it with an entry of
+/// another topic.
+fn unchained(mut entry: Entry) -> Entry {
+    entry.topic_chain = Digest::EMPTY_CHAIN;
+    entry
+}
+
+pub fn store_after_another_end_stores_nothing(log: &mut dyn Log) {
+    let a = stream(1, "a");
+    let b = stream(1, "b");
+    let stale = verified(after(Head::empty(0), B)).commit(&b, None, end_of(log));
+    seed(log, &a, A);
+    let end = end_of(log);
+    let entries = all(log);
+
+    assert_eq!(store(log, &stale), Stored::Moved(end));
+    assert_eq!(all(log), entries);
+    assert_eq!(head_of(log, &b), None);
+    assert_eq!(end_of(log), end);
+}
+
+pub fn store_after_a_moved_head_stores_nothing(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let end = end_of(log);
+    let entries = all(log);
+
+    let unknown = verified(after(Head::empty(0), B)).commit(&s, None, end);
+    assert_eq!(store(log, &unknown), Stored::Moved(end));
+    let first = Head::empty(0).extended(&lines(&A[..1]));
+    let behind = verified(after(first, B)).commit(&s, Some(first), end);
+    assert_eq!(store(log, &behind), Stored::Moved(end));
+
+    assert_eq!(all(log), entries);
+    assert_eq!(head_of(log, &s), Some(head));
+    assert_eq!(end_of(log), end);
+}
+
+pub fn a_commit_of_several_streams_stores_as_their_appends(log: &mut dyn Log) {
+    let a = stream(1, "a");
+    let b = stream(2, "b");
+    let appends = [
+        (&a, append(0, 0, Digest::EMPTY_CHAIN, &A[..1])),
+        (&a, after(Head::empty(0).extended(&lines(&A[..1])), &A[1..])),
+        (&b, append(0, 0, Digest::EMPTY_CHAIN, B)),
+        (&a, append(1, 0, Digest::EMPTY_CHAIN, &A[..2])),
+        (&b, after(Head::empty(0).extended(&lines(B)), &A[2..])),
+    ];
+    let mut reference = MemoryLog::new(TopicId([0; 16]));
+    for (stream, append) in &appends {
+        commit(&mut reference, stream, append.clone());
+    }
+
+    let (first, rest) = appends.split_first().expect("appends");
+    let head_a = commit(log, first.0, first.1.clone());
+    let end = end_of(log);
+    let mut laid = Commit::new(end);
+    for (stream, append) in rest {
+        let at = (*stream == &a).then_some(head_a);
+        laid.extend(stream, at, &verified(append.clone()));
+    }
+    let stored = store(log, &laid);
+
+    assert_eq!(stored, Stored::Committed(laid.end()));
+    assert_eq!(end_of(log), laid.end());
+    let expected: Vec<Entry> = all(&reference).into_iter().map(unchained).collect();
+    let entries: Vec<Entry> = all(log).into_iter().map(unchained).collect();
+    assert_eq!(entries, expected);
+    for stream in [&a, &b] {
+        assert_eq!(head_of(log, stream), head_of(&reference, stream));
+        for generation in 0..2 {
+            let stored = entries_of(log, stream, generation, 0..u64::MAX);
+            let wanted = entries_of(&reference, stream, generation, 0..u64::MAX);
+            assert_eq!(stored.len(), wanted.len(), "{stream:?} {generation}");
+        }
+    }
+    assert_eq!(trainable(log), trainable(&reference));
+    let report = log.scrub().expect("scrub");
+    assert_eq!(report.problems, Vec::new());
+    assert_eq!(report.topic_problems, Vec::new());
 }
 
 const TOPIC_A: TopicId = TopicId([0xa; 16]);

@@ -24,7 +24,7 @@ pub use training::{Sampling, TrainError, Trainable, Trained};
 /// What implementations of [`LogWrite`], [`LogRead`] and [`Scrub`] share, so
 /// that they decide appends, lay out entries and check stored ones alike.
 pub mod backend {
-    pub use super::rules::{Commit, NewEntry, StoredDigests, Verdict, Verified};
+    pub use super::rules::{Commit, NewEntry, Verdict, Verified};
     pub use super::scrub::{GenerationCheck, TopicCheck, missing_generations};
 }
 
@@ -32,6 +32,23 @@ pub trait LogWrite {
     fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError>;
 
     fn end(&self) -> Result<End, StorageError>;
+
+    /// Returns the digests of the `count` entries of `stream`'s `generation`
+    /// from the one at byte `offset` on, or `None` if no entry starts there or
+    /// fewer than `count` follow.
+    fn digests(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<Digest>>, StorageError>;
+
+    /// Stores `commit` in one transaction if the log ends at
+    /// [`Commit::after`](backend::Commit::after) and each of its streams is at
+    /// the head [`Commit::streams`](backend::Commit::streams) names. Otherwise
+    /// stores nothing and returns where the log ends.
+    fn store(&mut self, commit: &backend::Commit) -> Result<Stored, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current
     /// generation or starts the next one. Each line is redacted with
@@ -49,7 +66,25 @@ pub trait LogWrite {
         stream: &StreamId,
         append: Append,
         redact: &dyn Redact,
-    ) -> Result<Appended, AppendError>;
+    ) -> Result<Appended, AppendError> {
+        let verified = append.verify(redact)?;
+        loop {
+            let end = self.end()?;
+            let head = self.head(stream)?;
+            let verdict = verified.decide(head, |offset, count| {
+                self.digests(stream, verified.generation(), offset, count)
+            })?;
+            let base = match verdict {
+                backend::Verdict::Commit { base } => base,
+                backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
+                backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
+            };
+            match self.store(&verified.commit(stream, head, end))? {
+                Stored::Committed(_) => return Ok(Appended::Committed(verified.end(base))),
+                Stored::Moved(_) => {}
+            }
+        }
+    }
 
     fn trainable(&self) -> Result<Trainable, StorageError>;
 
@@ -135,6 +170,14 @@ impl Lsn {
 pub struct End {
     pub lsn: Lsn,
     pub topic_chain: Digest,
+}
+
+/// The outcome of [`LogWrite::store`]: where the log ends after the commit,
+/// or, when it ended elsewhere and nothing was stored, where it ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stored {
+    Committed(End),
+    Moved(End),
 }
 
 /// Bounds a [`LogRead::read`]: it stops after `entries` entries, or after the

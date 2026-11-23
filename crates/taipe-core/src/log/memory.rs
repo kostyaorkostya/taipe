@@ -1,11 +1,10 @@
 use std::collections::{HashMap, hash_map};
 use std::ops::Range;
 
-use super::backend::{GenerationCheck, StoredDigests, TopicCheck, Verdict, Verified};
+use super::backend::{Commit, GenerationCheck, TopicCheck};
 use super::{
-    Append, AppendError, Appended, Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs,
-    Lsn, ReadLimit, Redact, Report, Sampling, Scrub, StorageError, StreamId, TopicId, TrainError,
-    Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit, Report, Sampling,
+    Scrub, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -103,29 +102,30 @@ impl MemoryLog {
         )
     }
 
-    fn commit(&mut self, stream: &StreamId, base: Head, verified: &Verified) -> Head {
-        let generations = self.streams.entry(stream.clone()).or_default();
-        if generations
-            .last()
-            .is_none_or(|current| current.head.generation != base.generation)
-        {
-            generations.push(Generation {
-                head: base,
-                lsns: Vec::new(),
-            });
+    fn generation(&self, stream: &StreamId, generation: u32) -> Option<&Generation> {
+        usize::try_from(generation)
+            .ok()
+            .and_then(|generation| self.generations(stream).get(generation))
+    }
+
+    fn stored_digests(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Option<Vec<Digest>> {
+        let lsns = &self.generation(stream, generation)?.lsns;
+        let first = lsns.partition_point(|&lsn| self.entries.get(lsn).offset < offset);
+        let lsns = lsns.get(first..first.checked_add(count)?)?;
+        if self.entries.get(*lsns.first()?).offset != offset {
+            return None;
         }
-        let generation = generations.last_mut().expect("generation pushed above");
-        let (last, topic_chain) = self
-            .entries
-            .last()
-            .map_or((Lsn(0), self.seed), |last| (last.lsn, last.topic_chain));
-        for entry in verified.commit(stream, base, last, topic_chain) {
-            generation.lsns.push(entry.lsn);
-            self.trainable.bytes += entry.kept.trainable();
-            self.entries.0.push(entry.to_entry());
-        }
-        generation.head = verified.end(base);
-        generation.head
+        Some(
+            lsns.iter()
+                .map(|&lsn| self.entries.get(lsn).digest)
+                .collect(),
+        )
     }
 }
 
@@ -138,23 +138,44 @@ impl LogWrite for MemoryLog {
         Ok(self.current_end())
     }
 
-    fn append(
-        &mut self,
+    fn digests(
+        &self,
         stream: &StreamId,
-        append: Append,
-        redact: &dyn Redact,
-    ) -> Result<Appended, AppendError> {
-        let verified = append.verify(redact)?;
-        let stored = CurrentGeneration {
-            entries: &self.entries,
-            generation: self.generations(stream).last(),
-        };
-        Ok(match verified.decide(self.current_head(stream), &stored)? {
-            Verdict::Commit { base } if verified.is_empty() => Appended::Committed(base),
-            Verdict::Commit { base } => Appended::Committed(self.commit(stream, base, &verified)),
-            Verdict::Duplicate(head) => Appended::Duplicate(head),
-            Verdict::Conflict(head) => Appended::Conflict(head),
-        })
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<Digest>>, StorageError> {
+        Ok(self.stored_digests(stream, generation, offset, count))
+    }
+
+    fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+        let end = self.current_end();
+        if end != commit.after()
+            || commit
+                .streams()
+                .any(|(stream, at)| self.current_head(stream) != at)
+        {
+            return Ok(Stored::Moved(end));
+        }
+        for entry in commit.entries() {
+            let leaf = entry.leaf;
+            let generations = self.streams.entry(leaf.stream.clone()).or_default();
+            if generations
+                .last()
+                .is_none_or(|current| current.head.generation != leaf.generation)
+            {
+                generations.push(Generation {
+                    head: Head::empty(leaf.generation),
+                    lsns: Vec::new(),
+                });
+            }
+            let generation = generations.last_mut().expect("generation pushed above");
+            generation.lsns.push(entry.lsn);
+            generation.head.push(leaf.len, leaf.digest);
+            self.trainable.bytes += entry.kept.trainable();
+            self.entries.0.push(entry.to_entry());
+        }
+        Ok(Stored::Committed(self.current_end()))
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError> {
@@ -190,10 +211,7 @@ impl LogRead for MemoryLog {
         generation: u32,
         seqs: Range<u64>,
     ) -> Result<Vec<EntryMeta>, StorageError> {
-        let Some(generation) = usize::try_from(generation)
-            .ok()
-            .and_then(|generation| self.generations(stream).get(generation))
-        else {
+        let Some(generation) = self.generation(stream, generation) else {
             return Ok(Vec::new());
         };
         Ok(generation
@@ -244,33 +262,6 @@ impl Scrub for MemoryLog {
     }
 }
 
-struct CurrentGeneration<'a> {
-    entries: &'a Entries,
-    generation: Option<&'a Generation>,
-}
-
-impl CurrentGeneration<'_> {
-    fn lookup(&self, offset: u64, count: usize) -> Option<Vec<Digest>> {
-        let lsns = &self.generation?.lsns;
-        let first = lsns.partition_point(|&lsn| self.entries.get(lsn).offset < offset);
-        let lsns = lsns.get(first..first.checked_add(count)?)?;
-        if self.entries.get(*lsns.first()?).offset != offset {
-            return None;
-        }
-        Some(
-            lsns.iter()
-                .map(|&lsn| self.entries.get(lsn).digest)
-                .collect(),
-        )
-    }
-}
-
-impl StoredDigests for CurrentGeneration<'_> {
-    fn digests_from(&self, offset: u64, count: usize) -> Result<Option<Vec<Digest>>, StorageError> {
-        Ok(self.lookup(offset, count))
-    }
-}
-
 /// Every entry in LSN order, so `Lsn(n)` is at index `n - 1`.
 #[derive(Debug, Default)]
 struct Entries(Vec<Entry>);
@@ -298,8 +289,15 @@ impl Entries {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::MemoryLog;
-    use crate::log::{LogRead, Lsn, TopicId};
+    use crate::log::backend::Commit;
+    use crate::log::conformance::stream;
+    use crate::log::{
+        Append, Appended, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
+        StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained, Unredacted,
+    };
 
     fn memory_log() -> MemoryLog {
         MemoryLog::new(TopicId([7; 16]))
@@ -309,6 +307,88 @@ mod tests {
 
     mod logs {
         crate::logs_conformance!(crate::log::MemoryLogs::default);
+    }
+
+    /// A log that another append reaches between the decision of the next
+    /// append and its store.
+    struct Raced {
+        log: MemoryLog,
+        first: Option<(StreamId, Append)>,
+    }
+
+    impl LogWrite for Raced {
+        fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
+            self.log.head(stream)
+        }
+
+        fn end(&self) -> Result<End, StorageError> {
+            LogWrite::end(&self.log)
+        }
+
+        fn digests(
+            &self,
+            stream: &StreamId,
+            generation: u32,
+            offset: u64,
+            count: usize,
+        ) -> Result<Option<Vec<Digest>>, StorageError> {
+            self.log.digests(stream, generation, offset, count)
+        }
+
+        fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+            if let Some((stream, append)) = self.first.take() {
+                self.log.append(&stream, append, &Unredacted).unwrap();
+            }
+            self.log.store(commit)
+        }
+
+        fn trainable(&self) -> Result<Trainable, StorageError> {
+            self.log.trainable()
+        }
+
+        fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
+            self.log.train(trained, sample)
+        }
+    }
+
+    fn one(text: &str) -> Append {
+        let line = Line::Whole(Bytes::copy_from_slice(text.as_bytes()));
+        Append::continuing(Head::empty(0), Harness::from("test"), vec![line])
+    }
+
+    #[test]
+    fn an_append_is_decided_again_when_the_log_moved_before_its_store() {
+        let (mine, theirs) = (stream(1, "a"), stream(2, "a"));
+        let mut log = Raced {
+            log: memory_log(),
+            first: Some((theirs.clone(), one("first\n"))),
+        };
+        let appended = log.append(&mine, one("second\n"), &Unredacted).unwrap();
+
+        let head = Head::empty(0).extended(&[Line::Whole(Bytes::from_static(b"second\n"))]);
+        assert_eq!(appended, Appended::Committed(head));
+        let streams: Vec<(Lsn, StreamId)> = log
+            .log
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.lsn, entry.stream))
+            .collect();
+        assert_eq!(streams, [(Lsn(1), theirs), (Lsn(2), mine)]);
+    }
+
+    #[test]
+    fn an_append_stored_by_another_before_its_store_is_a_duplicate() {
+        let s = stream(1, "a");
+        let mut log = Raced {
+            log: memory_log(),
+            first: Some((s.clone(), one("line\n"))),
+        };
+        let appended = log.append(&s, one("line\n"), &Unredacted).unwrap();
+
+        let head = log.log.head(&s).unwrap().unwrap();
+        assert_eq!(appended, Appended::Duplicate(head));
+        assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
     }
 
     #[test]

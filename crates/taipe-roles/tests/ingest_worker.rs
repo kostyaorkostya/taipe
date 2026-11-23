@@ -366,13 +366,18 @@ impl LogWrite for UnreadableLog {
         LogWrite::end(&self.0)
     }
 
-    fn append(
-        &mut self,
+    fn digests(
+        &self,
         stream: &StreamId,
-        append: log::Append,
-        redact: &dyn log::Redact,
-    ) -> Result<Appended, log::AppendError> {
-        self.0.append(stream, append, redact)
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<log::Digest>>, StorageError> {
+        self.0.digests(stream, generation, offset, count)
+    }
+
+    fn store(&mut self, commit: &log::backend::Commit) -> Result<log::Stored, StorageError> {
+        self.0.store(commit)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError> {

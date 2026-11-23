@@ -1,14 +1,9 @@
+use std::collections::HashMap;
+
 use super::{
-    Append, AppendError, Corrupt, Digest, Entry, Harness, Head, Kept, Leaf, Lsn, Redact,
+    Append, AppendError, Corrupt, Digest, End, Entry, Harness, Head, Kept, Leaf, Lsn, Redact,
     StorageError, StreamId,
 };
-
-/// Entries already stored in a stream's current generation.
-pub trait StoredDigests {
-    /// Returns the digests of the `count` entries starting at byte `offset`,
-    /// or `None` if no entry starts there or fewer than `count` follow.
-    fn digests_from(&self, offset: u64, count: usize) -> Result<Option<Vec<Digest>>, StorageError>;
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
@@ -121,14 +116,26 @@ impl Verified {
         &self.harness
     }
 
-    /// Decides the append against the stream's current head.
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Decides the append against the stream's current head. `stored` returns
+    /// the digests of the stored entries of the append's generation from a
+    /// byte offset on, as [`LogWrite::digests`](super::LogWrite::digests)
+    /// does.
     ///
     /// A stream that does not exist yet behaves as an empty generation 0, and
     /// a conflict on it reports that head.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `stored` fails with.
     pub fn decide(
         &self,
         head: Option<Head>,
-        stored: &impl StoredDigests,
+        stored: impl FnOnce(u64, usize) -> Result<Option<Vec<Digest>>, StorageError>,
     ) -> Result<Verdict, StorageError> {
         let current = head.unwrap_or(Head::empty(0));
         let starts_generation = self.start == 0 && self.before == Digest::EMPTY_CHAIN;
@@ -138,11 +145,9 @@ impl Verified {
                 return Ok(Verdict::Commit { base: current });
             }
             let resent = !self.lines.is_empty()
-                && stored
-                    .digests_from(self.start, self.lines.len())?
-                    .is_some_and(|stored| {
-                        stored.iter().eq(self.lines.iter().map(|line| &line.digest))
-                    });
+                && stored(self.start, self.lines.len())?.is_some_and(|stored| {
+                    stored.iter().eq(self.lines.iter().map(|line| &line.digest))
+                });
             if resent {
                 return Ok(Verdict::Duplicate(current));
             }
@@ -157,11 +162,6 @@ impl Verified {
         Ok(Verdict::Conflict(current))
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
     /// Returns the head the lines leave behind when they continue `base`.
     #[must_use]
     pub fn end(&self, base: Head) -> Head {
@@ -172,70 +172,187 @@ impl Verified {
         head
     }
 
-    /// Lays the lines out as entries of `stream` after `base`, the first at
-    /// `last.next()`, linking the topic chain on from `topic_chain`, the chain
-    /// at `last`.
+    /// Lays the lines out as entries of `stream` after `after`, the end of
+    /// the log, given `head`, the stream's head that [`decide`](Self::decide)
+    /// committed the append against.
     #[must_use]
-    pub fn commit<'a>(
-        &'a self,
-        stream: &'a StreamId,
-        base: Head,
-        last: Lsn,
-        topic_chain: Digest,
-    ) -> Commit<'a> {
-        Commit {
-            stream,
-            verified: self,
-            next: 0,
-            head: base,
-            lsn: last,
-            topic_chain,
-        }
+    pub(crate) fn commit(&self, stream: &StreamId, head: Option<Head>, after: End) -> Commit {
+        let mut commit = Commit::new(after);
+        commit.extend(stream, head, self);
+        commit
     }
 }
 
-/// The entries a committed append adds, from [`Verified::commit`].
+/// Lines that `taipe-core` verified, laid out as entries after the end of a
+/// log and after the heads of their streams, for
+/// [`LogWrite::store`](super::LogWrite::store). It holds lines of any number
+/// of streams and harnesses, in LSN order.
 #[derive(Debug)]
-pub struct Commit<'a> {
-    stream: &'a StreamId,
-    verified: &'a Verified,
-    next: usize,
-    head: Head,
+pub struct Commit {
+    after: End,
+    end: End,
+    streams: Vec<Continued>,
+    positions: HashMap<StreamId, usize>,
+    harnesses: Vec<Harness>,
+    entries: Vec<Laid>,
+}
+
+/// A stream of a [`Commit`]: the head it must be at for the commit to be
+/// stored, and the head of each generation its entries belong to.
+#[derive(Debug)]
+struct Continued {
+    stream: StreamId,
+    at: Option<Head>,
+    heads: Vec<Head>,
+}
+
+#[derive(Debug)]
+struct Laid {
     lsn: Lsn,
+    stream: usize,
+    harness: usize,
+    generation: u32,
+    seq: u64,
+    offset: u64,
+    line: VerifiedLine,
     topic_chain: Digest,
 }
 
-impl<'a> Iterator for Commit<'a> {
-    type Item = NewEntry<'a>;
+impl Commit {
+    pub(crate) fn new(after: End) -> Self {
+        Self {
+            after,
+            end: after,
+            streams: Vec::new(),
+            positions: HashMap::new(),
+            harnesses: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
 
-    fn next(&mut self) -> Option<NewEntry<'a>> {
-        let line = self.verified.lines.get(self.next)?;
-        let leaf = Leaf {
-            stream: self.stream,
-            harness: &self.verified.harness,
-            generation: self.head.generation,
-            seq: self.head.seq,
-            offset: self.head.end,
-            len: line.len,
-            digest: line.digest,
-            stored_digest: line.stored_digest(),
-            redacted: line.redacted,
+    /// Lays the lines of `verified` out as the next entries of `stream`, as
+    /// [`push`](Self::push) does each.
+    pub(crate) fn extend(&mut self, stream: &StreamId, at: Option<Head>, verified: &Verified) {
+        for line in &verified.lines {
+            self.push(stream, at, verified.generation, &verified.harness, line.clone());
+        }
+    }
+
+    /// Lays `line` out as the next entry of `stream`, in `generation`, which
+    /// the caller decided may follow `at`, the stream's head in the log.
+    fn push(
+        &mut self,
+        stream: &StreamId,
+        at: Option<Head>,
+        generation: u32,
+        harness: &Harness,
+        line: VerifiedLine,
+    ) {
+        let position = *self.positions.entry(stream.clone()).or_insert_with(|| {
+            self.streams.push(Continued {
+                stream: stream.clone(),
+                at,
+                heads: Vec::new(),
+            });
+            self.streams.len() - 1
+        });
+        let harness = if let Some(index) = self.harnesses.iter().position(|known| known == harness) {
+            index
+        } else {
+            self.harnesses.push(harness.clone());
+            self.harnesses.len() - 1
         };
-        self.next += 1;
-        self.lsn = self.lsn.next();
-        self.topic_chain = self.topic_chain.link_leaf(leaf.digest());
-        self.head.push(line.len, line.digest);
-        Some(NewEntry {
-            lsn: self.lsn,
-            leaf,
-            kept: &line.kept,
-            topic_chain: self.topic_chain,
+        let continued = &mut self.streams[position];
+        let current = continued.heads.last().copied().or(continued.at);
+        let base = match current {
+            Some(head) if head.generation == generation => head,
+            _ => Head::empty(generation),
+        };
+        if continued
+            .heads
+            .last()
+            .is_none_or(|head| head.generation != generation)
+        {
+            continued.heads.push(base);
+        }
+        let head = continued.heads.last_mut().expect("pushed above");
+        let mut laid = Laid {
+            lsn: self.end.lsn.next(),
+            stream: position,
+            harness,
+            generation,
+            seq: head.seq,
+            offset: head.end,
+            line,
+            topic_chain: Digest::EMPTY_CHAIN,
+        };
+        head.push(laid.line.len, laid.line.digest);
+        laid.topic_chain = self.end.topic_chain.link_leaf(self.leaf(&laid).digest());
+        self.end = End {
+            lsn: laid.lsn,
+            topic_chain: laid.topic_chain,
+        };
+        self.entries.push(laid);
+    }
+
+    fn leaf<'a>(&'a self, laid: &'a Laid) -> Leaf<'a> {
+        Leaf {
+            stream: &self.streams[laid.stream].stream,
+            harness: &self.harnesses[laid.harness],
+            generation: laid.generation,
+            seq: laid.seq,
+            offset: laid.offset,
+            len: laid.line.len,
+            digest: laid.line.digest,
+            stored_digest: laid.line.stored_digest(),
+            redacted: laid.line.redacted,
+        }
+    }
+
+    /// Returns where the log must end for the commit to be stored.
+    #[must_use]
+    pub fn after(&self) -> End {
+        self.after
+    }
+
+    /// Returns where the log ends once the commit is stored.
+    #[must_use]
+    pub fn end(&self) -> End {
+        self.end
+    }
+
+    /// Returns each stream of the commit with the head it must be at for the
+    /// commit to be stored, `None` for a stream the log does not hold.
+    pub fn streams(&self) -> impl Iterator<Item = (&StreamId, Option<Head>)> {
+        self.streams
+            .iter()
+            .map(|continued| (&continued.stream, continued.at))
+    }
+
+    /// Returns the head of each generation the commit's entries belong to,
+    /// as they leave it.
+    pub fn heads(&self) -> impl Iterator<Item = (&StreamId, Head)> {
+        self.streams.iter().flat_map(|continued| {
+            continued
+                .heads
+                .iter()
+                .map(|head| (&continued.stream, *head))
+        })
+    }
+
+    /// Returns the entries in LSN order.
+    pub fn entries(&self) -> impl Iterator<Item = NewEntry<'_>> {
+        self.entries.iter().map(|laid| NewEntry {
+            lsn: laid.lsn,
+            leaf: self.leaf(laid),
+            kept: &laid.line.kept,
+            topic_chain: laid.topic_chain,
         })
     }
 }
 
 /// An entry about to be stored: everything an [`Entry`] holds, borrowed from
-/// the verified append.
+/// its [`Commit`].
 #[derive(Clone, Copy, Debug)]
 pub struct NewEntry<'a> {
     pub lsn: Lsn,
@@ -269,18 +386,6 @@ mod tests {
     use super::*;
     use crate::log::{Harness, Unredacted};
 
-    struct EveryOffset;
-
-    impl StoredDigests for EveryOffset {
-        fn digests_from(
-            &self,
-            _offset: u64,
-            count: usize,
-        ) -> Result<Option<Vec<Digest>>, StorageError> {
-            Ok(Some(vec![Digest::EMPTY_CHAIN; count]))
-        }
-    }
-
     #[test]
     fn empty_append_off_head_conflicts_even_if_stored_matches() {
         let head = Head {
@@ -301,7 +406,10 @@ mod tests {
             empty
                 .verify(&Unredacted)
                 .unwrap()
-                .decide(Some(head), &EveryOffset)
+                .decide(Some(head), |_, count| Ok(Some(vec![
+                    Digest::EMPTY_CHAIN;
+                    count
+                ])))
                 .unwrap(),
             Verdict::Conflict(head)
         );
