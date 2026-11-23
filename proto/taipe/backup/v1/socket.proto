@@ -1,0 +1,127 @@
+syntax = "proto3";
+
+package taipe.backup.v1;
+
+import "taipe/admin/v1/admin.proto";
+import "taipe/backup/v1/backup.proto";
+
+// Carried over the backup Unix socket without Noise, as the admin socket's
+// messages are: whoever can open the socket may send them, so its file
+// permissions are the access control. The server sends no hello and reads a
+// request only once it has answered the one before; it reads a store's
+// records while that store is waiting for its answer.
+message BackupClientMessage {
+  oneof body {
+    BackupRequest request = 1;
+    RecordHeader record = 2;
+    RecordData data = 3;
+    taipe.admin.v1.End end = 4;
+  }
+}
+
+message BackupServerMessage {
+  oneof body {
+    BackupResponse response = 1;
+    RecordHeader record = 2;
+    RecordData data = 3;
+    taipe.admin.v1.End end = 4;
+  }
+}
+
+// Opens a record: a `Record` of backup.proto, `length` bytes encoded, which
+// `RecordData` messages then carry, nothing else coming between them. A
+// receiver refuses a length above its bound before it holds any of it.
+message RecordHeader {
+  uint64 length = 1;
+}
+
+message RecordData {
+  bytes data = 1;
+}
+
+message BackupRequest {
+  // Greater than the id of every earlier request on the connection.
+  uint64 id = 1;
+  // The id of the operation in progress, 16 bytes.
+  bytes operation = 2;
+  oneof body {
+    ReadEnd read_end = 3;
+    ReadSection read_section = 4;
+    StoreSection store_section = 5;
+    FinishRestore finish_restore = 6;
+  }
+}
+
+// Asks where a topic's log ends, for a backup or an archiving. Answered
+// with `end`, or `REASON_END_PENDING` while the log of a topic being
+// archived has not stopped for the operation.
+message ReadEnd {
+  // 16 bytes.
+  bytes topic = 1;
+}
+
+// Asks for a topic's entries after LSN `after` up to LSN `upto`, and the
+// dictionaries placed among them. Answered with their records, entries and
+// dictionaries in order, and then `read`, which names the last LSN they
+// reach.
+message ReadSection {
+  // 16 bytes.
+  bytes topic = 1;
+  uint64 after = 2;
+  uint64 upto = 3;
+}
+
+// Stores a section, for a restore or an unarchiving. Followed by the
+// section's entries and dictionaries as records, then its end, a `Record`
+// holding `section_end`. Answered with `stored` once every one is stored.
+message StoreSection {
+  Section section = 1;
+}
+
+// Ends a restore, once every section is stored. Answered with `finished`.
+message FinishRestore {}
+
+message BackupResponse {
+  uint64 id = 1;
+  oneof body {
+    taipe.admin.v1.LogEnd end = 2;
+    Read read = 3;
+    Stored stored = 4;
+    Finished finished = 5;
+    Failure failure = 6;
+  }
+}
+
+message Read {
+  // The LSN of the last entry the records reach; `after` if none.
+  uint64 stopped = 1;
+}
+
+message Stored {}
+
+message Finished {}
+
+// Answers one request that the server did not carry out. The connection
+// stays open. A value the client does not know is a failure of unknown
+// cause.
+message Failure {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // Storage failed or the server is restarting; the request may succeed
+    // if sent again.
+    REASON_UNAVAILABLE = 1;
+    // The server does not know the request's kind.
+    REASON_UNSUPPORTED = 2;
+    // The request is malformed as `detail` states.
+    REASON_INVALID = 3;
+    // No operation in progress has the id, or it does not admit the
+    // request.
+    REASON_NO_SUCH_OPERATION = 4;
+    // The log has not yet stopped for the archiving; ask again.
+    REASON_END_PENDING = 5;
+    // The ingest worker refused a batch of the section, for `detail`.
+    REASON_REFUSED = 6;
+  }
+  Reason reason = 1;
+  string detail = 2;
+}

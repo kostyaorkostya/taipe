@@ -85,17 +85,11 @@ impl Convert for Section {
     type Record = backup::Section;
 
     fn into_record(self) -> backup::Section {
-        backup::Section {
-            topic: self.topic.into_wire(),
-            end: Some(self.end.into_wire()),
-        }
+        self.into_wire()
     }
 
     fn from_record(section: backup::Section) -> Result<Self, Violation> {
-        Ok(Self {
-            topic: Wire::from_wire(section.topic)?,
-            end: Wire::from_required(section.end, "end")?,
-        })
+        Self::from_wire(section)
     }
 }
 

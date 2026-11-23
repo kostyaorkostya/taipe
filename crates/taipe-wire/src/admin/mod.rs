@@ -199,6 +199,14 @@ pub enum Violation {
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's kind")]
     WrongKind { id: u64 },
+    #[error("a record of {length} bytes is longer than {bound}")]
+    RecordTooLong { length: u64, bound: u64 },
+    #[error("data goes past its record's length")]
+    DataPastRecord,
+    #[error("data comes outside a record")]
+    DataOutsideRecord,
+    #[error("a record or a message comes where it may not")]
+    RecordOutOfPlace,
 }
 
 impl From<Failure> for v1::Failure {
