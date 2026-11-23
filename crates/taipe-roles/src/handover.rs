@@ -31,10 +31,11 @@ pub struct Batch {
 /// restore, which has no topic.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Outcome {
-    /// Every batch up to the one numbered `number` is stored: for the last
-    /// of a section, the section is.
+    /// Every batch up to the one numbered `number` is stored, and with the
+    /// last of a section the section, which ends at `end`.
     Stored {
         number: u64,
+        end: Option<End>,
     },
     Refused {
         number: u64,

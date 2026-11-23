@@ -378,18 +378,32 @@ mod tests {
         );
         for number in [0, 1] {
             handover
-                .record(OPERATION, Some(TOPIC), &Outcome::Stored { number })
+                .record(
+                    OPERATION,
+                    Some(TOPIC),
+                    &Outcome::Stored { number, end: None },
+                )
                 .unwrap();
         }
         handover
             .record(OPERATION, None, &Outcome::Finished)
             .unwrap();
         handover
-            .record(OTHER_OPERATION, Some(OTHER), &Outcome::Stored { number: 5 })
+            .record(
+                OTHER_OPERATION,
+                Some(OTHER),
+                &Outcome::Stored {
+                    number: 5,
+                    end: None,
+                },
+            )
             .unwrap();
         assert_eq!(
             Handover::outcome(&handover, OPERATION, Some(TOPIC)).unwrap(),
-            Some(Outcome::Stored { number: 1 })
+            Some(Outcome::Stored {
+                number: 1,
+                end: None
+            })
         );
         assert_eq!(
             Handover::outcome(&handover, OPERATION, None).unwrap(),

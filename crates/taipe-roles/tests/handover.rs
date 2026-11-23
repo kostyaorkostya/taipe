@@ -118,7 +118,18 @@ fn store(
     section: Section,
     records: Vec<Record>,
 ) -> Result<BackupAnswer, Failure> {
-    backup.begin_store(UNARCHIVING, section)?;
+    store_for(UNARCHIVING, backup, worker, section, records)
+}
+
+/// Stores `records` for `operation` as [`store`] does.
+fn store_for(
+    operation: OperationId,
+    backup: &mut Backup<'_>,
+    worker: &mut Worker<'_>,
+    section: Section,
+    records: Vec<Record>,
+) -> Result<BackupAnswer, Failure> {
+    backup.begin_store(operation, section)?;
     for record in records {
         while !backup.flush()? {
             worker.take();
@@ -176,7 +187,10 @@ fn an_unarchived_section_ends_up_in_place_as_its_source_was() {
     assert_eq!(Batches::list(&handover).unwrap(), []);
     assert_eq!(
         Handover::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
-        Some(Outcome::Stored { number: 3 })
+        Some(Outcome::Stored {
+            number: 3,
+            end: Some(section.end)
+        })
     );
 }
 
@@ -424,7 +438,10 @@ fn a_worker_restarted_before_recording_a_batch_finds_it_held() {
     assert_eq!(taken.moved, [TOPIC]);
     assert_eq!(
         Batches::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
-        Some(Outcome::Stored { number: 3 })
+        Some(Outcome::Stored {
+            number: 3,
+            end: Some(section.end)
+        })
     );
     assert_holds(&mut logs, &source);
 }
@@ -648,10 +665,7 @@ fn a_batch_ends_before_a_dictionary_that_follows_entries() {
             )
         })
         .collect();
-    assert_eq!(
-        shape,
-        [(0, Some(10), 3, false), (3, Some(20), 3, true)]
-    );
+    assert_eq!(shape, [(0, Some(10), 3, false), (3, Some(20), 3, true)]);
 }
 
 #[test]
@@ -690,28 +704,287 @@ fn records_no_log_would_store_are_refused() {
     }
 }
 
-#[test]
-fn a_restore_stores_no_section_yet() {
+const RESTORE: OperationId = OperationId([9; 16]);
+
+/// Returns a registry where `TOPIC` and `OTHER` are live, and a restore is
+/// in progress.
+fn restoring() -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
     create(&mut registry, TOPIC);
+    create(&mut registry, OTHER);
+    registry.begin(Operation::Restore { id: RESTORE }).unwrap();
     registry
-        .begin(Operation::Restore { id: UNARCHIVING })
+}
+
+/// Returns the empty section of `OTHER`, as its records.
+fn empty_section() -> (Vec<Record>, Section) {
+    let section = Section {
+        topic: OTHER,
+        end: End {
+            lsn: Lsn(0),
+            topic_chain: OTHER.seed(),
+        },
+    };
+    (vec![section_end(section)], section)
+}
+
+/// Finishes the restore through `backup`, letting `worker` take what is
+/// handed over meanwhile.
+fn finish(backup: &mut Backup<'_>, worker: &mut Worker<'_>) -> Result<BackupAnswer, Failure> {
+    backup.begin_finish(RESTORE)?;
+    for _ in 0..100 {
+        if let Some(answer) = backup.finished(RESTORE)? {
+            return Ok(answer);
+        }
+        worker.take();
+    }
+    panic!("the restore was never finished");
+}
+
+#[test]
+fn a_restore_stores_each_live_topics_section_and_finishes() {
+    let source = source();
+    let (records, section) = section(&source);
+    let (empty, nothing) = empty_section();
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut reader = registry.reader();
+    let mut taker = handover.clone();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config())
+        .unwrap()
+        .restoring();
+    assert_eq!(worker.sync().created, []);
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
+
+    for (section, records) in [(section, records), (nothing, empty)] {
+        assert_eq!(
+            store_for(RESTORE, &mut backup, &mut worker, section, records),
+            Ok(BackupAnswer::Stored)
+        );
+    }
+    assert_eq!(finish(&mut backup, &mut worker), Ok(BackupAnswer::Finished));
+    assert!(
+        worker.take().finished,
+        "a worker restarted finds it finished"
+    );
+    drop(worker);
+    assert_holds(&mut logs, &source);
+    assert_eq!(
+        LogWrite::end(logs.get(OTHER).unwrap()).unwrap(),
+        nothing.end
+    );
+    assert_eq!(Batches::list(&handover).unwrap(), []);
+}
+
+#[test]
+fn a_restore_without_a_live_topics_section_is_refused_its_finish() {
+    let (empty, nothing) = empty_section();
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut reader = registry.reader();
+    let mut taker = handover.clone();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config())
+        .unwrap()
+        .restoring();
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
+    store_for(RESTORE, &mut backup, &mut worker, nothing, empty).unwrap();
+    let refused = Err(Failure::Refused(format!(
+        "topic {} has no section stored to its end",
+        "01".repeat(16)
+    )));
+    assert_eq!(finish(&mut backup, &mut worker), refused);
+    assert_eq!(finish(&mut backup, &mut worker), refused);
+}
+
+#[test]
+fn a_restore_outside_restore_mode_stores_and_finishes_nothing() {
+    let (empty, nothing) = empty_section();
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut reader = registry.reader();
+    let mut taker = handover.clone();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config()).unwrap();
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
+    let refused = |reason: &str| Err(Failure::Refused(reason.to_owned()));
+    assert_eq!(
+        store_for(RESTORE, &mut backup, &mut worker, nothing, empty),
+        refused("the server is not in restore mode")
+    );
+    assert_eq!(
+        finish(&mut backup, &mut worker),
+        refused("the server is not in restore mode")
+    );
+    assert_eq!(
+        backup.begin_finish(UNARCHIVING),
+        Err(Failure::NoSuchOperation)
+    );
+}
+
+#[test]
+fn a_restore_finishes_only_once_no_batch_waits_and_every_log_ends_as_its_section() {
+    let registry = restoring();
+    let (_, nothing) = empty_section();
+    let elsewhere = End {
+        lsn: Lsn(3),
+        topic_chain: TOPIC.seed(),
+    };
+    let mut handover = handing(&Batch {
+        operation: RESTORE,
+        topic: OTHER,
+        number: 0,
+        ..first_batch(nothing)
+    });
+    handover.put_finish(RESTORE).unwrap();
+    let mut logs = MemoryLogs::default();
+    Logs::create(&mut logs, TOPIC).unwrap();
+    let stored = Outcome::Stored {
+        number: 0,
+        end: Some(elsewhere),
+    };
+    handover.record(RESTORE, Some(TOPIC), &stored).unwrap();
+    handover
+        .record(
+            RESTORE,
+            Some(OTHER),
+            &Outcome::Stored {
+                number: 0,
+                end: None,
+            },
+        )
+        .unwrap();
+    let taken = take_from(&mut logs, &registry, &mut handover);
+    assert_eq!((taken.finished, &taken.finish_refused), (false, &None));
+    assert_eq!(Batches::outcome(&handover, RESTORE, None).unwrap(), None);
+
+    Handover::remove(&mut handover, RESTORE, OTHER, 0).unwrap();
+    let mut reader = registry.reader();
+    let taken = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!(
+        taken.finish_refused,
+        Some(format!(
+            "the log of topic {} does not end where its section did",
+            "01".repeat(16)
+        ))
+    );
+
+    let mut handover = MemoryHandover::default();
+    handover.put_finish(RESTORE).unwrap();
+    let at_start = Outcome::Stored {
+        number: 0,
+        end: Some(End {
+            lsn: Lsn(0),
+            topic_chain: TOPIC.seed(),
+        }),
+    };
+    handover.record(RESTORE, Some(TOPIC), &at_start).unwrap();
+    let unended = Outcome::Stored {
+        number: 0,
+        end: None,
+    };
+    handover.record(RESTORE, Some(OTHER), &unended).unwrap();
+    let mut reader = registry.reader();
+    let taken = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!(
+        taken.finish_refused,
+        Some(format!(
+            "topic {} has no section stored to its end",
+            "02".repeat(16)
+        ))
+    );
+
+    let mut registry = unarchiving(elsewhere);
+    let mut readers = MemoryReaders::default();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
+    assert_eq!(
+        backup.begin_finish(UNARCHIVING),
+        Err(Failure::NoSuchOperation)
+    );
+    drop(backup);
+    registry.end_operation().unwrap();
+}
+
+#[test]
+fn a_restore_refuses_a_section_of_a_topic_not_live_or_not_from_its_start() {
+    let source = source();
+    let (_, section) = section(&source);
+    let mut registry = restoring();
+    registry
+        .apply(Change::DeleteTopic { id: OTHER }, Timestamp(1))
         .unwrap();
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, WIDE);
-    let section = Section {
-        topic: TOPIC,
-        end: End {
-            lsn: Lsn(0),
-            topic_chain: TOPIC.seed(),
-        },
-    };
+    let (_, nothing) = empty_section();
     assert_eq!(
-        backup.begin_store(UNARCHIVING, section),
-        Err(Failure::Unsupported)
+        backup.begin_store(RESTORE, nothing),
+        Err(Failure::NoSuchOperation)
     );
+    drop(backup);
+
+    let entries = taipe_core::log::conformance::section_of(&source);
+    let restored = |batch: Batch| Batch {
+        operation: RESTORE,
+        ..batch
+    };
+    let cases = [
+        (
+            restored(Batch {
+                topic: OTHER,
+                ..first_batch(nothing)
+            }),
+            "the topic is not live",
+        ),
+        (
+            restored(Batch {
+                number: 1,
+                end: None,
+                ..first_batch(section)
+            }),
+            "the topic has no log for the batch to continue",
+        ),
+        (
+            restored(Batch {
+                entries: entries[..2].to_vec(),
+                ..first_batch(section)
+            }),
+            "not at LSN 6 as it names",
+        ),
+    ];
+    for (batch, said) in cases {
+        let mut handover = handing(&batch);
+        if batch.number == 1 {
+            let stored = Outcome::Stored {
+                number: 0,
+                end: None,
+            };
+            handover.record(RESTORE, Some(TOPIC), &stored).unwrap();
+        }
+        let mut logs = MemoryLogs::default();
+        let mut reader = registry.reader();
+        let taken = Worker::new(&mut logs, &mut reader, &mut handover, config())
+            .unwrap()
+            .restoring()
+            .take();
+        assert_eq!(taken.refused.len(), 1, "{said}: {taken:?}");
+        assert!(taken.refused[0].2.contains(said), "{said}: {taken:?}");
+    }
 }
 
 /// Both sides of a memory handover, failing the method named in `fails`.
@@ -855,7 +1128,14 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
     assert_eq!(handed(&memory).len(), 1);
 
     memory
-        .record(UNARCHIVING, Some(TOPIC), &Outcome::Stored { number: 0 })
+        .record(
+            UNARCHIVING,
+            Some(TOPIC),
+            &Outcome::Stored {
+                number: 0,
+                end: None,
+            },
+        )
         .unwrap();
     for record in records.by_ref().take(3) {
         assert!(backup.flush().unwrap());
@@ -876,13 +1156,27 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
     );
     assert_eq!(backup.stored_batch(), Some(0));
     memory
-        .record(UNARCHIVING, Some(TOPIC), &Outcome::Stored { number: 1 })
+        .record(
+            UNARCHIVING,
+            Some(TOPIC),
+            &Outcome::Stored {
+                number: 1,
+                end: None,
+            },
+        )
         .unwrap();
     assert_eq!(backup.stored(), Ok(None));
     assert_eq!(backup.stored_batch(), Some(1));
 
     memory
-        .record(UNARCHIVING, Some(TOPIC), &Outcome::Stored { number: 3 })
+        .record(
+            UNARCHIVING,
+            Some(TOPIC),
+            &Outcome::Stored {
+                number: 3,
+                end: Some(section.end),
+            },
+        )
         .unwrap();
     for method in ["outcome", "remove"] {
         fails.set(method);

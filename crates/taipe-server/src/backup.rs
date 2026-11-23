@@ -165,17 +165,19 @@ impl Connection<'_, '_> {
         loop {
             match self.server.next_request() {
                 Ok(Some((operation, request, reply))) => {
-                    let answer = match request {
+                    let stored = match request {
                         BackupRequest::StoreSection { section } => {
-                            match self.store(operation, section)? {
-                                Stored::Answer(answer) => answer,
-                                Stored::Ended(reason) => {
-                                    self.server.answer(reply, Err(Failure::Unavailable));
-                                    return self.end(reason);
-                                }
-                            }
+                            self.store(operation, section)?
                         }
-                        request => self.answer(operation, &request)?,
+                        BackupRequest::FinishRestore => self.finish(operation)?,
+                        request => Stored::Answer(self.answer(operation, &request)?),
+                    };
+                    let answer = match stored {
+                        Stored::Answer(answer) => answer,
+                        Stored::Ended(reason) => {
+                            self.server.answer(reply, Err(Failure::Unavailable));
+                            return self.end(reason);
+                        }
                     };
                     self.server.answer(reply, answer);
                     self.send()?;
@@ -283,6 +285,30 @@ impl Connection<'_, '_> {
             }
             if let Some(reason) = self.read(heard + self.serving.timeout)? {
                 return Ok(self.abandon(reason));
+            }
+        }
+    }
+
+    /// Asks the ingest worker to finish the restore `operation`, and answers
+    /// with its outcome, or as unavailable if it records none within the
+    /// timeout.
+    fn finish(&mut self, operation: OperationId) -> io::Result<Stored> {
+        if let Err(failure) = self.role.begin_finish(operation) {
+            return Ok(Stored::Answer(Err(failure)));
+        }
+        let asked = Instant::now();
+        loop {
+            match self.role.finished(operation) {
+                Ok(Some(answer)) => return Ok(Stored::Answer(Ok(answer))),
+                Ok(None) => {}
+                Err(failure) => return Ok(Stored::Answer(Err(failure))),
+            }
+            if self.pause()? {
+                return Ok(Stored::Ended(Reason::Shutdown));
+            }
+            if asked.elapsed() >= self.serving.timeout {
+                warn!("the ingest worker did not finish the restore in time");
+                return Ok(Stored::Answer(Err(Failure::Unavailable)));
             }
         }
     }
@@ -576,7 +602,8 @@ mod tests {
             };
             let mut worker =
                 taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, config)
-                    .unwrap();
+                    .unwrap()
+                    .restoring();
             while stopped.recv_timeout(tick).is_err() {
                 worker.take();
             }
@@ -767,5 +794,95 @@ mod tests {
         assert!(started.elapsed() > SHORT, "{:?}", started.elapsed());
         stop.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    /// Sends `request` for `operation` on `client`.
+    fn send(
+        client: &mut UnixStream,
+        sent: &mut BackupClient,
+        operation: OperationId,
+        request: BackupRequest,
+    ) {
+        sent.send(operation, request).unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+    }
+
+    #[test]
+    fn finishing_a_restore_is_answered_once_the_ingest_worker_finishes_it() {
+        let restore = OperationId([9; 16]);
+        let mut registry = MemoryRegistry::new();
+        registry.begin(Operation::Restore { id: restore }).unwrap();
+        let handover = MemoryHandover::default();
+        let (mut client, mut stopper, ended) =
+            served_with(SHORT, &registry, &handover, Batching::default());
+        let mut sent = BackupClient::new(1 << 20);
+
+        send(
+            &mut client,
+            &mut sent,
+            UNARCHIVING,
+            BackupRequest::FinishRestore,
+        );
+        assert_eq!(
+            answer_of(&mut client, &mut sent),
+            Err(Failure::NoSuchOperation)
+        );
+        send(
+            &mut client,
+            &mut sent,
+            restore,
+            BackupRequest::FinishRestore,
+        );
+        assert_eq!(answer_of(&mut client, &mut sent), Err(Failure::Unavailable));
+
+        let (stop, worker) = working(&registry, &handover, Duration::from_millis(5));
+        send(
+            &mut client,
+            &mut sent,
+            restore,
+            BackupRequest::FinishRestore,
+        );
+        assert_eq!(
+            answer_of(&mut client, &mut sent),
+            Ok(BackupAnswer::Finished)
+        );
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(Batches::list(&handover).unwrap(), []);
+
+        let mut other = MemoryRegistry::new();
+        other.begin(Operation::Restore { id: restore }).unwrap();
+        let (mut client, mut stopper2, ended2) = served_with(
+            LONG,
+            &other,
+            &MemoryHandover::default(),
+            Batching::default(),
+        );
+        let mut sent = BackupClient::new(1 << 20);
+        send(
+            &mut client,
+            &mut sent,
+            restore,
+            BackupRequest::FinishRestore,
+        );
+        thread::sleep(Duration::from_millis(50));
+        stopper2.write_all(&[0]).unwrap();
+        assert!(ended2.recv_timeout(WITHIN).unwrap().is_ok());
+        let (events, reason) = end_of(client, &mut sent);
+        assert_eq!(reason, Reason::Shutdown);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Answer {
+                    answer: Err(Failure::Unavailable),
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+        stopper.write_all(&[0]).unwrap();
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
     }
 }

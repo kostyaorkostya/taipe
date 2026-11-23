@@ -206,8 +206,8 @@ reads what the other writes
   any other. It ignores a batch of any other operation, and checks every
   batch itself.
 - For each operation and topic, the ingest worker records the outcome
-  under `logs/.outcomes/`: the last batch stored, or the batch it refused
-  and why. The backup server reads it, removes the batches stored or of
+  under `logs/.outcomes/`: the last batch stored, with the section's end
+  once that batch is its last, or the batch it refused and why. The backup server reads it, removes the batches stored or of
   no operation in progress, and answers the request once the section is
   stored, or with the refusal.
 - Finishing a restore is a batch of a kind of its own, which names its

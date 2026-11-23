@@ -98,7 +98,8 @@ impl<'a> Backup<'a> {
 
     /// Carries out `request`, which names `operation`, handing each record a
     /// read yields to `record` before the answer. A store goes through
-    /// [`begin_store`](Self::begin_store) instead, and is refused here.
+    /// [`begin_store`](Self::begin_store) and finishing a restore through
+    /// [`begin_finish`](Self::begin_finish) instead, and are refused here.
     pub fn answer(
         &mut self,
         operation: OperationId,
@@ -126,17 +127,18 @@ impl<'a> Backup<'a> {
         }
     }
 
-    /// Begins storing `section` for `operation`, an unarchiving of the
-    /// section's topic, ending where the registry recorded. Its records
-    /// follow through [`store`](Self::store).
+    /// Begins storing `section` for `operation`: an unarchiving of the
+    /// section's topic, ending where the registry recorded, or a restore of
+    /// a topic the registry marks live. Its records follow through
+    /// [`store`](Self::store).
     ///
     /// # Errors
     ///
     /// Returns [`Failure::NoSuchOperation`] if the operation in progress is
     /// not `operation` or does not store `section`, [`Failure::Invalid`] if
     /// the section does not end where the registry recorded or was stored
-    /// for the operation before, [`Failure::Unsupported`] for a restore, and
-    /// [`Failure::Unavailable`] if the handover fails.
+    /// for the operation before, and [`Failure::Unavailable`] if the
+    /// handover fails.
     pub fn begin_store(&mut self, operation: OperationId, section: Section) -> Result<(), Failure> {
         self.storing = None;
         let operation = self.operation(operation)?;
@@ -152,7 +154,7 @@ impl<'a> Backup<'a> {
                     )));
                 }
             }
-            (Operation::Restore { .. }, _) => return Err(Failure::Unsupported),
+            (Operation::Restore { .. }, Some(TopicState::Live)) => {}
             _ => return Err(Failure::NoSuchOperation),
         }
         if self
@@ -263,7 +265,7 @@ impl<'a> Backup<'a> {
             .outcome(operation, Some(topic))
             .map_err(Self::unavailable)?
         {
-            Some(Outcome::Stored { number }) => {
+            Some(Outcome::Stored { number, .. }) => {
                 self.handover
                     .remove(operation, topic, number)
                     .map_err(Self::unavailable)?;
@@ -308,7 +310,7 @@ impl<'a> Backup<'a> {
             .outcome(operation, Some(topic))
             .map_err(Self::unavailable)?
         {
-            Some(Outcome::Stored { number }) if number >= last => {
+            Some(Outcome::Stored { number, .. }) if number >= last => {
                 self.handover
                     .remove(operation, topic, number)
                     .map_err(Self::unavailable)?;
@@ -317,7 +319,7 @@ impl<'a> Backup<'a> {
                 Ok(Some(BackupAnswer::Stored))
             }
             Some(Outcome::Refused { reason, .. }) => Err(self.refused(reason)),
-            Some(Outcome::Stored { number }) => {
+            Some(Outcome::Stored { number, .. }) => {
                 if let Some(storing) = self.storing.as_mut() {
                     storing.stored = Some(number);
                 }
@@ -334,6 +336,43 @@ impl<'a> Backup<'a> {
     #[must_use]
     pub fn stored_batch(&self) -> Option<u64> {
         self.storing.as_ref().and_then(|storing| storing.stored)
+    }
+
+    /// Asks the ingest worker to finish the restore `operation`, whose
+    /// answer [`finished`](Self::finished) returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::NoSuchOperation`] unless a restore with the id
+    /// `operation` is in progress, and [`Failure::Unavailable`] if the
+    /// handover fails.
+    pub fn begin_finish(&mut self, operation: OperationId) -> Result<(), Failure> {
+        self.storing = None;
+        let Operation::Restore { id } = self.operation(operation)? else {
+            return Err(Failure::NoSuchOperation);
+        };
+        self.handover.put_finish(id).map_err(Self::unavailable)
+    }
+
+    /// Returns the answer to finishing the restore `operation` once the
+    /// ingest worker recorded it, or `None` until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::Refused`] with the ingest worker's reason, and
+    /// [`Failure::Unavailable`] if the handover fails.
+    pub fn finished(&mut self, operation: OperationId) -> Result<Option<BackupAnswer>, Failure> {
+        let answer = match self
+            .handover
+            .outcome(operation, None)
+            .map_err(Self::unavailable)?
+        {
+            Some(Outcome::Finished) => Ok(BackupAnswer::Finished),
+            Some(Outcome::FinishRefused { reason }) => Err(Failure::Refused(reason)),
+            _ => return Ok(None),
+        };
+        self.handover.clear().map_err(Self::unavailable)?;
+        answer.map(Some)
     }
 
     /// Gives up the section being stored, removing what of it waits for the
