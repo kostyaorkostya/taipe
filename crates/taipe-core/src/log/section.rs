@@ -65,6 +65,8 @@ pub enum RestoreError {
     Generation { stream: StreamId, generation: u32 },
     #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
     InvalidStub { kept: u64, len: u64 },
+    #[error("an entry of {stream:?} keeps a line other than its digest names")]
+    Altered { stream: StreamId },
     #[error("the entries continue LSN {}, but the log ends at LSN {}", .after.lsn.0, .end.lsn.0)]
     Moved { after: End, end: End },
     #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
@@ -102,8 +104,8 @@ impl Fold {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError::Generation`] or
-    /// [`RestoreError::InvalidStub`] if no log would store it.
+    /// Returns [`RestoreError::Generation`], [`RestoreError::InvalidStub`]
+    /// or [`RestoreError::Altered`] if no log would store it.
     pub fn check(&mut self, entry: Entry) -> Result<(), RestoreError> {
         self.push(entry, |_| Ok(None))?;
         self.take();
@@ -140,6 +142,11 @@ impl Fold {
                 len: entry.len,
             });
         }
+        if !entry.kept.is_stub() && !entry.redacted && entry.kept.digest() != entry.digest {
+            return Err(RestoreError::Altered {
+                stream: entry.stream,
+            });
+        }
         let line = VerifiedLine {
             len: entry.len,
             digest: entry.digest,
@@ -164,6 +171,7 @@ impl Fold {
 #[cfg(test)]
 mod tests {
     use super::{Fold, RestoreError};
+    use crate::log::Kept;
     use crate::log::conformance::{section_of, source};
     use crate::log::{End, LogRead, LogWrite, Lsn};
 
@@ -195,6 +203,23 @@ mod tests {
         }
         assert_eq!(fold.end().lsn, LogWrite::end(&source).unwrap().lsn);
         assert_ne!(fold.end(), LogWrite::end(&source).unwrap());
+    }
+
+    #[test]
+    fn an_entry_that_keeps_other_bytes_than_its_digest_names_does_not_check() {
+        let source = source();
+        let mut section = section_of(&source);
+        let Kept::Whole(bytes) = &section[0].kept else {
+            panic!("{:?}", section[0]);
+        };
+        let mut changed = bytes.to_vec();
+        changed[0] ^= 1;
+        section[0].kept = Kept::Whole(changed.into());
+        let mut fold = Fold::new(start(&source));
+        assert!(matches!(
+            fold.check(section.remove(0)),
+            Err(RestoreError::Altered { .. })
+        ));
     }
 
     #[test]
