@@ -13,6 +13,8 @@ use taipe_wire::admin::{
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
+use crate::Mode;
+
 use crate::handover::{Outcome, Outcomes};
 
 /// Carries out one admin connection's requests on `registry`, issuing
@@ -23,7 +25,7 @@ pub struct Admin<'a> {
     registry: &'a mut dyn RegistryWrite,
     outcomes: &'a dyn Outcomes,
     server_key: [u8; 32],
-    restore_mode: bool,
+    mode: Mode,
     operation: Option<Operation>,
 }
 
@@ -36,20 +38,20 @@ pub struct Stamp {
 }
 
 impl<'a> Admin<'a> {
-    /// Serves a connection, of a server in restore mode if `restore_mode`,
+    /// Serves a connection, of a server running in `mode`,
     /// reading in `outcomes` what the ingest worker stored of an
     /// unarchiving.
     pub fn new(
         registry: &'a mut dyn RegistryWrite,
         outcomes: &'a dyn Outcomes,
         server_key: [u8; 32],
-        restore_mode: bool,
+        mode: Mode,
     ) -> Self {
         Self {
             registry,
             outcomes,
             server_key,
-            restore_mode,
+            mode,
             operation: None,
         }
     }
@@ -63,7 +65,7 @@ impl<'a> Admin<'a> {
     /// Carries out `request`, sent as `stamp` says, and returns its answer.
     pub fn answer(&mut self, request: AdminRequest, stamp: Stamp) -> Result<AdminAnswer, Failure> {
         if request.changes() {
-            if self.restore_mode {
+            if self.mode == Mode::Restore {
                 return Err(Failure::Operation(Some(OperationRefusal::RestoreMode)));
             }
             if self.operation.is_some() {
@@ -190,9 +192,9 @@ impl<'a> Admin<'a> {
     fn check_begin(&self, restore: bool) -> Result<(), Failure> {
         let refusal = if self.operation.is_some() {
             OperationRefusal::InProgress
-        } else if restore && !self.restore_mode {
+        } else if restore && self.mode != Mode::Restore {
             OperationRefusal::NotRestoreMode
-        } else if !restore && self.restore_mode {
+        } else if !restore && self.mode == Mode::Restore {
             OperationRefusal::RestoreMode
         } else {
             return Ok(());
@@ -258,16 +260,13 @@ impl<'a> Admin<'a> {
         let Some(Operation::Restore { .. }) = self.operation else {
             return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
         };
-        let last = self
-            .registry
-            .replay(records)
-            .map_err(|error| match error {
-                ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
-                ChangeError::Storage(error) => {
-                    error!(%error, "cannot replay the audit records");
-                    Failure::Unavailable
-                }
-            })?;
+        let last = self.registry.replay(records).map_err(|error| match error {
+            ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
+            ChangeError::Storage(error) => {
+                error!(%error, "cannot replay the audit records");
+                Failure::Unavailable
+            }
+        })?;
         Ok(AdminAnswer::Replayed { last })
     }
 

@@ -2,6 +2,7 @@
 //! and backed up again.
 
 use std::time::Duration;
+use taipe_roles::Mode;
 
 use bytes::Bytes;
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
@@ -59,7 +60,6 @@ impl Readers for LogsOf<'_> {
     }
 }
 
-
 /// Returns every page of what `list` asks, as `ask` answers it.
 fn all<T: Clone>(
     mut ask: impl FnMut(Option<&T>) -> AdminAnswer,
@@ -78,7 +78,7 @@ fn all<T: Clone>(
 /// Returns a backup of `registry` and `logs`, as the admin CLI makes one.
 fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut reader = registry.reader();
-    let mut admin = Admin::new(registry, &NoOutcomes, SERVER_KEY, false);
+    let mut admin = Admin::new(registry, &NoOutcomes, SERVER_KEY, Mode::Serving);
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginBackup, stamp(9)).unwrap()
     else {
@@ -111,7 +111,9 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut writer = Writer::new(Kind::Backup).unwrap();
     for audited in audited {
         writer
-            .push(&Record::from(record::Body::AuditRecord(audited.into_record())))
+            .push(&Record::from(record::Body::AuditRecord(
+                audited.into_record(),
+            )))
             .unwrap();
     }
     let mut readers = LogsOf(logs);
@@ -134,7 +136,9 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             end,
         };
         writer
-            .push(&Record::from(record::Body::SectionStart(section.into_record())))
+            .push(&Record::from(record::Body::SectionStart(
+                section.into_record(),
+            )))
             .unwrap();
         let mut after = Lsn(0);
         while after < end.lsn {
@@ -154,7 +158,9 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             after = stopped;
         }
         writer
-            .push(&Record::from(record::Body::SectionEnd(section.into_record())))
+            .push(&Record::from(record::Body::SectionEnd(
+                section.into_record(),
+            )))
             .unwrap();
     }
     writer.finish().unwrap();
@@ -176,7 +182,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
     };
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, true);
+    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Restore);
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginRestore, stamp(20)).unwrap()
     else {
@@ -253,7 +259,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
 fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     let mut registry = MemoryRegistry::new();
     let mut logs = MemoryLogs::default();
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, false);
+    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Serving);
     let mut ids = Vec::new();
     for (at, name) in ["work", "notes", "gone"].into_iter().enumerate() {
         let AdminAnswer::Topic(topic) = admin

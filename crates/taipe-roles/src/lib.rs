@@ -13,3 +13,10 @@ pub mod indexer;
 pub mod ingest;
 pub mod query;
 pub mod verifier;
+
+/// How the server runs: serving, as it usually does, or in restore mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Serving,
+    Restore,
+}

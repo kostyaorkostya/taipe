@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
+use taipe_roles::Mode;
 use taipe_server::{AdminArgs, PrintArgs, Process, child, starter};
 use taipe_sys::Inherited;
 
@@ -65,7 +66,12 @@ fn main() -> ExitCode {
             // SAFETY: nothing before this opened a descriptor or started a
             // thread: parsing the arguments does neither.
             let activated = unsafe { Inherited::from_activation(starter::ACTIVATED) };
-            starter::run(&run.config, activated, run.restore)
+            let mode = if run.restore {
+                Mode::Restore
+            } else {
+                Mode::Serving
+            };
+            starter::run(&run.config, activated, mode)
         }
         Command::Admin(admin) => admin.run(),
         Command::PublicKey(public) => starter::print_public_key(&public.key),

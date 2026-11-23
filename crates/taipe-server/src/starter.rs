@@ -28,6 +28,7 @@ use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
 use taipe_ipc::{BuildId, CANCEL_SLOTS};
 use taipe_log::report_failure;
+use taipe_roles::Mode;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::noise::ServerKey;
@@ -117,9 +118,9 @@ pub enum StartError {
 }
 
 /// Runs the server configured by the file at `path`, with the sockets
-/// socket activation handed it, in restore mode if `restore`, until it is
+/// socket activation handed it, in `mode`, until it is
 /// told to stop, and returns how it ended.
-pub fn run(path: &Path, activated: Result<Inherited, InheritError>, restore: bool) -> ExitCode {
+pub fn run(path: &Path, activated: Result<Inherited, InheritError>, mode: Mode) -> ExitCode {
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
@@ -129,7 +130,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>, restore: boo
     };
     match activated
         .map_err(StartError::from)
-        .and_then(|activated| Starter::new(path, signals, activated, restore))
+        .and_then(|activated| Starter::new(path, signals, activated, mode))
     {
         Ok(starter) => starter.run(),
         Err(error) => {
@@ -159,7 +160,7 @@ struct Shared {
     /// The backup socket, and its path if the starter bound it.
     backup: Option<(UnixListener, Option<PathBuf>)>,
     build: BuildId,
-    restore: bool,
+    mode: Mode,
 }
 
 /// Processes that hold the two ends of each other's channels, and so start,
@@ -255,8 +256,9 @@ impl Starter {
         path: &Path,
         signals: SignalFd,
         mut activated: Inherited,
-        restore: bool,
+        mode: Mode,
     ) -> Result<Self, StartError> {
+        let restore = mode == Mode::Restore;
         let read = |path: &Path| {
             fs::read_to_string(path).map_err(|error| StartError::Read {
                 path: path.to_owned(),
@@ -274,7 +276,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
-        Self::check_mode(&config.data, restore)?;
+        Self::check_mode(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
             mark_restoring(&config.data)?;
@@ -317,7 +319,7 @@ impl Starter {
             admin,
             backup,
             build: BuildId(build),
-            restore,
+            mode,
         };
         let has_admin = shared.admin.is_some();
         let has_backup = shared.backup.is_some();
@@ -359,8 +361,8 @@ impl Starter {
 
     /// Refuses restore mode unless `data` is missing or empty, and any other
     /// mode while a restore into `data` is unfinished.
-    fn check_mode(data: &Path, restore: bool) -> Result<(), StartError> {
-        if restore {
+    fn check_mode(data: &Path, mode: Mode) -> Result<(), StartError> {
+        if mode == Mode::Restore {
             let held = match fs::read_dir(data) {
                 Ok(mut held) => held.next().is_some(),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -532,7 +534,7 @@ impl Starter {
         info!(
             ingest = %address(self.shared.ingest.as_ref()),
             query = %address(self.shared.query.as_ref()),
-            restore = self.shared.restore,
+            restore = self.shared.mode == Mode::Restore,
             admin = self.shared.admin.is_some(),
             backup = self.shared.backup.is_some(),
             "starting"
@@ -905,7 +907,7 @@ impl Starter {
         let mut members = Vec::new();
         let started = (|| -> io::Result<()> {
             match kind {
-                Kind::Ingest if shared.restore => {
+                Kind::Ingest if shared.mode == Mode::Restore => {
                     members.push(self.spawn(Process::IngestWorker, &[])?);
                 }
                 Kind::Ingest => {
@@ -1023,7 +1025,7 @@ impl Starter {
             .env(BUILD_VAR, hex::encode(self.shared.build.0))
             .env(SERVER_KEY_VAR, hex::encode(self.shared.public_key))
             .stdin(Stdio::null());
-        if self.shared.restore {
+        if self.shared.mode == Mode::Restore {
             command.env(RESTORE_VAR, "1");
         } else {
             command.env_remove(RESTORE_VAR);
@@ -1116,7 +1118,7 @@ impl Starter {
         self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
         self.end_faults(|_| true);
-        let restore = self.shared.restore;
+        let restore = self.shared.mode == Mode::Restore;
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {

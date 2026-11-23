@@ -11,6 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
+use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_roles::handover::Outcomes;
 
@@ -28,7 +29,7 @@ const READ_CHUNK: usize = 16 << 10;
 /// Serves `listener` with the control database under `data`, issuing
 /// credentials that pin `server_key`, until `stop` turns readable, as the
 /// starter's control channel does when it says to stop or goes away. The
-/// server runs in restore mode if `restore_mode`. An operation recorded when
+/// server runs in `mode`. An operation recorded when
 /// it starts is ended, since no connection holds it.
 ///
 /// # Errors
@@ -42,7 +43,7 @@ pub fn admin(
     listener: &UnixListener,
     server_key: [u8; 32],
     stop: impl AsFd,
-    restore_mode: bool,
+    mode: Mode,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
@@ -52,7 +53,7 @@ pub fn admin(
         let serving = Serving {
             outcomes: &outcomes,
             server_key,
-            restore_mode,
+            mode,
             listener,
             stop: stop.as_fd(),
             timeout: TIMEOUT,
@@ -114,7 +115,7 @@ struct Serving<'a> {
     /// What the ingest worker stored of an unarchiving.
     outcomes: &'a dyn Outcomes,
     server_key: [u8; 32],
-    restore_mode: bool,
+    mode: Mode,
     /// The admin socket, whose other connections are ended as busy.
     listener: &'a UnixListener,
     stop: BorrowedFd<'a>,
@@ -131,7 +132,7 @@ impl Serving<'_> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
         let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-        let mut admin = Admin::new(registry, self.outcomes, self.server_key, self.restore_mode);
+        let mut admin = Admin::new(registry, self.outcomes, self.server_key, self.mode);
         let mut connection = Connection {
             stream,
             server: AdminServer::new(),
@@ -322,7 +323,7 @@ mod tests {
             let serving = Serving {
                 outcomes: &MemoryHandover::default(),
                 server_key: [9; 32],
-                restore_mode: false,
+                mode: Mode::Serving,
                 listener: &listener,
                 stop: stop.as_fd(),
                 timeout,
@@ -441,7 +442,7 @@ mod tests {
         let (_stopper, stop) = UnixStream::pair().unwrap();
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop, false));
+            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop, Mode::Serving));
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
     }
@@ -537,7 +538,7 @@ mod tests {
         let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
         let (mut stopper, stop) = UnixStream::pair().unwrap();
         stopper.write_all(&[0]).unwrap();
-        admin(data.path(), &listener, [9; 32], &stop, false).unwrap();
+        admin(data.path(), &listener, [9; 32], &stop, Mode::Serving).unwrap();
         assert_eq!(operation(data.path()), None);
     }
 }

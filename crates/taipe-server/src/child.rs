@@ -17,6 +17,7 @@ use hex::FromHex;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
 use taipe_log::report_failure;
+use taipe_roles::Mode;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::noise::{ServerKey, ServerKeys};
 use zeroize::Zeroizing;
@@ -108,6 +109,7 @@ struct Child {
     config: ServerConfig,
     build: BuildId,
     control: UnixStream,
+    mode: Mode,
 }
 
 impl Child {
@@ -142,6 +144,11 @@ impl Child {
             config,
             build,
             control,
+            mode: if env::var_os(RESTORE_VAR).is_some() {
+                Mode::Restore
+            } else {
+                Mode::Serving
+            },
         })
     }
 
@@ -153,7 +160,7 @@ impl Child {
         }
         let _span = tracing::info_span!("process", role = self.process.name()).entered();
         match self.process {
-            Process::IngestWorker if env::var_os(RESTORE_VAR).is_some() => {
+            Process::IngestWorker if self.mode == Mode::Restore => {
                 let (stop, stopped) = std::sync::mpsc::channel();
                 self.watch_stop(move || {
                     let _ = stop.send(());
@@ -230,7 +237,7 @@ impl Child {
                     &listener,
                     server_key,
                     &self.control,
-                    env::var_os(RESTORE_VAR).is_some(),
+                    self.mode,
                 )?;
                 Ok(())
             }
