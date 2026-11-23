@@ -17,7 +17,7 @@ use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::{Config, Taken, Worker};
-use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
+use taipe_wire::backup::{BackupAnswer, Failure};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -59,13 +59,10 @@ fn section() -> (Vec<Record>, Section) {
         Batching::default(),
     );
     let mut records = Vec::new();
-    let read = BackupRequest::ReadSection {
-        topic: TOPIC,
-        after: Lsn(0),
-        upto: end.lsn,
-    };
     backup
-        .answer(BACKUP, &read, &mut |record| records.push(record))
+        .read_section(BACKUP, TOPIC, Lsn(0), end.lsn, &mut |record| {
+            records.push(record);
+        })
         .unwrap();
     let section = Section { topic: TOPIC, end };
     records.push(section_end(section));

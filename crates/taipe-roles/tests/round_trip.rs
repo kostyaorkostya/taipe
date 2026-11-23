@@ -17,7 +17,7 @@ use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{Config, Worker};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun, Listed};
-use taipe_wire::backup::{BackupAnswer, BackupRequest};
+use taipe_wire::backup::BackupAnswer;
 
 const SERVER_KEY: [u8; 32] = [3; 32];
 const BATCHING: Batching = Batching {
@@ -122,11 +122,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
         .iter()
         .filter(|topic| topic.state == TopicState::Live)
     {
-        let answered = backup.answer(
-            operation,
-            &BackupRequest::ReadEnd { topic: topic.id },
-            &mut |_| {},
-        );
+        let answered = backup.read_end(operation, topic.id);
         let Ok(BackupAnswer::End(end)) = answered else {
             panic!("{answered:?}");
         };
@@ -141,13 +137,11 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             .unwrap();
         let mut after = Lsn(0);
         while after < end.lsn {
-            let read = BackupRequest::ReadSection {
-                topic: topic.id,
-                after,
-                upto: end.lsn,
-            };
             let mut records = Vec::new();
-            let answered = backup.answer(operation, &read, &mut |read| records.push(read));
+            let answered =
+                backup.read_section(operation, topic.id, after, end.lsn, &mut |read| {
+                    records.push(read);
+                });
             let Ok(BackupAnswer::Read { stopped }) = answered else {
                 panic!("{answered:?}");
             };

@@ -7,7 +7,7 @@ use taipe_core::log::{End, LogRead, Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, TopicState};
 use taipe_core::search::Readers;
 use taipe_proto::backup::v1::{Record, record};
-use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
+use taipe_wire::backup::{BackupAnswer, Failure};
 use tracing::{error, info};
 
 use crate::handover::{Batch, Handover, Outcome};
@@ -108,35 +108,43 @@ impl<'a> Backup<'a> {
         }
     }
 
-    /// Carries out `request`, which names `operation`, handing each record a
-    /// read yields to `record` before the answer. A store goes through
-    /// [`begin_store`](Self::begin_store) and finishing a restore through
-    /// [`begin_finish`](Self::begin_finish) instead, and are refused here.
-    pub fn answer(
+    /// Answers where `topic` ends, for `operation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::NoSuchOperation`] unless `operation` is in
+    /// progress and reads `topic`, [`Failure::EndPending`] while an
+    /// archiving's log has not stopped, and [`Failure::Unavailable`] if the
+    /// registry or the log cannot be read.
+    pub fn read_end(
         &mut self,
         operation: OperationId,
-        request: &BackupRequest,
+        topic: TopicId,
+    ) -> Result<BackupAnswer, Failure> {
+        let operation = self.operation(operation)?;
+        self.admit_read(operation, topic)?;
+        self.end(operation, topic)
+    }
+
+    /// Reads `topic`'s entries after `after` up to `upto`, for `operation`,
+    /// handing each record to `record` before the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::NoSuchOperation`] unless `operation` is in
+    /// progress and reads `topic`, and [`Failure::Unavailable`] if the
+    /// registry or the log cannot be read.
+    pub fn read_section(
+        &mut self,
+        operation: OperationId,
+        topic: TopicId,
+        after: Lsn,
+        upto: Lsn,
         record: &mut dyn FnMut(Record),
     ) -> Result<BackupAnswer, Failure> {
         let operation = self.operation(operation)?;
-        match *request {
-            BackupRequest::ReadEnd { topic } => {
-                self.admit_read(operation, topic)?;
-                self.end(operation, topic)
-            }
-            BackupRequest::ReadSection { topic, after, upto } => {
-                self.admit_read(operation, topic)?;
-                self.read(topic, after, upto, record)
-            }
-            BackupRequest::StoreSection { .. } | BackupRequest::FinishRestore => match operation {
-                Operation::Restore { .. } | Operation::Unarchiving { .. } => {
-                    Err(Failure::Unsupported)
-                }
-                Operation::Backup { .. } | Operation::Archiving { .. } => {
-                    Err(Failure::NoSuchOperation)
-                }
-            },
-        }
+        self.admit_read(operation, topic)?;
+        self.read(topic, after, upto, record)
     }
 
     /// Begins storing `section` for `operation`: an unarchiving of the

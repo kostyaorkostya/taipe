@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use taipe_core::log::section::Section;
+use taipe_core::log::{Lsn, TopicId};
 use taipe_core::registry::{OperationId, RegistryRead};
 use taipe_core::search::Readers;
 use taipe_proto::backup::v1::record;
@@ -148,7 +149,12 @@ impl Connection<'_, '_> {
                             self.store(operation, section)?
                         }
                         BackupRequest::FinishRestore => self.finish(operation)?,
-                        request => Stored::Answer(self.answer(operation, &request)?),
+                        BackupRequest::ReadEnd { topic } => {
+                            Stored::Answer(self.role.read_end(operation, topic))
+                        }
+                        BackupRequest::ReadSection { topic, after, upto } => {
+                            Stored::Answer(self.read_section(operation, topic, after, upto)?)
+                        }
                     };
                     let answer = match stored {
                         Stored::Answer(answer) => answer,
@@ -177,17 +183,20 @@ impl Connection<'_, '_> {
         }
     }
 
-    /// Carries out `request`, sending the records a read yields as they come,
-    /// [`SEND_CHUNK`] bytes at a time, so that a read is held once.
-    fn answer(
+    /// Reads `topic`'s entries after `after` up to `upto`, sending the
+    /// records as they come, [`SEND_CHUNK`] bytes at a time, so that a read
+    /// is held once.
+    fn read_section(
         &mut self,
         operation: OperationId,
-        request: &BackupRequest,
+        topic: TopicId,
+        after: Lsn,
+        upto: Lsn,
     ) -> io::Result<Result<BackupAnswer, Failure>> {
         let mut unsent = None;
         let (server, stream, out) = (&mut self.server, &mut self.stream, &mut self.out);
         out.clear();
-        let answer = self.role.answer(operation, request, &mut |record| {
+        let answer = self.role.read_section(operation, topic, after, upto, &mut |record| {
             if unsent.is_some() {
                 return;
             }

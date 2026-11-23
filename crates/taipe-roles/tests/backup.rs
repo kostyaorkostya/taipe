@@ -46,7 +46,17 @@ fn answer(
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(readers, &mut reader, &mut handover, BATCHING);
     let mut yielded = Vec::new();
-    let answer = backup.answer(operation, request, &mut |record| yielded.push(record));
+    let answer = match *request {
+        BackupRequest::ReadEnd { topic } => backup.read_end(operation, topic),
+        BackupRequest::ReadSection { topic, after, upto } => {
+            backup.read_section(operation, topic, after, upto, &mut |record| {
+                yielded.push(record);
+            })
+        }
+        BackupRequest::StoreSection { .. } | BackupRequest::FinishRestore => {
+            panic!("{request:?} is not a read")
+        }
+    };
     (yielded, answer)
 }
 
@@ -97,19 +107,16 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
         answer(&mut readers, &registry, OPERATION, &read_end(unknown)).1,
         refused
     );
-    for store in [
-        BackupRequest::FinishRestore,
-        BackupRequest::StoreSection {
-            section: taipe_core::log::section::Section {
-                topic: TOPIC,
-                end: End::start(TOPIC),
-            },
-        },
-    ] {
-        assert_eq!(
-            answer(&mut readers, &registry, OPERATION, &store).1,
-            refused
-        );
+    {
+        let mut reader = registry.reader();
+        let mut handover = MemoryHandover::default();
+        let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, BATCHING);
+        let section = taipe_core::log::section::Section {
+            topic: TOPIC,
+            end: End::start(TOPIC),
+        };
+        assert_eq!(backup.begin_store(OPERATION, section), Err(Failure::NoSuchOperation));
+        assert_eq!(backup.begin_finish(OPERATION), Err(Failure::NoSuchOperation));
     }
     registry.end_operation().unwrap();
 
@@ -136,16 +143,6 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
         assert_eq!(
             answer(&mut readers, &registry, OPERATION, &read(TOPIC, 0, 1)).1,
             refused
-        );
-        assert_eq!(
-            answer(
-                &mut readers,
-                &registry,
-                OPERATION,
-                &BackupRequest::FinishRestore
-            )
-            .1,
-            Err(Failure::Unsupported)
         );
         registry.end_operation().unwrap();
     }
@@ -299,7 +296,7 @@ fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(&mut readers, &mut unreadable, &mut handover, BATCHING);
     assert_eq!(
-        backup.answer(OPERATION, &read_end(TOPIC), &mut |_| {}),
+        backup.read_end(OPERATION, TOPIC),
         Err(Failure::Unavailable)
     );
 }
@@ -327,10 +324,9 @@ fn a_log_that_cannot_be_opened_fails_the_request_as_unavailable() {
     let mut unopenable = Unopenable;
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(&mut unopenable, &mut reader, &mut handover, BATCHING);
-    for request in [read_end(TOPIC), read(TOPIC, 0, 1)] {
-        assert_eq!(
-            backup.answer(OPERATION, &request, &mut |_| {}),
-            Err(Failure::Unavailable)
-        );
-    }
+    assert_eq!(backup.read_end(OPERATION, TOPIC), Err(Failure::Unavailable));
+    assert_eq!(
+        backup.read_section(OPERATION, TOPIC, Lsn(0), Lsn(1), &mut |_| {}),
+        Err(Failure::Unavailable)
+    );
 }
