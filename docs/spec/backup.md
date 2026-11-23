@@ -130,6 +130,8 @@ A chunk is a header of 96 bytes, then its data:
 - A writer ends a chunk after the record that brings its decoded length
   to 1 MiB or more, and after the last record of the file's header, of
   the registry and of each section, so one chunk never holds two of them.
+- A record, with its length, is at most 16 MiB: a writer refuses a longer
+  one, so a chunk holds less than 17 MiB.
 
 The records, in order:
 
@@ -150,7 +152,7 @@ The records, in order:
 - A reader checks each chunk's header digest before it reads the data,
   and the data digest before it decodes. It decodes no more than the
   decoded length, and refuses a chunk whose data or decoded length is
-  above 2 GiB, which no writer makes.
+  above 17 MiB, before it holds any of its data.
 - Restoring, unarchiving and checking stop at the first chunk that does
   not check.
 - Salvaging reports such a chunk and goes on from the next magic after

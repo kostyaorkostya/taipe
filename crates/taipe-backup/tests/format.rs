@@ -284,7 +284,37 @@ fn a_file_cut_anywhere_is_reported_as_cut_short() {
 }
 
 #[test]
-fn a_chunk_claiming_more_than_two_gibibytes_is_refused_before_its_data() {
+fn a_record_longer_than_the_format_admits_is_refused_and_nothing_written() {
+    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
+    writer
+        .push(&Record {
+            body: Some(record::Body::SectionStart(section(1).into_record())),
+        })
+        .unwrap();
+    let len = usize::try_from(Writer::MAX_RECORD).unwrap();
+    let mut long = entry(0, len);
+    long.kept = Kept::Whole(Bytes::from(vec![b'x'; len]));
+    let long = Record {
+        body: Some(record::Body::Entry(long.into_record())),
+    };
+    let mut before = Vec::new();
+    writer.drain_output(&mut before);
+    assert!(matches!(
+        writer.push(&long),
+        Err(WriteError::RecordTooLong { .. })
+    ));
+    let mut after = Vec::new();
+    writer.drain_output(&mut after);
+    assert_eq!(after, []);
+    assert_eq!(
+        Header::MAX_LEN,
+        Writer::CHUNK_BYTES as u64 + Writer::MAX_RECORD
+    );
+}
+
+#[test]
+fn a_chunk_claiming_more_than_its_largest_record_and_a_chunk_of_records_is_refused_before_its_data()
+{
     let header = Header {
         codec: Codec::None,
         records: 1,

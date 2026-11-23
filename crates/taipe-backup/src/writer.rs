@@ -14,6 +14,8 @@ pub enum WriteError {
     Order(#[from] OrderError),
     #[error("compressing a chunk failed: {0}")]
     Compress(#[from] io::Error),
+    #[error("a record of {len} bytes is longer than a file holds, {max}", max = Writer::MAX_RECORD)]
+    RecordTooLong { len: u64 },
 }
 
 /// Writes a file's records as chunks: records in, bytes of whole chunks out.
@@ -40,6 +42,9 @@ enum Part {
 impl Writer {
     /// A chunk ends after the record that brings its decoded data to this.
     pub const CHUNK_BYTES: usize = 1 << 20;
+    /// Bytes of the longest record a file holds, with its length, so that a
+    /// reader holds a chunk in [`Header::MAX_LEN`] bytes.
+    pub const MAX_RECORD: u64 = 16 << 20;
     pub const LEVEL: i32 = 9;
     pub const WINDOW_LOG: u32 = 21;
 
@@ -74,6 +79,11 @@ impl Writer {
     /// writes nothing, and [`WriteError::Compress`] if a chunk it ends
     /// cannot be compressed.
     pub fn push(&mut self, record: &Record) -> Result<(), WriteError> {
+        let encoded = record.encoded_len() as u64;
+        let len = encoded + prost::encoding::encoded_len_varint(encoded) as u64;
+        if len > Self::MAX_RECORD {
+            return Err(WriteError::RecordTooLong { len });
+        }
         self.order.push(record)?;
         let part = match record.body.as_ref() {
             Some(record::Body::Header(_)) => Part::Header,

@@ -145,30 +145,30 @@ impl Reader {
         else {
             return Ok(false);
         };
-        let data = &self.buf[Header::LEN..end];
-        header.check(data).map_err(|error| (offset, error))?;
-        let records =
-            Self::decode(&mut self.decompressor, &header, data).map_err(|error| (offset, error))?;
-        self.records = records;
+        header
+            .check(&self.buf[Header::LEN..end])
+            .map_err(|error| (offset, error))?;
+        let data = self.buf.split_to(end).freeze().slice(Header::LEN..);
         self.header = None;
-        self.buf.advance(end);
         self.offset += end as u64;
+        self.records =
+            Self::decode(&mut self.decompressor, &header, data).map_err(|error| (offset, error))?;
         Ok(true)
     }
 
     fn decode(
         decompressor: &mut Decompressor<'static>,
         header: &Header,
-        data: &[u8],
+        data: Bytes,
     ) -> Result<VecDeque<Record>, ChunkError> {
         let decode_error = |error: &dyn std::fmt::Display| ChunkError::Decode(error.to_string());
         let decoded_len =
             usize::try_from(header.decoded_len).map_err(|error| decode_error(&error))?;
         let mut decoded = match header.codec {
-            Codec::None => Bytes::copy_from_slice(data),
+            Codec::None => data,
             Codec::Zstd => Bytes::from(
                 decompressor
-                    .decompress(data, decoded_len)
+                    .decompress(&data, decoded_len)
                     .map_err(|error| decode_error(&error))?,
             ),
         };

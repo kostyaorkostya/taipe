@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 
+use crate::writer::Writer;
+
 static HEADER_KEY: LazyLock<[u8; 32]> =
     LazyLock::new(|| blake3::derive_key("taipe backup chunk header v1", b""));
 static DATA_KEY: LazyLock<[u8; 32]> =
@@ -60,9 +62,9 @@ impl Header {
     /// Bytes of a chunk's header.
     pub const LEN: usize = 96;
     pub const MAGIC: [u8; 8] = [0x8a, 0x74, 0x61, 0x69, 0x70, 0x65, 0x0d, 0x0a];
-    /// Most data, stored or decoded, that a chunk may hold, which no writer
-    /// comes near.
-    pub const MAX_LEN: u64 = 2 << 30;
+    /// Most data, stored or decoded, that a chunk may hold: records short of
+    /// [`Writer::CHUNK_BYTES`] and the one that passed them.
+    pub const MAX_LEN: u64 = Writer::CHUNK_BYTES as u64 + Writer::MAX_RECORD;
 
     /// Returns the header of `data`, stored with `codec`, which decodes to
     /// `decoded_len` bytes of `records` records.
