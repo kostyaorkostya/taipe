@@ -7,8 +7,9 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Access, Audited, Capabilities, Change, ChangeError, Denied, Identity, MAX_NAME_BYTES,
-    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
+    Access, Audited, BeginError, Capabilities, Change, ChangeError, Denied, Identity,
+    MAX_NAME_BYTES, Operation, OperationId, PublicKey, Refusal, Registry, RegistryRead,
+    RegistryWrite, Topic, TopicState,
 };
 use crate::index::Timestamp;
 use crate::log::{Digest, End, IdentityId, Lsn, TopicId};
@@ -60,6 +61,10 @@ macro_rules! registry_conformance {
             archived_topic_keeps_its_name_and_is_renamed,
             archived_topic_is_deleted,
             identity_is_added_to_an_archived_topic,
+            operation_is_seen_by_a_reader_and_not_audited,
+            second_operation_is_refused_while_one_is_in_progress,
+            operation_is_ended_by_the_change_that_completes_it,
+            operation_is_ended_alone,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -962,4 +967,105 @@ pub fn identity_is_added_to_an_archived_topic(registries: &mut dyn Registries) {
     let registry = registry(registries);
     let identity = registry.identity(identity_id(1)).expect("identity");
     assert_eq!(identity.topic, Some(topic_id(1)));
+}
+
+#[must_use]
+pub fn operation_id(n: u8) -> OperationId {
+    OperationId([n; 16])
+}
+
+fn begin(registries: &mut dyn Registries, operation: Operation) {
+    registries.writer().begin(operation).expect("begin");
+}
+
+fn operation(registries: &mut dyn Registries) -> Option<Operation> {
+    registry(registries).operation()
+}
+
+pub fn operation_is_seen_by_a_reader_and_not_audited(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    read(registries);
+    let backup = Operation::Backup {
+        id: operation_id(1),
+    };
+    begin(registries, backup);
+
+    assert_eq!(operation(registries), Some(backup));
+    let seen = read(registries).expect("changed");
+    assert_eq!(seen.operation(), Some(backup));
+    assert_eq!(read(registries), None);
+    assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
+
+    registries.writer().end_operation().expect("end_operation");
+    assert_eq!(read(registries).expect("changed").operation(), None);
+    assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
+}
+
+pub fn second_operation_is_refused_while_one_is_in_progress(registries: &mut dyn Registries) {
+    let first = Operation::Restore {
+        id: operation_id(1),
+    };
+    begin(registries, first);
+    let second = Operation::Backup {
+        id: operation_id(2),
+    };
+    assert!(matches!(
+        registries.writer().begin(second),
+        Err(BeginError::Busy(busy)) if busy == first
+    ));
+    assert_eq!(operation(registries), Some(first));
+}
+
+pub fn operation_is_ended_by_the_change_that_completes_it(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, create_topic(2, "b"));
+    let archiving = Operation::Archiving {
+        id: operation_id(1),
+        topic: topic_id(1),
+    };
+    begin(registries, archiving);
+    apply(registries, archive_topic(2));
+    assert_eq!(operation(registries), Some(archiving));
+    apply(registries, archive_topic(1));
+    assert_eq!(operation(registries), None);
+
+    let unarchiving = Operation::Unarchiving {
+        id: operation_id(2),
+        topic: topic_id(1),
+    };
+    begin(registries, unarchiving);
+    assert_eq!(
+        read(registries).expect("changed").operation(),
+        Some(unarchiving)
+    );
+    apply(registries, unarchive_topic(2));
+    assert_eq!(operation(registries), Some(unarchiving));
+    apply(registries, unarchive_topic(1));
+    assert_eq!(operation(registries), None);
+    assert_eq!(read(registries).expect("changed").operation(), None);
+}
+
+pub fn operation_is_ended_alone(registries: &mut dyn Registries) {
+    registries.writer().end_operation().expect("end_operation");
+    apply(registries, create_topic(1, "a"));
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(1),
+            topic: topic_id(1),
+        },
+    );
+    registries.writer().end_operation().expect("end_operation");
+    let registry = registry(registries);
+    assert_eq!(registry.operation(), None);
+    assert_eq!(
+        registry.topic(topic_id(1)).expect("topic").state,
+        TopicState::Live
+    );
+    begin(
+        registries,
+        Operation::Backup {
+            id: operation_id(2),
+        },
+    );
 }

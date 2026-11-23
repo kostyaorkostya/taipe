@@ -1,7 +1,7 @@
 use std::io;
 
 use taipe_core::log::{AppendError, StorageError, TrainError};
-use taipe_core::registry::ChangeError;
+use taipe_core::registry::{BeginError, ChangeError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,6 +72,12 @@ impl From<Error> for AppendError {
 }
 
 impl From<Error> for ChangeError {
+    fn from(error: Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+impl From<Error> for BeginError {
     fn from(error: Error) -> Self {
         Self::Storage(error.into())
     }

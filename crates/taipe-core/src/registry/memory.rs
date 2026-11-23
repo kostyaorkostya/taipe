@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{Audited, Change, ChangeError, Registry, RegistryRead, RegistryWrite};
+use super::{
+    Audited, BeginError, Change, ChangeError, Operation, Registry, RegistryRead, RegistryWrite,
+};
 use crate::index::Timestamp;
 use crate::log::StorageError;
 
@@ -15,6 +17,8 @@ pub struct MemoryRegistry {
 struct Shared {
     registry: Registry,
     audit: Vec<Audited>,
+    /// Counts the writes, for readers to tell a change.
+    version: u64,
 }
 
 impl MemoryRegistry {
@@ -51,6 +55,14 @@ impl RegistryWrite for MemoryRegistry {
         let mut shared = self.shared();
         shared.registry.check(&change)?;
         shared.registry.apply(&change);
+        if shared
+            .registry
+            .operation()
+            .is_some_and(|operation| operation.is_completed_by(&change))
+        {
+            shared.registry.set_operation(None);
+        }
+        shared.version += 1;
         let seq = shared.audit.len() as u64 + 1;
         shared.audit.push(Audited {
             seq,
@@ -71,19 +83,36 @@ impl RegistryWrite for MemoryRegistry {
             .cloned()
             .collect())
     }
+
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
+        let mut shared = self.shared();
+        if let Some(busy) = shared.registry.operation() {
+            return Err(BeginError::Busy(busy));
+        }
+        shared.registry.set_operation(Some(operation));
+        shared.version += 1;
+        Ok(())
+    }
+
+    fn end_operation(&mut self) -> Result<(), StorageError> {
+        let mut shared = self.shared();
+        shared.registry.set_operation(None);
+        shared.version += 1;
+        Ok(())
+    }
 }
 
 /// Reference implementation of [`RegistryRead`], over a [`MemoryRegistry`].
 #[derive(Debug)]
 pub struct MemoryRegistryReader {
     shared: Arc<Mutex<Shared>>,
-    seen: Option<usize>,
+    seen: Option<u64>,
 }
 
 impl RegistryRead for MemoryRegistryReader {
     fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let version = shared.audit.len();
+        let version = shared.version;
         if self.seen == Some(version) {
             return Ok(None);
         }

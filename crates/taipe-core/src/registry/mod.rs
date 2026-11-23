@@ -32,7 +32,8 @@ pub trait RegistryWrite {
 
     /// Applies `change` if [`Registry::check`] admits it, recording it in the
     /// audit log at `at`, made by the Unix user `uid` when it is known, in the
-    /// same transaction.
+    /// same transaction, which also ends the operation in progress if
+    /// `change` completes it.
     ///
     /// # Errors
     ///
@@ -49,6 +50,18 @@ pub trait RegistryWrite {
     /// Returns the applied changes after `after`, oldest first, at most
     /// `limit` of them. The first change has `seq` 1.
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
+
+    /// Records `operation` as the one in progress. The audit log does not
+    /// hold it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BeginError::Busy`] if another operation is in progress, and
+    /// [`BeginError::Storage`] if the store fails.
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError>;
+
+    /// Removes the record of the operation in progress, if there is one.
+    fn end_operation(&mut self) -> Result<(), StorageError>;
 }
 
 /// The registry as a reader reaches it, seeing the writer's changes.
@@ -95,6 +108,46 @@ impl PublicKey {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OperationId(pub [u8; 16]);
+
+/// A backup, a restore, an archiving or an unarchiving in progress.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Operation {
+    Backup { id: OperationId },
+    Restore { id: OperationId },
+    Archiving { id: OperationId, topic: TopicId },
+    Unarchiving { id: OperationId, topic: TopicId },
+}
+
+impl Operation {
+    #[must_use]
+    pub fn id(self) -> OperationId {
+        match self {
+            Self::Backup { id }
+            | Self::Restore { id }
+            | Self::Archiving { id, .. }
+            | Self::Unarchiving { id, .. } => id,
+        }
+    }
+
+    /// Returns whether `change` completes the operation, and so ends it.
+    #[must_use]
+    pub fn is_completed_by(self, change: &Change) -> bool {
+        match (self, change) {
+            (Self::Archiving { topic, .. }, Change::ArchiveTopic { id, .. })
+            | (Self::Unarchiving { topic, .. }, Change::UnarchiveTopic { id }) => topic == *id,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BeginError {
+    #[error("another operation is in progress")]
+    Busy(Operation),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -362,12 +415,13 @@ pub enum Denied {
 }
 
 /// The registry at one point: every topic and identity it ever held, those
-/// deleted or revoked included.
+/// deleted or revoked included, and the operation in progress.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Registry {
     topics: BTreeMap<TopicId, Topic>,
     identities: BTreeMap<IdentityId, Identity>,
     keys: HashMap<PublicKey, IdentityId>,
+    operation: Option<Operation>,
 }
 
 impl Registry {
@@ -375,8 +429,12 @@ impl Registry {
     pub fn new(
         topics: impl IntoIterator<Item = Topic>,
         identities: impl IntoIterator<Item = Identity>,
+        operation: Option<Operation>,
     ) -> Self {
-        let mut registry = Self::default();
+        let mut registry = Self {
+            operation,
+            ..Self::default()
+        };
         for topic in topics {
             registry.topics.insert(topic.id, topic);
         }
@@ -385,6 +443,15 @@ impl Registry {
             registry.identities.insert(identity.id, identity);
         }
         registry
+    }
+
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        self.operation
+    }
+
+    pub(crate) fn set_operation(&mut self, operation: Option<Operation>) {
+        self.operation = operation;
     }
 
     pub fn topics(&self) -> impl Iterator<Item = &Topic> {

@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::FromSqlError;
-use rusqlite::{Connection, Row, TransactionBehavior, named_params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
 use taipe_core::registry::{
-    Audited, Capabilities, Change, ChangeError, Identity, PublicKey, Registry, RegistryRead,
-    RegistryWrite, Topic, TopicState,
+    Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
+    PublicKey, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
 };
 
 use crate::Checkpointer;
@@ -48,6 +48,14 @@ CREATE TABLE identities (
 ) STRICT, WITHOUT ROWID;
 
 CREATE UNIQUE INDEX live_identity_names ON identities (name) WHERE revoked = 0;
+
+CREATE TABLE operation (
+    only INTEGER PRIMARY KEY CHECK (only = 0),
+    id BLOB NOT NULL CHECK (length(id) = 16),
+    kind INTEGER NOT NULL CHECK (kind IN (0, 1, 2, 3)),
+    topic BLOB CHECK (length(topic) = 16),
+    CHECK ((kind IN (2, 3)) = (topic IS NOT NULL))
+) STRICT;
 
 CREATE TABLE audit (
     seq INTEGER PRIMARY KEY,
@@ -166,15 +174,41 @@ impl RegistryWrite for SqliteRegistry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
-        tables.load()?.check(&change)?;
+        let registry = tables.load()?;
+        registry.check(&change)?;
         tables.write(&change)?;
         tables.record(&change, at, uid)?;
+        if registry
+            .operation()
+            .is_some_and(|operation| operation.is_completed_by(&change))
+        {
+            tables.end_operation()?;
+        }
         tx.commit().map_err(Error::from)?;
         Ok(())
     }
 
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
         Ok(Tables(&self.current()?.conn).audit(after, limit)?)
+    }
+
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
+        let mut opened = self.current()?;
+        let tx = opened
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::from)?;
+        let tables = Tables(&tx);
+        if let Some(busy) = tables.operation()? {
+            return Err(BeginError::Busy(busy));
+        }
+        tables.begin(operation)?;
+        tx.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
+    fn end_operation(&mut self) -> Result<(), StorageError> {
+        Ok(Tables(&self.current()?.conn).end_operation()?)
     }
 }
 
@@ -283,7 +317,67 @@ impl Tables<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Registry::new(topics, identities))
+        Ok(Registry::new(topics, identities, self.operation()?))
+    }
+
+    const BACKUP: i64 = 0;
+    const RESTORE: i64 = 1;
+    const ARCHIVING: i64 = 2;
+    const UNARCHIVING: i64 = 3;
+
+    fn operation(self) -> Result<Option<Operation>> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT id, kind, topic FROM operation")?
+            .query_row([], |row| {
+                let id = OperationId(row.get("id")?);
+                let topic = || row.get("topic").map(TopicId);
+                Ok(match row.get::<_, i64>("kind")? {
+                    Self::BACKUP => Operation::Backup { id },
+                    Self::RESTORE => Operation::Restore { id },
+                    Self::ARCHIVING => Operation::Archiving {
+                        id,
+                        topic: topic()?,
+                    },
+                    Self::UNARCHIVING => Operation::Unarchiving {
+                        id,
+                        topic: topic()?,
+                    },
+                    kind => {
+                        return Err(rusqlite::Error::IntegralValueOutOfRange(
+                            row.as_ref().column_index("kind")?,
+                            kind,
+                        ));
+                    }
+                })
+            })
+            .optional()?)
+    }
+
+    fn begin(self, operation: Operation) -> Result<()> {
+        let (kind, topic) = match operation {
+            Operation::Backup { .. } => (Self::BACKUP, None),
+            Operation::Restore { .. } => (Self::RESTORE, None),
+            Operation::Archiving { topic, .. } => (Self::ARCHIVING, Some(topic.0)),
+            Operation::Unarchiving { topic, .. } => (Self::UNARCHIVING, Some(topic.0)),
+        };
+        self.0
+            .prepare_cached(
+                "INSERT INTO operation (only, id, kind, topic) VALUES (0, :id, :kind, :topic)",
+            )?
+            .execute(named_params! {
+                ":id": operation.id().0,
+                ":kind": kind,
+                ":topic": topic,
+            })?;
+        Ok(())
+    }
+
+    fn end_operation(self) -> Result<()> {
+        self.0
+            .prepare_cached("DELETE FROM operation")?
+            .execute([])?;
+        Ok(())
     }
 
     fn state(row: &Row<'_>) -> rusqlite::Result<TopicState> {
