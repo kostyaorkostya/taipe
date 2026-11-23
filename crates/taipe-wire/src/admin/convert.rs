@@ -14,7 +14,7 @@ use super::{AdminAnswer, AdminRequest, Failure, Issued, Listed, Violation};
 
 /// Converts a core type to the message the admin protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
-pub(super) trait Wire: Sized {
+pub trait Wire: Sized {
     type Message;
 
     fn into_wire(self) -> Self::Message;

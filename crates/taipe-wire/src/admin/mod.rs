@@ -5,12 +5,13 @@ mod client;
 mod convert;
 mod server;
 
+pub use convert::Wire;
+
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Identity, PublicKey, Refusal, Topic};
 use taipe_proto::admin::v1::{self, end, failure};
 use zeroize::Zeroizing;
 
-use self::convert::Wire;
 use crate::message;
 
 pub use client::{AdminClient, Event, SendError};

@@ -2247,6 +2247,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-backup"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "hex",
+ "proptest",
+ "prost",
+ "taipe-core",
+ "taipe-proto",
+ "taipe-wire",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "taipe-bench"
 version = "0.1.0"
 dependencies = [

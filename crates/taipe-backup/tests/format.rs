@@ -1,0 +1,449 @@
+use bytes::Bytes;
+use proptest::prelude::*;
+use taipe_backup::{
+    ChunkError, Codec, Convert, Event, Header, Kind, OrderError, ReadError, Reader, WriteError,
+    Writer,
+};
+use taipe_core::index::Timestamp;
+use taipe_core::log::section::{self, Section};
+use taipe_core::log::{Digest, End, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
+use taipe_core::registry::{Audited, Change};
+use taipe_proto::backup::v1::{Record, record};
+
+// Computed with Python's `blake3` package from docs/spec/backup.md, not with
+// this code: the keys, and the first chunk of a backup, which holds its
+// header.
+const HEADER_KEY: &str = "36b726048004e48c5f01c4905de3003efb32d8637f1a3b5a4409f9f0b7b1d623";
+const DATA_KEY: &str = "e6f635d27cf5f3ae9599cb601b2f7d2bb4882f398721eaf26f429131241d7e7a";
+const FIRST_CHUNK: &str = "8a74616970650d0a21cf3096dc3acdd25aef68850d24e96448a8df313ac601aa8bed1e\
+                           9245fafe9700000000010000000700000000000000070000000000000044dfd99c\
+                           63802338efd0e46ba4b5b3eb934611e1968010bb20c4c54a414236d6060a0408011001";
+
+fn entry(n: usize, len: usize) -> section::Entry {
+    let line: Vec<u8> = (0..len).map(|i| b"abcdefgh\n"[(i + n) % 9]).collect();
+    let kept = if n % 5 == 4 && len > 4 {
+        Kept::Stub {
+            prefix: Bytes::copy_from_slice(&line[..2]),
+            suffix: Bytes::copy_from_slice(&line[len - 2..]),
+        }
+    } else {
+        Kept::Whole(Bytes::from(line.clone()))
+    };
+    section::Entry {
+        stream: StreamId::new(
+            IdentityId([u8::try_from(n % 256).unwrap(); 16]),
+            format!("/s/{n}"),
+        ),
+        harness: Harness::from("claude-code"),
+        generation: 0,
+        len: len as u64,
+        digest: Digest::of(&line),
+        kept,
+        redacted: n.is_multiple_of(3),
+    }
+}
+
+fn section(topic: u8) -> Section {
+    Section {
+        topic: TopicId([topic; 16]),
+        end: End {
+            lsn: Lsn(u64::from(topic)),
+            topic_chain: Digest::of(&[topic]),
+        },
+    }
+}
+
+fn audited(seq: u64) -> Audited {
+    Audited {
+        seq,
+        at: Timestamp(1),
+        uid: None,
+        change: Change::CreateTopic {
+            id: TopicId([u8::try_from(seq).unwrap(); 16]),
+            name: format!("t{seq}"),
+        },
+    }
+}
+
+fn body(body: record::Body) -> Record {
+    Record { body: Some(body) }
+}
+
+/// The records of a backup of `audits` audit records and a section for each
+/// of `sections`, each holding entries of the lengths given, a dictionary
+/// before the second.
+fn records(audits: u64, sections: &[Vec<usize>]) -> Vec<Record> {
+    let mut records: Vec<Record> = (1..=audits)
+        .map(|seq| body(record::Body::AuditRecord(audited(seq).into_record())))
+        .collect();
+    for (topic, lens) in (1..).zip(sections) {
+        let section = section(topic).into_record();
+        records.push(body(record::Body::SectionStart(section.clone())));
+        for (n, &len) in lens.iter().enumerate() {
+            if n == 1 {
+                let dictionary = section::Dictionary {
+                    trained: 9,
+                    bytes: Bytes::from_static(b"dictionary"),
+                };
+                records.push(body(record::Body::Dictionary(dictionary.into_record())));
+            }
+            records.push(body(record::Body::Entry(entry(n, len).into_record())));
+        }
+        records.push(body(record::Body::SectionEnd(section)));
+    }
+    records
+}
+
+/// Writes `records` as a backup, draining the writer after every record if
+/// `drain`, and returns its bytes with every record it holds.
+fn write(records: &[Record], drain: bool) -> (Vec<u8>, Vec<Record>) {
+    let mut writer = Writer::new(Kind::Backup).unwrap();
+    let mut bytes = Vec::new();
+    for record in records {
+        writer.push(record).unwrap();
+        if drain {
+            writer.drain_output(&mut bytes);
+        }
+    }
+    writer.finish().unwrap();
+    writer.drain_output(&mut bytes);
+    let mut written = vec![Kind::Backup.header()];
+    written.extend_from_slice(records);
+    written.push(body(record::Body::Trailer(
+        taipe_proto::backup::v1::Trailer {
+            records: written.len() as u64,
+        },
+    )));
+    (bytes, written)
+}
+
+/// Reads `bytes` handed over in the pieces between `cuts`.
+fn read(reader: &mut Reader, bytes: &[u8], cuts: &[usize]) -> Result<Vec<Event>, ReadError> {
+    let mut cuts = cuts.to_vec();
+    cuts.extend([0, bytes.len()]);
+    cuts.sort_unstable();
+    let mut events = Vec::new();
+    for pair in cuts.windows(2) {
+        reader.push(&bytes[pair[0]..pair[1]]);
+        while let Some(event) = reader.next_event()? {
+            events.push(event);
+        }
+    }
+    reader.finish()?;
+    Ok(events)
+}
+
+fn read_records(bytes: &[u8]) -> Result<Vec<Record>, ReadError> {
+    Ok(read(&mut Reader::new(), bytes, &[])?
+        .into_iter()
+        .map(|event| match event {
+            Event::Record(record) => record,
+            damaged @ Event::Damaged { .. } => panic!("a strict reader yielded {damaged:?}"),
+        })
+        .collect())
+}
+
+/// Returns where each chunk of `bytes` starts and ends, with its header.
+fn chunks(bytes: &[u8]) -> Vec<(usize, usize, Header)> {
+    let mut chunks = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let header = Header::decode(bytes[at..at + Header::LEN].try_into().unwrap()).unwrap();
+        let end = at + Header::LEN + usize::try_from(header.data_len).unwrap();
+        chunks.push((at, end, header));
+        at = end;
+    }
+    chunks
+}
+
+#[test]
+fn the_first_chunk_and_the_keys_match_known_answers() {
+    assert_eq!(
+        hex(&blake3::derive_key("taipe backup chunk header v1", b"")),
+        HEADER_KEY
+    );
+    assert_eq!(
+        hex(&blake3::derive_key("taipe backup chunk data v1", b"")),
+        DATA_KEY
+    );
+    let (bytes, _) = write(&[], false);
+    let first = FIRST_CHUNK.replace(char::is_whitespace, "");
+    assert_eq!(hex(&bytes[..first.len() / 2]), first);
+    assert_eq!(Header::MAGIC, bytes[..8]);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    hex::encode(bytes)
+}
+
+#[test]
+fn each_part_is_a_chunk_of_its_own_and_a_section_is_cut_past_a_mebibyte() {
+    let big = 300 << 10;
+    let (bytes, written) = write(&records(2, &[vec![big; 9], vec![10, 20]]), false);
+    let counts: Vec<u32> = chunks(&bytes)
+        .iter()
+        .map(|(.., header)| header.records)
+        .collect();
+    assert_eq!(counts, [1, 2, 6, 5, 1, 5, 1]);
+    for (.., header) in chunks(&bytes) {
+        assert!(header.decoded_len < (Writer::CHUNK_BYTES + big + 1024) as u64);
+    }
+    assert_eq!(read_records(&bytes).unwrap(), written);
+}
+
+#[test]
+fn a_chunk_zstd_does_not_shorten_is_stored_uncompressed() {
+    let (bytes, written) = write(&records(0, &[vec![4096; 3]]), false);
+    let chunks = chunks(&bytes);
+    let stored: Vec<(Codec, bool)> = chunks
+        .iter()
+        .map(|(.., header)| (header.codec, header.data_len < header.decoded_len))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (Codec::None, false),
+            (Codec::Zstd, true),
+            (Codec::None, false)
+        ]
+    );
+    assert_eq!(read_records(&bytes).unwrap(), written);
+}
+
+#[test]
+fn the_same_records_are_the_same_bytes_however_the_output_is_taken() {
+    let records = records(3, &[vec![100, 2000, 5], vec![], vec![70_000; 20]]);
+    let (once, _) = write(&records, false);
+    let (drained, _) = write(&records, true);
+    assert_eq!(once, drained);
+    assert_eq!(write(&records, false).0, once);
+}
+
+#[test]
+fn flipping_any_byte_fails_the_strict_reader_and_loses_only_its_chunk_to_salvage() {
+    let (bytes, written) = write(&records(2, &[vec![10, 20, 30], vec![5]]), false);
+    let chunks = chunks(&bytes);
+    let mut per_chunk = Vec::new();
+    let mut next = written.iter();
+    for (.., header) in &chunks {
+        per_chunk.push(
+            next.by_ref()
+                .take(header.records as usize)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    for at in 0..bytes.len() {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 0x10;
+        assert!(read_records(&flipped).is_err(), "byte {at}");
+
+        let damaged = chunks
+            .iter()
+            .position(|&(start, end, _)| (start..end).contains(&at))
+            .unwrap();
+        let events = read(&mut Reader::salvaging(), &flipped, &[]).unwrap();
+        let mut expected: Vec<Event> = Vec::new();
+        for (index, records) in per_chunk.iter().enumerate() {
+            if index == damaged {
+                expected.push(Event::Damaged {
+                    offset: chunks[index].0 as u64,
+                    error: ChunkError::Magic,
+                });
+            } else {
+                expected.extend(records.iter().cloned().map(Event::Record));
+            }
+        }
+        let events: Vec<Event> = events
+            .into_iter()
+            .map(|event| match event {
+                Event::Damaged { offset, .. } => Event::Damaged {
+                    offset,
+                    error: ChunkError::Magic,
+                },
+                record @ Event::Record(_) => record,
+            })
+            .collect();
+        assert_eq!(events, expected, "byte {at}");
+    }
+}
+
+#[test]
+fn a_file_cut_anywhere_is_reported_as_cut_short() {
+    let (bytes, _) = write(&records(1, &[vec![10, 20], vec![5]]), false);
+    for cut in 0..bytes.len() {
+        let read = read(&mut Reader::new(), &bytes[..cut], &[]);
+        assert!(
+            matches!(
+                read,
+                Err(ReadError::Truncated | ReadError::Order(OrderError::NoTrailer))
+            ),
+            "cut at {cut}: {read:?}"
+        );
+    }
+}
+
+#[test]
+fn a_chunk_claiming_more_than_two_gibibytes_is_refused_before_its_data() {
+    let header = Header {
+        codec: Codec::None,
+        records: 1,
+        data_len: Header::MAX_LEN + 1,
+        decoded_len: 1,
+        data_digest: [0; 32],
+    };
+    let mut reader = Reader::new();
+    reader.push(&header.encode());
+    assert!(matches!(
+        reader.next_event(),
+        Err(ReadError::Chunk {
+            offset: 0,
+            error: ChunkError::TooLarge(_)
+        })
+    ));
+}
+
+/// Returns the bytes of a chunk holding `records`, uncompressed.
+fn chunk(records: &[Record], declared: u32, extra: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for record in records {
+        prost::Message::encode_length_delimited(record, &mut data).unwrap();
+    }
+    data.extend_from_slice(extra);
+    let header = Header::of(Codec::None, declared, &data, data.len() as u64);
+    [header.encode().as_slice(), &data].concat()
+}
+
+#[test]
+fn a_chunk_whose_records_do_not_fill_it_exactly_does_not_decode() {
+    let header = Kind::Backup.header();
+    for bytes in [
+        chunk(std::slice::from_ref(&header), 1, b"\x00"),
+        chunk(std::slice::from_ref(&header), 2, b""),
+        chunk(std::slice::from_ref(&header), 1, b"\x05"),
+    ] {
+        let mut reader = Reader::new();
+        reader.push(&bytes);
+        assert!(
+            matches!(
+                reader.next_event(),
+                Err(ReadError::Chunk {
+                    error: ChunkError::Decode(_),
+                    ..
+                })
+            ),
+            "{bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn records_out_of_order_are_refused_by_the_writer_and_the_strict_reader() {
+    let entry = body(record::Body::Entry(entry(0, 5).into_record()));
+    let mut writer = Writer::new(Kind::Backup).unwrap();
+    assert!(matches!(
+        writer.push(&entry),
+        Err(WriteError::Order(OrderError::OutOfPlace("entry")))
+    ));
+    let bytes = [
+        chunk(&[Kind::Backup.header()], 1, b""),
+        chunk(std::slice::from_ref(&entry), 1, b""),
+    ]
+    .concat();
+    assert!(matches!(
+        read_records(&bytes),
+        Err(ReadError::Order(OrderError::OutOfPlace("entry")))
+    ));
+    let salvaged = read(&mut Reader::salvaging(), &bytes, &[]).unwrap();
+    assert_eq!(salvaged.len(), 2);
+}
+
+#[test]
+fn an_archive_file_holds_one_section_and_no_audit_record() {
+    let start = body(record::Body::SectionStart(section(1).into_record()));
+    let end = body(record::Body::SectionEnd(section(1).into_record()));
+    let audit = body(record::Body::AuditRecord(audited(1).into_record()));
+    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
+    assert!(matches!(
+        writer.push(&audit),
+        Err(WriteError::Order(OrderError::OutOfPlace("audit record")))
+    ));
+    assert!(matches!(
+        writer.finish(),
+        Err(WriteError::Order(OrderError::OutOfPlace("trailer")))
+    ));
+    writer.push(&start).unwrap();
+    writer.push(&end).unwrap();
+    assert!(matches!(
+        writer.push(&start),
+        Err(WriteError::Order(OrderError::OutOfPlace("section start")))
+    ));
+    writer.finish().unwrap();
+    let mut bytes = Vec::new();
+    writer.drain_output(&mut bytes);
+    assert_eq!(read_records(&bytes).unwrap().len(), 4);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn any_split_of_a_file_reads_back_the_records_written(
+        audits in 0..5u64,
+        sections in prop::collection::vec(prop::collection::vec(0..3000usize, 0..6), 0..4),
+        cuts in prop::collection::vec(any::<prop::sample::Index>(), 0..12),
+    ) {
+        let (bytes, written) = write(&records(audits, &sections), false);
+        let cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(bytes.len() + 1)).collect();
+        let events = read(&mut Reader::new(), &bytes, &cuts).unwrap();
+        let read: Vec<Record> = events
+            .into_iter()
+            .map(|event| match event {
+                Event::Record(record) => record,
+                damaged @ Event::Damaged { .. } => panic!("{damaged:?}"),
+            })
+            .collect();
+        prop_assert_eq!(read, written);
+    }
+}
+
+#[test]
+fn records_convert_to_the_core_types_and_back() {
+    let mut odd = entry(4, 40);
+    odd.stream = StreamId::new(
+        IdentityId([7; 16]),
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, b'/', 0x80]),
+    );
+    for entry in [entry(0, 10), odd] {
+        assert_eq!(
+            section::Entry::from_record(entry.clone().into_record()).unwrap(),
+            entry
+        );
+    }
+    let dictionary = section::Dictionary {
+        trained: 4,
+        bytes: Bytes::from_static(b"d"),
+    };
+    assert_eq!(
+        section::Dictionary::from_record(dictionary.clone().into_record()).unwrap(),
+        dictionary
+    );
+    assert_eq!(
+        Section::from_record(section(3).into_record()).unwrap(),
+        section(3)
+    );
+    assert_eq!(
+        Audited::from_record(audited(2).into_record()).unwrap(),
+        audited(2)
+    );
+
+    let mut keptless = entry(0, 10).into_record();
+    keptless.kept = None;
+    assert!(section::Entry::from_record(keptless).is_err());
+    let mut short = entry(0, 10).into_record();
+    short.digest = Bytes::from_static(&[1; 31]);
+    assert!(section::Entry::from_record(short).is_err());
+    let mut endless = section(1).into_record();
+    endless.end = None;
+    assert!(Section::from_record(endless).is_err());
+}
