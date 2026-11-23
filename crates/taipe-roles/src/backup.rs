@@ -266,23 +266,7 @@ impl<'a> Backup<'a> {
         if storing.pending.is_none() {
             return Ok(true);
         }
-        let (operation, topic) = (storing.batch.operation, storing.section.topic);
-        match self
-            .handover
-            .outcome(operation, Some(topic))
-            .map_err(Self::unavailable)?
-        {
-            Some(Outcome::Stored { number, .. }) => {
-                self.handover
-                    .remove(operation, topic, number)
-                    .map_err(Self::unavailable)?;
-                if let Some(storing) = self.storing.as_mut() {
-                    storing.stored = Some(number);
-                }
-            }
-            Some(Outcome::Refused { reason, .. }) => return Err(self.refused(reason)),
-            _ => {}
-        }
+        self.read_outcome()?;
         let waiting = self.handover.waiting().map_err(Self::unavailable)?;
         if waiting > 0 && waiting >= self.batching.incoming_bytes {
             return Ok(false);
@@ -311,27 +295,38 @@ impl<'a> Backup<'a> {
         let Some(last) = storing.last.filter(|_| storing.pending.is_none()) else {
             return Err(Failure::Unavailable);
         };
+        let topic = storing.section.topic;
+        if self.read_outcome()?.is_some_and(|number| number >= last) {
+            self.storing = None;
+            info!(?topic, "stored a section");
+            return Ok(Some(BackupAnswer::Stored));
+        }
+        Ok(None)
+    }
+
+    /// Reads what the ingest worker recorded of the section being stored:
+    /// removes the batches it stored and returns the number of the last,
+    /// and gives the section up if it refused one.
+    fn read_outcome(&mut self) -> Result<Option<u64>, Failure> {
+        let Some(storing) = &self.storing else {
+            return Ok(None);
+        };
         let (operation, topic) = (storing.batch.operation, storing.section.topic);
         match self
             .handover
             .outcome(operation, Some(topic))
             .map_err(Self::unavailable)?
         {
-            Some(Outcome::Stored { number, .. }) if number >= last => {
+            Some(Outcome::Stored { number, .. }) => {
                 self.handover
                     .remove(operation, topic, number)
                     .map_err(Self::unavailable)?;
-                self.storing = None;
-                info!(?topic, "stored a section");
-                Ok(Some(BackupAnswer::Stored))
-            }
-            Some(Outcome::Refused { reason, .. }) => Err(self.refused(reason)),
-            Some(Outcome::Stored { number, .. }) => {
                 if let Some(storing) = self.storing.as_mut() {
                     storing.stored = Some(number);
                 }
-                Ok(None)
+                Ok(Some(number))
             }
+            Some(Outcome::Refused { reason, .. }) => Err(self.refused(reason)),
             _ => Ok(None),
         }
     }
