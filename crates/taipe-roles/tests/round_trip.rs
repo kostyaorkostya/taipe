@@ -220,7 +220,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
                 backup.begin_store(operation, start).unwrap();
                 section = Some(start);
             }
-            Some(record::Body::Entry(_) | record::Body::Dictionary(_)) => {
+            Some(record::Body::Entry(_)) => {
                 while !backup.flush().unwrap() {
                     worker.take();
                 }

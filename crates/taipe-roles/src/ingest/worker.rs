@@ -708,9 +708,6 @@ impl Topics<'_> {
     fn store(log: &mut dyn LogWrite, batch: Batch) -> Result<(bool, log::End), NotTaken> {
         let ended = log.end()?;
         let (held, ended) = if ended == batch.after {
-            if let Some(dictionary) = batch.dictionary {
-                log.store_dictionary(dictionary.trained, dictionary.bytes)?;
-            }
             let ended = if batch.entries.is_empty() {
                 ended
             } else {

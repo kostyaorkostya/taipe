@@ -63,24 +63,6 @@ impl Convert for section::Entry {
     }
 }
 
-impl Convert for section::Dictionary {
-    type Record = backup::Dictionary;
-
-    fn into_record(self) -> backup::Dictionary {
-        backup::Dictionary {
-            trained: self.trained,
-            bytes: self.bytes,
-        }
-    }
-
-    fn from_record(dictionary: backup::Dictionary) -> Result<Self, Violation> {
-        Ok(Self {
-            trained: dictionary.trained,
-            bytes: dictionary.bytes,
-        })
-    }
-}
-
 impl Convert for Section {
     type Record = backup::Section;
 

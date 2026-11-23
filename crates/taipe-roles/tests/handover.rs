@@ -35,16 +35,11 @@ fn config() -> Config {
     }
 }
 
-/// Returns a log of entries of lengths 1 to 6, with a dictionary trained at
-/// 10 placed before the first, and at 20 before the fourth.
+/// Returns a log of entries of lengths 1 to 6.
 fn source() -> MemoryLog {
     let mut log = MemoryLog::new(TOPIC);
     let s = stream(1, "a");
-    log.store_dictionary(10, Bytes::from_static(b"first"))
-        .unwrap();
     push(&mut log, &s, "h", &["\n", "a\n", "ab\n"]);
-    log.store_dictionary(20, Bytes::from_static(b"second"))
-        .unwrap();
     push(&mut log, &s, "h", &["abc\n", "abcd\n", "abcde\n"]);
     log
 }
@@ -156,10 +151,6 @@ fn assert_holds(logs: &mut MemoryLogs, source: &MemoryLog) {
         log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(),
         source.read(Lsn(0), ReadLimit::UNLIMITED).unwrap()
     );
-    assert_eq!(
-        log.dictionaries(Lsn(0)..Lsn::MAX).unwrap(),
-        source.dictionaries(Lsn(0)..Lsn::MAX).unwrap()
-    );
     assert_eq!(log.trainable().unwrap(), source.trainable().unwrap());
     let s = stream(1, "a");
     assert_eq!(log.head(&s).unwrap(), source.head(&s).unwrap());
@@ -206,7 +197,7 @@ fn handed(handover: &MemoryHandover) -> Vec<Batch> {
 }
 
 #[test]
-fn a_batch_ends_before_each_dictionary_and_after_the_entry_that_brings_it_to_its_bytes() {
+fn a_batch_ends_after_the_entry_that_brings_it_to_its_bytes() {
     let source = source();
     let (records, section) = section();
     let registry = unarchiving(section.end);
@@ -231,10 +222,6 @@ fn a_batch_ends_before_each_dictionary_and_after_the_entry_that_brings_it_to_its
                 batch.number,
                 batch.after.lsn.0,
                 batch
-                    .dictionary
-                    .as_ref()
-                    .map(|dictionary| dictionary.trained),
-                batch
                     .entries
                     .iter()
                     .map(|entry| entry.len)
@@ -246,10 +233,10 @@ fn a_batch_ends_before_each_dictionary_and_after_the_entry_that_brings_it_to_its
     assert_eq!(
         shape,
         [
-            (0, 0, Some(10), vec![1, 2, 3], None),
-            (1, 3, Some(20), vec![4, 5], None),
-            (2, 5, None, vec![6], None),
-            (3, 6, None, vec![], Some(6)),
+            (0, 0, vec![1, 2, 3], None),
+            (1, 3, vec![4, 5], None),
+            (2, 5, vec![6], None),
+            (3, 6, vec![], Some(6)),
         ]
     );
     let chain = source.topic_chain(Lsn(3)).unwrap().unwrap();
@@ -474,7 +461,6 @@ fn first_batch(section: Section) -> Batch {
         topic: TOPIC,
         number: 0,
         after: End::start(TOPIC),
-        dictionary: None,
         entries: Vec::new(),
         end: Some(section.end),
     }
@@ -617,45 +603,6 @@ fn outcomes_of_an_operation_no_longer_in_progress_are_removed() {
 }
 
 #[test]
-fn a_batch_ends_before_a_dictionary_that_follows_entries() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let wide = Batching {
-        batch_bytes: 1 << 20,
-        incoming_bytes: 1 << 30,
-    };
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide);
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    assert!(backup.flush().unwrap());
-    assert_eq!(backup.stored(), Err(Failure::Unavailable));
-    for record in records {
-        assert!(backup.flush().unwrap());
-        backup.store(record).unwrap();
-    }
-    assert!(backup.flush().unwrap());
-    assert!(backup.flush().unwrap());
-    drop(backup);
-    let shape: Vec<_> = handed(&handover)
-        .iter()
-        .map(|batch| {
-            (
-                batch.after.lsn.0,
-                batch
-                    .dictionary
-                    .as_ref()
-                    .map(|dictionary| dictionary.trained),
-                batch.entries.len(),
-                batch.end.is_some(),
-            )
-        })
-        .collect();
-    assert_eq!(shape, [(0, Some(10), 3, false), (3, Some(20), 3, true)]);
-}
-
-#[test]
 fn records_no_log_would_store_are_refused() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
@@ -688,14 +635,6 @@ fn records_no_log_would_store_are_refused() {
             Err(Failure::Invalid(_))
         ));
     }
-
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    backup.store(records[0].clone()).unwrap();
-    assert!(backup.flush().unwrap());
-    assert!(matches!(
-        backup.store(records[0].clone()),
-        Err(Failure::Invalid(_))
-    ));
 }
 
 const RESTORE: OperationId = OperationId([9; 16]);
@@ -1100,7 +1039,7 @@ fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
     fails.set("");
     backup.begin_store(UNARCHIVING, section).unwrap();
     let mut records = records.into_iter();
-    for record in records.by_ref().take(4) {
+    for record in records.by_ref().take(3) {
         assert!(backup.flush().unwrap());
         backup.store(record).unwrap();
     }
@@ -1195,8 +1134,6 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
     }
     assert!(backup.flush().unwrap());
     backup.store(records[4].clone()).unwrap();
-    backup.store(records[5].clone()).unwrap();
-    backup.store(records[6].clone()).unwrap();
     memory
         .record(
             UNARCHIVING,
@@ -1208,7 +1145,7 @@ fn a_store_abandoned_or_refused_holds_nothing_more() {
         )
         .unwrap();
     assert_eq!(backup.flush(), Err(Failure::Refused("no room".into())));
-    assert_eq!(backup.store(records[7].clone()), Err(Failure::Unavailable));
+    assert_eq!(backup.store(records[5].clone()), Err(Failure::Unavailable));
     drop(backup);
     assert_eq!(Batches::list(&memory).unwrap(), []);
 }
@@ -1393,14 +1330,7 @@ fn a_storage_failure_while_taking_a_batch_is_tried_again_rather_than_refused() {
     let source = source();
     let (records, section) = section();
     let registry = unarchiving(section.end);
-    for method in [
-        "staged",
-        "end",
-        "store_dictionary",
-        "store",
-        "staged_topics",
-        "move_staged",
-    ] {
+    for method in ["staged", "end", "store", "staged_topics", "move_staged"] {
         let mut handover = MemoryHandover::default();
         hand_over(&registry, &mut handover, records.clone());
         let (mut logs, fails) = FaultyLogs::new();
@@ -1599,7 +1529,8 @@ fn an_unarchived_section_of_one_batch_replaces_the_archived_log_still_in_place()
     let mut logs = MemoryLogs::default();
     let old = Logs::create(&mut logs, TOPIC).unwrap();
     for entry in taipe_core::log::conformance::section_of(&source) {
-        old.restore(LogWrite::end(old).unwrap(), vec![entry]).unwrap();
+        old.restore(LogWrite::end(old).unwrap(), vec![entry])
+            .unwrap();
     }
     old.stop(OperationId([3; 16])).unwrap();
     let whole = Batch {

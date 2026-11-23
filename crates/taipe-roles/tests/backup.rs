@@ -66,16 +66,12 @@ fn backup(registry: &mut MemoryRegistry) {
     registry.begin(Operation::Backup { id: OPERATION }).unwrap();
 }
 
-/// Returns, for each record, the LSN of an entry, or the trained total of a
-/// dictionary as a negative number.
-fn places(records: &[Record]) -> Vec<i64> {
+/// Returns the length of each entry of `records`.
+fn lengths(records: &[Record]) -> Vec<u64> {
     records
         .iter()
         .map(|record| match &record.body {
-            Some(record::Body::Entry(entry)) => i64::try_from(entry.len).unwrap(),
-            Some(record::Body::Dictionary(dictionary)) => {
-                -i64::try_from(dictionary.trained).unwrap()
-            }
+            Some(record::Body::Entry(entry)) => entry.len,
             other => panic!("{other:?}"),
         })
         .collect()
@@ -237,30 +233,28 @@ fn push_after_stop(log: &mut MemoryLog) {
     );
 }
 
-/// Returns a log of entries of lengths 1 to 6, with a dictionary trained at
-/// 10 placed before the first, and at 20 before the fourth.
-fn log_with_dictionaries() -> MemoryLog {
+/// Returns a log of entries of lengths 1 to 6.
+fn six_entries() -> MemoryLog {
     let mut log = MemoryLog::new(TOPIC);
-    let s = stream(1, "a");
-    log.store_dictionary(10, Bytes::from_static(b"first"))
-        .unwrap();
-    push(&mut log, &s, "h", &["\n", "a\n", "ab\n"]);
-    log.store_dictionary(20, Bytes::from_static(b"second"))
-        .unwrap();
-    push(&mut log, &s, "h", &["abc\n", "abcd\n", "abcde\n"]);
+    push(
+        &mut log,
+        &stream(1, "a"),
+        "h",
+        &["\n", "a\n", "ab\n", "abc\n", "abcd\n", "abcde\n"],
+    );
     log
 }
 
 #[test]
-fn a_read_yields_entries_up_to_its_end_with_each_dictionary_before_the_entry_after_it() {
+fn a_read_yields_entries_up_to_its_end_and_reads_in_pieces_yield_the_same() {
     let mut readers = MemoryReaders::default();
-    readers.insert(TOPIC, log_with_dictionaries(), None);
+    readers.insert(TOPIC, six_entries(), None);
     let mut registry = registry(&[TOPIC]);
     backup(&mut registry);
 
     let (whole, answered) = answer(&mut readers, &registry, OPERATION, &read(TOPIC, 0, 5));
     assert_eq!(answered, Ok(BackupAnswer::Read { stopped: Lsn(5) }));
-    assert_eq!(places(&whole), [-10, 1, 2, 3, -20, 4, 5]);
+    assert_eq!(lengths(&whole), [1, 2, 3, 4, 5]);
 
     let mut pieces = Vec::new();
     let mut after = 0;

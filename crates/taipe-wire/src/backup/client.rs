@@ -245,10 +245,7 @@ impl BackupClient {
                     return Ok(None);
                 }
                 let record = self.receiving.take().expect("whole").record()?;
-                if !matches!(
-                    record.body,
-                    Some(record::Body::Entry(_) | record::Body::Dictionary(_))
-                ) {
+                if !matches!(record.body, Some(record::Body::Entry(_))) {
                     return Err(Violation::RecordOutOfPlace.into());
                 }
                 let (id, _) = self.pending.front().copied().expect("a read is pending");

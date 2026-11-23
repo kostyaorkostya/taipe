@@ -69,9 +69,6 @@ struct Storing {
     last: Option<u64>,
     /// The number of the last batch the ingest worker stored, as last read.
     stored: Option<u64>,
-    /// The trainable total of the section's last dictionary, which each
-    /// next one must pass.
-    trained: Option<u64>,
 }
 
 impl<'a> Backup<'a> {
@@ -179,7 +176,6 @@ impl<'a> Backup<'a> {
                 topic: section.topic,
                 number: 0,
                 after: start,
-                dictionary: None,
                 entries: Vec::new(),
                 end: None,
             },
@@ -187,12 +183,11 @@ impl<'a> Backup<'a> {
             pending: None,
             last: None,
             stored: None,
-            trained: None,
         });
         Ok(())
     }
 
-    /// Takes `record`, an entry, a dictionary or last the section's end, of
+    /// Takes `record`, an entry or last the section's end, of
     /// the section being stored, once [`flush`](Self::flush) handed over
     /// every batch ended before.
     ///
@@ -220,21 +215,6 @@ impl<'a> Backup<'a> {
                 if storing.kept >= self.batching.batch_bytes {
                     storing.end_batch(None);
                 }
-            }
-            Some(record::Body::Dictionary(dictionary)) => {
-                let dictionary = section::Dictionary::from_record(dictionary)
-                    .map_err(|error| invalid(&error))?;
-                if storing.trained >= Some(dictionary.trained) {
-                    return Err(Failure::Invalid(format!(
-                        "a dictionary trained at {} follows one trained no earlier",
-                        dictionary.trained
-                    )));
-                }
-                storing.trained = Some(dictionary.trained);
-                if storing.batch.dictionary.is_some() || !storing.batch.entries.is_empty() {
-                    storing.end_batch(None);
-                }
-                storing.batch.dictionary = Some(dictionary);
             }
             Some(record::Body::SectionEnd(end)) => {
                 let end = Section::from_record(end).map_err(|error| invalid(&error))?;
@@ -450,8 +430,7 @@ impl<'a> Backup<'a> {
     }
 
     /// Hands `record` the entries of `topic` after `after` up to `upto`, at
-    /// most [`Self::READ_BYTES`] of them, each preceded by the dictionaries
-    /// placed right before it.
+    /// most [`Self::READ_BYTES`] of them.
     fn read(
         &mut self,
         topic: TopicId,
@@ -469,23 +448,7 @@ impl<'a> Backup<'a> {
         };
         let entries = log.read(after.next(), limit).map_err(Self::unavailable)?;
         let stopped = entries.last().map_or(after, |entry| entry.lsn);
-        let mut dictionaries = log
-            .dictionaries(after..stopped)
-            .map_err(Self::unavailable)?
-            .into_iter()
-            .peekable();
         for entry in entries {
-            while let Some(dictionary) =
-                dictionaries.next_if(|dictionary| dictionary.after.next() == entry.lsn)
-            {
-                let dictionary = section::Dictionary {
-                    trained: dictionary.trained,
-                    bytes: dictionary.bytes,
-                };
-                record(Record {
-                    body: Some(record::Body::Dictionary(dictionary.into_record())),
-                });
-            }
             record(Record {
                 body: Some(record::Body::Entry(
                     section::Entry::from(entry).into_record(),
@@ -514,7 +477,6 @@ impl Storing {
             topic: self.batch.topic,
             number: self.batch.number + 1,
             after: self.fold.end(),
-            dictionary: None,
             entries: Vec::new(),
             end: None,
         };

@@ -44,15 +44,6 @@ fn entry(len: usize) -> Record {
     }
 }
 
-fn dictionary() -> Record {
-    Record {
-        body: Some(record::Body::Dictionary(v1::Dictionary {
-            trained: 3,
-            bytes: Bytes::from_static(b"dictionary"),
-        })),
-    }
-}
-
 fn section_end(topic: u8) -> Record {
     Record {
         body: Some(record::Body::SectionEnd(section(topic).into_wire())),
@@ -183,7 +174,7 @@ fn a_read_is_answered_by_its_records_then_where_it_stopped() {
     let id = client.send(OPERATION, read).unwrap();
     let (mut requests, _, _) = pump(&mut client, &mut server);
     let (_, _, reply) = requests.pop().unwrap();
-    let yielded = [entry(10), dictionary(), entry(100_000)];
+    let yielded = [entry(10), entry(3), entry(100_000)];
     for record in &yielded {
         server.send_record(record).unwrap();
     }
@@ -208,7 +199,7 @@ fn a_store_is_its_request_its_records_and_one_answer() {
         section: section(1),
     };
     let id = client.send(OPERATION, store).unwrap();
-    let sent = [entry(5), dictionary(), entry(70_000), section_end(1)];
+    let sent = [entry(5), entry(3), entry(70_000), section_end(1)];
     for record in &sent {
         client.send_record(record).unwrap();
     }

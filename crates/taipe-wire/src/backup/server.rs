@@ -190,7 +190,7 @@ impl BackupServer {
         }
         let record = self.receiving.take().expect("whole").record()?;
         match record.body {
-            Some(record::Body::Entry(_) | record::Body::Dictionary(_)) => {}
+            Some(record::Body::Entry(_)) => {}
             Some(record::Body::SectionEnd(_)) => {
                 if let Some(pending) = &mut self.pending {
                     pending.kind = Kind::Other;

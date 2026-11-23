@@ -43,19 +43,16 @@ operation, and the server runs one at a time
 - A section for each live topic, in topic id order. A section names the
   topic and its end, the LSN and topic chain of its last entry, or
   `Lsn(0)` and the seed for a topic with no entry or no log yet. It
-  holds the entries from LSN 1 to the end in LSN order, and each
-  dictionary the log placed before its end, before the first entry
-  appended after it was trained.
+  holds the entries from LSN 1 to the end in LSN order.
 - An entry holds its stream (identity and path), harness, generation,
   `len`, `digest`, what the log kept (the line, or a stub's prefix and
   suffix) and whether it is redacted. Its LSN, seq, offset,
   `stored_digest` and topic chain follow from its place and what it
   keeps, and are not held.
-- A dictionary holds its bytes and the trainable total it was trained at.
 - Nothing else. Heads, streams, harnesses and trainable totals are folds
-  over the entries, and an index over its log. A backup holds no index,
-  no entry the watchdog skips, no archived topic's entries, no orphan,
-  no operation and no key.
+  over the entries, and dictionaries and an index are made from its log.
+  A backup holds no dictionary, no index, no entry the watchdog skips,
+  no archived topic's entries, no orphan, no operation and no key.
 
 An archive file holds one topic's section, in the same format.
 
@@ -67,7 +64,7 @@ through the admin socket, and for each live topic, through the backup
 socket:
 
 1. the topic's end, in a read of its own;
-2. the section's entries and dictionaries up to that end, in batches,
+2. the section's entries up to that end, in batches,
    each in a read transaction of its own.
 
 - Appends go on during a backup. Entries up to an end never change, so
@@ -137,8 +134,8 @@ The records, in order:
 
 | File | Records |
 |---|---|
-| backup | a header; the audit records; for each section, its start, its entries and dictionaries, its end; a trailer |
-| archive file | a header; the section's start, entries and dictionaries and end; a trailer |
+| backup | a header; the audit records; for each section, its start, its entries, its end; a trailer |
+| archive file | a header; the section's start, entries and end; a trailer |
 
 - The header names the kind of file and the format's version, 1.
 - A section's start names its topic and its end, so that a restore knows
@@ -166,8 +163,8 @@ The records, in order:
   server serves it, and its file permissions are its access control; no
   ACL server authorizes its requests
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
-- Its requests read a topic's end, read a topic's entries and
-  dictionaries between two LSNs, store a section's records for a restore
+- Its requests read a topic's end, read a topic's entries
+  between two LSNs, store a section's records for a restore
   or an unarchiving, and finish a restore. They name the operation,
   topics and the identities of streams.
 - The backup server reads the registry afresh when the control database
@@ -189,11 +186,10 @@ reads what the other writes
 - The backup server checks what a request stores as a section and writes
   it to `incoming/` as batches, numbered from 0 in the section's order.
 - A batch names its operation, its topic, its number and the LSN and
-  topic chain it continues. It holds at most one dictionary, then
+  topic chain it continues. It holds
   entries as a backup holds them, and the last batch of a section names
   the section's end.
-- The backup server ends a batch before each dictionary, and after the
-  entry that brings what its entries keep to `backup.batch_bytes` or
+- The backup server ends a batch after the entry that brings what its entries keep to `backup.batch_bytes` or
   more. It writes a batch only while the batches in `incoming/` hold
   less than `backup.incoming_bytes` in all, or none is there, and
   otherwise waits for the ingest worker ([operations.md](../operations.md)).
@@ -254,7 +250,7 @@ mode ([operations.md](../operations.md),
 4. The admin CLI sends each section through the backup socket. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first batch, if the registry marks the
-   topic live, and stores the section's entries and dictionaries in order
+   topic live, and stores the section's entries in order
    ([log.md](log.md)). A section that does not end at its end fails the
    restore.
 5. The admin CLI finishes the restore, which the backup server hands

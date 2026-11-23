@@ -18,8 +18,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
 
 /// Returns a backup of one audit record and one section, holding a whole
-/// entry and a stub whose path and kept bytes are not UTF-8, with a
-/// dictionary between them.
+/// entry and a stub whose path and kept bytes are not UTF-8.
 fn backup() -> Vec<u8> {
     let section = Section {
         topic: TopicId([1; 16]),
@@ -62,16 +61,11 @@ fn backup() -> Vec<u8> {
             name: "work".into(),
         },
     };
-    let dictionary = section::Dictionary {
-        trained: 7,
-        bytes: Bytes::from_static(b"dict"),
-    };
     let mut writer = Writer::new(Kind::Backup).unwrap();
     for record in [
         record::Body::AuditRecord(audited.into_record()),
         record::Body::SectionStart(section.clone()),
         record::Body::Entry(whole.into_record()),
-        record::Body::Dictionary(dictionary.into_record()),
         record::Body::Entry(stub.into_record()),
         record::Body::SectionEnd(section),
     ] {
@@ -112,21 +106,19 @@ fn every_record_is_printed_on_a_line_of_its_own() {
         String::from_utf8_lossy(&output.stderr)
     );
     let lines = lines(&output);
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines.len(), 7);
     assert_eq!(lines[0]["header"]["kind"], "backup");
     assert_eq!(lines[1]["audit_record"]["change"]["kind"], "create_topic");
     assert_eq!(lines[2]["section_start"]["end"]["lsn"], 2);
     assert_eq!(lines[3]["entry"]["path"], "/a.jsonl");
     assert_eq!(lines[3]["entry"]["whole"], "one\n");
-    assert_eq!(lines[4]["dictionary"]["trained"], 7);
-    assert_eq!(lines[4]["dictionary"]["bytes_base64"], "ZGljdA==");
-    let stub = &lines[5]["entry"];
+    let stub = &lines[4]["entry"];
     assert_eq!(stub["path_base64"], "/w==");
     assert_eq!(stub["stub"]["prefix"], "ab");
     assert_eq!(stub["stub"]["suffix_base64"], "ww==");
     assert_eq!(stub["redacted"], true);
-    assert_eq!(lines[6]["section_end"]["topic"], "01".repeat(16));
-    assert_eq!(lines[7]["trailer"]["records"], 7);
+    assert_eq!(lines[5]["section_end"]["topic"], "01".repeat(16));
+    assert_eq!(lines[6]["trailer"]["records"], 6);
 }
 
 #[test]
@@ -150,8 +142,8 @@ fn a_damaged_chunk_fails_the_print_unless_salvaging() {
         String::from_utf8_lossy(&salvaged.stderr)
     );
     let lines = lines(&salvaged);
-    assert_eq!(lines.len(), 8);
-    assert!(lines[7]["damaged"]["offset"].is_u64());
+    assert_eq!(lines.len(), 7);
+    assert!(lines[6]["damaged"]["offset"].is_u64());
 }
 
 #[test]
@@ -162,7 +154,7 @@ fn a_file_cut_short_fails_the_print_after_what_it_holds() {
     std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
     let output = print(&file, false);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(lines(&output).len(), 7);
+    assert_eq!(lines(&output).len(), 6);
     let said = String::from_utf8(output.stderr).unwrap();
     assert!(said.contains("cut short"), "{said}");
 }

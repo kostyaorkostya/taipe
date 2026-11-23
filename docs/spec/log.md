@@ -190,8 +190,7 @@ bytes and compresses the lines, in one transaction.
   redacted mark, and is not redacted again. Its generation must be its
   stream's current one or the next, as an append's must; a stub must
   keep fewer bytes than its `len`; and its `stored_digest` is computed
-  from what it keeps. A dictionary of the section is stored where it
-  stands, and applies to the entries after it.
+  from what it keeps.
 - After a restore's last entry the log must end at the end the section
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken
@@ -270,8 +269,8 @@ has the reasoning.
 How a store compresses entries is its own business and invisible through
 this contract, except for training:
 
-- A dictionary is topic content: it lives in the topic's log, is backed up
-  and removed with it, and is never shown outside the topic.
+- A dictionary is topic content: it lives in the topic's log, is removed
+  with it, and is never shown outside the topic.
 - A dictionary is trained only on stored entries read back from the log,
   after redaction.
 - A dictionary applies to lines appended after it. Stored entries are

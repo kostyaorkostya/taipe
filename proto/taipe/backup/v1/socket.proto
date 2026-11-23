@@ -60,10 +60,9 @@ message ReadEnd {
   bytes topic = 1;
 }
 
-// Asks for a topic's entries after LSN `after` up to LSN `upto`, and the
-// dictionaries placed among them. Answered with their records, entries and
-// dictionaries in order, and then `read`, which names the last LSN they
-// reach.
+// Asks for a topic's entries after LSN `after` up to LSN `upto`. Answered
+// with their records in order, and then `read`, which names the last LSN
+// they reach.
 message ReadSection {
   // 16 bytes.
   bytes topic = 1;
@@ -72,7 +71,7 @@ message ReadSection {
 }
 
 // Stores a section, for a restore or an unarchiving. Followed by the
-// section's entries and dictionaries as records, then its end, a `Record`
+// section's entries as records, then its end, a `Record`
 // holding `section_end`. Answered with `stored` once every one is stored.
 message StoreSection {
   Section section = 1;

@@ -77,13 +77,6 @@ fn records(audits: u64, sections: &[Vec<usize>]) -> Vec<Record> {
         let section = section(topic).into_record();
         records.push(Record::from(record::Body::SectionStart(section.clone())));
         for (n, &len) in lens.iter().enumerate() {
-            if n == 1 {
-                let dictionary = section::Dictionary {
-                    trained: 9,
-                    bytes: Bytes::from_static(b"dictionary"),
-                };
-                records.push(Record::from(record::Body::Dictionary(dictionary.into_record())));
-            }
             records.push(Record::from(record::Body::Entry(entry(n, len).into_record())));
         }
         records.push(Record::from(record::Body::SectionEnd(section)));
@@ -181,7 +174,7 @@ fn each_part_is_a_chunk_of_its_own_and_a_section_is_cut_past_a_mebibyte() {
         .iter()
         .map(|(.., header)| header.records)
         .collect();
-    assert_eq!(counts, [1, 2, 6, 5, 1, 5, 1]);
+    assert_eq!(counts, [1, 2, 5, 5, 1, 4, 1]);
     for (.., header) in chunks(&bytes) {
         assert!(header.decoded_len < (Writer::CHUNK_BYTES + big + 1024) as u64);
     }
@@ -447,14 +440,6 @@ fn records_convert_to_the_core_types_and_back() {
             entry
         );
     }
-    let dictionary = section::Dictionary {
-        trained: 4,
-        bytes: Bytes::from_static(b"d"),
-    };
-    assert_eq!(
-        section::Dictionary::from_record(dictionary.clone().into_record()).unwrap(),
-        dictionary
-    );
     assert_eq!(
         Section::from_record(section(3).into_record()).unwrap(),
         section(3)

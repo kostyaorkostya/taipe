@@ -108,7 +108,7 @@ struct TopicArchive {
 }
 
 /// Stores the log an archive file holds and unarchives the topic: it is
-/// live again, with every entry, head and dictionary it was archived with.
+/// live again, with every entry and head it was archived with.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "unarchive")]
 struct TopicUnarchive {

@@ -94,10 +94,7 @@ impl Order {
         let body = record.body.as_ref().ok_or(OrderError::UnknownBody)?;
         let unchanged = matches!(
             (&self.state, body),
-            (
-                State::InSection(_),
-                record::Body::Entry(_) | record::Body::Dictionary(_)
-            )
+            (State::InSection(_), record::Body::Entry(_))
         );
         if !unchanged {
             self.state = self.next(self.state.clone(), body)?;
@@ -148,9 +145,6 @@ impl Order {
                 self.sections += 1;
                 Ok(State::InSection(start.clone()))
             }
-            (State::InSection(start), Body::Entry(_) | Body::Dictionary(_)) => {
-                Ok(State::InSection(start))
-            }
             (State::InSection(start), Body::SectionEnd(end)) => {
                 if *end != start {
                     return Err(OrderError::SectionEnd);
@@ -178,7 +172,6 @@ impl Order {
             record::Body::AuditRecord(_) => "audit record",
             record::Body::SectionStart(_) => "section start",
             record::Body::Entry(_) => "entry",
-            record::Body::Dictionary(_) => "dictionary",
             record::Body::SectionEnd(_) => "section end",
             record::Body::Trailer(_) => "trailer",
         }
@@ -208,7 +201,7 @@ impl Order {
 mod tests {
     use bytes::Bytes;
     use taipe_proto::admin::v1::{AuditRecord, LogEnd};
-    use taipe_proto::backup::v1::{Dictionary, Entry, Header, Trailer};
+    use taipe_proto::backup::v1::{Entry, Header, Trailer};
 
     use super::*;
 
@@ -318,7 +311,6 @@ mod tests {
             Some(OrderError::OutOfPlace("section start"))
         );
         for misplaced in [
-            Record::from(record::Body::Dictionary(Dictionary::default())),
             Record::from(record::Body::Entry(Entry::default())),
             end(1, 1),
         ] {

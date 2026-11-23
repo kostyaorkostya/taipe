@@ -72,3 +72,11 @@ from the backup rather than done again.
 - With one build, backing up unchanged storage twice gives the same
   bytes, and so does backing up what a backup restored.
 - The registry does not change while a backup is made.
+
+## Update, 2026-11-23
+
+Backups and archive files hold no dictionaries. They hold only data that
+is not a function of other data, and a dictionary is trained from a log's
+entries. A restored or unarchived log holds none, and the ingest worker
+trains it as it trains any log, once appends follow. Its trainable bytes,
+a fold over the entries, stay the same.

@@ -11,7 +11,7 @@ use taipe_core::log::section;
 use taipe_core::log::{End, StorageError, TopicId};
 use taipe_core::registry::OperationId;
 
-/// Part of a section, in the section's order: at most one dictionary, then
+/// Part of a section, in the section's order: its entries.
 /// entries. The last batch of a section names the section's end.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Batch {
@@ -21,7 +21,6 @@ pub struct Batch {
     pub number: u64,
     /// Where the log ends before the batch, which it continues.
     pub after: End,
-    pub dictionary: Option<section::Dictionary>,
     pub entries: Vec<section::Entry>,
     /// The section's end, in its last batch.
     pub end: Option<End>,
@@ -266,7 +265,6 @@ pub mod conformance {
             topic,
             number,
             after: End::start(topic),
-            dictionary: None,
             entries: Vec::new(),
             end: None,
         }

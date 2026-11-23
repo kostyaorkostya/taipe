@@ -6,7 +6,7 @@ import "taipe/admin/v1/admin.proto";
 
 // One record of a backup or an archive file. A file holds a header, then
 // for a backup the audit records, then each section's start, its entries
-// and dictionaries and its end, then a trailer. Messages here have no `map`
+// and its end, then a trailer. Messages here have no `map`
 // field, so that a build serializes the same records to the same bytes.
 message Record {
   oneof body {
@@ -14,9 +14,8 @@ message Record {
     taipe.admin.v1.AuditRecord audit_record = 2;
     Section section_start = 3;
     Entry entry = 4;
-    Dictionary dictionary = 5;
-    Section section_end = 6;
-    Trailer trailer = 7;
+    Section section_end = 5;
+    Trailer trailer = 6;
   }
 }
 
@@ -64,13 +63,6 @@ message Entry {
 message Stub {
   bytes prefix = 1;
   bytes suffix = 2;
-}
-
-// A dictionary, which applies to the entries after it.
-message Dictionary {
-  // The log's trainable bytes when it was trained.
-  uint64 trained = 1;
-  bytes bytes = 2;
 }
 
 // Ends a file. A file without one was cut short.

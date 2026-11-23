@@ -4,8 +4,6 @@
 
 use std::collections::HashMap;
 
-use bytes::Bytes;
-
 use super::backend::Commit;
 use super::rules::VerifiedLine;
 use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, TopicId};
@@ -36,15 +34,6 @@ impl From<super::Entry> for Entry {
             redacted: entry.redacted,
         }
     }
-}
-
-/// A dictionary as a backup holds it: its place is where it stands among
-/// its section's entries.
-#[derive(Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Dictionary {
-    pub trained: u64,
-    pub bytes: Bytes,
 }
 
 /// What a section's start and its end both name: its topic, and where its

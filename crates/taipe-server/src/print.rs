@@ -82,12 +82,6 @@ impl PrintArgs {
             record::Body::Entry(entry) => {
                 json!({ "entry": Self::entry_json(section::Entry::from_record(entry)?) })
             }
-            record::Body::Dictionary(dictionary) => json!({
-                "dictionary": {
-                    "trained": dictionary.trained,
-                    "bytes_base64": STANDARD.encode(&dictionary.bytes),
-                }
-            }),
             record::Body::SectionEnd(end) => {
                 json!({ "section_end": Self::section_json(Section::from_record(end)?) })
             }

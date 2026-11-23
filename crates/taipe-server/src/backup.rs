@@ -67,12 +67,10 @@ pub fn backup(
     })
 }
 
-/// Returns the bytes a record may take encoded: an entry keeps at most
-/// `line_ceiling` bytes, and a dictionary at most
-/// [`Dictionary::LARGEST`](taipe_core::log::Dictionary::LARGEST).
+/// Returns the bytes a record may take encoded, of an entry that keeps at
+/// most `line_ceiling` bytes.
 pub(crate) fn max_record(line_ceiling: u64) -> u64 {
-    let largest = taipe_core::log::Dictionary::LARGEST as u64;
-    line_ceiling.max(largest).saturating_add(RECORD_OVERHEAD)
+    line_ceiling.saturating_add(RECORD_OVERHEAD)
 }
 
 /// What serving one connection takes besides it and the stores.
@@ -879,21 +877,5 @@ mod tests {
         );
         stopper.write_all(&[0]).unwrap();
         assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
-    }
-
-    #[test]
-    fn a_record_of_the_largest_dictionary_fits_under_any_line_ceiling() {
-        let dictionary = Record {
-            body: Some(record::Body::Dictionary(
-                taipe_core::log::section::Dictionary {
-                    trained: u64::MAX,
-                    bytes: vec![0xff; taipe_core::log::Dictionary::LARGEST].into(),
-                }
-                .into_record(),
-            )),
-        };
-        let encoded = prost::Message::encoded_len(&dictionary) as u64;
-        assert!(max_record(1) >= encoded);
-        assert!(max_record(1 << 30) > 1 << 30);
     }
 }

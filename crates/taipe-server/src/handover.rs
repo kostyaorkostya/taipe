@@ -269,7 +269,6 @@ mod tests {
                 lsn: Lsn(number),
                 topic_chain: topic.seed(),
             },
-            dictionary: None,
             entries: Vec::new(),
             end: None,
         }
