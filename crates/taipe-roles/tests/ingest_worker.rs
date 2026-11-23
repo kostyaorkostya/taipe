@@ -204,6 +204,8 @@ impl Logs for Broken {
         Err(StorageError::new("the disk is gone"))
     }
 
+    fn close(&mut self, _: TopicId) {}
+
     fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
         Err(StorageError::new("the disk is gone"))
     }
@@ -641,6 +643,10 @@ impl Logs for Unremovable {
         Logs::create(&mut self.0, topic)
     }
 
+    fn close(&mut self, topic: TopicId) {
+        self.0.close(topic);
+    }
+
     fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
         Err(StorageError::new("busy"))
     }
@@ -705,6 +711,10 @@ fn a_deleted_or_archived_topic_without_a_log_is_still_asked_to_be_removed() {
 
         fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
             Logs::create(&mut self.0, topic)
+        }
+
+        fn close(&mut self, topic: TopicId) {
+            self.0.close(topic);
         }
 
         fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
@@ -1066,6 +1076,10 @@ impl Logs for StagedUnremovable {
         Logs::create(&mut self.logs, topic)
     }
 
+    fn close(&mut self, topic: TopicId) {
+        self.logs.close(topic);
+    }
+
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
         self.logs.remove(topic)
     }
@@ -1114,4 +1128,147 @@ fn staged_logs_that_cannot_be_listed_or_removed_fail_the_sync_and_are_tried_agai
         assert_eq!(failed, [listable.then_some(OTHER)]);
         assert_eq!(worker.sync().failed.len(), 1);
     }
+}
+
+/// Logs that record which topics' logs are opened and closed, and fail to
+/// open any while `fails` is set.
+struct Watched {
+    logs: MemoryLogs,
+    seen: std::rc::Rc<std::cell::RefCell<(Vec<TopicId>, Vec<TopicId>)>>,
+    fails: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Logs for Watched {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        self.seen.borrow_mut().0.push(topic);
+        if self.fails.get() {
+            return Err(StorageError::new("the disk is gone"));
+        }
+        self.logs.log(topic)
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Logs::create(&mut self.logs, topic)
+    }
+
+    fn close(&mut self, topic: TopicId) {
+        self.seen.borrow_mut().1.push(topic);
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(topic)
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.topics()
+    }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        self.logs.staged(topic)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.move_staged(topic)
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove_staged(topic)
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.staged_topics()
+    }
+}
+
+#[test]
+fn only_the_first_sync_opens_every_live_log_and_it_closes_each() {
+    const ARCHIVED: TopicId = TopicId([3; 16]);
+    const NEW: TopicId = TopicId([4; 16]);
+    let seen = std::rc::Rc::default();
+    let mut logs = Watched {
+        logs: memory(&[TOPIC, OTHER, ARCHIVED]),
+        seen: std::rc::Rc::clone(&seen),
+        fails: std::rc::Rc::default(),
+    };
+    let mut writer = registry(&[TOPIC, OTHER, ARCHIVED]);
+    let end = log::End {
+        lsn: Lsn(7),
+        topic_chain: ARCHIVED.seed(),
+    };
+    writer
+        .apply(Change::ArchiveTopic { id: ARCHIVED, end }, Timestamp(1))
+        .unwrap();
+    let mut reader = writer.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let sync = |worker: &mut Worker<'_>| {
+        let synced = worker.sync();
+        assert!(synced.failed.is_empty(), "{synced:?}");
+        (synced, std::mem::take(&mut *seen.borrow_mut()))
+    };
+
+    let (synced, opened) = sync(&mut worker);
+    assert_eq!(synced.ended_elsewhere.len(), 1);
+    assert_eq!(
+        opened,
+        (vec![ARCHIVED, TOPIC, OTHER], vec![ARCHIVED, TOPIC, OTHER])
+    );
+
+    writer.begin(archiving(TOPIC)).unwrap();
+    let (synced, opened) = sync(&mut worker);
+    assert_eq!(synced.stopped, [TOPIC]);
+    assert_eq!(opened, (vec![ARCHIVED, TOPIC], vec![ARCHIVED]));
+
+    writer.apply(create_topic(NEW), Timestamp(2)).unwrap();
+    let (synced, opened) = sync(&mut worker);
+    assert_eq!((synced.created, synced.stopped), (vec![NEW], vec![]));
+    assert_eq!(synced.resumed, []);
+    assert_eq!(opened, (vec![ARCHIVED], vec![ARCHIVED]));
+
+    writer.end_operation().unwrap();
+    let (synced, opened) = sync(&mut worker);
+    assert_eq!(synced.resumed, [TOPIC]);
+    assert_eq!(opened, (vec![ARCHIVED, TOPIC], vec![ARCHIVED]));
+
+    writer
+        .apply(create_topic(TopicId([5; 16])), Timestamp(3))
+        .unwrap();
+    let (synced, opened) = sync(&mut worker);
+    assert_eq!(synced.created, [TopicId([5; 16])]);
+    assert_eq!(opened, (vec![ARCHIVED], vec![ARCHIVED]));
+}
+
+#[test]
+fn a_sync_that_fails_to_stop_or_resume_a_log_tries_again() {
+    let seen = std::rc::Rc::default();
+    let fails = std::rc::Rc::new(std::cell::Cell::new(true));
+    let mut logs = Watched {
+        logs: memory(&[TOPIC, OTHER]),
+        seen: std::rc::Rc::clone(&seen),
+        fails: std::rc::Rc::clone(&fails),
+    };
+    let mut writer = registry(&[TOPIC, OTHER]);
+    let mut reader = writer.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let sync = |worker: &mut Worker<'_>, failing: bool| {
+        fails.set(failing);
+        let synced = worker.sync();
+        let failed: Vec<_> = synced.failed.iter().map(|(topic, _)| *topic).collect();
+        seen.borrow_mut().0.clear();
+        (synced, failed)
+    };
+
+    assert_eq!(sync(&mut worker, true).1, [Some(TOPIC), Some(OTHER)]);
+    sync(&mut worker, false);
+    assert_eq!(seen.borrow().1, [TOPIC, OTHER, TOPIC, OTHER]);
+
+    writer.begin(archiving(TOPIC)).unwrap();
+    assert_eq!(sync(&mut worker, true).1, [Some(TOPIC)]);
+    assert_eq!(sync(&mut worker, false).0.stopped, [TOPIC]);
+
+    writer.end_operation().unwrap();
+    assert_eq!(sync(&mut worker, true).1, [Some(TOPIC)]);
+    assert_eq!(sync(&mut worker, false).0.resumed, [TOPIC]);
+    assert_eq!(sync(&mut worker, false).0.resumed, []);
 }

@@ -1414,6 +1414,8 @@ impl Logs for FaultyLogs {
         Ok(self.logs.entry(topic).or_insert(log))
     }
 
+    fn close(&mut self, _: TopicId) {}
+
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
         self.logs.remove(&topic);
         Ok(())

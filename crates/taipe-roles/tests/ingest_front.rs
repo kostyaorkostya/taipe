@@ -404,6 +404,10 @@ impl<L: log::Logs> log::Logs for Gated<L> {
         self.logs.create(topic)
     }
 
+    fn close(&mut self, topic: TopicId) {
+        self.logs.close(topic);
+    }
+
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
         self.logs.remove(topic)
     }
@@ -604,6 +608,8 @@ impl log::Logs for ReportingLogs {
     fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
         Err(StorageError::new("these logs create no topic"))
     }
+
+    fn close(&mut self, _: TopicId) {}
 
     fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
         Err(StorageError::new("these logs remove no topic"))

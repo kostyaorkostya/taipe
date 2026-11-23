@@ -68,6 +68,10 @@ impl Logs for SqliteLogs {
         Ok(Self::create(self, topic)?)
     }
 
+    fn close(&mut self, topic: TopicId) {
+        self.logs.remove(&topic);
+    }
+
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
         self.logs.remove(&topic);
         layout::remove_in_place(&log_path(&self.data, topic))
@@ -155,6 +159,10 @@ mod tests {
                 Logs::create(&mut self.logs, topic)
             }
 
+            fn close(&mut self, topic: TopicId) {
+                self.logs.close(topic);
+            }
+
             fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
                 self.logs.remove(topic)
             }
@@ -234,6 +242,19 @@ mod tests {
         let mut wal = log_path(data.path(), TOPIC).into_os_string();
         wal.push("-wal");
         assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_closed_log_is_opened_again_from_its_file() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        logs.create(TOPIC).unwrap();
+        logs.close(TOPIC);
+        assert!(logs.log(TOPIC).unwrap().is_some());
+        fs::remove_dir_all(log_path(data.path(), TOPIC).parent().unwrap()).unwrap();
+        assert!(logs.log(TOPIC).unwrap().is_some());
+        logs.close(TOPIC);
+        assert!(logs.log(TOPIC).unwrap().is_none());
     }
 
     #[test]

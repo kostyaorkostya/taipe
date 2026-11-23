@@ -60,6 +60,15 @@ struct Topics<'a> {
     /// Whether the server runs in restore mode, where a log is created
     /// only with the first batch of its section.
     restoring: bool,
+    stops: Stops,
+}
+
+/// Which live log the worker stopped for an archiving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stops {
+    /// Not known until a sync looks at every live log.
+    Unchecked,
+    Known(Option<(OperationId, TopicId)>),
 }
 
 /// What a [`Worker::sync`] did to the logs.
@@ -152,6 +161,7 @@ impl<'a> Worker<'a> {
                 seen: Registry::default(),
                 unsynced: true,
                 restoring: false,
+                stops: Stops::Unchecked,
             },
             batches,
             outcomes: Outcomes::Unknown,
@@ -495,6 +505,7 @@ impl Topics<'_> {
                 synced.failed.push((Some(topic.id), error));
             }
         }
+        self.sync_stops(&mut synced);
         match self.logs.staged_topics() {
             Ok(staged) => {
                 for topic in staged {
@@ -533,26 +544,6 @@ impl Topics<'_> {
                     logs.create(topic.id)?;
                     synced.created.push(topic.id);
                 }
-                let Some(log) = logs.log(topic.id)? else {
-                    return Ok(());
-                };
-                let stopped = log.stopped()?.map(|stopped| stopped.operation);
-                match operation {
-                    Some(Operation::Archiving {
-                        id,
-                        topic: archived,
-                    }) if archived == topic.id => {
-                        if stopped != Some(id) {
-                            log.stop(id)?;
-                            synced.stopped.push(topic.id);
-                        }
-                    }
-                    _ if stopped.is_some() => {
-                        log.resume()?;
-                        synced.resumed.push(topic.id);
-                    }
-                    _ => {}
-                }
                 Ok(())
             }
             TopicState::Archived(end) => {
@@ -567,6 +558,7 @@ impl Topics<'_> {
                     logs.remove(topic.id)?;
                     synced.removed_archived.push(topic.id);
                 } else {
+                    logs.close(topic.id);
                     synced.ended_elsewhere.push((topic.id, ended));
                 }
                 Ok(())
@@ -579,6 +571,77 @@ impl Topics<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Stops the log of the topic that the operation in progress archives,
+    /// and resumes the one stopped before. Until a sync has done so, it
+    /// looks at every live log, closing each after.
+    fn sync_stops(&mut self, synced: &mut Synced) {
+        let archiving = match self.seen.operation() {
+            Some(Operation::Archiving { id, topic }) => Some((id, topic)),
+            _ => None,
+        };
+        match self.stops {
+            Stops::Known(known) if known == archiving => return,
+            Stops::Known(known) => {
+                let live = |topic| {
+                    self.seen
+                        .topic(topic)
+                        .is_some_and(|topic| topic.state == TopicState::Live)
+                };
+                if let Some((_, topic)) = known.filter(|&(_, topic)| live(topic))
+                    && let Err(error) = Self::stop(self.logs, topic, None, synced)
+                {
+                    synced.failed.push((Some(topic), error));
+                }
+                if let Some((id, topic)) = archiving
+                    && let Err(error) = Self::stop(self.logs, topic, Some(id), synced)
+                {
+                    synced.failed.push((Some(topic), error));
+                }
+            }
+            Stops::Unchecked => {
+                for topic in self.seen.topics() {
+                    if topic.state != TopicState::Live {
+                        continue;
+                    }
+                    let id = archiving
+                        .filter(|&(_, archived)| archived == topic.id)
+                        .map(|(id, _)| id);
+                    if let Err(error) = Self::stop(self.logs, topic.id, id, synced) {
+                        synced.failed.push((Some(topic.id), error));
+                    }
+                    self.logs.close(topic.id);
+                }
+            }
+        }
+        if synced.failed.is_empty() {
+            self.stops = Stops::Known(archiving);
+        }
+    }
+
+    /// Stops the log of `topic` for the archiving `id`, or resumes it if
+    /// `id` is `None`, unless it is so already.
+    fn stop(
+        logs: &mut dyn Logs,
+        topic: TopicId,
+        id: Option<OperationId>,
+        synced: &mut Synced,
+    ) -> Result<(), StorageError> {
+        let Some(log) = logs.log(topic)? else {
+            return Ok(());
+        };
+        if log.stopped()?.map(|stopped| stopped.operation) == id {
+            return Ok(());
+        }
+        if let Some(id) = id {
+            log.stop(id)?;
+            synced.stopped.push(topic);
+        } else {
+            log.resume()?;
+            synced.resumed.push(topic);
+        }
+        Ok(())
     }
 
     /// Returns the topic that `operation` unarchives, if it is an unarchiving.
@@ -600,9 +663,9 @@ impl Topics<'_> {
     /// Stores `batch` of an unarchiving into its topic's staged log, made
     /// anew for the section's first batch, and at the section's end moves
     /// that log into place if it ends at `archived`, or removes it. A last
-    /// batch whose log is in place already, at that end and not stopped, was moved before its outcome
-    /// was recorded; an archived log left in place is stopped, and is
-    /// replaced.
+    /// batch whose log is in place already, at that end and not stopped,
+    /// was moved before its outcome was recorded; an archived log left in
+    /// place is stopped, and is replaced.
     fn unarchive(&mut self, batch: Batch, archived: End) -> Result<Took, NotTaken> {
         let topic = batch.topic;
         if batch.end.is_some_and(|end| end == archived)

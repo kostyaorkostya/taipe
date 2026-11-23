@@ -107,6 +107,7 @@ macro_rules! logs_conformance {
             topics_logs_are_apart,
             removed_log_is_gone_with_its_entries,
             removing_a_topic_without_a_log_changes_nothing,
+            a_closed_log_is_found_again_with_its_entries,
             a_staged_log_moved_into_place_is_the_topics_log,
             a_staged_log_removed_leaves_nothing,
             moving_a_topic_without_a_staged_log_is_refused,
@@ -1322,6 +1323,20 @@ pub fn removing_a_topic_without_a_log_changes_nothing(logs: &mut dyn Logs) {
     assert_eq!(logs.topics().unwrap(), [TOPIC_B]);
 }
 
+pub fn a_closed_log_is_found_again_with_its_entries(logs: &mut dyn Logs) {
+    let head = push(
+        logs.create(TOPIC_A).expect("create"),
+        &stream(1, "a"),
+        "h",
+        A,
+    );
+    logs.close(TOPIC_A);
+    logs.close(TOPIC_B);
+    let log = logs.log(TOPIC_A).unwrap().expect("log");
+    assert_eq!(log.head(&stream(1, "a")).unwrap(), Some(head));
+    assert_eq!(logs.topics().unwrap(), [TOPIC_A]);
+}
+
 fn entries_in(log: &mut dyn LogWrite, stream: &StreamId) -> Option<Head> {
     log.head(stream).expect("head")
 }
@@ -1383,6 +1398,8 @@ impl<L: LogWrite> Logs for OneTopic<L> {
     fn create(&mut self, _: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
         Err(StorageError::new("these logs hold one topic only"))
     }
+
+    fn close(&mut self, _: TopicId) {}
 
     fn remove(&mut self, _: TopicId) -> Result<(), StorageError> {
         Err(StorageError::new("these logs hold one topic only"))
