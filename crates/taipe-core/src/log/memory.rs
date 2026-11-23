@@ -391,6 +391,81 @@ mod tests {
         assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
     }
 
+    /// A log that fails every call to `failing` and answers the others.
+    struct Failing {
+        log: MemoryLog,
+        failing: &'static str,
+    }
+
+    impl Failing {
+        fn check(&self, call: &str) -> Result<(), StorageError> {
+            if call == self.failing {
+                return Err(StorageError::new(call.to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    impl LogWrite for Failing {
+        fn head(&self, stream: &StreamId) -> Result<Option<Head>, StorageError> {
+            self.check("head")?;
+            self.log.head(stream)
+        }
+
+        fn end(&self) -> Result<End, StorageError> {
+            self.check("end")?;
+            LogWrite::end(&self.log)
+        }
+
+        fn digests(
+            &self,
+            stream: &StreamId,
+            generation: u32,
+            offset: u64,
+            count: usize,
+        ) -> Result<Option<Vec<Digest>>, StorageError> {
+            self.check("digests")?;
+            self.log.digests(stream, generation, offset, count)
+        }
+
+        fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+            self.check("store")?;
+            self.log.store(commit)
+        }
+
+        fn trainable(&self) -> Result<Trainable, StorageError> {
+            self.log.trainable()
+        }
+
+        fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, TrainError> {
+            self.log.train(trained, sample)
+        }
+    }
+
+    #[test]
+    fn an_append_fails_with_the_log_and_stores_nothing() {
+        let s = stream(1, "a");
+        for failing in ["end", "head", "digests", "store"] {
+            let mut log = Failing {
+                log: memory_log(),
+                failing: "",
+            };
+            log.append(&s, one("first\n"), &Unredacted).unwrap();
+            log.failing = failing;
+            let append = if failing == "digests" {
+                one("first\n")
+            } else {
+                let head = log.log.head(&s).unwrap().unwrap();
+                let line = Line::Whole(Bytes::from_static(b"second\n"));
+                Append::continuing(head, Harness::from("test"), vec![line])
+            };
+
+            let failed = log.append(&s, append, &Unredacted).unwrap_err();
+            assert_eq!(failed.to_string(), failing);
+            assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn topics_start_their_chains_apart() {
         let one = MemoryLog::new(TopicId([1; 16]));
