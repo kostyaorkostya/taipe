@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package taipe.backup.v1;
+
+import "taipe/admin/v1/admin.proto";
+
+// One record of a backup or an archive file. A file holds a header, then
+// for a backup the audit records, then each section's start, its entries
+// and dictionaries and its end, then a trailer. Messages here have no `map`
+// field, so that a build serializes the same records to the same bytes.
+message Record {
+  oneof body {
+    Header header = 1;
+    taipe.admin.v1.AuditRecord audit_record = 2;
+    Section section_start = 3;
+    Entry entry = 4;
+    Dictionary dictionary = 5;
+    Section section_end = 6;
+    Trailer trailer = 7;
+  }
+}
+
+message Header {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_BACKUP = 1;
+    KIND_ARCHIVE_FILE = 2;
+  }
+  Kind kind = 1;
+  // The format's version, 1.
+  uint32 version = 2;
+}
+
+// Names a section's topic and where its log ends. A section's end repeats
+// its start.
+message Section {
+  // 16 bytes.
+  bytes topic = 1;
+  taipe.admin.v1.LogEnd end = 2;
+}
+
+// An entry as its log keeps it. Its LSN, seq, offset, stored digest and
+// topic chain follow from its place in its section and what it keeps.
+message Entry {
+  // The identity of its stream, 16 bytes.
+  bytes identity = 1;
+  // The path of its stream, as bytes.
+  bytes path = 2;
+  string harness = 3;
+  uint32 generation = 4;
+  // The length of the line the collector read.
+  uint64 len = 5;
+  // The digest of the line the collector read, 32 bytes.
+  bytes digest = 6;
+  oneof kept {
+    // The line, or what redaction left of it.
+    bytes whole = 7;
+    Stub stub = 8;
+  }
+  bool redacted = 9;
+}
+
+// The first and last bytes of a line too long to keep whole.
+message Stub {
+  bytes prefix = 1;
+  bytes suffix = 2;
+}
+
+// A dictionary, which applies to the entries after it.
+message Dictionary {
+  // The log's trainable bytes when it was trained.
+  uint64 trained = 1;
+  bytes bytes = 2;
+}
+
+// Ends a file. A file without one was cut short.
+message Trailer {
+  // The records before the trailer.
+  uint64 records = 1;
+}
