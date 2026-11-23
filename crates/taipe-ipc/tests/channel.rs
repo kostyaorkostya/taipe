@@ -182,6 +182,45 @@ async fn ticks_come_when_due_and_after_requests_in_time_order() {
     assert!(ticking.ticks.is_sorted());
 }
 
+/// A handler that counts its ticks, and those before its first request.
+#[derive(Default)]
+struct Counting {
+    ticks: usize,
+    before_request: Option<usize>,
+}
+
+impl Handler<Echo> for Counting {
+    fn handle<'a>(&mut self, request: Request, reply: Reply<'a, Echo>) -> Result<Sent<'a>, Error> {
+        self.before_request.get_or_insert(self.ticks);
+        dispatch(echo)(request, reply)
+    }
+
+    fn tick(&mut self, _: Instant) -> Result<(), Error> {
+        self.ticks += 1;
+        Ok(())
+    }
+}
+
+#[compio::test]
+async fn a_handler_without_a_next_tick_ticks_only_after_requests() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let mut counting = Counting::default();
+        serve_with(&mut theirs, None, BUILD, MAX, &mut counting).map(|()| counting)
+    });
+    let (client, driver) = Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    compio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+    drop(client);
+    driver.await.unwrap().unwrap();
+    let counting = server.join().unwrap().unwrap();
+    assert_eq!((counting.before_request, counting.ticks), (Some(0), 1));
+}
+
 /// A handler busy for its first `working_ticks` ticks, which counts its ticks
 /// and the ticks before its first request.
 struct Busy {

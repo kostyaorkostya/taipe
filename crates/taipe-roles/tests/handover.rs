@@ -1615,6 +1615,10 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
     let now = std::time::Instant::now();
     assert_eq!(worker.tick_alone(now).failed.len(), 1);
     assert_eq!(worker.next_tick(now), config().sync);
+    assert_eq!(
+        taipe_ipc::Handler::<taipe_roles::ingest::Ingest>::next_tick(&worker, now),
+        Some(config().sync)
+    );
 }
 
 #[test]
