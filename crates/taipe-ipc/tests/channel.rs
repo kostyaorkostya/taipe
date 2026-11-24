@@ -153,7 +153,10 @@ impl Handler<Echo> for Ticking {
     }
 
     fn next_tick(&self, now: Instant) -> Option<Duration> {
-        let due = self.ticks.last().map(|&last| last + Duration::from_millis(5));
+        let due = self
+            .ticks
+            .last()
+            .map(|&last| last + Duration::from_millis(5));
         Some(due.map_or(Duration::ZERO, |due| due.saturating_duration_since(now)))
     }
 }
