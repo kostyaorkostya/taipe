@@ -1016,7 +1016,7 @@ fn a_restore_refuses_a_section_of_a_topic_not_live_or_not_from_its_start() {
                 entries: entries[..2].to_vec(),
                 ..first_batch(section)
             }),
-            "not at LSN 6 as it names",
+            "not at the LSN and topic chain it names, LSN 6",
         ),
     ];
     for (batch, said) in cases {

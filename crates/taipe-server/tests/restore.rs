@@ -195,7 +195,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     for (path, said) in [
         (&archive, "is not a backup"),
         (&missing, "has no section stored to its end"),
-        (&short, "does not end at LSN"),
+        (&short, "does not end at the LSN and topic chain it names"),
         (&cut, "cannot read the file"),
     ] {
         let (dir, server) = restoring();

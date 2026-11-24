@@ -166,7 +166,8 @@ impl<'a> Backup<'a> {
             Operation::Unarchiving { topic, end, .. } if topic == section.topic => {
                 if end != section.end {
                     return Err(Failure::Invalid(format!(
-                        "the section ends at LSN {}, not where the topic was archived, LSN {}",
+                        "the section ends at LSN {}, not at the LSN and topic chain the topic \
+                         was archived at, LSN {}",
                         section.end.lsn.0, end.lsn.0
                     )));
                 }
@@ -242,7 +243,7 @@ impl<'a> Backup<'a> {
                 let end = Section::from_record(end).map_err(|error| invalid(&error))?;
                 if end != storing.section || storing.fold.end() != end.end {
                     return Err(Failure::Invalid(format!(
-                        "the section does not end at LSN {}",
+                        "the section does not end at the LSN and topic chain it names, LSN {}",
                         storing.section.end.lsn.0
                     )));
                 }

@@ -704,7 +704,8 @@ impl Topics<'_> {
         } else {
             self.logs.remove_staged(topic)?;
             Err(NotTaken::Refused(format!(
-                "the section ends at LSN {}, not where the topic was archived, LSN {}",
+                "the section ends at LSN {}, not at the LSN and topic chain the topic was \
+                 archived at, LSN {}",
                 ended.lsn.0, archived.lsn.0
             )))
         }
@@ -734,7 +735,7 @@ impl Topics<'_> {
         };
         match end {
             Some(end) if end != ended => Err(NotTaken::Refused(format!(
-                "the section ends at LSN {}, not at LSN {} as it names",
+                "the section ends at LSN {}, not at the LSN and topic chain it names, LSN {}",
                 ended.lsn.0, end.lsn.0
             ))),
             end => Ok(Took {

@@ -479,7 +479,10 @@ async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused
     for (name, said) in [
         ("elsewhere", "not an archive file of the topic"),
         ("earlier", "not an archive file of the topic"),
-        ("changed", "does not end at LSN 5"),
+        (
+            "changed",
+            "does not end at the LSN and topic chain it names, LSN 5",
+        ),
         (
             "malformed",
             "the file holds a malformed record: an id is not 16 bytes",
