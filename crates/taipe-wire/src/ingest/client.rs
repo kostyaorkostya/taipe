@@ -9,7 +9,7 @@ use taipe_proto::ingest::v1::{
 };
 
 use super::{
-    AppendFailure, Error, Failure, Hello, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
+    AppendFailure, Error, Failure, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
     ShapeError, Violation, Wire, path_bytes,
 };
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
@@ -18,7 +18,7 @@ use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 pub struct IngestClient {
     reader: MessageReader,
     out: Vec<u8>,
-    hello: Option<Hello>,
+    limits: Limits,
     next_id: u64,
     pending: VecDeque<(u64, Kind)>,
     finished: bool,
@@ -33,7 +33,6 @@ enum Kind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    Hello(Hello),
     Head {
         id: u64,
         answer: Result<Option<log::Head>, Failure>,
@@ -49,7 +48,7 @@ pub enum Event {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
-    #[error("no hello yet, at the cap on requests in flight, or finished")]
+    #[error("at the cap on requests in flight, or finished")]
     NotReady,
     #[error(transparent)]
     Shape(#[from] ShapeError),
@@ -61,24 +60,19 @@ pub enum SendError {
     HarnessTooLong,
 }
 
-impl Default for IngestClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl IngestClient {
     /// Field of `AppendData` in `IngestClientMessage`, and of the bytes in
     /// `AppendData`, as `ingest.proto` numbers them.
     const DATA_FIELD: u32 = 2;
     const DATA_BYTES_FIELD: u32 = 1;
 
+    /// Opens a connection whose reply announced `limits`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(limits: Limits) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
-            hello: None,
+            limits,
             next_id: 0,
             pending: VecDeque::new(),
             finished: false,
@@ -101,18 +95,11 @@ impl IngestClient {
         }
     }
 
-    #[must_use]
-    pub fn hello(&self) -> Option<Hello> {
-        self.hello
-    }
-
-    /// Returns whether a request can be sent now: the hello has arrived, the
-    /// cap on requests in flight leaves room, and neither side has ended.
+    /// Returns whether a request can be sent now: the cap on requests in
+    /// flight leaves room, and neither side has ended.
     #[must_use]
     pub fn can_send(&self) -> bool {
-        self.hello.is_some_and(|hello| {
-            !self.finished && !self.ended && self.pending.len() < hello.max_in_flight as usize
-        })
+        !self.finished && !self.ended && self.pending.len() < self.limits.max_in_flight as usize
     }
 
     /// Returns whether the server's `End` arrived.
@@ -152,15 +139,15 @@ impl IngestClient {
     /// request without its data does not fit one message. Nothing is sent
     /// then.
     pub fn append(&mut self, path: &Path, append: &log::Append) -> Result<u64, SendError> {
-        let Some(hello) = self.hello.filter(|_| self.can_send()) else {
+        if !self.can_send() {
             return Err(SendError::NotReady);
-        };
+        }
         let path = checked_path(path)?;
         if append.harness.0.len() > MAX_HARNESS {
             return Err(SendError::HarnessTooLong);
         }
         let shapes: Vec<Shape> = append.lines.iter().map(Shape::of).collect();
-        Shape::check_all(&shapes, hello.line_ceiling)?;
+        Shape::check_all(&shapes, self.limits.line_ceiling)?;
         let id = self.next_id;
         self.send_request(
             id,
@@ -230,15 +217,6 @@ impl IngestClient {
 
     fn receive(&mut self, message: IngestServerMessage) -> Result<Event, Violation> {
         match message.body.ok_or(Violation::UnknownBody)? {
-            ingest_server_message::Body::Hello(_) if self.hello.is_some() => {
-                Err(Violation::SecondHello)
-            }
-            ingest_server_message::Body::Hello(announced) => {
-                let announced = Hello::try_from(announced)?;
-                self.hello = Some(announced);
-                Ok(Event::Hello(announced))
-            }
-            _ if self.hello.is_none() => Err(Violation::NoHello),
             ingest_server_message::Body::Response(response) => self.response(response),
             ingest_server_message::Body::End(end) => {
                 self.ended = true;

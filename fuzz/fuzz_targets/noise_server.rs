@@ -1,13 +1,21 @@
 #![no_main]
 
+use std::fmt::Debug;
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
 use taipe_wire::noise::{
-    ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey, ServerKeys, Transport,
+    ClientHandshake, Hello, KEY_LEN, Limits, ServerHandshake, ServerKey, ServerKeys, Transport,
 };
+use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
+
+const INGEST: ingest::Limits = ingest::Limits {
+    line_ceiling: 1 << 20,
+    max_in_flight: 8,
+};
+const QUERY: query::Limits = query::Limits { max_in_flight: 3 };
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -37,8 +45,7 @@ static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
 /// draws ML-KEM and Elligator2 keys, which would dominate every run.
 static HELLOS: LazyLock<[(Vec<u8>, [u8; KEY_LEN]); 2]> = LazyLock::new(|| {
     [&*SERVER, &*PREVIOUS].map(|server| {
-        let hello = ClientHandshake::start(
-            "ingest",
+        let hello = ClientHandshake::<ingest::Limits>::start(
             &CLIENT.private,
             &server.public,
             jiff::Timestamp::now(),
@@ -92,7 +99,7 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn raw_hello(bytes: &[u8], piece: usize) {
-    let mut server = ServerHandshake::new("ingest", &KEYS);
+    let mut server = ServerHandshake::<ingest::Limits>::new(&KEYS);
     deliver(bytes, piece, |chunk| {
         server.push(chunk);
         assert!(!matches!(server.hello(), Hello::Arrived { .. }));
@@ -108,7 +115,7 @@ fn mutated_hello(input: &[u8], piece: usize) {
     let (genuine, pinned) = &HELLOS[usize::from(which & 1)];
     let mut hello = genuine.clone();
     mutate(&mut hello, ops);
-    let mut server = ServerHandshake::new("ingest", &KEYS);
+    let mut server = ServerHandshake::<ingest::Limits>::new(&KEYS);
     deliver(&hello, piece, |chunk| server.push(chunk));
     if let Hello::Arrived { server, .. } = server.hello() {
         assert_eq!(hello, *genuine, "only the genuine hello arrives");
@@ -116,14 +123,19 @@ fn mutated_hello(input: &[u8], piece: usize) {
     }
 }
 
-/// Reads `input` as a byte giving how many of the rest are data, the data,
-/// cut into writes at each zero byte, then the mutations of the frames.
+/// Reads `input` as a byte whose low bit picks the service, a byte giving
+/// how many of the rest are data, the data, cut into writes at each zero
+/// byte, then the mutations of the frames.
 fn mutated_frames(input: &[u8], piece: usize) {
-    let Some((&split, rest)) = input.split_first() else {
+    let [service, split, rest @ ..] = input else {
         return;
     };
-    let (data, ops) = rest.split_at(usize::from(split).min(rest.len()));
-    let (mut client, mut server) = session();
+    let (data, ops) = rest.split_at(usize::from(*split).min(rest.len()));
+    let (mut client, mut server) = if service & 1 == 0 {
+        session(&INGEST)
+    } else {
+        session(&QUERY)
+    };
     let mut frames = Vec::new();
     for write in data.split(|&byte| byte == 0) {
         client.seal(write, &mut frames).unwrap();
@@ -141,14 +153,23 @@ fn mutated_frames(input: &[u8], piece: usize) {
     assert!(sent.starts_with(&opened), "only data that was sent opens");
 }
 
-fn raw_reply(bytes: &[u8], piece: usize) {
-    let (mut client, _) = ClientHandshake::start(
-        "ingest",
-        &CLIENT.private,
-        &SERVER.public,
-        jiff::Timestamp::now(),
-    )
-    .unwrap();
+/// Reads `input` as a byte whose low bit picks the service, then the bytes
+/// its client reads as message 2.
+fn raw_reply(input: &[u8], piece: usize) {
+    let Some((&service, bytes)) = input.split_first() else {
+        return;
+    };
+    if service & 1 == 0 {
+        raw_reply_to::<ingest::Limits>(bytes, piece);
+    } else {
+        raw_reply_to::<query::Limits>(bytes, piece);
+    }
+}
+
+fn raw_reply_to<L: Limits>(bytes: &[u8], piece: usize) {
+    let (mut client, _) =
+        ClientHandshake::<L>::start(&CLIENT.private, &SERVER.public, jiff::Timestamp::now())
+            .unwrap();
     for chunk in bytes.chunks(piece) {
         client.push(chunk);
         match client.finish() {
@@ -159,18 +180,17 @@ fn raw_reply(bytes: &[u8], piece: usize) {
     }
 }
 
-/// Returns a client's and a server's ends of a fresh session.
-fn session() -> (Transport, Transport) {
-    let (mut client, hello) = ClientHandshake::start(
-        "ingest",
-        &CLIENT.private,
-        &SERVER.public,
-        jiff::Timestamp::now(),
-    )
-    .unwrap();
-    let mut server = ServerHandshake::new("ingest", &KEYS);
+/// Returns a client's and a server's ends of a fresh session of `L`'s
+/// service, whose reply announced `limits`.
+fn session<L: Limits + PartialEq + Debug>(limits: &L) -> (Transport, Transport) {
+    let (mut client, hello) =
+        ClientHandshake::<L>::start(&CLIENT.private, &SERVER.public, jiff::Timestamp::now())
+            .unwrap();
+    let mut server = ServerHandshake::<L>::new(&KEYS);
     server.push(&hello);
-    let (server, reply) = server.accept().unwrap();
+    let (server, reply) = server.accept(limits).unwrap();
     client.push(&reply);
-    (client.finish().unwrap().unwrap(), server)
+    let (client, announced) = client.finish().unwrap().unwrap();
+    assert_eq!(&announced, limits);
+    (client, server)
 }

@@ -2,12 +2,20 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
 use taipe_wire::noise::{
-    ClientHandshake, Hello, KEY_LEN, ServerHandshake, ServerKey, ServerKeys, Transport,
-    TransportError,
+    ClientHandshake, HandshakeError, Hello, KEY_LEN, Limits, ServerHandshake, ServerKey,
+    ServerKeys, Transport, TransportError,
 };
+use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+const LIMITS: ingest::Limits = ingest::Limits {
+    line_ceiling: 1 << 20,
+    max_in_flight: 8,
+};
+
+type Client = ClientHandshake<ingest::Limits>;
+type Server = ServerHandshake<ingest::Limits>;
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -32,18 +40,16 @@ fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_second(1_800_000_000).unwrap()
 }
 
-/// Runs a handshake between a client of `client_service` that pins
-/// `pinned` and a server of `ingest`, and returns the server's handshake once
-/// message 1 has reached it.
-fn hello_to(
+/// Runs a handshake between a client of `L`'s service that pins `pinned`
+/// and a server of `ingest`, and returns the server's handshake once message
+/// 1 has reached it.
+fn hello_to<L: Limits>(
     client: &Keys,
     pinned: &[u8; KEY_LEN],
     server: &Keys,
-    client_service: &str,
-) -> (ClientHandshake, ServerHandshake) {
-    let (client, hello) =
-        ClientHandshake::start(client_service, &client.private, pinned, now()).unwrap();
-    let mut server = ServerHandshake::new("ingest", &serving(server));
+) -> (ClientHandshake<L>, Server) {
+    let (client, hello) = ClientHandshake::start(&client.private, pinned, now()).unwrap();
+    let mut server = Server::new(&serving(server));
     server.push(&hello);
     (client, server)
 }
@@ -52,15 +58,17 @@ fn hello_to(
 /// `first` having arrived with its reply.
 fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (client_keys, server_keys) = (keys(), keys());
-    let (mut client, server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
+    let (mut client, server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
     assert!(matches!(
         server.hello(),
         Hello::Arrived { key, timestamp, .. } if key == client_keys.public && timestamp == now()
     ));
-    let (mut server, mut reply) = server.accept().unwrap();
+    let (mut server, mut reply) = server.accept(&LIMITS).unwrap();
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let mut client = client.finish().unwrap().expect("the reply arrived whole");
+    let (mut client, limits) = client.finish().unwrap().expect("the reply arrived whole");
+    assert_eq!(limits, LIMITS);
     let mut data = Vec::new();
     client.open(&mut data).unwrap();
     (client, server, data)
@@ -83,8 +91,9 @@ fn a_handshake_names_the_clients_key_and_clock_and_carries_data_after_it() {
 #[test]
 fn the_client_waits_for_all_of_the_reply() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (mut client, server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
-    let (_, reply) = server.accept().unwrap();
+    let (mut client, server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
+    let (_, reply) = server.accept(&LIMITS).unwrap();
     client.push(&reply[..reply.len() - 1]);
     assert!(client.finish().unwrap().is_none());
     client.push(&reply[reply.len() - 1..]);
@@ -94,11 +103,12 @@ fn the_client_waits_for_all_of_the_reply() {
 #[test]
 fn a_hello_for_another_service_is_discarded() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, mut server) = hello_to(&client_keys, &server_keys.public, &server_keys, "query");
+    let (_, mut server) =
+        hello_to::<query::Limits>(&client_keys, &server_keys.public, &server_keys);
     assert_eq!(server.hello(), Hello::Discarding);
     server.push(b"anything more");
     assert_eq!(server.hello(), Hello::Discarding);
-    assert!(server.accept().is_err());
+    assert!(server.accept(&LIMITS).is_err());
 }
 
 /// The length is masked with the pinned key, so this server reads a garbage
@@ -106,7 +116,7 @@ fn a_hello_for_another_service_is_discarded() {
 #[test]
 fn a_hello_to_another_servers_key_is_never_accepted() {
     let (client_keys, server_keys, other) = (keys(), keys(), keys());
-    let (_, mut server) = hello_to(&client_keys, &other.public, &server_keys, "ingest");
+    let (_, mut server) = hello_to::<ingest::Limits>(&client_keys, &other.public, &server_keys);
     for _ in 0..u16::MAX {
         assert!(!matches!(server.hello(), Hello::Arrived { .. }));
         if server.hello() == Hello::Discarding {
@@ -120,7 +130,8 @@ fn a_hello_to_another_servers_key_is_never_accepted() {
 #[test]
 fn bytes_after_the_hello_are_discarded_with_it() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, mut server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
+    let (_, mut server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
     assert!(matches!(server.hello(), Hello::Arrived { .. }));
     server.push(b"x");
     assert_eq!(server.hello(), Hello::Discarding);
@@ -129,10 +140,11 @@ fn bytes_after_the_hello_are_discarded_with_it() {
 #[test]
 fn a_refused_hello_is_discarded() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, mut server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
+    let (_, mut server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
     server.refuse();
     assert_eq!(server.hello(), Hello::Discarding);
-    assert!(server.accept().is_err());
+    assert!(server.accept(&LIMITS).is_err());
 }
 
 #[test]
@@ -140,7 +152,7 @@ fn hellos_vary_in_length() {
     let (client_keys, server_keys) = (keys(), keys());
     let lengths: std::collections::BTreeSet<usize> = (0..16)
         .map(|_| {
-            ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
+            Client::start(&client_keys.private, &server_keys.public, now())
                 .unwrap()
                 .1
                 .len()
@@ -153,9 +165,7 @@ fn hellos_vary_in_length() {
 fn hellos_fill_their_representatives_high_bits() {
     let (client_keys, server_keys) = (keys(), keys());
     let high = Vec::from_fn(128, |_| {
-        let (_, hello) =
-            ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
-                .unwrap();
+        let (_, hello) = Client::start(&client_keys.private, &server_keys.public, now()).unwrap();
         hello[31] >> 6
     });
     for bit in [0, 1] {
@@ -257,16 +267,16 @@ fn a_hello_longer_than_any_is_discarded_from_its_header() {
     let server_keys = keys();
     let (_, longest) = (0..64)
         .map(|_| {
-            ClientHandshake::start("ingest", &keys().private, &server_keys.public, now())
+            Client::start(&keys().private, &server_keys.public, now())
                 .unwrap()
                 .1
                 .len()
         })
         .fold((0, 0), |(_, longest), len| (0, longest.max(len)));
-    let mut server = ServerHandshake::new("ingest", &serving(&server_keys));
+    let mut server = Server::new(&serving(&server_keys));
     server.push(&header(&server_keys.public, u16::MAX));
     assert_eq!(server.hello(), Hello::Discarding);
-    let mut server = ServerHandshake::new("ingest", &serving(&server_keys));
+    let mut server = Server::new(&serving(&server_keys));
     let fits = u16::try_from(longest - KEY_LEN - 2).unwrap();
     server.push(&header(&server_keys.public, fits));
     assert_eq!(server.hello(), Hello::Pending);
@@ -302,11 +312,24 @@ proptest! {
 #[test]
 fn a_finished_client_handshake_cannot_finish_again() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (mut client, server) = hello_to(&client_keys, &server_keys.public, &server_keys, "ingest");
-    let (_, reply) = server.accept().unwrap();
+    let (mut client, server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
+    let (_, reply) = server.accept(&LIMITS).unwrap();
     client.push(&reply);
     assert!(client.finish().unwrap().is_some());
     assert!(client.finish().is_err());
+}
+
+#[test]
+fn a_tampered_reply_fails_to_decrypt() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, server) =
+        hello_to::<ingest::Limits>(&client_keys, &server_keys.public, &server_keys);
+    let (_, mut reply) = server.accept(&LIMITS).unwrap();
+    let last = reply.len() - 1;
+    reply[last] ^= 1;
+    client.push(&reply);
+    assert!(matches!(client.finish(), Err(HandshakeError::Noise(_))));
 }
 
 #[test]
@@ -319,18 +342,140 @@ fn hello_lengths_are_bounded_by_the_shortest_and_longest_hello() {
         (2295, Hello::Pending),
         (2296, Hello::Discarding),
     ] {
-        let mut server = ServerHandshake::new("ingest", &key);
+        let mut server = Server::new(&key);
         server.push(&header(&server_keys.public, rest));
         assert_eq!(server.hello(), expected, "a rest of {rest} bytes");
+    }
+}
+
+/// Runs a handshake of `L`'s service whose reply announces `limits`, and
+/// returns the reply with what the client makes of it.
+fn announce<L: Limits>(limits: &L) -> (Vec<u8>, Result<L, HandshakeError>) {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, hello) =
+        ClientHandshake::<L>::start(&client_keys.private, &server_keys.public, now()).unwrap();
+    let mut server = ServerHandshake::<L>::new(&serving(&server_keys));
+    server.push(&hello);
+    let (_, reply) = server.accept(limits).unwrap();
+    client.push(&reply);
+    let read = client
+        .finish()
+        .map(|finished| finished.expect("the reply arrived whole").1);
+    (reply, read)
+}
+
+const QUERY_LIMITS: query::Limits = query::Limits { max_in_flight: 3 };
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn a_reply_carries_the_limits_its_server_announces(
+        line_ceiling in 1..=u64::MAX,
+        max_in_flight in 1..=u32::MAX,
+    ) {
+        let ingest = ingest::Limits { line_ceiling, max_in_flight };
+        prop_assert_eq!(announce(&ingest).1.unwrap(), ingest);
+        let query = query::Limits { max_in_flight };
+        prop_assert_eq!(announce(&query).1.unwrap(), query);
+    }
+}
+
+#[test]
+fn limits_are_written_big_endian_ceiling_first() {
+    let ingest = ingest::Limits {
+        line_ceiling: 0x0102_0304_0506_0708,
+        max_in_flight: 0x090a_0b0c,
+    };
+    let mut bytes = [0; 12];
+    ingest.write(&mut bytes);
+    assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(ingest::Limits::read(&bytes), Some(ingest));
+
+    let query = query::Limits {
+        max_in_flight: 0x090a_0b0c,
+    };
+    let mut bytes = [0; 4];
+    query.write(&mut bytes);
+    assert_eq!(bytes, [9, 10, 11, 12]);
+    assert_eq!(query::Limits::read(&bytes), Some(query));
+}
+
+#[test]
+fn a_reply_announcing_a_zero_limit_is_malformed() {
+    for zero in [
+        ingest::Limits {
+            line_ceiling: 0,
+            ..LIMITS
+        },
+        ingest::Limits {
+            max_in_flight: 0,
+            ..LIMITS
+        },
+    ] {
+        assert!(
+            matches!(announce(&zero).1, Err(HandshakeError::Malformed)),
+            "{zero:?}"
+        );
+    }
+    assert!(matches!(
+        announce(&query::Limits { max_in_flight: 0 }).1,
+        Err(HandshakeError::Malformed)
+    ));
+}
+
+/// Returns the rests of 32 replies of `L`'s service announcing `limits`.
+fn reply_rests<L: Limits>(limits: &L) -> std::collections::BTreeSet<usize> {
+    (0..32)
+        .map(|_| announce(limits).0.len() - KEY_LEN - 2)
+        .collect()
+}
+
+#[test]
+fn replies_vary_in_length_between_their_services_shortest_and_longest() {
+    let ingest = reply_rests(&LIMITS);
+    assert!(ingest.len() > 1, "{ingest:?}");
+    assert!(
+        ingest.iter().all(|rest| (1164..=2187).contains(rest)),
+        "{ingest:?}"
+    );
+    let query = reply_rests(&QUERY_LIMITS);
+    assert!(query.len() > 1, "{query:?}");
+    assert!(
+        query.iter().all(|rest| (1156..=2179).contains(rest)),
+        "{query:?}"
+    );
+}
+
+/// Returns what a client of `L`'s service makes of a reply whose header says
+/// its rest is `rest` bytes: whether it waits for the rest, or why it fails.
+fn reply_header_to<L: Limits>(rest: u16) -> Result<(), HandshakeError> {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, _) =
+        ClientHandshake::<L>::start(&client_keys.private, &server_keys.public, now()).unwrap();
+    client.push(&header(&server_keys.public, rest));
+    client.finish().map(|finished| assert!(finished.is_none()))
+}
+
+#[test]
+fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
+    for (rest, waits) in [(1163, false), (1164, true), (2187, true), (2188, false)] {
+        let read = reply_header_to::<ingest::Limits>(rest);
+        assert_eq!(read.is_ok(), waits, "an ingest reply's rest of {rest}");
+        assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
+    }
+    for (rest, waits) in [(1155, false), (1156, true), (2179, true), (2180, false)] {
+        let read = reply_header_to::<query::Limits>(rest);
+        assert_eq!(read.is_ok(), waits, "a query reply's rest of {rest}");
+        assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
     }
 }
 
 #[test]
 fn a_hello_arriving_a_byte_at_a_time_arrives() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) =
-        ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now()).unwrap();
-    let mut server = ServerHandshake::new("ingest", &serving(&server_keys));
+    let (_, hello) = Client::start(&client_keys.private, &server_keys.public, now()).unwrap();
+    let mut server = Server::new(&serving(&server_keys));
     for (i, byte) in hello.iter().enumerate() {
         assert_eq!(server.hello(), Hello::Pending, "before byte {i}");
         server.push(std::slice::from_ref(byte));
@@ -341,7 +486,7 @@ fn a_hello_arriving_a_byte_at_a_time_arrives() {
     ));
 }
 
-fn hash_of(server: &ServerHandshake) -> [u8; 32] {
+fn hash_of(server: &Server) -> [u8; 32] {
     match server.hello() {
         Hello::Arrived { hash, .. } => hash,
         other => panic!("no hello arrived: {other:?}"),
@@ -351,9 +496,9 @@ fn hash_of(server: &ServerHandshake) -> [u8; 32] {
 #[test]
 fn hellos_differ_in_their_hash_and_a_replay_repeats_it() {
     let (client_keys, server_keys) = (keys(), keys());
-    let server = || ServerHandshake::new("ingest", &serving(&server_keys));
+    let server = || Server::new(&serving(&server_keys));
     let hello = || {
-        ClientHandshake::start("ingest", &client_keys.private, &server_keys.public, now())
+        Client::start(&client_keys.private, &server_keys.public, now())
             .unwrap()
             .1
     };
@@ -407,18 +552,18 @@ fn a_hello_to_each_key_arrives_through_it_and_completes() {
     let both = serving_both(&primary, &previous);
     for pinned in [&primary, &previous] {
         let (mut client, hello) =
-            ClientHandshake::start("ingest", &client_keys.private, &pinned.public, now()).unwrap();
-        let mut server = ServerHandshake::new("ingest", &both);
+            Client::start(&client_keys.private, &pinned.public, now()).unwrap();
+        let mut server = Server::new(&both);
         server.push(&hello);
         assert!(matches!(
             server.hello(),
             Hello::Arrived { key, server, .. }
                 if key == client_keys.public && server == pinned.public
         ));
-        let (mut server, mut reply) = server.accept().unwrap();
+        let (mut server, mut reply) = server.accept(&LIMITS).unwrap();
         server.seal(b"first", &mut reply).unwrap();
         client.push(&reply);
-        let mut client = client.finish().unwrap().expect("the reply arrived whole");
+        let (mut client, _) = client.finish().unwrap().expect("the reply arrived whole");
         let mut data = Vec::new();
         client.open(&mut data).unwrap();
         assert_eq!(data, b"first");
@@ -428,9 +573,8 @@ fn a_hello_to_each_key_arrives_through_it_and_completes() {
 #[test]
 fn a_hello_to_neither_key_is_discarded() {
     let (client_keys, primary, previous, other) = (keys(), keys(), keys(), keys());
-    let (_, hello) =
-        ClientHandshake::start("ingest", &client_keys.private, &other.public, now()).unwrap();
-    let mut server = ServerHandshake::new("ingest", &serving_both(&primary, &previous));
+    let (_, hello) = Client::start(&client_keys.private, &other.public, now()).unwrap();
+    let mut server = Server::new(&serving_both(&primary, &previous));
     server.push(&hello);
     let longest = [&primary, &previous]
         .map(|key| wire_len_to(&key.public, &hello))
@@ -447,15 +591,14 @@ fn a_hello_to_neither_key_is_discarded() {
 #[test]
 fn a_hello_arrives_whatever_length_it_has_under_the_other_key() {
     let (client_keys, pinned) = (keys(), keys());
-    let (_, hello) =
-        ClientHandshake::start("ingest", &client_keys.private, &pinned.public, now()).unwrap();
+    let (_, hello) = Client::start(&client_keys.private, &pinned.public, now()).unwrap();
     let shorter = decoy(&pinned, &hello, |decoy, real| decoy < real);
     let longer = decoy(&pinned, &hello, |decoy, real| decoy > real);
     for decoy in [&shorter, &longer] {
         for keys in [serving_both(decoy, &pinned), serving_both(&pinned, decoy)] {
-            let mut whole = ServerHandshake::new("ingest", &keys);
+            let mut whole = Server::new(&keys);
             whole.push(&hello);
-            let mut bytewise = ServerHandshake::new("ingest", &keys);
+            let mut bytewise = Server::new(&keys);
             for byte in &hello {
                 assert_eq!(bytewise.hello(), Hello::Pending);
                 bytewise.push(std::slice::from_ref(byte));
@@ -473,10 +616,9 @@ fn a_hello_arrives_whatever_length_it_has_under_the_other_key() {
 #[test]
 fn bytes_after_a_hello_rule_out_its_key_while_another_waits() {
     let (client_keys, pinned) = (keys(), keys());
-    let (_, hello) =
-        ClientHandshake::start("ingest", &client_keys.private, &pinned.public, now()).unwrap();
+    let (_, hello) = Client::start(&client_keys.private, &pinned.public, now()).unwrap();
     let longer = decoy(&pinned, &hello, |decoy, real| decoy > real);
-    let mut server = ServerHandshake::new("ingest", &serving_both(&pinned, &longer));
+    let mut server = Server::new(&serving_both(&pinned, &longer));
     let mut sent = hello.clone();
     sent.push(0);
     server.push(&sent);
@@ -490,12 +632,12 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
     let (client_keys, primary, previous) = (keys(), keys(), keys());
     let both = serving_both(&primary, &previous);
     let arrived = |hello: &[u8]| {
-        let mut server = ServerHandshake::new("ingest", &both);
+        let mut server = Server::new(&both);
         server.push(hello);
         hash_of(&server)
     };
     let to = |server: &Keys| {
-        ClientHandshake::start("ingest", &client_keys.private, &server.public, now())
+        Client::start(&client_keys.private, &server.public, now())
             .unwrap()
             .1
     };

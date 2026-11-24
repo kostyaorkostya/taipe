@@ -284,7 +284,7 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(taipe_wire::query::SERVICE, keys, acl, config.accepting),
+            gate: Gate::new(keys, acl, config.accepting),
             config,
             work,
             by_identity: RefCell::default(),
@@ -498,8 +498,16 @@ impl Front {
 }
 
 impl shared::Front for Front {
+    type Limits = wire::Limits;
+
     fn gate(&self) -> &Gate {
         &self.gate
+    }
+
+    fn limits(&self) -> wire::Limits {
+        wire::Limits {
+            max_in_flight: self.config.max_in_flight.get(),
+        }
     }
 
     async fn established(
@@ -510,10 +518,11 @@ impl shared::Front for Front {
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
-        let hello = wire::Hello {
-            max_in_flight: self.config.max_in_flight.get(),
-        };
-        let connection = Rc::new(Connection::new(QueryServer::new(hello), transport, reply));
+        let connection = Rc::new(Connection::new(
+            QueryServer::new(self.limits()),
+            transport,
+            reply,
+        ));
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
             return self.drive(identity, &connection, reader, writer).await;

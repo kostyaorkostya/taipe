@@ -26,7 +26,7 @@ use taipe_core::log::IdentityId;
 use taipe_core::registry::PublicKey;
 use taipe_ipc::Client;
 use taipe_wire::message::MAX_MESSAGE;
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKeys, Transport};
+use taipe_wire::noise::{Hello, Limits, ServerHandshake, ServerKeys, Transport};
 use tracing::{debug, info, warn};
 
 use crate::acl::{self, Acl};
@@ -212,7 +212,6 @@ impl Accepting {
 /// The state of a front that its connections share, whatever protocol they
 /// speak past the handshake.
 pub(crate) struct Gate {
-    service: &'static str,
     keys: ServerKeys,
     /// Identities reported as reaching the server through a previous key.
     on_previous: RefCell<HashSet<IdentityId>>,
@@ -230,15 +229,9 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Answers hellos to `service` with `keys` once `acl` allows them.
-    pub fn new(
-        service: &'static str,
-        keys: ServerKeys,
-        acl: Client<Acl>,
-        accepting: Accepting,
-    ) -> Self {
+    /// Answers hellos with `keys` once `acl` allows them.
+    pub fn new(keys: ServerKeys, acl: Client<Acl>, accepting: Accepting) -> Self {
         Self {
-            service,
             keys,
             on_previous: RefCell::default(),
             acl,
@@ -270,11 +263,16 @@ impl Gate {
 /// A front past the handshake: what it does with each connection its gate
 /// lets in.
 pub(crate) trait Front: 'static {
+    type Limits: Limits;
+
     fn gate(&self) -> &Gate;
 
+    /// Returns the limits each reply announces.
+    fn limits(&self) -> Self::Limits;
+
     /// Serves the connection of `identity`, whose handshake just completed,
-    /// until it ends. `reply` is handshake message 2, to send with the first
-    /// frame.
+    /// until it ends. `reply` is handshake message 2, to send before the
+    /// first frame.
     fn established(
         &self,
         identity: IdentityId,
@@ -379,7 +377,9 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         let served = async {
             let (mut reader, writer) = stream.split();
-            let handshake = compio::time::timeout_at(deadline, gate.handshake(&mut reader));
+            let limits = self.limits();
+            let handshake =
+                compio::time::timeout_at(deadline, gate.handshake(&mut reader, &limits));
             let established = match select(pin!(handshake), gate.stopping.clone().wait()).await {
                 Either::Left((Ok(established), _)) => established?,
                 Either::Left((Err(_), _)) | Either::Right(_) => None,
@@ -399,15 +399,17 @@ pub(crate) trait Front: 'static {
 }
 
 impl Gate {
-    /// Reads the client's hello and, if the ACL server allows the key and
-    /// clock, returns the identity with the transport and message 2. A hello
-    /// that is bad or refused gets no reply: everything after it is read and
-    /// discarded until the client hangs up, when this returns `None`.
-    async fn handshake(
+    /// Reads the client's hello to the listener of `L`'s service and, if the
+    /// ACL server allows the key and clock, returns the identity with the
+    /// transport and message 2, which announces `limits`. A hello that is bad
+    /// or refused gets no reply: everything after it is read and discarded
+    /// until the client hangs up, when this returns `None`.
+    async fn handshake<L: Limits>(
         &self,
         reader: &mut impl AsyncRead,
+        limits: &L,
     ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-        let mut handshake = ServerHandshake::new(self.service, &self.keys);
+        let mut handshake = ServerHandshake::<L>::new(&self.keys);
         let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
         loop {
             chunk.clear();
@@ -434,7 +436,7 @@ impl Gate {
             match self.acl.call(hello).await {
                 Ok(Ok(identity)) => {
                     self.report_previous(identity, &server);
-                    let (transport, reply) = handshake.accept().map_err(io::Error::other)?;
+                    let (transport, reply) = handshake.accept(limits).map_err(io::Error::other)?;
                     return Ok(Some((identity, transport, reply)));
                 }
                 Ok(Err(refused)) => debug!(%refused, "handshake refused"),
@@ -576,8 +578,8 @@ pub(crate) trait Session {
 pub(crate) struct Connection<S> {
     pub server: RefCell<S>,
     transport: RefCell<Transport>,
-    /// Handshake message 2, until the first write sends it with the server's
-    /// first frame.
+    /// Handshake message 2, until the first write sends it ahead of the
+    /// server's frames.
     reply: RefCell<Option<Vec<u8>>>,
     /// Bytes of frames being written: reading pauses while they are more
     /// than a message, as answers queued behind them would be.

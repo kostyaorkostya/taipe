@@ -139,28 +139,27 @@ impl<S: Stream> Connection<S> {
         credential: &Credential,
         deadline: Instant,
     ) -> Result<Self, ConnectError> {
-        let (mut handshake, hello) = ClientHandshake::start(
-            query::SERVICE,
+        let (mut handshake, hello) = ClientHandshake::<query::Limits>::start(
             &credential.private_key,
             &credential.server_key,
             jiff::Timestamp::now(),
         )?;
         write_by(&mut stream, &hello, deadline)?;
         let mut chunk = vec![0; READ_CHUNK];
-        let transport = loop {
+        let (transport, limits) = loop {
             let read = read_by(&mut stream, &mut chunk, deadline)?;
             if read == 0 {
                 return Err(ConnectError::Closed);
             }
             handshake.push(&chunk[..read]);
-            if let Some(transport) = handshake.finish()? {
-                break transport;
+            if let Some(finished) = handshake.finish()? {
+                break finished;
             }
         };
         Ok(Self {
             stream,
             transport,
-            client: QueryClient::new(),
+            client: QueryClient::new(limits),
             plain: Vec::new(),
             chunk,
         })

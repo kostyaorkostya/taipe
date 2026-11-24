@@ -52,7 +52,7 @@ that runs a collector are in [operations.md](../operations.md).
   so its `len` and `digest`, include the newline.
 - A line is committed whole or not at all, however it was read from the
   file.
-- The server announces its line ceiling in the ingest hello. An append
+- The server announces its line ceiling in the reply. An append
   counts each line 256 bytes beyond its own, so a line longer than the
   line ceiling less 256 is sent as a stub that keeps that many bytes: the
   line's first bytes and its last ones. The collector hashes the whole
@@ -99,8 +99,7 @@ its head, which the server commits in the same transaction as the entries
 - A stream has at most one request in flight, and its appends are sent in
   file order.
 - Across streams the collector keeps as many requests in flight as the
-  ingest hello allows, and takes the limits of each new connection's
-  ingest hello.
+  reply allows, and takes the limits of each new connection's reply.
 
 ## Fencing
 

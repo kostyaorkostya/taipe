@@ -14,11 +14,11 @@ use taipe_core::search::{
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::message::{MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::query::{
-    CursorBytes, Error, Event, Failure, Hello, MAX_CURSOR, QueryClient, QueryServer, Reason,
+    CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer, Reason,
     Request, SearchArgs, SendError, ShowArgs, Violation,
 };
 
-const HELLO: Hello = Hello { max_in_flight: 4 };
+const LIMITS: Limits = Limits { max_in_flight: 4 };
 
 /// Moves every byte either side has to send to the other, until neither has
 /// more, and returns what the server read and what the client received.
@@ -44,12 +44,7 @@ fn pump(client: &mut QueryClient, server: &mut QueryServer) -> (Vec<Request>, Ve
 }
 
 fn connected() -> (QueryClient, QueryServer) {
-    let mut client = QueryClient::new();
-    let mut server = QueryServer::new(HELLO);
-    let (requests, events) = pump(&mut client, &mut server);
-    assert!(requests.is_empty());
-    assert_eq!(events, [Event::Hello(HELLO)]);
-    (client, server)
+    (QueryClient::new(LIMITS), QueryServer::new(LIMITS))
 }
 
 fn entry(lsn: u64) -> EntryRef {
@@ -354,13 +349,8 @@ fn answers_leave_in_the_order_of_their_requests() {
 }
 
 fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClientMessage {
-    let mut client = QueryClient::new();
+    let mut client = QueryClient::new(LIMITS);
     let mut search = {
-        let mut out = Vec::new();
-        let mut server = QueryServer::new(HELLO);
-        server.drain_output(&mut out);
-        client.push(&out);
-        client.next_event().unwrap();
         client.search(&unbudgeted(full_query())).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
@@ -387,9 +377,7 @@ fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClient
 
 /// Returns the server after it read `messages`, with what it read.
 fn server_after(messages: &[QueryClientMessage]) -> (QueryServer, Result<Vec<Request>, Error>) {
-    let mut server = QueryServer::new(HELLO);
-    let mut hello = Vec::new();
-    server.drain_output(&mut hello);
+    let mut server = QueryServer::new(LIMITS);
     let mut bytes = Vec::new();
     for message in messages {
         write_message(&mut bytes, message).unwrap();
@@ -551,8 +539,21 @@ fn a_finished_client_gets_its_answers_then_the_end() {
 }
 
 #[test]
-fn the_client_sends_nothing_before_the_hello() {
-    let mut client = QueryClient::new();
+fn the_server_sends_nothing_before_the_first_request() {
+    let mut server = QueryServer::new(LIMITS);
+    assert!(server.next_request().unwrap().is_none());
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    assert_eq!(out, []);
+}
+
+#[test]
+fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
+    let mut client = QueryClient::new(Limits { max_in_flight: 2 });
+    for _ in 0..2 {
+        client.search(&unbudgeted(full_query())).unwrap();
+    }
+    assert!(!client.can_send());
     assert!(matches!(
         client.search(&unbudgeted(full_query())),
         Err(SendError::NotReady)
@@ -680,9 +681,8 @@ fn the_largest_query_and_page_each_fit_one_message() {
 #[test]
 fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
     let messages: Vec<_> = (0..12).map(|id| raw_search(id, |_| {})).collect();
-    let mut server = QueryServer::new(HELLO);
+    let mut server = QueryServer::new(LIMITS);
     let mut out = Vec::new();
-    server.drain_output(&mut out);
     let mut bytes = Vec::new();
     for message in &messages {
         write_message(&mut bytes, message).unwrap();

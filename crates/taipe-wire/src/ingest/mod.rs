@@ -14,13 +14,12 @@ use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
 use crate::message::{self, MAX_MESSAGE};
+use crate::noise;
 
 pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
 pub use server::{AppendReply, HeadReply, IngestServer, Request};
 
-/// Names the ingest listener in the Noise prologue.
-pub const SERVICE: &str = "ingest";
 /// Most bytes of lines one `AppendData` message carries.
 pub const MAX_DATA: usize = MAX_MESSAGE - 8;
 /// Longest path a request may name, in bytes: Linux's `PATH_MAX`.
@@ -34,11 +33,31 @@ pub const MAX_HARNESS: usize = 64;
 /// whole line is at most the ceiling less this.
 pub const LINE_COST: u64 = 256;
 
-/// What the server announces when a connection opens.
+/// What the reply announces of an ingest connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hello {
+pub struct Limits {
     pub line_ceiling: u64,
     pub max_in_flight: u32,
+}
+
+impl noise::Limits for Limits {
+    const SERVICE: &str = "ingest";
+    const LEN: usize = size_of::<u64>() + size_of::<u32>();
+
+    fn write(&self, out: &mut [u8]) {
+        let (ceiling, cap) = out.split_at_mut(size_of::<u64>());
+        ceiling.copy_from_slice(&self.line_ceiling.to_be_bytes());
+        cap.copy_from_slice(&self.max_in_flight.to_be_bytes());
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (ceiling, cap) = bytes.split_at(size_of::<u64>());
+        let limits = Self {
+            line_ceiling: u64::from_be_bytes(ceiling.try_into().expect("a ceiling is a u64")),
+            max_in_flight: u32::from_be_bytes(cap.try_into().expect("a cap is a u32")),
+        };
+        (limits.line_ceiling > 0 && limits.max_in_flight > 0).then_some(limits)
+    }
 }
 
 /// Why a request was not answered.
@@ -116,12 +135,6 @@ pub enum Violation {
     UnexpectedData,
     #[error("data runs past what its append declared")]
     DataOverrun,
-    #[error("the server sent no hello first")]
-    NoHello,
-    #[error("the server sent a second hello")]
-    SecondHello,
-    #[error("the server announces a zero ceiling or cap")]
-    EmptyHello,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's kind")]
@@ -326,29 +339,6 @@ impl Wire for Corrupt {
         Ok(Self {
             claimed: Digest::from_wire(&corrupt.claimed)?,
             computed: Digest::from_wire(&corrupt.computed)?,
-        })
-    }
-}
-
-impl From<Hello> for v1::IngestHello {
-    fn from(hello: Hello) -> Self {
-        Self {
-            line_ceiling: hello.line_ceiling,
-            max_in_flight: hello.max_in_flight,
-        }
-    }
-}
-
-impl TryFrom<v1::IngestHello> for Hello {
-    type Error = Violation;
-
-    fn try_from(hello: v1::IngestHello) -> Result<Self, Violation> {
-        if hello.line_ceiling == 0 || hello.max_in_flight == 0 {
-            return Err(Violation::EmptyHello);
-        }
-        Ok(Self {
-            line_ceiling: hello.line_ceiling,
-            max_in_flight: hello.max_in_flight,
         })
     }
 }

@@ -139,7 +139,7 @@ impl Upload for MemoryUpload {
         Box::pin(async move { answer })
     }
 
-    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+    fn reconnect(&mut self) -> Waiting<'_, ()> {
         if self.connection == Connection::Vanished {
             return Box::pin(std::future::pending());
         }
@@ -148,7 +148,7 @@ impl Upload for MemoryUpload {
         if let Some(limits) = self.next_limits.take() {
             self.limits = limits;
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(async {})
     }
 
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
@@ -192,7 +192,7 @@ mod tests {
             upload.stored_head(stream).is_some(),
             "carried out unanswered"
         );
-        upload.reconnect().await.unwrap();
+        upload.reconnect().await;
         upload.head(stream).unwrap();
         assert!(matches!(
             upload.answer().await.unwrap(),

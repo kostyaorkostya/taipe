@@ -8,9 +8,7 @@ use compio::net::TcpStream;
 use compio::time::timeout;
 use taipe_client::Credential;
 use taipe_core::log::Append;
-use taipe_wire::ingest::{
-    self, AppendFailure, Event, Failure, IngestClient, Reason, SERVICE, SendError,
-};
+use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
 use tracing::{info, warn};
 
@@ -20,6 +18,9 @@ pub struct Server {
     dialer: Dialer,
     live: Option<Live>,
     limits: Limits,
+    /// How long the server may take with the next answer, or with its `End`
+    /// once the collector finished.
+    answer_wait: Duration,
 }
 
 struct Dialer {
@@ -40,21 +41,19 @@ impl Server {
     const ANSWER: Duration = Duration::from_secs(120);
     const UNAVAILABLE: Duration = Duration::from_secs(5);
 
-    pub async fn connect(
-        addresses: Vec<SocketAddr>,
-        credential: Credential,
-    ) -> Result<Self, UploadError> {
+    pub async fn connect(addresses: Vec<SocketAddr>, credential: Credential) -> Self {
         let mut dialer = Dialer {
             addresses,
             credential,
             backoff: Duration::ZERO,
         };
-        let (live, limits) = dialer.dial().await?;
-        Ok(Self {
+        let (live, limits) = dialer.dial().await;
+        Self {
             dialer,
             live: Some(live),
             limits,
-        })
+            answer_wait: Self::ANSWER,
+        }
     }
 
     fn live(&mut self) -> Result<&mut Live, UploadError> {
@@ -73,7 +72,7 @@ impl Dialer {
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    async fn dial(&mut self) -> Result<(Live, Limits), UploadError> {
+    async fn dial(&mut self) -> (Live, Limits) {
         loop {
             if !self.backoff.is_zero() {
                 compio::time::sleep(Self::jittered(self.backoff)).await;
@@ -82,12 +81,7 @@ impl Dialer {
                 Ok((live, limits)) => {
                     info!(?limits, "connected");
                     self.backoff = Self::BACKOFF_FIRST;
-                    return Ok((live, limits));
-                }
-                Err(error) if error.is_final() => return Err(error),
-                Err(UploadError::Busy(wait)) => {
-                    warn!(?wait, "the server serves as many connections as it can");
-                    self.backoff = wait;
+                    return (live, limits);
                 }
                 Err(error) => {
                     warn!(%error, "cannot connect");
@@ -102,7 +96,6 @@ impl Dialer {
         for &address in &self.addresses {
             match self.connect_to(address).await {
                 Ok(connected) => return Ok(connected),
-                Err(error) if error.is_final() => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -113,8 +106,7 @@ impl Dialer {
         let mut stream = timeout(Self::CONNECT, TcpStream::connect(address))
             .await
             .map_err(|_| UploadError::Ended(format!("connecting to {address} timed out")))??;
-        let (mut handshake, hello) = ClientHandshake::start(
-            SERVICE,
+        let (mut handshake, hello) = ClientHandshake::<ingest::Limits>::start(
             &self.credential.private_key,
             &self.credential.server_key,
             jiff::Timestamp::now(),
@@ -131,41 +123,31 @@ impl Dialer {
                     ));
                 }
                 handshake.push(&chunk);
-                if let Some(transport) = handshake.finish()? {
-                    return Ok(transport);
+                if let Some(finished) = handshake.finish()? {
+                    return Ok(finished);
                 }
             }
         };
-        let transport = timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
+        let (transport, announced) = timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
             UploadError::Ended(
                 "the server did not answer the hello: is the credential's server key its key, \
                  and the identity known?"
                     .into(),
             )
         })??;
-        let mut live = Live {
+        let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
+        let limits = Limits::new(announced.line_ceiling, in_flight).ok_or_else(|| {
+            UploadError::Ended(format!(
+                "the server's reply leaves no room for a line or a request: {announced:?}"
+            ))
+        })?;
+        let live = Live {
             stream,
             transport,
-            client: IngestClient::new(),
+            client: IngestClient::new(announced),
             plain: Vec::new(),
         };
-        loop {
-            match timeout(Self::HANDSHAKE, live.next_event()).await {
-                Err(_) => return Err(UploadError::Ended("no hello from the server".into())),
-                Ok(Ok(Event::Hello(hello))) => {
-                    let in_flight = usize::try_from(hello.max_in_flight).unwrap_or(usize::MAX);
-                    let limits = Limits::new(hello.line_ceiling, in_flight).ok_or_else(|| {
-                        UploadError::Ended(format!(
-                            "the server's hello leaves no room for a line or a request: {hello:?}"
-                        ))
-                    })?;
-                    return Ok((live, limits));
-                }
-                Ok(Ok(Event::End(reason))) => return Err(reason.into()),
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Err(error),
-            }
-        }
+        Ok((live, limits))
     }
 
     /// Returns the next backoff, about `wait` and jittered by half either
@@ -231,35 +213,32 @@ impl Upload for Server {
 
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
         Box::pin(async move {
+            let wait = self.answer_wait;
             let live = self.live()?;
-            loop {
-                let event = timeout(Self::ANSWER, live.next_event())
-                    .await
-                    .map_err(|_| UploadError::Ended("no answer in time".into()))??;
-                return match event {
-                    Event::Hello(_) => continue,
-                    Event::Head { answer, .. } => match answer {
-                        Ok(head) => Ok(Answer::Head(head)),
-                        Err(failure) => failure.try_into(),
-                    },
-                    Event::Append { answer, .. } => match answer {
-                        Ok(appended) => Ok(Answer::Appended(appended)),
-                        Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
-                        Err(AppendFailure::Failure(failure)) => failure.try_into(),
-                    },
-                    Event::End(reason) => Err(reason.into()),
-                };
+            let event = timeout(wait, live.next_event())
+                .await
+                .map_err(|_| UploadError::Ended("no answer in time".into()))??;
+            match event {
+                Event::Head { answer, .. } => match answer {
+                    Ok(head) => Ok(Answer::Head(head)),
+                    Err(failure) => failure.try_into(),
+                },
+                Event::Append { answer, .. } => match answer {
+                    Ok(appended) => Ok(Answer::Appended(appended)),
+                    Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
+                    Err(AppendFailure::Failure(failure)) => failure.try_into(),
+                },
+                Event::End(reason) => Err(reason.into()),
             }
         })
     }
 
-    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+    fn reconnect(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             self.live = None;
-            let (live, limits) = self.dialer.dial().await?;
+            let (live, limits) = self.dialer.dial().await;
             self.live = Some(live);
             self.limits = limits;
-            Ok(())
         })
     }
 
@@ -270,7 +249,7 @@ impl Upload for Server {
             };
             live.client.finish();
             loop {
-                let event = timeout(Self::ANSWER, live.next_event())
+                let event = timeout(self.answer_wait, live.next_event())
                     .await
                     .map_err(|_| UploadError::Ended("no end in time".into()))??;
                 if let Event::End(reason) = event {
@@ -338,5 +317,254 @@ impl From<TransportError> for UploadError {
 impl From<ingest::Error> for UploadError {
     fn from(error: ingest::Error) -> Self {
         Self::Ended(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use compio::net::TcpListener;
+    use taipe_core::log::{Corrupt, Digest, Head, Line};
+    use taipe_wire::ingest::{Budget, IngestServer, Request};
+    use taipe_wire::noise::{Hello, ServerHandshake, ServerKey};
+
+    use super::*;
+
+    const SERVER: [u8; 32] = [42; 32];
+    const LIMITS: ingest::Limits = ingest::Limits {
+        line_ceiling: 1 << 20,
+        max_in_flight: 4,
+    };
+
+    fn server_key() -> ServerKey {
+        ServerKey::new(SERVER.into())
+    }
+
+    fn dialer(address: SocketAddr) -> Dialer {
+        Dialer {
+            addresses: vec![address],
+            credential: Credential {
+                private_key: [7; 32].into(),
+                server_key: *server_key().public(),
+            },
+            backoff: Duration::ZERO,
+        }
+    }
+
+    async fn listener() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// Takes one connection from `listener` and reads the collector's hello.
+    async fn hello(listener: &TcpListener) -> (TcpStream, ServerHandshake<ingest::Limits>) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut handshake = ServerHandshake::new(&server_key().into());
+        while !matches!(handshake.hello(), Hello::Arrived { .. }) {
+            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+            assert_ne!(read.unwrap(), 0, "the collector sent its hello");
+            handshake.push(&chunk);
+        }
+        (stream, handshake)
+    }
+
+    /// Serves one connection from `listener` with a reply announcing
+    /// `limits`, then as an ingest server that `step` drives before each
+    /// read, until the collector leaves.
+    async fn serve(
+        listener: TcpListener,
+        limits: ingest::Limits,
+        mut step: impl FnMut(&mut IngestServer),
+    ) {
+        let (mut stream, handshake) = hello(&listener).await;
+        let (mut transport, mut out) = handshake.accept(&limits).unwrap();
+        let mut server = IngestServer::new(limits, Budget::new(1 << 30, Duration::from_secs(1)));
+        loop {
+            step(&mut server);
+            let mut plain = Vec::new();
+            server.drain_output(&mut plain);
+            transport.seal(&plain, &mut out).unwrap();
+            let BufResult(written, _) = stream.write_all(out).await;
+            written.unwrap();
+            out = Vec::new();
+            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.unwrap() == 0 {
+                return;
+            }
+            transport.push(&chunk);
+            let mut data = Vec::new();
+            transport.open(&mut data).unwrap();
+            server.push(&data);
+        }
+    }
+
+    /// Connects to the server at `address` as [`Server::connect`] does,
+    /// failing the test if it does not connect in time, and gives the server
+    /// as long to answer.
+    async fn connect(address: SocketAddr) -> Server {
+        let wait = Duration::from_secs(10);
+        let connecting = Server::connect(vec![address], dialer(address).credential);
+        let mut server = timeout(wait, connecting)
+            .await
+            .expect("the collector connects");
+        server.answer_wait = wait;
+        server
+    }
+
+    #[compio::test]
+    async fn a_dial_after_a_failed_connection_connects_again() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+            serve(listener, LIMITS, |_| {}).await;
+        });
+        let mut dialer = dialer(address);
+        dialer.backoff = Duration::from_millis(600);
+        let (_, limits) = timeout(Duration::from_secs(10), dialer.dial())
+            .await
+            .expect("the collector connects");
+        assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
+        assert_eq!(dialer.backoff, Dialer::BACKOFF_FIRST);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_server_that_closes_without_an_end_leaves_the_answer_lost() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let (mut stream, handshake) = hello(&listener).await;
+            let (_, reply) = handshake.accept(&LIMITS).unwrap();
+            let BufResult(written, _) = stream.write_all(reply).await;
+            written.unwrap();
+        });
+        let mut server = connect(address).await;
+        serving.await.unwrap();
+        let error = server.answer().await.err().unwrap();
+        assert!(
+            error.to_string().contains("without an end message"),
+            "{error}"
+        );
+    }
+
+    #[compio::test]
+    async fn a_server_that_goes_silent_leaves_the_answer_lost() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_| {}));
+        let mut server = connect(address).await;
+        server.answer_wait = Duration::from_millis(100);
+        server.head(Path::new("/head")).unwrap();
+        let error = server.answer().await.err().unwrap();
+        assert!(error.to_string().contains("no answer in time"), "{error}");
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn answers_reach_the_collector_as_the_server_gave_them() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server| {
+            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+                match request {
+                    Request::Head { reply, .. } => {
+                        server.answer_head(reply, Err(Failure::Unavailable));
+                    }
+                    Request::Append { path, reply, .. } if path == Path::new("/corrupt") => {
+                        let digest = Digest::of(b"");
+                        let corrupt = Corrupt {
+                            claimed: digest,
+                            computed: digest,
+                        };
+                        server.answer_append(reply, Err(AppendFailure::Corrupt(corrupt)));
+                    }
+                    Request::Append { reply, .. } => {
+                        server.answer_append(reply, Err(Failure::Denied.into()));
+                    }
+                }
+            }
+        }));
+        let mut server = connect(address).await;
+        let append = Append::continuing(
+            Head::empty(0),
+            "claude-code".into(),
+            vec![Line::Whole("{}\n".into())],
+        );
+        server.head(Path::new("/head")).unwrap();
+        server.append(Path::new("/corrupt"), &append).unwrap();
+        server.append(Path::new("/denied"), &append).unwrap();
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Server::UNAVAILABLE
+            }
+        );
+        assert_eq!(server.answer().await.unwrap(), Answer::Corrupt);
+        assert!(matches!(server.answer().await, Err(UploadError::Denied)));
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    /// Returns the limits a collector takes from a server whose reply
+    /// announces `limits`, or why it does not connect.
+    async fn dial_announcing(limits: ingest::Limits) -> Result<Limits, UploadError> {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let (mut stream, handshake) = hello(&listener).await;
+            let (_, reply) = handshake.accept(&limits).unwrap();
+            let BufResult(written, _) = stream.write_all(reply).await;
+            written.unwrap();
+            loop {
+                let BufResult(read, _) = stream.read(Vec::with_capacity(1 << 16)).await;
+                if read.unwrap() == 0 {
+                    return;
+                }
+            }
+        });
+        let connected = dialer(address)
+            .connect_to(address)
+            .await
+            .map(|(_, taken)| taken);
+        serving.await.unwrap();
+        connected
+    }
+
+    #[compio::test]
+    async fn a_connection_takes_the_limits_its_reply_announces() {
+        let limits = dial_announcing(LIMITS).await.unwrap();
+        assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
+    }
+
+    #[compio::test]
+    async fn a_reply_announcing_no_room_for_a_line_fails_the_connection() {
+        let no_room = ingest::Limits {
+            line_ceiling: ingest::LINE_COST,
+            ..LIMITS
+        };
+        let error = dial_announcing(no_room).await.err().unwrap();
+        assert!(error.to_string().contains("leaves no room"), "{error}");
+    }
+
+    #[compio::test]
+    async fn a_reply_announcing_a_zero_cap_fails_the_connection() {
+        let zero = ingest::Limits {
+            max_in_flight: 0,
+            ..LIMITS
+        };
+        let error = dial_announcing(zero).await.err().unwrap();
+        assert!(error.to_string().contains("malformed"), "{error}");
+    }
+
+    #[compio::test]
+    async fn a_server_that_never_replies_fails_the_connection_after_the_handshake_wait() {
+        let (listener, address) = listener().await;
+        let silent = compio::runtime::spawn(async move { hello(&listener).await });
+        let error = dialer(address).connect_to(address).await.err().unwrap();
+        assert!(
+            error.to_string().contains("did not answer the hello"),
+            "{error}"
+        );
+        drop(silent.await.unwrap());
     }
 }

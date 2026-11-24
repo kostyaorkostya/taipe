@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use libfuzzer_sys::fuzz_target;
 use taipe_core::log::{Appended, Head, Line};
 use taipe_proto::ingest::v1::{IngestServerMessage, ingest_server_message};
-use taipe_wire::ingest::{AppendReply, Budget, HeadReply, Hello, IngestServer, Reason, Request};
+use taipe_wire::ingest::{AppendReply, Budget, HeadReply, IngestServer, Limits, Reason, Request};
 use taipe_wire::message::MessageReader;
 
-const HELLO: Hello = Hello {
+const LIMITS: Limits = Limits {
     line_ceiling: 4096,
     max_in_flight: 3,
 };
@@ -102,11 +102,11 @@ fn check(lines: &[Line]) {
             }
         })
         .sum();
-    assert!(kept <= HELLO.line_ceiling);
+    assert!(kept <= LIMITS.line_ceiling);
 }
 
-/// Checks the server's output: its hello first, responses with increasing
-/// ids, and nothing after an `End`.
+/// Checks the server's output: responses with increasing ids, and nothing
+/// after an `End`.
 fn check_output(out: &[u8]) {
     let mut reader = MessageReader::new();
     reader.push(out);
@@ -118,14 +118,9 @@ fn check_output(out: &[u8]) {
         messages.push(message.body.expect("every message has a body"));
     }
     reader.end().expect("the server writes whole messages");
-    assert!(matches!(
-        messages.first(),
-        Some(ingest_server_message::Body::Hello(_))
-    ));
     let mut last_id = None;
-    for (i, body) in messages.iter().enumerate().skip(1) {
+    for (i, body) in messages.iter().enumerate() {
         match body {
-            ingest_server_message::Body::Hello(_) => panic!("a second hello"),
             ingest_server_message::Body::Response(response) => {
                 assert!(last_id.is_none_or(|last| response.id > last));
                 last_id = Some(response.id);
@@ -145,7 +140,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (choices, stream) = rest.split_at(usize::from(*choices).min(rest.len()));
-    let mut server = IngestServer::new(HELLO, Budget::new(1 << 14, Duration::from_secs(1)));
+    let mut server = IngestServer::new(LIMITS, Budget::new(1 << 14, Duration::from_secs(1)));
     let mut answering = Answering {
         pending: Vec::new(),
         choices: choices.iter(),

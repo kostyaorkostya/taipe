@@ -398,7 +398,7 @@ impl<'a> Ingestion<'a> {
             }
             self.enqueue(path);
         }
-        self.upload.reconnect().await?;
+        self.upload.reconnect().await;
         self.adopt(self.upload.limits());
         Ok(())
     }

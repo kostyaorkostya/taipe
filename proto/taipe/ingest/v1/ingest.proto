@@ -13,20 +13,9 @@ message IngestClientMessage {
 
 message IngestServerMessage {
   oneof body {
-    // Opens the connection; the collector sends nothing until it arrives.
-    IngestHello hello = 1;
-    IngestResponse response = 2;
-    End end = 3;
+    IngestResponse response = 1;
+    End end = 2;
   }
-}
-
-message IngestHello {
-  // Most an append may carry, counting the bytes of its lines and 256 more
-  // for each line, so the longest line it carries whole is 256 bytes
-  // shorter. The 256 are the same for every server.
-  uint64 line_ceiling = 1;
-  // Requests the server reads before it waits to answer one.
-  uint32 max_in_flight = 2;
 }
 
 message IngestRequest {
@@ -81,7 +70,7 @@ message AppendRequest {
   // 32 bytes.
   bytes after = 6;
   // The bytes their data takes, and 256 more for each line, total at most
-  // `IngestHello.line_ceiling`.
+  // the line ceiling the handshake's reply announced.
   repeated LineHeader lines = 7;
 }
 
@@ -94,8 +83,8 @@ message LineHeader {
 }
 
 // Stands for a line longer than the ceiling; its data is the prefix, then
-// the suffix, which together are shorter than the line and at most
-// `IngestHello.line_ceiling`.
+// the suffix, which together are shorter than the line and at most the line
+// ceiling the handshake's reply announced.
 message StubHeader {
   uint64 prefix = 1;
   uint64 suffix = 2;

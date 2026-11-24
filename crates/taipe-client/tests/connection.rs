@@ -13,9 +13,9 @@ use taipe_client::{ConnectError, Connection, Credential, Error};
 use taipe_core::log::Lsn;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
-use taipe_wire::noise::ServerKey;
+use taipe_wire::noise::{HandshakeError, ServerKey};
 use taipe_wire::query::{
-    self, CursorBytes, Event, Failure, QueryServer, Reason, Request, SearchArgs,
+    self, CursorBytes, Event, Failure, QueryServer, Reason, Request, SearchArgs, SendError,
 };
 use zeroize::Zeroizing;
 
@@ -84,22 +84,13 @@ fn shake(
     Connection::handshake(stream, &credential(server_key), deadline)
 }
 
-fn hello<S: taipe_client::Stream>(connection: &mut Connection<S>) {
-    assert!(matches!(
-        connection.next_event(Instant::now() + ANSWERED).unwrap(),
-        Some(Event::Hello(_))
-    ));
-}
-
 fn connected(serve: impl FnOnce(UnixStream) + Send + 'static) -> Connection<UnixStream> {
-    let mut connection = shake(
+    shake(
         pair(serve),
         PublicKey::of(&SERVER).0,
         Instant::now() + ANSWERED,
     )
-    .unwrap();
-    hello(&mut connection);
-    connection
+    .unwrap()
 }
 
 fn search(term: &str) -> SearchArgs<CursorBytes> {
@@ -145,6 +136,18 @@ fn searches_in_turn_and_ends() {
 }
 
 #[test]
+fn a_connection_sends_no_more_requests_at_once_than_its_reply_allows() {
+    let mut connection = connected(answering);
+    for _ in 0..4 {
+        connection.client().search(&search("page")).unwrap();
+    }
+    assert!(matches!(
+        connection.client().search(&search("page")),
+        Err(SendError::NotReady)
+    ));
+}
+
+#[test]
 fn connects_over_tcp() {
     let deadline = Instant::now() + ANSWERED;
     let mut connection = Connection::connect(
@@ -153,7 +156,6 @@ fn connects_over_tcp() {
         deadline,
     )
     .unwrap();
-    hello(&mut connection);
     connection.client().search(&search("page")).unwrap();
     assert!(matches!(
         connection.next_event(deadline).unwrap(),
@@ -183,6 +185,29 @@ fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() 
     assert!(matches!(error, ConnectError::Unanswered), "{error}");
     assert!(error.is_silence());
     assert!(Instant::now() >= deadline);
+}
+
+#[test]
+fn a_reply_announcing_no_room_for_a_request_fails_the_handshake() {
+    let empty = |mut stream: UnixStream| {
+        let handshake = testing::hello(&mut stream, &key()).unwrap();
+        let (_, reply) = handshake
+            .accept(&query::Limits { max_in_flight: 0 })
+            .unwrap();
+        stream.write_all(&reply).unwrap();
+    };
+    let error = shake(
+        pair(empty),
+        PublicKey::of(&SERVER).0,
+        Instant::now() + ANSWERED,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(error, ConnectError::Handshake(HandshakeError::Malformed)),
+        "{error}"
+    );
+    assert!(!error.is_silence());
 }
 
 #[test]
@@ -230,7 +255,7 @@ fn a_stream_without_an_end_is_truncated() {
     ));
 }
 
-/// Serves a connection that sends its hello, then, once `go` says the
+/// Serves a connection that sends its reply, then, once `go` says the
 /// client has it, ends with `BUSY` and closes, as at a cap on connections,
 /// and says so on `closed`.
 fn refusing<S: Read + Write + Send + 'static>(
@@ -257,7 +282,6 @@ fn refused<S: taipe_client::Stream>(
     go: &mpsc::Sender<()>,
     closed: &mpsc::Receiver<()>,
 ) {
-    hello(&mut connection);
     go.send(()).unwrap();
     closed.recv().unwrap();
     connection.client().search(&search("page")).unwrap();

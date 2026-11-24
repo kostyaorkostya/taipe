@@ -11,16 +11,9 @@ message QueryClientMessage {
 
 message QueryServerMessage {
   oneof body {
-    // Opens the connection; the client sends nothing until it arrives.
-    QueryHello hello = 1;
-    QueryResponse response = 2;
-    End end = 3;
+    QueryResponse response = 1;
+    End end = 2;
   }
-}
-
-message QueryHello {
-  // Requests the server reads before it waits to answer one, at least 1.
-  uint32 max_in_flight = 1;
 }
 
 message QueryRequest {

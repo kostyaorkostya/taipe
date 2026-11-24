@@ -344,17 +344,12 @@ _Avoid_: session, channel, stream
 **Hello**:
 The first handshake message, which a client sends: its key, its clock and
 nothing else.
-_Avoid_: hello for the ingest hello, the query hello or a channel hello
+_Avoid_: hello for a channel hello
 
 **Reply**:
 The second handshake message, which the server sends only to a hello it
-accepts.
+accepts, carrying the limits the client must keep.
 _Avoid_: hello, response
-
-**Ingest hello**, **Query hello**:
-The first message a server sends on an established connection, carrying
-the limits the client must keep.
-_Avoid_: hello alone, the server's hello
 
 **Freshness window**:
 How far a hello's timestamp may be from the server's clock for the hello
@@ -580,5 +575,3 @@ _Avoid_: ingestion for the ingest service
   registry then marks an **Archived topic**.
 - The query **Worker** has one or more **Lanes**, each with one
   **Channel**.
-- A **Connection** opens with a **Hello** and a **Reply**, then the
-  server's **Ingest hello** or **Query hello**, then **Frames**.

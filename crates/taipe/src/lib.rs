@@ -260,33 +260,24 @@ fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>,
         )),
         error => Failed(format!("the connection to {server} failed: {error}")),
     };
-    let mut requested = false;
-    loop {
-        let event = match connection.next_event(deadline).map_err(lost)? {
-            None => {
-                return Err(Failed(format!(
-                    "{server} closed the connection without an answer"
-                )));
-            }
-            Some(Event::End(reason)) => return Ok(Outcome::Ended(reason)),
-            Some(Event::Hello(_)) if !requested => {
-                request
-                    .send(connection.client())
-                    .map_err(|error| Failed(format!("the request cannot be sent: {error}")))?;
-                requested = true;
-                continue;
-            }
-            Some(event) => event,
-        };
-        let answer = A::take(event)
-            .map_err(|event| Failed(format!("{server} answered out of turn: {event:?}")))?;
-        connection.client().finish();
-        let _ = connection.next_event(Instant::now() + END_WAIT);
-        return Ok(match answer {
-            Ok(answer) => Outcome::Answered(answer),
-            Err(failure) => Outcome::Refused(failure),
-        });
+    request
+        .send(connection.client())
+        .expect("a fresh connection has room for one request within the CLI's caps");
+    let event = connection
+        .next_event(deadline)
+        .map_err(lost)?
+        .expect("a connection's stream ends only after the server's `End`");
+    if let Event::End(reason) = event {
+        return Ok(Outcome::Ended(reason));
     }
+    let answer =
+        A::take(event).expect("the client reads only an answer of the kind of its one request");
+    connection.client().finish();
+    let _ = connection.next_event(Instant::now() + END_WAIT);
+    Ok(match answer {
+        Ok(answer) => Outcome::Answered(answer),
+        Err(failure) => Outcome::Refused(failure),
+    })
 }
 
 fn connect_message(server: &str, error: &ConnectError) -> String {

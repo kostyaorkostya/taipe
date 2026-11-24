@@ -167,7 +167,7 @@ impl Service {
                 Roots::open(&self.config.roots, self.config.rescan).map_err(RunError::Roots)?;
             let connecting = pin!(Server::connect(self.addresses, self.credential));
             let mut server = match select(connecting, stop.as_mut()).await {
-                Either::Left((server, _)) => server?,
+                Either::Left((server, _)) => server,
                 Either::Right(((), _)) => return Ok(()),
             };
             Ingestion::new(&mut server)

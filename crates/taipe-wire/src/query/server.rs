@@ -6,7 +6,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::{Refusal, Wire};
-use super::{Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
+use super::{Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
 /// The server's end of one query connection.
@@ -16,7 +16,7 @@ use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 /// server cannot run as asked, such as one naming an order it does not
 /// know, is answered so in its turn without being handed out.
 pub struct QueryServer {
-    hello: Hello,
+    limits: Limits,
     reader: MessageReader,
     out: Vec<u8>,
     last_id: Option<u64>,
@@ -56,16 +56,16 @@ pub struct ShowReply {
 }
 
 impl QueryServer {
-    /// Opens a connection whose first output is `hello`.
+    /// Opens a connection whose reply announced `limits`.
     ///
     /// # Panics
     ///
-    /// Panics if `hello` announces a zero cap.
+    /// Panics if `limits` has a zero cap.
     #[must_use]
-    pub fn new(hello: Hello) -> Self {
-        assert!(hello.max_in_flight > 0);
-        let mut server = Self {
-            hello,
+    pub fn new(limits: Limits) -> Self {
+        assert!(limits.max_in_flight > 0);
+        Self {
+            limits,
             reader: MessageReader::new(),
             out: Vec::new(),
             last_id: None,
@@ -73,9 +73,7 @@ impl QueryServer {
             closing: None,
             client_ended: false,
             ended: false,
-        };
-        server.send(query_server_message::Body::Hello(hello.into()));
-        server
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -183,7 +181,7 @@ impl QueryServer {
     }
 
     fn has_room(&self) -> bool {
-        self.closing.is_none() && self.pending.len() < self.hello.max_in_flight as usize
+        self.closing.is_none() && self.pending.len() < self.limits.max_in_flight as usize
     }
 
     fn receive(&mut self, message: QueryClientMessage) -> Result<Option<Request>, Violation> {
@@ -289,7 +287,7 @@ impl QueryServer {
 
     fn send(&mut self, body: query_server_message::Body) {
         self.try_send(body)
-            .expect("hellos, ends and failures are smaller than the cap");
+            .expect("ends and failures are smaller than the cap");
     }
 
     fn try_send(&mut self, body: query_server_message::Body) -> Result<(), message::Error> {

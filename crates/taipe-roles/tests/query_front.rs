@@ -29,7 +29,7 @@ use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use taipe_wire::query::{
-    CursorBytes, Event, Failure, Hello, QueryClient, QueryServer, Reason, SearchArgs, ShowArgs,
+    CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
 };
 use zeroize::Zeroizing;
 
@@ -307,16 +307,13 @@ async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("the server answers or ends the connection")
 }
 
-/// Connects as `identity`, completing the handshake and reading the hello.
+/// Connects as `identity`, completing the handshake.
 async fn connect(front: &Listening, identity: IdentityId) -> Cli<UnixStream> {
-    let mut cli = shake(open(front), identity).await;
-    assert!(matches!(cli.event().await, Some(Event::Hello(_))));
-    cli
+    shake(open(front), identity).await
 }
 
 async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Cli<S> {
-    let (mut handshake, hello) = ClientHandshake::start(
-        taipe_wire::query::SERVICE,
+    let (mut handshake, hello) = ClientHandshake::<Limits>::start(
         &[identity.0[0]; 32],
         &public(SERVER),
         jiff::Timestamp::now(),
@@ -324,16 +321,17 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let transport = loop {
+    let (transport, limits) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
-        if let Some(transport) = handshake.finish().unwrap() {
-            break transport;
+        if let Some(finished) = handshake.finish().unwrap() {
+            break finished;
         }
     };
     Cli {
-        client: QueryClient::new(),
+        client: QueryClient::new(limits),
+        limits,
         transport,
         stream,
         data: Vec::new(),
@@ -342,6 +340,8 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
 
 struct Cli<S> {
     client: QueryClient,
+    /// What the reply announced.
+    limits: Limits,
     transport: Transport,
     stream: S,
     data: Vec<u8>,
@@ -498,7 +498,6 @@ async fn an_identity_past_its_connections_is_told_to_come_back() {
     .await;
     let _first = connect(&front, READER).await;
     let mut second = shake(open(&front), READER).await;
-    assert!(matches!(second.event().await, Some(Event::Hello(_))));
     assert!(matches!(
         second.event().await,
         Some(Event::End(Reason::Busy { .. }))
@@ -609,15 +608,18 @@ async fn closing_every_connection_ends_each_once_it_has_answered() {
 }
 
 #[compio::test]
-async fn the_hello_announces_the_cap_on_requests_in_flight() {
+async fn the_reply_announces_the_cap_on_requests_in_flight_and_nothing_precedes_the_end() {
     let front = front_with(config(), 1).await;
-    let mut cli = shake(open(&front), READER).await;
+    let mut cli = connect(&front, READER).await;
     assert_eq!(
-        cli.event().await,
-        Some(Event::Hello(Hello {
+        cli.limits,
+        Limits {
             max_in_flight: config().max_in_flight.get()
-        }))
+        }
     );
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
 }
 
 #[compio::test]
@@ -687,14 +689,9 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
         from: None,
     };
     let mut cli = connect(&front, OTHER).await;
-    let mut hello = Vec::new();
-    QueryServer::new(Hello {
+    cli.client = QueryClient::new(Limits {
         max_in_flight: 1000,
-    })
-    .drain_output(&mut hello);
-    cli.client = QueryClient::new();
-    cli.client.push(&hello);
-    cli.client.next_event().unwrap();
+    });
     for _ in 0..20 {
         cli.client.show(&show).unwrap();
     }
@@ -723,14 +720,9 @@ async fn a_cli_that_never_reads_is_dropped_and_frees_its_slot() {
         from: None,
     };
     let mut cli = connect(&front, READER).await;
-    let mut hello = Vec::new();
-    QueryServer::new(Hello {
+    cli.client = QueryClient::new(Limits {
         max_in_flight: 1000,
-    })
-    .drain_output(&mut hello);
-    cli.client = QueryClient::new();
-    cli.client.push(&hello);
-    cli.client.next_event().unwrap();
+    });
     for _ in 0..60 {
         cli.client.show(&show).unwrap();
     }

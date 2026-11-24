@@ -24,7 +24,7 @@ use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::SqliteRegistry;
-use taipe_wire::ingest::{Event, IngestClient, Reason};
+use taipe_wire::ingest::{self, Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, Transport};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
@@ -353,34 +353,25 @@ impl Collector {
 
     pub async fn handshake(server: &Server, key: &[u8; 32], pinned: &[u8; 32]) -> Option<Self> {
         let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
-        let (mut handshake, hello) = ClientHandshake::start(
-            taipe_wire::ingest::SERVICE,
-            key,
-            pinned,
-            jiff::Timestamp::now(),
-        )
-        .unwrap();
+        let (mut handshake, hello) =
+            ClientHandshake::<ingest::Limits>::start(key, pinned, jiff::Timestamp::now()).unwrap();
         let BufResult(written, _) = stream.write_all(hello).await;
         written.ok()?;
-        let transport = loop {
+        let (transport, limits) = loop {
             let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
             if read.ok()? == 0 {
                 return None;
             }
             handshake.push(&chunk);
-            if let Some(transport) = handshake.finish().ok()? {
-                break transport;
+            if let Some(finished) = handshake.finish().ok()? {
+                break finished;
             }
         };
-        let mut collector = Self {
-            client: IngestClient::new(),
+        Some(Self {
+            client: IngestClient::new(limits),
             transport,
             stream,
-        };
-        match collector.event().await? {
-            Event::Hello(_) => Some(collector),
-            _ => None,
-        }
+        })
     }
 
     pub async fn event(&mut self) -> Option<Event> {

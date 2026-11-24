@@ -20,8 +20,8 @@ fn read(stream: &mut impl Read) -> Option<Vec<u8>> {
 /// returns the handshake once it can be answered. A hello it cannot answer,
 /// such as one to another key, is read and discarded until the client
 /// leaves, as the server does, and gives `None`.
-pub fn hello(stream: &mut impl Read, key: &ServerKey) -> Option<ServerHandshake> {
-    let mut handshake = ServerHandshake::new(query::SERVICE, &key.clone().into());
+pub fn hello(stream: &mut impl Read, key: &ServerKey) -> Option<ServerHandshake<query::Limits>> {
+    let mut handshake = ServerHandshake::new(&key.clone().into());
     loop {
         handshake.push(&read(stream)?);
         if let Hello::Arrived { .. } = handshake.hello() {
@@ -38,21 +38,21 @@ pub struct Server<S> {
 }
 
 impl<S: Read + Write> Server<S> {
-    /// Answers `handshake`, then announces a cap of 4 requests in flight.
+    /// Answers `handshake` with a reply announcing a cap of 4 requests in
+    /// flight.
     ///
     /// # Panics
     ///
     /// Panics if answering the handshake fails.
-    pub fn accept(mut stream: S, handshake: ServerHandshake) -> Self {
-        let (transport, reply) = handshake.accept().expect("an answerable hello");
+    pub fn accept(mut stream: S, handshake: ServerHandshake<query::Limits>) -> Self {
+        let limits = query::Limits { max_in_flight: 4 };
+        let (transport, reply) = handshake.accept(&limits).expect("an answerable hello");
         let _ = stream.write_all(&reply);
-        let mut server = Self {
+        Self {
             stream,
             transport,
-            queries: QueryServer::new(query::Hello { max_in_flight: 4 }),
-        };
-        let _ = server.flush();
-        server
+            queries: QueryServer::new(limits),
+        }
     }
 
     /// Sends what the server has to send.

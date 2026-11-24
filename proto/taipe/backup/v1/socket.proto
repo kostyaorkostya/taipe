@@ -7,9 +7,9 @@ import "taipe/backup/v1/backup.proto";
 
 // Carried over the backup Unix socket without Noise, as the admin socket's
 // messages are: whoever can open the socket may send them, so its file
-// permissions are the access control. The server sends no hello and reads a
-// request only once it has answered the one before; it reads a store's
-// records while that store is waiting for its answer.
+// permissions are the access control. The server reads a request only once
+// it has answered the one before; it reads a store's records while that
+// store is waiting for its answer.
 message BackupClientMessage {
   oneof body {
     BackupRequest request = 1;

@@ -27,7 +27,7 @@ use taipe_roles::acl::{self, Acl};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
-use taipe_wire::ingest::{AppendFailure, Event, Failure, Hello, IngestClient, Reason};
+use taipe_wire::ingest::{self as wire, AppendFailure, Event, Failure, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use zeroize::Zeroizing;
 
@@ -243,8 +243,7 @@ async fn connect(arrivals: &Arrivals, identity: IdentityId) -> Collector<UnixStr
 
 /// Completes a handshake as `identity` on `stream`.
 async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Collector<S> {
-    let (mut handshake, hello) = ClientHandshake::start(
-        taipe_wire::ingest::SERVICE,
+    let (mut handshake, hello) = ClientHandshake::<wire::Limits>::start(
         &[private_of(identity); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
@@ -252,16 +251,17 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let transport = loop {
+    let (transport, limits) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
-        if let Some(transport) = handshake.finish().unwrap() {
-            break transport;
+        if let Some(finished) = handshake.finish().unwrap() {
+            break finished;
         }
     };
     Collector {
-        client: IngestClient::new(),
+        client: IngestClient::new(limits),
+        limits,
         transport,
         stream,
         data: Vec::new(),
@@ -270,6 +270,8 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
 
 struct Collector<S> {
     client: IngestClient,
+    /// What the reply announced.
+    limits: wire::Limits,
     transport: Transport,
     stream: S,
     data: Vec<u8>,
@@ -310,16 +312,6 @@ impl<S: AsyncRead + AsyncWrite> Collector<S> {
             self.transport.push(&chunk);
         }
     }
-
-    async fn hello(&mut self) {
-        assert_eq!(
-            self.event().await,
-            Some(Event::Hello(Hello {
-                line_ceiling: CONFIG.line_ceiling.get(),
-                max_in_flight: CONFIG.max_in_flight.get(),
-            }))
-        );
-    }
 }
 
 fn after(head: log::Head, text: &str) -> log::Append {
@@ -335,11 +327,29 @@ fn entries(logs: &MemoryLogs) -> Vec<Entry> {
 }
 
 #[compio::test]
+async fn the_reply_announces_the_configured_limits_and_nothing_precedes_the_end() {
+    let (front, _, _running) = front().await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    assert_eq!(
+        collector.limits,
+        wire::Limits {
+            line_ceiling: CONFIG.line_ceiling.get(),
+            max_in_flight: CONFIG.max_in_flight.get(),
+        }
+    );
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+}
+
+#[compio::test]
 async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let (front, _, running) = front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let path = Path::new("/logs/a.jsonl");
 
     let id = collector.client.head(path).unwrap();
@@ -524,7 +534,6 @@ async fn trainings(failing: usize, wanted: usize) -> (Vec<Training>, u64) {
     let (front, running) = front_over(stream, served).await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
 
     let path = Path::new("/logs/a.jsonl");
     let mut head = log::Head::empty(0);
@@ -672,8 +681,7 @@ async fn a_topic_due_while_another_trains_is_trained_after_it() {
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collectors = Vec::new();
     for identity in [WRITER, OTHER_TOPIC_WRITER] {
-        let mut collector = connect(&arrivals, identity).await;
-        collector.hello().await;
+        let collector = connect(&arrivals, identity).await;
         collectors.push(collector);
     }
 
@@ -726,7 +734,6 @@ async fn requests_of_a_connection_gone_are_not_sent_to_the_worker() {
     let (front, release, running) = gated_front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let path = Path::new("/logs/a.jsonl");
     let mut head = log::Head::empty(0);
     for n in 0..CONFIG.max_in_flight.get() {
@@ -757,7 +764,6 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     let (front, release, running) = gated_front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut backfill = connect(&arrivals, WRITER).await;
-    backfill.hello().await;
     let old = Path::new("/logs/old.jsonl");
     let mut head = log::Head::empty(0);
     let mut sent = Vec::new();
@@ -770,7 +776,6 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     compio::time::sleep(Duration::from_millis(200)).await;
 
     let mut live = connect(&arrivals, OTHER_WRITER).await;
-    live.hello().await;
     let new = Path::new("/logs/new.jsonl");
     let id = live
         .client
@@ -813,8 +818,7 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
 async fn a_revoked_identity_gets_no_reply() {
     let (front, _, _running) = front_with(BRIEF_HANDSHAKES).await;
     let mut stream = listen(&front).arrive(1);
-    let (_, hello) = ClientHandshake::start(
-        taipe_wire::ingest::SERVICE,
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
         &[private_of(REVOKED); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
@@ -841,7 +845,6 @@ async fn a_revocation_reaches_an_open_connection() {
     let (front, mut registry, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let first = collector.client.head(Path::new("/a")).unwrap();
     collector.flush().await;
     assert_eq!(
@@ -870,7 +873,6 @@ async fn a_topic_being_archived_is_answered_unavailable_until_the_archiving_ends
     let (front, mut registry, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     registry
         .begin(Operation::Archiving {
             id: OperationId([9; 16]),
@@ -905,9 +907,7 @@ async fn a_newer_connection_fences_the_older() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut older = connect(&arrivals, WRITER).await;
-    older.hello().await;
     let mut newer = connect(&arrivals, WRITER).await;
-    newer.hello().await;
     assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
     assert_eq!(older.event().await, None);
 
@@ -927,7 +927,6 @@ async fn closing_every_connection_ends_each_with_its_reason() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     front.close_all(Reason::Shutdown);
     assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
     assert_eq!(collector.event().await, None);
@@ -938,7 +937,6 @@ async fn a_collector_that_breaks_the_protocol_is_ended() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     collector.send(&[0x01, 0x00]).await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
     assert_eq!(collector.event().await, None);
@@ -949,7 +947,6 @@ async fn a_frame_that_fails_ends_the_connection() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let mut frame = Vec::new();
     collector.transport.seal(b"bytes", &mut frame).unwrap();
     *frame.last_mut().unwrap() ^= 1;
@@ -963,7 +960,6 @@ async fn an_end_behind_a_full_window_is_answered() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let ids: Vec<u64> = (0..CONFIG.max_in_flight.get())
         .map(|n| collector.client.head(Path::new(&format!("/{n}"))).unwrap())
         .collect();
@@ -991,9 +987,7 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
     let mut first = connect(&arrivals, WRITER).await;
-    first.hello().await;
     let mut second = connect(&arrivals, WRITER).await;
-    second.hello().await;
     let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
         panic!("the second connection is not told to come back");
     };
@@ -1065,7 +1059,6 @@ async fn a_collector_appends_through_the_accept_loop() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
-    collector.hello().await;
     let path = Path::new("/a");
     let append = after(log::Head::empty(0), "accepted\n");
     let id = collector.client.append(path, &append).unwrap();
@@ -1096,7 +1089,7 @@ async fn a_source_past_its_handshakes_is_closed_unread() {
     let elsewhere = arrivals.arrive(2);
     assert_eq!(read_to_end(&mut third).await, b"");
     for stream in [first, second, elsewhere] {
-        shake(stream, WRITER).await.hello().await;
+        shake(stream, WRITER).await;
     }
 }
 
@@ -1122,7 +1115,7 @@ async fn past_the_handshakes_the_front_accepts_no_more_until_one_ends() {
         "the second waits while the first shakes hands"
     );
     drop(first);
-    shake(second, WRITER).await.hello().await;
+    shake(second, WRITER).await;
     assert_eq!(arrivals.taken.get(), 2);
 }
 
@@ -1209,7 +1202,6 @@ async fn stopping_ends_each_connection_once_it_has_answered() {
     let (front, _, _running) = front().await;
     let (arrivals, stop, running) = listen_until(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
-    collector.hello().await;
     stop.send(()).unwrap();
     assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
     assert_eq!(collector.event().await, None);
@@ -1249,7 +1241,6 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     let front = stalled_front(config).await;
     let (arrivals, stop, running) = listen_until(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
-    collector.hello().await;
     collector.client.head(Path::new("/never")).unwrap();
     collector.flush().await;
     settle().await;
@@ -1272,7 +1263,6 @@ async fn an_append_to_a_stopped_log_is_answered_unavailable_on_an_open_connectio
     let (front, _running) = front_over(stream, served).await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    collector.hello().await;
     let path = Path::new("/a");
 
     let id = collector

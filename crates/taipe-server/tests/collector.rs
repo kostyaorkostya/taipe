@@ -31,9 +31,7 @@ fn served(dir: &Path) -> (Server, Credential) {
 }
 
 async fn connect(server: &Server, credential: Credential) -> Upload {
-    Upload::connect(vec![server.address("ingest")], credential)
-        .await
-        .unwrap()
+    Upload::connect(vec![server.address("ingest")], credential).await
 }
 
 fn stored(dir: &Path) -> Vec<(String, u32, String)> {

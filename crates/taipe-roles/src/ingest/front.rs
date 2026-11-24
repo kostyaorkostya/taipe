@@ -135,7 +135,7 @@ pub enum ConfigError {
 /// picks.
 pub struct Front {
     gate: Gate,
-    hello: ingest::Hello,
+    limits: ingest::Limits,
     work: Rc<Work>,
     budget: Rc<Budget>,
     max_connections: usize,
@@ -184,8 +184,8 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(taipe_wire::ingest::SERVICE, keys, acl, config.accepting),
-            hello: ingest::Hello {
+            gate: Gate::new(keys, acl, config.accepting),
+            limits: ingest::Limits {
                 line_ceiling: config.line_ceiling.get(),
                 max_in_flight: config.max_in_flight.get(),
             },
@@ -474,8 +474,14 @@ impl Job {
 }
 
 impl shared::Front for Front {
+    type Limits = ingest::Limits;
+
     fn gate(&self) -> &Gate {
         &self.gate
+    }
+
+    fn limits(&self) -> ingest::Limits {
+        self.limits
     }
 
     async fn established(
@@ -486,7 +492,7 @@ impl shared::Front for Front {
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
-        let session = IngestServer::new(self.hello, Rc::clone(&self.budget));
+        let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
         let connection = Rc::new(Connection::new(session, transport, reply));
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);

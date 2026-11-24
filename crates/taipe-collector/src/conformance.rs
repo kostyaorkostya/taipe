@@ -95,7 +95,7 @@ async fn finishing_carries_out_what_was_sent_and_takes_no_more(upload: &mut dyn 
     upload.append(&stream, &first).unwrap();
     upload.finish().await.expect("a clean end");
     assert!(upload.head(&stream).is_err(), "a request after finishing");
-    upload.reconnect().await.expect("reconnected");
+    upload.reconnect().await;
     upload.head(&stream).unwrap();
     let Answer::Head(Some(head)) = answer(upload).await else {
         panic!("the append sent before finishing was dropped");

@@ -5,9 +5,9 @@ use taipe_core::log::{IdentityId, Lsn, StreamId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::message::MessageReader;
-use taipe_wire::query::{Failure, Hello, QueryServer, Reason, Request, SearchReply, ShowReply};
+use taipe_wire::query::{Failure, Limits, QueryServer, Reason, Request, SearchReply, ShowReply};
 
-const HELLO: Hello = Hello { max_in_flight: 3 };
+const LIMITS: Limits = Limits { max_in_flight: 3 };
 
 enum Reply {
     Search(SearchReply),
@@ -101,8 +101,8 @@ impl Answering<'_> {
     }
 }
 
-/// Checks the server's output: its hello first, responses with increasing
-/// ids, and nothing after an `End`.
+/// Checks the server's output: responses with increasing ids, and nothing
+/// after an `End`.
 fn check_output(out: &[u8]) {
     let mut reader = MessageReader::new();
     reader.push(out);
@@ -114,14 +114,9 @@ fn check_output(out: &[u8]) {
         messages.push(message.body.expect("every message has a body"));
     }
     reader.end().expect("the server writes whole messages");
-    assert!(matches!(
-        messages.first(),
-        Some(query_server_message::Body::Hello(_))
-    ));
     let mut last_id = None;
-    for (i, body) in messages.iter().enumerate().skip(1) {
+    for (i, body) in messages.iter().enumerate() {
         match body {
-            query_server_message::Body::Hello(_) => panic!("a second hello"),
             query_server_message::Body::Response(response) => {
                 assert!(last_id.is_none_or(|last| response.id > last));
                 last_id = Some(response.id);
@@ -141,7 +136,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (choices, stream) = rest.split_at(usize::from(*choices).min(rest.len()));
-    let mut server = QueryServer::new(HELLO);
+    let mut server = QueryServer::new(LIMITS);
     let mut answering = Answering {
         pending: Vec::new(),
         choices: choices.iter(),

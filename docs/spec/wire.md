@@ -98,10 +98,18 @@ The reply, Noise message 2, has this rest:
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| 32 + padding + 16 | The payload, encrypted |
+| (44 for ingest, 36 for query) + padding + 16 | The payload, encrypted |
 
-Its payload is the mask seed, 32 random bytes, then padding. The rest is
-1152 to 2175 bytes long.
+Its payload is the mask seed and the limits the client must keep, then
+padding:
+
+| Bytes | Content |
+|---|---|
+| 32 | The mask seed, random |
+| 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
+| 4 | `max_in_flight`, big-endian `u32` |
+
+The rest is 1164 to 2187 bytes long for ingest and 1156 to 2179 for query.
 
 Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
 ignores its content.
@@ -144,8 +152,9 @@ ignores its content.
   mapped into IPv6 counts as itself. A connection leaves both counts when
   its handshake ends. The caps and the bounds of the
   deadline are configuration; see [operations](../operations.md).
-- The client checks the reply's length against the reply's shortest and
-  longest rest, and fails the connection on any other.
+- The client checks the reply's length against its service's shortest and
+  longest rest, and fails the connection on any other length, or on a
+  reply whose line ceiling or `max_in_flight` is zero.
 - A client that gets no reply must not try an older major version.
 - Each of the server's public keys is derived from its private key, never
   configured beside it.
@@ -204,8 +213,10 @@ Rules common to every protocol:
 - Every request carries an id greater than that of every earlier request
   on the connection, and its response repeats the id. Responses come in
   the order of their requests.
-- A client may send requests before earlier ones are answered, up to the
-  cap the server announced. The wire has no message to cancel a request.
+- A client of the ingest or query listener may send requests as soon as
+  the handshake completes, and before earlier ones are answered, up to the
+  reply's `max_in_flight`. The wire has no message to cancel a request.
+  Before the first request the server sends nothing but an `End`.
 - Clients of the ingest and query listeners never name an identity or a
   topic: the server derives both from the key in the hello
   ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). The
@@ -223,15 +234,12 @@ Rules common to every protocol:
   outcome.
 - A front that is stopping closes the connections still in their
   handshake at once. A connection whose handshake completes just then
-  gets `End` with `SHUTDOWN` after its ingest hello or query hello. The
-  others get `End` with `SHUTDOWN` once the front has answered what it
-  read from them, and those still open after the drain timeout are
-  dropped.
+  gets `End` with `SHUTDOWN` right after the reply. The others get `End`
+  with `SHUTDOWN` once the front has answered what it read from them, and
+  those still open after the drain timeout are dropped.
 
 ### Ingest
 
-- The server opens with `IngestHello`, in the same flight as the reply.
-  The collector sends nothing before it.
 - An `AppendRequest` is followed by `AppendData` messages holding its
   lines' bytes and nothing else until exactly the declared total has
   arrived. The request, with `after` in it, comes ahead of the bytes it
@@ -286,7 +294,6 @@ Rules common to every protocol:
 
 ### Query
 
-- The server opens with `QueryHello`, in the same flight as the reply.
 - Query shares no message with ingest: it has its own listener, prologue
   and protobuf package.
 - Every request and every response fits one message, with no data
@@ -310,9 +317,8 @@ Rules common to every protocol:
 
 ### Admin
 
-- The server sends no hello. It reads a request only once it has answered
-  the one before, so it has no cap to announce and the client may send at
-  once.
+- The server reads a request only once it has answered the one before,
+  so it has no `max_in_flight` and the client may send at once.
 - A request the registry refuses is answered with the refusal and changes
   nothing. One the server cannot read as sent is answered `INVALID` and
   never carried out. [Registry](registry.md) states the refusals.
@@ -328,7 +334,7 @@ Rules common to every protocol:
 ### Backup
 
 - The backup socket carries the same messages and request layer as the
-  admin socket, without Noise, and the server sends no hello.
+  admin socket, without Noise.
 - A request names its operation and, but for finishing a restore, the
   topic it reads or stores, and an entry names its stream's identity
   ([backup.md](backup.md)).

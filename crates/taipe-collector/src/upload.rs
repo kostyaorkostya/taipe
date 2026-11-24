@@ -19,7 +19,7 @@ pub trait Upload {
     /// ready: an answer read meanwhile would be lost.
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>>;
 
-    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>>;
+    fn reconnect(&mut self) -> Waiting<'_, ()>;
 
     /// Ends the connection as the collector stops: the destination answers
     /// what it was sent, and those answers are dropped. Requests made after

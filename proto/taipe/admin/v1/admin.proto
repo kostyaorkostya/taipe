@@ -4,10 +4,10 @@ package taipe.admin.v1;
 
 // Carried over the admin Unix socket without Noise: whoever can open the
 // socket holds every capability, so its file permissions are the access
-// control. The server sends no hello and reads a request only once it has
-// answered the one before. A connection holds at most one operation, a
-// backup, a restore, an archiving or an unarchiving, which ends with the
-// connection or with the change that completes it.
+// control. The server reads a request only once it has answered the one
+// before. A connection holds at most one operation, a backup, a restore, an
+// archiving or an unarchiving, which ends with the connection or with the
+// change that completes it.
 message AdminClientMessage {
   oneof body {
     AdminRequest request = 1;

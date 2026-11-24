@@ -12,7 +12,7 @@ use taipe_proto::ingest::v1::{
 
 use super::budget::{Lease, Share};
 use super::{
-    AppendFailure, Budget, Error, Failure, Hello, LINE_COST, MAX_PATH, Reason, Shape, ShapeError,
+    AppendFailure, Budget, Error, Failure, LINE_COST, Limits, MAX_PATH, Reason, Shape, ShapeError,
     Violation, Wire, harness, path,
 };
 use crate::message::{MessageReader, write_message};
@@ -32,7 +32,7 @@ use crate::message::{MessageReader, write_message};
 /// before it saw the refusal arrive within a round trip, and its retry after
 /// the wait.
 pub struct IngestServer {
-    hello: Hello,
+    limits: Limits,
     share: Rc<Share>,
     /// While refusing requests, the wait suggested to the collector and when
     /// it ends.
@@ -110,17 +110,17 @@ impl AppendReply {
 }
 
 impl IngestServer {
-    /// Opens a connection whose first output is `hello`, holding its requests
-    /// against `budget`.
+    /// Opens a connection whose reply announced `limits`, holding its
+    /// requests against `budget`.
     ///
     /// # Panics
     ///
-    /// Panics if `hello` announces a zero ceiling or cap.
+    /// Panics if `limits` has a zero ceiling or cap.
     #[must_use]
-    pub fn new(hello: Hello, budget: Rc<Budget>) -> Self {
-        assert!(hello.line_ceiling > 0 && hello.max_in_flight > 0);
-        let mut server = Self {
-            hello,
+    pub fn new(limits: Limits, budget: Rc<Budget>) -> Self {
+        assert!(limits.line_ceiling > 0 && limits.max_in_flight > 0);
+        Self {
+            limits,
             share: Share::new(budget),
             busy: None,
             now: Instant::now(),
@@ -132,9 +132,7 @@ impl IngestServer {
             closing: None,
             client_ended: false,
             ended: false,
-        };
-        server.send(ingest_server_message::Body::Hello(hello.into()));
-        server
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -257,13 +255,13 @@ impl IngestServer {
 
     fn has_room(&self) -> bool {
         self.closing.is_none()
-            && self.pending.len() < self.hello.max_in_flight as usize
+            && self.pending.len() < self.limits.max_in_flight as usize
             && self.share.may_read(self.largest_request())
     }
 
     fn largest_request(&self) -> u64 {
         let head = LINE_COST + MAX_PATH as u64;
-        self.hello.line_ceiling.max(head)
+        self.limits.line_ceiling.max(head)
     }
 
     fn receive(&mut self, message: IngestClientMessage) -> Result<Option<Request>, Violation> {
@@ -320,7 +318,7 @@ impl IngestServer {
                     .iter()
                     .map(Shape::from_wire)
                     .collect::<Result<Vec<_>, _>>()?;
-                let total = Shape::check_all(&shapes, self.hello.line_ceiling)?;
+                let total = Shape::check_all(&shapes, self.limits.line_ceiling)?;
                 let lease = self.admit(id, Shape::cost(&shapes, total));
                 let total = usize::try_from(total).map_err(|_| ShapeError::AppendTooLarge)?;
                 if lease.is_some() {

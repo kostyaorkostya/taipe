@@ -3,6 +3,7 @@
 //! waiting for a busy server.
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -20,8 +21,8 @@ use taipe_core::registry::PublicKey;
 use taipe_core::search::{
     After, Cursor, EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry, Snippet,
 };
-use taipe_wire::noise::ServerKey;
-use taipe_wire::query::{Failure, Reason, Request, SearchArgs, ShowArgs};
+use taipe_wire::noise::{ServerKey, Transport};
+use taipe_wire::query::{Failure, Limits, QueryServer, Reason, Request, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -30,6 +31,11 @@ const SERVER: [u8; 32] = [42; 32];
 enum Script {
     /// Ends the connection at once, as at a connection cap.
     End(Reason),
+    /// Reads the request, then closes the connection without an `End`.
+    Cut,
+    /// Answers a search, then holds the server's `End` back to see whether
+    /// the CLI, having sent its own, waits for it.
+    Watch(Result<Page, Failure>),
     /// Answers a search.
     Search(Result<Page, Failure>),
     /// Answers a show.
@@ -41,6 +47,8 @@ enum Script {
 enum Seen {
     Search(Box<SearchArgs>),
     Show(ShowArgs),
+    /// Whether the CLI still waited for the server's `End` after its own.
+    Waited(bool),
 }
 
 #[derive(Default)]
@@ -104,6 +112,15 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
         }
         return;
     }
+    if let Script::Watch(answer) = script {
+        return watch(stream, answer, read);
+    }
+    if let Script::Cut = script {
+        if let Some(handshake) = testing::hello(&mut stream, &key) {
+            Server::accept(stream, handshake).request();
+        }
+        return;
+    }
     testing::serve(stream, &key, |request, queries| match (request, script) {
         (Request::Search { search, reply }, Script::Search(answer)) => {
             read.lock().unwrap().push(Seen::Search(search));
@@ -115,6 +132,55 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
         }
         (request, _) => panic!("unscripted {request:?}"),
     });
+}
+
+/// Serves one connection on `stream` as [`Script::Watch`] says.
+fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Vec<Seen>>) {
+    let Some(handshake) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
+        return;
+    };
+    let limits = Limits { max_in_flight: 1 };
+    let (mut transport, reply) = handshake.accept(&limits).unwrap();
+    stream.write_all(&reply).unwrap();
+    let mut queries = QueryServer::new(limits);
+    let mut chunk = vec![0; 1 << 16];
+    while queries.wants_input() {
+        let len = stream.read(&mut chunk).unwrap();
+        if len == 0 {
+            return;
+        }
+        transport.push(&chunk[..len]);
+        let mut plain = Vec::new();
+        transport.open(&mut plain).unwrap();
+        queries.push(&plain);
+        while let Some(request) = queries.next_request().unwrap() {
+            let Request::Search { search, reply } = request else {
+                panic!("unscripted {request:?}");
+            };
+            read.lock().unwrap().push(Seen::Search(search));
+            queries.answer_search(reply, answer.clone());
+            send(&mut queries, &mut transport, &mut stream).unwrap();
+        }
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let left = matches!(stream.read(&mut chunk), Ok(0));
+    read.lock().unwrap().push(Seen::Waited(!left));
+    let _ = send(&mut queries, &mut transport, &mut stream);
+}
+
+/// Seals and writes what `queries` has to send.
+fn send(
+    queries: &mut QueryServer,
+    transport: &mut Transport,
+    stream: &mut UnixStream,
+) -> std::io::Result<()> {
+    let mut plain = Vec::new();
+    queries.drain_output(&mut plain);
+    let mut sealed = Vec::new();
+    transport.seal(&plain, &mut sealed).unwrap();
+    stream.write_all(&sealed)
 }
 
 fn now() -> jiff::Timestamp {
@@ -314,6 +380,30 @@ fn a_server_busy_for_too_long_is_given_up_on() {
     assert_eq!(
         fake.waited.iter().sum::<Duration>(),
         Duration::from_secs(30)
+    );
+}
+
+#[test]
+fn the_cli_waits_for_the_servers_end_after_sending_its_own() {
+    let mut fake = Fake::new([Script::Watch(Ok(page(vec![hit(4, "watched")], None)))]);
+    let ran = run(&mut fake, &["search", "watched"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    assert!(
+        matches!(fake.read()[..], [Seen::Search(_), Seen::Waited(true)]),
+        "{:?}",
+        fake.read()
+    );
+}
+
+#[test]
+fn a_connection_cut_before_the_answer_fails_the_command() {
+    let mut fake = Fake::new([Script::Cut]);
+    let ran = run(&mut fake, &["search", "cut"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err.contains("the connection to archive:4434 failed"),
+        "{}",
+        ran.err
     );
 }
 

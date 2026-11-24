@@ -733,7 +733,7 @@ impl Parser for Many {
 
 #[test]
 fn the_largest_show_fits_one_message() {
-    use taipe_wire::query::{Event, Hello, QueryClient, QueryServer, Request, ShowArgs};
+    use taipe_wire::query::{Event, Limits, QueryClient, QueryServer, Request, ShowArgs};
 
     let mut log = MemoryLog::new(TOPIC);
     let path = "p".repeat(4096);
@@ -753,12 +753,10 @@ fn the_largest_show_fits_one_message() {
         .unwrap();
     assert!(shown.entries.len() > 1);
 
-    let mut client = QueryClient::new();
-    let mut server = QueryServer::new(Hello { max_in_flight: 1 });
+    let limits = Limits { max_in_flight: 1 };
+    let mut client = QueryClient::new(limits);
+    let mut server = QueryServer::new(limits);
     let mut bytes = Vec::new();
-    server.drain_output(&mut bytes);
-    client.push(&bytes);
-    client.next_event().unwrap();
     client
         .show(&ShowArgs {
             entry: named,

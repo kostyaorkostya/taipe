@@ -9,12 +9,13 @@ use proptest::prelude::*;
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::ingest::{
-    AppendFailure, AppendReply, Budget, Error, Event, Failure, Hello, IngestClient, IngestServer,
-    LINE_COST, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError, Violation,
+    AppendFailure, AppendReply, Budget, Error, Event, Failure, IngestClient, IngestServer,
+    LINE_COST, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError,
+    Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
 
-const HELLO: Hello = Hello {
+const LIMITS: Limits = Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 4,
 };
@@ -73,19 +74,15 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
 }
 
 fn connected() -> (IngestClient, IngestServer) {
-    let mut client = IngestClient::new();
-    let mut server = IngestServer::new(HELLO, unlimited());
-    let (requests, events) = pump(&mut client, &mut server);
-    assert!(requests.is_empty());
-    assert_eq!(events, [Event::Hello(HELLO)]);
-    (client, server)
+    (
+        IngestClient::new(LIMITS),
+        IngestServer::new(LIMITS, unlimited()),
+    )
 }
 
-/// Returns what the server sends after the hello, given raw client messages.
+/// Returns the server after it read `messages`, with what it read.
 fn server_after(messages: &[IngestClientMessage]) -> (IngestServer, Result<Vec<Request>, Error>) {
-    let mut server = IngestServer::new(HELLO, unlimited());
-    let mut hello = Vec::new();
-    server.drain_output(&mut hello);
+    let mut server = IngestServer::new(LIMITS, unlimited());
     let mut bytes = Vec::new();
     for message in messages {
         write_message(&mut bytes, message).unwrap();
@@ -301,10 +298,8 @@ fn an_append_spanning_messages_is_kept_in_one_buffer_of_its_size() {
 
 #[test]
 fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
-    let mut client = IngestClient::new();
-    let mut server = IngestServer::new(HELLO, unlimited());
-    pump(&mut client, &mut server);
-    for _ in 0..HELLO.max_in_flight {
+    let (mut client, mut server) = connected();
+    for _ in 0..LIMITS.max_in_flight {
         client.head(Path::new("/a")).unwrap();
     }
     assert!(matches!(
@@ -322,7 +317,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     while let Some(Request::Head { reply, .. }) = server.next_request(Instant::now()).unwrap() {
         replies.push(reply);
     }
-    assert_eq!(replies.len(), HELLO.max_in_flight as usize);
+    assert_eq!(replies.len(), LIMITS.max_in_flight as usize);
     assert!(!server.wants_input());
 
     server.answer_head(replies.remove(0), Ok(None));
@@ -414,7 +409,7 @@ fn ids_must_increase() {
 
 #[test]
 fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
-    let ceiling = HELLO.line_ceiling;
+    let ceiling = LIMITS.line_ceiling;
     let stub = |prefix, suffix, len| {
         line_header::Kind::Stub(v1::StubHeader {
             prefix,
@@ -556,8 +551,32 @@ fn a_stream_without_an_end_is_truncated() {
 }
 
 #[test]
-fn the_client_sends_nothing_before_the_hello() {
-    let mut client = IngestClient::new();
+fn the_server_sends_nothing_before_the_first_request() {
+    let mut server = IngestServer::new(LIMITS, unlimited());
+    assert!(server.next_request(Instant::now()).unwrap().is_none());
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    assert_eq!(out, []);
+}
+
+#[test]
+fn a_server_closed_before_any_request_sends_only_its_end() {
+    let (mut client, mut server) = connected();
+    server.close(Reason::Busy { retry_after_ms: 7 });
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [Event::End(Reason::Busy { retry_after_ms: 7 })]
+    );
+}
+
+#[test]
+fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
+    let mut client = IngestClient::new(Limits {
+        line_ceiling: LIMITS.line_ceiling,
+        max_in_flight: 1,
+    });
+    client.head(Path::new("/a")).unwrap();
+    assert!(!client.can_send());
     assert!(matches!(
         client.head(Path::new("/a")),
         Err(SendError::NotReady)
@@ -571,7 +590,7 @@ fn the_client_sends_nothing_before_the_hello() {
 #[test]
 fn the_client_refuses_an_append_over_the_ceiling() {
     let (mut client, _server) = connected();
-    let len = usize::try_from(HELLO.line_ceiling).unwrap() + 1;
+    let len = usize::try_from(LIMITS.line_ceiling).unwrap() + 1;
     let too_long = append(vec![whole(&vec![0; len])]);
     assert!(matches!(
         client.append(Path::new("/a"), &too_long),
@@ -584,9 +603,7 @@ fn the_client_refuses_an_append_over_the_ceiling() {
 
 #[test]
 fn the_client_refuses_a_response_out_of_turn() {
-    let mut server = IngestServer::new(HELLO, unlimited());
-    let mut client = IngestClient::new();
-    pump(&mut client, &mut server);
+    let (mut client, mut server) = connected();
     client.head(Path::new("/a")).unwrap();
     client.head(Path::new("/b")).unwrap();
     pump(&mut client, &mut server);
@@ -613,23 +630,27 @@ fn the_client_refuses_a_response_out_of_turn() {
 }
 
 #[test]
-fn the_client_refuses_a_response_before_the_hello() {
-    let mut client = IngestClient::new();
+fn the_client_refuses_a_response_before_any_request() {
+    let mut client = IngestClient::new(LIMITS);
     let mut bytes = Vec::new();
     write_message(
         &mut bytes,
         &v1::IngestServerMessage {
-            body: Some(v1::ingest_server_message::Body::End(v1::End {
-                reason: v1::end::Reason::Done.into(),
-                retry_after_ms: 0,
-            })),
+            body: Some(v1::ingest_server_message::Body::Response(
+                v1::IngestResponse {
+                    id: 0,
+                    body: Some(v1::ingest_response::Body::Head(v1::HeadResponse {
+                        head: None,
+                    })),
+                },
+            )),
         },
     )
     .unwrap();
     client.push(&bytes);
     assert!(matches!(
         client.next_event(),
-        Err(Error::Violation(Violation::NoHello))
+        Err(Error::Violation(Violation::Unsolicited { id: 0 }))
     ));
 }
 
@@ -728,10 +749,7 @@ fn budget(bytes: u64) -> std::rc::Rc<Budget> {
 }
 
 fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
-    let mut server = IngestServer::new(HELLO, std::rc::Rc::clone(budget));
-    let mut hello = Vec::new();
-    server.drain_output(&mut hello);
-    server
+    IngestServer::new(LIMITS, std::rc::Rc::clone(budget))
 }
 
 fn one_line_append(id: u64, line: &[u8]) -> Vec<u8> {
@@ -803,16 +821,13 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
 }
 
 const CEILING: u64 = 8 << 10;
-const BUDGETED: Hello = Hello {
+const BUDGETED: Limits = Limits {
     line_ceiling: CEILING,
     max_in_flight: 32,
 };
 
 fn budgeted(budget: &std::rc::Rc<Budget>) -> IngestServer {
-    let mut server = IngestServer::new(BUDGETED, std::rc::Rc::clone(budget));
-    let mut hello = Vec::new();
-    server.drain_output(&mut hello);
-    server
+    IngestServer::new(BUDGETED, std::rc::Rc::clone(budget))
 }
 
 /// Returns appends `ids` that each cost the whole ceiling.

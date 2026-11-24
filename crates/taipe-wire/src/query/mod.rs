@@ -11,19 +11,30 @@ use std::time::Duration;
 use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
-use crate::message;
+use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
 pub use cursor::{CursorBytes, MAX_CURSOR};
 pub use server::{QueryServer, Request, SearchReply, ShowReply};
 
-/// Names the query listener in the Noise prologue.
-pub const SERVICE: &str = "query";
-
-/// What the server announces when a connection opens.
+/// What the reply announces of a query connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hello {
+pub struct Limits {
     pub max_in_flight: u32,
+}
+
+impl noise::Limits for Limits {
+    const SERVICE: &str = "query";
+    const LEN: usize = size_of::<u32>();
+
+    fn write(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.max_in_flight.to_be_bytes());
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let max_in_flight = u32::from_be_bytes(bytes.try_into().expect("a cap is a u32"));
+        (max_in_flight > 0).then_some(Self { max_in_flight })
+    }
 }
 
 /// What a query CLI asks to search for: a query, and the time it allows the
@@ -109,37 +120,10 @@ pub enum Violation {
     Matches,
     #[error("the server sent a cursor it cannot have made")]
     Cursor,
-    #[error("the server sent no hello first")]
-    NoHello,
-    #[error("the server sent a second hello")]
-    SecondHello,
-    #[error("the server announces a zero cap")]
-    EmptyHello,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's kind")]
     WrongKind { id: u64 },
-}
-
-impl From<Hello> for v1::QueryHello {
-    fn from(hello: Hello) -> Self {
-        Self {
-            max_in_flight: hello.max_in_flight,
-        }
-    }
-}
-
-impl TryFrom<v1::QueryHello> for Hello {
-    type Error = Violation;
-
-    fn try_from(hello: v1::QueryHello) -> Result<Self, Violation> {
-        if hello.max_in_flight == 0 {
-            return Err(Violation::EmptyHello);
-        }
-        Ok(Self {
-            max_in_flight: hello.max_in_flight,
-        })
-    }
 }
 
 impl From<Failure> for v1::Failure {

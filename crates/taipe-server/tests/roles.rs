@@ -38,10 +38,11 @@ use taipe_sqlite::{
     SqliteRegistryReader, create_index, index_path, log_path,
 };
 use taipe_sys::SharedTable;
-use taipe_wire::ingest::{Event, IngestClient, Reason};
+use taipe_wire::ingest::{self as wire, Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
 use taipe_wire::query::{
-    Event as QueryEvent, QueryClient, Reason as QueryReason, SearchArgs, ShowArgs,
+    Event as QueryEvent, Limits as QueryLimits, QueryClient, Reason as QueryReason, SearchArgs,
+    ShowArgs,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -902,8 +903,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
 
     arrivals.listening().await;
     let mut stream = arrivals.arrive();
-    let (mut handshake, hello) = ClientHandshake::start(
-        taipe_wire::ingest::SERVICE,
+    let (mut handshake, hello) = ClientHandshake::<wire::Limits>::start(
         &client_private,
         &server_public,
         jiff::Timestamp::now(),
@@ -911,19 +911,23 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let mut transport = loop {
+    let (mut transport, limits) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
-        if let Some(transport) = handshake.finish().unwrap() {
-            break transport;
+        if let Some(finished) = handshake.finish().unwrap() {
+            break finished;
         }
     };
-    let mut client = IngestClient::new();
-    assert!(matches!(
-        event(&mut client, &mut transport, &mut stream).await,
-        Some(Event::Hello(_))
-    ));
+    let announced = front::Config::default();
+    assert_eq!(
+        limits,
+        wire::Limits {
+            line_ceiling: announced.line_ceiling.get(),
+            max_in_flight: announced.max_in_flight.get(),
+        }
+    );
+    let mut client = IngestClient::new(limits);
     let append = log::Append::continuing(
         log::Head::empty(0),
         Harness::from("claude-code"),
@@ -1076,8 +1080,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
 
     arrivals.listening().await;
     let mut stream = arrivals.arrive();
-    let (mut handshake, hello) = ClientHandshake::start(
-        taipe_wire::query::SERVICE,
+    let (mut handshake, hello) = ClientHandshake::<QueryLimits>::start(
         &client_private,
         &server_public,
         jiff::Timestamp::now(),
@@ -1085,19 +1088,21 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let mut transport = loop {
+    let (mut transport, limits) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
-        if let Some(transport) = handshake.finish().unwrap() {
-            break transport;
+        if let Some(finished) = handshake.finish().unwrap() {
+            break finished;
         }
     };
-    let mut client = QueryClient::new();
-    assert!(matches!(
-        query_event(&mut client, &mut transport, &mut stream).await,
-        Some(QueryEvent::Hello(_))
-    ));
+    assert_eq!(
+        limits,
+        QueryLimits {
+            max_in_flight: query::front::Config::default().max_in_flight.get(),
+        }
+    );
+    let mut client = QueryClient::new(limits);
     let query = Query {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()

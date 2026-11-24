@@ -7,14 +7,14 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{CursorBytes, Error, Failure, Hello, Reason, SearchArgs, ShowArgs, Violation};
+use super::{CursorBytes, Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
 use crate::message::{MessageReader, write_message};
 
 /// The query CLI's end of one query connection.
 pub struct QueryClient {
     reader: MessageReader,
     out: Vec<u8>,
-    hello: Option<Hello>,
+    limits: Limits,
     next_id: u64,
     pending: VecDeque<(u64, Kind)>,
     finished: bool,
@@ -29,7 +29,6 @@ enum Kind {
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Hello(Hello),
     Search {
         id: u64,
         answer: Result<Page<CursorBytes>, Failure>,
@@ -44,25 +43,20 @@ pub enum Event {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
-    #[error("no hello yet, at the cap on requests in flight, or finished")]
+    #[error("at the cap on requests in flight, or finished")]
     NotReady,
     #[error("the request does not fit one message")]
     TooLarge,
 }
 
-impl Default for QueryClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl QueryClient {
+    /// Opens a connection whose reply announced `limits`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(limits: Limits) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
-            hello: None,
+            limits,
             next_id: 0,
             pending: VecDeque::new(),
             finished: false,
@@ -85,18 +79,11 @@ impl QueryClient {
         }
     }
 
-    #[must_use]
-    pub fn hello(&self) -> Option<Hello> {
-        self.hello
-    }
-
-    /// Returns whether a request can be sent now: the hello has arrived, the
-    /// cap on requests in flight leaves room, and neither side has ended.
+    /// Returns whether a request can be sent now: the cap on requests in
+    /// flight leaves room, and neither side has ended.
     #[must_use]
     pub fn can_send(&self) -> bool {
-        self.hello.is_some_and(|hello| {
-            !self.finished && !self.ended && self.pending.len() < hello.max_in_flight as usize
-        })
+        !self.finished && !self.ended && self.pending.len() < self.limits.max_in_flight as usize
     }
 
     /// Returns whether the server's `End` arrived.
@@ -194,15 +181,6 @@ impl QueryClient {
 
     fn receive(&mut self, message: QueryServerMessage) -> Result<Event, Violation> {
         match message.body.ok_or(Violation::UnknownBody)? {
-            query_server_message::Body::Hello(_) if self.hello.is_some() => {
-                Err(Violation::SecondHello)
-            }
-            query_server_message::Body::Hello(announced) => {
-                let announced = Hello::try_from(announced)?;
-                self.hello = Some(announced);
-                Ok(Event::Hello(announced))
-            }
-            _ if self.hello.is_none() => Err(Violation::NoHello),
             query_server_message::Body::Response(response) => self.response(response),
             query_server_message::Body::End(end) => {
                 self.ended = true;
