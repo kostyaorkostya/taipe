@@ -13,7 +13,7 @@ usage() {
 	exit 2
 }
 
-roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer verifier admin)
+roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer verifier admin backup)
 unit=taipe-cgroup-check-$$
 dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 failed=0
@@ -48,6 +48,7 @@ format = "json"
 ingest = "127.0.0.1:0"
 query = "127.0.0.1:0"
 admin = "/var/lib/$unit/admin.sock"
+backup = "/var/lib/$unit/backup.sock"
 [ingest.worker]
 rules = []
 [chaos]
