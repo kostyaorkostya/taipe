@@ -62,7 +62,7 @@ pub(crate) fn skipped(entry: &Entry) -> DocRef<'_> {
         kind: Kind::Other,
         tool: None,
         call: None,
-        text: "taipe skipped this entry after it crashed the indexer",
+        text: "[SKIPPED]",
         truncated: false,
     }
 }
