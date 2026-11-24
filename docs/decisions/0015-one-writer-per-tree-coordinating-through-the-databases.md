@@ -52,3 +52,11 @@ written by a record in its log
 The operation in progress reaches the backup server and the ingest
 worker the same way, as a row of the control database that each reads
 ([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
+
+## Update, 2026-11-24
+
+The backup server does not read the logs to see batches stored: the
+ingest worker records what it did with them as outcomes under
+`logs/.outcomes/`, and the backup server asks it to finish a restore by a
+file in `incoming/`. Each still writes only its own tree
+([spec/backup.md](../spec/backup.md)).

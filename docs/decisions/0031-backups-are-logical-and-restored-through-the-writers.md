@@ -80,3 +80,10 @@ is not a function of other data, and a dictionary is trained from a log's
 entries. A restored or unarchived log holds none, and the ingest worker
 trains it as it trains any log, once appends follow. Its trainable bytes,
 a fold over the entries, stay the same.
+
+## Update, 2026-11-24
+
+The backup server sees the batches stored in the outcomes the ingest
+worker records under `logs/.outcomes/`, not in the logs; no message passes
+between the two
+([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).

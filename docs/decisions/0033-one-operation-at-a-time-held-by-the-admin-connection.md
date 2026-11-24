@@ -51,3 +51,11 @@ other way leaves the topic as it was. [spec/registry.md](../spec/registry.md) an
   it only by the change that completes it.
 - An archiving or an unarchiving that does not complete leaves its topic
   as it was.
+
+## Update, 2026-11-24
+
+No change completes a restore. Within one, the admin server takes the
+audit records a backup replays and no other change, so the invariant that
+the registry changes during an operation only by the change that completes
+it holds for a backup, an archiving and an unarchiving
+([spec/backup.md](../spec/backup.md)).

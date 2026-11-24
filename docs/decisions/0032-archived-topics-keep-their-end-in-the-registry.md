@@ -46,3 +46,14 @@ either archived or live. [spec/backup.md](../spec/backup.md) and
   to the registry.
 - The end an `ArchiveTopic` records is one the ingest worker stopped at
   for the operation that the change completes.
+
+## Update, 2026-11-24
+
+The admin server reads no log, so it does not check the end
+`CompleteArchiving` names against the stop the log records. The admin CLI
+names the end the backup socket answered, the one the ingest worker
+stopped at for the operation. A client of the admin socket that names
+another end archives the topic at it: the ingest worker keeps the log and
+reports that it ends elsewhere, and an unarchive of the archive file is
+refused. Whoever opens the admin socket holds every capability over topics
+already ([threat-model.md](../threat-model.md)).
