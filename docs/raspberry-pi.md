@@ -1,9 +1,10 @@
-# Raspberry Pi: kernel wishlist
+# Raspberry Pi
 
 What the server would like from the Raspberry Pi vendor kernels (the
 `rpi-*` branches of raspberrypi/linux, `bcm2711_defconfig` and
-`bcm2712_defconfig`) and their systems. The server runs without each item
-and uses it once it is there; docs/operations.md says what it does in its
+`bcm2712_defconfig`) and their systems, and what a backup and a restore
+hold in memory there. The server runs without each item it would like and
+uses it once it is there; docs/operations.md says what it does in its
 absence.
 
 ## On the boot command line
@@ -45,3 +46,18 @@ These ask only for a line in `/boot/firmware/cmdline.txt` and a reboot.
   cgroup namespace at the subgroup. The example unit,
   docs/taipe-server.service, sets no `DelegateSubgroup=` and works with
   either.
+
+## What a backup and a restore hold in memory
+
+None holds a whole log or file:
+
+- The admin CLI holds one chunk of the file it writes or reads: 1 MiB of
+  records and the record that passes it, so at most 17 MiB, decoded and
+  compressed. Writing, zstd's state at level 9 with a 2 MiB window takes
+  about 11 MiB more.
+- The backup server answers a read with at most 4 MiB of entries and the
+  entry that passes them. Storing, it holds one batch of
+  `backup.batch_bytes` and the entry that passes it, and one head for each
+  stream of the section; the batches that wait for the ingest worker are
+  on disk, in `incoming/`.
+- The ingest worker holds one batch.

@@ -199,9 +199,19 @@ starter.
 
 ## Backups, restores and archiving
 
-`taipe-server admin` makes and takes them, over the admin socket and the
-backup socket; its `--help` has the commands. What they hold and do is in
+`taipe-server admin` makes and takes them, over the admin socket
+(`--socket`, `/run/taipe/admin.sock` by default) and the backup socket
+(`--backup-socket`, `/run/taipe/backup.sock`). What they hold and do is in
 [spec/backup.md](spec/backup.md).
+
+| Command | Does |
+|---|---|
+| `admin backup <file>`, `admin backup -- -` | Writes a backup to a file that does not exist yet, or to standard output. |
+| `admin restore <file>`, `admin restore -- -` | Restores a backup, from a file or standard input, into a server in restore mode. |
+| `admin topic archive [--yes] <name> <file>` | Writes the topic's archive file, which must not exist yet, then archives the topic. |
+| `admin topic unarchive <name> <file>`, `admin topic unarchive -- <name> -` | Stores the topic's log from its archive file, or standard input, and unarchives it. |
+| `print [--salvage] <file>` | Prints a backup or an archive file as JSON lines. |
+| `run --config <file> --restore` | Runs the server in restore mode. |
 
 - One command runs at a time. A backup, a restore, an archiving and an
   unarchiving each hold the admin socket until they end, and any other
@@ -231,8 +241,9 @@ backup socket; its `--help` has the commands. What they hold and do is in
   the archive file's entries are stored and end where the registry says,
   and is then read, searched and written as before. An unarchiving that
   is interrupted or fails leaves the topic archived.
-- `taipe-server print <file>` prints a backup or an archive file as JSON
-  lines, and `--salvage` goes on past chunks that do not check.
+- `print` checks each chunk and the order of the records, and stops at the
+  first that does not check; `--salvage` goes on past such a chunk and
+  prints a line for it.
 
 ## Resource limits
 
@@ -369,11 +380,23 @@ Events an operator acts on:
   awaits its rebuild for other parsers. Each index checked is reported as
   `verified the index`, with how far it was checked and how many findings
   were reported;
-- chaos stopping for the rest of the run because an entry was skipped.
+- chaos stopping for the rest of the run because an entry was skipped;
 - a log whose topic the registry has never held, reported as an orphan and
   kept;
-- a log removed for an archived topic, and one kept because it does not
-  end where the registry recorded;
+- from the admin server, an operation it began, and one it ended because
+  its connection ended;
+- from the ingest worker: a log stopped for an archiving (`stopped the log
+  for an archiving`), and resumed when the archiving ended without
+  archiving the topic (`resumed the log of a topic no longer being
+  archived`); a log removed for a deleted or an archived topic, and one
+  kept because it does not end where the registry recorded; a staged log
+  removed because no unarchiving stores it; a batch of a restore or an
+  unarchiving it refused (`refused a batch`), with the reason, and one its
+  log held already; an unarchived log moved into place; and `restored` once
+  a restore finished;
+- from the backup server: a section of which the ingest worker stored
+  nothing more for 30 s, and a restore the ingest worker did not finish
+  within 30 s of being asked to; either fails the command;
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 
