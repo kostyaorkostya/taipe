@@ -90,6 +90,12 @@ line, a crate or a third party spells differently, and ask the operator
 before adding it. Do not coin a term in passing: if a concept has no
 name, ask the operator.
 
+A spec that defines a format may define terms scoped to it, in a section
+of its own that says where they hold. Such a term may reuse a glossary
+word in another sense only if that word's glossary entry points to the
+spec. A term used across specs, or by the operator outside the format,
+belongs to the glossary.
+
 ## Writing
 
 Plain declarative sentences in the glossary's vocabulary. Before adding a
