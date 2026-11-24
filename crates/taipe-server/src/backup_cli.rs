@@ -201,12 +201,13 @@ pub(crate) fn restore(
                     replayed += replay(&mut admin, &mut waiting)?;
                     waiting_bytes = 0;
                 }
-                waiting.push(Audited::from_record(audited)?);
+                waiting.push(Audited::from_record(audited).map_err(CliError::Malformed)?);
                 waiting_bytes += bytes;
             }
             Some(record::Body::SectionStart(start)) => {
                 replayed += replay(&mut admin, &mut waiting)?;
-                backup.store(operation, Section::from_record(start)?, &mut file)?;
+                let section = Section::from_record(start).map_err(CliError::Malformed)?;
+                backup.store(operation, section, &mut file)?;
                 sections += 1;
             }
             Some(record::Body::Trailer(_)) => break,
@@ -261,7 +262,9 @@ pub(crate) fn unarchive(
         return Err(not_archive());
     }
     let section = match file.next()?.and_then(|record| record.body) {
-        Some(record::Body::SectionStart(start)) => Section::from_record(start)?,
+        Some(record::Body::SectionStart(start)) => {
+            Section::from_record(start).map_err(CliError::Malformed)?
+        }
         _ => return Err(not_archive()),
     };
     if section.topic != topic || section.end != archived {
@@ -378,10 +381,10 @@ fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
     while let Some(record) = file.next()? {
         match record.body {
             Some(record::Body::Entry(entry)) => {
-                fold.check(&section::Entry::from_record(entry)?)?;
+                fold.check(&section::Entry::from_record(entry).map_err(CliError::Malformed)?)?;
             }
             Some(record::Body::SectionStart(start) | record::Body::SectionEnd(start)) => {
-                sections.push(Section::from_record(start)?);
+                sections.push(Section::from_record(start).map_err(CliError::Malformed)?);
             }
             _ => {}
         }
@@ -527,7 +530,9 @@ impl BackupConnection {
             };
             let answer = self.ask(operation, read, &mut |record| {
                 if let Some(record::Body::Entry(entry)) = &record.body {
-                    fold.check(&section::Entry::from_record(entry.clone())?)?;
+                    let entry =
+                        section::Entry::from_record(entry.clone()).map_err(CliError::Record)?;
+                    fold.check(&entry)?;
                 }
                 writer.push(&record)
             })?;

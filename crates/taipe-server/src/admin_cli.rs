@@ -261,8 +261,10 @@ pub(crate) enum CliError {
     Failed(#[from] Failure),
     #[error("the backup server refused: {0}")]
     Backup(#[from] taipe_wire::backup::Failure),
-    #[error("the backup server sent a record that holds no {0}")]
-    Record(#[from] Violation),
+    #[error("the backup server sent a malformed record: {0}")]
+    Record(Violation),
+    #[error("the file holds a malformed record: {0}")]
+    Malformed(Violation),
     #[error("cannot write the file: {0}")]
     Write(#[from] WriteError),
     #[error("cannot read the file: {0}")]

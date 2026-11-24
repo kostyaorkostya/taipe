@@ -462,6 +462,14 @@ async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused
     };
     let elsewhere = moved(|section| section.topic = TopicId([2; 16]));
     let earlier = moved(|section| section.end.lsn = Lsn(4));
+    let mut malformed = records.clone();
+    for record in &mut malformed {
+        if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
+            &mut record.body
+        {
+            section.topic.truncate(3);
+        }
+    }
     let mut changed = records.clone();
     let Some(record::Body::Entry(entry)) = &mut changed[3].body else {
         panic!("{:?}", changed[3]);
@@ -472,6 +480,10 @@ async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused
         ("elsewhere", "not an archive file of the topic"),
         ("earlier", "not an archive file of the topic"),
         ("changed", "does not end at LSN 5"),
+        (
+            "malformed",
+            "the file holds a malformed record: an id is not 16 bytes",
+        ),
         ("short", "not an archive file of the topic"),
     ] {
         let path = dir.path().join(name);
@@ -479,6 +491,7 @@ async fn an_archive_file_of_another_topic_or_end_changed_or_cut_short_is_refused
             "elsewhere" => rewritten(&path, Kind::ArchiveFile, &elsewhere),
             "earlier" => rewritten(&path, Kind::ArchiveFile, &earlier),
             "changed" => rewritten(&path, Kind::ArchiveFile, &changed),
+            "malformed" => rewritten(&path, Kind::ArchiveFile, &malformed),
             _ => fs::write(&path, &whole[..whole.len() / 2]).unwrap(),
         }
         let refused = unarchive(dir.path(), &path);
