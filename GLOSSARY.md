@@ -351,6 +351,12 @@ The second handshake message, which the server sends only to a hello it
 accepts, carrying the limits the client must keep.
 _Avoid_: hello, response
 
+**Ticket**:
+What a key holder hands its front for a hello it decrypted, for the ACL
+server to admit: the client's key and the hello's timestamp and hash,
+sealed so that the front can neither read nor forge them.
+_Avoid_: token
+
 **Freshness window**:
 How far a hello's timestamp may be from the server's clock for the hello
 to be accepted.
@@ -446,8 +452,8 @@ front.
 _Avoid_: worker thread, channel
 
 **ACL server**:
-The process beside a front that decides which hellos the front answers and
-whether each request is allowed, by the registry.
+The process beside a front that decides, by the registry, which tickets
+to admit and whether each request is allowed.
 _Avoid_: auth server, authorizer
 
 **Key holder**:

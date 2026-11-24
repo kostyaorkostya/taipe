@@ -3,9 +3,9 @@
 What a client and the server exchange on a connection: the Noise handshake
 and frames as bytes, the messages above them, and the rules every request
 follows. The code is `crates/taipe-wire`; `crates/taipe-wire/tests` and the
-fuzz targets `noise_server`, `wire_messages`, `wire_ingest_server`,
-`wire_query_server` and `wire_backup_server` test it byte for byte,
-without sockets.
+fuzz targets `noise_front`, `noise_key_holder`, `wire_messages`,
+`wire_ingest_server`, `wire_query_server` and `wire_backup_server` test it
+byte for byte, without sockets.
 
 The messages themselves are the `.proto` files, whose comments state each
 field's limits and meaning, and this file does not repeat them:

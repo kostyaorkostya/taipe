@@ -104,9 +104,10 @@ A leaked server key also lets whoever has it:
   knows, which any hello recorded from that identity reveals, without the
   identity's private key: the hello's authentication rests on a
   static-static exchange (Noise §7.7, property 1). It cannot complete the
-  handshake, but an accepted ingest hello fences the identity's live
-  collector, which then exits. Only removing the key from the server ends
-  this, so a leaked key is never kept among its previous keys
+  handshake, but an accepted hello to the ingest listener fences the
+  identity's live collector, which then exits. Only removing the key from
+  the server ends this, so a leaked key is never kept among its previous
+  keys
   ([ADR 0030](decisions/0030-previous-server-keys-by-trial-decryption.md)).
 
 ### Hostile or misconfigured tree on the agent host
@@ -132,6 +133,15 @@ compromise, since both ends replace their keys after every frame. Keeping
 topics apart from a compromised front would take a front per topic, which
 is not done.
 
+A front holds the server's public keys and neither a private key nor the
+ticket key, so it cannot take the server's keys, decrypt a recorded hello
+or get a forged hello accepted: the ACL server admits a hello only by the
+ticket its key holder sealed
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Of the hellos it
+hands on, it learns whether each decrypted under one of the server's keys
+and whether the ACL server admitted it, and it can spot a replay of one
+it saw; it never learns why a hello was refused.
+
 ### Compromised backup server
 
 Reads every log and the control database, and writes only `incoming/`.
@@ -144,18 +154,26 @@ does not reach it
 
 ### Compromised ACL server
 
-Reads the control database and nothing else. It can answer its own front
-wrongly; it cannot issue an identity, grant a capability or answer the
-other front. Only the admin server, behind the admin socket, changes the
-registry.
+Reads the control database and nothing else. It holds its group's ticket
+key and no server key, so it reads the client key, timestamp and hash of
+each hello its front asks it to admit, and cannot take the server's keys.
+It can answer its own front wrongly; it cannot issue an identity, grant a
+capability or answer the other front. Only the admin server, behind the
+admin socket, changes the registry.
 
 ### Compromised key holder
 
-Holds the server's private keys, as a front does, so a compromised one
-gives what a leaked server key gives (see Later leak of a static key). It
-opens no file and no database, has no network, and the only process it
-serves is its front. Besides what the starter hands it, it decodes only
-what its front sends ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
+Holds the server's private keys and its group's ticket key, so a
+compromised one gives what a leaked server key gives (see Later leak of a
+static key), and more. It can mint a ticket for any client key it knows,
+which any hello from that identity reveals, act as that identity, and on
+the ingest listener fence the identity's live collector. It writes every
+reply, derives every connection's transport keys and draws its mask
+seed, so it can disclose any connection's traffic to whoever records the
+wire. It opens no file and no database, has no network, and the only
+process it serves is its front. Besides what the starter hands it, it
+decodes only what its front sends
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Compromised worker, indexer or verifier
 

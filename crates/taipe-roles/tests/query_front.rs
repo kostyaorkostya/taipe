@@ -25,13 +25,14 @@ use taipe_core::search::{
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
 use taipe_roles::acl::{self, Acl};
+use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
-use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
+use taipe_wire::auth;
+use taipe_wire::noise::{ClientHandshake, Transport};
 use taipe_wire::query::{
     CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
 };
-use zeroize::Zeroizing;
 
 mod support;
 
@@ -94,6 +95,10 @@ fn registry() -> MemoryRegistry {
     registry
 }
 
+async fn key_holder(limits: Limits) -> Client<KeyHolder> {
+    support::key_holder(SERVER, limits, INCARNATION, MAX_FRAME).await
+}
+
 async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let mut reader = registry.reader();
@@ -104,7 +109,8 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
             freshness: Duration::from_secs(120),
             recorded: 256,
         };
-        acl::Server::new(&mut reader, config, started)
+        let tickets = support::tickets(auth::Listener::Query, public(SERVER));
+        acl::Server::new(&mut reader, config, tickets, started)
             .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
     });
@@ -252,10 +258,11 @@ struct Listening {
 async fn front_with(config: Config, lanes: usize) -> Listening {
     let registry = registry();
     let acl = acl_server(&registry).await;
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let key_holder = key_holder(config.limits()).await;
     let searched = Arc::default();
     let workers = workers(lanes, &searched).await;
-    let front = Rc::new(Front::new(config, key.into(), acl, workers).unwrap());
+    let front =
+        Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, workers).unwrap());
     let arrivals = Arrivals::default();
     let listener = arrivals.clone();
     let running = Rc::clone(&front);
@@ -661,15 +668,16 @@ async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
 async fn budgets_too_short_to_run_are_refused() {
     let registry = registry();
     let acl = acl_server(&registry).await;
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
     let config = Config {
         show_budget: Duration::from_millis(40),
         ..config()
     };
+    let key_holder = key_holder(config.limits()).await;
     assert!(
         Front::new(
             config,
-            key.into(),
+            vec![public(SERVER)],
+            key_holder,
             acl,
             workers(1, &Searched::default()).await
         )

@@ -45,3 +45,13 @@ What it may read and write is bounded by the operation in progress and
 the server's mode instead: an unarchive only of the topic the operation
 names, and a restore only in restore mode
 ([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md)).
+
+## Update, 2026-11-24
+
+An ACL server no longer takes the client's key from its front: it reads
+it from a ticket. Its group's key holder decrypts each hello and mints a
+ticket carrying the client's key, and the front passes the ticket to the
+ACL server, which opens it and checks it against the registry
+([ADR 0034](0034-a-key-holder-per-group.md)). Without the ticket key a
+front cannot make up what the ACL server checks. While the control
+database cannot be read, every ticket is refused.

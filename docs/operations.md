@@ -87,7 +87,7 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 |---|---|---|
 | `max_handshakes` | Handshakes in progress at once, past which the front stops accepting. | 128 |
 | `max_handshakes_per_source` | Handshakes in progress at once from one source, an IPv4 address or an IPv6 /64. | 16 |
-| `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. Each front draws the time once as it starts, between them ([spec/wire.md](spec/wire.md)). | `30s`, `90s` |
+| `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. Each front draws the time once as it starts, between them ([spec/wire.md](spec/wire.md)), and the ACL server refuses a ticket minted longer ago than the maximum ([spec/processes.md](spec/processes.md)). | `30s`, `90s` |
 | `drain_timeout` | How long a stopping front waits for its connections before it drops them. | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
@@ -135,13 +135,13 @@ As routine, with both keys answered meanwhile:
    restart the server. Each front reports both as it starts serving.
 3. Replace `server_key` in each credential with the new public key, and
    restart each collector.
-4. Each front reports an identity the first time it connects through a
-   previous key after the front starts, and a collector connects only
-   when it starts or its connection ends. So once the credentials are
-   replaced, restart the server: every collector connects again, and each
-   front reports those still pinning the old key. When none is reported,
-   and the query CLIs have had time to run, remove the old key from
-   `previous_keys` and restart the server.
+4. Each ACL server reports an identity the first time it connects
+   through a previous key after the ACL server starts, and a collector
+   connects only when it starts or its connection ends. So once the
+   credentials are replaced, restart the server: every collector connects
+   again, and each ACL server reports those still pinning the old key.
+   When none is reported, and the query CLIs have had time to run, remove
+   the old key from `previous_keys` and restart the server.
 
 When the key has leaked, whoever has it can pose as the server to
 clients that pin it and make the server accept hellos as any identity
@@ -364,8 +364,8 @@ configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
 Events an operator acts on:
 
 - the public key and any previous keys, from each front as it starts
-  serving, and an identity the first time it connects through a previous
-  key (`an identity pins a previous key`);
+  serving, and from each ACL server an identity the first time it
+  connects through a previous key (`an identity pins a previous key`);
 - `sandboxed`, from each process, with how fully the kernel enforces its
   Landlock ruleset;
 - each process's limits as it starts, whether or not the starter can set

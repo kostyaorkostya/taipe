@@ -38,7 +38,8 @@ use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
-use taipe_wire::noise::ServerKeys;
+use taipe_wire::auth::{self, TicketKey};
+use taipe_wire::noise::KEY_LEN;
 use tracing::{info, info_span, warn};
 
 pub use admin::admin;
@@ -104,6 +105,10 @@ pub struct AclConfig {
     /// Holds the control database under `control/`.
     pub data: PathBuf,
     pub acl: acl::Config,
+    /// The listener of the ACL server's front.
+    pub listener: auth::Listener,
+    /// The longest its front gives a handshake.
+    pub handshake_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -260,20 +265,30 @@ pub fn query(
 }
 
 /// Runs an ACL server on the control database under `config.data`, read
-/// again whenever it changed, until its front closes `stream`.
+/// again whenever it changed, until its front closes `stream`. It opens
+/// tickets with `ticket_key`, and reports an identity whose hello was to a
+/// key other than the one whose public key is `primary`.
 ///
 /// # Errors
 ///
 /// Returns the channel's error.
 pub fn acl(
     config: AclConfig,
+    ticket_key: TicketKey,
+    primary: [u8; KEY_LEN],
     stream: &mut (impl Read + Write),
     incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
-    acl::Server::new(&mut registry, config.acl, jiff::Timestamp::now()).serve(
+    let tickets = acl::Tickets {
+        key: ticket_key,
+        listener: config.listener,
+        handshake_timeout: config.handshake_timeout,
+        primary,
+    };
+    acl::Server::new(&mut registry, config.acl, tickets, jiff::Timestamp::now()).serve(
         stream,
         incarnation,
         max_frame,
@@ -308,9 +323,10 @@ pub enum FrontError {
     Driver,
 }
 
-/// Runs the ingest front: accepts collectors on `listener` with the server's
-/// `keys`, and passes their requests over `channels` to the ingest worker once
-/// the ACL server allows them, until `stop` resolves. Then it ends
+/// Runs the ingest front: accepts collectors on `listener`, reading hellos to
+/// the server's keys whose public keys are `keys`, and passes their requests
+/// over `channels` to the ingest worker once the ACL server allows them,
+/// until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and every channel has
 /// closed.
@@ -320,7 +336,7 @@ pub enum FrontError {
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn ingest_front(
     config: front::Config,
-    keys: ServerKeys,
+    keys: Vec<[u8; KEY_LEN]>,
     listener: impl Listener,
     channels: IngestFrontChannels,
     incarnation: IncarnationId,
@@ -335,19 +351,19 @@ pub async fn ingest_front(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
-    let front = Rc::new(Front::new(config, keys, acl, worker)?);
+    let front = Rc::new(Front::new(config, keys, key_holder, acl, worker)?);
     front.run(listener, stop).await;
     drop(front);
-    drop(key_holder);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
     acl_driver.await.map_err(|_| FrontError::Driver)??;
     key_holder_driver.await.map_err(|_| FrontError::Driver)??;
     Ok(())
 }
 
-/// Runs the query front: accepts query CLIs on `listener` with the server's
-/// `keys`, and passes their requests, once the ACL server allows them, to the
-/// worker's threads over `channels`, until `stop` resolves. Then it ends
+/// Runs the query front: accepts query CLIs on `listener`, reading hellos to
+/// the server's keys whose public keys are `keys`, and passes their
+/// requests, once the ACL server allows them, to the worker's threads over
+/// `channels`, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and every channel has closed.
 ///
@@ -356,7 +372,7 @@ pub async fn ingest_front(
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn query_front(
     config: query::front::Config,
-    keys: ServerKeys,
+    keys: Vec<[u8; KEY_LEN]>,
     listener: impl Listener,
     channels: QueryFrontChannels,
     incarnation: IncarnationId,
@@ -376,10 +392,11 @@ pub async fn query_front(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
-    let front = Rc::new(query::front::Front::new(config, keys, acl, workers)?);
+    let front = Rc::new(query::front::Front::new(
+        config, keys, key_holder, acl, workers,
+    )?);
     front.run(listener, stop).await;
     drop(front);
-    drop(key_holder);
     for driver in drivers {
         driver.await.map_err(|_| FrontError::Driver)??;
     }

@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, Submitted};
+pub use deadline::Monotonic;
 pub use hello::{Hello, IncarnationId};
 pub use serve::{Handler, Reply, Sent, serve, serve_with};
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
@@ -30,6 +31,9 @@ pub trait Protocol: 'static {
     /// Names the protocol in the hello, so that a channel joined to the wrong
     /// peer fails on its first exchange.
     const NAME: &'static str;
+    /// Whether its responses carry secrets, which both ends then wipe from
+    /// their buffers once done with each.
+    const SECRET_RESPONSES: bool = false;
     type Request: Serialize + DeserializeOwned;
 }
 

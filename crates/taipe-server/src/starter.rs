@@ -31,6 +31,7 @@ use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
+use taipe_wire::auth::TicketKey;
 use taipe_wire::noise::ServerKey;
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
@@ -151,6 +152,9 @@ struct Shared {
     /// The server's static public key, which the admin server puts in the
     /// credentials it issues.
     public_key: [u8; 32],
+    /// A sealed memfd of the public keys of the server's keys, back to back
+    /// in the order of `key`, for the fronts.
+    public_keys: OwnedFd,
     /// The network listeners, which restore mode has none of.
     ingest: Option<TcpListener>,
     query: Option<TcpListener>,
@@ -290,7 +294,7 @@ impl Starter {
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        let (key, public_key) = Self::open_keys(path, &config, credentials.as_deref())?;
+        let (key, publics) = Self::open_keys(path, &config, credentials.as_deref())?;
         let (ingest, query) = if restore {
             (None, None)
         } else {
@@ -312,14 +316,15 @@ impl Starter {
             warn!(name, "handed a socket the server has no use for");
         }
         let chaos = Self::chaos(&config, cgroups.as_ref())?;
-        let config_fd = sealed_copy(text.as_bytes())?;
+        let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let mut incarnation = [0; 32];
         getrandom::fill(&mut incarnation).map_err(io::Error::other)?;
         let shared = Shared {
             config,
             config_fd,
             key,
-            public_key,
+            public_key: publics[0],
+            public_keys: sealed_copy("taipe-public-keys", publics.as_flattened())?,
             ingest,
             query,
             admin,
@@ -963,23 +968,35 @@ impl Starter {
             members.push(self.spawn(Process::IngestWorker, &[])?);
             return Ok(());
         };
+        let ticket_key = ticket_key()?;
         let (front_worker, worker) = UnixStream::pair()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
         members.push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
-        members.push(self.spawn(Process::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
+        members.push(self.spawn(
+            Process::IngestAcl,
+            &[
+                (fds::FRONT, acl.as_fd()),
+                (fds::TICKET_KEY, ticket_key.as_fd()),
+            ],
+        )?);
         let previous = self.shared.previous_key_names();
         let mut key_holder_fds = self.shared.key_fds(&previous);
-        key_holder_fds.push((fds::FRONT, key_holder.as_fd()));
-        members.push(self.spawn(Process::IngestKeyHolder, &key_holder_fds)?);
-        let mut front_fds = self.shared.key_fds(&previous);
-        front_fds.extend([
-            (fds::LISTENER, ingest.as_fd()),
-            (fds::WORKER, front_worker.as_fd()),
-            (fds::ACL, front_acl.as_fd()),
-            (fds::KEY_HOLDER, front_key_holder.as_fd()),
+        key_holder_fds.extend([
+            (fds::FRONT, key_holder.as_fd()),
+            (fds::TICKET_KEY, ticket_key.as_fd()),
         ]);
-        members.push(self.spawn(Process::IngestFront, &front_fds)?);
+        members.push(self.spawn(Process::IngestKeyHolder, &key_holder_fds)?);
+        members.push(self.spawn(
+            Process::IngestFront,
+            &[
+                (fds::PUBLIC_KEYS, self.shared.public_keys.as_fd()),
+                (fds::LISTENER, ingest.as_fd()),
+                (fds::WORKER, front_worker.as_fd()),
+                (fds::ACL, front_acl.as_fd()),
+                (fds::KEY_HOLDER, front_key_holder.as_fd()),
+            ],
+        )?);
         Ok(())
     }
 
@@ -1008,23 +1025,33 @@ impl Starter {
             lane_names(fds::CANCELS),
         );
         let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
-        let previous = self.shared.previous_key_names();
-        let mut front_fds = self.shared.key_fds(&previous);
+        let mut front_fds = vec![(fds::PUBLIC_KEYS, self.shared.public_keys.as_fd())];
         for lane in 0..lanes {
             worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
             worker_fds.push((&cancels[lane], tables[lane].as_fd()));
             front_fds.push((&workers[lane], front_ends[lane].as_fd()));
             front_fds.push((&cancels[lane], tables[lane].as_fd()));
         }
+        let ticket_key = ticket_key()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
         front_fds.push((fds::LISTENER, query.as_fd()));
         front_fds.push((fds::ACL, front_acl.as_fd()));
         front_fds.push((fds::KEY_HOLDER, front_key_holder.as_fd()));
         members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
-        members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
+        members.push(self.spawn(
+            Process::QueryAcl,
+            &[
+                (fds::FRONT, acl.as_fd()),
+                (fds::TICKET_KEY, ticket_key.as_fd()),
+            ],
+        )?);
+        let previous = self.shared.previous_key_names();
         let mut key_holder_fds = self.shared.key_fds(&previous);
-        key_holder_fds.push((fds::FRONT, key_holder.as_fd()));
+        key_holder_fds.extend([
+            (fds::FRONT, key_holder.as_fd()),
+            (fds::TICKET_KEY, ticket_key.as_fd()),
+        ]);
         members.push(self.spawn(Process::QueryKeyHolder, &key_holder_fds)?);
         members.push(self.spawn(Process::QueryFront, &front_fds)?);
         Ok(())
@@ -1276,13 +1303,13 @@ impl Member {
 
 impl Starter {
     /// Opens the primary key and the previous keys `config` names, the
-    /// configuration file being at `path`, and returns them with the primary
-    /// key's public key.
+    /// configuration file being at `path`, and returns them with their public
+    /// keys.
     fn open_keys(
         path: &Path,
         config: &ServerConfig,
         credentials: Option<&Path>,
-    ) -> Result<(Vec<File>, [u8; 32]), StartError> {
+    ) -> Result<(Vec<File>, Vec<[u8; 32]>), StartError> {
         let mut files = Vec::with_capacity(1 + config.previous_keys.len());
         let mut publics = Vec::with_capacity(files.capacity());
         for name in iter::once(&config.key).chain(&config.previous_keys) {
@@ -1295,7 +1322,7 @@ impl Starter {
             files.push(file);
             publics.push(public);
         }
-        Ok((files, publics[0]))
+        Ok((files, publics))
     }
 }
 
@@ -1453,12 +1480,18 @@ fn listener(
     TcpListener::bind(address).map_err(|error| StartError::Listen { name, error })
 }
 
-/// Returns a memfd holding `bytes`, sealed so that no process changes them.
-fn sealed_copy(bytes: &[u8]) -> io::Result<OwnedFd> {
-    let fd = memfd_create(
-        "taipe-config",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )?;
+/// Draws a ticket key for one start of a service's group, and returns it in
+/// a memfd as [`sealed_copy`] makes one.
+fn ticket_key() -> io::Result<OwnedFd> {
+    let mut key = Zeroizing::new([0; TicketKey::LEN]);
+    getrandom::fill(&mut *key).map_err(io::Error::other)?;
+    sealed_copy("taipe-ticket-key", &*key)
+}
+
+/// Returns a memfd named `name` holding `bytes`, sealed so that no process
+/// changes them.
+fn sealed_copy(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
+    let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     let mut file = File::from(fd);
     file.write_all(bytes)?;
     let fd = OwnedFd::from(file);
@@ -1651,13 +1684,11 @@ mod tests {
             config.previous_keys = previous.iter().map(PathBuf::from).collect();
             Starter::open_keys(&config_path, &config, None)
         };
-        let (files, public) = open("b", &["a"]).unwrap();
+        let (files, publics) = open("b", &["a"]).unwrap();
+        let of = |byte| *ServerKey::new(Zeroizing::new([byte; 32])).public();
         assert_eq!(files.len(), 2);
-        assert_eq!(public, *ServerKey::new(Zeroizing::new([2; 32])).public());
-        assert_eq!(
-            public_key(&files[1]).unwrap(),
-            *ServerKey::new(Zeroizing::new([1; 32])).public()
-        );
+        assert_eq!(publics, [of(2), of(1)]);
+        assert_eq!(public_key(&files[1]).unwrap(), of(1));
         for previous in [&["a", "copy-of-a"][..], &["b"], &["a", "a"]] {
             assert!(matches!(
                 open("b", previous),

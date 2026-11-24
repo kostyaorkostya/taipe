@@ -13,6 +13,7 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use local_event::Event;
+use zeroize::Zeroize;
 
 use crate::frame::{FrameReader, read_message, read_prefix, write_message};
 use crate::{Answer, Call, Cancels, Error, Hello, IncarnationId, Method, Protocol, Unanswered};
@@ -113,7 +114,12 @@ impl<P: Protocol> Client<P> {
         };
         let (mut reader, mut writer) = stream.split();
         send_hello(&mut writer, &hello, max_frame).await?;
-        let (frames, chunk) = receive_hello(&mut reader, &hello, max_frame).await?;
+        let frames = if P::SECRET_RESPONSES {
+            FrameReader::wiping(max_frame)
+        } else {
+            FrameReader::new(max_frame)
+        };
+        let (frames, chunk) = receive_hello(&mut reader, &hello, frames).await?;
         let shared = Rc::new(Shared {
             max_frame,
             next_id: Cell::new(0),
@@ -417,6 +423,9 @@ async fn read_responses<P: Protocol>(
             };
         }
         frames.push(&chunk);
+        if P::SECRET_RESPONSES {
+            chunk.as_mut_slice().zeroize();
+        }
     }
 }
 
@@ -460,9 +469,8 @@ async fn send_hello(
 async fn receive_hello(
     reader: &mut impl AsyncRead,
     hello: &Hello,
-    max_frame: usize,
+    mut frames: FrameReader,
 ) -> Result<(FrameReader, Vec<u8>), Error> {
-    let mut frames = FrameReader::new(max_frame);
     let mut chunk = Vec::with_capacity(READ_CHUNK);
     loop {
         chunk.clear();

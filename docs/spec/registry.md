@@ -170,13 +170,13 @@ Rules for its use
   `read`.
 - The ingest listener serves `write`; the query listener serves `read`
   and `search`. Each listener's ACL server denies any other access, and
-  refuses the handshake of an identity that holds none of the accesses
-  its listener serves. The accesses a listener serves are not
+  refuses the ticket of a hello from an identity that holds none of the
+  accesses its listener serves. The accesses a listener serves are not
   configurable.
-- The handshake is also refused for a key no identity has and for a
-  revoked identity. [wire.md](wire.md) states the rest of what a
-  handshake needs (freshness and replay) and that a refused handshake
-  gets no reply.
+- The ticket is also refused for a key no identity has and for a revoked
+  identity. [processes.md](processes.md) states the rest of what admitting
+  a ticket checks, and [wire.md](wire.md) that a refused hello gets no
+  reply.
 - An ACL server reads the registry afresh before each answer when the
   control database changed. A change is in effect for the next request
   after its commit.

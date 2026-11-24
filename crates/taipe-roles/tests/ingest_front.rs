@@ -22,13 +22,15 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId};
+use taipe_ipc::{Client, IncarnationId, Monotonic};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
+use taipe_roles::key_holder::{self, KeyHolder};
+use taipe_wire::auth;
 use taipe_wire::ingest::{self as wire, AppendFailure, Event, Failure, IngestClient, Reason};
-use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
+use taipe_wire::noise::{ClientHandshake, HelloReader, ServerKey, ServerKeys, Transport};
 use zeroize::Zeroizing;
 
 mod support;
@@ -121,6 +123,10 @@ fn registry() -> MemoryRegistry {
     registry
 }
 
+async fn key_holder(limits: wire::Limits) -> Client<KeyHolder> {
+    support::key_holder(SERVER, limits, INCARNATION, MAX_FRAME).await
+}
+
 /// Starts an ingest ACL server on a thread of its own, reading `registry`.
 async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -132,7 +138,8 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
             freshness: Duration::from_secs(120),
             recorded: 256,
         };
-        acl::Server::new(&mut reader, config, started)
+        let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
+        acl::Server::new(&mut reader, config, tickets, started)
             .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
     });
@@ -190,9 +197,9 @@ async fn front_over<L>(stream: UnixStream, served: Served<L>) -> (Rc<Front>, Run
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+    let key_holder = key_holder(CONFIG.limits()).await;
     let acl = acl_server(&registry()).await;
-    let front = Front::new(CONFIG, key.into(), acl, client).unwrap();
+    let front = Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -210,8 +217,8 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Front::new(config, key.into(), acl, client).unwrap();
+    let key_holder = key_holder(config.limits()).await;
+    let front = Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }
 
@@ -1018,9 +1025,9 @@ fn a_budget_too_small_for_two_windows_is_refused() {
             .unwrap();
         compio::runtime::spawn(driver).detach();
         let acl = acl_server(&registry()).await;
-        let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
+        let key_holder = key_holder(config.limits()).await;
         assert!(matches!(
-            Front::new(config, key.into(), acl, client),
+            Front::new(config, vec![public(SERVER)], key_holder, acl, client),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
     });
@@ -1225,8 +1232,8 @@ async fn stalled_front(config: Config) -> Rc<Front> {
         .await
         .unwrap();
     compio::runtime::spawn(driver).detach();
-    let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    Rc::new(Front::new(config, key.into(), acl, client).unwrap())
+    let key_holder = key_holder(config.limits()).await;
+    Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap())
 }
 
 #[compio::test]
@@ -1286,4 +1293,433 @@ async fn an_append_to_a_stopped_log_is_answered_unavailable_on_an_open_connectio
             answer: Ok(None)
         })
     );
+}
+
+/// A key holder that tells the test the candidates of each hello it is
+/// asked to answer, on `seen`, and answers once the test says `go`.
+struct Held {
+    client: Client<KeyHolder>,
+    seen: std::sync::mpsc::Receiver<Vec<u32>>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl Held {
+    /// Starts one holding the server keys of `privates`, the primary first.
+    async fn start(privates: Vec<[u8; 32]>) -> Self {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            let keys = ServerKeys::new(
+                privates
+                    .into_iter()
+                    .map(|private| ServerKey::new(Zeroizing::new(private)))
+                    .collect(),
+            );
+            let server = key_holder::Server::new(keys, support::ticket_key(), CONFIG.limits());
+            let _ = taipe_ipc::serve::<KeyHolder>(
+                &mut theirs,
+                None,
+                INCARNATION,
+                MAX_FRAME,
+                |request, reply| {
+                    let key_holder::Request::Handshake(handshake) = request;
+                    seen_tx.send(handshake.candidates.clone()).unwrap();
+                    go_rx.recv().unwrap();
+                    reply.answer(handshake, |handshake| {
+                        server.handshake(&handshake, Monotonic::now())
+                    })
+                },
+            );
+        });
+        let stream = UnixStream::from_std(ours).unwrap();
+        let (client, driver) = Client::<KeyHolder>::connect(stream, INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+        compio::runtime::spawn(driver).detach();
+        Self { client, seen, go }
+    }
+
+    /// Waits until it is asked to answer a hello, and returns the hello's
+    /// candidates.
+    async fn asked(&self) -> Vec<u32> {
+        received(&self.seen).await
+    }
+}
+
+/// A front of `config` reading hellos to the keys whose public keys are
+/// `keys`, which `key_holder` answers, on a worker and `acl`.
+async fn front_holding(
+    config: Config,
+    keys: Vec<[u8; 32]>,
+    key_holder: Client<KeyHolder>,
+    acl: Client<Acl>,
+) -> (Rc<Front>, Running) {
+    let (stream, served) = worker();
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let front = Front::new(config, keys, key_holder, acl, client).unwrap();
+    (Rc::new(front), Running { served, driver })
+}
+
+/// Starts an ingest ACL server reading `registry()` that tells the test of
+/// each ticket it is asked to admit, on the first channel returned, and
+/// admits or refuses it once the test says so on the second.
+async fn held_acl_server() -> (
+    Client<Acl>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let registry = registry();
+    let started = jiff::Timestamp::now();
+    thread::spawn(move || {
+        let mut reader = registry.reader();
+        let config = acl::Config {
+            accesses: vec![Access::Write],
+            ..acl::Config::default()
+        };
+        let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
+        let mut server = acl::Server::new(&mut reader, config, tickets, started);
+        let _ = taipe_ipc::serve::<Acl>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| {
+                seen_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                acl::dispatch(&mut server, request, reply)
+            },
+        );
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    (client, seen, go)
+}
+
+/// Waits until `seen` receives, failing the test if it takes longer than
+/// any answer should.
+async fn received<T>(seen: &std::sync::mpsc::Receiver<T>) -> T {
+    within_limit(async {
+        loop {
+            if let Ok(received) = seen.try_recv() {
+                return received;
+            }
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+}
+
+async fn write(stream: &mut UnixStream, bytes: &[u8]) {
+    let BufResult(written, _) = stream.write_all(bytes.to_vec()).await;
+    written.unwrap();
+}
+
+/// Reads the reply to `handshake`'s hello from `stream`, failing the test if
+/// the stream ends first or the reply does not complete the handshake.
+async fn replied(handshake: &mut ClientHandshake<wire::Limits>, stream: &mut UnixStream) {
+    loop {
+        let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
+        assert_ne!(read.unwrap(), 0, "the server answered the hello");
+        handshake.push(&chunk);
+        if handshake.finish().unwrap().is_some() {
+            return;
+        }
+    }
+}
+
+#[compio::test]
+async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted() {
+    let held = Held::start(vec![[SERVER; 32]]).await;
+    let config = Config {
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(2),
+            handshake_timeout_max: Duration::from_secs(2),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let acl = acl_server(&registry()).await;
+    let (front, _running) =
+        front_holding(config, vec![public(SERVER)], held.client.clone(), acl).await;
+    let arrivals = listen(&front);
+    let (mut handshake, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let mut stream = arrivals.arrive(1);
+    write(&mut stream, &hello).await;
+    assert_eq!(held.asked().await, [0]);
+    write(&mut stream, b"x").await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+    held.go.send(()).unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+
+    let mut again = arrivals.arrive(1);
+    write(&mut again, &hello).await;
+    assert_eq!(held.asked().await, [0]);
+    held.go.send(()).unwrap();
+    replied(&mut handshake, &mut again).await;
+}
+
+/// Returns a private key other than the server's under which `hello` would
+/// end before it does, at the length this returns.
+fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
+    (0_u32..)
+        .find_map(|seed| {
+            let mut private = [0; 32];
+            private[..4].copy_from_slice(&seed.to_le_bytes());
+            let mut reader =
+                HelloReader::new(&[MontgomeryPoint::mul_base_clamped(private).to_bytes()]);
+            (1..hello.len())
+                .find(|&len| reader.push(&hello[len - 1..len]).is_some())
+                .map(|len| (private, len))
+        })
+        .unwrap()
+}
+
+#[compio::test]
+async fn a_hello_that_no_key_of_a_shorter_length_decrypts_is_answered_at_its_own() {
+    let after_the_acl_server_starts = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+    let (mut handshake, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        after_the_acl_server_starts,
+    )
+    .unwrap();
+    let (decoy, shorter) = shorter_key(&hello);
+    let held = Held::start(vec![decoy, [SERVER; 32]]).await;
+    let keys = vec![
+        MontgomeryPoint::mul_base_clamped(decoy).to_bytes(),
+        public(SERVER),
+    ];
+    let acl = acl_server(&registry()).await;
+    let (front, _running) = front_holding(CONFIG, keys, held.client.clone(), acl).await;
+    let mut stream = listen(&front).arrive(1);
+    write(&mut stream, &hello[..shorter]).await;
+    assert_eq!(held.asked().await, [0]);
+    held.go.send(()).unwrap();
+    write(&mut stream, &hello[shorter..]).await;
+    assert_eq!(held.asked().await, [1]);
+    held.go.send(()).unwrap();
+    replied(&mut handshake, &mut stream).await;
+}
+
+#[compio::test]
+async fn a_hello_its_key_holder_fails_to_answer_gets_no_reply() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let _ = taipe_ipc::serve::<KeyHolder>(&mut theirs, None, INCARNATION, MAX_FRAME, |_, _| {
+            Err(taipe_ipc::Error::Closed)
+        });
+    });
+    let (key_holder, driver) =
+        Client::<KeyHolder>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+    compio::runtime::spawn(driver).detach();
+    let acl = acl_server(&registry()).await;
+    let (front, _running) =
+        front_holding(BRIEF_HANDSHAKES, vec![public(SERVER)], key_holder, acl).await;
+    let mut stream = listen(&front).arrive(1);
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    write(&mut stream, &hello).await;
+    assert_eq!(read_to_end(&mut stream).await, b"");
+}
+
+#[compio::test]
+async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Acl>(&mut theirs, None, INCARNATION, MAX_FRAME, |_, _| {
+            Err(taipe_ipc::Error::Closed)
+        });
+    });
+    let (acl, driver) =
+        Client::<Acl>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+    compio::runtime::spawn(driver).detach();
+    let (stream, _served) = worker();
+    let (worker, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let front = Rc::new(
+        Front::new(
+            BRIEF_HANDSHAKES,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            worker,
+        )
+        .unwrap(),
+    );
+    let mut stream = listen(&front).arrive(1);
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    write(&mut stream, &hello).await;
+    assert_eq!(read_to_end(&mut stream).await, b"");
+}
+
+#[compio::test]
+async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
+    let config = Config {
+        accepting: Accepting {
+            max_handshakes_per_source: NonZeroUsize::new(1).unwrap(),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = Rc::clone(&front);
+    compio::runtime::spawn(async move { running.run(listener, std::future::pending()).await })
+        .detach();
+    let mut reset = compio::net::TcpStream::connect(address).await.unwrap();
+    let BufResult(written, _) = reset.write_all(b"the start of a hello").await;
+    written.unwrap();
+    compio::time::sleep(Duration::from_millis(100)).await;
+    rustix::net::sockopt::set_socket_linger(&reset, Some(Duration::ZERO)).unwrap();
+    drop(reset);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut stream = compio::net::TcpStream::connect(address).await.unwrap();
+        let (_, hello) = ClientHandshake::<wire::Limits>::start(
+            &[private_of(WRITER); 32],
+            &public(SERVER),
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        let BufResult(written, _) = stream.write_all(hello).await;
+        written.unwrap();
+        let BufResult(read, _) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
+        if read.unwrap() > 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reset connection still holds its source's one handshake"
+        );
+        compio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Starts a client of `WRITER`, and returns it with its hello.
+fn writer_hello() -> (ClientHandshake<wire::Limits>, Vec<u8>) {
+    ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap()
+}
+
+#[compio::test]
+async fn hellos_whose_connections_left_while_they_waited_cost_the_key_holder_nothing() {
+    let held = Held::start(vec![[SERVER; 32]]).await;
+    let acl = acl_server(&registry()).await;
+    let (front, _running) =
+        front_holding(CONFIG, vec![public(SERVER)], held.client.clone(), acl).await;
+    let arrivals = listen(&front);
+    let mut first = arrivals.arrive(1);
+    write(&mut first, &writer_hello().1).await;
+    held.asked().await;
+    drop(first);
+    for _ in 0..5 {
+        let mut abandoned = arrivals.arrive(1);
+        write(&mut abandoned, &writer_hello().1).await;
+        compio::time::sleep(Duration::from_millis(20)).await;
+        drop(abandoned);
+    }
+    let (mut handshake, hello) = writer_hello();
+    let mut live = arrivals.arrive(1);
+    write(&mut live, &hello).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    assert!(held.seen.try_recv().is_err(), "one call at a time");
+    held.go.send(()).unwrap();
+    held.asked().await;
+    held.go.send(()).unwrap();
+    replied(&mut handshake, &mut live).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        held.seen.try_recv().is_err(),
+        "no call for a hello whose connection left"
+    );
+}
+
+#[compio::test]
+async fn a_byte_after_a_hello_while_its_ticket_is_admitted_leaves_it_unanswered() {
+    let (acl, admitting, admit) = held_acl_server().await;
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let config = Config {
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(2),
+            handshake_timeout_max: Duration::from_secs(2),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let (front, _running) = front_holding(config, vec![public(SERVER)], key_holder, acl).await;
+    let mut stream = listen(&front).arrive(1);
+    write(&mut stream, &writer_hello().1).await;
+    received(&admitting).await;
+    write(&mut stream, b"x").await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+    admit.send(()).unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+}
+
+#[compio::test]
+async fn hellos_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived() {
+    let held = Held::start(vec![[SERVER; 32]]).await;
+    let acl = acl_server(&registry()).await;
+    let (front, _running) =
+        front_holding(CONFIG, vec![public(SERVER)], held.client.clone(), acl).await;
+    let arrivals = listen(&front);
+    let mut in_flight = arrivals.arrive(1);
+    write(&mut in_flight, &writer_hello().1).await;
+    held.asked().await;
+    let (mut earlier, earlier_hello) = writer_hello();
+    let mut first = arrivals.arrive(1);
+    write(&mut first, &earlier_hello).await;
+    compio::time::sleep(Duration::from_millis(20)).await;
+    let mut abandoned = arrivals.arrive(1);
+    write(&mut abandoned, &writer_hello().1).await;
+    compio::time::sleep(Duration::from_millis(20)).await;
+    let (mut later, later_hello) = writer_hello();
+    let mut second = arrivals.arrive(1);
+    write(&mut second, &later_hello).await;
+    compio::time::sleep(Duration::from_millis(20)).await;
+    drop(abandoned);
+    compio::time::sleep(Duration::from_millis(100)).await;
+    held.go.send(()).unwrap();
+    held.asked().await;
+    held.go.send(()).unwrap();
+    replied(&mut earlier, &mut first).await;
+    held.asked().await;
+    held.go.send(()).unwrap();
+    replied(&mut later, &mut second).await;
 }

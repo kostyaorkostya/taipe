@@ -7,7 +7,8 @@ mod resolver;
 mod transport;
 
 pub use handshake::{
-    ClientHandshake, HandshakeError, Hello, Limits, ServerHandshake, ServerKey, ServerKeys,
+    Answer, Answered, ClientHandshake, HandshakeError, Hello, HelloReader, Limits, Reached,
+    ServerKey, ServerKeys,
 };
 pub use transport::{Transport, TransportError};
 
@@ -158,7 +159,7 @@ mod tests {
         };
         let seed = [7; Transport::MASK_SEED_LEN];
         let (keys, hash) = split(&mut ours);
-        let mut transport = Transport::new(keys, &hash, &seed, transport_initiates);
+        let mut transport = Transport::new(&keys, &hash, &seed, transport_initiates);
         let their_hash = theirs.get_handshake_hash().to_vec();
         assert_eq!(hash[..], their_hash[..]);
         let mut snow = theirs.into_transport_mode().unwrap();

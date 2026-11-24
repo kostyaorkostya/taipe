@@ -1,6 +1,7 @@
 #![no_main]
 
 use std::io::{self, Read, Write};
+use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
@@ -11,11 +12,28 @@ use taipe_ipc::frame::write_frame;
 use taipe_ipc::{IncarnationId, Method, Protocol, serve};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
-use taipe_roles::key_holder::KeyHolder;
+use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries};
+use taipe_wire::auth::TicketKey;
+use taipe_wire::ingest as wire;
+use taipe_wire::noise::ServerKey;
+use zeroize::Zeroizing;
 
 const INCARNATION: IncarnationId = IncarnationId([1; 32]);
 const MAX: usize = 1 << 16;
+
+/// A key holder with a key of its own, so that a request it decodes runs as
+/// a front's would, up to the decryption that fails.
+static KEY_HOLDER: LazyLock<key_holder::Server<wire::Limits>> = LazyLock::new(|| {
+    key_holder::Server::new(
+        ServerKey::new(Zeroizing::new([42; 32])).into(),
+        TicketKey::new(Zeroizing::new([5; TicketKey::LEN])),
+        wire::Limits {
+            line_ceiling: 1 << 20,
+            max_in_flight: 8,
+        },
+    )
+});
 
 struct Fuzz;
 
@@ -65,8 +83,12 @@ impl query::Service for Refuse {
 }
 
 impl acl::Service for Refuse {
-    fn hello(&mut self, _: acl::Hello) -> Result<IdentityId, acl::Refused> {
-        Err(acl::Refused::UnknownKey)
+    fn admit(&mut self, admit: acl::Admit) -> Result<IdentityId, acl::Refused> {
+        let opened = admit
+            .ticket
+            .open(&TicketKey::new(Zeroizing::new([5; TicketKey::LEN])));
+        assert!(opened.is_err(), "no ticket a fuzzer makes opens");
+        Err(acl::Refused)
     }
 
     fn authorize(&mut self, _: acl::Authorize) -> Result<TopicId, acl::AclError> {
@@ -159,7 +181,7 @@ fuzz_target!(|data: &[u8]| {
             MAX,
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
-        3 => KeyHolder::serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
+        3 => KEY_HOLDER.serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
         _ => serve::<Fuzz>(
             &mut stream::<Fuzz>(control, rest),
             None,

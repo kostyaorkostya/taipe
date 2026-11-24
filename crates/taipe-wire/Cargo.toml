@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+serde = ["dep:serde", "zeroize/serde"]
+
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
@@ -17,6 +20,7 @@ jiff.workspace = true
 libcrux-ml-kem.workspace = true
 prost.workspace = true
 rand_core.workspace = true
+serde = { workspace = true, optional = true }
 snow.workspace = true
 taipe-core.workspace = true
 taipe-proto.workspace = true

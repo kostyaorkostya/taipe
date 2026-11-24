@@ -1956,6 +1956,7 @@ dependencies = [
  "serde",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2029,6 +2030,7 @@ dependencies = [
  "libcrux-ml-kem",
  "prost",
  "rand_core",
+ "serde",
  "snow",
  "taipe-core",
  "taipe-proto",
@@ -2405,6 +2407,7 @@ version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

@@ -190,11 +190,10 @@ fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() 
 #[test]
 fn a_reply_announcing_no_room_for_a_request_fails_the_handshake() {
     let empty = |mut stream: UnixStream| {
-        let handshake = testing::hello(&mut stream, &key()).unwrap();
-        let (_, reply) = handshake
-            .accept(&query::Limits { max_in_flight: 0 })
-            .unwrap();
-        stream.write_all(&reply).unwrap();
+        let answered =
+            testing::hello_announcing(&mut stream, &key(), &query::Limits { max_in_flight: 0 })
+                .unwrap();
+        stream.write_all(&answered.reply).unwrap();
     };
     let error = shake(
         pair(empty),

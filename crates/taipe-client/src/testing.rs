@@ -3,13 +3,16 @@
 
 use std::io::{self, Read, Write};
 
-use taipe_wire::noise::{Hello, ServerHandshake, ServerKey, Transport};
+use taipe_wire::noise::{Answer, HelloReader, ServerKey, ServerKeys, Transport};
 use taipe_wire::query::{self, QueryServer, Request};
+
+/// The limits [`hello`]'s reply announces: 4 requests in flight.
+pub const LIMITS: query::Limits = query::Limits { max_in_flight: 4 };
 
 /// Most bytes one read takes from the stream.
 const READ_CHUNK: usize = 1 << 16;
 
-fn read(stream: &mut impl Read) -> Option<Vec<u8>> {
+fn read(stream: &mut dyn Read) -> Option<Vec<u8>> {
     let mut chunk = vec![0; READ_CHUNK];
     let read = stream.read(&mut chunk).ok()?;
     chunk.truncate(read);
@@ -17,15 +20,34 @@ fn read(stream: &mut impl Read) -> Option<Vec<u8>> {
 }
 
 /// Reads a client's hello to the query listener whose key is `key`, and
-/// returns the handshake once it can be answered. A hello it cannot answer,
-/// such as one to another key, is read and discarded until the client
-/// leaves, as the server does, and gives `None`.
-pub fn hello(stream: &mut impl Read, key: &ServerKey) -> Option<ServerHandshake<query::Limits>> {
-    let mut handshake = ServerHandshake::new(&key.clone().into());
+/// answers it as a front and its key holder do, with a reply announcing
+/// [`LIMITS`]. A hello it cannot answer, such as one to another key, is read
+/// and discarded until the client leaves, as the server does, and gives
+/// `None`.
+pub fn hello(stream: &mut dyn Read, key: &ServerKey) -> Option<Answer> {
+    hello_announcing(stream, key, &LIMITS)
+}
+
+/// Answers a hello as [`hello`] does, with a reply announcing `limits`.
+///
+/// # Panics
+///
+/// Panics if writing the reply fails.
+pub fn hello_announcing(
+    stream: &mut dyn Read,
+    key: &ServerKey,
+    limits: &query::Limits,
+) -> Option<Answer> {
+    let keys = ServerKeys::from(key.clone());
+    let mut reader = HelloReader::new(&[*key.public()]);
     loop {
-        handshake.push(&read(stream)?);
-        if let Hello::Arrived { .. } = handshake.hello() {
-            return Some(handshake);
+        if let Some(reached) = reader.push(&read(stream)?) {
+            let answered = keys
+                .answer(&reached.hello, &reached.candidates, limits)
+                .expect("a reply");
+            if let Some(answered) = answered {
+                return Some(answered.answer);
+            }
         }
     }
 }
@@ -38,20 +60,15 @@ pub struct Server<S> {
 }
 
 impl<S: Read + Write> Server<S> {
-    /// Answers `handshake` with a reply announcing a cap of 4 requests in
-    /// flight.
-    ///
-    /// # Panics
-    ///
-    /// Panics if answering the handshake fails.
-    pub fn accept(mut stream: S, handshake: ServerHandshake<query::Limits>) -> Self {
-        let limits = query::Limits { max_in_flight: 4 };
-        let (transport, reply) = handshake.accept(&limits).expect("an answerable hello");
+    /// Sends the reply of `answer`, as [`hello`] returns it, and serves the
+    /// connection.
+    pub fn accept(mut stream: S, answer: Answer) -> Self {
+        let (transport, reply) = answer.into_parts();
         let _ = stream.write_all(&reply);
         Self {
             stream,
             transport,
-            queries: QueryServer::new(limits),
+            queries: QueryServer::new(LIMITS),
         }
     }
 

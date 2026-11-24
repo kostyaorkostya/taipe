@@ -327,7 +327,7 @@ mod tests {
     use compio::net::TcpListener;
     use taipe_core::log::{Corrupt, Digest, Head, Line};
     use taipe_wire::ingest::{Budget, IngestServer, Request};
-    use taipe_wire::noise::{Hello, ServerHandshake, ServerKey};
+    use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys};
 
     use super::*;
 
@@ -358,16 +358,23 @@ mod tests {
         (listener, address)
     }
 
-    /// Takes one connection from `listener` and reads the collector's hello.
-    async fn hello(listener: &TcpListener) -> (TcpStream, ServerHandshake<ingest::Limits>) {
+    /// Takes one connection from `listener` and answers the collector's
+    /// hello as a front and its key holder do, with a reply announcing
+    /// `limits`.
+    async fn hello(listener: &TcpListener, limits: &ingest::Limits) -> (TcpStream, noise::Answer) {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut handshake = ServerHandshake::new(&server_key().into());
-        while !matches!(handshake.hello(), Hello::Arrived { .. }) {
+        let mut reader = HelloReader::new(&[*server_key().public()]);
+        loop {
             let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
             assert_ne!(read.unwrap(), 0, "the collector sent its hello");
-            handshake.push(&chunk);
+            if let Some(reached) = reader.push(&chunk) {
+                let answered = ServerKeys::from(server_key())
+                    .answer(&reached.hello, &reached.candidates, limits)
+                    .unwrap()
+                    .expect("the collector's hello decrypts");
+                return (stream, answered.answer);
+            }
         }
-        (stream, handshake)
     }
 
     /// Serves one connection from `listener` with a reply announcing
@@ -378,8 +385,8 @@ mod tests {
         limits: ingest::Limits,
         mut step: impl FnMut(&mut IngestServer),
     ) {
-        let (mut stream, handshake) = hello(&listener).await;
-        let (mut transport, mut out) = handshake.accept(&limits).unwrap();
+        let (mut stream, answered) = hello(&listener, &limits).await;
+        let (mut transport, mut out) = answered.into_parts();
         let mut server = IngestServer::new(limits, Budget::new(1 << 30, Duration::from_secs(1)));
         loop {
             step(&mut server);
@@ -435,9 +442,8 @@ mod tests {
     async fn a_server_that_closes_without_an_end_leaves_the_answer_lost() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(async move {
-            let (mut stream, handshake) = hello(&listener).await;
-            let (_, reply) = handshake.accept(&LIMITS).unwrap();
-            let BufResult(written, _) = stream.write_all(reply).await;
+            let (mut stream, answered) = hello(&listener, &LIMITS).await;
+            let BufResult(written, _) = stream.write_all(answered.reply).await;
             written.unwrap();
         });
         let mut server = connect(address).await;
@@ -511,9 +517,8 @@ mod tests {
     async fn dial_announcing(limits: ingest::Limits) -> Result<Limits, UploadError> {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(async move {
-            let (mut stream, handshake) = hello(&listener).await;
-            let (_, reply) = handshake.accept(&limits).unwrap();
-            let BufResult(written, _) = stream.write_all(reply).await;
+            let (mut stream, answered) = hello(&listener, &limits).await;
+            let BufResult(written, _) = stream.write_all(answered.reply).await;
             written.unwrap();
             loop {
                 let BufResult(read, _) = stream.read(Vec::with_capacity(1 << 16)).await;
@@ -559,7 +564,7 @@ mod tests {
     #[compio::test]
     async fn a_server_that_never_replies_fails_the_connection_after_the_handshake_wait() {
         let (listener, address) = listener().await;
-        let silent = compio::runtime::spawn(async move { hello(&listener).await });
+        let silent = compio::runtime::spawn(async move { hello(&listener, &LIMITS).await });
         let error = dialer(address).connect_to(address).await.err().unwrap();
         assert!(
             error.to_string().contains("did not answer the hello"),

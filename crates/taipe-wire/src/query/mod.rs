@@ -11,6 +11,7 @@ use std::time::Duration;
 use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
+use crate::auth::Listener;
 use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
@@ -24,7 +25,7 @@ pub struct Limits {
 }
 
 impl noise::Limits for Limits {
-    const SERVICE: &str = "query";
+    const LISTENER: Listener = Listener::Query;
     const LEN: usize = size_of::<u32>();
 
     fn write(&self, out: &mut [u8]) {

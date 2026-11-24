@@ -19,14 +19,14 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | Process | Holds | Talks to |
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
-| ingest front | the ingest listener, the server's private keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
+| ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
 | ingest worker | the logs read-write, the control database read-only, `incoming/` read-only | the ingest front |
-| ingest ACL server | the control database, read-only | the ingest front |
-| ingest key holder | the server's private keys | the ingest front |
-| query front | the query listener, the server's private keys | query CLIs, the query worker, the query ACL server, the query key holder |
+| ingest ACL server | the control database read-only, the ingest ticket key | the ingest front |
+| ingest key holder | the server's private keys, the ingest ticket key | the ingest front |
+| query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
 | query worker | the logs and the indexes, read-only | the query front |
-| query ACL server | the control database, read-only | the query front |
-| query key holder | the server's private keys | the query front |
+| query ACL server | the control database read-only, the query ticket key | the query front |
+| query key holder | the server's private keys, the query ticket key | the query front |
 | admin server | the admin socket, the control database read-write, the outcomes under `logs/` read-only | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
@@ -44,14 +44,14 @@ command line, in the `resources` section and in reports (`Process` in
 - A front speaks the wire protocol to clients and opens no database. A
   worker holds the databases and is not reachable from the network
   ([ADR 0023](../decisions/0023-front-worker-split.md)).
-- Each front has an ACL server of its own. The front asks it to look up a
-  client's static key during the handshake and to authorize every request
+- Each front has an ACL server of its own. The front asks it to admit each
+  hello's ticket and to authorize every request
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
   The rules it applies are in [registry.md](registry.md) and
   [wire.md](wire.md).
 - Each front has a key holder of its own, which holds the server's private
-  keys. It has no channel but its control channel and the one to its
-  front, and calls no process
+  keys and decrypts the hellos its front reads. It has no channel but its
+  control channel and the one to its front, and calls no process
   ([ADR 0034](../decisions/0034-a-key-holder-per-group.md)).
 - The admin server serves the admin socket and alone writes the control
   database. It has no channel to any other process. Without an admin
@@ -119,10 +119,13 @@ of a run is the starter's own build, with a fresh address space
 - The starter draws an incarnation id at random when it starts and hands
   it to every process it runs. Every channel hello carries it.
 - The starter reads the server's keys and refuses two that are the same.
-  It hands the fronts and the key holders the open files, so neither
-  reaches a key's path,
-  and the admin server the primary key's public key only, so the admin
-  server never holds a private key.
+  It hands the key holders the open files, so they never reach a key's
+  path; the fronts the public keys, primary first, in one sealed memfd;
+  and every process the primary key's public key. Of the processes the
+  starter runs, only the key holders hold a private key.
+- Each time a group starts, the starter draws a ticket key of 32 random
+  bytes and hands it, in a sealed memfd, to the group's key holder and ACL
+  server and to no other process it runs.
 - Every process has a control channel to the starter. It carries the start
   signal and the request to stop, one byte each
   (`crates/taipe-server/src/control.rs`).
@@ -234,6 +237,88 @@ sequence whose elements take no bytes. So the types of messages between
 processes are never recursive and never hold a sequence of zero-sized
 values. Workers, ACL servers and key holders decode what a front sends,
 and a front is the process an attacker reaches first.
+
+## The handshake
+
+A front, its key holder and its ACL server share the server's side of a
+handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
+[wire.md](wire.md) states what a client sees of it.
+
+- The front unmasks a hello's length under each public key. Each time the
+  bytes reach the hello's length under some keys, it calls its key holder
+  with the hello, its representative decoded to the point, and the
+  indices of those keys.
+- The front makes one call to its key holder at a time, in the order it
+  makes them, each with its connection's handshake deadline; a connection
+  calls for a hello's next length only once its previous call is
+  answered. A call still waiting when its connection's handshake ends is
+  not made. A call whose deadline passes counts as an answer that no key
+  decrypts the hello.
+- The key holder answers that no key decrypts the hello when the hello is
+  longer than a hello can be ([wire.md](wire.md)), when an index is
+  outside its keys or repeats another, or when none of the listed keys
+  decrypts it. The front then reads on for the keys under which the hello
+  is longer, and discards it once none is left.
+- When a key decrypts the hello, the key holder draws a connection id of
+  16 random bytes, writes the reply with its service's limits from the
+  configuration, and answers with the reply, the connection's transport
+  keys, the handshake hash after the reply, the mask seed and a ticket.
+- A front that, before it sends the reply, reads a byte past the length
+  at which the hello decrypted drops the answer: it sends no reply and
+  discards what follows, as it does a bad hello. A byte read before the
+  key holder answered also keeps it from passing the ticket on.
+- The front passes the ticket to its ACL server with `Admit`. On a refusal
+  it sends nothing and discards the connection as it does a bad hello. On
+  an admission it sends the reply and runs the connection's transport from
+  the keys it was handed, for the identity the ACL server names.
+
+### Tickets
+
+A ticket is sealed with XChaCha20-Poly1305 under the group's ticket key,
+with a nonce of 24 bytes the key holder draws at random for each ticket
+(`Ticket` in `crates/taipe-wire/src/auth.rs`). Its integers are
+little-endian. The plaintext is:
+
+| Bytes | Content |
+|---|---|
+| 32 | The client's static public key |
+| 8 | The hello's timestamp, `u64` nanoseconds since the Unix epoch |
+| 32 | The handshake hash after the hello |
+| 32 | The public key of the server key the hello decrypted under |
+
+The associated data, which the front reads in the clear, is:
+
+| Bytes | Content |
+|---|---|
+| 15 | `taipe ticket v1` in ASCII |
+| 16 | The connection id |
+| 1 | The listener: 0 for ingest, 1 for query |
+| 8 | When the ticket was minted, `u64` nanoseconds of `CLOCK_MONOTONIC` |
+
+### Admitting a ticket
+
+The ACL server reads the registry afresh, if the control database
+changed, before it checks any ticket; a registry it cannot read refuses
+the ticket. It then refuses a ticket, checking in this order:
+
+1. one that does not open under its ticket key;
+2. one minted longer ago than
+   `<service>.front.accepting.handshake_timeout_max`
+   ([operations.md](../operations.md));
+3. one naming another listener than its own;
+4. one whose hello's timestamp lies outside the freshness window
+   ([wire.md](wire.md));
+5. one whose client key the registry refuses ([registry.md](registry.md));
+6. one whose hello it has recorded, or that is no newer than the
+   identity's horizon
+   ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+
+- Every refusal is the same answer, which names no reason. The ACL server
+  reports the reason at debug level, and a registry it cannot read as an
+  error. The order above decides only which reason it reports.
+- Admitting a ticket records its hello, reports an identity the first time
+  it connects through a previous key after the ACL server starts
+  ([operations.md](../operations.md)), and answers with the identity.
 
 ## What a front keeps toward its worker
 

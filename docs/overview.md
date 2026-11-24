@@ -68,11 +68,13 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 
 - The wire: Noise with pinned keys. The server is silent to anyone without
   a valid identity.
-- A front: parses what a client sends and opens no database. Its worker
-  trusts the identity and topic it attaches.
-- An ACL server: reads the control database and nothing else.
-- A key holder: holds the server's private keys, opens no file and has no
-  network; only its front reaches it.
+- A front: parses what a client sends, holds only the server's public
+  keys and opens no database. Its worker trusts the identity and topic it
+  attaches.
+- An ACL server: reads the control database and nothing else, and admits
+  a hello only by the ticket its key holder minted.
+- A key holder: holds the server's private keys and decrypts hellos,
+  opens no file and has no network; only its front reaches it.
 - A worker, the indexer and the verifier: hold databases and are not
   reachable from the network. The indexer and the verifier parse hostile
   input.
@@ -198,6 +200,10 @@ Processes and storage:
   holding the databases is not reachable from the network
   ([spec/processes.md](spec/processes.md),
   [ADR 0023](decisions/0023-front-worker-split.md)).
+- The process reachable from the network holds no private key of the
+  server: of the processes the starter runs, only the key holders do
+  ([spec/processes.md](spec/processes.md),
+  [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - Each tree has one writer, and no message passes between the writers
   ([spec/storage.md](spec/storage.md),
   [ADR 0015](decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).

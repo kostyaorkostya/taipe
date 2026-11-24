@@ -1497,3 +1497,85 @@ fn restore_mode_runs_without_listeners_and_until_it_finishes_no_other_mode_runs(
     let error = unreachable.error_of("the server did not start");
     assert!(error.contains("for backup"), "{error}");
 }
+
+#[compio::test]
+async fn an_acl_server_killed_restarts_its_group_with_a_ticket_key_shared_again() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "");
+    Collector::connect(&server).await.finish().await;
+    let group = [
+        "ingest-worker",
+        "ingest-acl",
+        "ingest-key-holder",
+        "ingest-front",
+    ];
+    let killed = group.map(|role| server.pid_of(role));
+    signal(killed[1], Signal::KILL);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "ingest");
+    server.reported("spawned", 15);
+    let restarted = group.map(|role| server.pid_of(role));
+    assert!(
+        killed.iter().zip(&restarted).all(|(was, is)| was != is),
+        "{killed:?} {restarted:?}"
+    );
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"after\":1}\n")
+        .await;
+    collector.finish().await;
+}
+
+#[test]
+fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start_with_previous_keys(dir.path(), &["old.key"]);
+    server.reported("spawned", 11);
+    let handed = |role: &str| -> Vec<String> {
+        let deadline = Instant::now() + WITHIN;
+        let fds = loop {
+            let fds = server
+                .environment(role)
+                .into_iter()
+                .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned));
+            if let Some(fds) = fds {
+                break fds;
+            }
+            assert!(Instant::now() < deadline, "{role} shows no environment");
+            thread::sleep(Duration::from_millis(10));
+        };
+        fds.split(',')
+            .map(|named| named.split_once(':').unwrap().0.to_owned())
+            .collect()
+    };
+    for service in ["ingest", "query"] {
+        let front = handed(&format!("{service}-front"));
+        assert!(front.contains(&"public-keys".to_owned()), "{front:?}");
+        let key_holder = handed(&format!("{service}-key-holder"));
+        for name in ["key", "previous-key-0", "ticket-key"] {
+            assert!(key_holder.contains(&name.to_owned()), "{key_holder:?}");
+        }
+        let acl = handed(&format!("{service}-acl"));
+        assert!(acl.contains(&"ticket-key".to_owned()), "{acl:?}");
+    }
+    for role in [
+        "ingest-worker",
+        "ingest-acl",
+        "ingest-front",
+        "query-worker",
+        "query-acl",
+        "query-front",
+        "indexer",
+        "verifier",
+        "admin",
+    ] {
+        let names = handed(role);
+        let private = |name: &String| name == "key" || name.starts_with("previous-key");
+        assert!(!names.iter().any(private), "{role}: {names:?}");
+        let ticket_key = names.contains(&"ticket-key".to_owned());
+        assert_eq!(ticket_key, role.ends_with("acl"), "{role}: {names:?}");
+    }
+}

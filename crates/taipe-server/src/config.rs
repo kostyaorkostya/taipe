@@ -9,6 +9,7 @@ use taipe_core::registry::Access;
 use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::backup::Batching;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
+use taipe_wire::auth::Listener;
 
 use crate::Process;
 use crate::chaos::{ChaosConfig, ChaosError, ChaosMode};
@@ -296,7 +297,13 @@ impl ServerConfig {
                 accesses: vec![Access::Write],
                 ..self.ingest.acl
             },
+            listener: Listener::Ingest,
+            handshake_timeout: self.ingest.front.accepting.handshake_timeout_max,
         }
+    }
+
+    pub fn into_ingest_key_holder(self) -> taipe_wire::ingest::Limits {
+        self.ingest.front.limits()
     }
 
     pub fn into_query_worker(self) -> QueryConfig {
@@ -310,7 +317,13 @@ impl ServerConfig {
                 accesses: vec![Access::Read, Access::Search],
                 ..self.query.acl
             },
+            listener: Listener::Query,
+            handshake_timeout: self.query.front.accepting.handshake_timeout_max,
         }
+    }
+
+    pub fn into_query_key_holder(self) -> taipe_wire::query::Limits {
+        self.query.front.limits()
     }
 
     pub fn into_verifier(self) -> VerifierConfig {

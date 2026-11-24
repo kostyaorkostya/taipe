@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::io;
+use std::sync::Once;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -6,15 +9,24 @@ use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{
     Access, Capabilities, Change, Denied, MemoryRegistry, Operation, OperationId, PublicKey,
-    RegistryWrite,
+    RegistryRead, RegistryWrite,
 };
-use taipe_roles::acl::{AclError, Authorize, Config, Hello, Refused, Server, Service};
+use taipe_ipc::Monotonic;
+use taipe_roles::acl::{AclError, Admit, Authorize, Config, Refused, Server, Service, Tickets};
+use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey};
+use taipe_wire::noise::Hello;
+use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const READER: IdentityId = IdentityId([8; 16]);
 const WRITER_KEY: PublicKey = PublicKey([7; 32]);
 const READER_KEY: PublicKey = PublicKey([8; 32]);
+const PRIMARY: [u8; 32] = [11; 32];
+const PREVIOUS: [u8; 32] = [12; 32];
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
+/// When the tickets of these tests are minted, on the shared clock.
+const MINTED: u64 = 1 << 40;
 
 fn started() -> Timestamp {
     Timestamp::from_second(1_800_000_000).unwrap()
@@ -30,6 +42,23 @@ fn ingest() -> Config {
         freshness: Duration::from_secs(120),
         recorded: 256,
     }
+}
+
+fn ticket_key(byte: u8) -> TicketKey {
+    TicketKey::new(Zeroizing::new([byte; TicketKey::LEN]))
+}
+
+fn tickets() -> Tickets {
+    Tickets {
+        key: ticket_key(5),
+        listener: Listener::Ingest,
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        primary: PRIMARY,
+    }
+}
+
+fn server(registry: &mut dyn RegistryRead, config: Config) -> Server<'_> {
+    Server::new(registry, config, tickets(), started())
 }
 
 fn apply(registry: &mut MemoryRegistry, change: Change) {
@@ -67,26 +96,32 @@ fn registry() -> MemoryRegistry {
             },
         ),
     ] {
-        apply(
-            &mut registry,
-            Change::AddIdentity {
-                id,
-                name: name.into(),
-                key,
-                capabilities,
-                topic: TOPIC,
-            },
-        );
+        add(&mut registry, id, name, key, capabilities);
     }
     registry
 }
 
-fn hello(key: PublicKey, timestamp: Timestamp) -> Hello {
-    other_hello(key, timestamp, 0)
+fn add(
+    registry: &mut MemoryRegistry,
+    id: IdentityId,
+    name: &str,
+    key: PublicKey,
+    capabilities: Capabilities,
+) {
+    apply(
+        registry,
+        Change::AddIdentity {
+            id,
+            name: name.into(),
+            key,
+            capabilities,
+            topic: TOPIC,
+        },
+    );
 }
 
-/// Returns the `n`-th of distinct hellos from `key` at `timestamp`; the same
-/// `n` is a replay.
+/// Returns the `n`-th of distinct hellos from `key` at `timestamp` to the
+/// primary key; the same `n` is a replay.
 fn other_hello(key: PublicKey, timestamp: Timestamp, n: u8) -> Hello {
     let mut hash = [n; 32];
     hash[..8].copy_from_slice(&timestamp.as_nanosecond().to_le_bytes()[..8]);
@@ -95,91 +130,285 @@ fn other_hello(key: PublicKey, timestamp: Timestamp, n: u8) -> Hello {
         key,
         timestamp,
         hash,
+        server: PRIMARY,
     }
 }
 
-fn write(identity: IdentityId) -> Authorize {
-    Authorize {
-        identity,
-        access: Access::Write,
+fn hello(key: PublicKey, timestamp: Timestamp) -> Hello {
+    other_hello(key, timestamp, 0)
+}
+
+/// Returns the ticket of `hello` as the key holder mints it at `MINTED`.
+fn ticket(hello: &Hello) -> Admit {
+    minted(hello, Listener::Ingest, &ticket_key(5))
+}
+
+fn minted(hello: &Hello, listener: Listener, key: &TicketKey) -> Admit {
+    let n = hello.hash[0];
+    Admit {
+        ticket: Ticket::seal(
+            key,
+            [n; Ticket::NONCE_LEN],
+            ConnectionId([n; 16]),
+            listener,
+            MINTED,
+            hello,
+        ),
     }
+}
+
+/// Admits `admit` at `now`, a second after the tickets are minted.
+fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<IdentityId, Refused> {
+    server.admit_at(admit, now, Monotonic(MINTED + 1_000_000_000))
+}
+
+thread_local! {
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes what is logged on a thread to that thread's [`LOGGED`], so that
+/// each test reads only its own log under one subscriber for all.
+struct ThreadLog;
+
+impl io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `run`, and returns what it logged.
+fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
+    static SUBSCRIBED: Once = Once::new();
+    SUBSCRIBED.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LOGGED.with_borrow_mut(Vec::clear);
+    let ran = run();
+    let logged = LOGGED.with_borrow_mut(std::mem::take);
+    (ran, String::from_utf8(logged).unwrap())
+}
+
+/// Admits `ticket` at `now` as [`admit`] does, and returns the reason the ACL
+/// server logs for refusing it, failing the test if it admits it.
+fn refusal(server: &mut Server<'_>, ticket: &Admit, now: Timestamp) -> String {
+    let (admitted, logged) = reported(|| admit(server, ticket, now));
+    assert_eq!(admitted, Err(Refused), "{logged}");
+    logged
 }
 
 #[test]
-fn a_fresh_handshake_of_a_live_identity_is_accepted() {
+fn a_fresh_ticket_of_a_live_identity_is_admitted() {
     let registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
-    let now = after_start(10);
-    assert_eq!(server.hello_at(hello(WRITER_KEY, now), now), Ok(WRITER));
-}
-
-#[test]
-fn a_handshake_is_refused_for_a_key_that_cannot_use_this_listener() {
-    let mut registry = registry();
-    let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     let now = after_start(10);
     assert_eq!(
-        server.hello_at(hello(PublicKey([9; 32]), now), now),
-        Err(Refused::UnknownKey)
-    );
-    assert_eq!(
-        server.hello_at(hello(READER_KEY, now), now),
-        Err(Refused::NoAccess)
-    );
-    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, now), now),
-        Err(Refused::Revoked)
-    );
-}
-
-#[test]
-fn a_handshake_outside_the_freshness_window_is_stale() {
-    let registry = registry();
-    let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
-    let now = after_start(1000);
-    for timestamp in [after_start(1000 - 121), after_start(1000 + 121)] {
-        assert_eq!(
-            server.hello_at(hello(WRITER_KEY, timestamp), now),
-            Err(Refused::Stale)
-        );
-    }
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, after_start(1000 + 120)), now),
+        admit(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
         Ok(WRITER)
     );
 }
 
 #[test]
-fn a_hello_answered_before_is_a_replay_whatever_the_order() {
+fn a_ticket_is_refused_for_a_key_that_cannot_use_this_listener() {
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let unknown = refusal(&mut server, &ticket(&hello(PublicKey([9; 32]), now)), now);
+    assert!(unknown.contains("no identity has this key"), "{unknown}");
+    let reader = refusal(&mut server, &ticket(&hello(READER_KEY, now)), now);
+    assert!(reader.contains("holds none of the accesses"), "{reader}");
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    let revoked = refusal(&mut server, &ticket(&hello(WRITER_KEY, now)), now);
+    assert!(revoked.contains("the identity is revoked"), "{revoked}");
+}
+
+#[test]
+fn a_ticket_of_a_hello_outside_the_freshness_window_is_stale() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(1000);
+    for timestamp in [after_start(1000 - 121), after_start(1000 + 121)] {
+        let stale = refusal(&mut server, &ticket(&hello(WRITER_KEY, timestamp)), now);
+        assert!(stale.contains("outside the freshness window"), "{stale}");
+    }
+    let edge = ticket(&hello(WRITER_KEY, after_start(1000 + 120)));
+    assert_eq!(admit(&mut server, &edge, now), Ok(WRITER));
+}
+
+#[test]
+fn a_ticket_that_does_not_open_under_the_ticket_key_is_refused() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let hello = hello(WRITER_KEY, now);
+    let other = minted(&hello, Listener::Ingest, &ticket_key(6));
+    let refused = refusal(&mut server, &other, now);
+    assert!(refused.contains("does not open"), "{refused}");
+    let mut altered = ticket(&hello);
+    altered.ticket.connection.0[0] ^= 1;
+    let refused = refusal(&mut server, &altered, now);
+    assert!(refused.contains("does not open"), "{refused}");
+    assert_eq!(admit(&mut server, &ticket(&hello), now), Ok(WRITER));
+}
+
+#[test]
+fn a_ticket_minted_longer_ago_than_a_handshake_may_take_is_refused() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let last = MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap();
+    let (late, logged) = reported(|| {
+        server.admit_at(
+            &ticket(&other_hello(WRITER_KEY, now, 1)),
+            now,
+            Monotonic(last + 1),
+        )
+    });
+    assert_eq!(late, Err(Refused));
+    assert!(logged.contains("minted longer ago"), "{logged}");
+    let on_time = server.admit_at(&ticket(&hello(WRITER_KEY, now)), now, Monotonic(last));
+    assert_eq!(on_time, Ok(WRITER));
+}
+
+#[test]
+fn a_ticket_for_another_listener_is_refused() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let query = minted(&hello(WRITER_KEY, now), Listener::Query, &ticket_key(5));
+    let refused = refusal(&mut server, &query, now);
+    assert!(refused.contains("another listener"), "{refused}");
+}
+
+#[test]
+fn a_ticket_is_checked_in_order_opened_minted_listener_freshness_registry_replay() {
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(1000);
+    let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
+    let stale = hello(PublicKey([9; 32]), after_start(0));
+    let other_key_late = minted(&stale, Listener::Query, &ticket_key(6));
+    let (_, logged) = reported(|| server.admit_at(&other_key_late, now, late));
+    assert!(logged.contains("does not open"), "{logged}");
+    let query_late = minted(&stale, Listener::Query, &ticket_key(5));
+    let (_, logged) = reported(|| server.admit_at(&query_late, now, late));
+    assert!(logged.contains("minted longer ago"), "{logged}");
+    let logged = refusal(&mut server, &query_late, now);
+    assert!(logged.contains("another listener"), "{logged}");
+    let logged = refusal(&mut server, &ticket(&stale), now);
+    assert!(logged.contains("outside the freshness window"), "{logged}");
+
+    let unknown = ticket(&hello(PublicKey([9; 32]), now));
+    let logged = refusal(&mut server, &unknown, now);
+    assert!(logged.contains("no identity has this key"), "{logged}");
+    let capabilities = Capabilities {
+        write: true,
+        ..Capabilities::default()
+    };
+    add(
+        &mut registry,
+        IdentityId([9; 16]),
+        "late",
+        PublicKey([9; 32]),
+        capabilities,
+    );
+    assert_eq!(admit(&mut server, &unknown, now), Ok(IdentityId([9; 16])));
+    apply(
+        &mut registry,
+        Change::RevokeIdentity {
+            id: IdentityId([9; 16]),
+        },
+    );
+    let logged = refusal(&mut server, &unknown, now);
+    assert!(logged.contains("the identity is revoked"), "{logged}");
+}
+
+#[test]
+fn a_refusal_is_logged_with_its_reason_and_a_storage_error_as_an_error() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let logged = refusal(&mut server, &ticket(&hello(READER_KEY, now)), now);
+    assert!(logged.contains("DEBUG"), "{logged}");
+    assert!(logged.contains("method=\"admit\""), "{logged}");
+    let mut unreadable = Unreadable;
+    let mut failing = Server::new(&mut unreadable, ingest(), tickets(), started());
+    let logged = refusal(&mut failing, &ticket(&hello(WRITER_KEY, now)), now);
+    assert!(logged.contains("ERROR"), "{logged}");
+    assert!(logged.contains("cannot read the registry"), "{logged}");
+}
+
+#[test]
+fn the_registry_is_read_before_any_check_of_a_ticket() {
+    let mut unreadable = Unreadable;
+    let mut server = Server::new(&mut unreadable, ingest(), tickets(), started());
+    let now = after_start(10);
+    let unopened = minted(&hello(WRITER_KEY, now), Listener::Ingest, &ticket_key(6));
+    let logged = refusal(&mut server, &unopened, now);
+    assert!(logged.contains("cannot read the registry"), "{logged}");
+}
+
+#[test]
+fn a_ticket_admitted_before_is_a_replay_whatever_the_order() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
         accesses: vec![Access::Read, Access::Search, Access::Write],
         ..ingest()
     };
-    let mut server = Server::new(&mut reader, config, started());
+    let mut server = server(&mut reader, config);
     let now = after_start(60);
     let first = after_start(30);
-    assert_eq!(server.hello_at(hello(WRITER_KEY, first), now), Ok(WRITER));
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, first), now),
-        Err(Refused::Replayed)
-    );
-    for accepted in [
+    let once = ticket(&hello(WRITER_KEY, first));
+    assert_eq!(admit(&mut server, &once, now), Ok(WRITER));
+    let replayed = refusal(&mut server, &once, now);
+    assert!(replayed.contains("admitted before"), "{replayed}");
+    for admitted in [
         hello(WRITER_KEY, after_start(29)),
         other_hello(WRITER_KEY, first, 1),
         hello(READER_KEY, first),
     ] {
-        assert!(server.hello_at(accepted, now).is_ok(), "{accepted:?}");
+        assert!(
+            admit(&mut server, &ticket(&admitted), now).is_ok(),
+            "{admitted:?}"
+        );
     }
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, after_start(29)), now),
-        Err(Refused::Replayed)
+    let replayed = refusal(
+        &mut server,
+        &ticket(&hello(WRITER_KEY, after_start(29))),
+        now,
     );
+    assert!(replayed.contains("admitted before"), "{replayed}");
+}
+
+#[test]
+fn a_ticket_refused_once_admits_nothing_when_presented_again() {
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    let now = after_start(10);
+    let revoked = ticket(&hello(WRITER_KEY, now));
+    for _ in 0..2 {
+        assert_eq!(admit(&mut server, &revoked, now), Err(Refused));
+    }
 }
 
 #[test]
@@ -190,52 +419,97 @@ fn a_full_record_refuses_hellos_as_old_as_those_it_forgot() {
         recorded: 2,
         ..ingest()
     };
-    let mut server = Server::new(&mut reader, config, started());
+    let mut server = server(&mut reader, config);
     let now = after_start(60);
     for second in [10, 20, 30] {
         let at = after_start(second);
-        assert_eq!(server.hello_at(hello(WRITER_KEY, at), now), Ok(WRITER));
+        assert_eq!(
+            admit(&mut server, &ticket(&hello(WRITER_KEY, at)), now),
+            Ok(WRITER)
+        );
     }
-    assert_eq!(
-        server.hello_at(other_hello(WRITER_KEY, after_start(10), 1), now),
-        Err(Refused::Replayed)
-    );
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, after_start(15)), now),
-        Ok(WRITER)
-    );
-    assert_eq!(
-        server.hello_at(hello(WRITER_KEY, after_start(20)), now),
-        Err(Refused::Replayed)
-    );
+    let forgotten = ticket(&other_hello(WRITER_KEY, after_start(10), 1));
+    assert_eq!(admit(&mut server, &forgotten, now), Err(Refused));
+    let between = ticket(&hello(WRITER_KEY, after_start(15)));
+    assert_eq!(admit(&mut server, &between, now), Ok(WRITER));
+    let recorded = ticket(&hello(WRITER_KEY, after_start(20)));
+    assert_eq!(admit(&mut server, &recorded, now), Err(Refused));
 }
 
 #[test]
 fn a_hello_forgotten_as_it_left_the_window_stays_refused_if_the_clock_steps_back() {
     let registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     let at = after_start(10);
-    assert_eq!(server.hello_at(hello(WRITER_KEY, at), at), Ok(WRITER));
-    let later = after_start(10 + 121);
-    assert_eq!(server.hello_at(hello(WRITER_KEY, later), later), Ok(WRITER));
     assert_eq!(
-        server.hello_at(hello(WRITER_KEY, at), after_start(20)),
-        Err(Refused::Replayed)
+        admit(&mut server, &ticket(&hello(WRITER_KEY, at)), at),
+        Ok(WRITER)
+    );
+    let later = after_start(10 + 121);
+    assert_eq!(
+        admit(&mut server, &ticket(&hello(WRITER_KEY, later)), later),
+        Ok(WRITER)
+    );
+    assert_eq!(
+        admit(
+            &mut server,
+            &ticket(&hello(WRITER_KEY, at)),
+            after_start(20)
+        ),
+        Err(Refused)
     );
 }
 
 #[test]
-fn a_handshake_from_before_the_start_is_a_replay() {
+fn a_hello_from_before_the_start_is_a_replay() {
     let registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     let now = after_start(1);
     for timestamp in [after_start(-1), started()] {
-        assert_eq!(
-            server.hello_at(hello(WRITER_KEY, timestamp), now),
-            Err(Refused::Replayed)
-        );
+        let replayed = refusal(&mut server, &ticket(&hello(WRITER_KEY, timestamp)), now);
+        assert!(replayed.contains("admitted before"), "{replayed}");
+    }
+}
+
+#[test]
+fn an_identity_admitted_through_a_previous_key_is_reported_once() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let config = Config {
+        accesses: vec![Access::Read, Access::Write],
+        ..ingest()
+    };
+    let mut server = server(&mut reader, config);
+    let now = after_start(10);
+    let to = |key, n, server| Hello {
+        server,
+        ..other_hello(key, now, n)
+    };
+    let ((), logged) = reported(|| {
+        for (n, (key, to_server)) in [
+            (WRITER_KEY, PRIMARY),
+            (WRITER_KEY, PREVIOUS),
+            (WRITER_KEY, PREVIOUS),
+            (READER_KEY, PRIMARY),
+            (READER_KEY, PREVIOUS),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = u8::try_from(n).unwrap() + 1;
+            assert!(admit(&mut server, &ticket(&to(key, n, to_server)), now).is_ok());
+        }
+    });
+    let reports: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("an identity pins a previous key"))
+        .collect();
+    assert_eq!(reports.len(), 2, "{logged}");
+    for (report, identity) in reports.iter().zip([WRITER, READER]) {
+        assert!(report.contains(&format!("{identity:?}")), "{report}");
+        assert!(report.contains(&hex::encode(PREVIOUS)), "{report}");
     }
 }
 
@@ -243,7 +517,7 @@ fn a_handshake_from_before_the_start_is_a_replay() {
 fn only_the_configured_accesses_are_authorized() {
     let registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
     assert_eq!(
         server.authorize(Authorize {
@@ -258,11 +532,18 @@ fn only_the_configured_accesses_are_authorized() {
     );
 }
 
+fn write(identity: IdentityId) -> Authorize {
+    Authorize {
+        identity,
+        access: Access::Write,
+    }
+}
+
 #[test]
 fn a_change_to_the_registry_applies_to_the_next_request() {
     let mut registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     assert_eq!(
@@ -275,7 +556,7 @@ fn a_change_to_the_registry_applies_to_the_next_request() {
 fn writes_are_denied_while_the_topic_is_being_archived() {
     let mut registry = registry();
     let mut reader = registry.reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
     registry
         .begin(Operation::Archiving {
@@ -294,7 +575,7 @@ fn writes_are_denied_while_the_topic_is_being_archived() {
 #[test]
 fn a_missing_registry_denies_everything() {
     let mut reader = MemoryRegistry::new().reader();
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     assert_eq!(
         server.authorize(write(WRITER)),
         Err(AclError::Denied(Denied::UnknownIdentity))
@@ -304,14 +585,49 @@ fn a_missing_registry_denies_everything() {
 #[test]
 fn a_registry_that_cannot_be_read_fails_the_request() {
     let mut reader = Unreadable;
-    let mut server = Server::new(&mut reader, ingest(), started());
+    let mut server = server(&mut reader, ingest());
     assert!(matches!(
         server.authorize(write(WRITER)),
         Err(AclError::Storage(_))
     ));
     let now = after_start(1);
-    assert!(matches!(
-        server.hello_at(hello(WRITER_KEY, now), now),
-        Err(Refused::Storage(_))
-    ));
+    assert_eq!(
+        admit(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
+        Err(Refused)
+    );
+}
+
+#[test]
+fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let now = Timestamp::now();
+    let mut server = Server::new(
+        &mut reader,
+        ingest(),
+        tickets(),
+        now - SignedDuration::from_secs(60),
+    );
+    let minted = Admit {
+        ticket: Ticket::seal(
+            &ticket_key(5),
+            [1; Ticket::NONCE_LEN],
+            ConnectionId([1; 16]),
+            Listener::Ingest,
+            Monotonic::now().0,
+            &hello(WRITER_KEY, now),
+        ),
+    };
+    assert_eq!(server.admit(minted.clone()), Ok(WRITER));
+    let old = Admit {
+        ticket: Ticket::seal(
+            &ticket_key(5),
+            [2; Ticket::NONCE_LEN],
+            ConnectionId([2; 16]),
+            Listener::Ingest,
+            0,
+            &other_hello(WRITER_KEY, now, 2),
+        ),
+    };
+    assert_eq!(server.admit(old), Err(Refused));
 }

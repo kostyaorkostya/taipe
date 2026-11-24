@@ -59,8 +59,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "noise_server"
-path = "fuzz_targets/noise_server.rs"
+name = "noise_front"
+path = "fuzz_targets/noise_front.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_key_holder"
+path = "fuzz_targets/noise_key_holder.rs"
 test = false
 doc = false
 bench = false

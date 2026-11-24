@@ -19,7 +19,7 @@ use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
-use taipe_wire::noise::{ServerKeys, Transport};
+use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
 use tracing::{debug, error, warn};
 
@@ -28,6 +28,7 @@ use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
 use crate::acl::{Acl, AclError, Authorize};
 use crate::front::{self as shared, Connection, Front as _, Gate, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
+use crate::key_holder::KeyHolder;
 
 /// What a request is assumed to cost before its identity's requests were
 /// measured.
@@ -126,6 +127,14 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the limits each reply announces.
+    #[must_use]
+    pub fn limits(&self) -> wire::Limits {
+        wire::Limits {
+            max_in_flight: self.max_in_flight.get(),
+        }
+    }
+
     /// Checks what the fields' types cannot.
     ///
     /// # Errors
@@ -257,8 +266,10 @@ enum Job {
 }
 
 impl Front {
-    /// Serves with `keys`, asking `acl` about each hello and request, and
-    /// running requests on `workers`, one at a time on each. Starts the task
+    /// Serves hellos to the server's keys whose public keys are `keys`, the
+    /// primary key first, which `key_holder` answers, asking `acl` about
+    /// each ticket and request, and running requests on `workers`, one at a
+    /// time on each. Starts the task
     /// that dispatches requests, so it must be called on a compio runtime.
     ///
     /// # Errors
@@ -267,7 +278,8 @@ impl Front {
     /// [`Config::validate`] returns.
     pub fn new(
         config: Config,
-        keys: ServerKeys,
+        keys: Vec<[u8; KEY_LEN]>,
+        key_holder: Client<KeyHolder>,
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
     ) -> Result<Self, ConfigError> {
@@ -284,7 +296,7 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(keys, acl, config.accepting),
+            gate: Gate::new(keys, key_holder, acl, config.accepting),
             config,
             work,
             by_identity: RefCell::default(),
@@ -498,16 +510,8 @@ impl Front {
 }
 
 impl shared::Front for Front {
-    type Limits = wire::Limits;
-
     fn gate(&self) -> &Gate {
         &self.gate
-    }
-
-    fn limits(&self) -> wire::Limits {
-        wire::Limits {
-            max_in_flight: self.config.max_in_flight.get(),
-        }
     }
 
     async fn established(
@@ -519,7 +523,7 @@ impl shared::Front for Front {
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
         let connection = Rc::new(Connection::new(
-            QueryServer::new(self.limits()),
+            QueryServer::new(self.config.limits()),
             transport,
             reply,
         ));

@@ -3,30 +3,156 @@ use std::os::unix::net;
 use std::thread;
 
 use compio::net::UnixStream;
+use taipe_core::registry::PublicKey;
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{Client, Error, IncarnationId, Protocol};
-use taipe_roles::key_holder::KeyHolder;
+use taipe_ipc::{Client, Error, IncarnationId, Monotonic, Protocol};
+use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
+use taipe_wire::auth::{Listener, TicketKey};
+use taipe_wire::noise::{ClientHandshake, HelloReader, ServerKey, ServerKeys};
+use taipe_wire::{ingest, query};
+use zeroize::Zeroizing;
 
 const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 16;
+const LIMITS: ingest::Limits = ingest::Limits {
+    line_ceiling: 1 << 20,
+    max_in_flight: 8,
+};
+const CLIENT: [u8; 32] = [7; 32];
+
+fn ticket_key() -> TicketKey {
+    TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
+}
+
+fn server_key(byte: u8) -> ServerKey {
+    ServerKey::new(Zeroizing::new([byte; 32]))
+}
+
+/// A key holder of the ingest listener holding the primary key of 42 bytes
+/// and the previous key of 43.
+fn key_holder() -> Server<ingest::Limits> {
+    Server::new(
+        ServerKeys::new(vec![server_key(42), server_key(43)]),
+        ticket_key(),
+        LIMITS,
+    )
+}
+
+/// Starts a client of `L`'s service pinning `server`, and returns it with the
+/// request a front makes of its hello, naming both keys of [`key_holder`].
+fn hello<L: taipe_wire::noise::Limits>(server: &ServerKey) -> (ClientHandshake<L>, Handshake) {
+    let (client, hello) =
+        ClientHandshake::<L>::start(&CLIENT, server.public(), jiff::Timestamp::now()).unwrap();
+    let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
+    let request = Handshake {
+        hello: reached.hello,
+        candidates: vec![0, 1],
+    };
+    (client, request)
+}
+
+/// Completes the handshake of `client` with `handshaken`, and checks that a
+/// frame each way arrives.
+fn complete<L: taipe_wire::noise::Limits>(
+    mut client: ClientHandshake<L>,
+    handshaken: Handshaken,
+) -> L {
+    let (mut server, mut wire) = handshaken.answer.into_parts();
+    server.seal(b"from the server", &mut wire).unwrap();
+    client.push(&wire);
+    let (mut client, limits) = client.finish().unwrap().unwrap();
+    let mut data = Vec::new();
+    client.open(&mut data).unwrap();
+    assert_eq!(data, b"from the server");
+    let mut frames = Vec::new();
+    client.seal(b"from the client", &mut frames).unwrap();
+    server.push(&frames);
+    data.clear();
+    server.open(&mut data).unwrap();
+    assert_eq!(data, b"from the client");
+    limits
+}
+
+#[test]
+fn a_key_holder_answers_a_hello_with_a_ticket_naming_its_client_and_key() {
+    for byte in [42, 43] {
+        let (client, request) = hello::<ingest::Limits>(&server_key(byte));
+        let handshaken = key_holder()
+            .handshake(&request, Monotonic(1234))
+            .expect("the hello decrypts");
+        let ticket = &handshaken.ticket;
+        assert_eq!(ticket.listener, Listener::Ingest);
+        assert_eq!(ticket.minted, 1234);
+        let sealed = ticket.open(&ticket_key()).unwrap();
+        assert_eq!(sealed.key, PublicKey::of(&CLIENT));
+        assert_eq!(sealed.server, *server_key(byte).public());
+        assert_eq!(complete(client, handshaken), LIMITS);
+    }
+}
+
+#[test]
+fn a_query_key_holder_mints_tickets_for_the_query_listener() {
+    let limits = query::Limits { max_in_flight: 3 };
+    let key_holder = Server::new(server_key(42).into(), ticket_key(), limits);
+    let (client, mut request) = hello::<query::Limits>(&server_key(42));
+    request.candidates = vec![0];
+    let handshaken = key_holder.handshake(&request, Monotonic(0)).unwrap();
+    assert_eq!(handshaken.ticket.listener, Listener::Query);
+    assert_eq!(complete(client, handshaken), limits);
+}
+
+#[test]
+fn a_key_holder_draws_a_connection_id_and_a_nonce_for_each_ticket() {
+    let (_, request) = hello::<ingest::Limits>(&server_key(42));
+    let key_holder = key_holder();
+    let first = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
+    let second = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
+    assert_ne!(first.connection, second.connection);
+    assert_ne!(first.nonce, second.nonce);
+    assert_eq!(first.open(&ticket_key()), second.open(&ticket_key()));
+}
+
+#[test]
+fn a_key_holder_answers_nothing_for_a_hello_no_candidate_decrypts() {
+    let (_, mut request) = hello::<ingest::Limits>(&server_key(43));
+    request.candidates = vec![0];
+    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+    request.candidates = vec![2, 1];
+    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+    let (_, request) = hello::<ingest::Limits>(&server_key(44));
+    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+}
+
+/// Starts a key holder serving `stream` on a thread of its own.
+fn serve(mut stream: net::UnixStream) -> thread::JoinHandle<Result<(), Error>> {
+    thread::spawn(move || key_holder().serve(&mut stream, INCARNATION, MAX_FRAME))
+}
 
 #[compio::test]
-async fn a_key_holder_greets_its_front_and_ends_once_the_front_closes() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let served = thread::spawn(move || KeyHolder::serve(&mut theirs, INCARNATION, MAX_FRAME));
-    let (client, driver) =
+async fn a_key_holder_answers_its_front_over_its_channel_until_the_front_closes() {
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    let served = serve(theirs);
+    let (front, driver) =
         Client::<KeyHolder>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
-    drop(client);
-    driver.await.unwrap();
+    let driver = compio::runtime::spawn(driver);
+    let (client, request) = hello::<ingest::Limits>(&server_key(43));
+    let handshaken = front.call(request.clone()).await.unwrap().unwrap();
+    assert!(handshaken.ticket.minted <= Monotonic::now().0);
+    assert_eq!(complete(client, handshaken), LIMITS);
+    let (_, mut unanswerable) = hello::<ingest::Limits>(&server_key(44));
+    unanswerable.candidates.push(0);
+    assert!(front.call(unanswerable).await.unwrap().is_none());
+    drop(front);
+    driver.await.unwrap().unwrap();
     served.join().unwrap().unwrap();
 }
 
 #[test]
-fn a_key_holder_decodes_no_request() {
-    let (mut ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let served = thread::spawn(move || KeyHolder::serve(&mut theirs, INCARNATION, MAX_FRAME));
+fn a_key_holder_decodes_no_request_but_a_handshake() {
+    let (mut ours, theirs) = net::UnixStream::pair().unwrap();
+    let served = serve(theirs);
     let mut out = Vec::new();
     write_frame(&mut out, MAX_FRAME, |out| {
         out.extend_from_slice(&INCARNATION.0);
@@ -35,7 +161,7 @@ fn a_key_holder_decodes_no_request() {
     })
     .unwrap();
     write_frame(&mut out, MAX_FRAME, |out| {
-        out.extend_from_slice(&[1, 0, 0]);
+        out.extend_from_slice(&[1, 0, 1]);
         Ok(())
     })
     .unwrap();

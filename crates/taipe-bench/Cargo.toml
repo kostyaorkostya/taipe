@@ -15,12 +15,22 @@ tempfile.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+compio = { workspace = true, features = ["net"] }
 dhat.workspace = true
 divan.workspace = true
+jiff.workspace = true
 mimalloc.workspace = true
 serde.workspace = true
+taipe-ipc.workspace = true
 taipe-redact.workspace = true
+taipe-roles.workspace = true
+taipe-wire.workspace = true
 toml.workspace = true
+zeroize.workspace = true
+
+[[bench]]
+name = "handshake"
+harness = false
 
 [[bench]]
 name = "indexing"

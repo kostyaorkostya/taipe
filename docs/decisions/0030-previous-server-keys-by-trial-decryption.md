@@ -44,3 +44,14 @@ a client pins one key.
   https://noiseprotocol.org/noise.html
 - RFC 9849, TLS Encrypted Client Hello, §8.1 and §10.4:
   https://www.rfc-editor.org/rfc/rfc9849
+
+## Update, 2026-11-24
+
+The trial decryption runs in the key holder
+([ADR 0034](0034-a-key-holder-per-group.md)). The front unmasks the
+hello's length under each public key and hands the hello to the key
+holder with the keys under which it fits; the key holder tries those
+keys. The ticket it mints names the server key the hello decrypted
+under, by its public key, and each ACL server, not each front, reports an
+identity the first time it connects through a previous key after the ACL
+server starts.

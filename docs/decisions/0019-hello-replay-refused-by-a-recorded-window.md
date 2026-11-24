@@ -56,3 +56,17 @@ is accepted.
 - RFC 8446, §8.2: https://www.rfc-editor.org/rfc/rfc8446#section-8.2
 - WireGuard handshake replay protection: wireguard-go,
   `device/noise-protocol.go`
+
+## Update, 2026-11-24
+
+The ACL server checks a hello through the ticket its key holder minted for
+it ([ADR 0034](0034-a-key-holder-per-group.md)), which carries the hello's
+timestamp and the handshake hash after it. It refuses a ticket that does
+not open, was minted longer ago than the longest handshake deadline, or
+names another listener, and only then checks freshness, the registry and
+the record, in that order; the registry came first before.
+
+Every refusal is one answer with no reason, which the ACL server reports
+itself. A front gets the answer and learns from it only that the hello
+was refused, not whether it was stale, replayed or from an identity the
+registry does not admit.

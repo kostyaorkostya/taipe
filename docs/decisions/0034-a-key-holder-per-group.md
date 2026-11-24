@@ -5,9 +5,19 @@ keys, serves its front alone and calls no process. It is a process of its
 own, not a part of the ACL server, because the keys must not sit in a
 process that a front reaches through `Authorize` and that reads SQLite.
 
-[spec/processes.md](../spec/processes.md) states what the key holder holds
-and how it starts and stops, and [the threat model](../threat-model.md)
-what a compromised one gives.
+The handshake is split so that no front holds a private key. The front
+unmasks a hello's length under the server's public keys and hands the
+hello to the key holder, which decrypts it, writes the reply and returns
+it with the connection's transport keys and a ticket. The ticket carries
+what admitting the hello needs, sealed under a ticket key that, besides
+the starter, only the key holder and the ACL server hold: a front reads
+only its associated data and cannot forge it. The front passes it to the
+ACL server, which opens it and admits or refuses the hello with one answer
+that gives no reason.
+
+[spec/processes.md](../spec/processes.md) states what the key holder holds,
+how it starts and stops, and the calls of the handshake, and
+[the threat model](../threat-model.md) what a compromised one gives.
 
 ## Considered options
 
@@ -19,15 +29,52 @@ what a compromised one gives.
 - The key holder calling the ACL server. It would need channels to more
   than one process, a blocking client and a rule that keeps calls between
   processes acyclic.
+- A key holder that only computes exchanges with the private keys, for a
+  front that runs the handshake itself, behind `HiddenDh`. Such an oracle
+  lets a front decrypt recorded hellos and forge hellos as any identity
+  whose public key it knows (key-compromise impersonation); Bhargavan et
+  al. analyse such a key oracle for Keyless SSL.
+- Naming the server key a hello decrypted under by its index in the
+  ticket. The ACL server, which reports the identities that pin a previous
+  key, would then need the server's public keys handed to it as well.
 
 ## Consequences
 
 - Outside restore mode a group is four processes, and they restart
   together ([ADR 0023](0023-front-worker-split.md)).
-- The fronts still hold the server's keys too and run the handshake; the
-  key holder answers no request.
+- A front holds the server's public keys only: it cannot take the private
+  keys, decrypt a recorded hello or get a forged one accepted. It still
+  learns whether a hello decrypted under one of the keys, from whether the
+  key holder answers with a ticket.
+- Since a front reads only a ticket's associated data, the key holder is
+  no oracle for who sent a recorded hello.
+- The starter draws the ticket key each time a group starts, so a ticket
+  opens only in the run of the group it was minted in.
 
 ## Invariants
 
 - The key holder has no channel but its control channel and the one to
   its front, and on that one it answers and never calls.
+- No front holds a server private key or the ticket key.
+- An ACL server admits a hello only through a ticket that opens under its
+  group's ticket key.
+
+## References
+
+- K. Bhargavan, I. Boureanu, P.-A. Fouque, C. Onete, B. Richard, "Content
+  delivery over TLS: a cryptographic analysis of Keyless SSL", IEEE
+  EuroS&P 2017: https://doi.org/10.1109/EuroSP.2017.52
+- s2n-tls, connection serialization, which hands an established TLS
+  connection to another process:
+  https://github.com/aws/s2n-tls/blob/main/docs/usage-guide/topics/ch14-connection-serialization.md
+- Google ALTS, whose handshaker service runs the handshake for an
+  application:
+  https://docs.cloud.google.com/docs/security/encryption-in-transit/application-layer-transport-security
+- Google's end-user context tickets, which a front carries to a backend
+  that checks them: https://docs.cloud.google.com/docs/security/beyondprod
+- BoringSSL split handshakes, which handed a handshake to another process
+  and back, and whose APIs were removed in October 2026:
+  https://github.com/google/boringssl/blob/66da97b9420113c1cab4ca567b4f4d6f2aa2178c/ssl/handoff.cc
+- Kerberos tickets, sealed for a service and carried by a client that
+  cannot read them: RFC 4120, §5.3,
+  https://www.rfc-editor.org/rfc/rfc4120#section-5.3

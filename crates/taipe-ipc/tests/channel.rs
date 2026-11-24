@@ -816,3 +816,64 @@ async fn cancelling_a_submitted_call_stops_it_and_waits_for_its_answer() {
         [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
     );
 }
+
+/// A protocol whose responses carry secrets.
+struct Secret;
+
+impl Protocol for Secret {
+    const NAME: &'static str = "secret";
+    const SECRET_RESPONSES: bool = true;
+    type Request = Request;
+}
+
+#[compio::test]
+async fn secret_responses_arrive_as_any_responses_do() {
+    let (stream, server) = start::<Secret>(INCARNATION, 1 << 20, |bytes| {
+        let mut said = bytes.clone();
+        said.extend(bytes.iter().rev());
+        said
+    });
+    let (client, driver) = Client::<Secret>::connect(stream, INCARNATION, 1 << 20)
+        .await
+        .unwrap();
+    let driver = compio::runtime::spawn(driver);
+
+    for len in [1, 10, 5000, 3, 100_000, 7] {
+        let bytes = Vec::from_fn(len, |at| u8::try_from(at % 251).unwrap());
+        let said = client.call(Say(bytes.clone())).await.unwrap();
+        assert_eq!(said[..len], bytes);
+        assert!(said[len..].iter().eq(bytes.iter().rev()));
+    }
+    let pipelined: Vec<_> = (0..8_u8)
+        .map(|n| client.call(Count(vec![n; usize::from(n)])))
+        .collect();
+    for (n, counted) in (0..8_u64).zip(pipelined) {
+        assert_eq!(counted.await.unwrap(), n);
+    }
+
+    drop(client);
+    driver.await.unwrap().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[compio::test]
+async fn a_response_over_the_servers_limit_ends_the_server() {
+    async fn over<P: Protocol<Request = Request>>() {
+        let (stream, server) = start::<P>(INCARNATION, 100, |_| vec![0; 200]);
+        let (client, driver) = Client::<P>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
+        assert!(matches!(
+            client.call(Say(vec![1])).await,
+            Err(Error::Closed)
+        ));
+        assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+        assert!(matches!(
+            server.join().unwrap(),
+            Err(Error::TooLarge { max: 100, .. })
+        ));
+    }
+    over::<Echo>().await;
+    over::<Secret>().await;
+}

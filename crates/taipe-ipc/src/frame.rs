@@ -1,7 +1,10 @@
 //! Frames: a little-endian `u32` length, then that many bytes of payload.
 
+use std::{io, mem};
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use zeroize::Zeroize;
 
 use crate::{Codec, CodecError, Error};
 
@@ -16,17 +19,31 @@ pub struct FrameReader {
     end: usize,
     taken: usize,
     max: usize,
+    wipes: bool,
 }
 
 impl FrameReader {
     #[must_use]
     pub fn new(max: usize) -> Self {
+        Self::of(max, false)
+    }
+
+    /// Reads frames as [`Self::new`] does, for frames that carry secrets: it
+    /// wipes each frame once the next is asked for, and leaves no byte behind
+    /// when it moves or outgrows what it holds.
+    #[must_use]
+    pub(crate) fn wiping(max: usize) -> Self {
+        Self::of(max, true)
+    }
+
+    fn of(max: usize, wipes: bool) -> Self {
         Self {
             buf: Vec::new(),
             start: 0,
             end: 0,
             taken: 0,
             max,
+            wipes,
         }
     }
 
@@ -44,10 +61,18 @@ impl FrameReader {
             self.end = 0;
         } else if self.start > 0 && self.start >= self.end / 2 {
             self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
+            let moved = self.end - self.start;
+            if self.wipes {
+                self.buf[moved..self.end].zeroize();
+            }
+            self.end = moved;
             self.start = 0;
         }
         if self.buf.len() < self.end + min {
+            if self.wipes {
+                let additional = self.end + min - self.buf.len();
+                reserve_wiped(&mut self.buf, additional);
+            }
             self.buf.resize(self.end + min, 0);
         }
         &mut self.buf[self.end..]
@@ -104,7 +129,29 @@ impl FrameReader {
     }
 
     fn release(&mut self) {
-        self.start += std::mem::take(&mut self.taken);
+        let taken = mem::take(&mut self.taken);
+        if self.wipes {
+            self.buf[self.start..self.start + taken].zeroize();
+        }
+        self.start += taken;
+    }
+}
+
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        if self.wipes {
+            self.buf.zeroize();
+        }
+    }
+}
+
+/// Makes room in `buf` for `additional` more bytes, moving what it holds to
+/// a new allocation if it must and wiping the one it leaves.
+fn reserve_wiped(buf: &mut Vec<u8>, additional: usize) {
+    if buf.capacity() - buf.len() < additional {
+        let mut grown = Vec::with_capacity((buf.len() + additional).max(2 * buf.capacity()));
+        grown.extend_from_slice(buf);
+        mem::replace(buf, grown).zeroize();
     }
 }
 
@@ -157,6 +204,40 @@ pub fn write_message<T: Serialize>(
             .map(drop)
             .map_err(|error| Error::Encode(CodecError(Codec::Postcard(error))))
     })
+}
+
+/// Appends a frame holding `message`, which carries secrets, to `out`, as
+/// [`write_message`] does, but without leaving any byte of `out` behind in
+/// memory `out` outgrows.
+///
+/// # Errors
+///
+/// Returns what [`write_message`] returns.
+pub(crate) fn write_secret_message<T: Serialize>(
+    out: &mut Vec<u8>,
+    max: usize,
+    message: &T,
+) -> Result<(), Error> {
+    write_frame(out, max, |out| {
+        postcard::to_io(message, Wiping(out))
+            .map(drop)
+            .map_err(|error| Error::Encode(CodecError(Codec::Postcard(error))))
+    })
+}
+
+/// Appends to a buffer of secrets, wiping each allocation it outgrows.
+struct Wiping<'a>(&'a mut Vec<u8>);
+
+impl io::Write for Wiping<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        reserve_wiped(self.0, bytes.len());
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Decodes a frame's payload as exactly one message.
@@ -257,5 +338,104 @@ mod tests {
             read_message::<Vec<u8>>(&payload),
             Err(Error::Decode(CodecError(Codec::TrailingBytes(1))))
         ));
+    }
+
+    proptest! {
+        #[test]
+        fn a_wiping_reader_keeps_no_byte_of_the_frames_it_returned(
+            messages in vec(vec(1..=u8::MAX, 1..300), 1..20),
+            cuts in vec(any::<prop::sample::Index>(), 0..10),
+        ) {
+            let bytes = frames(&messages, 1024);
+            let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(bytes.len() + 1)).collect();
+            cuts.push(0);
+            cuts.push(bytes.len());
+            cuts.sort_unstable();
+
+            let mut reader = FrameReader::wiping(1024);
+            let mut received = Vec::new();
+            for pair in cuts.windows(2) {
+                reader.push(&bytes[pair[0]..pair[1]]);
+                while let Some(payload) = reader.next_frame().unwrap() {
+                    received.push(read_message::<Vec<u8>>(payload).unwrap());
+                }
+            }
+            reader.end().unwrap();
+            prop_assert_eq!(received, messages);
+            prop_assert!(reader.buf.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn a_reader_that_does_not_wipe_keeps_the_frames_it_returned() {
+        let mut reader = FrameReader::new(1024);
+        reader.push(&frames(&[vec![7; 10]], 1024));
+        assert!(reader.next_frame().unwrap().is_some());
+        reader.end().unwrap();
+        assert!(reader.buf.contains(&7));
+    }
+
+    #[test]
+    fn a_wiping_reader_keeps_the_bytes_it_holds_as_it_grows() {
+        let bytes = frames(&[vec![7; 10], vec![9; 5000]], 8192);
+        let mut reader = FrameReader::wiping(8192);
+        reader.push(&bytes[..20]);
+        let capacity = reader.buf.capacity();
+        reader.push(&bytes[20..]);
+        assert!(reader.buf.capacity() > capacity);
+        let first: Vec<u8> = read_message(reader.next_frame().unwrap().unwrap()).unwrap();
+        assert_eq!(first, [7; 10]);
+        let second: Vec<u8> = read_message(reader.next_frame().unwrap().unwrap()).unwrap();
+        assert_eq!(second, [9; 5000]);
+    }
+
+    #[test]
+    fn a_buffer_made_room_in_keeps_its_bytes() {
+        let mut buf = vec![1, 2, 3];
+        reserve_wiped(&mut buf, 100);
+        assert!(buf.capacity() >= 103);
+        assert_eq!(buf, [1, 2, 3]);
+        let capacity = buf.capacity();
+        reserve_wiped(&mut buf, 1);
+        assert_eq!(buf.capacity(), capacity);
+        let mut full = Vec::with_capacity(64);
+        full.resize(64, 1);
+        assert_eq!(full.capacity(), 64);
+        reserve_wiped(&mut full, 100);
+        assert!(full.capacity() >= 164, "{}", full.capacity());
+        assert_eq!(full, [1; 64]);
+    }
+
+    struct Unencodable;
+
+    impl Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("unencodable"))
+        }
+    }
+
+    #[test]
+    fn a_secret_message_that_cannot_be_encoded_leaves_the_output_as_it_was() {
+        let mut out = vec![1, 2];
+        assert!(matches!(
+            write_secret_message(&mut out, 1024, &Unencodable),
+            Err(Error::Encode(_))
+        ));
+        assert_eq!(out, [1, 2]);
+    }
+
+    #[test]
+    fn a_secret_message_is_framed_as_any_message() {
+        let message = vec![9_u8; 1000];
+        let mut plain = vec![1];
+        write_message(&mut plain, 1024, &message).unwrap();
+        let mut secret = vec![1];
+        write_secret_message(&mut secret, 1024, &message).unwrap();
+        assert_eq!(secret, plain);
+        assert!(matches!(
+            write_secret_message(&mut secret, 10, &message),
+            Err(Error::TooLarge { len: 1002, max: 10 })
+        ));
+        assert_eq!(secret, plain);
     }
 }

@@ -19,14 +19,14 @@ use taipe_core::log::{
 use taipe_core::registry::{Access, Capabilities, Change, Denied, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search};
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Protocol};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::front::{self, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
-use taipe_roles::key_holder::KeyHolder;
+use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontError, IndexerConfig, IngestConfig,
@@ -38,8 +38,9 @@ use taipe_sqlite::{
     SqliteRegistryReader, create_index, index_path, log_path,
 };
 use taipe_sys::SharedTable;
+use taipe_wire::auth::{self, ConnectionId, Ticket, TicketKey};
 use taipe_wire::ingest::{self as wire, Event, IngestClient, Reason};
-use taipe_wire::noise::{ClientHandshake, ServerKey, Transport};
+use taipe_wire::noise::{ClientHandshake, Hello, Limits, ServerKey, Transport};
 use taipe_wire::query::{
     Event as QueryEvent, Limits as QueryLimits, QueryClient, Reason as QueryReason, SearchArgs,
     ShowArgs,
@@ -710,22 +711,44 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             freshness: Duration::from_secs(120),
             recorded: 256,
         },
+        listener: auth::Listener::Ingest,
+        handshake_timeout: Duration::from_secs(90),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || taipe_server::acl(config, &mut theirs, INCARNATION, MAX_FRAME));
+    let server = thread::spawn(move || {
+        taipe_server::acl(
+            config,
+            ticket_key(),
+            server_public(),
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
     let (client, driver) =
         Client::<Acl>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let hello = acl::Hello {
+    let hello = Hello {
         key,
         timestamp: jiff::Timestamp::now(),
         hash: [1; 32],
+        server: server_public(),
     };
-    assert_eq!(client.call(hello).await.unwrap(), Ok(writer));
+    let admit = acl::Admit {
+        ticket: Ticket::seal(
+            &ticket_key(),
+            [1; Ticket::NONCE_LEN],
+            ConnectionId([1; 16]),
+            auth::Listener::Ingest,
+            Monotonic::now().0,
+            &hello,
+        ),
+    };
+    assert_eq!(client.call(admit.clone()).await.unwrap(), Ok(writer));
+    assert_eq!(client.call(admit).await.unwrap(), Err(acl::Refused));
     let write = acl::Authorize {
         identity: writer,
         access: Access::Write,
@@ -744,14 +767,36 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     server.join().unwrap().unwrap();
 }
 
-/// Runs a key holder on a thread, and returns the front's end of its channel
-/// and the thread, which ends once the front closes that end.
-fn key_holder() -> (
+/// The ticket key the key holders and ACL servers of these tests share.
+fn ticket_key() -> TicketKey {
+    TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
+}
+
+fn server_key() -> ServerKey {
+    ServerKey::new(Zeroizing::new([42; 32]))
+}
+
+fn server_public() -> [u8; 32] {
+    *server_key().public()
+}
+
+/// Runs a key holder of `server_key()` on a thread, whose replies announce
+/// `limits`, and returns the front's end of its channel and the thread,
+/// which ends once the front closes that end.
+fn key_holder<L: Limits + Send + 'static>(
+    limits: L,
+) -> (
     net::UnixStream,
     thread::JoinHandle<Result<(), taipe_ipc::Error>>,
 ) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let served = thread::spawn(move || KeyHolder::serve(&mut theirs, INCARNATION, MAX_FRAME));
+    let served = thread::spawn(move || {
+        key_holder::Server::new(server_key().into(), ticket_key(), limits).serve(
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
     (ours, served)
 }
 
@@ -874,14 +919,22 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             freshness: Duration::from_secs(120),
             recorded: 256,
         },
+        listener: auth::Listener::Ingest,
+        handshake_timeout: Duration::from_secs(90),
     };
     let acl_server = thread::spawn(move || {
-        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+        taipe_server::acl(
+            acl_config,
+            ticket_key(),
+            server_public(),
+            &mut acl_theirs,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
-    let (key_holder_ours, key_holder) = key_holder();
+    let (key_holder_ours, key_holder) = key_holder(front::Config::default().limits());
 
-    let key = ServerKey::new(Zeroizing::new([42; 32]));
-    let server_public = *key.public();
+    let server_public = server_public();
     let arrivals = Arrivals::default();
     let (stop, stopped) = futures_channel::oneshot::channel::<()>();
     let channels = IngestFrontChannels {
@@ -891,7 +944,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     };
     let front = compio::runtime::spawn(ingest_front(
         front::Config::default(),
-        key.into(),
+        vec![server_public],
         arrivals.clone(),
         channels,
         INCARNATION,
@@ -1051,14 +1104,22 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             freshness: Duration::from_secs(120),
             recorded: 256,
         },
+        listener: auth::Listener::Query,
+        handshake_timeout: Duration::from_secs(90),
     };
     let acl_server = thread::spawn(move || {
-        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+        taipe_server::acl(
+            acl_config,
+            ticket_key(),
+            server_public(),
+            &mut acl_theirs,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
-    let (key_holder_ours, key_holder) = key_holder();
+    let (key_holder_ours, key_holder) = key_holder(query::front::Config::default().limits());
 
-    let key = ServerKey::new(Zeroizing::new([42; 32]));
-    let server_public = *key.public();
+    let server_public = server_public();
     let arrivals = Arrivals::default();
     let (stop, stopped) = futures_channel::oneshot::channel::<()>();
     let channels = QueryFrontChannels {
@@ -1068,7 +1129,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     };
     let front = compio::runtime::spawn(query_front(
         query::front::Config::default(),
-        key.into(),
+        vec![server_public],
         arrivals.clone(),
         channels,
         INCARNATION,
@@ -1164,9 +1225,11 @@ async fn joined<T>(thread: thread::JoinHandle<T>) -> T {
 
 /// Runs the ingest front, or else the query front, with a worker and an ACL
 /// server on threads and `key_holder` as its key holder's end of the
-/// channel, until `stop` resolves, and returns how the front ended.
+/// channel, until `stop` resolves, and returns how the front ended. With
+/// `refused`, the front is configured as it refuses to be.
 async fn front_beside(
     ingest_service: bool,
+    refused: bool,
     key_holder: net::UnixStream,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), FrontError> {
@@ -1180,13 +1243,22 @@ async fn front_beside(
             freshness: Duration::from_secs(120),
             recorded: 256,
         },
+        listener: auth::Listener::Ingest,
+        handshake_timeout: Duration::from_secs(90),
     };
     let acl_server = thread::spawn(move || {
-        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+        taipe_server::acl(
+            acl_config,
+            ticket_key(),
+            server_public(),
+            &mut acl_theirs,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
     let acl = UnixStream::from_std(acl_ours).unwrap();
     let key_holder = UnixStream::from_std(key_holder).unwrap();
-    let keys = ServerKey::new(Zeroizing::new([42; 32])).into();
+    let keys = vec![server_public()];
     let ended = if ingest_service {
         let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
         let config = IngestConfig {
@@ -1201,8 +1273,16 @@ async fn front_beside(
             acl,
             key_holder,
         };
+        let config = front::Config {
+            memory_budget: if refused {
+                0
+            } else {
+                front::Config::default().memory_budget
+            },
+            ..front::Config::default()
+        };
         let ended = ingest_front(
-            front::Config::default(),
+            config,
             keys,
             Arrivals::default(),
             channels,
@@ -1226,8 +1306,17 @@ async fn front_beside(
             acl,
             key_holder,
         };
+        let config = query::front::Config::default();
+        let config = query::front::Config {
+            show_budget: if refused {
+                Duration::ZERO
+            } else {
+                config.show_budget
+            },
+            ..config
+        };
         let ended = query_front(
-            query::front::Config::default(),
+            config,
             keys,
             Arrivals::default(),
             channels,
@@ -1248,7 +1337,7 @@ async fn a_front_whose_key_holder_is_gone_does_not_run() {
     for ingest_service in [true, false] {
         let (ours, theirs) = net::UnixStream::pair().unwrap();
         drop(theirs);
-        let ended = front_beside(ingest_service, ours, async {}).await;
+        let ended = front_beside(ingest_service, false, ours, async {}).await;
         assert!(
             matches!(&ended, Err(FrontError::Channel(taipe_ipc::Error::Io(error)))
                 if error.kind() == std::io::ErrorKind::BrokenPipe),
@@ -1278,10 +1367,30 @@ async fn a_front_whose_key_holder_left_after_greeting_it_fails() {
             // A front stopped before it reads the key holder's close ends cleanly instead.
             compio::time::sleep(Duration::from_millis(50)).await;
         };
-        let ended = front_beside(ingest_service, ours, left).await;
+        let ended = front_beside(ingest_service, false, ours, left).await;
         assert!(
             matches!(ended, Err(FrontError::Channel(taipe_ipc::Error::Closed))),
             "{ended:?}"
         );
+    }
+}
+
+#[compio::test]
+async fn a_front_configured_as_it_refuses_does_not_run() {
+    for ingest_service in [true, false] {
+        let (ours, served) = if ingest_service {
+            key_holder(front::Config::default().limits())
+        } else {
+            key_holder(query::front::Config::default().limits())
+        };
+        let ended = front_beside(ingest_service, true, ours, async {}).await;
+        assert!(
+            matches!(
+                ended,
+                Err(FrontError::Config(_) | FrontError::QueryConfig(_))
+            ),
+            "{ended:?}"
+        );
+        joined(served).await.unwrap();
     }
 }

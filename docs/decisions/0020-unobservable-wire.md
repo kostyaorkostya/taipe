@@ -67,3 +67,10 @@ a close deadline that does not depend on how far a hello got.
 - Kemeleon, uniform encodings of ML-KEM values:
   https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/
 - BLAKE3: https://github.com/BLAKE3-team/BLAKE3
+
+## Update, 2026-11-24
+
+The fronts unmask hello lengths under the server's public keys and hold
+no private key ([ADR 0034](0034-a-key-holder-per-group.md)). The starter
+derives each public key from its private key and hands the public keys
+to the fronts, so they are still never configured.

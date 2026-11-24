@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tracing::{debug, debug_span};
+use zeroize::Zeroize;
 
-use crate::frame::{FrameReader, read_message, write_message};
+use crate::frame::{FrameReader, read_message, write_message, write_secret_message};
 use crate::stop::{Cancels, Stop, Unanswered};
 use crate::{Answer, Call, Envelope, Error, Hello, IncarnationId, Method, Protocol};
 
@@ -177,6 +178,9 @@ fn serve_ticking<P: Protocol, S: Read + Write>(
                 }
             }
             stream.write_all(&out)?;
+            if P::SECRET_RESPONSES {
+                out.zeroize();
+            }
             handler.tick(Instant::now())?;
         }
     }
@@ -297,7 +301,11 @@ impl<'a, P: Protocol> Reply<'a, P> {
             id: self.id,
             body: Answer::Answered(respond(request)),
         };
-        write_message(self.out, self.max_frame, &response)?;
+        if P::SECRET_RESPONSES {
+            write_secret_message(self.out, self.max_frame, &response)?;
+        } else {
+            write_message(self.out, self.max_frame, &response)?;
+        }
         Ok(Sent(PhantomData))
     }
 }

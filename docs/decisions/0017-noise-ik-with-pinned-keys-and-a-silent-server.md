@@ -67,3 +67,11 @@ dropped, which snow's transport state did not. snow itself still wipes
 nothing: its chaining key, the handshake's cipher key and its own copy of
 the transport keys stay in memory after the handshake state is dropped
 ([threat-model.md](../threat-model.md#accepted-costs)).
+
+The server's side of the handshake runs in the key holder, the one
+process of a group that holds the server's private keys
+([ADR 0034](0034-a-key-holder-per-group.md)). The front reads the hello
+and passes it on, sends the reply the key holder wrote, and runs the
+connection's transport from the keys the key holder hands it. The server
+still sends nothing to a hello it does not accept: the front sends the
+reply only once the ACL server admits the hello's ticket.

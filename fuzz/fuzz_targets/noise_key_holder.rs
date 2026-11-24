@@ -1,0 +1,138 @@
+#![no_main]
+
+use std::sync::LazyLock;
+
+use libfuzzer_sys::fuzz_target;
+use snow::Builder;
+use taipe_core::registry::PublicKey;
+use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys};
+use taipe_wire::{ingest, query};
+use zeroize::Zeroizing;
+
+const INGEST: ingest::Limits = ingest::Limits {
+    line_ceiling: 1 << 20,
+    max_in_flight: 8,
+};
+
+struct Keys {
+    private: [u8; KEY_LEN],
+    public: [u8; KEY_LEN],
+}
+
+fn keys() -> Keys {
+    let pair = Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+        .generate_keypair()
+        .unwrap();
+    Keys {
+        private: pair.private.try_into().unwrap(),
+        public: pair.public.try_into().unwrap(),
+    }
+}
+
+static SERVER: LazyLock<Keys> = LazyLock::new(keys);
+static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
+static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
+static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
+    ServerKeys::new(vec![
+        ServerKey::new(Zeroizing::new(SERVER.private)),
+        ServerKey::new(Zeroizing::new(PREVIOUS.private)),
+    ])
+});
+/// A genuine hello to each of the server's keys, as the front passes it on,
+/// built once: making one draws ML-KEM and Elligator2 keys, which would
+/// dominate every run.
+static HELLOS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
+    [&*SERVER, &*PREVIOUS].map(|server| {
+        let hello = ClientHandshake::<ingest::Limits>::start(
+            &CLIENT.private,
+            &server.public,
+            jiff::Timestamp::now(),
+        )
+        .unwrap()
+        .1;
+        HelloReader::new(&[server.public])
+            .push(&hello)
+            .unwrap()
+            .hello
+    })
+});
+
+/// Applies the operations in `ops` to `bytes`, three bytes each: what to do,
+/// then where, as a big-endian `u16`. Flipping, truncating and appending
+/// cover every way a hello can arrive damaged.
+fn mutate(bytes: &mut Vec<u8>, ops: &[u8]) {
+    for op in ops.chunks_exact(3) {
+        let at = usize::from(u16::from_be_bytes([op[1], op[2]]));
+        match op[0] % 4 {
+            0 if !bytes.is_empty() => {
+                let at = at % bytes.len();
+                bytes[at] ^= 1 << (op[0] / 4 % 8);
+            }
+            1 => bytes.truncate(at),
+            2 => bytes.push(op[1]),
+            _ => {}
+        }
+    }
+}
+
+/// Returns the candidates `byte` names: in its low two bits how many, up to
+/// three, then two bits for each, some of which name no key or repeat one.
+fn candidates(byte: u8) -> Vec<u32> {
+    (0..u32::from(byte & 3))
+        .map(|at| u32::from(byte >> (2 + 2 * at)) & 3)
+        .collect()
+}
+
+// The first byte picks the mode in bits 0–1 and the candidates above them.
+// The modes are a key holder asked to answer raw bytes, a genuine hello to
+// either key mutated, and a client of either service reading raw bytes as
+// message 2.
+fuzz_target!(|data: &[u8]| {
+    let Some((&control, rest)) = data.split_first() else {
+        return;
+    };
+    let candidates = candidates(control >> 2);
+    match control & 3 {
+        0 => raw_hello(rest, &candidates),
+        1 => mutated_hello(rest, &candidates),
+        2 => raw_reply::<ingest::Limits>(rest),
+        _ => raw_reply::<query::Limits>(rest),
+    }
+});
+
+fn raw_hello(bytes: &[u8], candidates: &[u32]) {
+    let answered = KEYS.answer(bytes, candidates, &INGEST).unwrap();
+    assert!(answered.is_none(), "only a genuine hello is answered");
+}
+
+/// Reads `input` as a byte whose low bit picks the hello, then the
+/// mutations of the hello.
+fn mutated_hello(input: &[u8], candidates: &[u32]) {
+    let Some((&which, ops)) = input.split_first() else {
+        return;
+    };
+    let which = usize::from(which & 1);
+    let genuine = &HELLOS[which];
+    let mut hello = genuine.clone();
+    mutate(&mut hello, ops);
+    let Some(answered) = KEYS.answer(&hello, candidates, &INGEST).unwrap() else {
+        return;
+    };
+    assert_eq!(hello, *genuine, "only the genuine hello is answered");
+    let index = u32::try_from(which).unwrap();
+    assert!(candidates.contains(&index), "only under a candidate key");
+    let pinned = [&SERVER.public, &PREVIOUS.public][which];
+    assert_eq!(answered.hello.server, *pinned);
+    assert_eq!(answered.hello.key, PublicKey(CLIENT.public));
+}
+
+fn raw_reply<L: Limits>(bytes: &[u8]) {
+    let (mut client, _) =
+        ClientHandshake::<L>::start(&CLIENT.private, &SERVER.public, jiff::Timestamp::now())
+            .unwrap();
+    client.push(bytes);
+    assert!(
+        !matches!(client.finish(), Ok(Some(_))),
+        "a reply no server sent completed the handshake"
+    );
+}

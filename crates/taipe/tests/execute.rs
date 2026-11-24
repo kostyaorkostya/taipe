@@ -136,11 +136,13 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
 
 /// Serves one connection on `stream` as [`Script::Watch`] says.
 fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Vec<Seen>>) {
-    let Some(handshake) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
+    let limits = Limits { max_in_flight: 1 };
+    let Some(answered) =
+        testing::hello_announcing(&mut stream, &ServerKey::new(SERVER.into()), &limits)
+    else {
         return;
     };
-    let limits = Limits { max_in_flight: 1 };
-    let (mut transport, reply) = handshake.accept(&limits).unwrap();
+    let (mut transport, reply) = answered.into_parts();
     stream.write_all(&reply).unwrap();
     let mut queries = QueryServer::new(limits);
     let mut chunk = vec![0; 1 << 16];

@@ -42,6 +42,7 @@ impl Masks {
 
 /// The transport keys one end of a finished handshake holds: the key it
 /// seals frames with and the key it opens them with.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Split {
     pub(super) send: Zeroizing<[u8; CipherState::KEY_LEN]>,
     pub(super) receive: Zeroizing<[u8; CipherState::KEY_LEN]>,
@@ -74,8 +75,11 @@ impl Transport {
     pub const MAX_FRAME_DATA: usize =
         MAX_NOISE_MESSAGE - TAG_LEN - Self::LEN_FIELD - Padding::FRAME.max();
 
+    /// Starts one end's transport from its finished handshake's `keys` and
+    /// `handshake_hash`, and the reply's mask `seed`; the client's end is the
+    /// `initiator`.
     pub(super) fn new(
-        keys: Split,
+        keys: &Split,
         handshake_hash: &[u8; HASH_LEN],
         seed: &[u8; Transport::MASK_SEED_LEN],
         initiator: bool,
@@ -88,8 +92,8 @@ impl Transport {
             (server, client)
         };
         Self {
-            outgoing: CipherState::new(keys.send),
-            incoming: CipherState::new(keys.receive),
+            outgoing: CipherState::new(&keys.send),
+            incoming: CipherState::new(&keys.receive),
             sending,
             receiving,
             inbound: Vec::new(),
@@ -278,15 +282,15 @@ mod tests {
             receive: key(1),
         };
         (
-            Transport::new(client, &hash, &seed, true),
-            Transport::new(server, &hash, &seed, false),
+            Transport::new(&client, &hash, &seed, true),
+            Transport::new(&server, &hash, &seed, false),
         )
     }
 
     #[test]
     fn a_transport_out_of_nonces_refuses_to_seal_and_fails() {
         let (mut client, _) = pair();
-        client.outgoing = CipherState::at(key(1), u64::MAX);
+        client.outgoing = CipherState::at(&key(1), u64::MAX);
         let mut out = vec![9];
         assert!(matches!(
             client.seal(b"data", &mut out),
@@ -304,7 +308,7 @@ mod tests {
         let (mut client, mut server) = pair();
         let mut frames = Vec::new();
         client.seal(b"data", &mut frames).unwrap();
-        server.incoming = CipherState::at(key(1), u64::MAX);
+        server.incoming = CipherState::at(&key(1), u64::MAX);
         server.push(&frames);
         let mut data = Vec::new();
         assert!(matches!(

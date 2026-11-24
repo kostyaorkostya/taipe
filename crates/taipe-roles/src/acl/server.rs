@@ -1,14 +1,16 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
-use taipe_ipc::{IncarnationId, serve};
-use tracing::{debug, error};
+use taipe_ipc::{IncarnationId, Monotonic, serve};
+use taipe_wire::auth::{Listener, Ticket, TicketKey, Unopened};
+use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
+use tracing::{debug, error, info};
 
-use super::{Acl, AclError, Authorize, Hello, Refused, Service, dispatch};
+use super::{Acl, AclError, Admit, Authorize, Refused, Service, dispatch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +53,23 @@ impl Config {
     }
 }
 
-/// Answers one front's handshakes and requests from the registry, read again
+/// What an ACL server opens and checks tickets with, given by the server
+/// rather than configured.
+pub struct Tickets {
+    /// The ticket key of its group's start, which its key holder seals
+    /// tickets under.
+    pub key: TicketKey,
+    /// The listener of its front.
+    pub listener: Listener,
+    /// How long a ticket is admitted after it was minted: the longest a
+    /// front gives a handshake.
+    pub handshake_timeout: Duration,
+    /// The public key of the server's primary key; an identity whose hello
+    /// was to any other is reported.
+    pub primary: [u8; KEY_LEN],
+}
+
+/// Answers one front's tickets and requests from the registry, read again
 /// whenever it changed.
 pub struct Server<'a> {
     registry: &'a mut dyn RegistryRead,
@@ -59,19 +77,45 @@ pub struct Server<'a> {
     accesses: Vec<Access>,
     freshness: Duration,
     recorded: usize,
+    tickets: Tickets,
     started: jiff::Timestamp,
     accepted: HashMap<IdentityId, Accepted>,
+    /// Identities reported as reaching the server through a previous key.
+    on_previous: HashSet<IdentityId>,
 }
 
-/// The hellos of one identity that were answered: those still in the
+/// Why a ticket is refused, which only the ACL server's log tells.
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error(transparent)]
+    Unopened(#[from] Unopened),
+    #[error("the ticket was minted longer ago than a handshake may take")]
+    Late,
+    #[error("the ticket is for another listener")]
+    OtherListener,
+    #[error("the timestamp is outside the freshness window")]
+    Stale,
+    #[error("no identity has this key")]
+    UnknownKey,
+    #[error("the identity is revoked")]
+    Revoked,
+    #[error("the identity holds none of the accesses this listener serves")]
+    NoAccess,
+    #[error("the hello was admitted before, or is older than those still recorded")]
+    Replayed,
+    #[error("cannot read the registry: {0}")]
+    Storage(String),
+}
+
+/// The hellos of one identity that were admitted: those still in the
 /// freshness window, and a horizon at or below which every other one lies.
 struct Accepted {
     horizon: jiff::Timestamp,
-    hellos: BTreeSet<(jiff::Timestamp, [u8; 32])>,
+    hellos: BTreeSet<(jiff::Timestamp, [u8; HASH_LEN])>,
 }
 
 impl Accepted {
-    /// Records `hello`, unless it was answered before or lies at or below the
+    /// Records `hello`, unless it was admitted before or lies at or below the
     /// horizon. Hellos older than `oldest`, and the oldest past `cap`, are
     /// forgotten, raising the horizon to each.
     fn record(&mut self, hello: &Hello, oldest: jiff::Timestamp, cap: usize) -> bool {
@@ -95,10 +139,12 @@ impl Accepted {
 }
 
 impl<'a> Server<'a> {
-    /// Starts a server that accepts only handshakes newer than `started`.
+    /// Starts a server that admits only tickets that open with `tickets` and
+    /// hellos newer than `started`.
     pub fn new(
         registry: &'a mut dyn RegistryRead,
         config: Config,
+        tickets: Tickets,
         started: jiff::Timestamp,
     ) -> Self {
         Self {
@@ -107,8 +153,10 @@ impl<'a> Server<'a> {
             accesses: config.accesses,
             freshness: config.freshness,
             recorded: config.recorded,
+            tickets,
             started,
             accepted: HashMap::new(),
+            on_previous: HashSet::new(),
         }
     }
 
@@ -128,38 +176,61 @@ impl<'a> Server<'a> {
         })
     }
 
-    /// Answers `hello` as [`Service::hello`] does, with `now` as the server's
-    /// clock.
+    /// Answers `admit` as [`Service::admit`] does, with `now` as the server's
+    /// clock and `clock` as the time on the clock tickets are minted by.
     ///
     /// # Errors
     ///
-    /// Returns [`Refused`] if the handshake gets no reply.
-    pub fn hello_at(&mut self, hello: Hello, now: jiff::Timestamp) -> Result<IdentityId, Refused> {
-        let accepted = self.check_hello(&hello, now);
-        if let Err(refused) = &accepted {
-            Self::report_refusal("hello", refused, matches!(refused, Refused::Storage(_)));
+    /// Returns [`Refused`] if the ticket is not admitted.
+    pub fn admit_at(
+        &mut self,
+        Admit { ticket }: &Admit,
+        now: jiff::Timestamp,
+        clock: Monotonic,
+    ) -> Result<IdentityId, Refused> {
+        match self.check_ticket(ticket, now, clock) {
+            Ok((identity, hello)) => {
+                self.report_previous(identity, &hello.server);
+                Ok(identity)
+            }
+            Err(refusal) => {
+                Self::report_refusal("admit", &refusal, matches!(refusal, Refusal::Storage(_)));
+                Err(Refused)
+            }
         }
-        accepted
     }
 
-    fn check_hello(&mut self, hello: &Hello, now: jiff::Timestamp) -> Result<IdentityId, Refused> {
-        self.refresh().map_err(Refused::Storage)?;
+    fn check_ticket(
+        &mut self,
+        ticket: &Ticket,
+        now: jiff::Timestamp,
+        clock: Monotonic,
+    ) -> Result<(IdentityId, Hello), Refusal> {
+        self.refresh().map_err(Refusal::Storage)?;
+        let hello = ticket.open(&self.tickets.key)?;
+        let age = Duration::from_nanos(clock.0.saturating_sub(ticket.minted));
+        if age > self.tickets.handshake_timeout {
+            return Err(Refusal::Late);
+        }
+        if ticket.listener != self.tickets.listener {
+            return Err(Refusal::OtherListener);
+        }
+        if now.duration_since(hello.timestamp).unsigned_abs() > self.freshness {
+            return Err(Refusal::Stale);
+        }
         let identity = self
             .seen
             .identity_by_key(&hello.key)
-            .ok_or(Refused::UnknownKey)?;
+            .ok_or(Refusal::UnknownKey)?;
         if identity.revoked {
-            return Err(Refused::Revoked);
+            return Err(Refusal::Revoked);
         }
         if !self
             .accesses
             .iter()
             .any(|&access| identity.capabilities.allows(access))
         {
-            return Err(Refused::NoAccess);
-        }
-        if now.duration_since(hello.timestamp).unsigned_abs() > self.freshness {
-            return Err(Refused::Stale);
+            return Err(Refusal::NoAccess);
         }
         let id = identity.id;
         let oldest = now
@@ -170,10 +241,23 @@ impl<'a> Server<'a> {
             horizon: started,
             hellos: BTreeSet::new(),
         });
-        if !accepted.record(hello, oldest, self.recorded) {
-            return Err(Refused::Replayed);
+        if !accepted.record(&hello, oldest, self.recorded) {
+            return Err(Refusal::Replayed);
         }
-        Ok(id)
+        Ok((id, hello))
+    }
+
+    /// Reports `identity` the first time it is admitted through a previous
+    /// key, `server` being the key its hello was to, so that the operator
+    /// knows whom dropping that key would cut off.
+    fn report_previous(&mut self, identity: IdentityId, server: &[u8; KEY_LEN]) {
+        if *server != self.tickets.primary && self.on_previous.insert(identity) {
+            info!(
+                ?identity,
+                server_key = hex::encode(server),
+                "an identity pins a previous key"
+            );
+        }
     }
 
     fn refresh(&mut self) -> Result<(), String> {
@@ -193,8 +277,8 @@ impl<'a> Server<'a> {
 }
 
 impl Service for Server<'_> {
-    fn hello(&mut self, request: Hello) -> Result<IdentityId, Refused> {
-        self.hello_at(request, jiff::Timestamp::now())
+    fn admit(&mut self, request: Admit) -> Result<IdentityId, Refused> {
+        self.admit_at(&request, jiff::Timestamp::now(), Monotonic::now())
     }
 
     fn authorize(

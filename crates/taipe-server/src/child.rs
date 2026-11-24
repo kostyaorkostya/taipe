@@ -14,13 +14,15 @@ use std::thread;
 
 use futures_channel::oneshot;
 use hex::FromHex;
+use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
-use taipe_roles::key_holder::KeyHolder;
+use taipe_roles::key_holder;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
-use taipe_wire::noise::{KEY_LEN, ServerKey, ServerKeys};
+use taipe_wire::auth::TicketKey;
+use taipe_wire::noise::{KEY_LEN, Limits, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
@@ -43,6 +45,8 @@ pub(crate) mod fds {
     pub const CONFIG: &str = "config";
     pub const KEY: &str = "key";
     pub const PREVIOUS_KEY: &str = "previous-key";
+    pub const PUBLIC_KEYS: &str = "public-keys";
+    pub const TICKET_KEY: &str = "ticket-key";
     pub const LISTENER: &str = "listener";
     pub const WORKER: &str = "worker";
     pub const ACL: &str = "acl";
@@ -72,6 +76,10 @@ pub enum ChildError {
     Config(String),
     #[error("the server's key is not 32 bytes")]
     Key,
+    #[error("the descriptor `{0}` is not of a size the starter makes it")]
+    Size(&'static str),
+    #[error("the descriptor `{0}` is not sealed as the starter seals it")]
+    Unsealed(&'static str),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -182,12 +190,7 @@ impl Child {
                 Ok(())
             }
             Process::IngestAcl | Process::QueryAcl => self.run_acl(),
-            Process::IngestKeyHolder | Process::QueryKeyHolder => {
-                let _keys = self.take_keys()?;
-                let mut front = self.fds.take_stream(fds::FRONT)?;
-                KeyHolder::serve(&mut front, self.incarnation, ServerConfig::CHANNEL_FRAME)?;
-                Ok(())
-            }
+            Process::IngestKeyHolder | Process::QueryKeyHolder => self.run_key_holder(),
             Process::QueryWorker => {
                 let lanes = (0..self.config.query.worker.lanes.get())
                     .map(|lane| {
@@ -256,6 +259,11 @@ impl Child {
     }
 
     fn run_acl(mut self) -> Result<(), ChildError> {
+        let ticket_key = self.take_ticket_key()?;
+        let primary = env::var(SERVER_KEY_VAR)
+            .ok()
+            .and_then(|hex| <[u8; KEY_LEN]>::from_hex(hex).ok())
+            .ok_or(ChildError::Environment(SERVER_KEY_VAR))?;
         let mut front = self.fds.take_stream(fds::FRONT)?;
         let config = if self.process == Process::IngestAcl {
             self.config.into_ingest_acl()
@@ -264,6 +272,8 @@ impl Child {
         };
         crate::acl(
             config,
+            ticket_key,
+            primary,
             &mut front,
             self.incarnation,
             ServerConfig::CHANNEL_FRAME,
@@ -271,15 +281,26 @@ impl Child {
         Ok(())
     }
 
-    fn run_front(mut self) -> Result<(), ChildError> {
+    fn run_key_holder(mut self) -> Result<(), ChildError> {
         let keys = self.take_keys()?;
-        let previous: Vec<_> = keys
-            .previous()
-            .iter()
-            .map(|key| hex::encode(key.public()))
-            .collect();
+        let ticket_key = self.take_ticket_key()?;
+        let mut front = self.fds.take_stream(fds::FRONT)?;
+        let incarnation = self.incarnation;
+        if self.process == Process::IngestKeyHolder {
+            let limits = self.config.into_ingest_key_holder();
+            serve_key_holder(keys, ticket_key, limits, &mut front, incarnation)?;
+        } else {
+            let limits = self.config.into_query_key_holder();
+            serve_key_holder(keys, ticket_key, limits, &mut front, incarnation)?;
+        }
+        Ok(())
+    }
+
+    fn run_front(mut self) -> Result<(), ChildError> {
+        let keys = self.take_public_keys()?;
+        let previous: Vec<_> = keys[1..].iter().map(hex::encode).collect();
         tracing::info!(
-            public_key = hex::encode(keys.primary().public()),
+            public_key = hex::encode(keys[0]),
             previous_keys = ?previous,
             "serving"
         );
@@ -390,10 +411,58 @@ impl Child {
         Ok(ServerKey::new(key))
     }
 
+    /// Takes the public keys of the server's keys, the primary key first.
+    fn take_public_keys(&mut self) -> Result<Vec<[u8; KEY_LEN]>, ChildError> {
+        let bytes = read_all(&self.take_sealed(fds::PUBLIC_KEYS)?)?;
+        let (keys, rest) = bytes.as_chunks::<KEY_LEN>();
+        if keys.is_empty() || !rest.is_empty() {
+            return Err(ChildError::Size(fds::PUBLIC_KEYS));
+        }
+        Ok(keys.to_vec())
+    }
+
+    /// Takes the memfd named `name`, failing unless it is sealed against
+    /// every change, as the starter seals the memfds it hands over. A file
+    /// that cannot be sealed, for which `F_GET_SEALS` fails, is not sealed.
+    fn take_sealed(&mut self, name: &'static str) -> Result<File, ChildError> {
+        let file = self.fds.take_file(name)?;
+        let all = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
+        if !fcntl_get_seals(&file).is_ok_and(|seals| seals.contains(all)) {
+            return Err(ChildError::Unsealed(name));
+        }
+        Ok(file)
+    }
+
+    fn take_ticket_key(&mut self) -> Result<TicketKey, ChildError> {
+        let file = self.take_sealed(fds::TICKET_KEY)?;
+        if file.metadata()?.len() != TicketKey::LEN as u64 {
+            return Err(ChildError::Size(fds::TICKET_KEY));
+        }
+        let mut key = Zeroizing::new([0; TicketKey::LEN]);
+        file.read_exact_at(key.as_mut_slice(), 0)?;
+        Ok(TicketKey::new(key))
+    }
+
     fn take_cancels(&mut self, lane: usize) -> Result<Cancels, ChildError> {
         let table = self.fds.take_file(&fds::lane(fds::CANCELS, lane))?;
         Ok(Cancels::new(SharedTable::map(&table, CANCEL_SLOTS)?))
     }
+}
+
+/// Serves a key holder with `keys` and `ticket_key` whose replies announce
+/// `limits` on `front` until the front closes it.
+fn serve_key_holder<L: Limits>(
+    keys: ServerKeys,
+    ticket_key: TicketKey,
+    limits: L,
+    front: &mut UnixStream,
+    incarnation: IncarnationId,
+) -> Result<(), taipe_ipc::Error> {
+    key_holder::Server::new(keys, ticket_key, limits).serve(
+        front,
+        incarnation,
+        ServerConfig::CHANNEL_FRAME,
+    )
 }
 
 /// Reads all of `file` from its start, without moving the offset it shares

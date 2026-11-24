@@ -13,6 +13,7 @@ use bytes::Bytes;
 use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
+use crate::auth::Listener;
 use crate::message::{self, MAX_MESSAGE};
 use crate::noise;
 
@@ -41,7 +42,7 @@ pub struct Limits {
 }
 
 impl noise::Limits for Limits {
-    const SERVICE: &str = "ingest";
+    const LISTENER: Listener = Listener::Ingest;
     const LEN: usize = size_of::<u64>() + size_of::<u32>();
 
     fn write(&self, out: &mut [u8]) {

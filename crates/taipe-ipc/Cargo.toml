@@ -17,6 +17,7 @@ rustix = { workspace = true, features = ["event", "time"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 compio = { workspace = true, features = ["time"] }

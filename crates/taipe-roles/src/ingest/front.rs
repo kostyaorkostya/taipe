@@ -22,7 +22,7 @@ use taipe_ipc::{Client, Method};
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
-use taipe_wire::noise::{ServerKeys, Transport};
+use taipe_wire::noise::{KEY_LEN, Transport};
 use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
@@ -31,6 +31,7 @@ use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train, TrainErr
 use crate::acl::{AclError, Authorize};
 use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
+use crate::key_holder::KeyHolder;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +95,15 @@ impl Config {
 
     fn default_retry_after() -> Duration {
         Duration::from_secs(5)
+    }
+
+    /// Returns the limits each reply announces.
+    #[must_use]
+    pub fn limits(&self) -> ingest::Limits {
+        ingest::Limits {
+            line_ceiling: self.line_ceiling.get(),
+            max_in_flight: self.max_in_flight.get(),
+        }
     }
 
     /// Checks what the fields' types cannot.
@@ -171,7 +181,8 @@ impl Front {
     /// Returns what [`Config::validate`] returns.
     pub fn new(
         config: Config,
-        keys: ServerKeys,
+        keys: Vec<[u8; KEY_LEN]>,
+        key_holder: Client<KeyHolder>,
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
     ) -> Result<Self, ConfigError> {
@@ -184,11 +195,8 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(keys, acl, config.accepting),
-            limits: ingest::Limits {
-                line_ceiling: config.line_ceiling.get(),
-                max_in_flight: config.max_in_flight.get(),
-            },
+            gate: Gate::new(keys, key_holder, acl, config.accepting),
+            limits: config.limits(),
             work,
             budget: Budget::new(config.memory_budget, config.retry_after),
             max_connections: config.max_connections.get(),
@@ -474,14 +482,8 @@ impl Job {
 }
 
 impl shared::Front for Front {
-    type Limits = ingest::Limits;
-
     fn gate(&self) -> &Gate {
         &self.gate
-    }
-
-    fn limits(&self) -> ingest::Limits {
-        self.limits
     }
 
     async fn established(

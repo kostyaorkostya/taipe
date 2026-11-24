@@ -1,11 +1,12 @@
 //! What the ingest and query fronts share: accepting connections, capping
-//! and timing their handshakes, answering a hello once its ACL server allows
-//! it, sealing and opening frames, and draining when the front stops.
+//! and timing their handshakes, passing hellos on to the key holder and
+//! tickets to the ACL server, sealing and opening frames, and draining when
+//! the front stops.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display};
-use std::future::Future;
+use std::future::{self, Future};
 use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,17 +20,18 @@ use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
 use compio::runtime::CancelToken;
+use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_core::registry::PublicKey;
-use taipe_ipc::Client;
+use taipe_ipc::{Client, Unanswered};
 use taipe_wire::message::MAX_MESSAGE;
-use taipe_wire::noise::{Hello, Limits, ServerHandshake, ServerKeys, Transport};
-use tracing::{debug, info, warn};
+use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
+use tracing::{debug, warn};
 
-use crate::acl::{self, Acl};
+use crate::acl::{Acl, Admit, Refused};
+use crate::key_holder::{Handshake, Handshaken, KeyHolder};
 
 /// Bytes read from an established connection at once.
 const READ_CHUNK: usize = 16 << 10;
@@ -212,9 +214,9 @@ impl Accepting {
 /// The state of a front that its connections share, whatever protocol they
 /// speak past the handshake.
 pub(crate) struct Gate {
-    keys: ServerKeys,
-    /// Identities reported as reaching the server through a previous key.
-    on_previous: RefCell<HashSet<IdentityId>>,
+    /// The public keys of the server's keys, the primary key first.
+    keys: Vec<[u8; KEY_LEN]>,
+    key_holder: Rc<KeyHolderCalls>,
     acl: Client<Acl>,
     accepting: Accepting,
     handshake_timeout: Duration,
@@ -229,11 +231,18 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Answers hellos with `keys` once `acl` allows them.
-    pub fn new(keys: ServerKeys, acl: Client<Acl>, accepting: Accepting) -> Self {
+    /// Reads hellos to the server's keys whose public keys are `keys`, the
+    /// primary key first, and answers those `key_holder` answers once `acl`
+    /// admits their tickets.
+    pub fn new(
+        keys: Vec<[u8; KEY_LEN]>,
+        key_holder: Client<KeyHolder>,
+        acl: Client<Acl>,
+        accepting: Accepting,
+    ) -> Self {
         Self {
             keys,
-            on_previous: RefCell::default(),
+            key_holder: KeyHolderCalls::new(key_holder),
             acl,
             accepting,
             handshake_timeout: accepting.handshake_timeout(),
@@ -263,12 +272,7 @@ impl Gate {
 /// A front past the handshake: what it does with each connection its gate
 /// lets in.
 pub(crate) trait Front: 'static {
-    type Limits: Limits;
-
     fn gate(&self) -> &Gate;
-
-    /// Returns the limits each reply announces.
-    fn limits(&self) -> Self::Limits;
 
     /// Serves the connection of `identity`, whose handshake just completed,
     /// until it ends. `reply` is handshake message 2, to send before the
@@ -377,9 +381,8 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         let served = async {
             let (mut reader, writer) = stream.split();
-            let limits = self.limits();
             let handshake =
-                compio::time::timeout_at(deadline, gate.handshake(&mut reader, &limits));
+                compio::time::timeout_at(deadline, gate.handshake(&mut reader, deadline));
             let established = match select(pin!(handshake), gate.stopping.clone().wait()).await {
                 Either::Left((Ok(established), _)) => established?,
                 Either::Left((Err(_), _)) | Either::Right(_) => None,
@@ -399,66 +402,208 @@ pub(crate) trait Front: 'static {
 }
 
 impl Gate {
-    /// Reads the client's hello to the listener of `L`'s service and, if the
-    /// ACL server allows the key and clock, returns the identity with the
-    /// transport and message 2, which announces `limits`. A hello that is bad
-    /// or refused gets no reply: everything after it is read and discarded
-    /// until the client hangs up, when this returns `None`.
-    async fn handshake<L: Limits>(
+    /// Reads the client's hello and, once the key holder answers it and the
+    /// ACL server admits its ticket, returns the identity with the transport
+    /// and message 2. A hello that is bad or refused, or after which the
+    /// client sends bytes before its reply, gets no reply:
+    /// everything after it is read and discarded until the client hangs up,
+    /// when this returns `None`.
+    async fn handshake(
         &self,
         reader: &mut impl AsyncRead,
-        limits: &L,
-    ) -> io::Result<Option<(IdentityId, Transport, Vec<u8>)>> {
-        let mut handshake = ServerHandshake::<L>::new(&self.keys);
-        let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
-        loop {
-            chunk.clear();
-            let BufResult(read, back) = reader.read(chunk).await;
-            chunk = back;
-            if read? == 0 {
-                return Ok(None);
-            }
-            handshake.push(&chunk);
-            let Hello::Arrived {
-                key,
-                timestamp,
-                hash,
-                server,
-            } = handshake.hello()
-            else {
-                continue;
-            };
-            let hello = acl::Hello {
-                key: PublicKey(key),
-                timestamp,
-                hash,
-            };
-            match self.acl.call(hello).await {
-                Ok(Ok(identity)) => {
-                    self.report_previous(identity, &server);
-                    let (transport, reply) = handshake.accept(limits).map_err(io::Error::other)?;
-                    return Ok(Some((identity, transport, reply)));
+        deadline: Instant,
+    ) -> io::Result<Option<Established>> {
+        let hellos = RefCell::new(Hellos {
+            reader: HelloReader::new(&self.keys),
+            read: 0,
+            reached: VecDeque::new(),
+        });
+        let arrived = Event::new();
+        let reading = async {
+            let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
+            loop {
+                chunk.clear();
+                let BufResult(read, back) = reader.read(chunk).await;
+                chunk = back;
+                if read? == 0 {
+                    return io::Result::Ok(());
                 }
-                Ok(Err(refused)) => debug!(%refused, "handshake refused"),
-                Err(error) => warn!(%error, "the ACL server did not answer a handshake"),
+                let mut hellos = hellos.borrow_mut();
+                hellos.read += chunk.len();
+                if let Some(reached) = hellos.reader.push(&chunk) {
+                    let at = hellos.read;
+                    hellos.reached.push_back((reached, at));
+                    arrived.notify_all();
+                }
             }
-            handshake.refuse();
+        };
+        let answering = async {
+            loop {
+                until(&arrived, || !hellos.borrow().reached.is_empty()).await;
+                let (reached, at) = hellos
+                    .borrow_mut()
+                    .reached
+                    .pop_front()
+                    .expect("a hello was passed on");
+                match self
+                    .answer(reached, deadline, &|| hellos.borrow().read > at)
+                    .await
+                {
+                    Outcome::Established(established) => return *established,
+                    Outcome::NoCandidate => {}
+                    Outcome::Discard => future::pending::<()>().await,
+                }
+            }
+        };
+        // Dropping `reading` once a hello is admitted can drop a read in
+        // progress with bytes in it: only a client that breaks the protocol
+        // sends any before the reply.
+        match select(pin!(reading), pin!(answering)).await {
+            Either::Left((read, _)) => read.map(|()| None),
+            Either::Right((established, _)) => Ok(Some(established)),
         }
     }
 
-    /// Reports `identity` the first time it reaches the front through a
-    /// previous key, `server` being the key its hello was to, so that the
-    /// operator knows whom dropping that key would cut off.
-    fn report_previous(&self, identity: IdentityId, server: &[u8; 32]) {
-        if server != self.keys.primary().public() && self.on_previous.borrow_mut().insert(identity)
+    /// Has the key holder answer `reached`, a hello the front read, by
+    /// `deadline`, and the ACL server admit its ticket, unless bytes arrived
+    /// past it before either answered, as `passed` tells.
+    async fn answer(
+        &self,
+        Reached { hello, candidates }: Reached,
+        deadline: Instant,
+        passed: &dyn Fn() -> bool,
+    ) -> Outcome {
+        let Handshaken { answer, ticket } = match self
+            .key_holder
+            .call(Handshake { hello, candidates }, deadline)
+            .await
         {
-            info!(
-                ?identity,
-                server_key = hex::encode(server),
-                "an identity pins a previous key"
-            );
+            Ok(Some(handshaken)) => handshaken,
+            Ok(None) | Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => {
+                return Outcome::NoCandidate;
+            }
+            Err(error) => {
+                warn!(%error, "the key holder did not answer a hello");
+                return Outcome::Discard;
+            }
+        };
+        if passed() {
+            debug!("bytes arrived after a hello, before its reply");
+            return Outcome::Discard;
+        }
+        match self.acl.call(Admit { ticket }).await {
+            Ok(Ok(_)) if passed() => {
+                debug!("bytes arrived after a hello, before its reply");
+                Outcome::Discard
+            }
+            Ok(Ok(identity)) => {
+                let (transport, reply) = answer.into_parts();
+                Outcome::Established(Box::new((identity, transport, reply)))
+            }
+            Ok(Err(Refused)) => {
+                debug!("hello refused");
+                Outcome::Discard
+            }
+            Err(error) => {
+                warn!(%error, "the ACL server did not answer a ticket");
+                Outcome::Discard
+            }
         }
     }
+}
+
+/// A front's calls to its key holder: one in flight, the others waiting in
+/// the order they were made. A waiting call leaves with its connection's
+/// handshake; the call in flight runs to its answer, so that the key holder
+/// never holds more than one.
+struct KeyHolderCalls {
+    client: Client<KeyHolder>,
+    /// The turns of the waiting calls, oldest first.
+    waiting: RefCell<VecDeque<u64>>,
+    next: Cell<u64>,
+    in_flight: Cell<bool>,
+    /// Notified when a call leaves the queue or its answer arrives.
+    changed: Event,
+}
+
+impl KeyHolderCalls {
+    fn new(client: Client<KeyHolder>) -> Rc<Self> {
+        Rc::new(Self {
+            client,
+            waiting: RefCell::default(),
+            next: Cell::new(0),
+            in_flight: Cell::new(false),
+            changed: Event::new(),
+        })
+    }
+
+    async fn call(
+        self: &Rc<Self>,
+        handshake: Handshake,
+        deadline: Instant,
+    ) -> Result<Option<Handshaken>, taipe_ipc::Error> {
+        let turn = self.next.get();
+        self.next.set(turn + 1);
+        self.waiting.borrow_mut().push_back(turn);
+        let waiting = Waiting { calls: self, turn };
+        until(&self.changed, || {
+            !self.in_flight.get() && self.waiting.borrow().front() == Some(&turn)
+        })
+        .await;
+        drop(waiting);
+        self.in_flight.set(true);
+        let call = self.client.call_by(handshake, deadline);
+        let (answer, answered) = oneshot::channel();
+        let calls = Rc::clone(self);
+        compio::runtime::spawn(async move {
+            let _ = answer.send(call.await);
+            calls.in_flight.set(false);
+            calls.changed.notify_all();
+        })
+        .detach();
+        answered
+            .await
+            .expect("a call in flight runs while anyone waits for its answer")
+    }
+}
+
+/// A call's place among the waiting ones, given up when it is dropped.
+struct Waiting<'a> {
+    calls: &'a KeyHolderCalls,
+    turn: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.calls
+            .waiting
+            .borrow_mut()
+            .retain(|&turn| turn != self.turn);
+        self.calls.changed.notify_all();
+    }
+}
+
+/// An admitted connection: its identity, its transport, and message 2, to
+/// send before the first frame.
+type Established = (IdentityId, Transport, Vec<u8>);
+
+/// What one hello the front passed on came to.
+enum Outcome {
+    Established(Box<Established>),
+    /// It decrypted under none of the keys it was passed on for; a longer
+    /// hello may still arrive.
+    NoCandidate,
+    /// It gets no reply, and everything the client sends is discarded.
+    Discard,
+}
+
+/// What a connection's handshake has read: the hello so far, the bytes read,
+/// and each hello passed on that waits for the key holder, with the bytes
+/// read when it was passed on.
+struct Hellos {
+    reader: HelloReader,
+    read: usize,
+    reached: VecDeque<(Reached, usize)>,
 }
 
 /// The handshakes in progress through one accept loop, in all and by source.

@@ -2267,17 +2267,23 @@ name = "taipe-bench"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "compio",
  "dhat",
  "divan",
+ "jiff",
  "mimalloc",
  "serde",
  "serde_json",
  "taipe-core",
+ "taipe-ipc",
  "taipe-parsers",
  "taipe-redact",
+ "taipe-roles",
  "taipe-sqlite",
+ "taipe-wire",
  "tempfile",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -2353,6 +2359,7 @@ dependencies = [
  "serde",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2418,6 +2425,7 @@ dependencies = [
  "jiff",
  "local-event",
  "postcard",
+ "rustix",
  "serde",
  "taipe-backup",
  "taipe-core",
@@ -2517,6 +2525,7 @@ dependencies = [
  "proptest",
  "prost",
  "rand_core",
+ "serde",
  "snow",
  "taipe-core",
  "taipe-proto",
@@ -3017,6 +3026,7 @@ version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

@@ -1,14 +1,15 @@
-//! ACL: a front asks its ACL server who a handshake's key belongs to and
-//! which topic each request may reach.
+//! ACL: a front asks its ACL server which identity a ticket admits and which
+//! topic each request may reach.
 
 mod server;
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Access, Denied, PublicKey};
+use taipe_core::registry::{Access, Denied};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
+use taipe_wire::auth::Ticket;
 
-pub use server::{Config, Server};
+pub use server::{Config, Server, Tickets};
 
 /// The channel between a front and its ACL server.
 pub struct Acl;
@@ -20,18 +21,15 @@ impl Protocol for Acl {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Request {
-    Hello(Hello),
+    Admit(Admit),
     Authorize(Authorize),
 }
 
-/// Asks whether a handshake from `key`, made at `timestamp` by the client's
-/// clock, may be answered. `hash` is the handshake hash after the hello,
-/// which a replay repeats and no other hello shares.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Hello {
-    pub key: PublicKey,
-    pub timestamp: jiff::Timestamp,
-    pub hash: [u8; 32],
+/// Asks whether the connection that `ticket` names may be served, and as
+/// which identity.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Admit {
+    pub ticket: Ticket,
 }
 
 /// Asks for the topic `identity` may reach with `access`.
@@ -41,9 +39,9 @@ pub struct Authorize {
     pub access: Access,
 }
 
-impl From<Hello> for Request {
-    fn from(hello: Hello) -> Self {
-        Self::Hello(hello)
+impl From<Admit> for Request {
+    fn from(admit: Admit) -> Self {
+        Self::Admit(admit)
     }
 }
 
@@ -53,7 +51,7 @@ impl From<Authorize> for Request {
     }
 }
 
-impl Method<Acl> for Hello {
+impl Method<Acl> for Admit {
     type Response = Result<IdentityId, Refused>;
 }
 
@@ -63,7 +61,7 @@ impl Method<Acl> for Authorize {
 
 /// What answers the ACL protocol's methods.
 pub trait Service {
-    fn hello(&mut self, request: Hello) -> Result<IdentityId, Refused>;
+    fn admit(&mut self, request: Admit) -> Result<IdentityId, Refused>;
     fn authorize(&mut self, request: Authorize) -> Result<TopicId, AclError>;
 }
 
@@ -78,7 +76,7 @@ pub fn dispatch<'a>(
     reply: Reply<'a, Acl>,
 ) -> Result<Sent<'a>, taipe_ipc::Error> {
     match request {
-        Request::Hello(request) => reply.answer(request, |request| service.hello(request)),
+        Request::Admit(request) => reply.answer(request, |request| service.admit(request)),
         Request::Authorize(request) => reply.answer(request, |request| service.authorize(request)),
     }
 }
@@ -91,19 +89,9 @@ pub enum AclError {
     Storage(String),
 }
 
-/// Why a handshake gets no reply.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum Refused {
-    #[error("no identity has this key")]
-    UnknownKey,
-    #[error("the identity is revoked")]
-    Revoked,
-    #[error("the identity holds none of the accesses this listener serves")]
-    NoAccess,
-    #[error("the timestamp is outside the freshness window")]
-    Stale,
-    #[error("the hello was answered before, or is older than those still recorded")]
-    Replayed,
-    #[error("cannot read the registry: {0}")]
-    Storage(String),
-}
+/// A ticket the ACL server does not admit. Why stays in the ACL server's
+/// log: its front, which discards the connection without a word, learns
+/// nothing about the hello it could not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+#[error("the ticket is refused")]
+pub struct Refused;
