@@ -170,8 +170,8 @@ starter.
   the `listen` addresses.
 - The admin socket. Whoever can open it holds every capability over topics
   and identities, so its file permissions are the access control. The
-  admin server serves one connection at a time, so a second admin CLI
-  waits for the first. Socket
+  admin server serves one connection at a time, and refuses a second
+  admin CLI as busy. Socket
   activation sets the mode (`SocketMode=0600`). A socket the starter binds
   at `listen.admin` is left to the starter's user alone and removed when
   the server stops. A stale socket at that path, one where connecting is

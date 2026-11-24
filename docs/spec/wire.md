@@ -3,8 +3,9 @@
 What a client and the server exchange on a connection: the Noise handshake
 and frames as bytes, the messages above them, and the rules every request
 follows. The code is `crates/taipe-wire`; `crates/taipe-wire/tests` and the
-fuzz targets `noise_server`, `wire_messages`, `wire_ingest_server` and
-`wire_query_server` test it byte for byte, without sockets.
+fuzz targets `noise_server`, `wire_messages`, `wire_ingest_server`,
+`wire_query_server` and `wire_backup_server` test it byte for byte,
+without sockets.
 
 The messages themselves are the `.proto` files, whose comments state each
 field's limits and meaning, and this file does not repeat them:
@@ -15,6 +16,9 @@ field's limits and meaning, and this file does not repeat them:
   listener.
 - `proto/taipe/admin/v1/admin.proto`, between the admin CLI and the admin
   socket.
+- `proto/taipe/backup/v1/socket.proto`, between the admin CLI and the
+  backup socket, carrying the records of
+  `proto/taipe/backup/v1/backup.proto`.
 
 The messages between the server's own processes are not part of this
 protocol; see [processes](processes.md). What the transport defends against
@@ -325,8 +329,9 @@ Rules common to every protocol:
 
 - The backup socket carries the same messages and request layer as the
   admin socket, without Noise, and the server sends no hello.
-- A request names its operation and the topic it reads or stores, and an
-  entry names its stream's identity ([backup.md](backup.md)).
+- A request names its operation and, but for finishing a restore, the
+  topic it reads or stores, and an entry names its stream's identity
+  ([backup.md](backup.md)).
 - A record travels as a message declaring its encoded length, then data
   messages holding exactly that many bytes, as an append's lines do, both
   in what the server sends and in what a restore or an unarchiving
@@ -334,9 +339,12 @@ Rules common to every protocol:
   any of it.
 - A read is answered with the records it yields and then its response,
   which says where it stopped. A store is its request, the section's
-  records, and one response.
+  records, and one response. Finishing a restore is answered once the
+  ingest worker finished or refused it, or as unavailable if it has done
+  neither 30 s after being asked.
 - The server serves one connection at a time, and ends one that is idle
-  as the admin server does.
+  as the admin server does. A second connection waits until the first
+  ends.
 
 ## Versions
 

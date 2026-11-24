@@ -37,7 +37,8 @@ incoming/                        batches for the ingest worker to store
 - A directory whose name starts with `.` is a staging directory (see
   Creating and removing). Every listing of a tree skips it, and so do
   the entries of `logs/` named in [backup.md](backup.md), each of which
-  the ingest worker alone makes and removes:
+  the ingest worker alone makes and removes, but for the marker, which
+  the starter makes:
   - `logs/.unarchive-<topic id in hex>/`, where an unarchive builds its
     log before moving it into place;
   - `logs/.outcomes/`, where the ingest worker records what it did with

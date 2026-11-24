@@ -147,7 +147,7 @@ Each process narrows itself with Landlock and seccomp
 - The seccomp filter allows what every process needs (memory, threads,
   signals, clocks, and reading and writing what it holds) and, by process:
   opening and changing files for the workers, the ACL servers, the
-  indexer, the admin server and the backup server; accepting connections
+  indexer, the verifier, the admin server and the backup server; accepting connections
   for the fronts, the admin server and the backup server; waiting on many
   descriptors for the fronts.
 - A system call outside the filter kills the process. The starter reports
@@ -275,10 +275,10 @@ The starter runs the server in restore mode when told to
   ingest front nor its ACL server, so no collector writes while the logs
   are restored.
 - The ingest worker runs as a group of its own, with no channel but its
-  control channel, and ticks every `ingest.worker.sync`, or as it does
-  outside restore mode while a restore is in progress
-  ([backup.md](backup.md)). At each tick it reads the registry and
-  `incoming/`, as it does between requests outside restore mode.
+  control channel, and ticks as it does outside restore mode while an
+  unarchiving is in progress ([backup.md](backup.md)). At each tick it
+  reads the registry and `incoming/`, as it does between requests
+  outside restore mode.
 - The admin server begins a restore and takes the replay of a backup's
   audit log, both of which it refuses outside restore mode, and no other
   operation or change.
@@ -417,7 +417,8 @@ learns that one was injected.
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
 - The starter tells the fronts, the admin server, the backup server and
-  the verifier to stop. A front stops
+  the verifier to stop, and in restore mode the ingest worker, which has
+  no front. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
   closes its channels. The workers and the ACL servers end as their fronts
   close the channels. The starter tells the indexer to stop once every

@@ -153,7 +153,9 @@ The reasons a request fails are `Failure.Reason` in the proto. The rules
 behind them:
 
 - A topic whose index does not exist yet, or has no header yet, refuses
-  `search` and `show` as not indexed; it does not answer with nothing. The
+  `search`, and `show` of an entry its log holds, as not indexed; it does
+  not answer with nothing. A `show` of an entry the log does not hold,
+  or of a topic with no log, is refused as stale. The
   index's header is checked on every request, so an index of another topic
   is refused even if it changed after being opened.
 - An order, kind or collapse the server does not know is refused as

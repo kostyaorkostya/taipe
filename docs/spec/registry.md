@@ -106,9 +106,9 @@ archiving or an unarchiving in progress is an operation
   serves, and records it in the control database: an id of 16 random
   bytes, its kind and, for an archiving or an unarchiving, its topic. At
   most one is recorded.
-- It begins a backup at any time outside restore mode, an archiving for
-  a live topic, an unarchiving for an archived one, and a restore only
-  in restore mode and only while the audit log is empty.
+- Outside restore mode it begins a backup at any time, an archiving for
+  a live topic and an unarchiving for an archived one. In restore mode
+  it begins only a restore, and only while the audit log is empty.
 - `Registry::check_begin` decides every beginning for every store: it
   refuses one while another operation is in progress, an archiving of a
   topic that is not live, and an unarchiving of a topic that is not
@@ -202,8 +202,8 @@ A topic exists when the registry holds it, and is deleted by the
    what an unarchive staged for it.
 3. The indexer removes the topic's index once the log is gone.
 
-- A log is removed only for a topic the registry marks deleted, never
-  for one the registry lacks. A log whose topic the registry does not
+- A log is removed only for a topic the registry marks deleted or, as
+  below, archived, never for one the registry lacks. A log whose topic the registry does not
   hold is an orphan: it is reported and kept.
 - Removal is asked of every deleted topic, so one cut short is finished
   later; it is idempotent.

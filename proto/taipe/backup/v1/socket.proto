@@ -118,7 +118,8 @@ message Failure {
     REASON_NO_SUCH_OPERATION = 4;
     // The log has not yet stopped for the archiving; ask again.
     REASON_END_PENDING = 5;
-    // The ingest worker refused a batch of the section, for `detail`.
+    // The ingest worker refused a batch of the section, or to finish the
+    // restore, for `detail`.
     REASON_REFUSED = 6;
   }
   Reason reason = 1;

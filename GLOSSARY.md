@@ -561,7 +561,7 @@ _Avoid_: ingestion for the ingest service
 - An **Operation** begins and ends on the **Admin socket**; the **Backup
   socket** serves only requests of the operation in progress.
 - A **Backup** holds the **Registry** and the **Log** of every **Live
-  topic** and of every topic being archived; an **Archive file** holds the log of one topic, which the
+  topic**; an **Archive file** holds the log of one topic, which the
   registry then marks an **Archived topic**.
 - The query **Worker** has one or more **Lanes**, each with one
   **Channel**.

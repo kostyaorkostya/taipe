@@ -77,7 +77,7 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
 - The backup server: reads every log and the control database, writes
-  only batches for the ingest worker to store, and is reached only
+  only `incoming/`, what the ingest worker is to store, and is reached only
   through the backup socket on the server host, whose file permissions
   are its access control.
 - Content: session logs hold untrusted text, so every hit says what

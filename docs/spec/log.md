@@ -178,8 +178,8 @@ Entries reach a log in one way, `LogWrite::store`, which an append and a
 restore both end in. It takes lines that `crates/taipe-core` has verified,
 and stores them only if the log still ends at the LSN and topic chain they
 were verified against and each stream is at the head they continue;
-otherwise it stores nothing and returns where the log now ends, or that
-a stream's head moved. It
+otherwise it stores nothing and returns where the log now ends, that
+a stream's head moved, or where the log's writer stopped. It
 assigns their LSNs, links both chains, updates the heads and trainable
 bytes and compresses the lines, in one transaction.
 
@@ -189,8 +189,9 @@ bytes and compresses the lines, in one transaction.
   ([backup.md](backup.md)). Each entry is stored as kept, with its
   redacted mark, and is not redacted again. Its generation must be its
   stream's current one or the next, as an append's must; a stub must
-  keep fewer bytes than its `len`; and its `stored_digest` is computed
-  from what it keeps.
+  keep fewer bytes than its `len`; a line kept whole and not redacted
+  must have its `digest`; and its `stored_digest` is computed from what
+  it keeps.
 - After a restore's last entry the log must end at the end the section
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken

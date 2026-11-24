@@ -141,8 +141,8 @@ The records, in order:
 - A section's start names its topic and its end, so that a restore knows
   where the section must end before it stores any of it. The section's
   end record repeats both.
-- The trailer counts the file's records. A file without one was cut
-  short.
+- The trailer counts the file's records before it. A file without one
+  was cut short.
 
 ## Reading and salvaging
 
@@ -235,8 +235,8 @@ mode ([operations.md](../operations.md),
 [processes.md](processes.md)):
 
 1. The starter refuses restore mode unless the data directory is missing
-   or empty, and makes the trees and the marker `logs/.restoring`, synced,
-   before it starts any process. The starter refuses to start the server
+   or empty, and makes the trees and the marker `logs/.restoring`, the
+   marker synced, before it starts any process. The starter refuses to start the server
    other than in restore mode while the marker is there, or cannot tell
    whether it is.
 2. The admin CLI begins a restore, which the admin server admits only in
@@ -329,16 +329,17 @@ mode ([operations.md](../operations.md),
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.
 - An unarchived log holds the entries the archived one held, under the
-  same LSNs and topic chains, so an index, a checkpoint and an entry
-  reference made before the topic was archived stay good. It is another
-  file, which every process holding the old one closes
-  ([storage.md](storage.md)).
+  same LSNs and topic chains, so a checkpoint and an entry reference made
+  before the topic was archived stay good, and the indexer rebuilds the
+  same index from it ([index.md](index.md)). It is another file, which
+  every process holding the old one closes ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing
 
 `taipe-server` prints a backup or an archive file as JSON lines, one per
-record, and a chunk that does not check as a line of its own. Kept bytes
+record, and stops at a chunk that does not check; salvaging, it prints
+such a chunk as a line of its own and goes on. Kept bytes
 and paths are printed as strings when they are UTF-8, and otherwise in
 base64 under a key of their own, with the suffix `_base64`. The command is in [operations.md](../operations.md).
 

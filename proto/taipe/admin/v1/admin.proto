@@ -76,7 +76,9 @@ message BeginArchiving {
 }
 
 // Completes the archiving this connection holds: the topic is marked
-// archived, its log having ended at `end`. Answered with the topic.
+// archived at `end`, which is where its log stopped for the archiving, as
+// the backup socket answers it. The server does not check it: a log that
+// ends elsewhere is kept. Answered with the topic.
 message CompleteArchiving {
   LogEnd end = 1;
 }
@@ -93,8 +95,8 @@ message CompleteUnarchiving {}
 // Begins a restore, in restore mode, while the audit log is empty.
 message BeginRestore {}
 
-// Applies audit records as recorded, in order, within a restore. The
-// records before one refused stay applied.
+// Applies audit records as recorded, in order, within a restore: all of
+// them, or none if one is refused.
 message Replay {
   repeated AuditRecord records = 1;
 }
