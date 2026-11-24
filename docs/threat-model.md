@@ -95,7 +95,7 @@ connected, not what they sent: the client's static key is encrypted to the
 server's without forward secrecy. A leaked credential lets its holder act
 as the identity until it is revoked.
 
-A leaked server key also lets its holder:
+A leaked server key also lets whoever has it:
 
 - Pose as the server to every client that pins it, from a position on the
   path: a collector uploads to it, and a query CLI takes its answers.
@@ -148,6 +148,14 @@ Reads the control database and nothing else. It can answer its own front
 wrongly; it cannot issue an identity, grant a capability or answer the
 other front. Only the admin server, behind the admin socket, changes the
 registry.
+
+### Compromised key holder
+
+Holds the server's private keys, as a front does, so a compromised one
+gives what a leaked server key gives (see Later leak of a static key). It
+opens no file and no database, has no network, and the only process it
+serves is its front. Besides what the starter hands it, it decodes only
+what its front sends ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Compromised worker, indexer or verifier
 

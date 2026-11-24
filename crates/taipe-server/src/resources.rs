@@ -194,7 +194,12 @@ impl Process {
             }
             Self::Backup => taipe_roles::backup::Backup::READ_BYTES
                 .saturating_add(config.ingest.front.line_ceiling.get()),
-            Self::IngestWorker | Self::IngestAcl | Self::QueryAcl | Self::Admin => 0,
+            Self::IngestWorker
+            | Self::IngestAcl
+            | Self::QueryAcl
+            | Self::IngestKeyHolder
+            | Self::QueryKeyHolder
+            | Self::Admin => 0,
         };
         Self::IDLE_MEMORY.saturating_add(held)
     }
@@ -305,6 +310,8 @@ mod tests {
         assert_eq!(floor(Process::Indexer), 32 * MIB + 8 * MIB + MIB);
         assert_eq!(floor(Process::QueryWorker), 32 * MIB + 16 * MIB);
         assert_eq!(floor(Process::Admin), 32 * MIB);
+        assert_eq!(floor(Process::IngestKeyHolder), 32 * MIB);
+        assert_eq!(floor(Process::QueryKeyHolder), 32 * MIB);
         let small = self::config("[ingest.front]\nmemory_budget = 4194304\nmax_connections = 16\n");
         assert_eq!(
             Process::IngestFront.memory_floor(&small),

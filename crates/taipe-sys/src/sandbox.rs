@@ -78,7 +78,7 @@ pub enum SandboxError {
 
 /// The trees, sockets and system calls a process keeps once it applies the
 /// sandbox; it loses the rest for good.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq, Debug)]
 pub struct Sandbox {
     trees: Vec<(PathBuf, Tree)>,
     sockets: Vec<PathBuf>,

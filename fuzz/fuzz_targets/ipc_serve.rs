@@ -11,6 +11,7 @@ use taipe_ipc::frame::write_frame;
 use taipe_ipc::{IncarnationId, Method, Protocol, serve};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
+use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::{self, Queries};
 
 const INCARNATION: IncarnationId = IncarnationId([1; 32]);
@@ -99,9 +100,9 @@ impl Write for Stream {
     }
 }
 
-/// Reads the first byte as: the protocol in bits 0–1, whether the rest is
-/// payloads to frame (bit 2) rather than the raw stream, and the read size in
-/// bits 3–7. Payloads are each prefixed with a little-endian `u16` length.
+/// Reads the first byte as: the protocol in bits 0–2, whether the rest is
+/// payloads to frame (bit 3) rather than the raw stream, and the read size in
+/// bits 4–7. Payloads are each prefixed with a little-endian `u16` length.
 fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
     let mut input = Vec::new();
     write_frame(&mut input, MAX, |out| {
@@ -110,7 +111,7 @@ fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
         Ok(())
     })
     .unwrap();
-    if control & 4 == 0 {
+    if control & 8 == 0 {
         input.extend_from_slice(rest);
     } else {
         let mut rest = rest;
@@ -128,7 +129,7 @@ fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
     Stream {
         input,
         at: 0,
-        chunk: usize::from(control >> 3) + 1,
+        chunk: usize::from(control >> 4) + 1,
     }
 }
 
@@ -136,7 +137,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
     };
-    let _ = match control & 3 {
+    let _ = match control & 7 {
         0 => serve::<Ingest>(
             &mut stream::<Ingest>(control, rest),
             None,
@@ -158,6 +159,7 @@ fuzz_target!(|data: &[u8]| {
             MAX,
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
+        3 => KeyHolder::serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
         _ => serve::<Fuzz>(
             &mut stream::<Fuzz>(control, rest),
             None,

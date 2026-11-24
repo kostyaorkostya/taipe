@@ -62,3 +62,11 @@ other front. Only the admin server, behind the admin socket, can.
 ## References
 
 - postcard: https://docs.rs/postcard
+
+## Update, 2026-11-24
+
+Each group gains a key holder, which holds the server's private keys
+([ADR 0034](0034-a-key-holder-per-group.md)): a front, its worker, its ACL
+server and its key holder restart together. Like workers and ACL servers,
+the key holder decodes what its front sends, so the invariants above hold
+for its channel.

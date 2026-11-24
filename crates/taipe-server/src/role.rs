@@ -45,6 +45,8 @@ pub enum Process {
     QueryFront,
     QueryWorker,
     QueryAcl,
+    IngestKeyHolder,
+    QueryKeyHolder,
     Indexer,
     Verifier,
     Admin,
@@ -71,7 +73,11 @@ impl Process {
             Self::QueryWorker => 600,
             Self::QueryFront => 400,
             Self::IngestFront => 300,
-            Self::IngestAcl | Self::QueryAcl | Self::Admin => 200,
+            Self::IngestAcl
+            | Self::QueryAcl
+            | Self::IngestKeyHolder
+            | Self::QueryKeyHolder
+            | Self::Admin => 200,
             Self::IngestWorker => 100,
         };
         let above = (Self::OOM_SCORE_ADJ_MAX - starter) * rank / Self::OOM_SCORE_ADJ_MAX;
@@ -129,6 +135,7 @@ impl Process {
             Self::IngestAcl | Self::QueryAcl => Sandbox::new()
                 .tree(trees.control, Tree::Read)
                 .allow(Syscalls::Files),
+            Self::IngestKeyHolder | Self::QueryKeyHolder => Sandbox::new(),
             Self::Admin => Sandbox::new()
                 .tree(trees.control, Tree::Write)
                 .tree(trees.logs, Tree::Read)
@@ -178,6 +185,18 @@ mod tests {
         assert_eq!(ranks(1000), [1000; 7]);
         assert_eq!(Process::QueryAcl.oom_score_adj(0), 200);
         assert_eq!(Process::IngestAcl.oom_score_adj(0), 200);
+        assert_eq!(Process::IngestKeyHolder.oom_score_adj(0), 200);
+        assert_eq!(Process::QueryKeyHolder.oom_score_adj(0), 200);
+    }
+
+    #[test]
+    fn a_key_holder_keeps_nothing_beyond_what_every_process_keeps() {
+        for process in [Process::IngestKeyHolder, Process::QueryKeyHolder] {
+            assert_eq!(
+                process.sandbox(Path::new("/data"), Sink::Stderr),
+                Sandbox::new()
+            );
+        }
     }
 
     #[test]
@@ -214,6 +233,8 @@ mod tests {
                 Process::IngestFront,
                 Process::IngestAcl,
                 Process::QueryAcl,
+                Process::IngestKeyHolder,
+                Process::QueryKeyHolder,
                 Process::Admin,
             ]
         );

@@ -86,3 +86,9 @@ is also its `memory.low`, so that reclaim takes from the others first.
   `mm/vma.h`
 - Raspberry Pi kernels' memory cgroup, off unless `cgroup_enable=memory`:
   https://github.com/raspberrypi/linux/issues/6980
+
+## Update, 2026-11-24
+
+The key holders ([ADR 0034](0034-a-key-holder-per-group.md)) rank with
+the ACL servers and the admin server: after the ingest front, before the
+ingest worker.

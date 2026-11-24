@@ -143,9 +143,9 @@ As routine, with both keys answered meanwhile:
    and the query CLIs have had time to run, remove the old key from
    `previous_keys` and restart the server.
 
-When the key has leaked, its holder can pose as the server to clients
-that pin it and make the server accept hellos as any identity whose public
-key it knows ([threat-model.md](threat-model.md)):
+When the key has leaked, whoever has it can pose as the server to
+clients that pin it and make the server accept hellos as any identity
+whose public key it knows ([threat-model.md](threat-model.md)):
 
 1. Write a new key, name it `key`, keep the leaked one out of
    `previous_keys`, and restart the server at once.
@@ -188,11 +188,11 @@ starter.
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
-  `drain_timeout`, and the admin server stops with them; the workers and
-  the ACL servers follow, and the indexer once every other process is
-  down. The starter kills what remains 10 s past the longer
-  drain timeout, and at once on a second stop signal. systemd kills what
-  remains after `TimeoutStopSec=`.
+  `drain_timeout`, and the admin server stops with them; the workers,
+  the ACL servers and the key holders follow, and the indexer once every
+  other process is down. The starter kills what remains 10 s past the
+  longer drain timeout, and at once on a second stop signal. systemd kills
+  what remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/`, `control/` and
   `incoming/` under
   `data`. The databases need one host and a local file system.
@@ -275,8 +275,9 @@ no other process.
 Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
-`ingest-acl`, `query-front`, `query-worker`, `query-acl`, `indexer`,
-`verifier`, `admin`, `backup`. It kills what a crashed starter left in those cgroups.
+`ingest-acl`, `ingest-key-holder`, `query-front`, `query-worker`,
+`query-acl`, `query-key-holder`, `indexer`, `verifier`, `admin`,
+`backup`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -318,12 +319,12 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills in this order:
   the verifier first, then the backup server, the indexer, the query
-  worker, the query front,
-  the ingest front, the ACL servers and the admin server, and the ingest
-  worker last, each before the starter. The starter ranks the processes in the range
-  above its own `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets.
-  Unprivileged, it cannot rank a process below its own value, and at 1000
-  the ranks meet.
+  worker, the query front, the ingest front, the ACL servers, the key
+  holders and the admin server, and the ingest worker last, each before
+  the starter. The starter ranks the processes in the range above its own
+  `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
+  it cannot rank a process below its own value, and at 1000 the ranks
+  meet.
 - Where the kernel has pressure stall information, the starter acts before
   the out-of-memory killer: when the server stalls on memory it kills the
   first process in that order that holds more than its floor, never the
@@ -415,8 +416,8 @@ chaos reports that it cannot slow down or squeeze.
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
-  worker and its ACL server. The admin server, the backup server, the
-  indexer and the verifier restart alone.
+  worker, its ACL server and its key holder. The admin server, the backup
+  server, the indexer and the verifier restart alone.
 - A group restarts after 1 s, doubled for each failure that follows within
   a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not

@@ -13,7 +13,7 @@ usage() {
 	exit 2
 }
 
-roles=(ingest-front ingest-worker ingest-acl query-front query-worker query-acl indexer verifier admin backup)
+roles=(ingest-front ingest-worker ingest-acl ingest-key-holder query-front query-worker query-acl query-key-holder indexer verifier admin backup)
 unit=taipe-cgroup-check-$$
 dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 failed=0

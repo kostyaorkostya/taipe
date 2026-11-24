@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -17,16 +18,18 @@ use taipe_core::log::{
 };
 use taipe_core::registry::{Access, Capabilities, Change, Denied, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search};
-use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId};
+use taipe_ipc::frame::write_frame;
+use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Protocol};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::front::{self, Listener};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
+use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
 use taipe_server::{
-    AclConfig, ChaosError, Checkpoints, ConfigError, IndexerConfig, IngestConfig,
+    AclConfig, ChaosError, Checkpoints, ConfigError, FrontError, IndexerConfig, IngestConfig,
     IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig,
     indexer, ingest, ingest_front, query_front,
 };
@@ -740,6 +743,17 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     server.join().unwrap().unwrap();
 }
 
+/// Runs a key holder on a thread, and returns the front's end of its channel
+/// and the thread, which ends once the front closes that end.
+fn key_holder() -> (
+    net::UnixStream,
+    thread::JoinHandle<Result<(), taipe_ipc::Error>>,
+) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let served = thread::spawn(move || KeyHolder::serve(&mut theirs, INCARNATION, MAX_FRAME));
+    (ours, served)
+}
+
 /// Connections handed to the front in place of a socket on the network.
 #[derive(Clone, Default)]
 struct Arrivals {
@@ -863,6 +877,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     let acl_server = thread::spawn(move || {
         taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
     });
+    let (key_holder_ours, key_holder) = key_holder();
 
     let key = ServerKey::new(Zeroizing::new([42; 32]));
     let server_public = *key.public();
@@ -871,6 +886,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     let channels = IngestFrontChannels {
         worker: UnixStream::from_std(worker_ours).unwrap(),
         acl: UnixStream::from_std(acl_ours).unwrap(),
+        key_holder: UnixStream::from_std(key_holder_ours).unwrap(),
     };
     let front = compio::runtime::spawn(ingest_front(
         front::Config::default(),
@@ -935,6 +951,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     front.await.unwrap().unwrap();
     worker.join().unwrap().unwrap();
     acl_server.join().unwrap().unwrap();
+    key_holder.join().unwrap().unwrap();
     let stored = SqliteReader::open(log_path(data.path(), TOPIC))
         .unwrap()
         .read(Lsn(0), ReadLimit::UNLIMITED)
@@ -1034,6 +1051,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let acl_server = thread::spawn(move || {
         taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
     });
+    let (key_holder_ours, key_holder) = key_holder();
 
     let key = ServerKey::new(Zeroizing::new([42; 32]));
     let server_public = *key.public();
@@ -1042,6 +1060,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let channels = QueryFrontChannels {
         workers,
         acl: UnixStream::from_std(acl_ours).unwrap(),
+        key_holder: UnixStream::from_std(key_holder_ours).unwrap(),
     };
     let front = compio::runtime::spawn(query_front(
         query::front::Config::default(),
@@ -1126,4 +1145,138 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     front.await.unwrap().unwrap();
     worker.join().unwrap().unwrap();
     acl_server.join().unwrap().unwrap();
+    key_holder.join().unwrap().unwrap();
+}
+
+/// Waits for `thread` without blocking the runtime, which may still have to
+/// drop the tasks holding the channels the thread serves.
+async fn joined<T>(thread: thread::JoinHandle<T>) -> T {
+    while !thread.is_finished() {
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    thread.join().unwrap()
+}
+
+/// Runs the ingest front, or else the query front, with a worker and an ACL
+/// server on threads and `key_holder` as its key holder's end of the
+/// channel, until `stop` resolves, and returns how the front ended.
+async fn front_beside(
+    ingest_service: bool,
+    key_holder: net::UnixStream,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), FrontError> {
+    let data = TempDir::new().unwrap();
+    register(data.path(), TOPIC);
+    let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
+    let acl_config = AclConfig {
+        data: data.path().to_owned(),
+        acl: acl::Config {
+            accesses: vec![Access::Write],
+            freshness: Duration::from_secs(120),
+            recorded: 256,
+        },
+    };
+    let acl_server = thread::spawn(move || {
+        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+    });
+    let acl = UnixStream::from_std(acl_ours).unwrap();
+    let key_holder = UnixStream::from_std(key_holder).unwrap();
+    let keys = ServerKey::new(Zeroizing::new([42; 32])).into();
+    let ended = if ingest_service {
+        let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
+        let config = IngestConfig {
+            data: data.path().to_owned(),
+            checkpoints: Checkpoints::default(),
+            ingest: ingest_config(),
+        };
+        let worker =
+            thread::spawn(move || ingest(config, &mut worker_theirs, INCARNATION, MAX_FRAME));
+        let channels = IngestFrontChannels {
+            worker: UnixStream::from_std(worker_ours).unwrap(),
+            acl,
+            key_holder,
+        };
+        let ended = ingest_front(
+            front::Config::default(),
+            keys,
+            Arrivals::default(),
+            channels,
+            INCARNATION,
+            MAX_FRAME,
+            stop,
+        )
+        .await;
+        joined(worker).await.unwrap();
+        ended
+    } else {
+        let (workers, worker_ends) = query_channels(1);
+        let config = QueryConfig {
+            data: data.path().to_owned(),
+        };
+        let worker = thread::spawn(move || {
+            taipe_server::query(&config, worker_ends, INCARNATION, MAX_FRAME)
+        });
+        let channels = QueryFrontChannels {
+            workers,
+            acl,
+            key_holder,
+        };
+        let ended = query_front(
+            query::front::Config::default(),
+            keys,
+            Arrivals::default(),
+            channels,
+            INCARNATION,
+            MAX_FRAME,
+            stop,
+        )
+        .await;
+        joined(worker).await.unwrap();
+        ended
+    };
+    joined(acl_server).await.unwrap();
+    ended
+}
+
+#[compio::test]
+async fn a_front_whose_key_holder_is_gone_does_not_run() {
+    for ingest_service in [true, false] {
+        let (ours, theirs) = net::UnixStream::pair().unwrap();
+        drop(theirs);
+        let ended = front_beside(ingest_service, ours, async {}).await;
+        assert!(
+            matches!(&ended, Err(FrontError::Channel(taipe_ipc::Error::Io(error)))
+                if error.kind() == std::io::ErrorKind::BrokenPipe),
+            "{ended:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_front_whose_key_holder_left_after_greeting_it_fails() {
+    for ingest_service in [true, false] {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let mut hello = Vec::new();
+        write_frame(&mut hello, MAX_FRAME, |out| {
+            out.extend_from_slice(&INCARNATION.0);
+            out.extend_from_slice(KeyHolder::NAME.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let greeted = thread::spawn(move || {
+            theirs.write_all(&hello).unwrap();
+            let read = theirs.read(&mut [0; 64]).unwrap();
+            assert_ne!(read, 0, "the front greets its key holder");
+        });
+        let left = async {
+            joined(greeted).await;
+            // A front stopped before it reads the key holder's close ends cleanly instead.
+            compio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let ended = front_beside(ingest_service, ours, left).await;
+        assert!(
+            matches!(ended, Err(FrontError::Channel(taipe_ipc::Error::Closed))),
+            "{ended:?}"
+        );
+    }
 }

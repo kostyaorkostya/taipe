@@ -430,8 +430,8 @@ The indexer's signal that it is alive, naming the entry it is about to
 parse or none.
 
 **Service**:
-`ingest` or `query`: a front, a worker and an ACL server that together
-answer one listener.
+`ingest` or `query`: a front, a worker, an ACL server and a key holder
+that together answer one listener.
 _Avoid_: ingest server, query server, listener, service for the systemd
 unit
 
@@ -454,6 +454,9 @@ _Avoid_: worker thread, channel
 The process beside a front that decides which hellos the front answers and
 whether each request is allowed, by the registry.
 _Avoid_: auth server, authorizer
+
+**Key holder**:
+The process beside a front that holds the server's private keys.
 
 **Verifier**:
 The process that checks, while the server runs, every topic's log by a
@@ -493,7 +496,7 @@ _Avoid_: cancel map, cancellation token
 
 **Group**:
 The processes joined by channels, which restart together: a front with its
-worker and its ACL server.
+worker, its ACL server and its key holder.
 _Avoid_: service
 
 **Narrow**:
@@ -566,8 +569,8 @@ _Avoid_: ingestion for the ingest service
 - The **Registry** is stored in the **Control database**; the **Admin
   server** alone writes it, and each **ACL server** reads it.
 - The **Server** is a **Starter** and the **Processes** it runs. A
-  **Service** is one **Front**, one **Worker** and one **ACL server**,
-  which form a **Group**.
+  **Service** is one **Front**, one **Worker**, one **ACL server** and
+  one **Key holder**, which form a **Group**.
 - A **Front** answers one **Listener**; the **Admin server** answers the
   **Admin socket**, and the **Backup server** the **Backup socket**.
 - An **Operation** begins and ends on the **Admin socket**; the **Backup

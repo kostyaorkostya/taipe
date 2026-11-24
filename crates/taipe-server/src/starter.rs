@@ -183,8 +183,14 @@ impl Kind {
 
     fn of(process: Process) -> Self {
         match process {
-            Process::IngestFront | Process::IngestWorker | Process::IngestAcl => Self::Ingest,
-            Process::QueryFront | Process::QueryWorker | Process::QueryAcl => Self::Query,
+            Process::IngestFront
+            | Process::IngestWorker
+            | Process::IngestAcl
+            | Process::IngestKeyHolder => Self::Ingest,
+            Process::QueryFront
+            | Process::QueryWorker
+            | Process::QueryAcl
+            | Process::QueryKeyHolder => Self::Query,
             Process::Indexer => Self::Indexer,
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
@@ -908,61 +914,8 @@ impl Starter {
         let mut members = Vec::new();
         let started = (|| -> io::Result<()> {
             match kind {
-                Kind::Ingest => {
-                    let Some(ingest) = &shared.ingest else {
-                        members.push(self.spawn(Process::IngestWorker, &[])?);
-                        return Ok(());
-                    };
-                    let (front_worker, worker) = UnixStream::pair()?;
-                    let (front_acl, acl) = UnixStream::pair()?;
-                    members
-                        .push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
-                    members.push(self.spawn(Process::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
-                    let previous = shared.previous_key_names();
-                    let mut front_fds = shared.key_fds(&previous);
-                    front_fds.extend([
-                        (fds::LISTENER, ingest.as_fd()),
-                        (fds::WORKER, front_worker.as_fd()),
-                        (fds::ACL, front_acl.as_fd()),
-                    ]);
-                    members.push(self.spawn(Process::IngestFront, &front_fds)?);
-                }
-                Kind::Query => {
-                    let Some(query) = &shared.query else {
-                        return Ok(());
-                    };
-                    let lanes = shared.config.query.worker.lanes.get();
-                    let mut front_ends = Vec::with_capacity(lanes);
-                    let mut worker_ends = Vec::with_capacity(lanes);
-                    let mut tables = Vec::with_capacity(lanes);
-                    for _ in 0..lanes {
-                        let (front, worker) = UnixStream::pair()?;
-                        front_ends.push(front);
-                        worker_ends.push(worker);
-                        tables.push(SharedTable::create(CANCEL_SLOTS)?);
-                    }
-                    let lane_names = |name: &str| Vec::from_fn(lanes, |lane| fds::lane(name, lane));
-                    let (fronts, workers, cancels) = (
-                        lane_names(fds::FRONT),
-                        lane_names(fds::WORKER),
-                        lane_names(fds::CANCELS),
-                    );
-                    let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
-                    let previous = shared.previous_key_names();
-                    let mut front_fds = shared.key_fds(&previous);
-                    for lane in 0..lanes {
-                        worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
-                        worker_fds.push((&cancels[lane], tables[lane].as_fd()));
-                        front_fds.push((&workers[lane], front_ends[lane].as_fd()));
-                        front_fds.push((&cancels[lane], tables[lane].as_fd()));
-                    }
-                    let (front_acl, acl) = UnixStream::pair()?;
-                    front_fds.push((fds::LISTENER, query.as_fd()));
-                    front_fds.push((fds::ACL, front_acl.as_fd()));
-                    members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
-                    members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
-                    members.push(self.spawn(Process::QueryFront, &front_fds)?);
-                }
+                Kind::Ingest => self.start_ingest(&mut members)?,
+                Kind::Query => self.start_query(&mut members)?,
                 Kind::Indexer => {
                     let page = self.watchdog.hand_over();
                     members.push(self.spawn(Process::Indexer, &[(fds::HEARTBEAT, page)])?);
@@ -1001,6 +954,80 @@ impl Starter {
             }
         }
         Ok(members)
+    }
+
+    /// Starts the ingest group into `members`: the worker alone in restore
+    /// mode, else the worker, the ACL server, the key holder and the front.
+    fn start_ingest(&self, members: &mut Vec<Member>) -> io::Result<()> {
+        let Some(ingest) = &self.shared.ingest else {
+            members.push(self.spawn(Process::IngestWorker, &[])?);
+            return Ok(());
+        };
+        let (front_worker, worker) = UnixStream::pair()?;
+        let (front_acl, acl) = UnixStream::pair()?;
+        let (front_key_holder, key_holder) = UnixStream::pair()?;
+        members.push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
+        members.push(self.spawn(Process::IngestAcl, &[(fds::FRONT, acl.as_fd())])?);
+        let previous = self.shared.previous_key_names();
+        let mut key_holder_fds = self.shared.key_fds(&previous);
+        key_holder_fds.push((fds::FRONT, key_holder.as_fd()));
+        members.push(self.spawn(Process::IngestKeyHolder, &key_holder_fds)?);
+        let mut front_fds = self.shared.key_fds(&previous);
+        front_fds.extend([
+            (fds::LISTENER, ingest.as_fd()),
+            (fds::WORKER, front_worker.as_fd()),
+            (fds::ACL, front_acl.as_fd()),
+            (fds::KEY_HOLDER, front_key_holder.as_fd()),
+        ]);
+        members.push(self.spawn(Process::IngestFront, &front_fds)?);
+        Ok(())
+    }
+
+    /// Starts the query group into `members`: the worker, the ACL server, the
+    /// key holder and the front.
+    fn start_query(&self, members: &mut Vec<Member>) -> io::Result<()> {
+        let query = self
+            .shared
+            .query
+            .as_ref()
+            .expect("the query group runs only with its listener");
+        let lanes = self.shared.config.query.worker.lanes.get();
+        let mut front_ends = Vec::with_capacity(lanes);
+        let mut worker_ends = Vec::with_capacity(lanes);
+        let mut tables = Vec::with_capacity(lanes);
+        for _ in 0..lanes {
+            let (front, worker) = UnixStream::pair()?;
+            front_ends.push(front);
+            worker_ends.push(worker);
+            tables.push(SharedTable::create(CANCEL_SLOTS)?);
+        }
+        let lane_names = |name: &str| Vec::from_fn(lanes, |lane| fds::lane(name, lane));
+        let (fronts, workers, cancels) = (
+            lane_names(fds::FRONT),
+            lane_names(fds::WORKER),
+            lane_names(fds::CANCELS),
+        );
+        let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
+        let previous = self.shared.previous_key_names();
+        let mut front_fds = self.shared.key_fds(&previous);
+        for lane in 0..lanes {
+            worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
+            worker_fds.push((&cancels[lane], tables[lane].as_fd()));
+            front_fds.push((&workers[lane], front_ends[lane].as_fd()));
+            front_fds.push((&cancels[lane], tables[lane].as_fd()));
+        }
+        let (front_acl, acl) = UnixStream::pair()?;
+        let (front_key_holder, key_holder) = UnixStream::pair()?;
+        front_fds.push((fds::LISTENER, query.as_fd()));
+        front_fds.push((fds::ACL, front_acl.as_fd()));
+        front_fds.push((fds::KEY_HOLDER, front_key_holder.as_fd()));
+        members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
+        members.push(self.spawn(Process::QueryAcl, &[(fds::FRONT, acl.as_fd())])?);
+        let mut key_holder_fds = self.shared.key_fds(&previous);
+        key_holder_fds.push((fds::FRONT, key_holder.as_fd()));
+        members.push(self.spawn(Process::QueryKeyHolder, &key_holder_fds)?);
+        members.push(self.spawn(Process::QueryFront, &front_fds)?);
+        Ok(())
     }
 
     /// Runs `role` as `/proc/self/exe process <role>` with the descriptors `named`
@@ -1101,8 +1128,9 @@ impl Starter {
     }
 
     /// Stops the server: the fronts first, which drain and close their
-    /// channels, so that the workers and ACL servers end; the indexer once
-    /// they are down. A second request kills every process at once.
+    /// channels, so that the workers, ACL servers and key holders end; the
+    /// indexer once they are down. A second request kills every process at
+    /// once.
     fn stop(&mut self) {
         if self.stopping {
             warn!("asked again to stop, killing the processes");
@@ -1277,8 +1305,8 @@ impl Shared {
         Vec::from_fn(self.key.len() - 1, |at| fds::lane(fds::PREVIOUS_KEY, at))
     }
 
-    /// Returns the descriptors of the keys a front takes, `previous` being
-    /// what [`Self::previous_key_names`] returned.
+    /// Returns the descriptors of the server's keys, `previous` being what
+    /// [`Self::previous_key_names`] returned.
     fn key_fds<'a>(&'a self, previous: &'a [String]) -> Vec<(&'a str, BorrowedFd<'a>)> {
         iter::once(fds::KEY)
             .chain(previous.iter().map(String::as_str))
@@ -1544,6 +1572,8 @@ mod tests {
                 Kind::Ingest,
                 Kind::Query,
                 Kind::Query,
+                Kind::Query,
+                Kind::Ingest,
                 Kind::Query,
                 Kind::Indexer,
                 Kind::Verifier,

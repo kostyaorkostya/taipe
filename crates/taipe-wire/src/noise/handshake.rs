@@ -1,5 +1,5 @@
+use std::mem;
 use std::ops::RangeInclusive;
-use std::{iter, mem};
 
 use blake3::Hasher;
 use snow::{Builder, HandshakeState};
@@ -308,9 +308,15 @@ impl ServerKey {
 pub struct ServerKeys(Vec<ServerKey>);
 
 impl ServerKeys {
+    /// Holds `keys`, the primary key first and then the previous ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keys` is empty.
     #[must_use]
-    pub fn new(primary: ServerKey, previous: impl IntoIterator<Item = ServerKey>) -> Self {
-        Self(iter::once(primary).chain(previous).collect())
+    pub fn new(keys: Vec<ServerKey>) -> Self {
+        assert!(!keys.is_empty(), "a server has a primary key");
+        Self(keys)
     }
 
     #[must_use]

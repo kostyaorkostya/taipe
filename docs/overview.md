@@ -17,10 +17,10 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   in one leaves the others running. The ingest service stores what
   collectors send, in one log per topic. The indexer folds each topic's log
   into the topic's index. The query service answers searches and `show`.
-  Each service is a front, a worker and an ACL server. The admin server
-  keeps the registry of topics and identities. The backup server reads
-  every log for backups and archiving, and hands what a restore or an
-  unarchive stores to the ingest worker.
+  Each service is a front, a worker, an ACL server and a key holder. The
+  admin server keeps the registry of topics and identities. The backup
+  server reads every log for backups and archiving, and hands what a
+  restore or an unarchive stores to the ingest worker.
 - Query CLI: the agent's tool. It searches and reads one topic, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
   socket on the server host, and for backups, restores and archiving, over
@@ -71,6 +71,8 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - A front: parses what a client sends and opens no database. Its worker
   trusts the identity and topic it attaches.
 - An ACL server: reads the control database and nothing else.
+- A key holder: holds the server's private keys, opens no file and has no
+  network; only its front reaches it.
 - A worker, the indexer and the verifier: hold databases and are not
   reachable from the network. The indexer and the verifier parse hostile
   input.
@@ -226,9 +228,9 @@ Processes and storage:
   refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
-- A front restarts with its worker and ACL server; the admin server, the
-  backup server, the indexer and the verifier restart alone. Clients reconnect
-  ([spec/processes.md](spec/processes.md)).
+- A front restarts with its worker, ACL server and key holder; the admin
+  server, the backup server, the indexer and the verifier restart alone.
+  Clients reconnect ([spec/processes.md](spec/processes.md)).
 - Under memory pressure the verifier goes first, then the backup server,
   then the indexer, and the ingest worker last
   ([operations.md](operations.md)).

@@ -367,10 +367,10 @@ fn hellos_differ_in_their_hash_and_a_replay_repeats_it() {
 }
 
 fn serving_both(primary: &Keys, previous: &Keys) -> ServerKeys {
-    ServerKeys::new(
+    ServerKeys::new(vec![
         ServerKey::new(Zeroizing::new(primary.private)),
-        [ServerKey::new(Zeroizing::new(previous.private))],
-    )
+        ServerKey::new(Zeroizing::new(previous.private)),
+    ])
 }
 
 /// Returns the wire length `hello` has to a server whose static public key

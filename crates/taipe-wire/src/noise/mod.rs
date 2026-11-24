@@ -52,7 +52,7 @@ mod tests {
 
     use super::handshake::split;
     use super::resolver::HiddenResolver;
-    use super::{TAG_LEN, Transport};
+    use super::{ServerKeys, TAG_LEN, Transport};
 
     const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
     const PROLOGUE: &[u8] = b"taipe/test/1";
@@ -225,6 +225,12 @@ mod tests {
         let (mut initiator, mut responder) = peers(false, false);
         send(&mut initiator, &mut responder, false);
         split(&mut responder);
+    }
+
+    #[test]
+    #[should_panic(expected = "a server has a primary key")]
+    fn server_keys_without_a_primary_key_panic() {
+        let _ = ServerKeys::new(Vec::new());
     }
 
     #[test]

@@ -34,6 +34,7 @@ use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::front::{self, Front, Listener};
+use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
@@ -279,17 +280,20 @@ pub fn acl(
     )
 }
 
-/// The ingest front's channels to its worker and its ACL server.
+/// The ingest front's channels to its worker, its ACL server and its key
+/// holder.
 pub struct IngestFrontChannels {
     pub worker: compio::net::UnixStream,
     pub acl: compio::net::UnixStream,
+    pub key_holder: compio::net::UnixStream,
 }
 
 /// The query front's channels to its worker's threads, each with its cancels
-/// table, and to its ACL server.
+/// table, to its ACL server and to its key holder.
 pub struct QueryFrontChannels {
     pub workers: Vec<(compio::net::UnixStream, Cancels)>,
     pub acl: compio::net::UnixStream,
+    pub key_holder: compio::net::UnixStream,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -308,7 +312,7 @@ pub enum FrontError {
 /// `keys`, and passes their requests over `channels` to the ingest worker once
 /// the ACL server allows them, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
-/// drained, or the drain timeout dropped them, and both channels have
+/// drained, or the drain timeout dropped them, and every channel has
 /// closed.
 ///
 /// # Errors
@@ -328,11 +332,16 @@ pub async fn ingest_front(
     let worker_driver = compio::runtime::spawn(worker_driver);
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, incarnation, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
+    let (key_holder, key_holder_driver) =
+        Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
+    let key_holder_driver = compio::runtime::spawn(key_holder_driver);
     let front = Rc::new(Front::new(config, keys, acl, worker)?);
     front.run(listener, stop).await;
     drop(front);
+    drop(key_holder);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
     acl_driver.await.map_err(|_| FrontError::Driver)??;
+    key_holder_driver.await.map_err(|_| FrontError::Driver)??;
     Ok(())
 }
 
@@ -364,13 +373,18 @@ pub async fn query_front(
     }
     let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, incarnation, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
+    let (key_holder, key_holder_driver) =
+        Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
+    let key_holder_driver = compio::runtime::spawn(key_holder_driver);
     let front = Rc::new(query::front::Front::new(config, keys, acl, workers)?);
     front.run(listener, stop).await;
     drop(front);
+    drop(key_holder);
     for driver in drivers {
         driver.await.map_err(|_| FrontError::Driver)??;
     }
     acl_driver.await.map_err(|_| FrontError::Driver)??;
+    key_holder_driver.await.map_err(|_| FrontError::Driver)??;
     Ok(())
 }
 

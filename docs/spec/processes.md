@@ -14,25 +14,27 @@ How the operator configures and observes all this is in
 ## The process set
 
 The server is a starter and the processes it runs. A service, `ingest` or
-`query`, is a front, a worker and an ACL server.
+`query`, is a front, a worker, an ACL server and a key holder.
 
 | Process | Holds | Talks to |
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
-| ingest front | the ingest listener | collectors, the ingest worker, the ingest ACL server |
+| ingest front | the ingest listener, the server's private keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
 | ingest worker | the logs read-write, the control database read-only, `incoming/` read-only | the ingest front |
 | ingest ACL server | the control database, read-only | the ingest front |
-| query front | the query listener | query CLIs, the query worker, the query ACL server |
+| ingest key holder | the server's private keys | the ingest front |
+| query front | the query listener, the server's private keys | query CLIs, the query worker, the query ACL server, the query key holder |
 | query worker | the logs and the indexes, read-only | the query front |
 | query ACL server | the control database, read-only | the query front |
+| query key holder | the server's private keys | the query front |
 | admin server | the admin socket, the control database read-write, the outcomes under `logs/` read-only | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
-`query-front`, `query-worker`, `query-acl`, `indexer`, `verifier`,
-`admin` and `backup` on the
+`ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
+`query-key-holder`, `indexer`, `verifier`, `admin` and `backup` on the
 command line, in the `resources` section and in reports (`Process` in
 `crates/taipe-server/src/role.rs`).
 
@@ -47,6 +49,10 @@ command line, in the `resources` section and in reports (`Process` in
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
   The rules it applies are in [registry.md](registry.md) and
   [wire.md](wire.md).
+- Each front has a key holder of its own, which holds the server's private
+  keys. It has no channel but its control channel and the one to its
+  front, and calls no process
+  ([ADR 0034](../decisions/0034-a-key-holder-per-group.md)).
 - The admin server serves the admin socket and alone writes the control
   database. It has no channel to any other process. Without an admin
   socket, no admin server runs.
@@ -70,6 +76,7 @@ the files.
 | query worker | read | read | none | none |
 | verifier | read | read | none | none |
 | ACL servers | none | none | read | none |
+| key holders | none | none | none | none |
 | admin server | read | none | read, write, create, truncate, remove | none |
 | backup server | read | none | read | read, write, create, truncate, remove |
 | fronts | none | none | none | none |
@@ -112,7 +119,8 @@ of a run is the starter's own build, with a fresh address space
 - The starter draws an incarnation id at random when it starts and hands
   it to every process it runs. Every channel hello carries it.
 - The starter reads the server's keys and refuses two that are the same.
-  It hands the fronts the open files, so no front reaches a key's path,
+  It hands the fronts and the key holders the open files, so neither
+  reaches a key's path,
   and the admin server the primary key's public key only, so the admin
   server never holds a private key.
 - Every process has a control channel to the starter. It carries the start
@@ -140,7 +148,7 @@ Each process narrows itself with Landlock and seccomp
   grants each process the trees in the table above and nothing else of
   the file system, plus the journal's socket to a process that reports
   there. Rules attach to the trees, so they cover topics created
-  later. A front is granted no path.
+  later. A front and a key holder are granted no path.
 - Rights the running kernel lacks go unenforced and do not fail the start.
   A process reports `sandboxed` with how fully the kernel enforces its
   Landlock ruleset.
@@ -224,8 +232,8 @@ in which the client marks calls the server should stop
 postcard decodes without a depth limit, and trusts the length of a
 sequence whose elements take no bytes. So the types of messages between
 processes are never recursive and never hold a sequence of zero-sized
-values. Workers and ACL servers decode what a front sends, and a front is
-the process an attacker reaches first.
+values. Workers, ACL servers and key holders decode what a front sends,
+and a front is the process an attacker reaches first.
 
 ## What a front keeps toward its worker
 
@@ -271,9 +279,9 @@ The starter runs the server in restore mode when told to
 ([backup.md](backup.md)):
 
 - It runs the admin server, the backup server, the ingest worker, the
-  indexer and the verifier. It runs no query service, and neither the
-  ingest front nor its ACL server, so no collector writes while the logs
-  are restored.
+  indexer and the verifier. It runs no query service, and none of the
+  ingest front, its ACL server and its key holder, so no collector writes
+  while the logs are restored.
 - The ingest worker runs as a group of its own, with no channel but its
   control channel, and ticks as it does outside restore mode while an
   unarchiving is in progress ([backup.md](backup.md)). At each tick it
@@ -363,9 +371,9 @@ reading them and writing nothing
 
 - A process that exits is restarted, after a backoff, together with its
   group: every process holding the other end of one of its channels, which
-  needs a fresh socketpair. A front, its worker and its ACL server are a
-  group. The admin server, the backup server, the indexer and the
-  verifier are each alone.
+  needs a fresh socketpair. A front, its worker, its ACL server and its key
+  holder are a group. The admin server, the backup server, the indexer and
+  the verifier are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -420,9 +428,10 @@ learns that one was injected.
   the verifier to stop, and in restore mode the ingest worker, which has
   no front. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
-  closes its channels. The workers and the ACL servers end as their fronts
-  close the channels. The starter tells the indexer to stop once every
-  other process but the verifier is down; the verifier only reads.
+  closes its channels. The workers, the ACL servers and the key holders
+  end as their fronts close the channels. The starter tells the indexer to
+  stop once every other process but the verifier is down; the verifier
+  only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.
 - The starter kills what remains a margin past the fronts' drain timeout,

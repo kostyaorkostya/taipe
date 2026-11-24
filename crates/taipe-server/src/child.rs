@@ -18,8 +18,9 @@ use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
+use taipe_roles::key_holder::KeyHolder;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
-use taipe_wire::noise::{ServerKey, ServerKeys};
+use taipe_wire::noise::{KEY_LEN, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
@@ -45,6 +46,7 @@ pub(crate) mod fds {
     pub const LISTENER: &str = "listener";
     pub const WORKER: &str = "worker";
     pub const ACL: &str = "acl";
+    pub const KEY_HOLDER: &str = "key-holder";
     pub const FRONT: &str = "front";
     pub const CANCELS: &str = "cancels";
     pub const HEARTBEAT: &str = "heartbeat";
@@ -180,6 +182,12 @@ impl Child {
                 Ok(())
             }
             Process::IngestAcl | Process::QueryAcl => self.run_acl(),
+            Process::IngestKeyHolder | Process::QueryKeyHolder => {
+                let _keys = self.take_keys()?;
+                let mut front = self.fds.take_stream(fds::FRONT)?;
+                KeyHolder::serve(&mut front, self.incarnation, ServerConfig::CHANNEL_FRAME)?;
+                Ok(())
+            }
             Process::QueryWorker => {
                 let lanes = (0..self.config.query.worker.lanes.get())
                     .map(|lane| {
@@ -277,6 +285,7 @@ impl Child {
         );
         let listener = self.fds.take_listener(fds::LISTENER)?;
         let acl = self.fds.take_stream(fds::ACL)?;
+        let key_holder = self.fds.take_stream(fds::KEY_HOLDER)?;
         let (stop, stopped) = oneshot::channel::<()>();
         let mut stop = Some(stop);
         self.watch_stop(move || {
@@ -295,6 +304,7 @@ impl Child {
                 let channels = IngestFrontChannels {
                     worker: compio::net::UnixStream::from_std(worker)?,
                     acl: compio::net::UnixStream::from_std(acl)?,
+                    key_holder: compio::net::UnixStream::from_std(key_holder)?,
                 };
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::ingest_front(
@@ -325,6 +335,7 @@ impl Child {
                         })
                         .collect::<io::Result<_>>()?,
                     acl: compio::net::UnixStream::from_std(acl)?,
+                    key_holder: compio::net::UnixStream::from_std(key_holder)?,
                 };
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::query_front(
@@ -358,17 +369,25 @@ impl Child {
     }
 
     fn take_keys(&mut self) -> Result<ServerKeys, ChildError> {
-        let primary = self.take_key(fds::KEY)?;
-        let previous = (0..self.config.previous_keys.len())
-            .map(|at| self.take_key(&fds::lane(fds::PREVIOUS_KEY, at)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ServerKeys::new(primary, previous))
+        let previous = self.config.previous_keys.len();
+        // Sized up front: a Vec that grows frees its old buffer with the keys
+        // still in it.
+        let mut keys = Vec::with_capacity(1 + previous);
+        keys.push(self.take_key(fds::KEY)?);
+        for at in 0..previous {
+            keys.push(self.take_key(&fds::lane(fds::PREVIOUS_KEY, at))?);
+        }
+        Ok(ServerKeys::new(keys))
     }
 
     fn take_key(&mut self, name: &str) -> Result<ServerKey, ChildError> {
-        let key = Zeroizing::new(read_all(&self.fds.take_file(name)?)?);
-        let key: [u8; 32] = key.as_slice().try_into().map_err(|_| ChildError::Key)?;
-        Ok(ServerKey::new(Zeroizing::new(key)))
+        let file = self.fds.take_file(name)?;
+        if file.metadata()?.len() != KEY_LEN as u64 {
+            return Err(ChildError::Key);
+        }
+        let mut key = Zeroizing::new([0; KEY_LEN]);
+        file.read_exact_at(key.as_mut_slice(), 0)?;
+        Ok(ServerKey::new(key))
     }
 
     fn take_cancels(&mut self, lane: usize) -> Result<Cancels, ChildError> {

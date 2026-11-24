@@ -54,7 +54,7 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     signal(worker, Signal::KILL);
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "ingest");
-    server.reported("spawned", 12);
+    server.reported("spawned", 15);
     assert_ne!(server.pid_of("ingest-worker"), worker);
 
     let mut collector = Collector::connect(&server).await;
@@ -72,7 +72,10 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
         .filter(|line| line["fields"]["message"] == "exited")
         .map(|line| line["fields"]["role"].as_str().unwrap())
         .collect();
-    assert_eq!(exits.len(), 9, "{exits:?}");
+    assert_eq!(exits.len(), 11, "{exits:?}");
+    for role in ["ingest-key-holder", "query-key-holder"] {
+        assert!(exits.contains(&role), "{exits:?}");
+    }
     assert_eq!(exits.last(), Some(&"indexer"));
     let refused: Vec<&serde_json::Value> = lines
         .iter()
@@ -223,7 +226,7 @@ fn a_group_restarting_ends_its_faults_before_its_processes_start_again() {
 
     signal(server.pid_of("ingest-front"), Signal::KILL);
     server.reported("ending a fault", 1);
-    server.reported("spawned", 12);
+    server.reported("spawned", 15);
     let restarted = server.pid_of("ingest-worker");
     assert_ne!(restarted, worker);
     stopped(restarted, false);
@@ -398,7 +401,7 @@ fn a_server_told_not_to_verify_runs_no_verifier() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "[verifier]\nenabled = false\n");
-    server.reported("spawned", 8);
+    server.reported("spawned", 10);
     let starter = i32::try_from(server.starter.id()).unwrap();
     signal(starter, Signal::TERM);
     let lines = Arc::clone(&server.lines);
@@ -418,7 +421,13 @@ async fn a_process_stopped_and_continued_runs_on() {
     let server = Server::start(dir.path(), "");
     Collector::connect(&server).await.finish().await;
 
-    let roles = ["ingest-worker", "ingest-acl", "ingest-front", "indexer"];
+    let roles = [
+        "ingest-worker",
+        "ingest-acl",
+        "ingest-key-holder",
+        "ingest-front",
+        "indexer",
+    ];
     let pids = roles.map(|role| server.pid_of(role));
     for pid in pids {
         signal(pid, Signal::STOP);
@@ -452,6 +461,87 @@ async fn a_process_stopped_and_continued_runs_on() {
     let starter = i32::try_from(server.starter.id()).unwrap();
     signal(starter, Signal::TERM);
     assert!(server.wait().success());
+}
+
+#[compio::test]
+async fn a_key_holder_killed_restarts_its_group_and_no_other() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "");
+    let groups = [
+        [
+            "ingest-worker",
+            "ingest-acl",
+            "ingest-key-holder",
+            "ingest-front",
+        ],
+        [
+            "query-worker",
+            "query-acl",
+            "query-key-holder",
+            "query-front",
+        ],
+    ];
+    let alone = ["indexer", "verifier", "admin"];
+    let pids =
+        |roles: &[&str]| -> Vec<i32> { roles.iter().map(|role| server.pid_of(role)).collect() };
+    let (alone_pids, mut spawned) = (pids(&alone), 11);
+    for (at, group) in groups.iter().enumerate() {
+        let (killed, other) = (pids(group), pids(&groups[1 - at]));
+        signal(server.pid_of(group[2]), Signal::KILL);
+        let restarting = server.reported("restarting", at + 1);
+        assert_eq!(restarting.len(), at + 1, "{restarting:?}");
+        assert_eq!(restarting[at]["fields"]["group"], ["ingest", "query"][at]);
+        spawned += group.len();
+        server.reported("spawned", spawned);
+        let restarted = pids(group);
+        assert!(
+            killed.iter().zip(&restarted).all(|(was, is)| was != is),
+            "{killed:?} {restarted:?}"
+        );
+        assert_eq!(pids(&groups[1 - at]), other);
+    }
+    assert_eq!(pids(&alone), alone_pids);
+
+    let mut collector = Collector::connect(&server).await;
+    collector
+        .append(log::Head::empty(0), "{\"first\":1}\n")
+        .await;
+    collector.finish().await;
+}
+
+#[test]
+fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
+    for (name, len) in [("server.key", 31), ("old.key", 33)] {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let server = Server::start_with_previous_keys(dir.path(), &["old.key"]);
+        let holder = server.pid_of("ingest-key-holder");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        signal(holder, Signal::KILL);
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            let failed = server.lines.lock().unwrap().iter().any(|line| {
+                line["role"] == "ingest-key-holder"
+                    && line["fields"]["message"] == "the process failed"
+                    && line["fields"]["error"] == "the server's key is not 32 bytes"
+            });
+            if failed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the key holder never refused {name}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// Returns what each descriptor of process `pid` names, as `readlink`
@@ -540,7 +630,7 @@ fn each_process_holds_only_what_it_was_handed() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
-    server.reported("spawned", 9);
+    server.reported("spawned", 11);
     let key = dir.path().join("server.key").display().to_string();
     let ingest = listener_inode(server.address("ingest"));
     let query = listener_inode(server.address("query"));
@@ -548,9 +638,11 @@ fn each_process_holds_only_what_it_was_handed() {
     for role in [
         "ingest-worker",
         "ingest-acl",
+        "ingest-key-holder",
         "ingest-front",
         "query-worker",
         "query-acl",
+        "query-key-holder",
         "query-front",
         "indexer",
         "verifier",
@@ -566,7 +658,12 @@ fn each_process_holds_only_what_it_was_handed() {
                 "query-front" => (false, true),
                 _ => (false, false),
             };
-            if !holds_key && listening == expected {
+            let sockets = held
+                .iter()
+                .filter(|held| held.starts_with("socket:"))
+                .count();
+            let channels = !role.ends_with("key-holder") || sockets == 2;
+            if !holds_key && listening == expected && channels {
                 break;
             }
             assert!(
@@ -583,7 +680,7 @@ fn every_process_narrows_itself_before_it_runs() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
-    let sandboxed = server.reported("sandboxed", 9);
+    let sandboxed = server.reported("sandboxed", 11);
     let landlock = std::fs::read_to_string("/sys/kernel/security/lsm")
         .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"));
     for line in &sandboxed {
@@ -593,9 +690,11 @@ fn every_process_narrows_itself_before_it_runs() {
     for role in [
         "ingest-worker",
         "ingest-acl",
+        "ingest-key-holder",
         "ingest-front",
         "query-worker",
         "query-acl",
+        "query-key-holder",
         "query-front",
         "indexer",
         "verifier",
@@ -624,7 +723,7 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     assert!(frozen.elapsed() >= Duration::from_millis(900));
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "indexer");
-    server.reported("spawned", 10);
+    server.reported("spawned", 12);
     assert_ne!(server.pid_of("indexer"), indexer);
     thread::sleep(Duration::from_millis(1500));
     let kills = server.reported("the indexer stopped beating, killing it", 1);
@@ -743,7 +842,7 @@ async fn a_verifier_the_out_of_memory_killer_takes_blames_no_entry() {
         let verifier = server.pid_of("verifier");
         thread::sleep(Duration::from_millis(5));
         signal(verifier, Signal::KILL);
-        server.reported("spawned", 10 + kill);
+        server.reported("spawned", 12 + kill);
         server.reported("verified the index", 2 + kill);
     }
     let lines = Arc::clone(&server.lines);
@@ -1376,9 +1475,8 @@ fn restore_mode_runs_without_listeners_and_until_it_finishes_no_other_mode_runs(
         .map(|line| line["fields"]["role"].as_str().unwrap().to_owned())
         .collect();
     assert!(
-        !spawned
-            .iter()
-            .any(|role| role.starts_with("query") || role == "ingest-front"),
+        !spawned.iter().any(|role| role.starts_with("query")
+            || ["ingest-acl", "ingest-key-holder", "ingest-front"].contains(&role.as_str())),
         "{spawned:?}"
     );
     let starter = i32::try_from(server.starter.id()).unwrap();

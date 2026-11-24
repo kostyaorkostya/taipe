@@ -28,10 +28,10 @@ static SERVER: LazyLock<Keys> = LazyLock::new(keys);
 static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
 static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
 static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
-    ServerKeys::new(
+    ServerKeys::new(vec![
         ServerKey::new(Zeroizing::new(SERVER.private)),
-        [ServerKey::new(Zeroizing::new(PREVIOUS.private))],
-    )
+        ServerKey::new(Zeroizing::new(PREVIOUS.private)),
+    ])
 });
 /// A genuine hello to each of the server's keys, built once: making one
 /// draws ML-KEM and Elligator2 keys, which would dominate every run.
