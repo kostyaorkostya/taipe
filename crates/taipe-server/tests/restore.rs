@@ -170,6 +170,23 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         .unwrap();
     shortened.remove(last_entry);
     rewritten(&short, Kind::Backup, &shortened);
+    let unchanged = source.path().join("unchanged.backup");
+    let mut changeless = records.clone();
+    let Some(record::Body::AuditRecord(audited)) = &mut changeless[1].body else {
+        panic!("{:?}", changeless[1]);
+    };
+    audited.change = None;
+    rewritten(&unchanged, Kind::Backup, &changeless);
+    let topicless = source.path().join("topicless.backup");
+    let mut malformed = records.clone();
+    for record in &mut malformed[first_section..=first_end] {
+        if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
+            &mut record.body
+        {
+            section.topic.truncate(3);
+        }
+    }
+    rewritten(&topicless, Kind::Backup, &malformed);
     let cut = source.path().join("cut.backup");
     let whole = fs::read(&file).unwrap();
     assert!(whole.len() > 1 << 20, "{} bytes", whole.len());
@@ -197,6 +214,11 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         (&missing, "has no section stored to its end"),
         (&short, "does not end at the LSN and topic chain it names"),
         (&cut, "cannot read the file"),
+        (&unchanged, "the file holds a malformed record"),
+        (
+            &topicless,
+            "the file holds a malformed record: an id is not 16 bytes",
+        ),
     ] {
         let (dir, server) = restoring();
         let refused = restore(dir.path(), path);
