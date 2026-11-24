@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use taipe_core::log::{IdentityId, TopicId};
 
-pub use crate::fair::Ticket;
+pub use crate::fair::Turn;
 use crate::fair::{Tiers, nanos};
 
 /// The least a request is assumed to cost, in nanoseconds.
@@ -39,7 +39,7 @@ pub enum Next<T> {
     /// Run `item` on `lane` by `deadline`, then say [`Scheduler::done`] with
     /// its cost.
     Run {
-        ticket: Ticket,
+        turn: Turn,
         lane: usize,
         deadline: Instant,
         item: T,
@@ -65,8 +65,8 @@ pub enum Next<T> {
 pub struct Scheduler<T> {
     config: Config,
     tiers: Tiers<Queued<T>, Estimate>,
-    by_deadline: BTreeSet<(Instant, Ticket)>,
-    running: HashMap<Ticket, usize>,
+    by_deadline: BTreeSet<(Instant, Turn)>,
+    running: HashMap<Turn, usize>,
     free_lanes: Vec<usize>,
 }
 
@@ -107,66 +107,66 @@ impl<T> Scheduler<T> {
         identity: IdentityId,
         deadline: Instant,
         item: T,
-    ) -> Result<Ticket, T> {
+    ) -> Result<Turn, T> {
         let (topic_queued, identity_queued) = self.tiers.queued(topic, identity);
         if topic_queued >= self.config.max_queued_per_topic
             || identity_queued >= self.config.max_queued_per_identity
         {
             return Err(item);
         }
-        let ticket = self.tiers.push(topic, identity, Queued { deadline, item });
-        self.by_deadline.insert((deadline, ticket));
-        Ok(ticket)
+        let turn = self.tiers.push(topic, identity, Queued { deadline, item });
+        self.by_deadline.insert((deadline, turn));
+        Ok(turn)
     }
 
     /// Returns what to do at `now`: answer a request whose time ran out, run
     /// one on a free lane, or wait.
     pub fn next(&mut self, now: Instant) -> Next<T> {
-        if let Some(&(deadline, ticket)) = self.by_deadline.first()
+        if let Some(&(deadline, turn)) = self.by_deadline.first()
             && deadline.saturating_duration_since(now) < self.config.min_run
         {
-            return Next::Late(self.remove(ticket).expect("a ticket by deadline is queued"));
+            return Next::Late(self.remove(turn).expect("a turn by deadline is queued"));
         }
         let Some(&lane) = self.free_lanes.last() else {
             return self.wait();
         };
         let first_estimate = nanos(self.config.first_estimate);
-        let Some((ticket, Queued { deadline, item })) = self
+        let Some((turn, Queued { deadline, item })) = self
             .tiers
             .pop(|estimate, _| estimate.unwrap_or(first_estimate))
         else {
             return self.wait();
         };
-        self.by_deadline.remove(&(deadline, ticket));
+        self.by_deadline.remove(&(deadline, turn));
         self.free_lanes.pop();
-        self.running.insert(ticket, lane);
+        self.running.insert(turn, lane);
         Next::Run {
-            ticket,
+            turn,
             lane,
             deadline,
             item,
         }
     }
 
-    /// Frees the lane of `ticket`, which the worker answered after `cost`, and
+    /// Frees the lane of `turn`, which the worker answered after `cost`, and
     /// charges its topic and identity what it cost beyond its estimate.
-    pub fn done(&mut self, ticket: Ticket, cost: Duration) {
-        self.finish(ticket, Some(nanos(cost)));
+    pub fn done(&mut self, turn: Turn, cost: Duration) {
+        self.finish(turn, Some(nanos(cost)));
     }
 
-    /// Frees the lane of `ticket`, which did not run after all, as its client
+    /// Frees the lane of `turn`, which did not run after all, as its client
     /// went away, and gives back what it was charged; what it would have cost
     /// says nothing of its identity's other requests.
-    pub fn skipped(&mut self, ticket: Ticket) {
-        self.finish(ticket, None);
+    pub fn skipped(&mut self, turn: Turn) {
+        self.finish(turn, None);
     }
 
-    fn finish(&mut self, ticket: Ticket, cost: Option<u64>) {
-        let Some(lane) = self.running.remove(&ticket) else {
+    fn finish(&mut self, turn: Turn, cost: Option<u64>) {
+        let Some(lane) = self.running.remove(&turn) else {
             return;
         };
         let max = nanos(self.config.max_estimate).max(MIN_ESTIMATE);
-        self.tiers.finish(ticket, |_, estimate| {
+        self.tiers.finish(turn, |_, estimate| {
             let Some(cost) = cost else {
                 return 0;
             };
@@ -197,9 +197,9 @@ impl<T> Scheduler<T> {
         }
     }
 
-    fn remove(&mut self, ticket: Ticket) -> Option<T> {
-        let Queued { deadline, item } = self.tiers.remove(ticket)?;
-        self.by_deadline.remove(&(deadline, ticket));
+    fn remove(&mut self, turn: Turn) -> Option<T> {
+        let Queued { deadline, item } = self.tiers.remove(turn)?;
+        self.by_deadline.remove(&(deadline, turn));
         Some(item)
     }
 }
@@ -238,24 +238,23 @@ mod tests {
         cost: impl Fn(TopicId) -> Duration,
     ) -> Vec<(TopicId, u32)> {
         let mut now = start;
-        let mut running: Vec<(Instant, Ticket, TopicId)> = Vec::new();
+        let mut running: Vec<(Instant, Turn, TopicId)> = Vec::new();
         let mut started = Vec::new();
         loop {
             match scheduler.next(now) {
-                Next::Run { ticket, item, .. } => {
-                    running.push((now + cost(item.0), ticket, item.0));
+                Next::Run { turn, item, .. } => {
+                    running.push((now + cost(item.0), turn, item.0));
                     started.push(item);
                 }
                 Next::Late(item) => panic!("{item:?} ran late"),
                 Next::Wait { .. } => {
                     running.sort();
-                    let Some((at, ticket, topic)) =
-                        (!running.is_empty()).then(|| running.remove(0))
+                    let Some((at, turn, topic)) = (!running.is_empty()).then(|| running.remove(0))
                     else {
                         return started;
                     };
                     now = at;
-                    scheduler.done(ticket, cost(topic));
+                    scheduler.done(turn, cost(topic));
                 }
             }
         }
@@ -325,11 +324,11 @@ mod tests {
         }
         let mut clock = now;
         for _ in 0..50 {
-            let Next::Run { ticket, .. } = scheduler.next(clock) else {
+            let Next::Run { turn, .. } = scheduler.next(clock) else {
                 panic!("nothing ran");
             };
             clock += Duration::from_millis(100);
-            scheduler.done(ticket, Duration::from_millis(100));
+            scheduler.done(turn, Duration::from_millis(100));
         }
         for i in 0..10 {
             scheduler.push(B, Y, far(clock), (B, i)).unwrap();
@@ -398,20 +397,32 @@ mod tests {
         let now = Instant::now();
         let mut scheduler = Scheduler::new(config(1));
         scheduler.push(A, X, far(now), 0).unwrap();
-        let Next::Run { ticket, .. } = scheduler.next(now) else {
+        let Next::Run { turn, .. } = scheduler.next(now) else {
             panic!("nothing ran");
         };
-        scheduler.done(ticket, Duration::from_millis(400));
+        scheduler.done(turn, Duration::from_millis(400));
         scheduler.push(A, X, far(now), 1).unwrap();
-        let Next::Run { ticket, .. } = scheduler.next(now) else {
+        let Next::Run { turn, .. } = scheduler.next(now) else {
             panic!("nothing ran");
         };
         let estimate = |scheduler: &Scheduler<_>| *scheduler.tiers.state(A, X).unwrap();
         let before = estimate(&scheduler);
         let vt = scheduler.tiers.virtual_time(A).unwrap();
-        scheduler.skipped(ticket);
+        scheduler.skipped(turn);
         assert_eq!(estimate(&scheduler), before);
         assert!(scheduler.tiers.virtual_time(A).unwrap() < vt);
+    }
+
+    #[test]
+    fn a_request_already_removed_is_not_removed_again() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new(config(1));
+        let turn = scheduler.push(A, X, far(now), 0).unwrap();
+        scheduler.push(A, X, far(now), 1).unwrap();
+        assert_eq!(scheduler.remove(turn), Some(0));
+        assert_eq!(scheduler.remove(turn), None);
+        assert_eq!(scheduler.queued(), 1);
+        assert!(matches!(scheduler.next(now), Next::Run { item: 1, .. }));
     }
 
     #[test]
@@ -420,11 +431,11 @@ mod tests {
         let mut scheduler = Scheduler::new(config(1));
         scheduler.push(A, X, far(now), 0).unwrap();
         scheduler.push(A, X, far(now), 1).unwrap();
-        let Next::Run { ticket, lane, .. } = scheduler.next(now) else {
+        let Next::Run { turn, lane, .. } = scheduler.next(now) else {
             panic!("nothing ran");
         };
         assert!(matches!(scheduler.next(now), Next::Wait { .. }));
-        scheduler.done(ticket, Duration::from_secs(9));
+        scheduler.done(turn, Duration::from_secs(9));
         assert!(
             matches!(scheduler.next(now), Next::Run { lane: again, item: 1, .. } if again == lane)
         );

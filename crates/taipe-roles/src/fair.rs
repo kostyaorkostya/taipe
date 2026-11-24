@@ -11,20 +11,20 @@ pub fn nanos(duration: Duration) -> u64 {
 
 /// Names a request from when it is queued until it is done.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Ticket(u64);
+pub struct Turn(u64);
 
 /// Requests by topic, then by `I`, such as an identity, then by `Q`, such as
 /// a stream: requests of one `Q` run in the order queued, and those of
 /// different `Q`s under one `I` may pass each other.
 pub struct Tiers<T, S = (), Q = (), I = IdentityId> {
     topics: Fair<TopicId, Fair<I, Queues<T, S, Q>>>,
-    places: HashMap<Ticket, Place<Q, I>>,
+    places: HashMap<Turn, Place<Q, I>>,
     running: usize,
-    next_ticket: u64,
+    next_turn: u64,
 }
 
 struct Queues<T, S, Q> {
-    queues: Fair<Q, VecDeque<(Ticket, T)>>,
+    queues: Fair<Q, VecDeque<(Turn, T)>>,
     state: S,
 }
 
@@ -37,7 +37,7 @@ struct Place<Q, I> {
 }
 
 impl<T, S: Default> Tiers<T, S> {
-    pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Ticket {
+    pub fn push(&mut self, topic: TopicId, identity: IdentityId, item: T) -> Turn {
         self.push_keyed(topic, identity, (), item)
     }
 }
@@ -49,7 +49,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             topics: Fair::new(lag),
             places: HashMap::new(),
             running: 0,
-            next_ticket: 0,
+            next_turn: 0,
         }
     }
 
@@ -67,9 +67,9 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
         self.running
     }
 
-    pub fn push_keyed(&mut self, topic: TopicId, identity: I, key: Q, item: T) -> Ticket {
-        let ticket = Ticket(self.next_ticket);
-        self.next_ticket += 1;
+    pub fn push_keyed(&mut self, topic: TopicId, identity: I, key: Q, item: T) -> Turn {
+        let turn = Turn(self.next_turn);
+        self.next_turn += 1;
         let lag = self.topics.lag;
         let identities = &mut self.topics.enter(topic, || Fair::new(lag)).child;
         identities
@@ -81,9 +81,9 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             .queues
             .enter(key, VecDeque::new)
             .child
-            .push_back((ticket, item));
+            .push_back((turn, item));
         self.places.insert(
-            ticket,
+            turn,
             Place {
                 topic,
                 identity,
@@ -91,10 +91,10 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
                 charged: None,
             },
         );
-        ticket
+        turn
     }
 
-    pub fn pop(&mut self, charge: impl FnOnce(&S, &T) -> u64) -> Option<(Ticket, T)> {
+    pub fn pop(&mut self, charge: impl FnOnce(&S, &T) -> u64) -> Option<(Turn, T)> {
         let topic = self.topics.first()?;
         let identities = &self.topics.flows[&topic].child;
         let identity = identities
@@ -111,7 +111,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             .expect("a busy key has a request");
         let charged = charge(&queues.state, item);
         let identities = &mut self.topics.start(topic, charged).child;
-        let (ticket, item) = identities
+        let (turn, item) = identities
             .start(identity, charged)
             .child
             .queues
@@ -119,27 +119,27 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             .child
             .pop_front()
             .expect("a busy key has a request");
-        if let Some(place) = self.places.get_mut(&ticket) {
+        if let Some(place) = self.places.get_mut(&turn) {
             place.charged = Some(charged);
         }
         self.running += 1;
-        Some((ticket, item))
+        Some((turn, item))
     }
 
-    /// Settles `ticket`, if it is running, with what `cost` says it cost
+    /// Settles `turn`, if it is running, with what `cost` says it cost
     /// given what it was charged and its identity's state, which `cost` may
     /// change.
-    pub fn finish(&mut self, ticket: Ticket, cost: impl FnOnce(u64, &mut S) -> u64) {
+    pub fn finish(&mut self, turn: Turn, cost: impl FnOnce(u64, &mut S) -> u64) {
         let Some(&Place {
             topic,
             identity,
             key,
             charged: Some(charged),
-        }) = self.places.get(&ticket)
+        }) = self.places.get(&turn)
         else {
             return;
         };
-        self.places.remove(&ticket);
+        self.places.remove(&turn);
         self.running -= 1;
         let identities = &mut self
             .topics
@@ -158,25 +158,25 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
         self.topics.settle(topic, charged, cost);
     }
 
-    pub fn remove(&mut self, ticket: Ticket) -> Option<T> {
+    pub fn remove(&mut self, turn: Turn) -> Option<T> {
         let &Place {
             topic,
             identity,
             key,
             charged: None,
-        } = self.places.get(&ticket)?
+        } = self.places.get(&turn)?
         else {
             return None;
         };
         let identities = &mut self.topics.flows.get_mut(&topic)?.child;
         let queues = &mut identities.flows.get_mut(&identity)?.child.queues;
         let requests = &mut queues.flows.get_mut(&key)?.child;
-        let at = requests.iter().position(|&(queued, _)| queued == ticket)?;
+        let at = requests.iter().position(|&(queued, _)| queued == turn)?;
         let (_, item) = requests.remove(at)?;
         queues.leave(key);
         identities.leave(identity);
         self.topics.leave(topic);
-        self.places.remove(&ticket);
+        self.places.remove(&turn);
         Some(item)
     }
 

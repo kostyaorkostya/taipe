@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 
 use taipe_core::log::{IdentityId, TopicId};
 
-pub use crate::fair::Ticket;
 use crate::fair::Tiers;
+pub use crate::fair::Turn;
 
 /// A request costs what it counts against the front's memory budget, its
 /// bytes and the per-line allowance, and a base that every request costs
@@ -43,11 +43,11 @@ impl<T> Scheduler<T> {
         stream: u64,
         cost: u64,
         item: T,
-    ) -> Ticket {
+    ) -> Turn {
         self.queue(topic, Some(identity), stream, cost, item)
     }
 
-    pub fn push_own(&mut self, topic: TopicId, cost: u64, item: T) -> Ticket {
+    pub fn push_own(&mut self, topic: TopicId, cost: u64, item: T) -> Turn {
         self.queue(topic, None, Self::OWN_WORK, cost, item)
     }
 
@@ -58,26 +58,26 @@ impl<T> Scheduler<T> {
         stream: u64,
         cost: u64,
         item: T,
-    ) -> Ticket {
+    ) -> Turn {
         let cost = cost.saturating_add(Self::BASE);
         self.tiers
             .push_keyed(topic, identity, stream, Job { cost, item })
     }
 
-    pub fn next(&mut self) -> Option<(Ticket, T)> {
+    pub fn next(&mut self) -> Option<(Turn, T)> {
         if self.tiers.running() >= self.window.get() {
             return None;
         }
-        let (ticket, Job { item, .. }) = self.tiers.pop(|(), job| job.cost)?;
-        Some((ticket, item))
+        let (turn, Job { item, .. }) = self.tiers.pop(|(), job| job.cost)?;
+        Some((turn, item))
     }
 
-    pub fn done(&mut self, ticket: Ticket) {
-        self.tiers.finish(ticket, |charged, ()| charged);
+    pub fn done(&mut self, turn: Turn) {
+        self.tiers.finish(turn, |charged, ()| charged);
     }
 
-    pub fn skipped(&mut self, ticket: Ticket) {
-        self.tiers.finish(ticket, |_, ()| 0);
+    pub fn skipped(&mut self, turn: Turn) {
+        self.tiers.finish(turn, |_, ()| 0);
     }
 }
 
@@ -100,9 +100,9 @@ mod tests {
 
     fn drain<I>(scheduler: &mut Scheduler<I>) -> Vec<I> {
         let mut sent = Vec::new();
-        while let Some((ticket, item)) = scheduler.next() {
+        while let Some((turn, item)) = scheduler.next() {
             sent.push(item);
-            scheduler.done(ticket);
+            scheduler.done(turn);
         }
         sent
     }
@@ -228,8 +228,8 @@ mod tests {
         scheduler.push(A, X, OLD, 8 * MIB, (A, 0));
         scheduler.push(A, X, OLD, MIB, (A, 1));
         scheduler.push(B, Y, OLD, MIB, (B, 0));
-        let (ticket, _) = scheduler.next().unwrap();
-        scheduler.skipped(ticket);
+        let (turn, _) = scheduler.next().unwrap();
+        scheduler.skipped(turn);
         assert_eq!(drain(&mut scheduler)[0], (A, 1), "A was charged nothing");
     }
 }

@@ -593,11 +593,11 @@ impl Work {
             let changed = self.changed.listen();
             let next = self.scheduler.borrow_mut().next(Instant::now());
             match next {
-                Next::Run { ticket, item, .. } if item.is_abandoned() => {
-                    self.scheduler.borrow_mut().skipped(ticket);
+                Next::Run { turn, item, .. } if item.is_abandoned() => {
+                    self.scheduler.borrow_mut().skipped(turn);
                 }
                 Next::Run {
-                    ticket,
+                    turn,
                     lane,
                     deadline,
                     item,
@@ -606,7 +606,7 @@ impl Work {
                     compio::runtime::spawn(async move {
                         let started = Instant::now();
                         item.run(&work.workers[lane], deadline).await;
-                        work.scheduler.borrow_mut().done(ticket, started.elapsed());
+                        work.scheduler.borrow_mut().done(turn, started.elapsed());
                         work.changed.notify_all();
                     })
                     .detach();

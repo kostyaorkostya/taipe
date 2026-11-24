@@ -1,5 +1,6 @@
 use std::os::unix::net;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -116,20 +117,33 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
 }
 
 /// An index that searches as [`GrepSearch`] does, except that a search for
-/// `slow` runs until it is told to stop.
-struct Slow(GrepSearch<MemoryIndex>);
+/// `slow` runs until it is told to stop, by its interrupt or by the test
+/// through `searched`. Records the terms of each search it starts in
+/// `searched`.
+struct Slow {
+    grep: GrepSearch<MemoryIndex>,
+    searched: Searched,
+}
+
+#[derive(Default)]
+struct Searches {
+    started: Vec<String>,
+    stopped: bool,
+}
+
+type Searched = Arc<Mutex<Searches>>;
 
 impl IndexRead for Slow {
     fn header(&self) -> Result<Option<Header>, StorageError> {
-        self.0.header()
+        self.grep.header()
     }
 
     fn position(&self) -> Result<Checkpoint, StorageError> {
-        self.0.position()
+        self.grep.position()
     }
 
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
-        self.0.checkpoint_at_or_before(lsn)
+        self.grep.checkpoint_at_or_before(lsn)
     }
 
     fn scan(
@@ -138,19 +152,24 @@ impl IndexRead for Slow {
         upto: Lsn,
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
-        self.0.scan(after, upto, limit)
+        self.grep.scan(after, upto, limit)
     }
 }
 
 impl Search for Slow {
     fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+        let terms = query.terms.join(" ");
+        self.searched.lock().unwrap().started.push(terms);
         if query.terms.iter().any(|term| term == "slow") {
             loop {
                 interrupt.check()?;
+                if self.searched.lock().unwrap().stopped {
+                    return Err(SearchError::Interrupted);
+                }
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        self.0.search(query, interrupt)
+        self.grep.search(query, interrupt)
     }
 }
 
@@ -169,7 +188,7 @@ impl Readers for SlowReaders {
     }
 }
 
-fn readers() -> SlowReaders {
+fn readers(searched: Searched) -> SlowReaders {
     let mut log = MemoryLog::new(TOPIC);
     let wide = format!("long {}", "x".repeat(30_000));
     let lines: Vec<String> = ["alpha", "beta", "gamma", &wide]
@@ -186,20 +205,25 @@ fn readers() -> SlowReaders {
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     SlowReaders {
         log,
-        index: Slow(GrepSearch::new(index)),
+        index: Slow {
+            grep: GrepSearch::new(index),
+            searched,
+        },
     }
 }
 
 /// Starts `lanes` query workers, each on a thread of its own with its own
-/// channel and cancels table.
-async fn workers(lanes: usize) -> Vec<Client<Queries>> {
+/// channel and cancels table, recording the searches they start in
+/// `searched`.
+async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
     let mut clients = Vec::new();
     for _ in 0..lanes {
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
         let cancels = Cancels::local();
         let theirs_cancels = cancels.clone();
+        let searched = Arc::clone(searched);
         thread::spawn(move || {
-            let mut readers = readers();
+            let mut readers = readers(searched);
             Worker::new(&mut readers)
                 .serve(&mut theirs, Some(&theirs_cancels), INCARNATION, MAX_FRAME)
                 .unwrap();
@@ -222,19 +246,55 @@ async fn workers(lanes: usize) -> Vec<Client<Queries>> {
 struct Listening {
     front: Rc<Front>,
     arrivals: Arrivals,
+    searched: Searched,
 }
 
 async fn front_with(config: Config, lanes: usize) -> Listening {
     let registry = registry();
     let acl = acl_server(&registry).await;
     let key = ServerKey::new(Zeroizing::new([SERVER; 32]));
-    let front = Rc::new(Front::new(config, key.into(), acl, workers(lanes).await).unwrap());
+    let searched = Arc::default();
+    let workers = workers(lanes, &searched).await;
+    let front = Rc::new(Front::new(config, key.into(), acl, workers).unwrap());
     let arrivals = Arrivals::default();
     let listener = arrivals.clone();
     let running = Rc::clone(&front);
     compio::runtime::spawn(async move { running.run(listener, std::future::pending()).await })
         .detach();
-    Listening { front, arrivals }
+    Listening {
+        front,
+        arrivals,
+        searched,
+    }
+}
+
+impl Listening {
+    /// Waits until a worker has started a search for `terms`.
+    async fn started(&self, terms: &str) {
+        within_limit(async {
+            while !self.has_started(terms) {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    fn has_started(&self, terms: &str) -> bool {
+        self.searched
+            .lock()
+            .unwrap()
+            .started
+            .iter()
+            .any(|started| started == terms)
+    }
+
+    /// Returns once the front has queued every request it read before: the
+    /// handshake this makes waits on the ACL server, which answers the
+    /// front's calls in the order they were made, after those requests'
+    /// `Authorize`.
+    async fn settle(&self) {
+        connect(self, SEARCHER).await;
+    }
 }
 
 fn open(front: &Listening) -> UnixStream {
@@ -297,6 +357,15 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
         let mut frames = Vec::new();
         self.transport.seal(&out, &mut frames).unwrap();
         let BufResult(written, _) = self.stream.write_all(frames).await;
+        written.unwrap();
+    }
+
+    /// Sends a frame whose tag does not open.
+    async fn send_a_frame_that_fails(&mut self) {
+        let mut frame = Vec::new();
+        self.transport.seal(b"bytes", &mut frame).unwrap();
+        *frame.last_mut().unwrap() ^= 1;
+        let BufResult(written, _) = self.stream.write_all(frame).await;
         written.unwrap();
     }
 
@@ -469,6 +538,43 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
 }
 
 #[compio::test]
+async fn a_request_of_a_connection_ended_while_queued_is_not_run_and_charges_nothing() {
+    let budget = Some(Duration::from_secs(5));
+    let front = front_with(config(), 1).await;
+    let mut busy = connect(&front, SEARCHER).await;
+    busy.search("slow", budget).await;
+    front.started("slow").await;
+    let mut ended = connect(&front, READER).await;
+    ended.search("alpha", budget).await;
+    front.settle().await;
+    let mut other = connect(&front, OTHER).await;
+    other.search("gamma", budget).await;
+    let mut kept = connect(&front, READER).await;
+    kept.search("beta", budget).await;
+    front.settle().await;
+    ended.send_a_frame_that_fails().await;
+    read_until_closed(&mut ended.stream).await;
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(
+        busy.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Deadline),
+            ..
+        })
+    ));
+    for cli in [&mut kept, &mut other] {
+        assert!(matches!(
+            cli.event().await,
+            Some(Event::Search { answer: Ok(_), .. })
+        ));
+    }
+    assert_eq!(
+        front.searched.lock().unwrap().started,
+        ["slow", "beta", "gamma"]
+    );
+}
+
+#[compio::test]
 async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
     let front = front_with(config(), 1).await;
     let mut slow = [connect(&front, READER).await, connect(&front, READER).await];
@@ -518,11 +624,7 @@ async fn the_hello_announces_the_cap_on_requests_in_flight() {
 async fn a_frame_that_fails_ends_the_connection() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;
-    let mut frame = Vec::new();
-    cli.transport.seal(b"bytes", &mut frame).unwrap();
-    *frame.last_mut().unwrap() ^= 1;
-    let BufResult(written, _) = cli.stream.write_all(frame).await;
-    written.unwrap();
+    cli.send_a_frame_that_fails().await;
     read_until_closed(&mut cli.stream).await;
 }
 
@@ -532,11 +634,7 @@ async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
     let mut cli = connect(&front, READER).await;
     cli.search("slow", Some(Duration::from_secs(5))).await;
     compio::time::sleep(Duration::from_millis(50)).await;
-    let mut frame = Vec::new();
-    cli.transport.seal(b"bytes", &mut frame).unwrap();
-    *frame.last_mut().unwrap() ^= 1;
-    let BufResult(written, _) = cli.stream.write_all(frame).await;
-    written.unwrap();
+    cli.send_a_frame_that_fails().await;
     let started = Instant::now();
     read_until_closed(&mut cli.stream).await;
     assert!(
@@ -566,7 +664,15 @@ async fn budgets_too_short_to_run_are_refused() {
         show_budget: Duration::from_millis(40),
         ..config()
     };
-    assert!(Front::new(config, key.into(), acl, workers(1).await).is_err());
+    assert!(
+        Front::new(
+            config,
+            key.into(),
+            acl,
+            workers(1, &Searched::default()).await
+        )
+        .is_err()
+    );
 }
 
 #[compio::test]

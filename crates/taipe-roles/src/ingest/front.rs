@@ -406,15 +406,15 @@ impl Work {
             let changed = self.changed.listen();
             let next = self.scheduler.borrow_mut().next();
             match next {
-                Some((ticket, job)) if job.is_abandoned() => {
-                    self.scheduler.borrow_mut().skipped(ticket);
+                Some((turn, job)) if job.is_abandoned() => {
+                    self.scheduler.borrow_mut().skipped(turn);
                 }
-                Some((ticket, job)) => {
+                Some((turn, job)) => {
                     let sent = job.send(&self);
                     let work = Rc::clone(&self);
                     compio::runtime::spawn(async move {
                         sent.await;
-                        work.scheduler.borrow_mut().done(ticket);
+                        work.scheduler.borrow_mut().done(turn);
                         work.changed.notify_all();
                     })
                     .detach();
