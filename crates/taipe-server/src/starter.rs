@@ -50,7 +50,7 @@ const ADMIN: &str = "admin";
 const BACKUP: &str = "backup";
 /// Names of the sockets socket activation hands the starter, in the order
 /// systemfd passes them when it names none.
-pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN];
+pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN, BACKUP];
 
 /// Time the processes get to stop beyond the fronts' drain timeout, before
 /// the starter kills those left.

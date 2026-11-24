@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -67,9 +67,9 @@ impl Server {
     }
 
     /// Starts the server as [`Self::start`] does, but handing it `activated`,
-    /// an ingest and a query listener, as systemfd hands sockets over,
-    /// rather than configuring where to listen.
-    pub fn start_with(data: &Path, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
+    /// listeners in the order socket activation names them, as systemfd
+    /// hands sockets over, rather than configuring where to listen.
+    pub fn start_with(data: &Path, extra: &str, activated: Option<Vec<OwnedFd>>) -> Self {
         Self::launch(data, "", extra, activated)
     }
 
@@ -105,7 +105,7 @@ impl Server {
         Self::launch(data, &top, "", None)
     }
 
-    fn launch(data: &Path, top: &str, extra: &str, activated: Option<[TcpListener; 2]>) -> Self {
+    fn launch(data: &Path, top: &str, extra: &str, activated: Option<Vec<OwnedFd>>) -> Self {
         Self::launch_listening(data, top, "", extra, activated, false)
     }
 
@@ -114,7 +114,7 @@ impl Server {
         top: &str,
         listening: &str,
         extra: &str,
-        activated: Option<[TcpListener; 2]>,
+        activated: Option<Vec<OwnedFd>>,
         restore: bool,
     ) -> Self {
         let key = data.join("server.key");
@@ -128,18 +128,14 @@ impl Server {
                  {listening}",
                 data.join("admin.sock").display()
             ),
-            Some([ingest, query]) => {
-                let first = ingest.as_raw_fd();
-                assert_eq!(
-                    query.as_raw_fd(),
-                    first + 1,
-                    "systemfd passes them in a row"
-                );
-                for listener in [ingest, query] {
+            Some(handed) => {
+                let first = handed[0].as_raw_fd();
+                for (fd, listener) in (first..).zip(handed) {
+                    assert_eq!(listener.as_raw_fd(), fd, "systemfd passes them in a row");
                     fcntl_setfd(listener, FdFlags::empty()).unwrap();
                 }
                 command
-                    .env("LISTEN_FDS", "2")
+                    .env("LISTEN_FDS", handed.len().to_string())
                     .env("LISTEN_FDS_FIRST_FD", first.to_string());
                 String::new()
             }

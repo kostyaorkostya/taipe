@@ -3,8 +3,9 @@
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -28,8 +29,8 @@ use tempfile::TempDir;
 mod support;
 
 use support::{
-    BIN, Collector, Polling, Server, TOPIC, WITHIN, WRITER_KEY, prompt, query_cli, register,
-    write_key,
+    BIN, Collector, Polling, Server, TOPIC, WITHIN, WRITER_KEY, prompt, query_cli, ran, register,
+    succeeded, write_key,
 };
 
 fn signal(pid: i32, signal: Signal) {
@@ -480,20 +481,23 @@ fn listener_inode(address: SocketAddr) -> String {
     format!("socket:[{}]", line.split_whitespace().nth(9).unwrap())
 }
 
-/// Returns two listeners on free ports whose descriptors follow each other,
-/// as systemfd hands sockets over: copies of them high in the descriptor
-/// table, where the two numbers are free.
-fn consecutive_listeners() -> [TcpListener; 2] {
-    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    for base in (900..1000).step_by(2) {
-        let [first, second] = &listeners;
-        let first = fcntl_dupfd_cloexec(first, base).unwrap();
-        let second = fcntl_dupfd_cloexec(second, base + 1).unwrap();
-        if (first.as_raw_fd(), second.as_raw_fd()) == (base, base + 1) {
-            return [TcpListener::from(first), TcpListener::from(second)];
+/// Returns copies of `listeners` whose descriptors follow each other, as
+/// systemfd hands sockets over: high in the descriptor table, where the
+/// numbers are free.
+fn consecutive(listeners: &[&dyn AsFd]) -> Vec<OwnedFd> {
+    for base in (900..1000).step_by(listeners.len()) {
+        let copies: Vec<OwnedFd> = (base..)
+            .zip(listeners)
+            .map(|(fd, listener)| fcntl_dupfd_cloexec(listener, fd).unwrap())
+            .collect();
+        if (base..)
+            .zip(&copies)
+            .all(|(fd, copy)| copy.as_raw_fd() == fd)
+        {
+            return copies;
         }
     }
-    panic!("no two free descriptors in a row");
+    panic!("no {} free descriptors in a row", listeners.len());
 }
 
 #[compio::test]
@@ -501,8 +505,9 @@ async fn sockets_handed_over_as_systemfd_does_are_served() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
-    let handed = consecutive_listeners();
-    let ingest = handed[0].local_addr().unwrap();
+    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ingest = listeners[0].local_addr().unwrap();
+    let handed = consecutive(&[&listeners[0], &listeners[1]]);
     let server = Server::start_with(dir.path(), "", Some(handed));
     assert_eq!(
         server.address("ingest"),
@@ -514,6 +519,20 @@ async fn sockets_handed_over_as_systemfd_does_are_served() {
         .append(log::Head::empty(0), "{\"handed\":1}\n")
         .await;
     collector.finish().await;
+}
+
+#[test]
+fn four_sockets_handed_over_unnamed_are_ingest_query_admin_and_backup() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let networked = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let local = ["admin.sock", "backup.sock"]
+        .map(|name| UnixListener::bind(dir.path().join(name)).unwrap());
+    let handed = consecutive(&[&networked[0], &networked[1], &local[0], &local[1]]);
+    let _server = Server::start_with(dir.path(), "", Some(handed));
+    succeeded(&ran(support::admin(dir.path())
+        .arg("backup")
+        .arg(dir.path().join("backup"))));
 }
 
 #[test]
