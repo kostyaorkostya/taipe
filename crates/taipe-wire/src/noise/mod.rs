@@ -1,6 +1,7 @@
 //! Noise: the handshake and transport under the message layer, with
 //! ephemeral keys sent as Elligator2 representatives.
 
+mod cipher;
 mod handshake;
 mod resolver;
 mod transport;
@@ -43,12 +44,15 @@ impl Padding {
 
 #[cfg(test)]
 mod tests {
+    use blake3::{Hasher, OutputReader};
     use curve25519_dalek::MontgomeryPoint;
     use snow::resolvers::CryptoResolver;
     use snow::types::Random;
     use snow::{Builder, HandshakeState};
 
+    use super::handshake::split;
     use super::resolver::HiddenResolver;
+    use super::{TAG_LEN, Transport};
 
     const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
     const PROLOGUE: &[u8] = b"taipe/test/1";
@@ -122,6 +126,105 @@ mod tests {
         let mut opened = vec![0; 64];
         let len = responder.read_message(&sealed[..len], &mut opened).unwrap();
         assert_eq!(&opened[..len], b"data");
+    }
+
+    /// Returns the masks over the lengths of the frames `end` sends, derived
+    /// as the wire spec says.
+    fn masks(end: &str, seed: &[u8; Transport::MASK_SEED_LEN], hash: &[u8]) -> OutputReader {
+        Hasher::new_derive_key(&format!("taipe frame length v1 {end}"))
+            .update(seed)
+            .update(hash)
+            .finalize_xof()
+    }
+
+    fn mask(masks: &mut OutputReader, len: [u8; 2]) -> [u8; 2] {
+        let mut mask = [0; 2];
+        masks.fill(&mut mask);
+        [len[0] ^ mask[0], len[1] ^ mask[1]]
+    }
+
+    /// Exchanges frames in uneven bursts between a [`Transport`] at one end
+    /// of a stock handshake and snow's own transport at the other, which
+    /// rekeys after every frame as the wire does, and checks each arrives
+    /// whole.
+    fn interoperate(transport_initiates: bool) {
+        let (mut initiator, mut responder) = peers(false, false);
+        send(&mut initiator, &mut responder, false);
+        send(&mut responder, &mut initiator, false);
+        let (mut ours, theirs) = if transport_initiates {
+            (initiator, responder)
+        } else {
+            (responder, initiator)
+        };
+        let seed = [7; Transport::MASK_SEED_LEN];
+        let (keys, hash) = split(&mut ours);
+        let mut transport = Transport::new(keys, &hash, &seed, transport_initiates);
+        let their_hash = theirs.get_handshake_hash().to_vec();
+        assert_eq!(hash[..], their_hash[..]);
+        let mut snow = theirs.into_transport_mode().unwrap();
+        let (our_end, their_end) = if transport_initiates {
+            ("client", "server")
+        } else {
+            ("server", "client")
+        };
+        let mut sent = masks(our_end, &seed, &their_hash);
+        let mut received = masks(their_end, &seed, &their_hash);
+        let (mut sealed_frames, mut opened_frames) = (0, 0);
+        for round in 0..600_usize {
+            for burst in 0..=round % 3 {
+                let data = Vec::from_fn(round * 37 % 1500 + burst + 1, |at| {
+                    (at ^ round).to_le_bytes()[0]
+                });
+                let mut wire = Vec::new();
+                transport.seal(&data, &mut wire).unwrap();
+                let (len, message) = wire.split_first_chunk::<2>().unwrap();
+                assert_eq!(
+                    usize::from(u16::from_be_bytes(mask(&mut sent, *len))),
+                    message.len()
+                );
+                let mut plaintext = vec![0; message.len()];
+                let plaintext_len = snow.read_message(message, &mut plaintext).unwrap();
+                snow.rekey_incoming();
+                let (rest, data_len) = plaintext[..plaintext_len].split_last_chunk::<2>().unwrap();
+                assert_eq!(&rest[..usize::from(u16::from_be_bytes(*data_len))], data);
+                sealed_frames += 1;
+            }
+            for burst in 0..=round % 4 {
+                let data = Vec::from_fn(round * 53 % 1500 + burst, |at| (at * 7).to_le_bytes()[0]);
+                let mut plaintext = data.clone();
+                plaintext.resize(data.len() + burst * 9, 0);
+                plaintext.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+                let mut message = vec![0; plaintext.len() + TAG_LEN];
+                let message_len = snow.write_message(&plaintext, &mut message).unwrap();
+                snow.rekey_outgoing();
+                let len = u16::try_from(message_len).unwrap().to_be_bytes();
+                transport.push(&mask(&mut received, len));
+                transport.push(&message[..message_len]);
+                let mut opened = Vec::new();
+                transport.open(&mut opened).unwrap();
+                assert_eq!(opened, data);
+                opened_frames += 1;
+            }
+        }
+        assert!(sealed_frames >= 1000 && opened_frames >= 1000);
+    }
+
+    #[test]
+    fn a_transport_that_initiates_interoperates_with_snow_over_rekeyed_frames() {
+        interoperate(true);
+    }
+
+    #[test]
+    fn a_transport_that_responds_interoperates_with_snow_over_rekeyed_frames() {
+        interoperate(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "a handshake is split only once finished")]
+    fn splitting_an_unfinished_handshake_panics() {
+        let (mut initiator, mut responder) = peers(false, false);
+        send(&mut initiator, &mut responder, false);
+        split(&mut responder);
     }
 
     #[test]

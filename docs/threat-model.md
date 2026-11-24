@@ -191,10 +191,12 @@ collide with one whose streams the logs still hold
 - The client's identity has no forward secrecy against a later leak of the
   server's key.
 - Authentication and identity hiding are classical.
-- Key material is not wiped everywhere: snow keeps its chaining and cipher
-  keys when dropped, libcrux the ephemeral ML-KEM private key, BLAKE3 the
-  state of a mask stream, and curve25519-dalek takes private keys by
-  value. The X25519 private keys taipe itself holds are wiped.
+- Key material is not wiped everywhere: snow keeps its chaining key, the
+  handshake's cipher key and its own copy of the transport keys when
+  dropped, libcrux the ephemeral ML-KEM private key and BLAKE3 the state
+  of a mask stream; curve25519-dalek takes private keys, and snow's split
+  returns the transport keys, by value, so copies stay on the stack. The
+  X25519 private keys and the transport keys taipe itself holds are wiped.
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)).

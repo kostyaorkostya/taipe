@@ -56,3 +56,14 @@ and frame layouts.
 - WireGuard's handshake: wireguard-go, `device/noise-protocol.go`
 - rustls, "Status of PSK Support?":
   https://github.com/rustls/rustls/issues/174
+
+## Update, 2026-11-24
+
+snow runs the handshake only. Both ends take the transport keys from its
+split and seal and open frames with taipe's own Noise cipher state (Noise
+§5.1); the frames on the wire are unchanged. taipe's cipher state holds the
+transport keys and refuses nonce 2⁶⁴ − 1 itself, and it wipes the keys when
+dropped, which snow's transport state did not. snow itself still wipes
+nothing: its chaining key, the handshake's cipher key and its own copy of
+the transport keys stay in memory after the handshake state is dropped
+([threat-model.md](../threat-model.md#accepted-costs)).

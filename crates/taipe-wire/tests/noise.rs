@@ -174,7 +174,7 @@ fn a_tampered_frame_fails_to_open() {
     server.push(&frames);
     assert!(matches!(
         server.open(&mut Vec::new()),
-        Err(TransportError::Noise(_))
+        Err(TransportError::Decrypt)
     ));
 }
 

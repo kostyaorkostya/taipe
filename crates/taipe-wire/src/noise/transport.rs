@@ -1,12 +1,15 @@
 use blake3::{Hasher, OutputReader};
-use snow::{HandshakeState, TransportState};
+use zeroize::Zeroizing;
 
-use super::{MAX_NOISE_MESSAGE, Padding, TAG_LEN};
+use super::cipher::CipherState;
+use super::{HASH_LEN, MAX_NOISE_MESSAGE, Padding, TAG_LEN};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error(transparent)]
-    Noise(#[from] snow::Error),
+    #[error("a frame fails to decrypt")]
+    Decrypt,
+    #[error("every nonce of a direction is used")]
+    NonceExhausted,
     #[error("cannot draw random padding: {0}")]
     Random(getrandom::Error),
     #[error("a frame is malformed")]
@@ -37,6 +40,13 @@ impl Masks {
     }
 }
 
+/// The transport keys one end of a finished handshake holds: the key it
+/// seals frames with and the key it opens them with.
+pub(super) struct Split {
+    pub(super) send: Zeroizing<[u8; CipherState::KEY_LEN]>,
+    pub(super) receive: Zeroizing<[u8; CipherState::KEY_LEN]>,
+}
+
 /// Both ends of an established Noise session: data sealed into frames whose
 /// lengths are masked and whose plaintext carries padding, with the keys
 /// ratcheted after every frame.
@@ -44,7 +54,8 @@ impl Masks {
 /// Any error poisons it, as the masks and nonces of the two ends no longer
 /// agree; every later call fails with [`TransportError::Poisoned`].
 pub struct Transport {
-    noise: TransportState,
+    outgoing: CipherState,
+    incoming: CipherState,
     sending: Masks,
     receiving: Masks,
     inbound: Vec<u8>,
@@ -64,34 +75,28 @@ impl Transport {
         MAX_NOISE_MESSAGE - TAG_LEN - Self::LEN_FIELD - Padding::FRAME.max();
 
     pub(super) fn new(
-        handshake: HandshakeState,
-        initiator: bool,
+        keys: Split,
+        handshake_hash: &[u8; HASH_LEN],
         seed: &[u8; Transport::MASK_SEED_LEN],
-    ) -> Result<Self, snow::Error> {
-        let client = Masks::new(
-            "taipe frame length v1 client",
-            seed,
-            handshake.get_handshake_hash(),
-        );
-        let server = Masks::new(
-            "taipe frame length v1 server",
-            seed,
-            handshake.get_handshake_hash(),
-        );
+        initiator: bool,
+    ) -> Self {
+        let client = Masks::new("taipe frame length v1 client", seed, handshake_hash);
+        let server = Masks::new("taipe frame length v1 server", seed, handshake_hash);
         let (sending, receiving) = if initiator {
             (client, server)
         } else {
             (server, client)
         };
-        Ok(Self {
-            noise: handshake.into_transport_mode()?,
+        Self {
+            outgoing: CipherState::new(keys.send),
+            incoming: CipherState::new(keys.receive),
             sending,
             receiving,
             inbound: Vec::new(),
             start: 0,
             frame: None,
             poisoned: false,
-        })
+        }
     }
 
     /// Appends `data`, sealed into frames, to `out`; on error `out` is left as
@@ -142,7 +147,8 @@ impl Transport {
     /// # Errors
     ///
     /// Returns [`TransportError`] if a frame is malformed or fails to
-    /// decrypt, or the session failed earlier.
+    /// decrypt, the direction's nonces are used up, or an earlier call
+    /// failed.
     pub fn open(&mut self, data: &mut Vec<u8>) -> Result<(), TransportError> {
         let opened = self.unpoisoned().and_then(|()| self.open_frames(data));
         if opened.is_err() {
@@ -172,24 +178,21 @@ impl Transport {
         }
     }
 
-    /// Appends one frame of `chunk` to `out`, its plaintext staged in `out`'s
-    /// own tail: data, padding, then the data's length.
+    /// Appends one frame of `chunk` to `out`, its plaintext sealed in place:
+    /// data, padding, then the data's length.
     fn seal_frame(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), TransportError> {
         let padding = Padding::FRAME.draw().map_err(TransportError::Random)?;
         let plaintext_len = chunk.len() + padding + Self::LEN_FIELD;
         let frame_len = plaintext_len + TAG_LEN;
         let at = out.len();
-        let staged = at + Self::LEN_FIELD + frame_len;
-        out.resize(staged + plaintext_len, 0);
-        let (frame, plaintext) = out.split_at_mut(staged);
+        out.resize(at + Self::LEN_FIELD + frame_len, 0);
+        let (len, frame) = out[at..].split_at_mut(Self::LEN_FIELD);
+        len.copy_from_slice(&self.sending.apply(Self::len_field(frame_len)));
+        let (plaintext, tag) = frame.split_at_mut(plaintext_len);
         plaintext[..chunk.len()].copy_from_slice(chunk);
         plaintext[plaintext_len - Self::LEN_FIELD..].copy_from_slice(&Self::len_field(chunk.len()));
-        frame[at..at + Self::LEN_FIELD]
-            .copy_from_slice(&self.sending.apply(Self::len_field(frame_len)));
-        self.noise
-            .write_message(plaintext, &mut frame[at + Self::LEN_FIELD..])?;
-        self.noise.rekey_outgoing();
-        out.truncate(staged);
+        tag.copy_from_slice(&self.outgoing.seal(plaintext)?);
+        self.outgoing.rekey();
         Ok(())
     }
 
@@ -213,18 +216,20 @@ impl Transport {
             let Some(sealed) = self.inbound.get(self.start..self.start + frame) else {
                 return Ok(());
             };
+            let (ciphertext, tag) = sealed
+                .split_last_chunk::<TAG_LEN>()
+                .expect("a frame is longer than its tag");
             let at = data.len();
-            data.resize(at + frame - TAG_LEN, 0);
+            data.extend_from_slice(ciphertext);
             let data_len = self
-                .noise
-                .read_message(sealed, &mut data[at..])
-                .map_err(TransportError::from)
-                .and_then(|len| Self::data_len(&data[at..at + len]));
+                .incoming
+                .open(&mut data[at..], tag)
+                .and_then(|()| Self::data_len(&data[at..]));
             let Ok(data_len) = data_len else {
                 data.truncate(at);
                 return data_len.map(drop);
             };
-            self.noise.rekey_incoming();
+            self.incoming.rekey();
             self.start += frame;
             self.frame = None;
             data.truncate(at + data_len);
@@ -236,7 +241,7 @@ impl Transport {
     fn data_len(plaintext: &[u8]) -> Result<usize, TransportError> {
         let (rest, len) = plaintext
             .split_last_chunk::<{ Self::LEN_FIELD }>()
-            .ok_or(TransportError::Malformed)?;
+            .expect("a frame's plaintext holds its length field");
         let len = usize::from(u16::from_be_bytes(*len));
         if len > rest.len() {
             return Err(TransportError::Malformed);
@@ -250,5 +255,108 @@ impl Transport {
         u16::try_from(len)
             .expect("a frame is at most 65535 bytes")
             .to_be_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(byte: u8) -> Zeroizing<[u8; CipherState::KEY_LEN]> {
+        Zeroizing::new([byte; CipherState::KEY_LEN])
+    }
+
+    /// Returns a client's and a server's transport sharing their keys.
+    fn pair() -> (Transport, Transport) {
+        let (hash, seed) = ([3; HASH_LEN], [4; Transport::MASK_SEED_LEN]);
+        let client = Split {
+            send: key(1),
+            receive: key(2),
+        };
+        let server = Split {
+            send: key(2),
+            receive: key(1),
+        };
+        (
+            Transport::new(client, &hash, &seed, true),
+            Transport::new(server, &hash, &seed, false),
+        )
+    }
+
+    #[test]
+    fn a_transport_out_of_nonces_refuses_to_seal_and_fails() {
+        let (mut client, _) = pair();
+        client.outgoing = CipherState::at(key(1), u64::MAX);
+        let mut out = vec![9];
+        assert!(matches!(
+            client.seal(b"data", &mut out),
+            Err(TransportError::NonceExhausted)
+        ));
+        assert_eq!(out, [9]);
+        assert!(matches!(
+            client.seal(b"data", &mut out),
+            Err(TransportError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn a_transport_out_of_nonces_refuses_to_open_and_fails() {
+        let (mut client, mut server) = pair();
+        let mut frames = Vec::new();
+        client.seal(b"data", &mut frames).unwrap();
+        server.incoming = CipherState::at(key(1), u64::MAX);
+        server.push(&frames);
+        let mut data = Vec::new();
+        assert!(matches!(
+            server.open(&mut data),
+            Err(TransportError::NonceExhausted)
+        ));
+        assert_eq!(data, b"");
+        assert!(matches!(
+            server.open(&mut data),
+            Err(TransportError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn an_authentic_frame_claiming_more_data_than_it_holds_is_malformed() {
+        let (mut client, mut server) = pair();
+        let mut plaintext = *b"data\x00\x05";
+        let mut frame = client
+            .sending
+            .apply(Transport::len_field(plaintext.len() + TAG_LEN))
+            .to_vec();
+        let tag = client.outgoing.seal(&mut plaintext).unwrap();
+        frame.extend_from_slice(&plaintext);
+        frame.extend_from_slice(&tag);
+        server.push(&frame);
+        let mut data = b"before".to_vec();
+        assert!(matches!(
+            server.open(&mut data),
+            Err(TransportError::Malformed)
+        ));
+        assert_eq!(data, b"before");
+        assert!(matches!(
+            server.open(&mut data),
+            Err(TransportError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn a_failed_open_keeps_no_byte_of_the_frame_that_failed() {
+        let (mut client, mut server) = pair();
+        let mut frames = Vec::new();
+        client.seal(b"first", &mut frames).unwrap();
+        let mut second = Vec::new();
+        client.seal(b"second", &mut second).unwrap();
+        second[Transport::LEN_FIELD] ^= 1;
+        frames.extend_from_slice(&second);
+        server.push(&frames);
+        let mut data = Vec::new();
+        assert!(matches!(
+            server.open(&mut data),
+            Err(TransportError::Decrypt)
+        ));
+        assert_eq!(data, b"first");
     }
 }

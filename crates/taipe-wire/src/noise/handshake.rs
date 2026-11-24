@@ -7,7 +7,7 @@ use taipe_core::registry::PublicKey;
 use zeroize::Zeroizing;
 
 use super::resolver::{HiddenResolver, MlKem};
-use super::transport::Transport;
+use super::transport::{Split, Transport};
 use super::{HASH_LEN, KEY_LEN, Padding, TAG_LEN};
 
 #[derive(Debug, thiserror::Error)]
@@ -240,11 +240,42 @@ impl ClientHandshake {
         let seed = payload[..len]
             .first_chunk::<{ Transport::MASK_SEED_LEN }>()
             .ok_or(HandshakeError::Malformed)?;
-        let mut transport = Transport::new(noise, true, seed)?;
+        let (keys, hash) = split(&mut noise);
+        let mut transport = Transport::new(keys, &hash, seed, true);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
         Ok(Some(transport))
     }
+}
+
+/// Returns the transport keys of `noise`'s end of its finished handshake,
+/// with the handshake hash.
+///
+/// # Panics
+///
+/// Panics if the handshake of `noise` is not finished.
+pub(super) fn split(noise: &mut HandshakeState) -> (Split, [u8; HASH_LEN]) {
+    assert!(
+        noise.is_handshake_finished(),
+        "a handshake is split only once finished"
+    );
+    let keys = Zeroizing::new(noise.dangerously_get_raw_split());
+    let (send, receive) = if noise.is_initiator() {
+        (&keys.0, &keys.1)
+    } else {
+        (&keys.1, &keys.0)
+    };
+    let hash = noise
+        .get_handshake_hash()
+        .try_into()
+        .expect("a BLAKE2s hash is 32 bytes");
+    (
+        Split {
+            send: Zeroizing::new(*send),
+            receive: Zeroizing::new(*receive),
+        },
+        hash,
+    )
 }
 
 /// The server's static key pair. The public key is derived from the private
@@ -438,7 +469,8 @@ impl ServerHandshake {
             payload,
             HelloFraming::REPLY_REST + HelloFraming::MAX_PADDING,
         )?;
-        Ok((Transport::new(*noise, false, &seed)?, reply))
+        let (keys, hash) = split(&mut noise);
+        Ok((Transport::new(keys, &hash, &seed, false), reply))
     }
 
     fn read(&mut self) {
