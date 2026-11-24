@@ -508,9 +508,8 @@ impl BackupConnection {
         }
     }
 
-    /// Writes `section` to `writer`: its start, its entries and dictionaries,
-    /// read in batches and checked against the topic chain as they arrive,
-    /// and its end.
+    /// Writes `section` to `writer`: its start, its entries, read in batches
+    /// and checked against the topic chain as they arrive, and its end.
     fn section(
         &mut self,
         operation: OperationId,

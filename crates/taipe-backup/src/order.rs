@@ -50,9 +50,8 @@ pub enum OrderError {
 
 /// Where a file is in the order of its records: a header; for a backup, its
 /// audit records in `seq` order from 1; its sections, a backup's in topic id
-/// order and an archive file's one, each a start, entries and dictionaries,
-/// and an end repeating the start; and a trailer counting the records before
-/// it.
+/// order and an archive file's one, each a start, entries and an end
+/// repeating the start; and a trailer counting the records before it.
 #[derive(Clone, Debug, Default)]
 pub struct Order {
     kind: Option<Kind>,

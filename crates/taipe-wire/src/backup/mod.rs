@@ -22,8 +22,7 @@ pub enum BackupRequest {
     ReadEnd {
         topic: TopicId,
     },
-    /// Reads the entries after `after` up to `upto`, and the dictionaries
-    /// among them.
+    /// Reads the entries after `after` up to `upto`.
     ReadSection {
         topic: TopicId,
         after: Lsn,

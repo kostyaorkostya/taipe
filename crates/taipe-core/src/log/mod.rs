@@ -223,7 +223,7 @@ pub trait LogRead {
 
     fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
 
-    /// Returns the topic chain up to and including `lsn`: the empty chain for
+    /// Returns the topic chain up to and including `lsn`: the seed for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
 }

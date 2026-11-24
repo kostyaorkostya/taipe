@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_of_two_gibibytes_is_the_largest_admitted() {
+    fn a_chunk_of_17_mebibytes_is_the_largest_admitted() {
         let largest = Header {
             codec: Codec::None,
             records: 1,
