@@ -39,10 +39,7 @@ macro_rules! registry_conformance {
             identity_needs_a_capability,
             reading_searching_or_writing_needs_a_live_topic,
             search_and_read_are_granted_apart,
-            admin_alone_is_issued_no_topic,
             capabilities_can_be_taken_away,
-            topic_stays_when_reading_and_writing_are_taken_away,
-            topicless_identity_cannot_gain_reading,
             revoked_identity_keeps_its_row,
             revoked_identity_cannot_be_changed,
             authorize_returns_the_identitys_topic,
@@ -128,12 +125,7 @@ pub fn create_topic(n: u8, name: &str) -> Change {
 
 /// Returns the change that adds identity `n` with key `n` under `name`.
 #[must_use]
-pub fn add_identity(
-    n: u8,
-    name: &str,
-    capabilities: Capabilities,
-    topic: Option<TopicId>,
-) -> Change {
+pub fn add_identity(n: u8, name: &str, capabilities: Capabilities, topic: TopicId) -> Change {
     Change::AddIdentity {
         id: identity_id(n),
         name: name.to_owned(),
@@ -168,7 +160,7 @@ fn topic_with_writer(registries: &mut dyn Registries) {
     apply(registries, create_topic(1, "a"));
     apply(
         registries,
-        add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
+        add_identity(1, "w", Capabilities::WRITE, topic_id(1)),
     );
 }
 
@@ -303,7 +295,7 @@ pub fn empty_names_are_refused(registries: &mut dyn Registries) {
     assert_eq!(
         refused(
             registries,
-            add_identity(1, "", Capabilities::WRITE, Some(topic_id(1)))
+            add_identity(1, "", Capabilities::WRITE, topic_id(1))
         ),
         Refusal::EmptyName
     );
@@ -330,13 +322,13 @@ pub fn names_past_the_cap_are_refused(registries: &mut dyn Registries) {
     assert_eq!(
         refused(
             registries,
-            add_identity(1, &longer, Capabilities::WRITE, Some(topic_id(1)))
+            add_identity(1, &longer, Capabilities::WRITE, topic_id(1))
         ),
         Refusal::NameTooLong
     );
     apply(
         registries,
-        add_identity(1, &longest, Capabilities::WRITE, Some(topic_id(1))),
+        add_identity(1, &longest, Capabilities::WRITE, topic_id(1)),
     );
 }
 
@@ -345,11 +337,7 @@ pub fn deleted_topic_keeps_its_row_and_revokes_its_identities(registries: &mut d
     apply(registries, create_topic(2, "b"));
     apply(
         registries,
-        add_identity(2, "r", Capabilities::READ, Some(topic_id(2))),
-    );
-    apply(
-        registries,
-        add_identity(3, "admin", Capabilities::ADMIN, None),
+        add_identity(2, "r", Capabilities::READ, topic_id(2)),
     );
     apply(registries, Change::DeleteTopic { id: topic_id(1) });
 
@@ -370,7 +358,6 @@ pub fn deleted_topic_keeps_its_row_and_revokes_its_identities(registries: &mut d
     };
     assert_eq!(revoked(1), Some(true));
     assert_eq!(revoked(2), Some(false));
-    assert_eq!(revoked(3), Some(false));
     assert_eq!(
         registry.authorize(identity_id(1), Access::Write),
         Err(Denied::Revoked)
@@ -392,7 +379,7 @@ pub fn added_identity_is_found_by_id_name_and_key(registries: &mut dyn Registrie
         name: "w".into(),
         key: key(1),
         capabilities: Capabilities::WRITE,
-        topic: Some(topic_id(1)),
+        topic: topic_id(1),
         revoked: false,
     };
     let registry = registry(registries);
@@ -410,7 +397,7 @@ pub fn identity_ids_are_never_reused(registries: &mut dyn Registries) {
         name: "other".into(),
         key: key(9),
         capabilities: Capabilities::WRITE,
-        topic: Some(topic_id(1)),
+        topic: topic_id(1),
     };
     assert_eq!(refused(registries, again.clone()), Refusal::IdentityExists);
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
@@ -424,7 +411,7 @@ pub fn identity_keys_are_never_reused(registries: &mut dyn Registries) {
         name: "other".into(),
         key: key(1),
         capabilities: Capabilities::WRITE,
-        topic: Some(topic_id(1)),
+        topic: topic_id(1),
     };
     assert_eq!(refused(registries, again.clone()), Refusal::KeyTaken);
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
@@ -457,7 +444,7 @@ pub fn small_order_keys_are_refused(registries: &mut dyn Registries) {
                 name: "writer".into(),
                 key,
                 capabilities: Capabilities::WRITE,
-                topic: Some(topic_id(1)),
+                topic: topic_id(1),
             };
             assert_eq!(refused(registries, change), Refusal::SmallOrderKey);
         }
@@ -470,7 +457,7 @@ pub fn live_identity_names_are_unique(registries: &mut dyn Registries) {
     assert_eq!(
         refused(
             registries,
-            add_identity(2, "w", Capabilities::READ, Some(topic_id(1)))
+            add_identity(2, "w", Capabilities::READ, topic_id(1))
         ),
         Refusal::IdentityNameTaken
     );
@@ -481,7 +468,7 @@ pub fn revoked_identity_frees_its_name(registries: &mut dyn Registries) {
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
     apply(
         registries,
-        add_identity(2, "w", Capabilities::WRITE, Some(topic_id(1))),
+        add_identity(2, "w", Capabilities::WRITE, topic_id(1)),
     );
     let registry = registry(registries);
     assert_eq!(
@@ -495,31 +482,17 @@ pub fn identity_needs_a_capability(registries: &mut dyn Registries) {
     assert_eq!(
         refused(
             registries,
-            add_identity(1, "w", Capabilities::NONE, Some(topic_id(1)))
+            add_identity(1, "w", Capabilities::NONE, topic_id(1))
         ),
-        Refusal::NoCapabilities
-    );
-    assert_eq!(
-        refused(registries, add_identity(1, "w", Capabilities::NONE, None)),
         Refusal::NoCapabilities
     );
 }
 
 pub fn reading_searching_or_writing_needs_a_live_topic(registries: &mut dyn Registries) {
-    for capabilities in [
-        Capabilities::READ,
-        Capabilities::SEARCH,
-        Capabilities::WRITE,
-    ] {
-        assert_eq!(
-            refused(registries, add_identity(1, "r", capabilities, None)),
-            Refusal::TopicRequired
-        );
-    }
     assert_eq!(
         refused(
             registries,
-            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1)))
+            add_identity(1, "w", Capabilities::WRITE, topic_id(1))
         ),
         Refusal::UnknownTopic
     );
@@ -528,7 +501,7 @@ pub fn reading_searching_or_writing_needs_a_live_topic(registries: &mut dyn Regi
     assert_eq!(
         refused(
             registries,
-            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1)))
+            add_identity(1, "w", Capabilities::WRITE, topic_id(1))
         ),
         Refusal::TopicDeleted
     );
@@ -538,11 +511,11 @@ pub fn search_and_read_are_granted_apart(registries: &mut dyn Registries) {
     apply(registries, create_topic(1, "a"));
     apply(
         registries,
-        add_identity(1, "r", Capabilities::READ, Some(topic_id(1))),
+        add_identity(1, "r", Capabilities::READ, topic_id(1)),
     );
     apply(
         registries,
-        add_identity(2, "s", Capabilities::SEARCH, Some(topic_id(1))),
+        add_identity(2, "s", Capabilities::SEARCH, topic_id(1)),
     );
     let registry = registry(registries);
     assert_eq!(
@@ -563,37 +536,13 @@ pub fn search_and_read_are_granted_apart(registries: &mut dyn Registries) {
     );
 }
 
-pub fn admin_alone_is_issued_no_topic(registries: &mut dyn Registries) {
-    apply(registries, create_topic(1, "a"));
-    assert_eq!(
-        refused(
-            registries,
-            add_identity(1, "admin", Capabilities::ADMIN, Some(topic_id(1)))
-        ),
-        Refusal::TopicNotAllowed
-    );
-    apply(
-        registries,
-        add_identity(1, "admin", Capabilities::ADMIN, None),
-    );
-    let both = Capabilities {
-        admin: true,
-        ..Capabilities::READ
-    };
-    apply(registries, add_identity(2, "both", both, Some(topic_id(1))));
-    assert_eq!(
-        registry(registries).authorize(identity_id(2), Access::Read),
-        Ok(topic_id(1))
-    );
-}
-
 pub fn capabilities_can_be_taken_away(registries: &mut dyn Registries) {
     apply(registries, create_topic(1, "a"));
     let both = Capabilities {
         read: true,
         ..Capabilities::WRITE
     };
-    apply(registries, add_identity(1, "rw", both, Some(topic_id(1))));
+    apply(registries, add_identity(1, "rw", both, topic_id(1)));
     apply(
         registries,
         Change::SetCapabilities {
@@ -619,57 +568,6 @@ pub fn capabilities_can_be_taken_away(registries: &mut dyn Registries) {
             }
         ),
         Refusal::NoCapabilities
-    );
-}
-
-pub fn topic_stays_when_reading_and_writing_are_taken_away(registries: &mut dyn Registries) {
-    apply(registries, create_topic(1, "a"));
-    let both = Capabilities {
-        admin: true,
-        ..Capabilities::WRITE
-    };
-    apply(registries, add_identity(1, "aw", both, Some(topic_id(1))));
-    apply(
-        registries,
-        Change::SetCapabilities {
-            id: identity_id(1),
-            capabilities: Capabilities::ADMIN,
-        },
-    );
-    apply(
-        registries,
-        Change::SetCapabilities {
-            id: identity_id(1),
-            capabilities: Capabilities::WRITE,
-        },
-    );
-    let registry = registry(registries);
-    assert_eq!(
-        registry
-            .identity(identity_id(1))
-            .and_then(|identity| identity.topic),
-        Some(topic_id(1))
-    );
-    assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
-        Ok(topic_id(1))
-    );
-}
-
-pub fn topicless_identity_cannot_gain_reading(registries: &mut dyn Registries) {
-    apply(
-        registries,
-        add_identity(1, "admin", Capabilities::ADMIN, None),
-    );
-    assert_eq!(
-        refused(
-            registries,
-            Change::SetCapabilities {
-                id: identity_id(1),
-                capabilities: Capabilities::READ,
-            }
-        ),
-        Refusal::TopicRequired
     );
 }
 
@@ -711,7 +609,7 @@ pub fn authorize_returns_the_identitys_topic(registries: &mut dyn Registries) {
     apply(registries, create_topic(2, "b"));
     apply(
         registries,
-        add_identity(2, "r", Capabilities::READ, Some(topic_id(2))),
+        add_identity(2, "r", Capabilities::READ, topic_id(2)),
     );
     let registry = registry(registries);
     assert_eq!(
@@ -728,7 +626,7 @@ pub fn authorize_denies_missing_capability(registries: &mut dyn Registries) {
     topic_with_writer(registries);
     apply(
         registries,
-        add_identity(2, "admin", Capabilities::ADMIN, None),
+        add_identity(2, "r", Capabilities::READ, topic_id(1)),
     );
     let registry = registry(registries);
     assert_eq!(
@@ -762,7 +660,7 @@ pub fn refused_change_changes_nothing(registries: &mut dyn Registries) {
     refused(registries, create_topic(1, "c"));
     refused(
         registries,
-        add_identity(1, "x", Capabilities::READ, Some(topic_id(1))),
+        add_identity(1, "x", Capabilities::READ, topic_id(1)),
     );
     assert_eq!(registry(registries), before);
     assert_eq!(registries.writer().audit(0, 10).unwrap(), audit);
@@ -783,9 +681,9 @@ pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
                 search: true,
                 ..Capabilities::WRITE
             },
-            Some(topic_id(1)),
+            topic_id(1),
         ),
-        add_identity(2, "admin", Capabilities::ADMIN, None),
+        add_identity(2, "s", Capabilities::SEARCH, topic_id(1)),
         Change::SetCapabilities {
             id: identity_id(1),
             capabilities: Capabilities::READ,
@@ -980,11 +878,11 @@ pub fn identity_is_added_to_an_archived_topic(registries: &mut dyn Registries) {
     apply(registries, archive_topic(1));
     apply(
         registries,
-        add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
+        add_identity(1, "w", Capabilities::WRITE, topic_id(1)),
     );
     let registry = registry(registries);
     let identity = registry.identity(identity_id(1)).expect("identity");
-    assert_eq!(identity.topic, Some(topic_id(1)));
+    assert_eq!(identity.topic, topic_id(1));
 }
 
 #[must_use]
@@ -1185,10 +1083,7 @@ pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registri
     read(registries);
     let records = [
         audited(1, create_topic(1, "a")),
-        audited(
-            2,
-            add_identity(1, "w", Capabilities::WRITE, Some(topic_id(1))),
-        ),
+        audited(2, add_identity(1, "w", Capabilities::WRITE, topic_id(1))),
         audited(3, archive_topic(1)),
     ];
     for record in &records {
@@ -1274,9 +1169,8 @@ fn topic_with_user(registries: &mut dyn Registries) {
         read: true,
         search: true,
         write: true,
-        admin: false,
     };
-    apply(registries, add_identity(1, "u", all, Some(topic_id(1))));
+    apply(registries, add_identity(1, "u", all, topic_id(1)));
 }
 
 fn authorized(registries: &mut dyn Registries, access: Access) -> Result<TopicId, Denied> {

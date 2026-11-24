@@ -70,9 +70,8 @@ fn identity(n: u8) -> Identity {
             read: true,
             search: true,
             write: true,
-            admin: true,
         },
-        topic: Some(TopicId([n; 16])),
+        topic: TopicId([n; 16]),
         revoked: n % 2 == 1,
     }
 }
@@ -95,7 +94,7 @@ fn audited(n: u8) -> Audited {
             name: longest(n.into()),
             key: PublicKey([n; 32]),
             capabilities: Capabilities::READ,
-            topic: Some(TopicId([n; 16])),
+            topic: TopicId([n; 16]),
         },
         4 => Change::SetCapabilities {
             id: IdentityId([n; 16]),
@@ -142,12 +141,7 @@ fn requests() -> Vec<AdminRequest> {
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
             capabilities: Capabilities::WRITE,
-            topic: Some("work".into()),
-        },
-        AdminRequest::IssueIdentity {
-            name: "web".into(),
-            capabilities: Capabilities::ADMIN,
-            topic: None,
+            topic: "work".into(),
         },
         AdminRequest::GrantIdentity {
             name: "agent".into(),
@@ -157,7 +151,7 @@ fn requests() -> Vec<AdminRequest> {
                 search: true,
                 ..Capabilities::NONE
             },
-            topic: Some("work".into()),
+            topic: "work".into(),
         },
         AdminRequest::SetCapabilities {
             name: "agent".into(),
@@ -288,8 +282,6 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::UnknownIdentity,
         Refusal::IdentityRevoked,
         Refusal::NoCapabilities,
-        Refusal::TopicRequired,
-        Refusal::TopicNotAllowed,
         Refusal::OutOfOrder,
     ];
     let failures = refusals

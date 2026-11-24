@@ -107,19 +107,6 @@ impl<T: Wire<Message = Bytes>> Wire for Option<T> {
     }
 }
 
-/// A topic travels as its name, or the empty name for none.
-impl Wire for Option<String> {
-    type Message = String;
-
-    fn into_wire(self) -> String {
-        self.unwrap_or_default()
-    }
-
-    fn from_wire(name: String) -> Result<Self, Violation> {
-        Ok((!name.is_empty()).then_some(name))
-    }
-}
-
 impl Wire for Capabilities {
     type Message = v1::Capabilities;
 
@@ -128,7 +115,6 @@ impl Wire for Capabilities {
             read: self.read,
             search: self.search,
             write: self.write,
-            admin: self.admin,
         }
     }
 
@@ -137,7 +123,6 @@ impl Wire for Capabilities {
             read: capabilities.read,
             search: capabilities.search,
             write: capabilities.write,
-            admin: capabilities.admin,
         })
     }
 }
@@ -361,8 +346,6 @@ impl Wire for Refusal {
             Self::UnknownIdentity => v1::Refusal::UnknownIdentity,
             Self::IdentityRevoked => v1::Refusal::IdentityRevoked,
             Self::NoCapabilities => v1::Refusal::NoCapabilities,
-            Self::TopicRequired => v1::Refusal::TopicRequired,
-            Self::TopicNotAllowed => v1::Refusal::TopicNotAllowed,
             Self::OutOfOrder => v1::Refusal::OutOfOrder,
         };
         refusal.into()
@@ -384,8 +367,6 @@ impl Wire for Refusal {
             Ok(v1::Refusal::UnknownIdentity) => Self::UnknownIdentity,
             Ok(v1::Refusal::IdentityRevoked) => Self::IdentityRevoked,
             Ok(v1::Refusal::NoCapabilities) => Self::NoCapabilities,
-            Ok(v1::Refusal::TopicRequired) => Self::TopicRequired,
-            Ok(v1::Refusal::TopicNotAllowed) => Self::TopicNotAllowed,
             Ok(v1::Refusal::OutOfOrder) => Self::OutOfOrder,
             Ok(v1::Refusal::TopicExists) => Self::TopicExists,
             Ok(v1::Refusal::IdentityExists) => Self::IdentityExists,
@@ -450,7 +431,7 @@ impl AdminRequest {
             } => admin_request::Body::IssueIdentity(v1::IssueIdentity {
                 name,
                 capabilities: Some(capabilities.into_wire()),
-                topic: topic.into_wire(),
+                topic,
             }),
             Self::GrantIdentity {
                 name,
@@ -461,7 +442,7 @@ impl AdminRequest {
                 name,
                 public_key: key.into_wire(),
                 capabilities: Some(capabilities.into_wire()),
-                topic: topic.into_wire(),
+                topic,
             }),
             Self::SetCapabilities { name, capabilities } => {
                 admin_request::Body::SetCapabilities(v1::SetCapabilities {
@@ -514,13 +495,13 @@ impl AdminRequest {
             admin_request::Body::IssueIdentity(issue) => Self::IssueIdentity {
                 name: issue.name,
                 capabilities: Wire::from_required(issue.capabilities, "capabilities")?,
-                topic: Wire::from_wire(issue.topic)?,
+                topic: issue.topic,
             },
             admin_request::Body::GrantIdentity(grant) => Self::GrantIdentity {
                 name: grant.name,
                 key: Wire::from_wire(grant.public_key)?,
                 capabilities: Wire::from_required(grant.capabilities, "capabilities")?,
-                topic: Wire::from_wire(grant.topic)?,
+                topic: grant.topic,
             },
             admin_request::Body::SetCapabilities(set) => Self::SetCapabilities {
                 name: set.name,

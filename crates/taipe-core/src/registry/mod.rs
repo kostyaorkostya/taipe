@@ -214,10 +214,8 @@ pub struct Identity {
     pub name: String,
     pub key: PublicKey,
     pub capabilities: Capabilities,
-    /// The topic it reads, searches or writes, which never changes. Issued
-    /// only to an identity that can do one of these, and kept if it later
-    /// can do none.
-    pub topic: Option<TopicId>,
+    /// The topic it reads, searches or writes, which never changes.
+    pub topic: TopicId,
     pub revoked: bool,
 }
 
@@ -231,7 +229,6 @@ pub struct Capabilities {
     pub search: bool,
     /// Appends to its topic's log.
     pub write: bool,
-    pub admin: bool,
 }
 
 impl Capabilities {
@@ -239,7 +236,6 @@ impl Capabilities {
         read: false,
         search: false,
         write: false,
-        admin: false,
     };
     pub const READ: Self = Self {
         read: true,
@@ -253,28 +249,14 @@ impl Capabilities {
         write: true,
         ..Self::NONE
     };
-    pub const ADMIN: Self = Self {
-        admin: true,
-        ..Self::NONE
-    };
-
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !(self.needs_topic() || self.admin)
+        !(self.read || self.search || self.write)
     }
 
-    /// Whether holding these capabilities takes a topic.
-    #[must_use]
-    pub const fn needs_topic(self) -> bool {
-        self.read || self.search || self.write
-    }
-
-    fn check(self, has_topic: bool) -> Result<(), Refusal> {
+    fn check(self) -> Result<(), Refusal> {
         if self.is_empty() {
             return Err(Refusal::NoCapabilities);
-        }
-        if self.needs_topic() && !has_topic {
-            return Err(Refusal::TopicRequired);
         }
         Ok(())
     }
@@ -291,7 +273,7 @@ impl Capabilities {
 
 /// A capability name [`Capabilities`] does not know.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
-#[error("unknown capability {0:?}: the capabilities are read, search, write and admin")]
+#[error("unknown capability {0:?}: the capabilities are read, search and write")]
 pub struct UnknownCapability(pub String);
 
 impl std::str::FromStr for Capabilities {
@@ -310,7 +292,6 @@ impl std::str::FromStr for Capabilities {
                 "read" => capabilities.read = true,
                 "search" => capabilities.search = true,
                 "write" => capabilities.write = true,
-                "admin" => capabilities.admin = true,
                 other => return Err(UnknownCapability(other.to_owned())),
             }
         }
@@ -358,7 +339,7 @@ pub enum Change {
         name: String,
         key: PublicKey,
         capabilities: Capabilities,
-        topic: Option<TopicId>,
+        topic: TopicId,
     },
     SetCapabilities {
         id: IdentityId,
@@ -416,10 +397,6 @@ pub enum Refusal {
     IdentityRevoked,
     #[error("an identity needs at least one capability")]
     NoCapabilities,
-    #[error("reading, searching or writing takes a topic")]
-    TopicRequired,
-    #[error("only an identity that reads, searches or writes is issued a topic")]
-    TopicNotAllowed,
     #[error("the record does not follow the last change applied")]
     OutOfOrder,
 }
@@ -536,10 +513,10 @@ impl Registry {
         if identity.revoked {
             return Err(Denied::Revoked);
         }
-        let topic = identity
-            .topic
-            .filter(|_| identity.capabilities.allows(access))
-            .ok_or(Denied::Lacks(access))?;
+        if !identity.capabilities.allows(access) {
+            return Err(Denied::Lacks(access));
+        }
+        let topic = identity.topic;
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
             Some(TopicState::Archived(_)) => return Err(Denied::TopicArchived),
@@ -613,18 +590,12 @@ impl Registry {
                 if self.live_identity(name).is_some() {
                     return Err(Refusal::IdentityNameTaken);
                 }
-                capabilities.check(topic.is_some())?;
-                if topic.is_some() && !capabilities.needs_topic() {
-                    return Err(Refusal::TopicNotAllowed);
-                }
-                match topic {
-                    Some(topic) => self.undeleted_topic_of(*topic).map(drop),
-                    None => Ok(()),
-                }
+                capabilities.check()?;
+                self.undeleted_topic_of(*topic).map(drop)
             }
             Change::SetCapabilities { id, capabilities } => {
-                let identity = self.live_identity_of(*id)?;
-                capabilities.check(identity.topic.is_some())
+                self.live_identity_of(*id)?;
+                capabilities.check()
             }
             Change::RevokeIdentity { id } => self.live_identity_of(*id).map(drop),
         }
@@ -681,7 +652,7 @@ impl Registry {
                     topic.state = TopicState::Deleted;
                 }
                 for identity in self.identities.values_mut() {
-                    if identity.topic == Some(*id) {
+                    if identity.topic == *id {
                         identity.revoked = true;
                     }
                 }
@@ -803,10 +774,10 @@ mod tests {
             })
         );
         assert_eq!(
-            "write,admin,write".parse(),
+            "write,search,write".parse(),
             Ok(Capabilities {
                 write: true,
-                admin: true,
+                search: true,
                 ..Capabilities::NONE
             })
         );

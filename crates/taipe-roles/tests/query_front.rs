@@ -86,7 +86,7 @@ fn registry() -> MemoryRegistry {
                     search: true,
                     ..Capabilities::default()
                 },
-                topic: Some(TOPIC),
+                topic: TOPIC,
             },
         );
     }

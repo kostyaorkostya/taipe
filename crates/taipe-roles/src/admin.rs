@@ -97,7 +97,7 @@ impl<'a> Admin<'a> {
                 name,
                 capabilities,
                 topic,
-            } => self.issue(name, capabilities, topic, stamp),
+            } => self.issue(name, capabilities, &topic, stamp),
             AdminRequest::GrantIdentity {
                 name,
                 key,
@@ -107,7 +107,7 @@ impl<'a> Admin<'a> {
                 name,
                 key,
                 capabilities,
-                topic,
+                &topic,
                 stamp,
             )?)),
             AdminRequest::SetCapabilities { name, capabilities } => {
@@ -310,7 +310,7 @@ impl<'a> Admin<'a> {
         &mut self,
         name: String,
         capabilities: Capabilities,
-        topic: Option<String>,
+        topic: &str,
         stamp: Stamp,
     ) -> Result<AdminAnswer, Failure> {
         let private_key = Zeroizing::new(random()?);
@@ -324,17 +324,17 @@ impl<'a> Admin<'a> {
         }))
     }
 
-    /// Adds an identity holding `key` under a fresh id, issued the live
-    /// topic named `topic` if any.
+    /// Adds an identity holding `key` under a fresh id, issued the topic
+    /// named `topic`.
     fn add(
         &mut self,
         name: String,
         key: PublicKey,
         capabilities: Capabilities,
-        topic: Option<String>,
+        topic: &str,
         stamp: Stamp,
     ) -> Result<Identity, Failure> {
-        let topic = topic.map(|topic| self.topic(&topic)).transpose()?;
+        let topic = self.topic(topic)?;
         let id = IdentityId(random()?);
         let added = Change::AddIdentity {
             id,

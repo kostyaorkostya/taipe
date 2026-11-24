@@ -42,13 +42,13 @@ pub enum AdminRequest {
     IssueIdentity {
         name: String,
         capabilities: Capabilities,
-        topic: Option<String>,
+        topic: String,
     },
     GrantIdentity {
         name: String,
         key: PublicKey,
         capabilities: Capabilities,
-        topic: Option<String>,
+        topic: String,
     },
     SetCapabilities {
         name: String,

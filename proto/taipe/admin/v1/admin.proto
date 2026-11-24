@@ -178,7 +178,6 @@ message Capabilities {
   bool read = 1;
   bool search = 2;
   bool write = 3;
-  bool admin = 4;
 }
 
 // Makes a key pair on the server and an identity holding its public key,
@@ -186,8 +185,7 @@ message Capabilities {
 message IssueIdentity {
   string name = 1;
   Capabilities capabilities = 2;
-  // The topic, not deleted, that it reads, searches or writes, by name;
-  // empty for an identity that does none of these.
+  // The topic, not deleted, that it reads, searches or writes, by name.
   string topic = 3;
 }
 
@@ -226,7 +224,7 @@ message Identity {
   // 32 bytes.
   bytes public_key = 3;
   Capabilities capabilities = 4;
-  // The id of its topic, 16 bytes; empty if it has none.
+  // The id of its topic, 16 bytes.
   bytes topic = 5;
   bool revoked = 6;
 }
@@ -312,7 +310,6 @@ message IdentityAdded {
   string name = 2;
   bytes public_key = 3;
   Capabilities capabilities = 4;
-  // Empty if it has none.
   bytes topic = 5;
 }
 
@@ -393,10 +390,6 @@ enum Refusal {
   REFUSAL_UNKNOWN_IDENTITY = 9;
   REFUSAL_IDENTITY_REVOKED = 10;
   REFUSAL_NO_CAPABILITIES = 11;
-  // Reading, searching or writing takes a topic.
-  REFUSAL_TOPIC_REQUIRED = 12;
-  // Only an identity that reads, searches or writes is issued a topic.
-  REFUSAL_TOPIC_NOT_ALLOWED = 13;
   // The id the server drew is, or was, another topic's.
   REFUSAL_TOPIC_EXISTS = 14;
   // The id the server drew is, or was, another identity's.

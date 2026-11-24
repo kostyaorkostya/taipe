@@ -175,12 +175,12 @@ enum IdentityCommand {
 struct IdentityIssue {
     #[argh(positional)]
     name: String,
-    /// capabilities, comma-separated: read, search, write, admin
+    /// capabilities, comma-separated: read, search, write
     #[argh(option)]
     caps: Capabilities,
     /// the topic it reads, searches or writes
     #[argh(option)]
-    topic: Option<String>,
+    topic: String,
 }
 
 /// Makes an identity holding a public key made on the client host.
@@ -192,12 +192,12 @@ struct IdentityGrant {
     /// its X25519 public key, 64 hex digits
     #[argh(option, from_str_fn(public_key))]
     key: PublicKey,
-    /// capabilities, comma-separated: read, search, write, admin
+    /// capabilities, comma-separated: read, search, write
     #[argh(option)]
     caps: Capabilities,
     /// the topic it reads, searches or writes
     #[argh(option)]
-    topic: Option<String>,
+    topic: String,
 }
 
 /// Sets an identity's capabilities.
@@ -206,7 +206,7 @@ struct IdentityGrant {
 struct IdentityCaps {
     #[argh(positional)]
     name: String,
-    /// capabilities, comma-separated: read, search, write, admin
+    /// capabilities, comma-separated: read, search, write
     #[argh(option)]
     caps: Capabilities,
 }
@@ -531,10 +531,10 @@ impl Connection {
     }
 
     /// Returns the names of the topics `identities` hold, by id, asking for
-    /// them only if one holds a topic. They name the answer to a request
+    /// them only if there is an identity. They name the answer to a request
     /// already carried out, so failing to ask is only warned of.
     fn topic_names(&mut self, identities: &[Identity]) -> HashMap<TopicId, String> {
-        if identities.iter().all(|identity| identity.topic.is_none()) {
+        if identities.is_empty() {
             return HashMap::new();
         }
         match self.all_topics() {
@@ -565,7 +565,6 @@ fn caps_json(capabilities: Capabilities) -> Value {
         "read": capabilities.read,
         "search": capabilities.search,
         "write": capabilities.write,
-        "admin": capabilities.admin,
     })
 }
 
@@ -592,8 +591,8 @@ fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Valu
         "name": identity.name,
         "public_key": hex::encode(identity.key.0),
         "capabilities": caps_json(identity.capabilities),
-        "topic": identity.topic.map(|topic| hex::encode(topic.0)),
-        "topic_name": identity.topic.and_then(|topic| topics.get(&topic)),
+        "topic": hex::encode(identity.topic.0),
+        "topic_name": topics.get(&identity.topic),
         "revoked": identity.revoked,
     })
 }
@@ -627,7 +626,7 @@ pub(crate) fn audited_json(record: &Audited) -> Value {
             "name": name,
             "public_key": hex::encode(key.0),
             "capabilities": caps_json(*capabilities),
-            "topic": topic.map(|topic| hex::encode(topic.0)),
+            "topic": hex::encode(topic.0),
         }),
         Change::SetCapabilities { id, capabilities } => json!({
             "kind": "set_capabilities",

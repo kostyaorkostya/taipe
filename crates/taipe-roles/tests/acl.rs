@@ -74,7 +74,7 @@ fn registry() -> MemoryRegistry {
                 name: name.into(),
                 key,
                 capabilities,
-                topic: Some(TOPIC),
+                topic: TOPIC,
             },
         );
     }

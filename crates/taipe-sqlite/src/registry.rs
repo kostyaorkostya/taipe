@@ -42,8 +42,7 @@ CREATE TABLE identities (
     can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
     can_search INTEGER NOT NULL CHECK (can_search IN (0, 1)),
     can_write INTEGER NOT NULL CHECK (can_write IN (0, 1)),
-    can_admin INTEGER NOT NULL CHECK (can_admin IN (0, 1)),
-    topic BLOB REFERENCES topics (id),
+    topic BLOB NOT NULL REFERENCES topics (id),
     revoked INTEGER NOT NULL CHECK (revoked IN (0, 1))
 ) STRICT, WITHOUT ROWID;
 
@@ -70,8 +69,7 @@ CREATE TABLE audit (
     public_key BLOB,
     can_read INTEGER,
     can_search INTEGER,
-    can_write INTEGER,
-    can_admin INTEGER
+    can_write INTEGER
 ) STRICT;
 ",
 );
@@ -327,8 +325,7 @@ impl Tables<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let identities = conn
             .prepare_cached(
-                "SELECT id, name, public_key, can_read, can_search, can_write, can_admin, topic,
-                        revoked
+                "SELECT id, name, public_key, can_read, can_search, can_write, topic, revoked
                  FROM identities",
             )?
             .query_map([], |row| {
@@ -337,7 +334,7 @@ impl Tables<'_> {
                     name: row.get("name")?,
                     key: PublicKey(row.get("public_key")?),
                     capabilities: Self::capabilities(row)?,
-                    topic: row.get::<_, Option<_>>("topic")?.map(TopicId),
+                    topic: TopicId(row.get("topic")?),
                     revoked: row.get("revoked")?,
                 })
             })?
@@ -436,7 +433,6 @@ impl Tables<'_> {
             read: row.get("can_read")?,
             search: row.get("can_search")?,
             write: row.get("can_write")?,
-            admin: row.get("can_admin")?,
         })
     }
 
@@ -494,9 +490,8 @@ impl Tables<'_> {
             } => {
                 conn.prepare_cached(
                     "INSERT INTO identities
-                         (id, name, public_key, can_read, can_search, can_write, can_admin, topic,
-                          revoked)
-                     VALUES (:id, :name, :key, :read, :search, :write, :admin, :topic, 0)",
+                         (id, name, public_key, can_read, can_search, can_write, topic, revoked)
+                     VALUES (:id, :name, :key, :read, :search, :write, :topic, 0)",
                 )?
                 .execute(named_params! {
                     ":id": id.0,
@@ -505,15 +500,13 @@ impl Tables<'_> {
                     ":read": capabilities.read,
                     ":search": capabilities.search,
                     ":write": capabilities.write,
-                    ":admin": capabilities.admin,
-                    ":topic": topic.map(|topic| topic.0),
+                    ":topic": topic.0,
                 })?;
             }
             Change::SetCapabilities { id, capabilities } => {
                 conn.prepare_cached(
                     "UPDATE identities
-                     SET can_read = :read, can_search = :search, can_write = :write,
-                         can_admin = :admin
+                     SET can_read = :read, can_search = :search, can_write = :write
                      WHERE id = :id",
                 )?
                 .execute(named_params! {
@@ -521,7 +514,6 @@ impl Tables<'_> {
                     ":read": capabilities.read,
                     ":search": capabilities.search,
                     ":write": capabilities.write,
-                    ":admin": capabilities.admin,
                 })?;
             }
             Change::RevokeIdentity { id } => {
@@ -545,9 +537,9 @@ impl Tables<'_> {
         conn.prepare_cached(
             "INSERT INTO audit
                  (seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
-                  can_read, can_search, can_write, can_admin)
+                  can_read, can_search, can_write)
              VALUES (:seq, :at, :uid, :kind, :topic, :lsn, :topic_chain, :identity, :name, :key,
-                     :read, :search, :write, :admin)",
+                     :read, :search, :write)",
         )?
         .execute(named_params! {
             ":seq": seq,
@@ -563,7 +555,6 @@ impl Tables<'_> {
             ":read": row.capabilities.map(|capabilities| capabilities.read),
             ":search": row.capabilities.map(|capabilities| capabilities.search),
             ":write": row.capabilities.map(|capabilities| capabilities.write),
-            ":admin": row.capabilities.map(|capabilities| capabilities.admin),
         })?;
         Ok(())
     }
@@ -571,7 +562,7 @@ impl Tables<'_> {
     fn audit(self, after: u64, limit: usize) -> Result<Vec<Audited>> {
         let mut stmt = self.0.prepare_cached(
             "SELECT seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
-                    can_read, can_search, can_write, can_admin
+                    can_read, can_search, can_write
              FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
         )?;
         let audit = stmt
@@ -635,7 +626,7 @@ impl From<&Change> for AuditRow {
                 topic,
             } => Self {
                 kind: 3,
-                topic: topic.map(|topic| topic.0),
+                topic: Some(topic.0),
                 identity: Some(id.0),
                 name: Some(name.clone()),
                 key: Some(key.0),
@@ -676,7 +667,7 @@ impl AuditRow {
                 name: self.name?,
                 key: PublicKey(self.key?),
                 capabilities: self.capabilities?,
-                topic,
+                topic: topic?,
             },
             4 => Change::SetCapabilities {
                 id: identity?,

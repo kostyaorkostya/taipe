@@ -21,7 +21,7 @@ _Avoid_: agent, format, source
 **Operator**:
 The person who runs taipe: creates topics, issues identities and gives the
 collector and the query CLI their place on a host.
-_Avoid_: admin (a capability), user
+_Avoid_: admin, user
 
 **Collector**:
 The daemon on an agent host that reads session logs and uploads them.
@@ -226,12 +226,11 @@ _Avoid_: budget alone, timeout, deadline
 
 **Identity**:
 What the server knows a client as: a name, an id, a public key, a set of
-capabilities and, if it can read, search or write, exactly one topic, which
-never changes.
+capabilities and exactly one topic, which never changes.
 _Avoid_: user, client, account, key, credential
 
 **Capability**:
-One of `write`, `read`, `search` and `admin`. None implies another.
+One of `write`, `read` and `search`. None implies another.
 _Avoid_: permission, role, scope
 
 **Credential**:

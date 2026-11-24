@@ -101,14 +101,14 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
             capabilities: Capabilities::WRITE,
-            topic: Some("work".into()),
+            topic: "work".into(),
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
     assert_eq!(issued.server_key, SERVER_KEY);
-    assert_eq!(issued.identity.topic, Some(topic));
+    assert_eq!(issued.identity.topic, topic);
     assert_eq!(issued.identity.key, PublicKey::of(&issued.private_key));
     let snapshot = registry.registry().unwrap();
     assert_eq!(
@@ -130,7 +130,7 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
         AdminRequest::IssueIdentity {
             name: "desktop".into(),
             capabilities: Capabilities::WRITE,
-            topic: Some("work".into()),
+            topic: "work".into(),
         },
     );
     let Ok(AdminAnswer::Issued(other)) = other else {
@@ -144,7 +144,7 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
             AdminRequest::IssueIdentity {
                 name: "phone".into(),
                 capabilities: Capabilities::WRITE,
-                topic: Some("nowhere".into()),
+                topic: "nowhere".into(),
             }
         ),
         refused(Refusal::UnknownTopic)
@@ -163,7 +163,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
             search: true,
             ..Capabilities::NONE
         },
-        topic: Some("work".into()),
+        topic: "work".into(),
     };
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(&mut registry, grant("agent", key));
@@ -193,7 +193,7 @@ fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
             name: "agent".into(),
             key,
             capabilities: Capabilities::READ,
-            topic: Some("work".into()),
+            topic: "work".into(),
         },
     );
     let Ok(AdminAnswer::Identity(identity)) = granted else {

@@ -820,14 +820,14 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
             capabilities: Capabilities::WRITE,
-            topic: Some("work".into()),
+            topic: "work".into(),
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
     assert_eq!(issued.server_key, server.public());
-    assert_eq!(issued.identity.topic, Some(topic.id));
+    assert_eq!(issued.identity.topic, topic.id);
 
     let audit = admin(&socket, AdminRequest::ReadAudit { after: 0 });
     let Ok(AdminAnswer::Audit(audit)) = audit else {
@@ -899,6 +899,10 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     ));
     assert_eq!(credential["identity"]["name"], "laptop");
     assert_eq!(credential["identity"]["topic_name"], "work");
+    assert_eq!(
+        credential["identity"]["capabilities"],
+        serde_json::json!({ "read": false, "search": false, "write": true })
+    );
     let key = |field: &str| <[u8; 32]>::from_hex(credential[field].as_str().unwrap()).unwrap();
     assert_eq!(key("server_key"), server.public());
 

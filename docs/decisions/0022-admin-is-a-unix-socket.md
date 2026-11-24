@@ -37,3 +37,11 @@ operation this one began
 ([ADR 0033](0033-one-operation-at-a-time-held-by-the-admin-connection.md),
 [ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md),
 [ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md)).
+
+## Update, 2026-11-24
+
+The `admin` capability is removed. It allowed nothing, and an identity
+holding it alone was refused on both listeners; it was kept only for the
+deferred network identities above. Every identity now reads, searches or
+writes, so every identity has a topic. Network identities that manage
+the registry, if they come, bring a capability back with them.

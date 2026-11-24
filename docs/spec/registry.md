@@ -14,7 +14,7 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 ## Topics and identities
 
 - A topic has an id and a name. An identity has an id, a name, an X25519
-  public key, a set of capabilities and at most one topic.
+  public key, a set of capabilities and one topic.
 - An id is 16 random bytes from the operating system's random source,
   made by whoever applies the change
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
@@ -33,18 +33,14 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Capabilities
 
-- The capabilities are `write`, `read`, `search` and `admin`. None implies
+- The capabilities are `write`, `read` and `search`. None implies
   another, and an identity's capabilities are always listed in full.
 - An identity holds at least one capability.
-- An identity has a topic exactly when it is added with `read`, `search`
-  or `write`, and the topic never changes
-  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). Taking
-  those capabilities away leaves the topic in place. An identity added
-  without a topic can never be set `read`, `search` or `write`.
-- `admin` allows nothing on either listener. Topics and identities are
-  managed over the admin socket only, and whoever can open it may make
-  every change
-  ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
+- An identity is added with its topic, which never changes
+  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)).
+- No capability manages the registry. Topics and identities are managed
+  over the admin socket only, and whoever can open it may make every
+  change ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
 
 ## Changes
 
@@ -61,8 +57,8 @@ refuse alike, and a refused change stores nothing. The changes and what
 | `DeleteTopic` | the topic is not deleted; the operation in progress does not archive or unarchive it |
 | `ArchiveTopic` | the topic is live |
 | `UnarchiveTopic` | the topic is archived |
-| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; a topic is named exactly when the capabilities include `read`, `search` or `write`, and it is not deleted |
-| `SetCapabilities` | the identity is live; the capabilities are not empty; they include `read`, `search` or `write` only if the identity has a topic |
+| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; the topic is not deleted |
+| `SetCapabilities` | the identity is live; the capabilities are not empty |
 | `RevokeIdentity` | the identity is live |
 
 - `DeleteTopic` marks the topic deleted and revokes every identity of it,
@@ -175,8 +171,8 @@ Rules for its use
 - The ingest listener serves `write`; the query listener serves `read`
   and `search`. Each listener's ACL server denies any other access, and
   refuses the handshake of an identity that holds none of the accesses
-  its listener serves. No identity that holds only `admin` is accepted on
-  either listener. The accesses a listener serves are not configurable.
+  its listener serves. The accesses a listener serves are not
+  configurable.
 - The handshake is also refused for a key no identity has and for a
   revoked identity. [wire.md](wire.md) states the rest of what a
   handshake needs (freshness and replay) and that a refused handshake

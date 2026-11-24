@@ -281,7 +281,7 @@ pub fn register(data: &Path) {
             write: true,
             ..Capabilities::default()
         },
-        topic: Some(TOPIC),
+        topic: TOPIC,
     };
     registry.apply(writer, Timestamp(0)).unwrap();
 }

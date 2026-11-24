@@ -113,7 +113,7 @@ fn registry() -> MemoryRegistry {
                     write: true,
                     ..Capabilities::default()
                 },
-                topic: Some(topic),
+                topic,
             },
         );
     }

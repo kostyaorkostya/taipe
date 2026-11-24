@@ -49,7 +49,7 @@ async fn backed_up(file: &Path, large: bool) -> log::Head {
                 read: true,
                 ..Capabilities::default()
             },
-            topic: Some(support::TOPIC),
+            topic: support::TOPIC,
         };
         registry.apply(added, Timestamp(1)).unwrap();
     }

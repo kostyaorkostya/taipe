@@ -693,7 +693,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
                     write: true,
                     ..Capabilities::default()
                 },
-                topic: Some(TOPIC),
+                topic: TOPIC,
             },
             Timestamp(0),
         )
@@ -835,7 +835,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
                     write: true,
                     ..Capabilities::default()
                 },
-                topic: Some(TOPIC),
+                topic: TOPIC,
             },
             Timestamp(0),
         )
@@ -995,7 +995,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
                     search: true,
                     ..Capabilities::default()
                 },
-                topic: Some(TOPIC),
+                topic: TOPIC,
             },
             Timestamp(0),
         )
