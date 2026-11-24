@@ -271,8 +271,8 @@ mode ([operations.md](../operations.md),
 ## Archiving
 
 1. The admin CLI begins the archiving of a live topic. From that commit
-   the ACL servers deny `write` on the topic, and reading and searching
-   go on.
+   the ACL servers deny `write` on the topic, which the ingest front
+   answers as unavailable, and reading and searching go on.
 2. When the ingest worker reads that an archiving names a topic, it
    records in the topic's log the end at which it stopped, with the
    operation's id. A log holding that record stores nothing and trains no

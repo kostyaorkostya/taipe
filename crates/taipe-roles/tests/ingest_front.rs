@@ -20,7 +20,7 @@ use taipe_core::log::{
     MemoryLogs, ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, OperationId, PublicKey, RegistryWrite,
+    Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
 use taipe_ipc::{BuildId, Client};
 use taipe_roles::acl::{self, Acl};
@@ -863,6 +863,41 @@ async fn a_revocation_reaches_an_open_connection() {
         })
     );
     assert_eq!(collector.event().await, Some(Event::End(Reason::Denied)));
+}
+
+#[compio::test]
+async fn a_topic_being_archived_is_answered_unavailable_until_the_archiving_ends() {
+    let (front, mut registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.hello().await;
+    registry
+        .begin(Operation::Archiving {
+            id: OperationId([9; 16]),
+            topic: TOPIC,
+        })
+        .unwrap();
+    let path = Path::new("/a");
+
+    let refused = collector.client.head(path).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id: refused,
+            answer: Err(Failure::Unavailable)
+        })
+    );
+    registry.end_operation().unwrap();
+    let answered = collector.client.head(path).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id: answered,
+            answer: Ok(None)
+        })
+    );
 }
 
 #[compio::test]

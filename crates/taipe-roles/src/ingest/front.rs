@@ -17,7 +17,7 @@ use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId, Trainable};
-use taipe_core::registry::Access;
+use taipe_core::registry::{Access, Denied};
 use taipe_ipc::{Client, Method};
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
@@ -690,6 +690,13 @@ impl Unauthorized {
     /// connection ends after it.
     fn failure(self, identity: IdentityId) -> (Failure, Option<Reason>) {
         match self {
+            Self::Refused(AclError::Denied(Denied::BeingArchived)) => {
+                debug!(
+                    ?identity,
+                    "request refused while the topic is being archived"
+                );
+                (Failure::Unavailable, None)
+            }
             Self::Refused(AclError::Denied(denied)) => {
                 debug!(?identity, %denied, "request refused");
                 (Failure::Denied, Some(Reason::Denied))

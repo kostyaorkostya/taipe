@@ -264,6 +264,9 @@ Rules common to every protocol:
   `FENCED`.
 - After `DENIED` the server ends the connection, since every later request
   would be refused alike.
+- A request to write a topic being archived is answered `UNAVAILABLE`, and
+  the connection stays open: the archiving may end without archiving the
+  topic ([backup.md](backup.md)).
 - The collector sends `DONE` after its last request and reads on until the
   server's `End`; the server answers what it read, sends `DONE` and
   closes.

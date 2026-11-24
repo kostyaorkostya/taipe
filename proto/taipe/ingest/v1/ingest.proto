@@ -133,8 +133,8 @@ message Failure {
     // The identity may not write its topic, or the topic is gone; the server
     // ends the connection after it.
     REASON_DENIED = 1;
-    // Storage failed, or the topic's log is stopped while it is being
-    // archived; the request may succeed if sent again.
+    // Storage failed, or the topic is being archived; the request may
+    // succeed if sent again.
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's kind.
     REASON_UNSUPPORTED = 3;
