@@ -67,6 +67,8 @@ _Avoid_: line, record, row
 
 **Record**:
 The agent's own unit inside a line, usually one JSON object with an id.
+[spec/backup.md](docs/spec/backup.md) gives the word a sense of its own,
+which holds only within the backup file format.
 _Avoid_: entry, line
 
 **LSN**:
@@ -157,7 +159,8 @@ _Avoid_: document, record, message, block
 
 **Kind**:
 What a doc is: a prompt, a response, a tool call, a tool output, thinking
-or other.
+or other. [spec/backup.md](docs/spec/backup.md) gives the word a sense of
+its own, which holds only within the backup file format.
 _Avoid_: type, role
 
 **Doc key**:
@@ -321,6 +324,10 @@ _Avoid_: deleted topic, sealed topic
 **Archive file**:
 One topic's log as archiving wrote it.
 _Avoid_: export, dump, archive alone
+
+**Section**:
+One topic's log in a backup or an archive file: its entries from the first
+up to an end the section names.
 
 **Unarchive**:
 To store an archive file's entries back as its topic's log, which makes

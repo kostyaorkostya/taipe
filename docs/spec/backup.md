@@ -12,7 +12,9 @@ a restore sends is in [log.md](log.md).
 and [ADR 0033](../decisions/0033-one-operation-at-a-time-held-by-the-admin-connection.md)
 have the reasoning.
 
-Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
+Terms are those of [GLOSSARY.md](../../GLOSSARY.md), but for the file
+format's own, which [File format](#file-format) defines and which hold only
+within it.
 
 ## Operations
 
@@ -97,6 +99,21 @@ serialization is deterministic within a build, not canonical across
 builds, and zstd's output is fixed only within a release.
 
 ## File format
+
+These terms hold within the file format: this section,
+`proto/taipe/backup/v1/backup.proto`, the records `socket.proto` carries,
+`crates/taipe-backup`, and what the admin CLI and `print` say of a file.
+
+- A chunk is the unit a file is checked and compressed in.
+- A record is one `Record` message of a file: the file's header, an audit
+  record, a section's start or end, an entry, or the trailer. It is not
+  the glossary's record, the agent's unit inside a line.
+- An audit record is a change of the audit log with its `seq`, time and
+  user.
+- The header of a chunk is its first 96 bytes; the file's header is its
+  first record, which names its kind: a backup or an archive file. That
+  kind is not the glossary's kind of a doc.
+- The trailer is a file's last record.
 
 A file is a sequence of chunks with nothing between them. Integers are
 little-endian.
