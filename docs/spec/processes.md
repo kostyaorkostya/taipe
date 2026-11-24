@@ -109,8 +109,8 @@ of a run is the starter's own build, with a fresh address space
   ([ADR 0027](../decisions/0027-delegated-cgroup-and-the-kill-order.md)).
 - A process asks to be signalled when its parent dies and checks that its
   parent is the starter, so a dead starter takes its processes down.
-- The starter draws a build id at random for each run and hands it to
-  every process. Every channel hello carries it.
+- The starter draws an incarnation id at random when it starts and hands
+  it to every process it runs. Every channel hello carries it.
 - The starter reads the server's keys and refuses two that are the same.
   It hands the fronts the open files, so no front reaches a key's path,
   and the admin server the primary key's public key only, so the admin
@@ -170,11 +170,11 @@ Rust enums encoded with postcard, each length-prefixed. Protobuf is only
 for clients. `crates/taipe-ipc` implements every channel; the protocols'
 message types are in `crates/taipe-roles`.
 
-- Each end of a channel first sends a channel hello: its build id and the
-  name of the protocol it speaks. A mismatch fails the channel. Every
-  process runs from one build, so messages between processes follow no
-  evolution rules, and descriptors handed to the wrong process, or to a
-  process of another run, fail on the first exchange.
+- Each end of a channel first sends a channel hello: its incarnation id
+  and the name of the protocol it speaks. A mismatch fails the channel.
+  Every process runs from one build, so messages between processes follow
+  no evolution rules, and descriptors handed to the wrong process, or to a
+  process of another incarnation, fail on the first exchange.
 - Every channel but a control channel has one shape. One end, the client,
   sends requests, each with an id. The other, the server, answers them one
   at a time in the order they arrive. Every request gets exactly one

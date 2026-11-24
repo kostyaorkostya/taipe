@@ -15,7 +15,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 
 use crate::frame::{FrameReader, read_message, read_prefix, write_message};
-use crate::{Answer, BuildId, Call, Cancels, Error, Hello, Method, Protocol, Unanswered};
+use crate::{Answer, Call, Cancels, Error, Hello, IncarnationId, Method, Protocol, Unanswered};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -62,7 +62,7 @@ impl<P: Protocol> Client<P> {
     /// and an error if the stream fails or closes first.
     pub async fn connect<S>(
         stream: S,
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(Self, impl Future<Output = Result<(), Error>> + 'static), Error>
     where
@@ -70,7 +70,7 @@ impl<P: Protocol> Client<P> {
         S::ReadHalf: AsyncRead + 'static,
         S::WriteHalf: AsyncWrite + 'static,
     {
-        Self::open(stream, None, build, max_frame).await
+        Self::open(stream, None, incarnation, max_frame).await
     }
 
     /// Connects as [`connect`](Self::connect) does, and marks in `cancels`,
@@ -85,7 +85,7 @@ impl<P: Protocol> Client<P> {
     pub async fn connect_cancellable<S>(
         stream: S,
         cancels: Cancels,
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(Self, impl Future<Output = Result<(), Error>> + 'static), Error>
     where
@@ -93,13 +93,13 @@ impl<P: Protocol> Client<P> {
         S::ReadHalf: AsyncRead + 'static,
         S::WriteHalf: AsyncWrite + 'static,
     {
-        Self::open(stream, Some(cancels), build, max_frame).await
+        Self::open(stream, Some(cancels), incarnation, max_frame).await
     }
 
     async fn open<S>(
         stream: S,
         cancels: Option<Cancels>,
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(Self, impl Future<Output = Result<(), Error>> + 'static), Error>
     where
@@ -108,7 +108,7 @@ impl<P: Protocol> Client<P> {
         S::WriteHalf: AsyncWrite + 'static,
     {
         let hello = Hello {
-            build,
+            incarnation,
             protocol: P::NAME.to_owned(),
         };
         let (mut reader, mut writer) = stream.split();

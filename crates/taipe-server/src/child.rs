@@ -15,7 +15,7 @@ use std::thread;
 use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
-use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
@@ -28,8 +28,8 @@ use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunErr
 
 /// Names the starter's pid, which a process checks is its parent's.
 pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
-/// Holds the build id the starter drew, in hex.
-pub(crate) const BUILD_VAR: &str = "TAIPE_BUILD";
+/// Holds the incarnation id the starter drew, in hex.
+pub(crate) const INCARNATION_VAR: &str = "TAIPE_INCARNATION";
 /// Holds the server's static public key, in hex, for the admin server to
 /// put in the credentials it issues.
 pub(crate) const SERVER_KEY_VAR: &str = "TAIPE_SERVER_KEY";
@@ -107,7 +107,7 @@ struct Child {
     process: Process,
     fds: Inherited,
     config: ServerConfig,
-    build: BuildId,
+    incarnation: IncarnationId,
     control: UnixStream,
     mode: Mode,
 }
@@ -124,10 +124,10 @@ impl Child {
         if getppid().map(|pid| pid.as_raw_nonzero().get()) != Some(starter) {
             return Err(ChildError::Orphaned);
         }
-        let build = env::var(BUILD_VAR)
+        let incarnation = env::var(INCARNATION_VAR)
             .ok()
-            .and_then(|hex| BuildId::from_hex(hex).ok())
-            .ok_or(ChildError::Environment(BUILD_VAR))?;
+            .and_then(|hex| IncarnationId::from_hex(hex).ok())
+            .ok_or(ChildError::Environment(INCARNATION_VAR))?;
         let config = read_all(&fds.take_file(fds::CONFIG)?)?;
         let config: ServerConfig = toml::from_str(&String::from_utf8_lossy(&config))
             .map_err(|error| ChildError::Config(error.to_string()))?;
@@ -142,7 +142,7 @@ impl Child {
             process,
             fds,
             config,
-            build,
+            incarnation,
             control,
             mode: if env::var_os(RESTORE_VAR).is_some() {
                 Mode::Restore
@@ -174,21 +174,12 @@ impl Child {
                 crate::ingest(
                     self.config.into_ingest_worker(),
                     &mut front,
-                    self.build,
+                    self.incarnation,
                     frame,
                 )?;
                 Ok(())
             }
-            Process::IngestAcl | Process::QueryAcl => {
-                let mut front = self.fds.take_stream(fds::FRONT)?;
-                let config = if self.process == Process::IngestAcl {
-                    self.config.into_ingest_acl()
-                } else {
-                    self.config.into_query_acl()
-                };
-                crate::acl(config, &mut front, self.build, ServerConfig::CHANNEL_FRAME)?;
-                Ok(())
-            }
+            Process::IngestAcl | Process::QueryAcl => self.run_acl(),
             Process::QueryWorker => {
                 let lanes = (0..self.config.query.worker.lanes.get())
                     .map(|lane| {
@@ -199,7 +190,7 @@ impl Child {
                 crate::query(
                     &self.config.into_query_worker(),
                     lanes,
-                    self.build,
+                    self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
                 )?;
                 Ok(())
@@ -256,6 +247,22 @@ impl Child {
         }
     }
 
+    fn run_acl(mut self) -> Result<(), ChildError> {
+        let mut front = self.fds.take_stream(fds::FRONT)?;
+        let config = if self.process == Process::IngestAcl {
+            self.config.into_ingest_acl()
+        } else {
+            self.config.into_query_acl()
+        };
+        crate::acl(
+            config,
+            &mut front,
+            self.incarnation,
+            ServerConfig::CHANNEL_FRAME,
+        )?;
+        Ok(())
+    }
+
     fn run_front(mut self) -> Result<(), ChildError> {
         let keys = self.take_keys()?;
         let previous: Vec<_> = keys
@@ -295,7 +302,7 @@ impl Child {
                     keys,
                     listener,
                     channels,
-                    self.build,
+                    self.incarnation,
                     frame,
                     stopped,
                 )
@@ -325,7 +332,7 @@ impl Child {
                     keys,
                     listener,
                     channels,
-                    self.build,
+                    self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
                     stopped,
                 )

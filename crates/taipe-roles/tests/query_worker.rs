@@ -19,14 +19,14 @@ use taipe_core::search::{
     CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Interrupt, MAX_CONTEXT, MemoryReaders, Page,
     Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
-use taipe_ipc::{BuildId, Cancels, Client, Error, Unanswered};
+use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
 use taipe_roles::query::{
     Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker,
 };
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
-const BUILD: BuildId = BuildId([3; 32]);
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 /// Makes one doc of each line's text, none of a line that starts with
@@ -517,10 +517,10 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers).serve(&mut theirs, None, BUILD, MAX_FRAME)
+        Worker::new(&mut readers).serve(&mut theirs, None, INCARNATION, MAX_FRAME)
     });
     let (client, driver) =
-        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -555,13 +555,13 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
         let cancels = cancels.clone();
         move || {
             let mut readers = readers(STREAMS, true);
-            Worker::new(&mut readers).serve(&mut theirs, Some(&cancels), BUILD, MAX_FRAME)
+            Worker::new(&mut readers).serve(&mut theirs, Some(&cancels), INCARNATION, MAX_FRAME)
         }
     });
     let (client, driver) = Client::<Queries>::connect_cancellable(
         UnixStream::from_std(ours).unwrap(),
         cancels,
-        BUILD,
+        INCARNATION,
         MAX_FRAME,
     )
     .await

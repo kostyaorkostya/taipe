@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use taipe_core::index::Checkpoint;
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
 use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
-use taipe_ipc::{BuildId, Cancels, serve};
+use taipe_ipc::{Cancels, IncarnationId, serve};
 use tracing::{debug, error};
 
 use super::show::Around;
@@ -29,10 +29,10 @@ impl<'a> Worker<'a> {
         &mut self,
         stream: &mut (impl Read + Write),
         cancels: Option<&Cancels>,
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Queries>(stream, cancels, build, max_frame, |request, reply| {
+        serve::<Queries>(stream, cancels, incarnation, max_frame, |request, reply| {
             dispatch(self, request, reply)
         })
     }

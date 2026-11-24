@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
-use taipe_ipc::{BuildId, Cancels, Client};
+use taipe_ipc::{Cancels, Client, IncarnationId};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
@@ -149,7 +149,7 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 pub fn ingest(
     config: IngestConfig,
     stream: &mut UnixStream,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
@@ -163,8 +163,11 @@ pub fn ingest(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?
-        .serve(stream, build, max_frame)?;
+    ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.serve(
+        stream,
+        incarnation,
+        max_frame,
+    )?;
     Ok(())
 }
 
@@ -223,7 +226,7 @@ pub fn ingest_restoring(
 pub fn query(
     config: &QueryConfig,
     channels: Vec<(UnixStream, Cancels)>,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
     thread::scope(|scope| {
@@ -237,7 +240,7 @@ pub fn query(
                     query::Worker::new(&mut readers).serve(
                         &mut stream,
                         Some(&cancels),
-                        build,
+                        incarnation,
                         max_frame,
                     )
                 })
@@ -264,13 +267,16 @@ pub fn query(
 pub fn acl(
     config: AclConfig,
     stream: &mut (impl Read + Write),
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
-    acl::Server::new(&mut registry, config.acl, jiff::Timestamp::now())
-        .serve(stream, build, max_frame)
+    acl::Server::new(&mut registry, config.acl, jiff::Timestamp::now()).serve(
+        stream,
+        incarnation,
+        max_frame,
+    )
 }
 
 /// The ingest front's channels to its worker and its ACL server.
@@ -313,14 +319,14 @@ pub async fn ingest_front(
     keys: ServerKeys,
     listener: impl Listener,
     channels: IngestFrontChannels,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
     stop: impl Future<Output = ()>,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
-        Client::<Ingest>::connect(channels.worker, build, max_frame).await?;
+        Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
     let worker_driver = compio::runtime::spawn(worker_driver);
-    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
+    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, incarnation, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
     let front = Rc::new(Front::new(config, keys, acl, worker)?);
     front.run(listener, stop).await;
@@ -344,7 +350,7 @@ pub async fn query_front(
     keys: ServerKeys,
     listener: impl Listener,
     channels: QueryFrontChannels,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
     stop: impl Future<Output = ()>,
 ) -> Result<(), FrontError> {
@@ -352,11 +358,11 @@ pub async fn query_front(
     let mut drivers = Vec::new();
     for (stream, cancels) in channels.workers {
         let (worker, driver) =
-            Client::<Queries>::connect_cancellable(stream, cancels, build, max_frame).await?;
+            Client::<Queries>::connect_cancellable(stream, cancels, incarnation, max_frame).await?;
         workers.push(worker);
         drivers.push(compio::runtime::spawn(driver));
     }
-    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, build, max_frame).await?;
+    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, incarnation, max_frame).await?;
     let acl_driver = compio::runtime::spawn(acl_driver);
     let front = Rc::new(query::front::Front::new(config, keys, acl, workers)?);
     front.run(listener, stop).await;

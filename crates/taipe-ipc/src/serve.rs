@@ -8,7 +8,7 @@ use tracing::{debug, debug_span};
 
 use crate::frame::{FrameReader, read_message, write_message};
 use crate::stop::{Cancels, Stop, Unanswered};
-use crate::{Answer, BuildId, Call, Envelope, Error, Hello, Method, Protocol};
+use crate::{Answer, Call, Envelope, Error, Hello, IncarnationId, Method, Protocol};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -33,7 +33,7 @@ const READ_CHUNK: usize = 64 * 1024;
 pub fn serve<P: Protocol>(
     stream: &mut (impl Read + Write),
     cancels: Option<&Cancels>,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
     handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
@@ -41,7 +41,7 @@ pub fn serve<P: Protocol>(
         stream,
         |_, _| Ok(true),
         cancels,
-        build,
+        incarnation,
         max_frame,
         &mut Closure(handle),
     )
@@ -100,11 +100,11 @@ where
 pub fn serve_with<P: Protocol>(
     stream: &mut (impl Read + Write + AsFd),
     cancels: Option<&Cancels>,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
     handler: &mut impl Handler<P>,
 ) -> Result<(), Error> {
-    serve_ticking(stream, readable, cancels, build, max_frame, handler)
+    serve_ticking(stream, readable, cancels, incarnation, max_frame, handler)
 }
 
 /// Serves as [`serve_with`] does, asking `readable` whether a request
@@ -113,12 +113,12 @@ fn serve_ticking<P: Protocol, S: Read + Write>(
     stream: &mut S,
     readable: impl Fn(&S, Duration) -> Result<bool, Error>,
     cancels: Option<&Cancels>,
-    build: BuildId,
+    incarnation: IncarnationId,
     max_frame: usize,
     handler: &mut impl Handler<P>,
 ) -> Result<(), Error> {
     let hello = Hello {
-        build,
+        incarnation,
         protocol: P::NAME.to_owned(),
     };
     let mut out = Vec::new();

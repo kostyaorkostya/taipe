@@ -413,6 +413,12 @@ The server's first process, which makes every listener and channel, runs
 each other process and restarts it.
 _Avoid_: supervisor, parent, launcher
 
+**Incarnation**:
+One run of the starter, with every process it runs, from its start to its
+exit. A restarted process stays in its incarnation; a restarted starter
+begins another.
+_Avoid_: build
+
 **Watchdog**:
 The starter's watch over the indexer: it reads the indexer's heartbeat and
 decides when to restart it and which entry to skip. Not a process of its
@@ -472,8 +478,8 @@ which one calls and the other answers.
 _Avoid_: connection, socket, pipe, lane
 
 **Channel hello**:
-The first thing each end of a channel sends, naming its build and the
-protocol it speaks. A mismatch fails the channel.
+The first thing each end of a channel sends, naming its incarnation and
+the protocol it speaks. A mismatch fails the channel.
 _Avoid_: hello alone
 
 **Control channel**:

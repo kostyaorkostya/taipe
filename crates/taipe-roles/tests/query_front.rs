@@ -22,7 +22,7 @@ use taipe_core::registry::{
 use taipe_core::search::{
     GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
 };
-use taipe_ipc::{BuildId, Cancels, Client};
+use taipe_ipc::{Cancels, Client, IncarnationId};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
@@ -41,7 +41,7 @@ const READER: IdentityId = IdentityId([7; 16]);
 const SEARCHER: IdentityId = IdentityId([8; 16]);
 const OTHER: IdentityId = IdentityId([9; 16]);
 const SERVER: u8 = 42;
-const BUILD: BuildId = BuildId([3; 32]);
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
 
 fn config() -> Config {
@@ -104,11 +104,11 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
             recorded: 256,
         };
         acl::Server::new(&mut reader, config, started)
-            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
     });
     let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Acl>::connect(stream, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     compio::runtime::spawn(driver).detach();
@@ -201,13 +201,13 @@ async fn workers(lanes: usize) -> Vec<Client<Queries>> {
         thread::spawn(move || {
             let mut readers = readers();
             Worker::new(&mut readers)
-                .serve(&mut theirs, Some(&theirs_cancels), BUILD, MAX_FRAME)
+                .serve(&mut theirs, Some(&theirs_cancels), INCARNATION, MAX_FRAME)
                 .unwrap();
         });
         let (client, driver) = Client::<Queries>::connect_cancellable(
             UnixStream::from_std(ours).unwrap(),
             cancels,
-            BUILD,
+            INCARNATION,
             MAX_FRAME,
         )
         .await

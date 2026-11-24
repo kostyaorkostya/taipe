@@ -26,7 +26,7 @@ use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
 use strum::{IntoStaticStr, VariantArray};
 use taipe_core::log::StorageError;
-use taipe_ipc::{BuildId, CANCEL_SLOTS};
+use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
-use crate::child::{BUILD_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
+use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
@@ -141,7 +141,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>, mode: Mode) 
 }
 
 /// What every process of a run shares: the configuration, the keys, the
-/// listeners and the build id.
+/// listeners and the incarnation id.
 struct Shared {
     config: ServerConfig,
     config_fd: OwnedFd,
@@ -159,7 +159,7 @@ struct Shared {
     admin: Option<(UnixListener, Option<PathBuf>)>,
     /// The backup socket, and its path if the starter bound it.
     backup: Option<(UnixListener, Option<PathBuf>)>,
-    build: BuildId,
+    incarnation: IncarnationId,
     mode: Mode,
 }
 
@@ -307,8 +307,8 @@ impl Starter {
         }
         let chaos = Self::chaos(&config, cgroups.as_ref())?;
         let config_fd = sealed_copy(text.as_bytes())?;
-        let mut build = [0; 32];
-        getrandom::fill(&mut build).map_err(io::Error::other)?;
+        let mut incarnation = [0; 32];
+        getrandom::fill(&mut incarnation).map_err(io::Error::other)?;
         let shared = Shared {
             config,
             config_fd,
@@ -318,7 +318,7 @@ impl Starter {
             query,
             admin,
             backup,
-            build: BuildId(build),
+            incarnation: IncarnationId(incarnation),
             mode,
         };
         let has_admin = shared.admin.is_some();
@@ -1025,7 +1025,7 @@ impl Starter {
             .args(["process", role.name()])
             .env("TAIPE_FDS", listed)
             .env(STARTER_VAR, getpid().as_raw_nonzero().get().to_string())
-            .env(BUILD_VAR, hex::encode(self.shared.build.0))
+            .env(INCARNATION_VAR, hex::encode(self.shared.incarnation.0))
             .env(SERVER_KEY_VAR, hex::encode(self.shared.public_key))
             .stdin(Stdio::null());
         if self.shared.mode == Mode::Restore {

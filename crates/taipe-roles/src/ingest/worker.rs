@@ -6,7 +6,7 @@ use taipe_core::log::{
     self, Appended, End, LogWrite, Logs, StorageError, TopicId, Trained, section,
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
-use taipe_ipc::{BuildId, Handler, Reply, Sent, serve_with};
+use taipe_ipc::{Handler, IncarnationId, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use tracing::{debug, error, info, warn};
 
@@ -231,10 +231,10 @@ impl<'a> Worker<'a> {
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write + std::os::fd::AsFd),
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve_with(stream, None, build, max_frame, self)
+        serve_with(stream, None, incarnation, max_frame, self)
     }
 
     /// Reads the registry again and, if it changed or the last sync failed,

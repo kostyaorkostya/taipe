@@ -31,7 +31,7 @@ other front. Only the admin server, behind the admin socket, can.
   Every process of a run is one build
   ([ADR 0026](0026-starter-reexecs-itself-with-named-descriptors.md)), so
   these messages follow no evolution rules. Each channel opens with a
-  channel hello naming the build id and the protocol, and a mismatch is a
+  channel hello naming the incarnation id and the protocol, and a mismatch is a
   hard error.
 - `SOCK_SEQPACKET` channels. A record could not exceed the socket's send
   buffer, and a line can, so channels are `SOCK_STREAM` with a length

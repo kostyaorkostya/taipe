@@ -17,7 +17,7 @@ use taipe_core::log::{
 };
 use taipe_core::registry::{Access, Capabilities, Change, Denied, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search};
-use taipe_ipc::{BuildId, CANCEL_SLOTS, Cancels, Client};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::handover::MemoryHandover;
@@ -45,7 +45,7 @@ use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
-const BUILD: BuildId = BuildId([3; 32]);
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 fn lines(log: &mut dyn log::LogWrite, path: &str, lines: &[&str]) {
@@ -107,9 +107,9 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         ingest: ingest_config(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || ingest(config, &mut theirs, BUILD, MAX_FRAME));
+    let server = thread::spawn(move || ingest(config, &mut theirs, INCARNATION, MAX_FRAME));
     let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -158,9 +158,9 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
         ingest: ingest_config(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || ingest(config, &mut theirs, BUILD, MAX_FRAME));
+    let server = thread::spawn(move || ingest(config, &mut theirs, INCARNATION, MAX_FRAME));
     let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -231,12 +231,13 @@ async fn query_searches_and_shows_from_sqlite() {
         data: data.path().to_owned(),
     };
     let (ours, theirs) = query_channels(2);
-    let server = thread::spawn(move || taipe_server::query(&config, theirs, BUILD, MAX_FRAME));
+    let server =
+        thread::spawn(move || taipe_server::query(&config, theirs, INCARNATION, MAX_FRAME));
     let mut clients = Vec::new();
     let mut drivers = Vec::new();
     for (stream, cancels) in ours {
         let (client, driver) =
-            Client::<Queries>::connect_cancellable(stream, cancels, BUILD, MAX_FRAME)
+            Client::<Queries>::connect_cancellable(stream, cancels, INCARNATION, MAX_FRAME)
                 .await
                 .unwrap();
         clients.push(client);
@@ -707,9 +708,10 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
         },
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || taipe_server::acl(config, &mut theirs, BUILD, MAX_FRAME));
+    let server =
+        thread::spawn(move || taipe_server::acl(config, &mut theirs, INCARNATION, MAX_FRAME));
     let (client, driver) =
-        Client::<Acl>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+        Client::<Acl>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -847,7 +849,8 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         checkpoints: Checkpoints::default(),
         ingest: ingest_config(),
     };
-    let worker = thread::spawn(move || ingest(ingest_config, &mut worker_theirs, BUILD, MAX_FRAME));
+    let worker =
+        thread::spawn(move || ingest(ingest_config, &mut worker_theirs, INCARNATION, MAX_FRAME));
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
     let acl_config = AclConfig {
         data: data.path().to_owned(),
@@ -857,8 +860,9 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             recorded: 256,
         },
     };
-    let acl_server =
-        thread::spawn(move || taipe_server::acl(acl_config, &mut acl_theirs, BUILD, MAX_FRAME));
+    let acl_server = thread::spawn(move || {
+        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+    });
 
     let key = ServerKey::new(Zeroizing::new([42; 32]));
     let server_public = *key.public();
@@ -873,7 +877,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         key.into(),
         arrivals.clone(),
         channels,
-        BUILD,
+        INCARNATION,
         MAX_FRAME,
         async {
             let _ = stopped.await;
@@ -1016,7 +1020,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let config = QueryConfig {
         data: data.path().to_owned(),
     };
-    let worker = thread::spawn(move || taipe_server::query(&config, worker_ends, BUILD, MAX_FRAME));
+    let worker =
+        thread::spawn(move || taipe_server::query(&config, worker_ends, INCARNATION, MAX_FRAME));
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
     let acl_config = AclConfig {
         data: data.path().to_owned(),
@@ -1026,8 +1031,9 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             recorded: 256,
         },
     };
-    let acl_server =
-        thread::spawn(move || taipe_server::acl(acl_config, &mut acl_theirs, BUILD, MAX_FRAME));
+    let acl_server = thread::spawn(move || {
+        taipe_server::acl(acl_config, &mut acl_theirs, INCARNATION, MAX_FRAME)
+    });
 
     let key = ServerKey::new(Zeroizing::new([42; 32]));
     let server_public = *key.public();
@@ -1042,7 +1048,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         key.into(),
         arrivals.clone(),
         channels,
-        BUILD,
+        INCARNATION,
         MAX_FRAME,
         async {
             let _ = stopped.await;

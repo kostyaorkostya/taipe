@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, Submitted};
-pub use hello::{BuildId, Hello};
+pub use hello::{Hello, IncarnationId};
 pub use serve::{Handler, Reply, Sent, serve, serve_with};
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
 
@@ -51,7 +51,7 @@ pub enum Error {
     #[error("stream ended inside a frame")]
     Truncated,
     /// `received` is `None` if the peer's hello was malformed: shorter than
-    /// a build id, or naming its protocol in bytes that are not UTF-8.
+    /// an incarnation id, or naming its protocol in bytes that are not UTF-8.
     #[error(
         "peer is {}, expected {expected}",
         received.as_ref().map_or_else(|| "a malformed hello".to_owned(), ToString::to_string)

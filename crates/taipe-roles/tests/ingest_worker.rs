@@ -15,7 +15,7 @@ use taipe_core::log::{
 
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
-use taipe_ipc::{BuildId, Client};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_redact::Rule;
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{
@@ -24,7 +24,7 @@ use taipe_roles::ingest::{
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
-const BUILD: BuildId = BuildId([3; 32]);
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 fn rules() -> Vec<Rule> {
@@ -517,7 +517,7 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
         let mut handover = MemoryHandover::default();
         let served = Worker::new(&mut logs, &mut registry, &mut handover, config())
             .unwrap()
-            .serve(&mut theirs, BUILD, MAX_FRAME);
+            .serve(&mut theirs, INCARNATION, MAX_FRAME);
         (logs, served)
     });
     (UnixStream::from_std(ours).unwrap(), server)
@@ -526,7 +526,7 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
 #[compio::test]
 async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let (stream_end, server) = start(&[TOPIC]);
-    let (client, driver) = Client::<Ingest>::connect(stream_end, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Ingest>::connect(stream_end, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -565,7 +565,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
 #[compio::test]
 async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() {
     let (stream_end, server) = start(&[TOPIC]);
-    let (client, driver) = Client::<Ingest>::connect(stream_end, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Ingest>::connect(stream_end, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -839,11 +839,11 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
         let mut handover = MemoryHandover::default();
         let served = Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
-            .serve(&mut theirs, BUILD, MAX_FRAME);
+            .serve(&mut theirs, INCARNATION, MAX_FRAME);
         (logs, served)
     });
     let (client, driver) =
-        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), BUILD, MAX_FRAME)
+        Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
             .unwrap();
     let driver = compio::runtime::spawn(driver);

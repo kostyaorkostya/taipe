@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
-use taipe_ipc::{BuildId, serve};
+use taipe_ipc::{IncarnationId, serve};
 use tracing::{debug, error};
 
 use super::{Acl, AclError, Authorize, Hello, Refused, Service, dispatch};
@@ -120,10 +120,10 @@ impl<'a> Server<'a> {
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write),
-        build: BuildId,
+        incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Acl>(stream, None, build, max_frame, |request, reply| {
+        serve::<Acl>(stream, None, incarnation, max_frame, |request, reply| {
             dispatch(self, request, reply)
         })
     }

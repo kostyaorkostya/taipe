@@ -22,7 +22,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{BuildId, Client};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
@@ -42,7 +42,7 @@ const OTHER_WRITER: IdentityId = IdentityId([9; 16]);
 const OTHER_TOPIC: TopicId = TopicId([2; 16]);
 const OTHER_TOPIC_WRITER: IdentityId = IdentityId([10; 16]);
 const SERVER: u8 = 42;
-const BUILD: BuildId = BuildId([3; 32]);
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 21;
 const CONFIG: Config = Config {
     line_ceiling: NonZeroU64::new(1 << 20).unwrap(),
@@ -133,11 +133,11 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
             recorded: 256,
         };
         acl::Server::new(&mut reader, config, started)
-            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
     });
     let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Acl>::connect(stream, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     compio::runtime::spawn(driver).detach();
@@ -178,7 +178,7 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
         };
         Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
-            .serve(&mut theirs, BUILD, MAX_FRAME)
+            .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
         logs
     });
@@ -186,7 +186,7 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
 }
 
 async fn front_over<L>(stream: UnixStream, served: Served<L>) -> (Rc<Front>, Running<L>) {
-    let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -206,7 +206,7 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
     let registry = registry();
     let acl = acl_server(&registry).await;
     let (stream, served) = worker();
-    let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
@@ -1019,7 +1019,7 @@ fn a_budget_too_small_for_two_windows_is_refused() {
     };
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (stream, _served) = worker();
-        let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+        let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
             .await
             .unwrap();
         compio::runtime::spawn(driver).detach();
@@ -1222,14 +1222,14 @@ async fn stalled_front(config: Config) -> Rc<Front> {
     let acl = acl_server(&registry).await;
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     thread::spawn(move || {
-        let _ = taipe_ipc::serve::<Ingest>(&mut theirs, None, BUILD, MAX_FRAME, |_, _| {
+        let _ = taipe_ipc::serve::<Ingest>(&mut theirs, None, INCARNATION, MAX_FRAME, |_, _| {
             loop {
                 thread::park();
             }
         });
     });
     let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Ingest>::connect(stream, BUILD, MAX_FRAME)
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     compio::runtime::spawn(driver).detach();
