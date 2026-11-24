@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::{Checkpointer, SqliteIndex, SqliteReader, create_index, index_path, l
 pub struct SqliteIndexes {
     data: PathBuf,
     topics: BTreeMap<TopicId, Opened>,
+    replaced: BTreeSet<TopicId>,
 }
 
 struct Opened {
@@ -32,6 +33,7 @@ impl SqliteIndexes {
         Self {
             data: data.into(),
             topics: BTreeMap::new(),
+            replaced: BTreeSet::new(),
         }
     }
 
@@ -64,6 +66,7 @@ impl SqliteIndexes {
             && layout::file_id(&log_path(&self.data, topic))? != Some(opened.file)
         {
             self.topics.remove(&topic);
+            self.replaced.insert(topic);
         }
         Ok(())
     }
@@ -100,6 +103,7 @@ impl Indexes for SqliteIndexes {
         Ok(Indexing {
             log: &opened.log,
             index: &mut opened.index,
+            replaced: self.replaced.remove(&topic),
         })
     }
 
@@ -202,7 +206,11 @@ mod tests {
             &["one\n"],
         );
         let mut topics = SqliteIndexes::new(data.path());
-        assert_eq!(topics.open(TOPIC).unwrap().log.end().unwrap().lsn, Lsn(1));
+        let opened = topics.open(TOPIC).unwrap();
+        assert_eq!(
+            (opened.log.end().unwrap().lsn, opened.replaced),
+            (Lsn(1), false)
+        );
         topics.grown(TOPIC).unwrap();
 
         push(
@@ -213,7 +221,12 @@ mod tests {
         );
         logs.move_staged(TOPIC).unwrap();
         assert!(topics.grown(TOPIC).unwrap());
-        assert_eq!(topics.open(TOPIC).unwrap().log.end().unwrap().lsn, Lsn(2));
+        let opened = topics.open(TOPIC).unwrap();
+        assert_eq!(
+            (opened.log.end().unwrap().lsn, opened.replaced),
+            (Lsn(2), true)
+        );
+        assert!(!topics.open(TOPIC).unwrap().replaced);
     }
 
     #[test]

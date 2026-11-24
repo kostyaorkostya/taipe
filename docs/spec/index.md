@@ -107,8 +107,9 @@ version (`VERSION` in `crates/taipe-parsers/src/lib.rs`). An index without
 a header has position LSN 0.
 
 The index is a database of its own, so a power loss can leave it ahead of
-the log. Before its first step on a topic, the indexer recovers the index
-against the log:
+the log. Before its first step on a topic, and again once another log
+took the place of the one it read, as an unarchive's does
+([backup.md](backup.md)), the indexer recovers the index against the log:
 
 1. A missing header, another seed (another topic's log) or another
    parsers' version empties the index and starts it over at LSN 0 under the

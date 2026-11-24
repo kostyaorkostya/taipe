@@ -280,8 +280,12 @@ fn turn(
     topics: &mut dyn Indexes,
     watchdog: &dyn Watchdog,
 ) -> Result<bool, IndexError> {
-    let Indexing { log, index } = topics.open(topic)?;
-    if !state.recovered {
+    let Indexing {
+        log,
+        index,
+        replaced,
+    } = topics.open(topic)?;
+    if !state.recovered || replaced {
         watchdog.beat(None);
         indexer.recover(log, index)?;
         state.recovered = true;

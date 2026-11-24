@@ -244,6 +244,18 @@ fn a_restarted_indexer_rewinds_an_index_ahead_of_a_rolled_back_log() {
 }
 
 #[test]
+fn a_running_indexer_recovers_a_log_replaced_by_another() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    let mut scheduler = scheduler(16);
+    settle(&mut scheduler, &mut topics, &Unwatched);
+
+    topics.insert(A, log_of(A, &["a1", "x2"]));
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(texts(&topics, A), ["a1", "x2"]);
+}
+
+#[test]
 fn a_running_indexer_rewinds_once_a_rolled_back_log_grows_past_it() {
     let mut topics = MemoryIndexes::default();
     topics.insert(A, log_of(A, &["a1", "a2", "a3"]));

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{IndexWrite, MemoryIndex};
 use crate::log::{LogRead, MemoryLog, StorageError, TopicId};
@@ -50,6 +50,9 @@ pub trait Indexes {
 pub struct Indexing<'a> {
     pub log: &'a dyn LogRead,
     pub index: &'a mut dyn IndexWrite,
+    /// Whether another log took the place of the one the topic was opened
+    /// with before, so that the index is to be recovered against it.
+    pub replaced: bool,
 }
 
 /// Reference implementation of [`Indexes`]: the logs inserted in it, with an
@@ -58,11 +61,15 @@ pub struct Indexing<'a> {
 pub struct MemoryIndexes {
     logs: BTreeMap<TopicId, MemoryLog>,
     indexes: BTreeMap<TopicId, MemoryIndex>,
+    replaced: BTreeSet<TopicId>,
 }
 
 impl MemoryIndexes {
+    /// Inserts `log` as the log of `topic`, in place of the one it had.
     pub fn insert(&mut self, topic: TopicId, log: MemoryLog) {
-        self.logs.insert(topic, log);
+        if self.logs.insert(topic, log).is_some() {
+            self.replaced.insert(topic);
+        }
     }
 
     /// Removes the log of `topic`, as its writer does, leaving its index.
@@ -93,6 +100,7 @@ impl Indexes for MemoryIndexes {
         Ok(Indexing {
             log,
             index: self.indexes.entry(topic).or_default(),
+            replaced: self.replaced.remove(&topic),
         })
     }
 
