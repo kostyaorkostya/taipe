@@ -8,12 +8,12 @@ use taipe_core::log::{self, IdentityId, TopicId};
 use taipe_core::registry::Denied;
 use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{BuildId, Method, Protocol, serve};
+use taipe_ipc::{IncarnationId, Method, Protocol, serve};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::query::{self, Queries};
 
-const BUILD: BuildId = BuildId([1; 32]);
+const INCARNATION: IncarnationId = IncarnationId([1; 32]);
 const MAX: usize = 1 << 16;
 
 struct Fuzz;
@@ -105,7 +105,7 @@ impl Write for Stream {
 fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
     let mut input = Vec::new();
     write_frame(&mut input, MAX, |out| {
-        out.extend_from_slice(&BUILD.0);
+        out.extend_from_slice(&INCARNATION.0);
         out.extend_from_slice(P::NAME.as_bytes());
         Ok(())
     })
@@ -140,28 +140,28 @@ fuzz_target!(|data: &[u8]| {
         0 => serve::<Ingest>(
             &mut stream::<Ingest>(control, rest),
             None,
-            BUILD,
+            INCARNATION,
             MAX,
             |request, reply| ingest::dispatch(&mut Refuse, request, reply),
         ),
         1 => serve::<Queries>(
             &mut stream::<Queries>(control, rest),
             None,
-            BUILD,
+            INCARNATION,
             MAX,
             |request, reply| query::dispatch(&mut Refuse, request, reply),
         ),
         2 => serve::<Acl>(
             &mut stream::<Acl>(control, rest),
             None,
-            BUILD,
+            INCARNATION,
             MAX,
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
         _ => serve::<Fuzz>(
             &mut stream::<Fuzz>(control, rest),
             None,
-            BUILD,
+            INCARNATION,
             MAX,
             |request, reply| reply.answer(request, |request| request),
         ),
