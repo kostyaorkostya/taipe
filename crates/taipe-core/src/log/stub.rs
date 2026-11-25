@@ -731,6 +731,18 @@ mod tests {
         assert_eq!(prover.finish(), None);
     }
 
+    #[test]
+    fn a_prover_makes_a_stub_that_fills_its_budget_exactly() {
+        let line = line(3040, 0);
+        let mut prover = Prover::new(2048);
+        prover.update(&line);
+        let stub = prover
+            .finish()
+            .expect("a stub of 2048 bytes fits a budget of 2048");
+        assert_eq!(stub.cuts().data_len(), 2048);
+        assert_eq!(stub.digest(), Digest::of(&line));
+    }
+
     proptest! {
         #[test]
         fn any_cuts_give_blake3_s_hash_of_the_line(
@@ -877,6 +889,10 @@ mod tests {
                 prop_assert!(cuts.chaining_value_count() <= most);
                 prop_assert!(cuts.chaining_value_count() <= Cuts::MAX_CHAINING_VALUES);
                 prop_assert!(cuts.data_len() < len);
+                prop_assert_eq!(
+                    cuts.data_len(),
+                    prefix + suffix + cuts.chaining_value_count() as u64 * 32
+                );
                 let covered: u64 = subtrees(prefix, at).map(|(_, len)| len).sum();
                 prop_assert_eq!(covered, at - prefix);
             }
