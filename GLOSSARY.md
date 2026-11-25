@@ -395,7 +395,8 @@ the backup server, to read and write topics' logs for backups, restores,
 archiving and unarchiving.
 
 **Fencing**:
-A newer ingest connection of an identity ending the identity's older ones.
+An ingest connection of an identity ending the identity's connections
+whose hello is older than its own.
 
 **Memory budget**:
 The memory an ingest front may hold for requests it has read and not yet

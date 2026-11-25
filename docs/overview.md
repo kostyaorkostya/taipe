@@ -182,8 +182,8 @@ Index and search:
 
 Wire:
 
-- The server sends nothing on a connection before it has accepted the
-  hello, and never reacts to a bad one ([spec/wire.md](spec/wire.md),
+- The server sends nothing on a connection before it has admitted the
+  hello or told it busy, and never reacts to a bad one ([spec/wire.md](spec/wire.md),
   [ADR 0017](decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md),
   [ADR 0020](decisions/0020-unobservable-wire.md)).
 - No length goes on the wire in the clear ([spec/wire.md](spec/wire.md),

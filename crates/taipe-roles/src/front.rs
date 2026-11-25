@@ -1,7 +1,7 @@
 //! What the ingest and query fronts share: accepting connections, capping
 //! and timing their handshakes, passing hellos on to the key holder and
-//! tickets to the ACL server, sealing and opening frames, and draining when
-//! the front stops.
+//! tickets to the ACL server, telling the ACL server which connections
+//! closed, sealing and opening frames, and draining when the front stops.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -26,11 +26,12 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_ipc::{Client, Unanswered};
+use taipe_wire::auth::{ConnectionId, Ticket};
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
 use tracing::{debug, warn};
 
-use crate::acl::{Acl, Admit, Refused};
+use crate::acl::{Acl, Admit, Admitted, Closed, Refused};
 use crate::key_holder::{Handshake, Handshaken, KeyHolder};
 
 /// Bytes read from an established connection at once.
@@ -217,7 +218,7 @@ pub(crate) struct Gate {
     /// The public keys of the server's keys, the primary key first.
     keys: Vec<[u8; KEY_LEN]>,
     key_holder: Rc<KeyHolderCalls>,
-    acl: Client<Acl>,
+    fences: Rc<Fences>,
     accepting: Accepting,
     handshake_timeout: Duration,
     /// Fired when the front stops: handshakes in progress end, and a
@@ -243,7 +244,10 @@ impl Gate {
         Self {
             keys,
             key_holder: KeyHolderCalls::new(key_holder),
-            acl,
+            fences: Rc::new(Fences {
+                acl,
+                connections: RefCell::default(),
+            }),
             accepting,
             handshake_timeout: accepting.handshake_timeout(),
             stopping: CancelToken::new(),
@@ -254,7 +258,7 @@ impl Gate {
     }
 
     pub fn acl(&self) -> &Client<Acl> {
-        &self.acl
+        &self.fences.acl
     }
 
     /// Returns how long one write to a client may take.
@@ -274,15 +278,25 @@ impl Gate {
 pub(crate) trait Front: 'static {
     fn gate(&self) -> &Gate;
 
-    /// Serves the connection of `identity`, whose handshake just completed,
-    /// until it ends. `reply` is handshake message 2, to send before the
-    /// first frame.
+    /// Serves the connection of `identity`, whose handshake just completed
+    /// and which the ACL server recorded, until it ends. `reply` is handshake
+    /// message 2, to send before the first frame.
     fn established(
         &self,
         identity: IdentityId,
+        recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
         reader: impl AsyncRead,
+        writer: impl AsyncWrite,
+    ) -> impl Future<Output = io::Result<()>>;
+
+    /// Sends `reply`, handshake message 2, to a connection over a cap on
+    /// connections, then ends it as busy.
+    fn busy(
+        &self,
+        transport: Transport,
+        reply: Vec<u8>,
         writer: impl AsyncWrite,
     ) -> impl Future<Output = io::Result<()>>;
 
@@ -388,11 +402,16 @@ pub(crate) trait Front: 'static {
                 Either::Left((Err(_), _)) | Either::Right(_) => None,
             };
             drop(slot);
-            let Some((identity, transport, reply)) = established else {
+            let Some((admission, transport, reply)) = established else {
                 return Ok(());
             };
-            self.established(identity, transport, reply, reader, writer)
-                .await
+            match admission {
+                Admission::Accepted { identity, recorded } => {
+                    self.established(identity, recorded, transport, reply, reader, writer)
+                        .await
+                }
+                Admission::Busy => self.busy(transport, reply, writer).await,
+            }
         };
         match select(pin!(served), gate.aborting.clone().wait()).await {
             Either::Left((served, _)) => served,
@@ -403,9 +422,9 @@ pub(crate) trait Front: 'static {
 
 impl Gate {
     /// Reads the client's hello and, once the key holder answers it and the
-    /// ACL server admits its ticket, returns the identity with the transport
-    /// and message 2. A hello that is bad or refused, or after which the
-    /// client sends bytes before its reply, gets no reply:
+    /// ACL server answers its ticket and does not refuse it, returns the ACL
+    /// server's answer with the transport and message 2. A hello that is bad or refused,
+    /// or after which the client sends bytes before its reply, gets no reply:
     /// everything after it is read and discarded until the client hangs up,
     /// when this returns `None`.
     async fn handshake(
@@ -491,14 +510,14 @@ impl Gate {
             debug!("bytes arrived after a hello, before its reply");
             return Outcome::Discard;
         }
-        match self.acl.call(Admit { ticket }).await {
+        match self.admit(ticket).await {
             Ok(Ok(_)) if passed() => {
                 debug!("bytes arrived after a hello, before its reply");
                 Outcome::Discard
             }
-            Ok(Ok(identity)) => {
+            Ok(Ok(admission)) => {
                 let (transport, reply) = answer.into_parts();
-                Outcome::Established(Box::new((identity, transport, reply)))
+                Outcome::Established(Box::new((admission, transport, reply)))
             }
             Ok(Err(Refused)) => {
                 debug!("hello refused");
@@ -509,6 +528,149 @@ impl Gate {
                 Outcome::Discard
             }
         }
+    }
+
+    /// Asks the ACL server to admit `ticket` on a task of its own, which
+    /// runs to the answer even once nobody waits for it, so that a connection
+    /// the ACL server records is reported closed whatever became of its
+    /// handshake.
+    fn admit(
+        &self,
+        ticket: Ticket,
+    ) -> impl Future<Output = Result<Result<Admission, Refused>, taipe_ipc::Error>> + use<> {
+        let connection = ticket.connection;
+        let fence = self.fences.admitting(connection);
+        let call = self.fences.acl.call(Admit { ticket });
+        let fences = Rc::clone(&self.fences);
+        let (answer, answered) = oneshot::channel();
+        compio::runtime::spawn(async move {
+            let _ = answer.send(fences.admitted(connection, fence, call.await));
+        })
+        .detach();
+        async move {
+            answered
+                .await
+                .expect("a ticket being admitted runs while anyone waits for its answer")
+        }
+    }
+}
+
+/// What the ACL server answered a ticket it did not refuse, as the front
+/// holds it.
+enum Admission {
+    Accepted {
+        identity: IdentityId,
+        recorded: Recorded,
+    },
+    Busy,
+}
+
+/// Each connection whose ticket is with the ACL server or was accepted, with
+/// the token that fencing it cancels, and the channel to the ACL server.
+struct Fences {
+    acl: Client<Acl>,
+    connections: RefCell<HashMap<ConnectionId, CancelToken>>,
+}
+
+impl Fences {
+    /// Lists `connection` before its ticket is passed on, so that an answer
+    /// fencing it finds it whichever of the two answers is taken first.
+    fn admitting(&self, connection: ConnectionId) -> CancelToken {
+        let fence = CancelToken::new();
+        self.connections
+            .borrow_mut()
+            .insert(connection, fence.clone());
+        fence
+    }
+
+    /// Takes the ACL server's `answer` to the ticket of `connection`, listed
+    /// with `fence`: cancels the fence of each connection an acceptance
+    /// fences, and keeps `connection` listed only if it is accepted.
+    fn admitted(
+        self: &Rc<Self>,
+        connection: ConnectionId,
+        fence: CancelToken,
+        answer: Result<Result<Admitted, Refused>, taipe_ipc::Error>,
+    ) -> Result<Result<Admission, Refused>, taipe_ipc::Error> {
+        let admission = match answer {
+            Ok(Ok(Admitted::Accepted { identity, fenced })) => {
+                let connections = self.connections.borrow();
+                for fence in fenced.iter().filter_map(|fenced| connections.get(fenced)) {
+                    fence.clone().cancel();
+                }
+                return Ok(Ok(Admission::Accepted {
+                    identity,
+                    recorded: Recorded {
+                        fences: Rc::clone(self),
+                        connection,
+                        fence,
+                    },
+                }));
+            }
+            Ok(Ok(Admitted::Busy)) => Ok(Ok(Admission::Busy)),
+            Ok(Err(refused)) => Ok(Err(refused)),
+            Err(error) => Err(error),
+        };
+        self.connections.borrow_mut().remove(&connection);
+        admission
+    }
+}
+
+/// A connection the ACL server recorded, until it is dropped, which tells
+/// the ACL server that it closed.
+pub(crate) struct Recorded {
+    fences: Rc<Fences>,
+    connection: ConnectionId,
+    fence: CancelToken,
+}
+
+impl Recorded {
+    /// Returns the id the key holder drew for the connection.
+    pub fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+
+    /// Returns once the ACL server has fenced the connection.
+    pub async fn fenced(&self) {
+        self.fence.clone().wait().await;
+    }
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        self.fences
+            .connections
+            .borrow_mut()
+            .remove(&self.connection);
+        // The call is queued before `call` returns, and dropping its answer
+        // cancels nothing on a client connected without a cancels table.
+        drop(self.fences.acl.call(Closed {
+            connection: self.connection,
+        }));
+    }
+}
+
+/// Lists a front's connection for closing until it is dropped, which
+/// happens too when a drain that timed out drops the connection's task.
+pub(crate) struct Listed<'a, S> {
+    connections: &'a RefCell<HashMap<ConnectionId, Rc<Connection<S>>>>,
+    id: ConnectionId,
+}
+
+impl<'a, S> Listed<'a, S> {
+    pub fn new(
+        connections: &'a RefCell<HashMap<ConnectionId, Rc<Connection<S>>>>,
+        id: ConnectionId,
+        connection: &Rc<Connection<S>>,
+    ) -> Self {
+        connections.borrow_mut().insert(id, Rc::clone(connection));
+        Self { connections, id }
+    }
+}
+
+impl<S> Drop for Listed<'_, S> {
+    fn drop(&mut self) {
+        self.connections.borrow_mut().remove(&self.id);
     }
 }
 
@@ -583,9 +745,9 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// An admitted connection: its identity, its transport, and message 2, to
-/// send before the first frame.
-type Established = (IdentityId, Transport, Vec<u8>);
+/// An admitted connection: what the ACL server admitted it as, its
+/// transport, and message 2, to send before the first frame.
+type Established = (Admission, Transport, Vec<u8>);
 
 /// What one hello the front passed on came to.
 enum Outcome {
@@ -685,22 +847,6 @@ pub(crate) async fn until(event: &Event, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// Counts a connection as open until it is dropped.
-pub(crate) struct OpenGuard<'a>(&'a Cell<usize>);
-
-impl<'a> OpenGuard<'a> {
-    pub fn new(open: &'a Cell<usize>) -> Self {
-        open.set(open.get() + 1);
-        Self(open)
-    }
-}
-
-impl Drop for OpenGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
-}
-
 /// A protocol's server end of one connection, as a sans-IO state machine.
 pub(crate) trait Session {
     /// Why the server ends a connection.
@@ -736,6 +882,10 @@ pub(crate) struct Connection<S> {
 }
 
 impl<S: Session> Connection<S> {
+    /// How long the last message of a connection cut short may take to
+    /// write: about what a socket with room takes at once.
+    const CUT_WRITE: Duration = Duration::from_millis(100);
+
     pub fn new(server: S, transport: Transport, reply: Vec<u8>) -> Self {
         Self {
             server: RefCell::new(server),
@@ -810,6 +960,19 @@ impl<S: Session> Connection<S> {
         }
     }
 
+    /// Cuts the connection short, once its tasks are dropped, with `ended`,
+    /// a server holding only its last message: whatever the connection still
+    /// had to send is dropped. Writes that message and shuts `writer`,
+    /// unless a frame was being written when the tasks were dropped. Fails
+    /// if the socket does not take the message within [`Self::CUT_WRITE`].
+    pub async fn cut(&self, ended: S, writer: impl AsyncWrite) -> io::Result<()> {
+        *self.server.borrow_mut() = ended;
+        if self.sending.get() != 0 {
+            return Ok(());
+        }
+        self.write(writer, Self::CUT_WRITE).await
+    }
+
     /// Writes the server's output, sealed into frames, until it finishes,
     /// then shuts `writer`. Fails once one write takes longer than
     /// `timeout`, as for a client that stopped reading.
@@ -856,5 +1019,203 @@ impl<S: Session> Connection<S> {
                 writable.await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use taipe_ipc::{IncarnationId, Monotonic};
+    use taipe_wire::auth::TicketKey;
+    use taipe_wire::ingest::{self, Budget, IngestServer, Reason};
+    use taipe_wire::noise::{ClientHandshake, ServerKey};
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::acl::Request;
+    use crate::key_holder;
+
+    const INCARNATION: IncarnationId = IncarnationId([3; 32]);
+    const MAX_FRAME: usize = 1 << 16;
+    const OLDER: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+    const NEWER: ConnectionId = ConnectionId([2; ConnectionId::LEN]);
+
+    /// Returns fences on an ACL server that answers each `Closed`, is asked
+    /// nothing else, and tells the test which connection each names.
+    async fn fences() -> (Rc<Fences>, mpsc::Receiver<ConnectionId>) {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let (closed_tx, closed) = mpsc::channel();
+        thread::spawn(move || {
+            taipe_ipc::serve::<Acl>(
+                &mut theirs,
+                None,
+                INCARNATION,
+                MAX_FRAME,
+                |request, reply| match request {
+                    Request::Closed(closed) => {
+                        let _ = closed_tx.send(closed.connection);
+                        reply.answer(closed, |_| ())
+                    }
+                    request => panic!("{request:?} is not a closed"),
+                },
+            )
+        });
+        let stream = compio::net::UnixStream::from_std(ours).unwrap();
+        let (acl, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+        compio::runtime::spawn(driver).detach();
+        let fences = Rc::new(Fences {
+            acl,
+            connections: RefCell::default(),
+        });
+        (fences, closed)
+    }
+
+    /// Waits for the ACL server to be told `count` connections closed, and
+    /// returns them in the order told.
+    async fn told_closed(closed: &mpsc::Receiver<ConnectionId>, count: usize) -> Vec<ConnectionId> {
+        let told = async {
+            let mut told = Vec::new();
+            while told.len() < count {
+                match closed.try_recv() {
+                    Ok(connection) => told.push(connection),
+                    Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+            told
+        };
+        compio::time::timeout(Duration::from_secs(10), told)
+            .await
+            .expect("the ACL server is told within the limit")
+    }
+
+    fn accepted(fenced: Vec<ConnectionId>) -> Admitted {
+        Admitted::Accepted {
+            identity: IdentityId([7; 16]),
+            fenced,
+        }
+    }
+
+    fn recorded(admission: Result<Result<Admission, Refused>, taipe_ipc::Error>) -> Recorded {
+        let Ok(Ok(Admission::Accepted { recorded, .. })) = admission else {
+            panic!("the connection is not accepted");
+        };
+        recorded
+    }
+
+    #[compio::test]
+    async fn an_answer_fencing_a_connection_whose_own_answer_is_taken_later_fences_it() {
+        let (fences, closed) = fences().await;
+        let older = fences.admitting(OLDER);
+        let newer = fences.admitting(NEWER);
+        let newer = recorded(fences.admitted(NEWER, newer, Ok(Ok(accepted(vec![OLDER])))));
+        let older = recorded(fences.admitted(OLDER, older, Ok(Ok(accepted(Vec::new())))));
+        assert!(older.fence.is_cancelled());
+        assert!(!newer.fence.is_cancelled());
+        drop(older);
+        drop(newer);
+        assert!(fences.connections.borrow().is_empty());
+        assert_eq!(told_closed(&closed, 2).await, [OLDER, NEWER]);
+    }
+
+    #[compio::test]
+    async fn a_ticket_not_accepted_leaves_its_connection_unlisted_and_unfenceable() {
+        let (fences, closed) = fences().await;
+        for answer in [
+            Ok(Ok(Admitted::Busy)),
+            Ok(Err(Refused)),
+            Err(taipe_ipc::Error::Closed),
+        ] {
+            let fence = fences.admitting(OLDER);
+            let admission = fences.admitted(OLDER, fence.clone(), answer);
+            assert!(!matches!(admission, Ok(Ok(Admission::Accepted { .. }))));
+            assert!(fences.connections.borrow().is_empty());
+            let newer = fences.admitting(NEWER);
+            drop(recorded(fences.admitted(
+                NEWER,
+                newer,
+                Ok(Ok(accepted(vec![OLDER]))),
+            )));
+            assert!(!fence.is_cancelled());
+        }
+        assert_eq!(told_closed(&closed, 3).await, [NEWER; 3]);
+    }
+
+    const LIMITS: ingest::Limits = ingest::Limits {
+        line_ceiling: 1 << 20,
+        max_in_flight: 8,
+    };
+
+    fn session() -> IngestServer {
+        IngestServer::new(LIMITS, Budget::new(1 << 20, Duration::from_secs(1)))
+    }
+
+    /// Returns an ingest connection as a front holds one once its handshake
+    /// is done, and its reply.
+    fn connection() -> (Connection<IngestServer>, Vec<u8>) {
+        let key = ServerKey::new(Zeroizing::new([42; 32]));
+        let server = *key.public();
+        let ticket_key = TicketKey::new(Zeroizing::new([5; TicketKey::LEN]));
+        let key_holder = key_holder::Server::new(key.into(), ticket_key, LIMITS);
+        let (_, hello) =
+            ClientHandshake::<ingest::Limits>::start(&[7; 32], &server, jiff::Timestamp::now())
+                .unwrap();
+        let Reached { hello, candidates } = HelloReader::new(&[server]).push(&hello).unwrap();
+        let handshake = Handshake { hello, candidates };
+        let Handshaken { answer, .. } = key_holder.handshake(&handshake, Monotonic::now()).unwrap();
+        let (transport, reply) = answer.into_parts();
+        (Connection::new(session(), transport, reply.clone()), reply)
+    }
+
+    fn fenced() -> IngestServer {
+        let mut fenced = session();
+        fenced.close(Reason::Fenced);
+        fenced
+    }
+
+    #[compio::test]
+    async fn a_connection_cut_between_frames_writes_its_reply_then_its_last_message() {
+        let (connection, reply) = connection();
+        let (ours, mut peer) = net::UnixStream::pair().unwrap();
+        let ours = compio::net::UnixStream::from_std(ours).unwrap();
+        connection.cut(fenced(), ours).await.unwrap();
+        let mut written = Vec::new();
+        peer.read_to_end(&mut written).unwrap();
+        assert!(written.starts_with(&reply));
+        assert!(written.len() > reply.len());
+    }
+
+    #[compio::test]
+    async fn a_connection_cut_while_a_frame_is_being_written_writes_nothing_more() {
+        let (connection, _) = connection();
+        let (ours, mut peer) = net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        while let Ok(written) = (&ours).write(&[0; 4096]) {
+            filled += written;
+        }
+        let mut ours = compio::net::UnixStream::from_std(ours).unwrap();
+        let writing = connection.write(&mut ours, Duration::from_secs(10));
+        assert!(
+            compio::time::timeout(Duration::from_millis(50), writing)
+                .await
+                .is_err()
+        );
+        connection.cut(fenced(), ours).await.unwrap();
+        compio::time::sleep(Duration::from_millis(50)).await;
+        peer.set_nonblocking(true).unwrap();
+        let mut read = 0;
+        while let Ok(more) = peer.read(&mut [0; 4096]) {
+            if more == 0 {
+                break;
+            }
+            read += more;
+        }
+        assert_eq!(read, filled);
     }
 }

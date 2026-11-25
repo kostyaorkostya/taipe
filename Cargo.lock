@@ -2425,6 +2425,7 @@ dependencies = [
  "jiff",
  "local-event",
  "postcard",
+ "proptest",
  "rustix",
  "serde",
  "taipe-backup",

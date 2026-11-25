@@ -1,16 +1,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, Monotonic, serve};
-use taipe_wire::auth::{Listener, Ticket, TicketKey, Unopened};
+use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey, Unopened};
 use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
 use tracing::{debug, error, info};
 
-use super::{Acl, AclError, Admit, Authorize, Refused, Service, dispatch};
+use super::{Acl, AclError, Admit, Admitted, Authorize, Closed, Refused, Service, dispatch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,8 +70,19 @@ pub struct Tickets {
     pub primary: [u8; KEY_LEN],
 }
 
+/// The caps on the connections an ACL server records, taken from its
+/// front's section of the configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    /// Connections recorded at once.
+    pub connections: NonZeroUsize,
+    /// Connections recorded at once for one identity.
+    pub per_identity: NonZeroUsize,
+}
+
 /// Answers one front's tickets and requests from the registry, read again
-/// whenever it changed.
+/// whenever it changed, and records the connections it admits until each
+/// is closed or fenced.
 pub struct Server<'a> {
     registry: &'a mut dyn RegistryRead,
     seen: Registry,
@@ -82,6 +94,7 @@ pub struct Server<'a> {
     accepted: HashMap<IdentityId, Accepted>,
     /// Identities reported as reaching the server through a previous key.
     on_previous: HashSet<IdentityId>,
+    table: Table,
 }
 
 /// Why a ticket is refused, which only the ACL server's log tells.
@@ -93,6 +106,8 @@ enum Refusal {
     Late,
     #[error("the ticket is for another listener")]
     OtherListener,
+    #[error("the ticket's connection is recorded already")]
+    Recorded,
     #[error("the timestamp is outside the freshness window")]
     Stale,
     #[error("no identity has this key")]
@@ -101,21 +116,21 @@ enum Refusal {
     Revoked,
     #[error("the identity holds none of the accesses this listener serves")]
     NoAccess,
-    #[error("the hello was admitted before, or is older than those still recorded")]
+    #[error("the hello was recorded before, or is older than those still recorded")]
     Replayed,
     #[error("cannot read the registry: {0}")]
     Storage(String),
 }
 
-/// The hellos of one identity that were admitted: those still in the
-/// freshness window, and a horizon at or below which every other one lies.
+/// The hellos of one identity it recorded: those still in the freshness
+/// window, and a horizon at or below which every other one lies.
 struct Accepted {
     horizon: jiff::Timestamp,
     hellos: BTreeSet<(jiff::Timestamp, [u8; HASH_LEN])>,
 }
 
 impl Accepted {
-    /// Records `hello`, unless it was admitted before or lies at or below the
+    /// Records `hello`, unless it was recorded before or lies at or below the
     /// horizon. Hellos older than `oldest`, and the oldest past `cap`, are
     /// forgotten, raising the horizon to each.
     fn record(&mut self, hello: &Hello, oldest: jiff::Timestamp, cap: usize) -> bool {
@@ -138,13 +153,94 @@ impl Accepted {
     }
 }
 
+/// The connection table: the connections recorded, each with its identity
+/// and its hello's timestamp, within the caps.
+struct Table {
+    caps: Caps,
+    /// Whether a hello fences its identity's connections whose hellos are
+    /// older, as on the ingest listener.
+    fencing: bool,
+    /// The identity of each connection recorded.
+    connections: HashMap<ConnectionId, IdentityId>,
+    /// Each identity's connections recorded, with their hellos' timestamps.
+    by_identity: HashMap<IdentityId, Vec<(ConnectionId, jiff::Timestamp)>>,
+}
+
+impl Table {
+    fn new(caps: Caps, fencing: bool) -> Self {
+        Self {
+            caps,
+            fencing,
+            connections: HashMap::new(),
+            by_identity: HashMap::new(),
+        }
+    }
+
+    fn contains(&self, connection: ConnectionId) -> bool {
+        self.connections.contains_key(&connection)
+    }
+
+    /// Records `connection` as `identity`'s, its hello sent at `hello`,
+    /// fencing the identity's connections whose hellos are older, unless
+    /// that leaves more connections recorded than a cap allows.
+    fn record(
+        &mut self,
+        connection: ConnectionId,
+        identity: IdentityId,
+        hello: jiff::Timestamp,
+    ) -> Admitted {
+        let live = self
+            .by_identity
+            .get(&identity)
+            .map_or(&[][..], Vec::as_slice);
+        let fenced: Vec<ConnectionId> = if self.fencing {
+            live.iter()
+                .filter(|&&(_, at)| at < hello)
+                .map(|&(fenced, _)| fenced)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.connections.len() - fenced.len() >= self.caps.connections.get()
+            || live.len() - fenced.len() >= self.caps.per_identity.get()
+        {
+            return Admitted::Busy;
+        }
+        for &fenced in &fenced {
+            self.forget(fenced);
+        }
+        self.connections.insert(connection, identity);
+        self.by_identity
+            .entry(identity)
+            .or_default()
+            .push((connection, hello));
+        Admitted::Accepted { identity, fenced }
+    }
+
+    /// Deletes `connection` from the connections recorded, if it is there.
+    fn forget(&mut self, connection: ConnectionId) {
+        let Some(identity) = self.connections.remove(&connection) else {
+            return;
+        };
+        let of_identity = self
+            .by_identity
+            .get_mut(&identity)
+            .expect("a recorded connection is listed under its identity");
+        of_identity.retain(|&(recorded, _)| recorded != connection);
+        if of_identity.is_empty() {
+            self.by_identity.remove(&identity);
+        }
+    }
+}
+
 impl<'a> Server<'a> {
     /// Starts a server that admits only tickets that open with `tickets` and
-    /// hellos newer than `started`.
+    /// hellos newer than `started`, recording connections up to `caps`.
     pub fn new(
         registry: &'a mut dyn RegistryRead,
         config: Config,
         tickets: Tickets,
+        caps: Caps,
         started: jiff::Timestamp,
     ) -> Self {
         Self {
@@ -153,6 +249,7 @@ impl<'a> Server<'a> {
             accesses: config.accesses,
             freshness: config.freshness,
             recorded: config.recorded,
+            table: Table::new(caps, tickets.listener == Listener::Ingest),
             tickets,
             started,
             accepted: HashMap::new(),
@@ -187,12 +284,9 @@ impl<'a> Server<'a> {
         Admit { ticket }: &Admit,
         now: jiff::Timestamp,
         clock: Monotonic,
-    ) -> Result<IdentityId, Refused> {
+    ) -> Result<Admitted, Refused> {
         match self.check_ticket(ticket, now, clock) {
-            Ok((identity, hello)) => {
-                self.report_previous(identity, &hello.server);
-                Ok(identity)
-            }
+            Ok((identity, hello)) => Ok(self.record(ticket.connection, identity, &hello)),
             Err(refusal) => {
                 Self::report_refusal("admit", &refusal, matches!(refusal, Refusal::Storage(_)));
                 Err(Refused)
@@ -211,6 +305,9 @@ impl<'a> Server<'a> {
         let age = Duration::from_nanos(clock.0.saturating_sub(ticket.minted));
         if age > self.tickets.handshake_timeout {
             return Err(Refusal::Late);
+        }
+        if self.table.contains(ticket.connection) {
+            return Err(Refusal::Recorded);
         }
         if ticket.listener != self.tickets.listener {
             return Err(Refusal::OtherListener);
@@ -247,6 +344,21 @@ impl<'a> Server<'a> {
         Ok((id, hello))
     }
 
+    /// Records `connection` in the connection table, and reports a previous
+    /// key if the table accepts it.
+    fn record(
+        &mut self,
+        connection: ConnectionId,
+        identity: IdentityId,
+        hello: &Hello,
+    ) -> Admitted {
+        let admitted = self.table.record(connection, identity, hello.timestamp);
+        if let Admitted::Accepted { .. } = admitted {
+            self.report_previous(identity, &hello.server);
+        }
+        admitted
+    }
+
     /// Reports `identity` the first time it is admitted through a previous
     /// key, `server` being the key its hello was to, so that the operator
     /// knows whom dropping that key would cut off.
@@ -277,8 +389,12 @@ impl<'a> Server<'a> {
 }
 
 impl Service for Server<'_> {
-    fn admit(&mut self, request: Admit) -> Result<IdentityId, Refused> {
+    fn admit(&mut self, request: Admit) -> Result<Admitted, Refused> {
         self.admit_at(&request, jiff::Timestamp::now(), Monotonic::now())
+    }
+
+    fn closed(&mut self, Closed { connection }: Closed) {
+        self.table.forget(connection);
     }
 
     fn authorize(

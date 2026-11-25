@@ -109,6 +109,8 @@ pub struct AclConfig {
     pub listener: auth::Listener,
     /// The longest its front gives a handshake.
     pub handshake_timeout: Duration,
+    /// The caps on its front's connections.
+    pub caps: acl::Caps,
 }
 
 #[derive(Debug)]
@@ -288,11 +290,14 @@ pub fn acl(
         handshake_timeout: config.handshake_timeout,
         primary,
     };
-    acl::Server::new(&mut registry, config.acl, tickets, jiff::Timestamp::now()).serve(
-        stream,
-        incarnation,
-        max_frame,
+    acl::Server::new(
+        &mut registry,
+        config.acl,
+        tickets,
+        config.caps,
+        jiff::Timestamp::now(),
     )
+    .serve(stream, incarnation, max_frame)
 }
 
 /// The ingest front's channels to its worker, its ACL server and its key

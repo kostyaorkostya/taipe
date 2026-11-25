@@ -119,11 +119,11 @@ ignores its content.
 - The server answers a hello at most once: one whose timestamp lies within
   the freshness window of the server's clock, whose key is a live
   identity's that the listener's service admits, and which the service's
-  ACL server has not accepted before. Two hellos are the same when their
-  handshake hashes are. Hellos may arrive in any order. The one exception
-  to at most once: after an ACL server restarts, a hello it accepted
-  before, from a client whose clock ran ahead of the server's, can be
-  answered once more
+  ACL server has not admitted or told busy before. Two hellos are the
+  same when their handshake hashes are. Hellos may arrive in any order.
+  The one exception to at most once: after an ACL server restarts, a
+  hello it admitted or told busy before, from a client whose clock ran
+  ahead of the server's, can be answered once more
   ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 - The server holds a primary key and any number of previous keys, and
   answers a hello to any of them through the key it is to. Nothing on the
@@ -152,6 +152,10 @@ ignores its content.
   mapped into IPv6 counts as itself. A connection leaves both counts when
   its handshake ends. The caps and the bounds of the
   deadline are configuration; see [operations](../operations.md).
+- Each service also caps its connections, in all and for each identity. A
+  cap counts the connections, in all or of the identity, that are neither
+  fenced nor closed, except those the hello would fence. A connection told
+  busy is not counted.
 - The client checks the reply's length against its service's shortest and
   longest rest, and fails the connection on any other length, or on a
   reply whose line ceiling or `max_in_flight` is zero.
@@ -270,10 +274,16 @@ Rules common to every protocol:
   which holds none, finds room.
 - The waits in `retry_after_ms` are drawn between half and one and a half
   of the configured wait.
-- A collector past the cap on connections completes its handshake and gets
-  `End` with `BUSY` and a wait. That connection fences nothing.
-- A newer connection of an identity ends the identity's older ones with
-  `FENCED`.
+- A collector past the cap on connections, in all or for its identity,
+  completes its handshake and gets `End` with `BUSY` and a wait. That
+  connection fences nothing.
+- A connection admitted for an identity ends with `FENCED` each of the
+  identity's connections whose hello's timestamp is older than its
+  own. Equal timestamps fence nothing. A server already finishing what it
+  read on as many fenced connections as its cap on connections in all
+  cuts a newly fenced one short instead: it drops what that connection
+  had left to send, and sends the `End` only if the socket takes it at
+  once ([processes.md](processes.md)).
 - After `DENIED` the server ends the connection, since every later request
   would be refused alike.
 - A request to write a topic being archived is answered `UNAVAILABLE`, and

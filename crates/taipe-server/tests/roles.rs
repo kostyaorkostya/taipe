@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -547,6 +548,68 @@ freshness = "30s"
 }
 
 #[test]
+fn each_acl_server_caps_connections_as_its_fronts_section_says() {
+    let defaults = server_config(LEAST).unwrap();
+    let ingest = defaults.into_ingest_acl().caps;
+    assert_eq!(
+        (ingest.connections.get(), ingest.per_identity.get()),
+        (4096, 1)
+    );
+    let query = server_config(LEAST).unwrap().into_query_acl().caps;
+    assert_eq!(
+        (query.connections.get(), query.per_identity.get()),
+        (128, 32)
+    );
+
+    let text = format!(
+        "{LEAST}[ingest.front]\nmax_connections = 8\nmax_connections_per_identity = 2\n\
+         [query.front]\nmax_connections = 9\nmax_connections_per_identity = 3\n"
+    );
+    let ingest = server_config(&text).unwrap().into_ingest_acl().caps;
+    assert_eq!(
+        (ingest.connections.get(), ingest.per_identity.get()),
+        (8, 2)
+    );
+    let query = server_config(&text).unwrap().into_query_acl().caps;
+    assert_eq!((query.connections.get(), query.per_identity.get()), (9, 3));
+    let none = format!("{LEAST}[ingest.front]\nmax_connections_per_identity = 0\n");
+    let error = server_config(&none).unwrap_err().to_string();
+    assert!(error.contains("max_connections_per_identity"), "{error}");
+}
+
+#[test]
+fn an_ingest_cap_per_identity_whose_fences_cannot_fit_a_channel_frame_is_refused() {
+    let validated = |ceiling: u64, per_identity: usize, connections: usize| {
+        server_config(&format!(
+            "{LEAST}[ingest.front]\nline_ceiling = {ceiling}\n\
+             max_connections_per_identity = {per_identity}\nmax_connections = {connections}\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    let fitting = |frame: usize| (frame - 39) / 16;
+    let many = 1 << 20;
+    let channel = fitting(1 << 20);
+    assert!(validated(1 << 20, channel, many).is_ok());
+    let error = validated(1 << 20, channel + 1, many)
+        .unwrap_err()
+        .to_string();
+    for named in [
+        "max_connections_per_identity",
+        "max_connections ",
+        &channel.to_string(),
+    ] {
+        assert!(error.contains(named), "{error}");
+    }
+    let ceiling = 1025;
+    let small = fitting(2 * 1025 + (64 << 10));
+    assert!(validated(ceiling, small, many).is_ok());
+    assert!(validated(ceiling, small + 1, many).is_err());
+    assert!(validated(ceiling, many, small).is_ok());
+    assert!(validated(ceiling, many, small + 1).is_err());
+}
+
+#[test]
 fn a_heartbeat_timeout_must_leave_an_idle_indexer_time_to_beat() {
     let config = |poll: &str, timeout: &str| {
         server_config(&format!(
@@ -713,6 +776,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
         },
         listener: auth::Listener::Ingest,
         handshake_timeout: Duration::from_secs(90),
+        caps: CAPS,
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
@@ -747,7 +811,18 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             &hello,
         ),
     };
-    assert_eq!(client.call(admit.clone()).await.unwrap(), Ok(writer));
+    assert_eq!(
+        client.call(admit.clone()).await.unwrap(),
+        Ok(acl::Admitted::Accepted {
+            identity: writer,
+            fenced: Vec::new()
+        })
+    );
+    assert_eq!(client.call(admit.clone()).await.unwrap(), Err(acl::Refused));
+    let closed = acl::Closed {
+        connection: admit.ticket.connection,
+    };
+    client.call(closed).await.unwrap();
     assert_eq!(client.call(admit).await.unwrap(), Err(acl::Refused));
     let write = acl::Authorize {
         identity: writer,
@@ -766,6 +841,12 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
 }
+
+/// Caps on connections that the tests' ACL servers never reach.
+const CAPS: acl::Caps = acl::Caps {
+    connections: NonZeroUsize::new(64).unwrap(),
+    per_identity: NonZeroUsize::new(64).unwrap(),
+};
 
 /// The ticket key the key holders and ACL servers of these tests share.
 fn ticket_key() -> TicketKey {
@@ -921,6 +1002,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         },
         listener: auth::Listener::Ingest,
         handshake_timeout: Duration::from_secs(90),
+        caps: CAPS,
     };
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
@@ -1106,6 +1188,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         },
         listener: auth::Listener::Query,
         handshake_timeout: Duration::from_secs(90),
+        caps: CAPS,
     };
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
@@ -1245,6 +1328,7 @@ async fn front_beside(
         },
         listener: auth::Listener::Ingest,
         handshake_timeout: Duration::from_secs(90),
+        caps: CAPS,
     };
     let acl_server = thread::spawn(move || {
         taipe_server::acl(

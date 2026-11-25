@@ -19,6 +19,7 @@ use serde::Deserialize;
 use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId, Trainable};
 use taipe_core::registry::{Access, Denied};
 use taipe_ipc::{Client, Method};
+use taipe_wire::auth::ConnectionId;
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
@@ -29,7 +30,7 @@ use super::schedule::Scheduler;
 use super::train::Training;
 use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train, TrainError};
 use crate::acl::{AclError, Authorize};
-use crate::front::{self as shared, Connection, Front as _, Gate, OpenGuard, Session};
+use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
 
@@ -48,10 +49,16 @@ pub struct Config {
     /// together; a request that would take more is refused as busy.
     #[serde(default = "Config::default_memory_budget")]
     pub memory_budget: u64,
-    /// Connections served at once; a collector past them is told to come back
-    /// once its handshake is done.
+    /// Connections served at once, not counting those a new connection
+    /// fences; a collector past them is told to come back once its handshake
+    /// is done. As many fenced connections may still be finishing what they
+    /// read; one fenced past them is closed at once.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: NonZeroUsize,
+    /// Connections served at once for one identity, not counting those a
+    /// new connection fences.
+    #[serde(default = "Config::default_max_connections_per_identity")]
+    pub max_connections_per_identity: NonZeroUsize,
     /// About how long a collector refused as busy waits before trying again,
     /// such as `5s`.
     #[serde(
@@ -70,6 +77,7 @@ impl Default for Config {
             max_in_flight: Self::default_max_in_flight(),
             memory_budget: Self::default_memory_budget(),
             max_connections: Self::default_max_connections(),
+            max_connections_per_identity: Self::default_max_connections_per_identity(),
             retry_after: Self::default_retry_after(),
             accepting: Accepting::default(),
         }
@@ -91,6 +99,10 @@ impl Config {
 
     fn default_max_connections() -> NonZeroUsize {
         const { NonZeroUsize::new(4096).unwrap() }
+    }
+
+    fn default_max_connections_per_identity() -> NonZeroUsize {
+        NonZeroUsize::MIN
     }
 
     fn default_retry_after() -> Duration {
@@ -151,9 +163,9 @@ pub struct Front {
     max_connections: usize,
     /// Connections past their handshake, fenced ones still draining among
     /// them.
-    open: Cell<usize>,
-    connections: RefCell<HashMap<IdentityId, (u64, Rc<IngestConnection>)>>,
-    next_serial: Cell<u64>,
+    connections: RefCell<HashMap<ConnectionId, Rc<IngestConnection>>>,
+    /// Fenced connections still draining.
+    draining: Cell<usize>,
     _dispatching: JoinHandle<()>,
 }
 
@@ -200,9 +212,8 @@ impl Front {
             work,
             budget: Budget::new(config.memory_budget, config.retry_after),
             max_connections: config.max_connections.get(),
-            open: Cell::new(0),
             connections: RefCell::default(),
-            next_serial: Cell::new(0),
+            draining: Cell::new(0),
             _dispatching: dispatching,
         })
     }
@@ -222,10 +233,16 @@ impl Front {
         self.accept_until(listener, stop).await;
     }
 
+    /// Returns how many connections past their handshake the front serves,
+    /// fenced ones still draining among them.
+    pub fn connections(&self) -> usize {
+        self.connections.borrow().len()
+    }
+
     /// Ends every open connection with `reason` once it has answered what it
     /// read.
     pub fn close_all(&self, reason: Reason) {
-        for (_, connection) in self.connections.borrow().values() {
+        for connection in self.connections.borrow().values() {
             connection.close(reason);
         }
     }
@@ -489,10 +506,11 @@ impl shared::Front for Front {
     async fn established(
         &self,
         identity: IdentityId,
+        recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
         reader: impl AsyncRead,
-        writer: impl AsyncWrite,
+        mut writer: impl AsyncWrite,
     ) -> io::Result<()> {
         let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
         let connection = Rc::new(Connection::new(session, transport, reply));
@@ -500,16 +518,45 @@ impl shared::Front for Front {
             connection.close(Reason::Shutdown);
             return self.drive(identity, &connection, reader, writer).await;
         }
-        if self.open.get() >= self.max_connections {
-            debug!(?identity, "connection turned away");
-            connection.close(Reason::Busy {
-                retry_after_ms: self.budget.retry_after_ms(),
-            });
-            return self.drive(identity, &connection, reader, writer).await;
+        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
+        let driven = {
+            let driven = pin!(self.drive(identity, &connection, reader, &mut writer));
+            match select(pin!(recorded.fenced()), driven).await {
+                Either::Left(((), _)) if self.draining.get() >= self.max_connections => None,
+                Either::Left(((), driven)) => {
+                    let _draining = Draining::new(&self.draining);
+                    debug!(?identity, "connection fenced");
+                    connection.close(Reason::Fenced);
+                    Some(driven.await)
+                }
+                Either::Right((driven, _)) => Some(driven),
+            }
+        };
+        if let Some(driven) = driven {
+            return driven;
         }
-        let _open = OpenGuard::new(&self.open);
-        let _listed = Listed::new(self, identity, &connection);
-        self.drive(identity, &connection, reader, writer).await
+        warn!(
+            ?identity,
+            "a fenced connection past those still finishing what they read is cut short"
+        );
+        let mut ended = IngestServer::new(self.limits, Rc::clone(&self.budget));
+        ended.close(Reason::Fenced);
+        connection.cut(ended, writer).await
+    }
+
+    async fn busy(
+        &self,
+        transport: Transport,
+        reply: Vec<u8>,
+        writer: impl AsyncWrite,
+    ) -> io::Result<()> {
+        debug!("connection turned away");
+        let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
+        let connection = Connection::new(session, transport, reply);
+        connection.close(Reason::Busy {
+            retry_after_ms: self.budget.retry_after_ms(),
+        });
+        connection.write(writer, self.gate.write_timeout()).await
     }
 
     fn shut_down(&self) {
@@ -517,43 +564,19 @@ impl shared::Front for Front {
     }
 }
 
-/// Lists a connection as its identity's, fencing the one listed before it,
-/// until it is dropped, which happens too when a drain that timed out drops
-/// the connection's task.
-struct Listed<'a> {
-    front: &'a Front,
-    identity: IdentityId,
-    serial: u64,
-}
+/// Counts a fenced connection as draining until it is dropped.
+struct Draining<'a>(&'a Cell<usize>);
 
-impl<'a> Listed<'a> {
-    fn new(front: &'a Front, identity: IdentityId, connection: &Rc<IngestConnection>) -> Self {
-        let serial = front.next_serial.replace(front.next_serial.get() + 1);
-        let fenced = front
-            .connections
-            .borrow_mut()
-            .insert(identity, (serial, Rc::clone(connection)));
-        if let Some((_, fenced)) = fenced {
-            debug!(?identity, "connection fenced");
-            fenced.close(Reason::Fenced);
-        }
-        Self {
-            front,
-            identity,
-            serial,
-        }
+impl<'a> Draining<'a> {
+    fn new(draining: &'a Cell<usize>) -> Self {
+        draining.set(draining.get() + 1);
+        Self(draining)
     }
 }
 
-impl Drop for Listed<'_> {
+impl Drop for Draining<'_> {
     fn drop(&mut self) {
-        let mut connections = self.front.connections.borrow_mut();
-        if connections
-            .get(&self.identity)
-            .is_some_and(|(listed, _)| *listed == self.serial)
-        {
-            connections.remove(&self.identity);
-        }
+        self.0.set(self.0.get() - 1);
     }
 }
 

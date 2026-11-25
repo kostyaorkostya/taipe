@@ -103,10 +103,13 @@ its head, which the server commits in the same transaction as the entries
 
 ## Fencing
 
-The newest connection of an identity fences older ones: the server ends
-them with `FENCED`, and a fenced collector does not reconnect. Conditional
-appends already make a stale process harmless; fencing makes two live
-collectors sharing one identity fail loudly.
+A connection fences its identity's connections whose hello is older
+than its own: the server ends them with `FENCED`, and a fenced collector
+does not reconnect. A fenced collector gets no `FENCED`, and reconnects
+as after a connection cut short, only when the server is already
+finishing what it read on as many fenced connections as it may and the
+collector's socket cannot take the `End` at once ([wire.md](wire.md)). Conditional appends already make a stale process harmless;
+fencing makes two live collectors sharing one identity fail loudly.
 
 ## Narrowing
 

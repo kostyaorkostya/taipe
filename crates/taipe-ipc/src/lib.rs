@@ -114,6 +114,11 @@ struct Call<T> {
     body: T,
 }
 
+/// The most bytes a response takes in a frame besides its method's
+/// response: the call's id, a varint of at most 10 bytes, and the tag that
+/// says it was answered.
+pub const ANSWER_FRAMING: usize = 10 + 1;
+
 /// A response as a server sends it.
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
@@ -128,4 +133,26 @@ struct Envelope<T> {
 enum Answer<T> {
     Answered(T),
     Unanswered(Unanswered),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_takes_its_response_and_at_most_its_framing() {
+        let response = [7_u8; 32];
+        for id in [0, 1 << 7, u64::MAX] {
+            let envelope = Envelope {
+                id,
+                body: Answer::Answered(response),
+            };
+            let framed = postcard::to_allocvec(&envelope).unwrap().len();
+            let most = response.len() + ANSWER_FRAMING;
+            assert!(framed <= most, "{framed} > {most}");
+            if id == u64::MAX {
+                assert_eq!(framed, most);
+            }
+        }
+    }
 }

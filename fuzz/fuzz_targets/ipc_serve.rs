@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, IdentityId, TopicId};
+use taipe_core::log::{self, TopicId};
 use taipe_core::registry::Denied;
 use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
@@ -83,7 +83,7 @@ impl query::Service for Refuse {
 }
 
 impl acl::Service for Refuse {
-    fn admit(&mut self, admit: acl::Admit) -> Result<IdentityId, acl::Refused> {
+    fn admit(&mut self, admit: acl::Admit) -> Result<acl::Admitted, acl::Refused> {
         let opened = admit
             .ticket
             .open(&TicketKey::new(Zeroizing::new([5; TicketKey::LEN])));
@@ -94,6 +94,8 @@ impl acl::Service for Refuse {
     fn authorize(&mut self, _: acl::Authorize) -> Result<TopicId, acl::AclError> {
         Err(Denied::UnknownIdentity.into())
     }
+
+    fn closed(&mut self, _: acl::Closed) {}
 }
 
 struct Stream {

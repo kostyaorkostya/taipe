@@ -48,7 +48,8 @@ and how to turn each on.
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |
-| `ingest.front.max_connections` | Connections served at once. | 4096 |
+| `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what they read; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). | 4096 |
+| `ingest.front.max_connections_per_identity` | Connections served at once for one identity, not counting those a newer hello fences. At 1 a collector that reconnects is still admitted, since its newer hello fences its old connection. At most 65,533, fewer with a line ceiling under 480 KiB, so that the ACL server's answer naming each connection a hello fences fits a frame; the bound applies to the lower of this and `max_connections`. | 1 |
 | `ingest.front.retry_after` | About how long a collector refused as busy waits. | `5s` |
 | `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
 | `ingest.acl.recorded`, `query.acl.recorded` | Hellos recorded per identity within the freshness window. | 256 |
@@ -95,6 +96,10 @@ An ACL server's accesses are not configurable: the server sets them per
 listener, `write` for ingest and `read` and `search` for query. A listener
 admits an identity that holds one of its accesses, so an identity given
 `write` with `read` or `search` is admitted by both.
+
+A service's ACL server, not its front, enforces its `max_connections`
+and `max_connections_per_identity`
+([spec/processes.md](spec/processes.md)).
 
 ## The server's key
 
@@ -292,9 +297,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   the ingest worker 0.2, as their memory grows with the topics. The others
   take their floor.
 - A process's limit is never below its floor: 32 MiB plus what its
-  configuration lets it hold. That is the memory budget and two messages a
-  connection for the ingest front, its connections' buffers for the query
-  front, a batch and a line for the indexer and the verifier, and 8 MiB a
+  configuration lets it hold. That is, for the ingest front, the memory
+  budget and two messages for each of `max_connections` connections served
+  and as many fenced ones finishing what they read; its connections' buffers for the query
+  front; a batch and a line for the indexer and the verifier; and 8 MiB a
   lane for the query worker.
 - A limit set below a floor, or floors past the server's limit, stop the
   starter. Floors past the host's memory are reported.
@@ -445,9 +451,9 @@ fields are refused.
   names the agent program that writes the root's files, such as
   `claude-code`.
 - Each collector needs an identity of its own with the `write` capability,
-  because streams are keyed by identity. The newest connection of an
-  identity fences older ones, so two live collectors sharing one identity
-  fail loudly.
+  because streams are keyed by identity. A connection fences its
+  identity's connections whose hello is older than its own, so two live
+  collectors sharing one identity fail loudly.
 - The collector needs read access to its roots and nothing else. Claude
   Code creates its files 0600, so group permissions and ACLs cannot grant
   it; a read-only idmapped bind mount (`X-mount.idmap=` in mount(8)) that

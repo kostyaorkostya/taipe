@@ -1,9 +1,12 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroUsize;
 use std::sync::Once;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
+use proptest::prelude::*;
 use taipe_core::index;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::conformance::Unreadable;
@@ -11,8 +14,11 @@ use taipe_core::registry::{
     Access, Capabilities, Change, Denied, MemoryRegistry, Operation, OperationId, PublicKey,
     RegistryRead, RegistryWrite,
 };
-use taipe_ipc::Monotonic;
-use taipe_roles::acl::{AclError, Admit, Authorize, Config, Refused, Server, Service, Tickets};
+use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_roles::acl::{
+    Acl, AclError, Admit, Admitted, Authorize, Caps, Closed, Config, Refused, Request, Server,
+    Service, Tickets,
+};
 use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey};
 use taipe_wire::noise::Hello;
 use zeroize::Zeroizing;
@@ -20,10 +26,15 @@ use zeroize::Zeroizing;
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
 const READER: IdentityId = IdentityId([8; 16]);
+const OTHER_WRITER: IdentityId = IdentityId([10; 16]);
+const THIRD_WRITER: IdentityId = IdentityId([11; 16]);
 const WRITER_KEY: PublicKey = PublicKey([7; 32]);
+const OTHER_WRITER_KEY: PublicKey = PublicKey([10; 32]);
+const THIRD_WRITER_KEY: PublicKey = PublicKey([11; 32]);
 const READER_KEY: PublicKey = PublicKey([8; 32]);
 const PRIMARY: [u8; 32] = [11; 32];
 const PREVIOUS: [u8; 32] = [12; 32];
+const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// When the tickets of these tests are minted, on the shared clock.
 const MINTED: u64 = 1 << 40;
@@ -57,15 +68,33 @@ fn tickets() -> Tickets {
     }
 }
 
+/// Returns caps of `connections` in all and `per_identity` for each
+/// identity.
+fn caps(connections: usize, per_identity: usize) -> Caps {
+    Caps {
+        connections: NonZeroUsize::new(connections).unwrap(),
+        per_identity: NonZeroUsize::new(per_identity).unwrap(),
+    }
+}
+
+/// Caps that the tests which do not test them never reach.
+fn roomy() -> Caps {
+    caps(64, 64)
+}
+
 fn server(registry: &mut dyn RegistryRead, config: Config) -> Server<'_> {
-    Server::new(registry, config, tickets(), started())
+    capped(registry, config, roomy())
+}
+
+fn capped(registry: &mut dyn RegistryRead, config: Config, caps: Caps) -> Server<'_> {
+    Server::new(registry, config, tickets(), caps, started())
 }
 
 fn apply(registry: &mut MemoryRegistry, change: Change) {
     registry.apply(change, index::Timestamp(0)).unwrap();
 }
 
-/// Returns a registry with `TOPIC`, a writer of it and a reader of it.
+/// Returns a registry with `TOPIC`, three writers of it and a reader of it.
 fn registry() -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
     apply(
@@ -75,16 +104,14 @@ fn registry() -> MemoryRegistry {
             name: "topic".into(),
         },
     );
+    let writer = Capabilities {
+        write: true,
+        ..Capabilities::default()
+    };
     for (id, name, key, capabilities) in [
-        (
-            WRITER,
-            "writer",
-            WRITER_KEY,
-            Capabilities {
-                write: true,
-                ..Capabilities::default()
-            },
-        ),
+        (WRITER, "writer", WRITER_KEY, writer),
+        (OTHER_WRITER, "other writer", OTHER_WRITER_KEY, writer),
+        (THIRD_WRITER, "third writer", THIRD_WRITER_KEY, writer),
         (
             READER,
             "reader",
@@ -143,13 +170,29 @@ fn ticket(hello: &Hello) -> Admit {
     minted(hello, Listener::Ingest, &ticket_key(5))
 }
 
+/// Returns a connection id of its own for each of the hellos these tests
+/// make.
+fn connection_of(hello: &Hello) -> ConnectionId {
+    ConnectionId(std::array::from_fn(|i| hello.hash[i] ^ hello.hash[i + 16]))
+}
+
 fn minted(hello: &Hello, listener: Listener, key: &TicketKey) -> Admit {
+    sealed(hello, listener, key, connection_of(hello))
+}
+
+/// Returns the ticket of `hello` minted for `connection`, as a key holder
+/// mints one for a hello sent again.
+fn ticket_for(hello: &Hello, connection: ConnectionId) -> Admit {
+    sealed(hello, Listener::Ingest, &ticket_key(5), connection)
+}
+
+fn sealed(hello: &Hello, listener: Listener, key: &TicketKey, connection: ConnectionId) -> Admit {
     let n = hello.hash[0];
     Admit {
         ticket: Ticket::seal(
             key,
             [n; Ticket::NONCE_LEN],
-            ConnectionId([n; 16]),
+            connection,
             listener,
             MINTED,
             hello,
@@ -158,8 +201,33 @@ fn minted(hello: &Hello, listener: Listener, key: &TicketKey) -> Admit {
 }
 
 /// Admits `admit` at `now`, a second after the tickets are minted.
-fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<IdentityId, Refused> {
+fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<Admitted, Refused> {
     server.admit_at(admit, now, Monotonic(MINTED + 1_000_000_000))
+}
+
+/// Admits `admit` as [`admit`] does, and returns the identity it is accepted
+/// as, failing the test if it is busy.
+fn accepted(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<IdentityId, Refused> {
+    match self::admit(server, admit, now) {
+        Ok(Admitted::Accepted { identity, .. }) => Ok(identity),
+        Ok(Admitted::Busy) => panic!("the connection is busy"),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// Returns the answer to a ticket accepted as `identity`'s, fencing
+/// `fenced`.
+fn fencing(identity: IdentityId, fenced: &[&Admit]) -> Admitted {
+    Admitted::Accepted {
+        identity,
+        fenced: fenced.iter().map(|admit| admit.ticket.connection).collect(),
+    }
+}
+
+fn close(server: &mut Server<'_>, admit: &Admit) {
+    server.closed(Closed {
+        connection: admit.ticket.connection,
+    });
 }
 
 thread_local! {
@@ -201,7 +269,7 @@ fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
 /// Admits `ticket` at `now` as [`admit`] does, and returns the reason the ACL
 /// server logs for refusing it, failing the test if it admits it.
 fn refusal(server: &mut Server<'_>, ticket: &Admit, now: Timestamp) -> String {
-    let (admitted, logged) = reported(|| admit(server, ticket, now));
+    let (admitted, logged) = reported(|| accepted(server, ticket, now));
     assert_eq!(admitted, Err(Refused), "{logged}");
     logged
 }
@@ -213,7 +281,7 @@ fn a_fresh_ticket_of_a_live_identity_is_admitted() {
     let mut server = server(&mut reader, ingest());
     let now = after_start(10);
     assert_eq!(
-        admit(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
+        accepted(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
         Ok(WRITER)
     );
 }
@@ -244,7 +312,7 @@ fn a_ticket_of_a_hello_outside_the_freshness_window_is_stale() {
         assert!(stale.contains("outside the freshness window"), "{stale}");
     }
     let edge = ticket(&hello(WRITER_KEY, after_start(1000 + 120)));
-    assert_eq!(admit(&mut server, &edge, now), Ok(WRITER));
+    assert_eq!(accepted(&mut server, &edge, now), Ok(WRITER));
 }
 
 #[test]
@@ -261,7 +329,7 @@ fn a_ticket_that_does_not_open_under_the_ticket_key_is_refused() {
     altered.ticket.connection.0[0] ^= 1;
     let refused = refusal(&mut server, &altered, now);
     assert!(refused.contains("does not open"), "{refused}");
-    assert_eq!(admit(&mut server, &ticket(&hello), now), Ok(WRITER));
+    assert_eq!(accepted(&mut server, &ticket(&hello), now), Ok(WRITER));
 }
 
 #[test]
@@ -281,7 +349,7 @@ fn a_ticket_minted_longer_ago_than_a_handshake_may_take_is_refused() {
     assert_eq!(late, Err(Refused));
     assert!(logged.contains("minted longer ago"), "{logged}");
     let on_time = server.admit_at(&ticket(&hello(WRITER_KEY, now)), now, Monotonic(last));
-    assert_eq!(on_time, Ok(WRITER));
+    assert_eq!(on_time, Ok(fencing(WRITER, &[])));
 }
 
 #[test]
@@ -296,7 +364,7 @@ fn a_ticket_for_another_listener_is_refused() {
 }
 
 #[test]
-fn a_ticket_is_checked_in_order_opened_minted_listener_freshness_registry_replay() {
+fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_registry_replay() {
     let mut registry = registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
@@ -309,6 +377,18 @@ fn a_ticket_is_checked_in_order_opened_minted_listener_freshness_registry_replay
     let query_late = minted(&stale, Listener::Query, &ticket_key(5));
     let (_, logged) = reported(|| server.admit_at(&query_late, now, late));
     assert!(logged.contains("minted longer ago"), "{logged}");
+    let live = ticket(&hello(WRITER_KEY, now));
+    assert_eq!(accepted(&mut server, &live, now), Ok(WRITER));
+    let query_recorded = sealed(
+        &stale,
+        Listener::Query,
+        &ticket_key(5),
+        live.ticket.connection,
+    );
+    let (_, logged) = reported(|| server.admit_at(&query_recorded, now, late));
+    assert!(logged.contains("minted longer ago"), "{logged}");
+    let logged = refusal(&mut server, &query_recorded, now);
+    assert!(logged.contains("recorded already"), "{logged}");
     let logged = refusal(&mut server, &query_late, now);
     assert!(logged.contains("another listener"), "{logged}");
     let logged = refusal(&mut server, &ticket(&stale), now);
@@ -328,7 +408,11 @@ fn a_ticket_is_checked_in_order_opened_minted_listener_freshness_registry_replay
         PublicKey([9; 32]),
         capabilities,
     );
-    assert_eq!(admit(&mut server, &unknown, now), Ok(IdentityId([9; 16])));
+    assert_eq!(
+        accepted(&mut server, &unknown, now),
+        Ok(IdentityId([9; 16]))
+    );
+    close(&mut server, &unknown);
     apply(
         &mut registry,
         Change::RevokeIdentity {
@@ -349,7 +433,7 @@ fn a_refusal_is_logged_with_its_reason_and_a_storage_error_as_an_error() {
     assert!(logged.contains("DEBUG"), "{logged}");
     assert!(logged.contains("method=\"admit\""), "{logged}");
     let mut unreadable = Unreadable;
-    let mut failing = Server::new(&mut unreadable, ingest(), tickets(), started());
+    let mut failing = self::server(&mut unreadable, ingest());
     let logged = refusal(&mut failing, &ticket(&hello(WRITER_KEY, now)), now);
     assert!(logged.contains("ERROR"), "{logged}");
     assert!(logged.contains("cannot read the registry"), "{logged}");
@@ -358,7 +442,7 @@ fn a_refusal_is_logged_with_its_reason_and_a_storage_error_as_an_error() {
 #[test]
 fn the_registry_is_read_before_any_check_of_a_ticket() {
     let mut unreadable = Unreadable;
-    let mut server = Server::new(&mut unreadable, ingest(), tickets(), started());
+    let mut server = server(&mut unreadable, ingest());
     let now = after_start(10);
     let unopened = minted(&hello(WRITER_KEY, now), Listener::Ingest, &ticket_key(6));
     let logged = refusal(&mut server, &unopened, now);
@@ -376,10 +460,11 @@ fn a_ticket_admitted_before_is_a_replay_whatever_the_order() {
     let mut server = server(&mut reader, config);
     let now = after_start(60);
     let first = after_start(30);
-    let once = ticket(&hello(WRITER_KEY, first));
-    assert_eq!(admit(&mut server, &once, now), Ok(WRITER));
-    let replayed = refusal(&mut server, &once, now);
-    assert!(replayed.contains("admitted before"), "{replayed}");
+    let once = hello(WRITER_KEY, first);
+    assert_eq!(accepted(&mut server, &ticket(&once), now), Ok(WRITER));
+    let again = ticket_for(&once, ConnectionId([1; 16]));
+    let replayed = refusal(&mut server, &again, now);
+    assert!(replayed.contains("recorded before"), "{replayed}");
     for admitted in [
         hello(WRITER_KEY, after_start(29)),
         other_hello(WRITER_KEY, first, 1),
@@ -392,10 +477,10 @@ fn a_ticket_admitted_before_is_a_replay_whatever_the_order() {
     }
     let replayed = refusal(
         &mut server,
-        &ticket(&hello(WRITER_KEY, after_start(29))),
+        &ticket_for(&hello(WRITER_KEY, after_start(29)), ConnectionId([2; 16])),
         now,
     );
-    assert!(replayed.contains("admitted before"), "{replayed}");
+    assert!(replayed.contains("recorded before"), "{replayed}");
 }
 
 #[test]
@@ -424,15 +509,15 @@ fn a_full_record_refuses_hellos_as_old_as_those_it_forgot() {
     for second in [10, 20, 30] {
         let at = after_start(second);
         assert_eq!(
-            admit(&mut server, &ticket(&hello(WRITER_KEY, at)), now),
+            accepted(&mut server, &ticket(&hello(WRITER_KEY, at)), now),
             Ok(WRITER)
         );
     }
     let forgotten = ticket(&other_hello(WRITER_KEY, after_start(10), 1));
     assert_eq!(admit(&mut server, &forgotten, now), Err(Refused));
     let between = ticket(&hello(WRITER_KEY, after_start(15)));
-    assert_eq!(admit(&mut server, &between, now), Ok(WRITER));
-    let recorded = ticket(&hello(WRITER_KEY, after_start(20)));
+    assert_eq!(accepted(&mut server, &between, now), Ok(WRITER));
+    let recorded = ticket_for(&hello(WRITER_KEY, after_start(20)), ConnectionId([1; 16]));
     assert_eq!(admit(&mut server, &recorded, now), Err(Refused));
 }
 
@@ -443,18 +528,18 @@ fn a_hello_forgotten_as_it_left_the_window_stays_refused_if_the_clock_steps_back
     let mut server = server(&mut reader, ingest());
     let at = after_start(10);
     assert_eq!(
-        admit(&mut server, &ticket(&hello(WRITER_KEY, at)), at),
+        accepted(&mut server, &ticket(&hello(WRITER_KEY, at)), at),
         Ok(WRITER)
     );
     let later = after_start(10 + 121);
     assert_eq!(
-        admit(&mut server, &ticket(&hello(WRITER_KEY, later)), later),
+        accepted(&mut server, &ticket(&hello(WRITER_KEY, later)), later),
         Ok(WRITER)
     );
     assert_eq!(
         admit(
             &mut server,
-            &ticket(&hello(WRITER_KEY, at)),
+            &ticket_for(&hello(WRITER_KEY, at), ConnectionId([1; 16])),
             after_start(20)
         ),
         Err(Refused)
@@ -469,7 +554,7 @@ fn a_hello_from_before_the_start_is_a_replay() {
     let now = after_start(1);
     for timestamp in [after_start(-1), started()] {
         let replayed = refusal(&mut server, &ticket(&hello(WRITER_KEY, timestamp)), now);
-        assert!(replayed.contains("admitted before"), "{replayed}");
+        assert!(replayed.contains("recorded before"), "{replayed}");
     }
 }
 
@@ -606,6 +691,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
         &mut reader,
         ingest(),
         tickets(),
+        roomy(),
         now - SignedDuration::from_secs(60),
     );
     let minted = Admit {
@@ -618,7 +704,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             &hello(WRITER_KEY, now),
         ),
     };
-    assert_eq!(server.admit(minted.clone()), Ok(WRITER));
+    assert_eq!(server.admit(minted.clone()), Ok(fencing(WRITER, &[])));
     let old = Admit {
         ticket: Ticket::seal(
             &ticket_key(5),
@@ -630,4 +716,348 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
         ),
     };
     assert_eq!(server.admit(old), Err(Refused));
+}
+
+#[test]
+fn a_ticket_whose_connection_is_recorded_is_refused_until_it_closes() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    let first = ticket(&hello(WRITER_KEY, now));
+    assert_eq!(accepted(&mut server, &first, now), Ok(WRITER));
+    let other = ticket_for(&hello(OTHER_WRITER_KEY, now), first.ticket.connection);
+    let logged = refusal(&mut server, &other, now);
+    assert!(logged.contains("recorded already"), "{logged}");
+    close(&mut server, &first);
+    let logged = refusal(&mut server, &first, now);
+    assert!(logged.contains("recorded before"), "{logged}");
+    assert_eq!(accepted(&mut server, &other, now), Ok(OTHER_WRITER));
+}
+
+#[test]
+fn a_busy_hello_is_recorded_but_its_connection_is_not() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    let now = after_start(10);
+    let first = ticket(&hello(WRITER_KEY, now));
+    assert_eq!(accepted(&mut server, &first, now), Ok(WRITER));
+    let busy = hello(OTHER_WRITER_KEY, now);
+    assert_eq!(admit(&mut server, &ticket(&busy), now), Ok(Admitted::Busy));
+    let again = ticket_for(&busy, ConnectionId([1; 16]));
+    let logged = refusal(&mut server, &again, now);
+    assert!(logged.contains("recorded before"), "{logged}");
+
+    close(&mut server, &first);
+    let reusing = ticket_for(
+        &hello(OTHER_WRITER_KEY, after_start(11)),
+        connection_of(&busy),
+    );
+    assert_eq!(accepted(&mut server, &reusing, now), Ok(OTHER_WRITER));
+}
+
+#[test]
+fn the_cap_in_all_counts_neither_closed_nor_fenced_connections_nor_those_a_hello_fences() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(2, 2));
+    let now = after_start(60);
+    let older = ticket(&hello(WRITER_KEY, after_start(10)));
+    let newer = ticket(&hello(WRITER_KEY, after_start(20)));
+    assert_eq!(admit(&mut server, &older, now), Ok(fencing(WRITER, &[])));
+    assert_eq!(
+        admit(&mut server, &newer, now),
+        Ok(fencing(WRITER, &[&older]))
+    );
+    let other = ticket(&hello(OTHER_WRITER_KEY, after_start(10)));
+    let other_newer = ticket(&hello(OTHER_WRITER_KEY, after_start(20)));
+    assert_eq!(
+        admit(&mut server, &other, now),
+        Ok(fencing(OTHER_WRITER, &[]))
+    );
+    assert_eq!(
+        admit(&mut server, &other_newer, now),
+        Ok(fencing(OTHER_WRITER, &[&other]))
+    );
+    let third = ticket(&hello(THIRD_WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &third, now), Ok(Admitted::Busy));
+    close(&mut server, &newer);
+    let third_again = ticket(&hello(THIRD_WRITER_KEY, after_start(11)));
+    assert_eq!(
+        admit(&mut server, &third_again, now),
+        Ok(fencing(THIRD_WRITER, &[]))
+    );
+}
+
+#[test]
+fn a_reconnecting_collector_is_admitted_at_a_cap_of_one() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    let now = after_start(60);
+    let mut previous: Option<Admit> = None;
+    for second in [10, 20, 30] {
+        let next = ticket(&hello(WRITER_KEY, after_start(second)));
+        let fenced: Vec<&Admit> = previous.iter().collect();
+        assert_eq!(admit(&mut server, &next, now), Ok(fencing(WRITER, &fenced)));
+        previous = Some(next);
+    }
+}
+
+#[test]
+fn an_older_hello_after_a_newer_connection_is_busy_and_fences_nothing() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(4, 1));
+    let now = after_start(60);
+    let newer = ticket(&hello(WRITER_KEY, after_start(20)));
+    assert_eq!(admit(&mut server, &newer, now), Ok(fencing(WRITER, &[])));
+    let withheld = ticket(&hello(WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &withheld, now), Ok(Admitted::Busy));
+    let newest = ticket(&hello(WRITER_KEY, after_start(30)));
+    assert_eq!(
+        admit(&mut server, &newest, now),
+        Ok(fencing(WRITER, &[&newer]))
+    );
+}
+
+#[test]
+fn the_cap_for_an_identity_counts_its_connections_alone() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(4, 2));
+    let now = after_start(60);
+    let at = after_start(10);
+    let first = ticket(&other_hello(WRITER_KEY, at, 1));
+    assert_eq!(admit(&mut server, &first, now), Ok(fencing(WRITER, &[])));
+    let second = ticket(&other_hello(WRITER_KEY, at, 2));
+    assert_eq!(admit(&mut server, &second, now), Ok(fencing(WRITER, &[])));
+    let other = ticket(&hello(OTHER_WRITER_KEY, at));
+    assert_eq!(
+        admit(&mut server, &other, now),
+        Ok(fencing(OTHER_WRITER, &[]))
+    );
+    let third = ticket(&other_hello(WRITER_KEY, at, 3));
+    assert_eq!(admit(&mut server, &third, now), Ok(Admitted::Busy));
+    close(&mut server, &first);
+    let fourth = ticket(&other_hello(WRITER_KEY, at, 4));
+    assert_eq!(admit(&mut server, &fourth, now), Ok(fencing(WRITER, &[])));
+}
+
+#[test]
+fn hellos_of_one_timestamp_do_not_fence_each_other() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(60);
+    let at = after_start(10);
+    for n in 1..=2 {
+        let admit = ticket(&other_hello(WRITER_KEY, at, n));
+        assert_eq!(
+            self::admit(&mut server, &admit, now),
+            Ok(fencing(WRITER, &[]))
+        );
+    }
+}
+
+#[test]
+fn query_connections_are_never_fenced() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let config = Config {
+        accesses: vec![Access::Read, Access::Search],
+        ..ingest()
+    };
+    let tickets = Tickets {
+        listener: Listener::Query,
+        ..tickets()
+    };
+    let mut server = Server::new(&mut reader, config, tickets, roomy(), started());
+    let now = after_start(60);
+    for second in [10, 20] {
+        let hello = hello(READER_KEY, after_start(second));
+        let admit = minted(&hello, Listener::Query, &ticket_key(5));
+        assert_eq!(
+            self::admit(&mut server, &admit, now),
+            Ok(fencing(READER, &[]))
+        );
+    }
+}
+
+#[test]
+fn closing_a_connection_not_recorded_changes_nothing() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    let now = after_start(60);
+    let first = ticket(&hello(WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &first, now), Ok(fencing(WRITER, &[])));
+    server.closed(Closed {
+        connection: ConnectionId([1; 16]),
+    });
+    let other = ticket(&hello(OTHER_WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &other, now), Ok(Admitted::Busy));
+}
+
+#[test]
+fn a_busy_hello_is_not_reported_as_pinning_a_previous_key() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    let now = after_start(60);
+    let first = ticket(&hello(WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &first, now), Ok(fencing(WRITER, &[])));
+    let to_previous = Hello {
+        server: PREVIOUS,
+        ..hello(OTHER_WRITER_KEY, after_start(10))
+    };
+    let (busy, logged) = reported(|| admit(&mut server, &ticket(&to_previous), now));
+    assert_eq!(busy, Ok(Admitted::Busy));
+    assert!(!logged.contains("previous key"), "{logged}");
+}
+
+#[test]
+fn a_withheld_older_hello_under_a_cap_above_one_fences_nothing() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(4, 2));
+    let now = after_start(60);
+    let newer = ticket(&hello(WRITER_KEY, after_start(20)));
+    assert_eq!(admit(&mut server, &newer, now), Ok(fencing(WRITER, &[])));
+    let withheld = ticket(&hello(WRITER_KEY, after_start(10)));
+    assert_eq!(admit(&mut server, &withheld, now), Ok(fencing(WRITER, &[])));
+    let newest = ticket(&hello(WRITER_KEY, after_start(30)));
+    assert_eq!(
+        admit(&mut server, &newest, now),
+        Ok(fencing(WRITER, &[&newer, &withheld]))
+    );
+}
+
+/// One step of a sequence the connection table is driven through.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A hello from the writer of this index, sent this many seconds after
+    /// the start.
+    Admit(usize, u8),
+    /// `Closed` for the connection this many admissions back.
+    Close(usize),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (0..3_usize, 0..20_u8).prop_map(|(writer, second)| Step::Admit(writer, second)),
+        (0..8_usize).prop_map(Step::Close),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn the_connection_table_keeps_its_caps_and_fences_exactly_the_connections_of_older_hellos(
+        connections in 1..5_usize,
+        per_identity in 1..4_usize,
+        steps in proptest::collection::vec(step(), 1..48),
+    ) {
+        let registry = registry();
+        let mut reader = registry.reader();
+        let mut server = capped(&mut reader, ingest(), caps(connections, per_identity));
+        let now = after_start(60);
+        let writers = [
+            (WRITER, WRITER_KEY),
+            (OTHER_WRITER, OTHER_WRITER_KEY),
+            (THIRD_WRITER, THIRD_WRITER_KEY),
+        ];
+        let mut recorded: HashMap<ConnectionId, (IdentityId, Timestamp)> = HashMap::new();
+        let mut admitted: Vec<ConnectionId> = Vec::new();
+        for (n, step) in steps.into_iter().enumerate() {
+            match step {
+                Step::Admit(writer, second) => {
+                    let (identity, key) = writers[writer];
+                    let at = after_start(10 + i64::from(second));
+                    let hello = other_hello(key, at, u8::try_from(n).unwrap());
+                    let ticket = ticket(&hello);
+                    let mut older: Vec<ConnectionId> = recorded
+                        .iter()
+                        .filter(|&(_, &(of, sent))| of == identity && sent < at)
+                        .map(|(&connection, _)| connection)
+                        .collect();
+                    older.sort_unstable_by_key(|connection| connection.0);
+                    let of_identity = recorded.values().filter(|&&(of, _)| of == identity).count();
+                    let busy = recorded.len() - older.len() >= connections
+                        || of_identity - older.len() >= per_identity;
+                    match admit(&mut server, &ticket, now) {
+                        Ok(Admitted::Busy) => {
+                            prop_assert!(busy);
+                            prop_assert!(older.is_empty());
+                        }
+                        Ok(Admitted::Accepted { identity: of, mut fenced }) => {
+                            prop_assert!(!busy);
+                            prop_assert_eq!(of, identity);
+                            fenced.sort_unstable_by_key(|connection| connection.0);
+                            prop_assert_eq!(&fenced, &older);
+                            for fenced in fenced {
+                                recorded.remove(&fenced);
+                            }
+                            recorded.insert(ticket.ticket.connection, (identity, at));
+                            admitted.push(ticket.ticket.connection);
+                        }
+                        Err(Refused) => prop_assert!(false, "a fresh hello is refused"),
+                    }
+                }
+                Step::Close(back) => {
+                    if let Some(&connection) = admitted.iter().rev().nth(back) {
+                        server.closed(Closed { connection });
+                        recorded.remove(&connection);
+                    }
+                }
+            }
+            prop_assert!(recorded.len() <= connections);
+            for (identity, _) in writers {
+                let of_identity = recorded.values().filter(|&&(of, _)| of == identity).count();
+                prop_assert!(of_identity <= per_identity);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
+    for frame in [80, 4_800, 67_586] {
+        let fenced = Admitted::most_fenced(frame);
+        let answer = Admitted::Accepted {
+            identity: WRITER,
+            fenced: (0..fenced)
+                .map(|n| {
+                    let mut id = [0xff; ConnectionId::LEN];
+                    id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
+                    ConnectionId(id)
+                })
+                .collect(),
+        };
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let answered = answer.clone();
+        let server = std::thread::spawn(move || {
+            taipe_ipc::serve::<Acl>(&mut theirs, None, INCARNATION, frame, |request, reply| {
+                let Request::Admit(admit) = request else {
+                    panic!("only admits are sent");
+                };
+                reply.answer(admit, |_| Ok(answered.clone()))
+            })
+        });
+        let ticket = Ticket {
+            sealed: Vec::new(),
+            ..ticket(&hello(WRITER_KEY, after_start(10))).ticket
+        };
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let stream = compio::net::UnixStream::from_std(ours).unwrap();
+            let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, frame)
+                .await
+                .unwrap();
+            let driver = compio::runtime::spawn(driver);
+            assert_eq!(client.call(Admit { ticket }).await.unwrap(), Ok(answer));
+            drop(client);
+            driver.await.unwrap().unwrap();
+        });
+        server.join().unwrap().unwrap();
+    }
 }

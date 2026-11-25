@@ -12,8 +12,14 @@ it with the connection's transport keys and a ticket. The ticket carries
 what admitting the hello needs, sealed under a ticket key that, besides
 the starter, only the key holder and the ACL server hold: a front reads
 only its associated data and cannot forge it. The front passes it to the
-ACL server, which opens it and admits or refuses the hello with one answer
-that gives no reason.
+ACL server, which opens it and admits the hello, tells it busy, or
+refuses it with one answer that gives no reason.
+
+The ACL server also keeps its group's connection table: the connections
+it admitted, each until its front reports it closed or it is fenced. It
+enforces the caps on connections, in all and per identity, against that
+table. On the ingest listener an admitted connection fences the
+identity's connections whose hello is older than its own.
 
 [spec/processes.md](../spec/processes.md) states what the key holder holds,
 how it starts and stops, and the calls of the handshake, and
@@ -34,6 +40,9 @@ how it starts and stops, and the calls of the handshake, and
   lets a front decrypt recorded hellos and forge hellos as any identity
   whose public key it knows (key-compromise impersonation); Bhargavan et
   al. analyse such a key oracle for Keyless SSL.
+- Fencing in the order in which connections are admitted, as the fronts
+  did. A withheld older hello, admitted late, would fence the connection
+  its client opened since.
 - Naming the server key a hello decrypted under by its index in the
   ticket. The ACL server, which reports the identities that pin a previous
   key, would then need the server's public keys handed to it as well.
@@ -50,6 +59,14 @@ how it starts and stops, and the calls of the handshake, and
   no oracle for who sent a recorded hello.
 - The starter draws the ticket key each time a group starts, so a ticket
   opens only in the run of the group it was minted in.
+- The connection table lives in the ACL server's memory. An ACL server
+  that exits restarts its group, so no connection outlives the table
+  that counts it.
+- Which of two collectors sharing an identity is fenced depends on their
+  clocks and on the order their hellos are admitted. One whose hello is
+  older than the hello of the other's live connection fences nothing: at
+  the default per-identity cap of 1 it is told busy until it sends a newer
+  hello, and above 1 both stay live until one reconnects.
 
 ## Invariants
 

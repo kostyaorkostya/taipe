@@ -6,6 +6,7 @@
 //! `cargo bench -p taipe-bench --bench handshake`
 
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::os::unix::net;
 use std::thread;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
 use taipe_ipc::{Client, IncarnationId, Monotonic};
-use taipe_roles::acl::{self, Acl, Admit};
+use taipe_roles::acl::{self, Acl, Admit, Admitted};
 use taipe_roles::key_holder::{self, Handshake, KeyHolder};
 use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey};
 use taipe_wire::ingest;
@@ -136,7 +137,11 @@ fn admit(bencher: Bencher) {
             handshake_timeout: Duration::from_secs(90),
             primary: *server_key(1).public(),
         };
-        acl::Server::new(&mut reader, config, tickets, started).serve(
+        let caps = acl::Caps {
+            connections: NonZeroUsize::MIN,
+            per_identity: NonZeroUsize::MIN,
+        };
+        acl::Server::new(&mut reader, config, tickets, caps, started).serve(
             &mut theirs,
             INCARNATION,
             MAX_FRAME,
@@ -165,11 +170,13 @@ fn admit(bencher: Bencher) {
             };
             let mut nonce = [0; Ticket::NONCE_LEN];
             nonce[..8].copy_from_slice(&n.to_le_bytes());
+            let mut connection = [0; ConnectionId::LEN];
+            connection[..8].copy_from_slice(&n.to_le_bytes());
             Admit {
                 ticket: Ticket::seal(
                     &ticket_key(),
                     nonce,
-                    ConnectionId([1; 16]),
+                    ConnectionId(connection),
                     Listener::Ingest,
                     Monotonic::now().0,
                     &hello,
@@ -177,9 +184,10 @@ fn admit(bencher: Bencher) {
             }
         })
         .bench_local_values(|admit| {
-            assert_eq!(
-                runtime.block_on(client.call(admit)).expect("an answer"),
-                Ok(writer)
-            );
+            let admitted = runtime.block_on(client.call(admit)).expect("an answer");
+            assert!(matches!(
+                admitted,
+                Ok(Admitted::Accepted { identity, .. }) if identity == writer
+            ));
         });
 }

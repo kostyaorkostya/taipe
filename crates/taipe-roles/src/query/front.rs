@@ -19,6 +19,7 @@ use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
+use taipe_wire::auth::ConnectionId;
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
 use tracing::{debug, error, warn};
@@ -26,7 +27,7 @@ use tracing::{debug, error, warn};
 use super::schedule::{self, Next, Scheduler};
 use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
 use crate::acl::{Acl, AclError, Authorize};
-use crate::front::{self as shared, Connection, Front as _, Gate, Session};
+use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
 
@@ -47,7 +48,8 @@ pub struct Config {
     /// front's connections at 128 MiB.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: NonZeroUsize,
-    /// Connections served at once for one identity.
+    /// Connections served at once for one identity; a CLI past them is told
+    /// to come back once its handshake is done.
     #[serde(default = "Config::default_max_connections_per_identity")]
     pub max_connections_per_identity: NonZeroUsize,
     /// Requests waiting for the worker from one identity, and from one
@@ -242,9 +244,7 @@ pub struct Front {
     gate: Gate,
     config: Config,
     work: Rc<Work>,
-    by_identity: RefCell<HashMap<IdentityId, usize>>,
-    connections: RefCell<HashMap<u64, Rc<Connection<QueryServer>>>>,
-    next_serial: Cell<u64>,
+    connections: RefCell<HashMap<ConnectionId, Rc<Connection<QueryServer>>>>,
     _dispatching: JoinHandle<()>,
 }
 
@@ -299,9 +299,7 @@ impl Front {
             gate: Gate::new(keys, key_holder, acl, config.accepting),
             config,
             work,
-            by_identity: RefCell::default(),
             connections: RefCell::default(),
-            next_serial: Cell::new(0),
             _dispatching: dispatching,
         })
     }
@@ -312,6 +310,11 @@ impl Front {
     /// dropped them.
     pub async fn run<L: Listener>(self: &Rc<Self>, listener: L, stop: impl Future<Output = ()>) {
         self.accept_until(listener, stop).await;
+    }
+
+    /// Returns how many connections past their handshake the front serves.
+    pub fn connections(&self) -> usize {
+        self.connections.borrow().len()
     }
 
     /// Ends every open connection with `reason` once it has answered what it
@@ -517,6 +520,7 @@ impl shared::Front for Front {
     async fn established(
         &self,
         identity: IdentityId,
+        recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
         reader: impl AsyncRead,
@@ -531,69 +535,26 @@ impl shared::Front for Front {
             connection.close(Reason::Shutdown);
             return self.drive(identity, &connection, reader, writer).await;
         }
-        let of_identity = self
-            .by_identity
-            .borrow()
-            .get(&identity)
-            .copied()
-            .unwrap_or(0);
-        if self.connections.borrow().len() >= self.config.max_connections.get()
-            || of_identity >= self.config.max_connections_per_identity.get()
-        {
-            debug!(?identity, "connection turned away");
-            connection.close(Reason::Busy {
-                retry_after_ms: self.work.retry_after.draw_ms(),
-            });
-            return self.drive(identity, &connection, reader, writer).await;
-        }
-        let _counted = Counted::new(self, identity, &connection);
+        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
         self.drive(identity, &connection, reader, writer).await
+    }
+
+    async fn busy(
+        &self,
+        transport: Transport,
+        reply: Vec<u8>,
+        writer: impl AsyncWrite,
+    ) -> io::Result<()> {
+        debug!("connection turned away");
+        let connection = Connection::new(QueryServer::new(self.config.limits()), transport, reply);
+        connection.close(Reason::Busy {
+            retry_after_ms: self.work.retry_after.draw_ms(),
+        });
+        connection.write(writer, self.gate.write_timeout()).await
     }
 
     fn shut_down(&self) {
         self.close_all(Reason::Shutdown);
-    }
-}
-
-/// Counts a connection among its identity's and lists it for closing, until
-/// it is dropped, which happens too when a drain that timed out drops the
-/// connection's task.
-struct Counted<'a> {
-    front: &'a Front,
-    identity: IdentityId,
-    serial: u64,
-}
-
-impl<'a> Counted<'a> {
-    fn new(
-        front: &'a Front,
-        identity: IdentityId,
-        connection: &Rc<Connection<QueryServer>>,
-    ) -> Self {
-        *front.by_identity.borrow_mut().entry(identity).or_default() += 1;
-        let serial = front.next_serial.replace(front.next_serial.get() + 1);
-        front
-            .connections
-            .borrow_mut()
-            .insert(serial, Rc::clone(connection));
-        Self {
-            front,
-            identity,
-            serial,
-        }
-    }
-}
-
-impl Drop for Counted<'_> {
-    fn drop(&mut self) {
-        self.front.connections.borrow_mut().remove(&self.serial);
-        let mut by_identity = self.front.by_identity.borrow_mut();
-        if let Some(count) = by_identity.get_mut(&self.identity) {
-            *count -= 1;
-            if *count == 0 {
-                by_identity.remove(&self.identity);
-            }
-        }
     }
 }
 

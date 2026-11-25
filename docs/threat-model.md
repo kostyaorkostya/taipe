@@ -65,6 +65,10 @@ and for each source, bound what a prober can make a front hold
   names the service.
 - Dropping packets cannot force an older protocol: a client never falls
   back to an older major version after silence.
+- A hello withheld and delivered later fences only the identity's
+  connections whose hello is older, so it cannot end a connection its
+  client opened since
+  ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - Not defended: an attacker who drops a client's hello and sends it from a
   connection of its own within the freshness window gets the reply. It
   learns that a taipe server listens there and cannot complete the
@@ -139,8 +143,8 @@ or get a forged hello accepted: the ACL server admits a hello only by the
 ticket its key holder sealed
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Of the hellos it
 hands on, it learns whether each decrypted under one of the server's keys
-and whether the ACL server admitted it, and it can spot a replay of one
-it saw; it never learns why a hello was refused.
+and whether the ACL server admitted it or told it busy, and it can spot
+a replay of one it saw; it never learns why a hello was refused.
 
 ### Compromised backup server
 
@@ -157,9 +161,11 @@ does not reach it
 Reads the control database and nothing else. It holds its group's ticket
 key and no server key, so it reads the client key, timestamp and hash of
 each hello its front asks it to admit, and cannot take the server's keys.
-It can answer its own front wrongly; it cannot issue an identity, grant a
-capability or answer the other front. Only the admin server, behind the
-admin socket, changes the registry.
+It can answer its own front wrongly, and on the ingest listener end any
+collector connection of its front with `FENCED`, making the collector
+exit; it cannot issue an identity, grant a capability or
+answer the other front. Only the admin server, behind the admin socket,
+changes the registry.
 
 ### Compromised key holder
 
@@ -217,6 +223,11 @@ collide with one whose streams the logs still hold
 - The client's identity has no forward secrecy against a later leak of the
   server's key.
 - Authentication and identity hiding are classical.
+- Two collectors sharing an identity whose clocks differ within the
+  freshness window, or whose newer hello is admitted first, are not
+  fenced: above a per-identity cap of 1 both stay live until one
+  reconnects, at 1 the older hello is told busy
+  ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - Key material is not wiped everywhere: snow keeps its chaining key, the
   handshake's cipher key and its own copy of the transport keys when
   dropped, libcrux the ephemeral ML-KEM private key and BLAKE3 the state

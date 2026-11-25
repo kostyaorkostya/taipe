@@ -159,6 +159,9 @@ impl Process {
     const LANE_MEMORY: u64 = 8 << 20;
     /// One message read and one kept.
     const INGEST_MESSAGES_PER_CONNECTION: u64 = 2;
+    /// The connections the ingest front holds for each one its cap counts:
+    /// one served, and one fenced still draining.
+    const INGEST_CONNECTIONS_PER_COUNTED: u64 = 2;
     /// See `max_connections` in the query front's `Config`.
     const QUERY_MESSAGES_PER_REQUEST: u64 = 4;
     const QUERY_MESSAGES_PER_CONNECTION: u64 = 7;
@@ -173,6 +176,7 @@ impl Process {
             Self::IngestFront => {
                 let front = &config.ingest.front;
                 (front.max_connections.get() as u64)
+                    .saturating_mul(Self::INGEST_CONNECTIONS_PER_COUNTED)
                     .saturating_mul(Self::INGEST_MESSAGES_PER_CONNECTION * message)
                     .saturating_add(front.memory_budget)
             }
@@ -301,7 +305,7 @@ mod tests {
         let floor = |process: Process| process.memory_floor(&config);
         assert_eq!(
             floor(Process::IngestFront),
-            32 * MIB + 256 * MIB + 4096 * 2 * MESSAGE
+            32 * MIB + 256 * MIB + 2 * 4096 * 2 * MESSAGE
         );
         assert_eq!(
             floor(Process::QueryFront),
@@ -315,7 +319,7 @@ mod tests {
         let small = self::config("[ingest.front]\nmemory_budget = 4194304\nmax_connections = 16\n");
         assert_eq!(
             Process::IngestFront.memory_floor(&small),
-            32 * MIB + 4 * MIB + 16 * 2 * MESSAGE
+            32 * MIB + 4 * MIB + 2 * 16 * 2 * MESSAGE
         );
     }
 

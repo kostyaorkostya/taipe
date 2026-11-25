@@ -217,6 +217,12 @@ pub enum ConfigError {
         "backup.incoming_bytes must be at least backup.batch_bytes, as a batch must fit what waits"
     )]
     IncomingBelowBatch,
+    #[error(
+        "ingest.front.max_connections_per_identity, or max_connections if lower, must be at most \
+         {0}, so that an answer naming each connection a hello fences fits a frame of the ingest \
+         front's ACL channel"
+    )]
+    FencesPastFrame(usize),
 }
 
 impl ServerConfig {
@@ -267,6 +273,16 @@ impl ServerConfig {
         if self.backup.incoming_bytes < self.backup.batch_bytes {
             return Err(ConfigError::IncomingBelowBatch);
         }
+        let front = &self.ingest.front;
+        let most = acl::Admitted::most_fenced(self.ingest_frame().min(Self::CHANNEL_FRAME));
+        if front
+            .max_connections_per_identity
+            .min(front.max_connections)
+            .get()
+            > most
+        {
+            return Err(ConfigError::FencesPastFrame(most));
+        }
         Ok(())
     }
 
@@ -299,6 +315,10 @@ impl ServerConfig {
             },
             listener: Listener::Ingest,
             handshake_timeout: self.ingest.front.accepting.handshake_timeout_max,
+            caps: acl::Caps {
+                connections: self.ingest.front.max_connections,
+                per_identity: self.ingest.front.max_connections_per_identity,
+            },
         }
     }
 
@@ -319,6 +339,10 @@ impl ServerConfig {
             },
             listener: Listener::Query,
             handshake_timeout: self.query.front.accepting.handshake_timeout_max,
+            caps: acl::Caps {
+                connections: self.query.front.max_connections,
+                per_identity: self.query.front.max_connections_per_identity,
+            },
         }
     }
 

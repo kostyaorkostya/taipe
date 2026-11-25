@@ -99,7 +99,13 @@ async fn key_holder(limits: Limits) -> Client<KeyHolder> {
     support::key_holder(SERVER, limits, INCARNATION, MAX_FRAME).await
 }
 
-async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
+/// Starts a query ACL server on a thread of its own, reading `registry`,
+/// with the caps of `config`.
+async fn acl_server(registry: &MemoryRegistry, config: &Config) -> Client<Acl> {
+    let caps = acl::Caps {
+        connections: config.max_connections,
+        per_identity: config.max_connections_per_identity,
+    };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let mut reader = registry.reader();
     let started = jiff::Timestamp::now();
@@ -110,7 +116,7 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
             recorded: 256,
         };
         let tickets = support::tickets(auth::Listener::Query, public(SERVER));
-        acl::Server::new(&mut reader, config, tickets, started)
+        acl::Server::new(&mut reader, config, tickets, caps, started)
             .serve(&mut theirs, INCARNATION, MAX_FRAME)
             .unwrap();
     });
@@ -257,7 +263,7 @@ struct Listening {
 
 async fn front_with(config: Config, lanes: usize) -> Listening {
     let registry = registry();
-    let acl = acl_server(&registry).await;
+    let acl = acl_server(&registry, &config).await;
     let key_holder = key_holder(config.limits()).await;
     let searched = Arc::default();
     let workers = workers(lanes, &searched).await;
@@ -524,8 +530,15 @@ async fn an_idle_connection_is_ended() {
     )
     .await;
     let mut cli = connect(&front, READER).await;
+    assert_eq!(front.front.connections(), 1);
     assert!(cli.page("alpha").await.is_ok());
     assert_eq!(cli.event().await, Some(Event::End(Reason::Idle)));
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
 }
 
 #[compio::test]
@@ -667,11 +680,11 @@ async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
 #[compio::test]
 async fn budgets_too_short_to_run_are_refused() {
     let registry = registry();
-    let acl = acl_server(&registry).await;
     let config = Config {
         show_budget: Duration::from_millis(40),
         ..config()
     };
+    let acl = acl_server(&registry, &config).await;
     let key_holder = key_holder(config.limits()).await;
     assert!(
         Front::new(

@@ -146,14 +146,15 @@ message End {
     // Sent by the collector after its last request, and by the server after
     // answering every request it read.
     REASON_DONE = 1;
-    // A newer connection of the same identity arrived.
+    // A connection of the same identity whose hello is newer was admitted.
     REASON_FENCED = 2;
     // Follows a `Failure` with `REASON_DENIED`.
     REASON_DENIED = 3;
     REASON_SHUTDOWN = 4;
     // The collector broke the protocol.
     REASON_PROTOCOL = 5;
-    // The server has as many connections as it serves.
+    // The server has as many connections as it serves, in all or for the
+    // identity.
     REASON_BUSY = 6;
   }
   Reason reason = 1;

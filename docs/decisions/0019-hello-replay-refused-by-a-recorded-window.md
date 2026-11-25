@@ -70,3 +70,9 @@ Every refusal is one answer with no reason, which the ACL server reports
 itself. A front gets the answer and learns from it only that the hello
 was refused, not whether it was stale, replayed or from an identity the
 registry does not admit.
+
+## Update, 2026-11-25
+
+A hello the ACL server tells busy, because its connection would pass a
+cap on connections, is recorded as an accepted one is: its client got
+the reply, so the hello has been answered once.

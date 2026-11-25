@@ -269,8 +269,22 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   key holder answered also keeps it from passing the ticket on.
 - The front passes the ticket to its ACL server with `Admit`. On a refusal
   it sends nothing and discards the connection as it does a bad hello. On
-  an admission it sends the reply and runs the connection's transport from
-  the keys it was handed, for the identity the ACL server names.
+  busy it sends the reply, then `End` with `BUSY` and a wait it draws
+  itself ([wire.md](wire.md)). On an admission it ends each of its
+  connections the ACL server fenced, as the next item states, whether or
+  not it then sends the reply, ignoring an id that names none of them; it sends the
+  reply and runs the connection's transport from the keys it was handed,
+  for the identity the ACL server names.
+- An ingest front lets a fenced connection finish what it read, then
+  sends `End` `FENCED`, while fewer than `ingest.front.max_connections`
+  fenced connections are finishing what they read. Past them it cuts the
+  fenced connection short: it drops what the connection had left to
+  send, writes `End` `FENCED` only if the socket takes it at once,
+  closes the connection, and logs the cut as a warning.
+- The front sends its ACL server `Closed` with the connection id of each
+  connection the ACL server admitted, once the connection ends, and of no
+  other. That includes one whose client left before `Admit` was answered.
+  It does not wait for the answer.
 
 ### Tickets
 
@@ -305,20 +319,38 @@ the ticket. It then refuses a ticket, checking in this order:
 2. one minted longer ago than
    `<service>.front.accepting.handshake_timeout_max`
    ([operations.md](../operations.md));
-3. one naming another listener than its own;
-4. one whose hello's timestamp lies outside the freshness window
+3. one whose connection id is already in its connection table;
+4. one naming another listener than its own;
+5. one whose hello's timestamp lies outside the freshness window
    ([wire.md](wire.md));
-5. one whose client key the registry refuses ([registry.md](registry.md));
-6. one whose hello it has recorded, or that is no newer than the
+6. one whose client key the registry refuses ([registry.md](registry.md));
+7. one whose hello it has recorded, or that is no newer than the
    identity's horizon
    ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 
 - Every refusal is the same answer, which names no reason. The ACL server
   reports the reason at debug level, and a registry it cannot read as an
   error. The order above decides only which reason it reports.
-- Admitting a ticket records its hello, reports an identity the first time
-  it connects through a previous key after the ACL server starts
-  ([operations.md](../operations.md)), and answers with the identity.
+- A ticket it does not refuse is busy when its connection would pass a
+  cap on connections, counted as [wire.md](wire.md) states. Busy records
+  the ticket's hello, records no connection and fences nothing.
+- Admitting a ticket records its hello, records its connection in the
+  connection table, fences on the ingest listener the identity's
+  connections whose hello is older ([wire.md](wire.md)), reports an
+  identity the first time it connects through a previous key after the
+  ACL server starts ([operations.md](../operations.md)), and answers with
+  the identity and the connection ids it fenced.
+
+### The connection table
+
+Each ACL server keeps a connection table in memory: each connection it
+admitted, with its identity and its hello's timestamp, until it fences
+the connection or its front sends `Closed` for it. `Closed` for a
+connection not in the table changes nothing. The caps on connections, in
+all and for each identity, count the table's connections
+([wire.md](wire.md)); `<service>.front.max_connections` and
+`max_connections_per_identity` set them
+([operations.md](../operations.md)), and a front counts none of them.
 
 ## What a front keeps toward its worker
 
