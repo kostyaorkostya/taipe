@@ -75,19 +75,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_instant_crosses_the_wire_as_the_same_instant() {
-        let tolerance = Duration::from_millis(5);
+    fn an_instant_crosses_the_wire_off_by_at_most_the_time_the_crossing_took() {
         for deadline in [
             Instant::now() + Duration::from_secs(30),
             Instant::now()
                 .checked_sub(Duration::from_millis(1))
                 .unwrap(),
         ] {
+            let started = Instant::now();
             let back = Monotonic::from_instant(deadline).to_instant().unwrap();
+            let took = started.elapsed();
             let skew = back
                 .checked_duration_since(deadline)
                 .unwrap_or_else(|| deadline - back);
-            assert!(skew < tolerance, "{skew:?}");
+            assert!(skew <= took, "{skew:?} {took:?}");
         }
     }
 
