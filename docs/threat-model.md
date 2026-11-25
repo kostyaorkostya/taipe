@@ -54,6 +54,14 @@ depend on how far the hello got. Caps on handshakes in progress, in all
 and for each source, bound what a prober can make a front hold
 ([ADR 0017](decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md),
 [ADR 0020](decisions/0020-unobservable-wire.md)).
+A front shares its key holder between the prefixes of the hellos'
+sources, then between sources, and serves first the sources from which
+it had a hello admitted within the past hour. A prober that shares an
+IPv4 address or an IPv6 /64 with a client admitted recently goes first
+with it, and its flood holds back every source not admitted recently.
+Not defended: a flood from many prefixes can delay a hello from a source
+not admitted recently past its handshake deadline
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Attacker on the path
 
@@ -72,7 +80,10 @@ and for each source, bound what a prober can make a front hold
 - Not defended: an attacker who drops a client's hello and sends it from a
   connection of its own within the freshness window gets the reply. It
   learns that a taipe server listens there and cannot complete the
-  handshake.
+  handshake. Its own source is then admitted recently, again with each
+  hello it relays, so it goes first and its flood holds back every source
+  not admitted recently
+  ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Holder of a credential
 
@@ -86,6 +97,11 @@ read denies the request
 A public key of small order is refused, since anyone who knows the
 server's public key could complete a handshake as its identity
 ([spec/registry.md](spec/registry.md)).
+Its sources' hellos go ahead of those of sources not admitted recently
+for an hour after it is admitted from them, and a flood from them holds
+back every source not admitted recently. Admitted from enough sources,
+it pushes every other source out of those served first
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 What a holder of `write` can do is append: it cannot remove or change
 entries, and a stale or replayed append cannot corrupt a stream

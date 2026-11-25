@@ -48,14 +48,14 @@ and how to turn each on.
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |
-| `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what they read; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). | 4096 |
+| `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what they read; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 4096 |
 | `ingest.front.max_connections_per_identity` | Connections served at once for one identity, not counting those a newer hello fences. At 1 a collector that reconnects is still admitted, since its newer hello fences its old connection. At most 65,533, fewer with a line ceiling under 480 KiB, so that the ACL server's answer naming each connection a hello fences fits a frame; the bound applies to the lower of this and `max_connections`. | 1 |
 | `ingest.front.retry_after` | About how long a collector refused as busy waits. | `5s` |
 | `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
 | `ingest.acl.recorded`, `query.acl.recorded` | Hellos recorded per identity within the freshness window. | 256 |
 | `query.worker.lanes` | Threads of the query worker, so requests that run at once. | 2 |
 | `query.front.max_in_flight` | Requests of one connection read and not yet answered. | 2 |
-| `query.front.max_connections` | Connections served at once. | 128 |
+| `query.front.max_connections` | Connections served at once. Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 128 |
 | `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
 | `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. | 64, 256 |
 | `query.front.search_budget` | How long a search may take when its CLI names no budget. | `2s` |

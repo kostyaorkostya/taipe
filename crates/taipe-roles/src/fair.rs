@@ -10,8 +10,17 @@ pub fn nanos(duration: Duration) -> u64 {
 }
 
 /// Names a request from when it is queued until it is done.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Turn(u64);
+
+impl Turn {
+    /// Returns this turn, and makes `self` the one after it.
+    pub fn advance(&mut self) -> Self {
+        let turn = *self;
+        self.0 += 1;
+        turn
+    }
+}
 
 /// Requests by topic, then by `I`, such as an identity, then by `Q`, such as
 /// a stream: requests of one `Q` run in the order queued, and those of
@@ -20,7 +29,7 @@ pub struct Tiers<T, S = (), Q = (), I = IdentityId> {
     topics: Fair<TopicId, Fair<I, Queues<T, S, Q>>>,
     places: HashMap<Turn, Place<Q, I>>,
     running: usize,
-    next_turn: u64,
+    next_turn: Turn,
 }
 
 struct Queues<T, S, Q> {
@@ -49,7 +58,7 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             topics: Fair::new(lag),
             places: HashMap::new(),
             running: 0,
-            next_turn: 0,
+            next_turn: Turn::default(),
         }
     }
 
@@ -68,19 +77,16 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
     }
 
     pub fn push_keyed(&mut self, topic: TopicId, identity: I, key: Q, item: T) -> Turn {
-        let turn = Turn(self.next_turn);
-        self.next_turn += 1;
+        let turn = self.next_turn.advance();
         let lag = self.topics.lag;
-        let identities = &mut self.topics.enter(topic, || Fair::new(lag)).child;
+        let identities = self.topics.enter(topic, || Fair::new(lag));
         identities
             .enter(identity, || Queues {
                 queues: Fair::new(lag),
                 state: S::default(),
             })
-            .child
             .queues
             .enter(key, VecDeque::new)
-            .child
             .push_back((turn, item));
         self.places.insert(
             turn,
@@ -110,13 +116,11 @@ impl<T, S: Default, Q: Copy + Eq + Hash + Ord, I: Copy + Eq + Hash + Ord> Tiers<
             .front()
             .expect("a busy key has a request");
         let charged = charge(&queues.state, item);
-        let identities = &mut self.topics.start(topic, charged).child;
+        let identities = self.topics.start(topic, charged);
         let (turn, item) = identities
             .start(identity, charged)
-            .child
             .queues
             .start(key, charged)
-            .child
             .pop_front()
             .expect("a busy key has a request");
         if let Some(place) = self.places.get_mut(&turn) {
@@ -205,9 +209,11 @@ pub struct Fair<K, C> {
     now: u64,
     lag: u64,
     activations: u64,
+    /// The highest virtual time of a flow evicted.
+    watermark: u64,
 }
 
-pub struct Flow<C> {
+struct Flow<C> {
     vt: u64,
     activation: u64,
     queued: usize,
@@ -231,6 +237,7 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
             now: 0,
             lag,
             activations: 0,
+            watermark: 0,
         }
     }
 
@@ -245,6 +252,19 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
     }
 
     #[must_use]
+    pub fn child(&self, key: K) -> Option<&C> {
+        self.flows.get(&key).map(|flow| &flow.child)
+    }
+
+    pub fn child_mut(&mut self, key: K) -> Option<&mut C> {
+        self.flows.get_mut(&key).map(|flow| &mut flow.child)
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = (K, &C)> {
+        self.flows.iter().map(|(&key, flow)| (key, &flow.child))
+    }
+
+    #[must_use]
     pub fn is_queued(&self, key: K) -> bool {
         self.flows.get(&key).is_some_and(|flow| flow.queued > 0)
     }
@@ -252,11 +272,11 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
     /// Counts a request queued for `key`. A flow that was idle starts no
     /// earlier than the lag behind the latest start, so it runs next without
     /// having banked the time it was idle; one that ran over its share keeps
-    /// that debt.
-    pub fn enter(&mut self, key: K, child: impl FnOnce() -> C) -> &mut Flow<C> {
+    /// that debt, and a new one starts no earlier than any flow evicted.
+    pub fn enter(&mut self, key: K, child: impl FnOnce() -> C) -> &mut C {
         let floor = self.floor();
         let flow = self.flows.entry(key).or_insert_with(|| Flow {
-            vt: floor,
+            vt: floor.max(self.watermark),
             activation: 0,
             queued: 0,
             running: 0,
@@ -272,11 +292,11 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
             self.ready.insert((flow.vt, flow.activation, key));
         }
         flow.queued += 1;
-        flow
+        &mut flow.child
     }
 
     /// Starts a request of `key`, charging it `charged`.
-    pub fn start(&mut self, key: K, charged: u64) -> &mut Flow<C> {
+    pub fn start(&mut self, key: K, charged: u64) -> &mut C {
         let flow = self.flows.get_mut(&key).expect("a ready flow");
         self.ready.remove(&(flow.vt, flow.activation, key));
         self.now = self.now.max(flow.vt);
@@ -291,9 +311,9 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
             && vt <= floor
         {
             self.idle.pop_first();
-            self.flows.remove(&idle);
+            self.drop_flow(idle);
         }
-        self.flows.get_mut(&key).expect("a started flow")
+        &mut self.flows.get_mut(&key).expect("a started flow").child
     }
 
     /// Ends a request of `key` that was charged `charged` and cost `cost`.
@@ -325,22 +345,64 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         }
     }
 
+    /// Returns how many idle flows keep their debt.
+    #[must_use]
+    pub fn idle(&self) -> usize {
+        self.idle.len()
+    }
+
+    /// Drops the idle flow that keeps the least debt, debt and all, with
+    /// what it holds. Since a new flow starts no earlier than any flow
+    /// evicted, the flow gains nothing when it comes back.
+    pub fn evict(&mut self) {
+        let (vt, key) = self.idle.pop_first().expect("an idle flow keeps its debt");
+        self.drop_flow(key);
+        self.watermark = self.watermark.max(vt);
+    }
+
     fn rest(&mut self, key: K) {
         let vt = self.flows[&key].vt;
         if vt <= self.floor() {
-            self.flows.remove(&key);
+            self.drop_flow(key);
         } else {
             self.idle.insert((vt, key));
+        }
+    }
+
+    /// Drops the flow of `key`, and gives back the room of the flows dropped
+    /// once it is under a quarter full, so that a fair holds memory in
+    /// proportion to the flows it keeps, whatever it held before.
+    fn drop_flow(&mut self, key: K) {
+        self.flows.remove(&key);
+        if self.flows.capacity() / 4 > self.flows.len() {
+            self.flows.shrink_to_fit();
         }
     }
 
     fn floor(&self) -> u64 {
         self.now.saturating_sub(self.lag)
     }
+
+    #[cfg(test)]
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    #[cfg(test)]
+    pub fn watermark(&self) -> u64 {
+        self.watermark
+    }
+
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.flows.capacity()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     const LAG: u64 = 10;
@@ -389,5 +451,163 @@ mod tests {
         fair.enter('a', || ());
         fair.enter('b', || ());
         assert_eq!(fair.first(), Some('b'));
+    }
+
+    /// Returns a fair whose floor has risen to 19, with `z` idle at 30, `a`
+    /// at 24 and `b` at 27.
+    fn idle_three() -> Fair<char, ()> {
+        let mut fair = Fair::new(LAG);
+        for _ in 0..30 {
+            run(&mut fair, 'z', 1);
+        }
+        run(&mut fair, 'a', 5);
+        run(&mut fair, 'b', 8);
+        assert_eq!(fair.floor(), 19);
+        fair
+    }
+
+    #[test]
+    fn the_idle_flow_with_the_least_debt_is_evicted_and_a_new_flow_starts_no_earlier() {
+        let mut fair = idle_three();
+        assert_eq!(fair.idle(), 3);
+        fair.evict();
+        assert!(fair.child('a').is_none());
+        assert_eq!(fair.idle(), 2);
+        fair.enter('a', || ());
+        fair.enter('c', || ());
+        assert_eq!(fair.flows[&'a'].vt, 24);
+        assert_eq!(fair.flows[&'c'].vt, 24);
+        fair.evict();
+        assert!(fair.child('b').is_none());
+        fair.enter('b', || ());
+        assert_eq!(fair.flows[&'b'].vt, 27);
+        assert_eq!(fair.flows[&'z'].vt, 30);
+        let order: Vec<_> = (0..3)
+            .map(|_| {
+                let first = fair.first().unwrap();
+                fair.start(first, 10);
+                first
+            })
+            .collect();
+        assert_eq!(order, ['a', 'c', 'b']);
+    }
+
+    #[test]
+    fn a_new_flow_starts_at_the_lag_behind_once_the_latest_start_passes_the_evicted_debts() {
+        let mut fair = idle_three();
+        fair.evict();
+        fair.evict();
+        for _ in 0..20 {
+            run(&mut fair, 'y', 1);
+        }
+        assert!(fair.floor() > 27);
+        fair.enter('n', || ());
+        assert_eq!(fair.flows[&'n'].vt, fair.floor());
+    }
+
+    #[test]
+    fn evicting_the_last_idle_flow_leaves_the_busy_ones() {
+        let mut fair = idle_three();
+        fair.enter('q', || ());
+        fair.evict();
+        fair.evict();
+        fair.evict();
+        assert_eq!(fair.idle(), 0);
+        assert_eq!(fair.first(), Some('q'));
+        assert!(fair.child('z').is_none());
+    }
+
+    /// `HashMap::capacity` counts the slots a removal leaves behind as taken
+    /// until the map is rebuilt, so a removal that does not shrink the map
+    /// lowers it by at most one.
+    #[test]
+    fn a_fair_gives_back_its_room_only_once_under_a_quarter_full() {
+        let mut fair = Fair::new(LAG);
+        for key in 0..1000_u32 {
+            fair.enter(key, || ());
+        }
+        let mut shrunk = 0;
+        for key in 0..1000 {
+            let before = fair.flows.capacity();
+            fair.leave(key);
+            let (after, len) = (fair.flows.capacity(), fair.flows.len());
+            if after + 1 < before {
+                shrunk += 1;
+                assert!(before / 4 > len, "{before} {after} {len}");
+            } else {
+                assert!(after / 4 <= len, "{before} {after} {len}");
+            }
+        }
+        assert!(shrunk > 0);
+        assert!(fair.flows.capacity() <= 3, "{}", fair.flows.capacity());
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Enter(char),
+        Start(u64),
+        Settle,
+        Leave(char),
+        Evict,
+    }
+
+    const KEYS: [char; 6] = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const MAX_CHARGE: u64 = 4;
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            proptest::sample::select(&KEYS[..]).prop_map(Step::Enter),
+            (1..=MAX_CHARGE).prop_map(Step::Start),
+            Just(Step::Settle),
+            proptest::sample::select(&KEYS[..]).prop_map(Step::Leave),
+            Just(Step::Evict),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn an_evicted_flow_never_comes_back_ahead_of_its_debt(
+            steps in proptest::collection::vec(step(), 1..300),
+        ) {
+            let mut fair = Fair::new(1);
+            let mut running = Vec::new();
+            let mut evicted = HashMap::new();
+            for step in steps {
+                match step {
+                    Step::Enter(key) => {
+                        let new = !fair.flows.contains_key(&key);
+                        fair.enter(key, || ());
+                        if new && let Some(&vt) = evicted.get(&key) {
+                            prop_assert!(fair.flows[&key].vt >= vt);
+                        }
+                    }
+                    Step::Start(charge) => {
+                        if let Some(key) = fair.first() {
+                            fair.start(key, charge);
+                            running.push((key, charge));
+                        }
+                    }
+                    Step::Settle => {
+                        if let Some((key, charge)) = running.pop() {
+                            fair.settle(key, charge, charge);
+                        }
+                    }
+                    Step::Leave(key) => {
+                        if fair.is_queued(key) {
+                            fair.leave(key);
+                        }
+                    }
+                    Step::Evict => {
+                        if let Some(&(vt, key)) = fair.idle.first() {
+                            fair.evict();
+                            prop_assert!(!fair.flows.contains_key(&key));
+                            evicted.insert(key, vt);
+                        }
+                    }
+                }
+                prop_assert!(fair.watermark.saturating_sub(fair.floor()) <= fair.lag + MAX_CHARGE);
+                prop_assert!(fair.flows.capacity() <= 4 * fair.flows.len() + 3);
+            }
+        }
     }
 }

@@ -1767,38 +1767,6 @@ async fn a_byte_after_a_hello_while_its_ticket_is_admitted_leaves_it_unanswered(
     assert_eq!(read_to_end(&mut stream).await, b"");
 }
 
-#[compio::test]
-async fn hellos_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived() {
-    let held = Held::start(vec![[SERVER; 32]]).await;
-    let acl = acl_server(&registry()).await;
-    let (front, _running) =
-        front_holding(CONFIG, vec![public(SERVER)], held.client.clone(), acl).await;
-    let arrivals = listen(&front);
-    let mut in_flight = arrivals.arrive(1);
-    write(&mut in_flight, &writer_hello().1).await;
-    held.asked().await;
-    let (mut earlier, earlier_hello) = writer_hello();
-    let mut first = arrivals.arrive(1);
-    write(&mut first, &earlier_hello).await;
-    compio::time::sleep(Duration::from_millis(20)).await;
-    let mut abandoned = arrivals.arrive(1);
-    write(&mut abandoned, &writer_hello().1).await;
-    compio::time::sleep(Duration::from_millis(20)).await;
-    let (mut later, later_hello) = writer_hello();
-    let mut second = arrivals.arrive(1);
-    write(&mut second, &later_hello).await;
-    compio::time::sleep(Duration::from_millis(20)).await;
-    drop(abandoned);
-    compio::time::sleep(Duration::from_millis(100)).await;
-    held.go.send(()).unwrap();
-    held.asked().await;
-    held.go.send(()).unwrap();
-    replied(&mut earlier, &mut first).await;
-    held.asked().await;
-    held.go.send(()).unwrap();
-    replied(&mut later, &mut second).await;
-}
-
 /// A front on a worker and `held`, whose replies announce `CONFIG`'s limits.
 async fn front_on(held: &HeldAcl) -> (Rc<Front>, Running) {
     let key_holder = key_holder(CONFIG.limits()).await;

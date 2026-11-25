@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
-use taipe_roles::ingest::front::{self, Listener};
+use taipe_roles::ingest::front::{self, Listener, Source};
 use taipe_roles::ingest::{Append, Head, Ingest, LogError};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
@@ -918,12 +919,11 @@ impl Arrivals {
 
 impl Listener for Arrivals {
     type Stream = UnixStream;
-    type Peer = u8;
 
-    fn accept(&self) -> impl std::future::Future<Output = std::io::Result<(UnixStream, u8)>> {
+    fn accept(&self) -> impl std::future::Future<Output = std::io::Result<(UnixStream, Source)>> {
         std::future::poll_fn(|cx| {
             if let Some(stream) = self.queue.borrow_mut().pop_front() {
-                std::task::Poll::Ready(Ok((stream, 0)))
+                std::task::Poll::Ready(Ok((stream, Source::V4(Ipv4Addr::LOCALHOST))))
             } else {
                 self.waker.set(Some(cx.waker().clone()));
                 std::task::Poll::Pending

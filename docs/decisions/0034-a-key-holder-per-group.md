@@ -21,6 +21,17 @@ enforces the caps on connections, in all and per identity, against that
 table. On the ingest listener an admitted connection fences the
 identity's connections whose hello is older than its own.
 
+Hellos waiting for the key holder queue in the front, which keeps one
+call to it in flight, so that the front, not the key holder's channel,
+decides which hello is tried next, and a hello whose handshake ended is
+never tried. The queue is fair between the prefixes of the hellos'
+sources, then between sources, and charges each call one trial
+decryption for each key it lists, so a source not admitted recently that
+floods hellos delays mainly the other sources of its prefix that were not
+admitted recently either. Sources whose hello was admitted recently are
+served first, so clients that connected recently go ahead of a flood from
+sources that did not.
+
 [spec/processes.md](../spec/processes.md) states what the key holder holds,
 how it starts and stops, and the calls of the handshake, and
 [the threat model](../threat-model.md) what a compromised one gives.
@@ -67,12 +78,37 @@ how it starts and stops, and the calls of the handshake, and
   older than the hello of the other's live connection fences nothing: at
   the default per-identity cap of 1 it is told busy until it sends a newer
   hello, and above 1 both stay live until one reconnects.
+- Under a flood from many prefixes, a source not admitted recently waits
+  its turn among them, and its handshake may end before its hello is
+  tried. The front keeps the sources admitted recently in memory, so
+  after a group restart no source is served first until one of its
+  hellos is admitted again.
+- A front keeps what a bounded number of sources and prefixes with no
+  hello held have had of the key holder. Under a flood of new ones it
+  forgets some, and then a source it holds nothing of may wait while each
+  prefix waiting, and each source waiting in its own prefix, gets up to
+  one trial decryption more than the server has keys beyond the turn it
+  would get anyway.
+- A recent admission counts for a source, not for an identity: anyone
+  who shares an IPv4 address, behind NAT, or an IPv6 /64 with a client
+  admitted recently goes first with it, with or without a credential.
+- Sources admitted recently are served strictly first, so a flood from
+  them, a credential holder's or those that share its address, holds
+  back every source not admitted recently for as long as it lasts.
+- An attacker on the path that sends a client's hello from a connection
+  of its own gets its own source admitted, again with each hello it
+  relays, so it goes first and its flood holds back every source not
+  admitted recently.
+- A credential admitted from more sources than
+  `<service>.front.max_connections` pushes every other source out of
+  the sources admitted recently.
 
 ## Invariants
 
 - The key holder has no channel but its control channel and the one to
   its front, and on that one it answers and never calls.
 - No front holds a server private key or the ticket key.
+- A front has at most one call to its key holder in flight.
 - An ACL server admits a hello only through a ticket that opens under its
   group's ticket key.
 
@@ -95,3 +131,12 @@ how it starts and stops, and the calls of the handshake, and
 - Kerberos tickets, sealed for a service and carried by a client that
   cannot read them: RFC 4120, §5.3,
   https://www.rfc-editor.org/rfc/rfc4120#section-5.3
+- WireGuard's handling of handshakes under load, in wireguard-linux: once
+  its queue of incoming handshakes is an eighth full, and for a second
+  after, it answers a handshake message whose first MAC is valid but
+  which carries no valid cookie with a cookie bound to the sender's
+  address and port, and limits each source, an IPv4 address or an IPv6
+  /64, to 20 handshakes a second:
+  https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/receive.c,
+  https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/cookie.c,
+  https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/ratelimiter.c

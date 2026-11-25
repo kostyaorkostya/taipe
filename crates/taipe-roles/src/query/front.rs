@@ -296,7 +296,13 @@ impl Front {
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
-            gate: Gate::new(keys, key_holder, acl, config.accepting),
+            gate: Gate::new(
+                keys,
+                key_holder,
+                acl,
+                config.accepting,
+                config.max_connections.get(),
+            ),
             config,
             work,
             connections: RefCell::default(),

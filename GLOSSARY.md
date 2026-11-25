@@ -376,8 +376,7 @@ derive.
 _Avoid_: seed alone
 
 **Source**:
-Where a connection comes from, as the cap on handshakes counts it: an IPv4
-address or an IPv6 /64.
+Where a connection comes from: an IPv4 address or an IPv6 /64.
 _Avoid_: source for a file or a harness
 
 **Listener**:

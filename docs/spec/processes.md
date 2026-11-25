@@ -248,12 +248,23 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   bytes reach the hello's length under some keys, it calls its key holder
   with the hello, its representative decoded to the point, and the
   indices of those keys.
-- The front makes one call to its key holder at a time, in the order it
-  makes them, each with its connection's handshake deadline; a connection
-  calls for a hello's next length only once its previous call is
-  answered. A call still waiting when its connection's handshake ends is
-  not made. A call whose deadline passes counts as an answer that no key
+- The front makes one call to its key holder at a time, each with its
+  connection's handshake deadline; a connection calls for a hello's next
+  length only once its previous call is answered. A call's place among
+  the waiting calls is decided when it is queued: a call queued while its
+  front had a hello from its source admitted within the past hour goes
+  ahead of every waiting call queued otherwise; a busy or refused hello
+  does not count. Among the calls that go ahead, and among the others,
+  the front shares the key holder between the prefixes of the calls'
+  sources, the /24 of an IPv4 source and the /48 of an IPv6 one, then
+  within a prefix between sources, charging each call the number of keys
+  it lists; a source's calls go in the order they were queued. A call
+  still waiting when its connection's handshake ends leaves the queue
+  unmade. A call whose deadline passes counts as an answer that no key
   decrypts the hello.
+- A front keeps at most `<service>.front.max_connections` sources with a
+  hello admitted within the past hour, and past them forgets the source
+  whose last admission is the oldest.
 - The key holder answers that no key decrypts the hello when the hello is
   longer than a hello can be ([wire.md](wire.md)), when an index is
   outside its keys or repeats another, or when none of the listed keys

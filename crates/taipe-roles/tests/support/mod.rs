@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::net::Ipv4Addr;
 use std::os::unix::net;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -11,7 +12,7 @@ use std::time::Duration;
 use compio::net::UnixStream;
 use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl;
-use taipe_roles::ingest::front::Listener;
+use taipe_roles::ingest::front::{Listener, Source};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_wire::auth::{self, TicketKey};
 use taipe_wire::noise::{Limits, ServerKey, ServerKeys};
@@ -57,19 +58,21 @@ pub async fn key_holder<L: Limits + Send + 'static>(
     client
 }
 
-/// Connections a test hands a front, each with the address it comes from,
+/// Connections a test hands a front, each with the source it comes from,
 /// in place of a socket on the network, and how many the front has taken.
 #[derive(Clone, Default)]
 pub struct Arrivals {
-    queue: Rc<RefCell<VecDeque<(UnixStream, u8)>>>,
+    queue: Rc<RefCell<VecDeque<(UnixStream, Source)>>>,
     waker: Rc<Cell<Option<Waker>>>,
     pub taken: Rc<Cell<usize>>,
 }
 
 impl Arrivals {
-    /// Returns the client's end of a connection arriving from `source`.
-    pub fn arrive(&self, source: u8) -> UnixStream {
+    /// Returns the client's end of a connection arriving from `host` of one
+    /// IPv4 /24.
+    pub fn arrive(&self, host: u8) -> UnixStream {
         let (ours, theirs) = net::UnixStream::pair().unwrap();
+        let source = Source::V4(Ipv4Addr::new(192, 0, 2, host));
         self.queue
             .borrow_mut()
             .push_back((UnixStream::from_std(theirs).unwrap(), source));
@@ -82,9 +85,8 @@ impl Arrivals {
 
 impl Listener for Arrivals {
     type Stream = UnixStream;
-    type Peer = u8;
 
-    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, u8)>> {
+    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, Source)>> {
         poll_fn(|cx| {
             if let Some(arrived) = self.queue.borrow_mut().pop_front() {
                 self.taken.set(self.taken.get() + 1);

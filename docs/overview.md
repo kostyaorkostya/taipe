@@ -230,6 +230,9 @@ Processes and storage:
   then identities, then streams; the query worker by its time, between
   topics, then identities. A search is never preempted
   ([spec/processes.md](spec/processes.md)).
+- A key holder is shared by the keys each call to it lists, between the
+  prefixes of the calls' sources, then between sources, with sources
+  admitted recently first ([spec/processes.md](spec/processes.md)).
 - Under overload a backfilling connection is paused, then a request is
   refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
