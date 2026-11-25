@@ -128,7 +128,13 @@ fn registry() -> MemoryRegistry {
 }
 
 async fn key_holder(limits: wire::Limits) -> Client<KeyHolder> {
-    support::key_holder(SERVER, limits, INCARNATION, MAX_FRAME).await
+    key_holder_lasting(limits, support::TTL).await
+}
+
+/// Starts a key holder whose connections last between half of `ttl` and
+/// `ttl`.
+async fn key_holder_lasting(limits: wire::Limits, ttl: Duration) -> Client<KeyHolder> {
+    support::key_holder(SERVER, limits, ttl, INCARNATION, MAX_FRAME).await
 }
 
 /// Returns the caps the ACL server takes from `config`.
@@ -231,11 +237,22 @@ async fn front_of<L>(
     stream: UnixStream,
     served: Served<L>,
 ) -> (Rc<Front>, Running<L>) {
+    front_lasting(config, support::TTL, stream, served).await
+}
+
+/// A front of `config` on the worker of `stream`, whose connections last
+/// between half of `ttl` and `ttl`.
+async fn front_lasting<L>(
+    config: Config,
+    ttl: Duration,
+    stream: UnixStream,
+    served: Served<L>,
+) -> (Rc<Front>, Running<L>) {
     let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let key_holder = key_holder(config.limits()).await;
+    let key_holder = key_holder_lasting(config.limits(), ttl).await;
     let acl = acl_server_with(&registry(), caps(&config)).await;
     let front = Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap();
     (Rc::new(front), Running { served, driver })
@@ -328,7 +345,7 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (transport, limits, key) = loop {
+    let (transport, limits, key, _) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -802,6 +819,14 @@ async fn a_topic_due_while_another_trains_is_trained_after_it() {
 }
 
 async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running<Gated>) {
+    gated_front_lasting(support::TTL).await
+}
+
+/// A front as [`gated_front`] makes, whose connections last between half
+/// of `ttl` and `ttl`.
+async fn gated_front_lasting(
+    ttl: Duration,
+) -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running<Gated>) {
     let (release, gate) = std::sync::mpsc::channel();
     let mut logs = Gated {
         logs: MemoryLogs::default(),
@@ -809,8 +834,53 @@ async fn gated_front() -> (Rc<Front>, std::sync::mpsc::Sender<()>, Running<Gated
     };
     logs.logs.create(TOPIC);
     let (stream, served) = worker_with(logs);
-    let (front, running) = front_over(stream, served).await;
+    let (front, running) = front_lasting(CONFIG, ttl, stream, served).await;
     (front, release, running)
+}
+
+/// The connection TTL of the tests of lifetimes: connections last between
+/// 150 ms and 300 ms.
+const BRIEF_TTL: Duration = Duration::from_millis(300);
+
+#[compio::test]
+async fn a_collector_still_connected_at_the_end_of_its_lifetime_is_ended_as_expired() {
+    let (stream, served) = worker();
+    let (front, _running) = front_lasting(CONFIG, BRIEF_TTL, stream, served).await;
+    let arrivals = listen(&front);
+    let connected = Instant::now();
+    let mut collector = connect(&arrivals, WRITER).await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Expired)));
+    assert_eq!(collector.event().await, None);
+    let lasted = connected.elapsed();
+    assert!(
+        (BRIEF_TTL / 2..BRIEF_TTL * 10).contains(&lasted),
+        "{lasted:?}"
+    );
+}
+
+#[compio::test]
+async fn an_append_in_flight_at_the_end_of_its_connections_lifetime_is_answered_before_the_end() {
+    let (front, release, running) = gated_front_lasting(BRIEF_TTL).await;
+    let (arrivals, stop, listening) = listen_until(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    let path = Path::new("/logs/a.jsonl");
+    let append = after(log::Head::empty(0), "line\n");
+    collector.client.append(path, &append).unwrap();
+    collector.flush().await;
+    compio::time::sleep(BRIEF_TTL * 2).await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        collector.event().await,
+        Some(Event::Append {
+            answer: Ok(log::Appended::Committed(_)),
+            ..
+        })
+    ));
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Expired)));
+    stop.send(()).unwrap();
+    listening.await.unwrap();
+    drop(front);
+    assert_eq!(entries(&running.logs().await.logs).len(), 1);
 }
 
 #[compio::test]
@@ -1425,6 +1495,7 @@ impl Held {
                 support::ticket_key(),
                 support::connection_key_root(),
                 CONFIG.limits(),
+                support::TTL,
             );
             let _ = taipe_ipc::serve::<KeyHolder>(
                 &mut theirs,
@@ -1474,11 +1545,13 @@ async fn front_holding(
 }
 
 /// An ingest ACL server reading `registry()` that tells the test of each
-/// request it is asked, and answers it once the test says so.
+/// request it is asked, and answers it once the test says so, telling the
+/// test too of each answer to an `Admit`.
 struct HeldAcl {
     client: Client<Acl>,
     asked: std::sync::mpsc::Receiver<acl::Request>,
     go: std::sync::mpsc::Sender<()>,
+    admitted: std::sync::mpsc::Receiver<Result<acl::Admitted, acl::Refused>>,
 }
 
 impl HeldAcl {
@@ -1491,6 +1564,7 @@ impl HeldAcl {
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
         let (asked_tx, asked) = std::sync::mpsc::channel();
         let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (admitted_tx, admitted) = std::sync::mpsc::channel();
         let registry = registry();
         let started = jiff::Timestamp::now();
         thread::spawn(move || {
@@ -1517,7 +1591,14 @@ impl HeldAcl {
                     if asked_tx.send(request.clone()).is_err() || go_rx.recv().is_err() {
                         return Err(taipe_ipc::Error::Closed);
                     }
-                    acl::dispatch(&mut server, request, reply)
+                    let acl::Request::Admit(admit) = request else {
+                        return acl::dispatch(&mut server, request, reply);
+                    };
+                    reply.answer(admit, |admit| {
+                        let answer = acl::Service::admit(&mut server, admit);
+                        let _ = admitted_tx.send(answer.clone());
+                        answer
+                    })
                 },
             );
         });
@@ -1526,7 +1607,12 @@ impl HeldAcl {
             .await
             .unwrap();
         compio::runtime::spawn(driver).detach();
-        Self { client, asked, go }
+        Self {
+            client,
+            asked,
+            go,
+            admitted,
+        }
     }
 
     /// Waits until it is asked, and returns the request.
@@ -1540,6 +1626,31 @@ impl HeldAcl {
         self.go.send(()).unwrap();
         asked
     }
+}
+
+#[compio::test]
+async fn a_collector_reconnecting_once_its_connection_ended_is_admitted_and_fences_nothing_live() {
+    let held = HeldAcl::start().await;
+    let (front, _running) = front_on(&held).await;
+    let arrivals = listen(&front);
+    let (mut first, _) = join(connect(&arrivals, WRITER), held.answered()).await;
+    first.client.finish();
+    first.flush().await;
+    assert_eq!(first.event().await, Some(Event::End(Reason::Done)));
+    let closed_and_admitted = async {
+        held.answered().await;
+        held.answered().await;
+    };
+    let (mut second, ()) = join(connect(&arrivals, WRITER), closed_and_admitted).await;
+    let admitted = held.admitted.try_iter().last();
+    let Some(Ok(acl::Admitted::Accepted { identity, .. })) = admitted else {
+        panic!("{admitted:?}");
+    };
+    assert_eq!(identity, WRITER);
+    assert_eq!(first.event().await, None);
+    second.client.finish();
+    second.flush().await;
+    assert_eq!(second.event().await, Some(Event::End(Reason::Done)));
 }
 
 /// Returns the connection that `request`, an `Admit`, names.

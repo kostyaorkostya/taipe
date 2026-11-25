@@ -25,7 +25,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_ipc::{Client, Unanswered};
+use taipe_ipc::{Client, Monotonic, Unanswered};
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
@@ -575,6 +575,9 @@ impl Gate {
         ticket: Ticket,
     ) -> impl Future<Output = Result<Result<Admission, Refused>, taipe_ipc::Error>> + use<> {
         let connection = ticket.connection;
+        let lifetime_end = Monotonic(ticket.lifetime_end())
+            .to_instant()
+            .expect("an Instant holds any u64 of nanoseconds of CLOCK_MONOTONIC");
         let fence = self.fences.listed(connection);
         let number = self.fences.number();
         self.fences.admitting.borrow_mut().insert(number);
@@ -582,7 +585,7 @@ impl Gate {
         let fences = Rc::clone(&self.fences);
         let (answer, answered) = oneshot::channel();
         compio::runtime::spawn(async move {
-            let admission = fences.admitted(connection, fence, call.await);
+            let admission = fences.admitted(connection, lifetime_end, fence, call.await);
             fences.admitting.borrow_mut().remove(&number);
             fences.taken.notify_all();
             let _ = answer.send(admission);
@@ -669,12 +672,14 @@ impl Fences {
         fence
     }
 
-    /// Takes the ACL server's `answer` to the ticket of `connection`, listed
-    /// with `fence`: fences each connection an acceptance gives a fence
-    /// voucher for, and keeps `connection` listed only if it is accepted.
+    /// Takes the ACL server's `answer` to the ticket of `connection`, whose
+    /// lifetime ends at `lifetime_end`, listed with `fence`: fences each
+    /// connection an acceptance gives a fence voucher for, and keeps
+    /// `connection` listed only if it is accepted.
     fn admitted(
         self: &Rc<Self>,
         connection: ConnectionId,
+        lifetime_end: Instant,
         fence: Rc<Fence>,
         answer: Result<Result<Admitted, Refused>, taipe_ipc::Error>,
     ) -> Result<Result<Admission, Refused>, taipe_ipc::Error> {
@@ -692,6 +697,7 @@ impl Fences {
                     recorded: Recorded {
                         fences: Rc::clone(self),
                         connection,
+                        lifetime_end,
                         fence,
                     },
                 }));
@@ -716,6 +722,7 @@ struct Fence {
 pub(crate) struct Recorded {
     fences: Rc<Fences>,
     connection: ConnectionId,
+    lifetime_end: Instant,
     fence: Rc<Fence>,
 }
 
@@ -723,6 +730,12 @@ impl Recorded {
     /// Returns the id the key holder drew for the connection.
     pub fn connection(&self) -> ConnectionId {
         self.connection
+    }
+
+    /// Returns the end of the connection's lifetime: when its ticket was
+    /// minted plus the lifetime the key holder drew for it.
+    pub fn lifetime_end(&self) -> Instant {
+        self.lifetime_end
     }
 
     /// Returns the fence voucher the ACL server gave for the connection,
@@ -1245,6 +1258,13 @@ impl<S: Session> Connection<S> {
         self.wake();
     }
 
+    /// Closes the connection with `reason` once `at` passes, as
+    /// [`Self::close`] does.
+    pub async fn close_at(&self, at: Instant, reason: S::Reason) {
+        compio::time::sleep_until(at).await;
+        self.close(reason);
+    }
+
     fn wants_input(&self) -> bool {
         self.sending.get() <= MAX_MESSAGE && self.server.borrow().wants_input()
     }
@@ -1468,6 +1488,14 @@ mod tests {
         }
     }
 
+    /// The connection TTL of the tests' key holders.
+    const TTL: Duration = Duration::from_mins(30);
+
+    /// Returns the end of a lifetime no test reaches.
+    fn far_lifetime_end() -> Instant {
+        Instant::now() + TTL
+    }
+
     fn recorded(admission: Result<Result<Admission, Refused>, taipe_ipc::Error>) -> Recorded {
         let Ok(Ok(Admission::Accepted { recorded, .. })) = admission else {
             panic!("the connection is not accepted");
@@ -1480,8 +1508,18 @@ mod tests {
         let (fences, closed) = fences().await;
         let older = fences.listed(OLDER);
         let newer = fences.listed(NEWER);
-        let newer = recorded(fences.admitted(NEWER, newer, Ok(Ok(accepted(vec![OLDER])))));
-        let older = recorded(fences.admitted(OLDER, older, Ok(Ok(accepted(Vec::new())))));
+        let newer = recorded(fences.admitted(
+            NEWER,
+            far_lifetime_end(),
+            newer,
+            Ok(Ok(accepted(vec![OLDER]))),
+        ));
+        let older = recorded(fences.admitted(
+            OLDER,
+            far_lifetime_end(),
+            older,
+            Ok(Ok(accepted(Vec::new()))),
+        ));
         assert!(older.fence.token.is_cancelled());
         assert_eq!(
             older
@@ -1507,12 +1545,13 @@ mod tests {
             Err(taipe_ipc::Error::Closed),
         ] {
             let fence = fences.listed(OLDER);
-            let admission = fences.admitted(OLDER, fence.clone(), answer);
+            let admission = fences.admitted(OLDER, far_lifetime_end(), fence.clone(), answer);
             assert!(!matches!(admission, Ok(Ok(Admission::Accepted { .. }))));
             assert!(fences.connections.borrow().is_empty());
             let newer = fences.listed(NEWER);
             drop(recorded(fences.admitted(
                 NEWER,
+                far_lifetime_end(),
                 newer,
                 Ok(Ok(accepted(vec![OLDER]))),
             )));
@@ -1645,7 +1684,7 @@ mod tests {
         let key = ServerKey::new(Zeroizing::new([42; 32]));
         let server = *key.public();
         let ticket_key = TicketKey::new(Zeroizing::new([5; TicketKey::LEN]));
-        let key_holder = key_holder::Server::new(key.into(), ticket_key, root(), limits);
+        let key_holder = key_holder::Server::new(key.into(), ticket_key, root(), limits, TTL);
         let (client, hello) =
             ClientHandshake::<L>::start(&[7; 32], &server, jiff::Timestamp::now()).unwrap();
         let Reached { hello, candidates } = HelloReader::new(&[server]).push(&hello).unwrap();
@@ -1692,7 +1731,12 @@ mod tests {
     ) -> (L, ConnectionKeys, Vec<u8>) {
         let (fences, _closed) = fences().await;
         let listed = fences.listed(OLDER);
-        let recorded = recorded(fences.admitted(OLDER, listed, Ok(Ok(accepted(Vec::new())))));
+        let recorded = recorded(fences.admitted(
+            OLDER,
+            far_lifetime_end(),
+            listed,
+            Ok(Ok(accepted(Vec::new()))),
+        ));
         front.gate().stopping.clone().cancel();
         let (ours, mut peer) = net::UnixStream::pair().unwrap();
         let ours = compio::net::UnixStream::from_std(ours).unwrap();
@@ -1713,7 +1757,7 @@ mod tests {
         peer.read_to_end(&mut written).unwrap();
         let rest = written.strip_prefix(&reply[..]).expect("the reply first");
         client.push(&reply);
-        let (mut transport, limits, key) = client.finish().unwrap().unwrap();
+        let (mut transport, limits, key, _) = client.finish().unwrap().unwrap();
         transport.push(rest);
         let mut opened = Vec::new();
         transport.open(&mut opened).unwrap();
@@ -2693,7 +2737,7 @@ mod tests {
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
         thread::spawn(move || {
             let ticket_key = TicketKey::new(Zeroizing::new([5; TicketKey::LEN]));
-            key_holder::Server::new(key.into(), ticket_key, root(), LIMITS).serve(
+            key_holder::Server::new(key.into(), ticket_key, root(), LIMITS, TTL).serve(
                 &mut theirs,
                 INCARNATION,
                 MAX_FRAME,

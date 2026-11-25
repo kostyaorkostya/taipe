@@ -254,10 +254,12 @@ impl Front {
         }
     }
 
+    /// Serves `connection`, recorded as `recorded` for `identity`, until it
+    /// ends, closing it as expired at the end of its lifetime.
     async fn drive(
         &self,
         identity: IdentityId,
-        id: ConnectionId,
+        recorded: &Recorded,
         connection: &Connection<IngestServer>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
@@ -265,17 +267,21 @@ impl Front {
         let (authorizing, authorized) = mpsc::unbounded();
         let (answering, answers) = mpsc::unbounded();
         connection.writable.notify_all();
+        let (id, lifetime_end) = (recorded.connection(), recorded.lifetime_end());
         let work = async {
             let read = connection.read(identity, reader, move || {
-                self.take_requests(identity, id, connection, &authorizing);
+                self.take_requests(identity, id, lifetime_end, connection, &authorizing);
             });
-            let (read, (), ()) = join3(
+            let serving = join3(
                 read,
                 self.call_worker(identity, authorized, answering),
                 connection.answer(answers),
-            )
-            .await;
-            read
+            );
+            let expiring = connection.close_at(lifetime_end, Reason::Expired);
+            match select(pin!(serving), pin!(expiring)).await {
+                Either::Left(((read, (), ()), _)) => read,
+                Either::Right(((), serving)) => serving.await.0,
+            }
         };
         let writing = pin!(connection.write(writer, self.gate.write_timeout()));
         match select(writing, pin!(work)).await {
@@ -292,6 +298,7 @@ impl Front {
         &self,
         identity: IdentityId,
         id: ConnectionId,
+        lifetime_end: Instant,
         connection: &Connection<IngestServer>,
         authorizing: &mpsc::UnboundedSender<Authorizing>,
     ) {
@@ -306,7 +313,10 @@ impl Front {
                         id: sent.id,
                         hash: sent.hash,
                     });
-                    let acl = Box::pin(async move { Unvouched::of(call.await, identity) });
+                    let acl = Box::pin(async move {
+                        let answered = call.await;
+                        Unvouched::of(answered, identity, lifetime_end, Instant::now())
+                    });
                     let _ = authorizing.unbounded_send(Authorizing { acl, request });
                 }
                 Ok(None) => break,
@@ -578,13 +588,12 @@ impl shared::Front for Front {
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
             return self
-                .drive(identity, recorded.connection(), &connection, reader, writer)
+                .drive(identity, &recorded, &connection, reader, writer)
                 .await;
         }
         let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
         let cut = {
-            let id = recorded.connection();
-            let driven = pin!(self.drive(identity, id, &connection, reader, &mut writer));
+            let driven = pin!(self.drive(identity, &recorded, &connection, reader, &mut writer));
             match select(pin!(recorded.fenced()), driven).await {
                 Either::Left((voucher, _)) if self.draining.get() >= self.max_connections => {
                     voucher
@@ -680,23 +689,7 @@ impl IngestConnection {
     /// Gives the server each answer in the order of the requests.
     async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
         while let Some(pending) = answers.next().await {
-            let Answer {
-                reply,
-                given,
-                close,
-            } = pending.await;
-            {
-                let mut server = self.server.borrow_mut();
-                match given {
-                    Some(Answered::Authenticated(answer)) => server.answer(reply, answer),
-                    Some(Answered::Denied(denied)) => server.deny(reply, denied),
-                    Some(Answered::Unavailable) => server.unavailable(reply),
-                    None => server.abandon(reply),
-                }
-                if let Some(reason) = close {
-                    server.close(reason);
-                }
-            }
+            pending.await.give(&mut self.server.borrow_mut());
             self.wake();
         }
     }
@@ -727,7 +720,7 @@ type Pending = Pin<Box<dyn Future<Output = Answer>>>;
 
 /// The answer to one request: what answers it, `None` for nothing, and the
 /// connection then ends as broken unless it was closed before; and the
-/// reason the connection ends after it, if it does.
+/// reason the connection ends for, if it does, taken before the answer.
 struct Answer {
     reply: Reply,
     given: Option<Answered>,
@@ -735,6 +728,25 @@ struct Answer {
 }
 
 impl Answer {
+    /// Gives `server` this answer, closing the connection with its reason
+    /// first, so that leaving the request unanswered keeps that reason.
+    fn give(self, server: &mut IngestServer) {
+        let Self {
+            reply,
+            given,
+            close,
+        } = self;
+        if let Some(reason) = close {
+            server.close(reason);
+        }
+        match given {
+            Some(Answered::Authenticated(answer)) => server.answer(reply, answer),
+            Some(Answered::Denied(denied)) => server.deny(reply, denied),
+            Some(Answered::Unavailable) => server.unavailable(reply),
+            None => server.abandon(reply),
+        }
+    }
+
     /// Returns the answer to a head or an append from what the worker
     /// `answered`, and sets `stopped` if it is the worker's own `DENIED`.
     fn of(
@@ -787,7 +799,7 @@ enum Unvouched {
     /// voucher.
     Denied(DenialVoucher),
     /// What answers it, `None` for one the ACL server refused, which gets
-    /// no answer, and the reason the connection ends after it, if it does.
+    /// no answer, and the reason the connection ends for, if it does.
     Failed {
         given: Option<Answered>,
         close: Option<Reason>,
@@ -795,11 +807,14 @@ enum Unvouched {
 }
 
 impl Unvouched {
-    /// Returns the voucher in what the ACL server `answered` about a request
-    /// of `identity`, or why there is none.
+    /// Returns the voucher in what the ACL server `answered`, taken at `now`,
+    /// about a request of `identity` on a connection whose lifetime ends at
+    /// `lifetime_end`, or why there is none.
     fn of(
         answered: Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>,
         identity: IdentityId,
+        lifetime_end: Instant,
+        now: Instant,
     ) -> Result<Voucher, Self> {
         let (given, close) = match answered {
             Ok(Ok(voucher)) => return Ok(voucher),
@@ -813,10 +828,12 @@ impl Unvouched {
             // connection as broken only if it was not closed before:
             // `Gate::authorize` returns a refusal only once those answers
             // are taken, and `established` polls the fence before the
-            // connection's requests.
+            // connection's requests. One refused past the end of the
+            // connection's lifetime ends it as expired: the ACL server
+            // forgets a connection then, so its refusal does not say why.
             Ok(Err(Unauthorized::Refused)) => {
                 debug!(?identity, "request refused by the ACL server");
-                (None, None)
+                (None, (now >= lifetime_end).then_some(Reason::Expired))
             }
             Err(error) => {
                 warn!(%error, "the ACL server did not answer");
@@ -824,5 +841,66 @@ impl Unvouched {
             }
         };
         Err(Self::Failed { given, close })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use taipe_wire::auth::ConnectionKeyRoot;
+    use taipe_wire::ingest::{Event, IngestClient};
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    const LIMITS: ingest::Limits = ingest::Limits {
+        line_ceiling: 1 << 20,
+        max_in_flight: 4,
+    };
+
+    /// Returns the event its collector reads once a head is refused at
+    /// `now` on a connection whose lifetime ends at `lifetime_end`.
+    fn after_a_refused_head(lifetime_end: Instant, now: Instant) -> Option<Event> {
+        let root = ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]));
+        let mut client = IngestClient::new(LIMITS, root.keys(ConnectionId([1; 16])));
+        client.head(Path::new("/a.jsonl")).unwrap();
+        let mut sent = Vec::new();
+        client.drain_output(&mut sent);
+        let mut server = IngestServer::new(LIMITS, Budget::new(1 << 20, Duration::from_secs(1)));
+        server.push(&sent);
+        let Ok(Some(Request::Head { reply, .. })) = server.next_request(Instant::now()) else {
+            panic!("the head is read");
+        };
+        let refused = Ok(Err(Unauthorized::Refused));
+        let Err(Unvouched::Failed { given, close }) =
+            Unvouched::of(refused, IdentityId([7; 16]), lifetime_end, now)
+        else {
+            panic!("a refusal gets no voucher");
+        };
+        Answer {
+            reply,
+            given,
+            close,
+        }
+        .give(&mut server);
+        let mut answered = Vec::new();
+        server.drain_output(&mut answered);
+        client.push(&answered);
+        client.next_event().unwrap()
+    }
+
+    #[test]
+    fn a_request_refused_from_the_end_of_its_connections_lifetime_ends_it_as_expired() {
+        let before = Instant::now();
+        let lifetime_end = before + Duration::from_nanos(1);
+        assert_eq!(
+            after_a_refused_head(lifetime_end, lifetime_end),
+            Some(Event::End(Reason::Expired))
+        );
+        assert_eq!(
+            after_a_refused_head(lifetime_end, before),
+            Some(Event::End(Reason::Protocol))
+        );
     }
 }

@@ -14,6 +14,8 @@ const INGEST: ingest::Limits = ingest::Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
 };
+/// The lifetime every answered hello's reply carries, in nanoseconds.
+const LIFETIME: u64 = 1_800_000_000_000;
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -107,7 +109,7 @@ fuzz_target!(|data: &[u8]| {
 
 fn raw_hello(bytes: &[u8], candidates: &[u32]) {
     let answered = KEYS
-        .answer(bytes, candidates, &INGEST, &CONNECTION_KEYS)
+        .answer(bytes, candidates, &INGEST, &CONNECTION_KEYS, LIFETIME)
         .unwrap();
     assert!(answered.is_none(), "only a genuine hello is answered");
 }
@@ -123,7 +125,7 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
     let mut hello = genuine.clone();
     mutate(&mut hello, ops);
     let Some(answered) = KEYS
-        .answer(&hello, candidates, &INGEST, &CONNECTION_KEYS)
+        .answer(&hello, candidates, &INGEST, &CONNECTION_KEYS, LIFETIME)
         .unwrap()
     else {
         return;

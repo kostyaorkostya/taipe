@@ -105,6 +105,7 @@ pub struct Connection<S> {
     stream: S,
     transport: Transport,
     client: QueryClient,
+    last_start: Instant,
     plain: Vec<u8>,
     chunk: Vec<u8>,
 }
@@ -146,7 +147,7 @@ impl<S: Stream> Connection<S> {
         )?;
         write_by(&mut stream, &hello, deadline)?;
         let mut chunk = vec![0; READ_CHUNK];
-        let (transport, limits, keys) = loop {
+        let (transport, limits, keys, lifetime) = loop {
             let read = read_by(&mut stream, &mut chunk, deadline)?;
             if read == 0 {
                 return Err(ConnectError::Closed);
@@ -160,6 +161,7 @@ impl<S: Stream> Connection<S> {
             stream,
             transport,
             client: QueryClient::new(limits, keys),
+            last_start: lifetime.last_start(Instant::now()),
             plain: Vec::new(),
             chunk,
         })
@@ -167,6 +169,15 @@ impl<S: Stream> Connection<S> {
 
     pub fn client(&mut self) -> &mut QueryClient {
         &mut self.client
+    }
+
+    /// Returns the time past which a caller should start no request on the
+    /// connection: the end of its lifetime, less the margin a request and
+    /// its answer need
+    /// ([`Lifetime::MARGIN`](taipe_wire::noise::Lifetime::MARGIN)).
+    #[must_use]
+    pub fn last_start(&self) -> Instant {
+        self.last_start
     }
 
     /// Sends what the client has to send, by `deadline`.

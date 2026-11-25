@@ -53,13 +53,14 @@ and how to turn each on.
 | `ingest.front.retry_after` | About how long a collector refused as busy waits. Collectors hold the wait to between 1 s and 60 s ([spec/collector.md](spec/collector.md)), so a value above 40 s, whose draws pass 60 s ([spec/wire.md](spec/wire.md)), makes some of them send again before the server's wait has passed. | `5s` |
 | `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
 | `ingest.acl.recorded`, `query.acl.recorded` | Hellos recorded per identity within the freshness window. | 256 |
+| `ingest.connection_ttl`, `query.connection_ttl` | The longest lifetime drawn for a connection. Each connection's lifetime is drawn between half this and this ([spec/processes.md](spec/processes.md)), and a collector connects again shortly before its lifetime ends ([spec/collector.md](spec/collector.md)). At least `2m`. | `30m` |
 | `query.worker.lanes` | Threads of the query worker, so requests that run at once. | 2 |
 | `query.front.max_in_flight` | Requests of one connection read and not yet answered. | 2 |
 | `query.front.max_connections` | Connections served at once. Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 128 |
 | `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
 | `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. Denials of every topic count as one topic's, and an identity's denials apart from its requests ([spec/processes.md](spec/processes.md)). | 64, 256 |
 | `query.front.search_budget` | How long a search may take when its CLI names no budget. | `2s` |
-| `query.front.max_search_budget` | The longest search budget a CLI may name. | `5s` |
+| `query.front.max_search_budget` | The longest search budget a CLI may name. A budget near or above the margin in which clients start no request ([spec/wire.md](spec/wire.md#lifetime)) lets a search started just before that margin be cancelled at the end of the lifetime. | `5s` |
 | `query.front.show_budget` | How long a `show` may take. | `1s` |
 | `query.front.lag` | How far behind the others a topic or identity that becomes busy again starts, in worker time. | `250ms` |
 | `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |
@@ -89,7 +90,7 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 | `max_handshakes` | Handshakes in progress at once, past which the front stops accepting. | 128 |
 | `max_handshakes_per_source` | Handshakes in progress at once from one source, an IPv4 address or an IPv6 /64. | 16 |
 | `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. Each front draws the time once as it starts, between them ([spec/wire.md](spec/wire.md)), and the ACL server refuses a ticket minted longer ago than the maximum ([spec/processes.md](spec/processes.md)). | `30s`, `90s` |
-| `drain_timeout` | How long a stopping front waits for its connections before it drops them. | `10s` |
+| `drain_timeout` | How long a stopping front waits for its connections before it drops them. On the ingest front, also how long past the end of a connection's lifetime the ingest worker still runs a head or an append vouched for on it ([spec/processes.md](spec/processes.md)). | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
 An ACL server's accesses are not configurable: the server sets them per
@@ -480,7 +481,8 @@ fields are refused.
   awaiting, says it is done, waits up to 10 s more for the server to end
   the connection, and exits. Past either wait it drops the connection,
   which leaves what was in flight of unknown outcome, as a crash would.
-  It does not wait for a reconnection.
+  It does not wait for a reconnection, nor for the end of a connection
+  it is replacing before its lifetime ends.
 
 Its exit status tells whether starting it again could help:
 

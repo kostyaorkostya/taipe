@@ -1,9 +1,10 @@
 //! Key holder: the process beside a front that holds the server's private
 //! keys. It answers the hellos its front reads, with a reply carrying the
-//! connection's request and response keys, and mints a ticket for each
-//! hello it answers, for the ACL server to admit.
+//! connection's request and response keys and its lifetime, and mints a
+//! ticket for each hello it answers, for the ACL server to admit.
 
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use taipe_ipc::{IncarnationId, Method, Monotonic, Protocol, serve};
@@ -59,23 +60,28 @@ pub struct Server<L> {
     ticket_key: TicketKey,
     root: ConnectionKeyRoot,
     limits: L,
+    /// The connection TTL, in nanoseconds.
+    ttl: u64,
 }
 
 impl<L: Limits> Server<L> {
-    /// Answers hellos to `keys` with replies announcing `limits` and each
-    /// connection's request and response keys, derived from `root`, and
-    /// seals their tickets under `ticket_key`.
+    /// Answers hellos to `keys` with replies announcing `limits`, each
+    /// connection's request and response keys, derived from `root`, and its
+    /// lifetime, drawn between half of `ttl` and `ttl`, and seals their
+    /// tickets under `ticket_key`.
     pub fn new(
         keys: ServerKeys,
         ticket_key: TicketKey,
         root: ConnectionKeyRoot,
         limits: L,
+        ttl: Duration,
     ) -> Self {
         Self {
             keys,
             ticket_key,
             root,
             limits,
+            ttl: u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
         }
     }
 
@@ -108,12 +114,16 @@ impl<L: Limits> Server<L> {
     pub fn handshake(&self, request: &Handshake, now: Monotonic) -> Option<Handshaken> {
         let mut connection = [0; ConnectionId::LEN];
         let mut nonce = [0; Ticket::NONCE_LEN];
-        if let Err(error) =
-            getrandom::fill(&mut connection).and_then(|()| getrandom::fill(&mut nonce))
-        {
-            error!(%error, "cannot draw a ticket's connection id and nonce");
-            return None;
-        }
+        let drawn = getrandom::fill(&mut connection)
+            .and_then(|()| getrandom::fill(&mut nonce))
+            .and_then(|()| getrandom::u64());
+        let lifetime = match drawn {
+            Ok(random) => self.lifetime(random),
+            Err(error) => {
+                error!(%error, "cannot draw a ticket's connection id, lifetime and nonce");
+                return None;
+            }
+        };
         let connection = ConnectionId(connection);
         let connection_keys = self.root.keys(connection);
         let answered = match self.keys.answer(
@@ -121,6 +131,7 @@ impl<L: Limits> Server<L> {
             &request.candidates,
             &self.limits,
             &connection_keys,
+            lifetime,
         ) {
             Ok(answered) => answered?,
             Err(error) => {
@@ -132,6 +143,7 @@ impl<L: Limits> Server<L> {
             &self.ticket_key,
             nonce,
             connection,
+            lifetime,
             L::LISTENER,
             now.0,
             &answered.hello,
@@ -140,5 +152,61 @@ impl<L: Limits> Server<L> {
             answer: answered.answer,
             ticket,
         })
+    }
+
+    /// Returns the lifetime `random` draws, in nanoseconds: uniform between
+    /// half the TTL and the TTL, but for a bias of at most the TTL in 2⁶⁴.
+    fn lifetime(&self, random: u64) -> u64 {
+        let half = self.ttl / 2;
+        half + random % (self.ttl - half + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use taipe_wire::noise::ServerKey;
+    use taipe_wire::query;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    fn server_key() -> ServerKey {
+        ServerKey::new(Zeroizing::new([42; 32]))
+    }
+
+    fn server(ttl: Duration) -> Server<query::Limits> {
+        Server::new(
+            server_key().into(),
+            TicketKey::new(Zeroizing::new([5; TicketKey::LEN])),
+            ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
+            query::Limits { max_in_flight: 1 },
+            ttl,
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn a_lifetime_lies_between_half_the_ttl_and_the_ttl(ttl: u64, random: u64) {
+            let lifetime = server(Duration::from_nanos(ttl)).lifetime(random);
+            prop_assert!(ttl / 2 <= lifetime && lifetime <= ttl, "{lifetime}");
+        }
+    }
+
+    #[test]
+    fn draws_reach_half_the_ttl_and_the_ttl_then_wrap_around() {
+        for ttl in [0, 1, 2, 3, 120_000_000_000, u64::MAX] {
+            let server = server(Duration::from_nanos(ttl));
+            let span = ttl - ttl / 2;
+            assert_eq!(server.lifetime(0), ttl / 2, "{ttl}");
+            assert_eq!(server.lifetime(span), ttl, "{ttl}");
+            assert_eq!(server.lifetime(span + 1), ttl / 2, "{ttl}");
+        }
+    }
+
+    #[test]
+    fn a_ttl_longer_than_a_u64_of_nanoseconds_draws_up_to_the_longest_one() {
+        let server = server(Duration::MAX);
+        assert_eq!(server.lifetime(u64::MAX / 2 + 1), u64::MAX);
     }
 }

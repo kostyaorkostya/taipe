@@ -120,6 +120,17 @@ pub struct AclConfig {
     pub search: Duration,
     /// How long a show's voucher holds: the query front's show budget.
     pub show: Duration,
+    /// How long a head's or an append's voucher holds past the end of its
+    /// connection's lifetime: its front's drain timeout.
+    pub drain: Duration,
+}
+
+/// What a key holder announces in each reply: its service's limits, and a
+/// lifetime drawn from the connection TTL.
+#[derive(Debug)]
+pub struct KeyHolderConfig<L> {
+    pub limits: L,
+    pub connection_ttl: Duration,
 }
 
 #[derive(Debug)]
@@ -312,6 +323,7 @@ pub fn acl(
         key: voucher_key,
         search: config.search,
         show: config.show,
+        drain: config.drain,
     };
     acl::Server::new(
         &mut registry,

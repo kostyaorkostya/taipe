@@ -68,7 +68,8 @@ fn hello(count: u8) -> (key_holder::Server<ingest::Limits>, Handshake) {
         hello: reached.hello,
         candidates: (0..u32::from(count)).collect(),
     };
-    let server = key_holder::Server::new(ServerKeys::new(keys), ticket_key(), root(), LIMITS);
+    let ttl = Duration::from_mins(30);
+    let server = key_holder::Server::new(ServerKeys::new(keys), ticket_key(), root(), LIMITS, ttl);
     (server, request)
 }
 
@@ -150,6 +151,7 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
             key: VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN])),
             search: Duration::from_secs(5),
             show: Duration::from_secs(1),
+            drain: Duration::from_secs(10),
         };
         acl::Server::new(&mut reader, config, tickets, vouchers, caps, started).serve(
             &mut theirs,
@@ -187,6 +189,7 @@ fn ticket(n: u64, started: jiff::Timestamp) -> Admit {
             &ticket_key(),
             nonce,
             ConnectionId(connection),
+            1_800_000_000_000,
             Listener::Ingest,
             Monotonic::now().0,
             &hello,

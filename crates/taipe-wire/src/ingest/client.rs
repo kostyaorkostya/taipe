@@ -343,6 +343,7 @@ impl IngestClient {
             Ok(end::Reason::Busy) => Reason::Busy {
                 retry_after_ms: end.retry_after_ms,
             },
+            Ok(end::Reason::Expired) => Reason::Expired,
             Ok(end::Reason::Unspecified) | Err(_) => Reason::Unspecified,
         };
         Event::End(reason)

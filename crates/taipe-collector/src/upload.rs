@@ -1,7 +1,7 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use taipe_core::log::{Append, Appended, Head};
 
@@ -9,6 +9,10 @@ use crate::{LineLimit, Waiting};
 
 pub trait Upload {
     fn limits(&self) -> Limits;
+
+    /// Returns the time past which the collector starts no request on the
+    /// connection.
+    fn last_start(&self) -> Instant;
 
     fn head(&mut self, stream: &Path) -> Result<(), UploadError>;
 

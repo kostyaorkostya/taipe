@@ -15,7 +15,8 @@ use crate::Process;
 use crate::chaos::{ChaosConfig, ChaosError, ChaosMode};
 use crate::resources::{Resources, ResourcesError};
 use crate::{
-    AclConfig, Checkpoints, IndexerConfig, IngestConfig, LogConfig, QueryConfig, VerifierConfig,
+    AclConfig, Checkpoints, IndexerConfig, IngestConfig, KeyHolderConfig, LogConfig, QueryConfig,
+    VerifierConfig,
 };
 
 /// The server's configuration file, which every process reads whole and
@@ -140,9 +141,17 @@ pub struct IngestSection {
     pub front: ingest::front::Config,
     #[serde(default)]
     pub acl: acl::Config,
+    /// The longest a connection lasts, such as `30m`: each lasts a time
+    /// drawn between half this and this. At least
+    /// [`ServerConfig::MIN_CONNECTION_TTL`].
+    #[serde(
+        default = "default_connection_ttl",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub connection_ttl: Duration,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySection {
     #[serde(default)]
@@ -151,6 +160,27 @@ pub struct QuerySection {
     pub front: query::front::Config,
     #[serde(default)]
     pub acl: acl::Config,
+    /// As `ingest.connection_ttl`, for query connections.
+    #[serde(
+        default = "default_connection_ttl",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub connection_ttl: Duration,
+}
+
+impl Default for QuerySection {
+    fn default() -> Self {
+        Self {
+            worker: QueryWorkerSection::default(),
+            front: query::front::Config::default(),
+            acl: acl::Config::default(),
+            connection_ttl: default_connection_ttl(),
+        }
+    }
+}
+
+fn default_connection_ttl() -> Duration {
+    Duration::from_mins(30)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -223,6 +253,13 @@ pub enum ConfigError {
          front's ACL channel"
     )]
     FencesPastFrame(usize),
+    #[error(
+        "{0}.connection_ttl must be at least {least:#}, so that each connection lasts at least \
+         half that",
+        least = jiff::SignedDuration::try_from(ServerConfig::MIN_CONNECTION_TTL)
+            .expect("the least TTL fits a signed duration")
+    )]
+    ConnectionTtl(&'static str),
 }
 
 impl ServerConfig {
@@ -235,6 +272,14 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.data.is_relative() {
             return Err(ConfigError::RelativeData);
+        }
+        for (service, ttl) in [
+            ("ingest", self.ingest.connection_ttl),
+            ("query", self.query.connection_ttl),
+        ] {
+            if ttl < Self::MIN_CONNECTION_TTL {
+                return Err(ConfigError::ConnectionTtl(service));
+            }
         }
         if crate::backup::max_record(self.ingest.front.line_ceiling.get())
             > taipe_backup::Writer::MAX_RECORD
@@ -290,6 +335,12 @@ impl ServerConfig {
     /// most one wire message holds.
     pub const CHANNEL_FRAME: usize = 1 << 20;
 
+    /// The shortest connection TTL: its connections last at least half of
+    /// it, and a client starts no request on one in the
+    /// [`Lifetime::MARGIN`](taipe_wire::noise::Lifetime::MARGIN) before the
+    /// end of its lifetime.
+    pub const MIN_CONNECTION_TTL: Duration = Duration::from_mins(2);
+
     /// Returns the longest frame on the ingest worker's channel: a forwarded
     /// append is its request message, whose lines' headers cost less than
     /// the 256 bytes each line counts against the ceiling, its lines' bytes,
@@ -324,11 +375,15 @@ impl ServerConfig {
             },
             search: self.query.front.max_search_budget,
             show: self.query.front.show_budget,
+            drain: self.ingest.front.accepting.drain_timeout,
         }
     }
 
-    pub fn into_ingest_key_holder(self) -> taipe_wire::ingest::Limits {
-        self.ingest.front.limits()
+    pub fn into_ingest_key_holder(self) -> KeyHolderConfig<taipe_wire::ingest::Limits> {
+        KeyHolderConfig {
+            limits: self.ingest.front.limits(),
+            connection_ttl: self.ingest.connection_ttl,
+        }
     }
 
     pub fn into_query_worker(self) -> QueryConfig {
@@ -353,11 +408,15 @@ impl ServerConfig {
             },
             search: self.query.front.max_search_budget,
             show: self.query.front.show_budget,
+            drain: self.query.front.accepting.drain_timeout,
         }
     }
 
-    pub fn into_query_key_holder(self) -> taipe_wire::query::Limits {
-        self.query.front.limits()
+    pub fn into_query_key_holder(self) -> KeyHolderConfig<taipe_wire::query::Limits> {
+        KeyHolderConfig {
+            limits: self.query.front.limits(),
+            connection_ttl: self.query.connection_ttl,
+        }
     }
 
     pub fn into_verifier(self) -> VerifierConfig {

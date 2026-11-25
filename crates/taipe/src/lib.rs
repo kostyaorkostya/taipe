@@ -328,6 +328,9 @@ fn end_message(reason: Reason) -> String {
         Reason::Shutdown => "the server is shutting down; try again shortly".to_owned(),
         Reason::Protocol => "the server says this CLI broke the protocol".to_owned(),
         Reason::Idle => "the server closed the connection as idle".to_owned(),
+        Reason::Expired => {
+            "the connection reached the end of its lifetime before the answer; try again".to_owned()
+        }
         Reason::Done | Reason::Busy { .. } | Reason::Unspecified => {
             "the server ended the connection without an answer".to_owned()
         }

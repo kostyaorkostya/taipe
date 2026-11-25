@@ -72,8 +72,8 @@ pub struct Tickets {
     pub primary: [u8; KEY_LEN],
 }
 
-/// What an ACL server issues vouchers with: its group's voucher key and the
-/// lifetimes of query vouchers.
+/// What an ACL server issues vouchers with: its group's voucher key and how
+/// long vouchers hold.
 pub struct Vouchers {
     /// The voucher key of its group's start, which its worker checks
     /// vouchers with.
@@ -83,6 +83,24 @@ pub struct Vouchers {
     pub search: Duration,
     /// How long a show's voucher holds once issued: the show budget.
     pub show: Duration,
+    /// How long a head's or an append's voucher holds past the end of its
+    /// connection's lifetime: the ingest front's drain timeout.
+    pub drain: Duration,
+}
+
+impl Vouchers {
+    /// Returns when the voucher for a request of `method` issued at `now`
+    /// on a connection whose lifetime ends at `lifetime_end` expires, in
+    /// nanoseconds of `CLOCK_MONOTONIC`, or the last nanosecond a `u64`
+    /// holds if that is later.
+    fn expiry(&self, method: Method, lifetime_end: u64, now: Monotonic) -> u64 {
+        let (from, holds) = match method {
+            Method::Head | Method::Append => (lifetime_end, self.drain),
+            Method::Search => (now.0, self.search),
+            Method::Show => (now.0, self.show),
+        };
+        from.saturating_add(u64::try_from(holds.as_nanos()).unwrap_or(u64::MAX))
+    }
 }
 
 /// The caps on the connections an ACL server records, taken from its
@@ -97,7 +115,7 @@ pub struct Caps {
 
 /// Answers one front's tickets and requests from the registry, read again
 /// whenever it changed, and records the connections it admits until each
-/// is closed or fenced.
+/// is closed or fenced or its lifetime ends.
 pub struct Server<'a> {
     registry: &'a mut dyn RegistryRead,
     seen: Registry,
@@ -120,6 +138,8 @@ enum Refusal {
     Unopened(#[from] Unopened),
     #[error("the ticket was minted longer ago than a handshake may take")]
     Late,
+    #[error("the ticket's connection is past the end of its lifetime")]
+    LifetimeEnded,
     #[error("the ticket is for another listener")]
     OtherListener,
     #[error("the ticket's connection is recorded already")]
@@ -186,7 +206,8 @@ impl Accepted {
 }
 
 /// The connection table: the connections recorded, each with its identity,
-/// its hello's timestamp and its last id, within the caps.
+/// its hello's timestamp, the end of its lifetime and its last id, within
+/// the caps.
 struct Table {
     caps: Caps,
     /// Whether a hello fences its identity's connections whose hellos are
@@ -195,12 +216,16 @@ struct Table {
     connections: HashMap<ConnectionId, Entry>,
     /// Each identity's connections recorded, with their hellos' timestamps.
     by_identity: HashMap<IdentityId, Vec<(ConnectionId, jiff::Timestamp)>>,
+    /// The connections recorded, by the ends of their lifetimes.
+    lifetime_ends: BTreeSet<(u64, ConnectionId)>,
 }
 
-/// A connection recorded: its identity, and the id of its last request
-/// that got past the connection's and the id's checks.
+/// A connection recorded: its identity, the end of its lifetime in
+/// nanoseconds of `CLOCK_MONOTONIC`, and the id of its last request that
+/// got past the connection's and the id's checks.
 struct Entry {
     identity: IdentityId,
+    lifetime_end: u64,
     last_id: Option<u64>,
 }
 
@@ -211,6 +236,7 @@ impl Table {
             fencing,
             connections: HashMap::new(),
             by_identity: HashMap::new(),
+            lifetime_ends: BTreeSet::new(),
         }
     }
 
@@ -219,14 +245,16 @@ impl Table {
     }
 
     /// Records `connection` as `identity`'s, its hello sent at `hello`,
-    /// fencing the identity's connections whose hellos are older, and
-    /// returns those it fenced, unless that leaves more connections
-    /// recorded than a cap allows: then `None`.
+    /// its lifetime ending at `lifetime_end`, fencing the identity's
+    /// connections whose hellos are older, and returns those it fenced,
+    /// unless that leaves more connections recorded than a cap allows: then
+    /// `None`.
     fn record(
         &mut self,
         connection: ConnectionId,
         identity: IdentityId,
         hello: jiff::Timestamp,
+        lifetime_end: u64,
     ) -> Option<Vec<ConnectionId>> {
         let live = self
             .by_identity
@@ -252,9 +280,11 @@ impl Table {
             connection,
             Entry {
                 identity,
+                lifetime_end,
                 last_id: None,
             },
         );
+        self.lifetime_ends.insert((lifetime_end, connection));
         self.by_identity
             .entry(identity)
             .or_default()
@@ -264,9 +294,15 @@ impl Table {
 
     /// Deletes `connection` from the connections recorded, if it is there.
     fn forget(&mut self, connection: ConnectionId) {
-        let Some(Entry { identity, .. }) = self.connections.remove(&connection) else {
+        let Some(Entry {
+            identity,
+            lifetime_end,
+            ..
+        }) = self.connections.remove(&connection)
+        else {
             return;
         };
+        self.lifetime_ends.remove(&(lifetime_end, connection));
         let of_identity = self
             .by_identity
             .get_mut(&identity)
@@ -276,12 +312,23 @@ impl Table {
             self.by_identity.remove(&identity);
         }
     }
+
+    /// Deletes the connections whose lifetimes end at or before `now`.
+    fn sweep(&mut self, now: Monotonic) {
+        while let Some(&(lifetime_end, connection)) = self.lifetime_ends.first()
+            && lifetime_end <= now.0
+        {
+            self.lifetime_ends.pop_first();
+            self.forget(connection);
+        }
+    }
 }
 
 impl<'a> Server<'a> {
     /// Starts a server that admits only tickets that open with `tickets` and
-    /// hellos newer than `started`, recording connections up to `caps`, and
-    /// issues vouchers with `vouchers`.
+    /// hellos newer than `started`, recording connections up to `caps` until
+    /// the end of each one's lifetime at the latest, and issues vouchers with
+    /// `vouchers`.
     pub fn new(
         registry: &'a mut dyn RegistryRead,
         config: Config,
@@ -333,8 +380,9 @@ impl<'a> Server<'a> {
         now: jiff::Timestamp,
         clock: Monotonic,
     ) -> Result<Admitted, Refused> {
+        self.table.sweep(clock);
         match self.check_ticket(ticket, now, clock) {
-            Ok((identity, hello)) => Ok(self.record(ticket.connection, identity, &hello)),
+            Ok((identity, hello)) => Ok(self.record(ticket, identity, &hello)),
             Err(refusal) => {
                 Self::report_refusal("admit", &refusal, matches!(refusal, Refusal::Storage(_)));
                 Err(Refused)
@@ -353,6 +401,7 @@ impl<'a> Server<'a> {
         request: &Authorize,
         now: Monotonic,
     ) -> Result<Voucher, Unauthorized> {
+        self.table.sweep(now);
         self.voucher(request, now).map_err(|unvouched| {
             Self::report_refusal(
                 "authorize",
@@ -394,7 +443,7 @@ impl<'a> Server<'a> {
             return Err(Unvouched::Stale { id, last });
         }
         entry.last_id = Some(id);
-        let identity = entry.identity;
+        let (identity, lifetime_end) = (entry.identity, entry.lifetime_end);
         if method.listener() != self.tickets.listener {
             return Err(Unvouched::OtherListener);
         }
@@ -403,15 +452,7 @@ impl<'a> Server<'a> {
             .seen
             .authorize(identity, method.access())
             .map_err(Unvouched::Denied)?;
-        let lifetime = match method {
-            Method::Head | Method::Append => None,
-            Method::Search => Some(self.vouchers.search),
-            Method::Show => Some(self.vouchers.show),
-        };
-        let expiry = lifetime.map_or(u64::MAX, |lifetime| {
-            let lifetime = u64::try_from(lifetime.as_nanos()).unwrap_or(u64::MAX);
-            now.0.saturating_add(lifetime)
-        });
+        let expiry = self.vouchers.expiry(method, lifetime_end, now);
         Ok(self.vouchers.key.issue(Authorized {
             connection,
             identity,
@@ -434,6 +475,9 @@ impl<'a> Server<'a> {
         let age = Duration::from_nanos(clock.0.saturating_sub(ticket.minted));
         if age > self.tickets.handshake_timeout {
             return Err(Refusal::Late);
+        }
+        if ticket.lifetime_end() <= clock.0 {
+            return Err(Refusal::LifetimeEnded);
         }
         if self.table.contains(ticket.connection) {
             return Err(Refusal::Recorded);
@@ -473,16 +517,17 @@ impl<'a> Server<'a> {
         Ok((id, hello))
     }
 
-    /// Records `connection` in the connection table, and, if the table
-    /// accepts it, reports a previous key and gives a fence voucher for each
-    /// connection `hello` fenced.
-    fn record(
-        &mut self,
-        connection: ConnectionId,
-        identity: IdentityId,
-        hello: &Hello,
-    ) -> Admitted {
-        let Some(connections) = self.table.record(connection, identity, hello.timestamp) else {
+    /// Records the connection `ticket` names in the connection table, and,
+    /// if the table accepts it, reports a previous key and gives a fence
+    /// voucher for each connection `hello` fenced.
+    fn record(&mut self, ticket: &Ticket, identity: IdentityId, hello: &Hello) -> Admitted {
+        let recorded = self.table.record(
+            ticket.connection,
+            identity,
+            hello.timestamp,
+            ticket.lifetime_end(),
+        );
+        let Some(connections) = recorded else {
             return Admitted::Busy;
         };
         self.report_previous(identity, &hello.server);
@@ -535,5 +580,61 @@ impl Service for Server<'_> {
 
     fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized> {
         self.authorize_at(&request, Monotonic::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    fn vouchers(search: Duration, show: Duration, drain: Duration) -> Vouchers {
+        Vouchers {
+            key: VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN])),
+            search,
+            show,
+            drain,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_voucher_expires_as_long_after_its_start_as_it_holds_or_at_the_last_u64(
+            lifetime_end: u64,
+            now: u64,
+            search: u64,
+            show: u64,
+            drain: u64,
+        ) {
+            let vouchers = vouchers(
+                Duration::from_nanos(search),
+                Duration::from_nanos(show),
+                Duration::from_nanos(drain),
+            );
+            for (method, from, holds) in [
+                (Method::Head, lifetime_end, drain),
+                (Method::Append, lifetime_end, drain),
+                (Method::Search, now, search),
+                (Method::Show, now, show),
+            ] {
+                let expected = (u128::from(from) + u128::from(holds)).min(u128::from(u64::MAX));
+                let expiry = vouchers.expiry(method, lifetime_end, Monotonic(now));
+                prop_assert_eq!(u128::from(expiry), expected, "{:?}", method);
+            }
+        }
+    }
+
+    #[test]
+    fn a_voucher_held_longer_than_a_u64_of_nanoseconds_expires_at_the_last_one() {
+        let vouchers = vouchers(Duration::MAX, Duration::MAX, Duration::MAX);
+        for method in [Method::Head, Method::Append, Method::Search, Method::Show] {
+            assert_eq!(
+                vouchers.expiry(method, 0, Monotonic(0)),
+                u64::MAX,
+                "{method:?}"
+            );
+        }
     }
 }

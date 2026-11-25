@@ -269,8 +269,9 @@ message Failure {
     // The identity may not make the request: it lacks the capability, is
     // revoked, or its topic is gone.
     REASON_DENIED = 1;
-    // Storage failed, the server is restarting, or the request's voucher
-    // expired before it ran; the request may succeed if sent again.
+    // Storage failed, the server is restarting, the request's voucher
+    // expired before it ran, or the connection reached the end of its
+    // lifetime; the request may succeed if sent again.
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;
@@ -318,6 +319,8 @@ message End {
     // The connection had no request in flight for the server's idle
     // timeout.
     REASON_IDLE = 5;
+    // The connection reached the end of the lifetime its reply carried.
+    REASON_EXPIRED = 6;
   }
   Reason reason = 1;
   // With `REASON_BUSY`, milliseconds to wait before connecting again.

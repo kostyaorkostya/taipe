@@ -98,20 +98,21 @@ The reply, Noise message 2, has this rest:
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| (108 for ingest, 100 for query) + padding + 16 | The payload, encrypted |
+| (116 for ingest, 108 for query) + padding + 16 | The payload, encrypted |
 
 Its payload is the mask seed, the connection's request key and response
-key, and the limits the client must keep, then padding:
+key, its lifetime, and the limits the client must keep, then padding:
 
 | Bytes | Content |
 |---|---|
 | 32 | The mask seed, random |
 | 32 | The request key |
 | 32 | The response key |
+| 8 | The connection's lifetime in whole milliseconds, rounded down, big-endian `u64` |
 | 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
 | 4 | `max_in_flight`, big-endian `u32` |
 
-The rest is 1228 to 2251 bytes long for ingest and 1220 to 2243 for query.
+The rest is 1236 to 2259 bytes long for ingest and 1228 to 2251 for query.
 
 Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
 ignores its content.
@@ -156,8 +157,9 @@ ignores its content.
   deadline are configuration; see [operations](../operations.md).
 - Each service also caps its connections, in all and for each identity. A
   cap counts the connections, in all or of the identity, that are neither
-  fenced nor closed, except those the hello would fence. A connection told
-  busy is not counted.
+  fenced, closed nor past the end of their lifetime (see Lifetime),
+  except those the hello would fence. A connection told busy is not
+  counted.
 - The client checks the reply's length against its service's shortest and
   longest rest, and fails the connection on any other length, or on a
   reply whose line ceiling or `max_in_flight` is zero.
@@ -319,6 +321,25 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - A client sends a hello only once it has stopped reading every earlier
   connection it opened to that listener, so a client's own new hello
   never fences a connection it still reads.
+
+### Lifetime
+
+- The server counts a connection's lifetime, which the reply carries,
+  from just before it wrote the reply
+  ([ADR 0034](../decisions/0034-a-key-holder-per-group.md)). It draws no
+  lifetime below 60 s, and a client does not check it.
+- A client counts the lifetime from when the reply arrived, and starts no
+  request in its last 10 s. Those 10 s cover the time the reply took to
+  arrive as well as the longest request.
+- Past the end of a connection's lifetime the server reads nothing more
+  from it and authorizes none of its requests, and ends the connection
+  with `EXPIRED` once it has answered the requests it read. On the
+  ingest listener it answers those authorized before then; a request not
+  authorized before the end of the lifetime goes unanswered, as do the
+  requests read after it. On the query listener it answers `UNAVAILABLE`
+  each request its worker has not answered, cancelling the worker's
+  call, unless the server took the refusal of that request first: that
+  request then goes unanswered, as do the requests read after it.
 
 ### Ingest
 

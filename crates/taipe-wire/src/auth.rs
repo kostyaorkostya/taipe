@@ -20,7 +20,7 @@ use crate::{ingest, query};
 
 /// Names one connection, drawn at random by the key holder when it answers
 /// the connection's hello.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConnectionId(pub [u8; ConnectionId::LEN]);
 
@@ -65,12 +65,14 @@ impl TicketKey {
 
 /// The key holder's account of a hello it answered, for the ACL server,
 /// carried by the front: sealed under the ticket key, with the connection
-/// it names, its listener and its mint time in the clear, bound to the
-/// sealed part as associated data.
+/// it names, the connection's lifetime, its listener and its mint time in
+/// the clear, bound to the sealed part as associated data.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ticket {
     pub connection: ConnectionId,
+    /// How long the connection lasts from the mint time, in nanoseconds.
+    pub lifetime: u64,
     pub listener: Listener,
     /// When the key holder minted it, in nanoseconds of `CLOCK_MONOTONIC`.
     pub minted: u64,
@@ -89,15 +91,16 @@ pub struct Unopened;
 impl Ticket {
     pub const NONCE_LEN: usize = 24;
     const LABEL: &[u8] = b"taipe ticket v1";
-    const MINTED_LEN: usize = size_of::<u64>();
-    const AD_LEN: usize = Self::LABEL.len() + ConnectionId::LEN + 1 + Self::MINTED_LEN;
+    const TIME_LEN: usize = size_of::<u64>();
+    const AD_LEN: usize =
+        Self::LABEL.len() + ConnectionId::LEN + Self::TIME_LEN + 1 + Self::TIME_LEN;
     const TIMESTAMP_LEN: usize = 8;
     const PLAINTEXT_LEN: usize = KEY_LEN + Self::TIMESTAMP_LEN + HASH_LEN + KEY_LEN;
     const TAG_LEN: usize = 16;
 
     /// Seals `hello` under `key` with `nonce`, which must never seal another
     /// ticket under the same key, for the connection `connection` of
-    /// `listener` at `minted`.
+    /// `listener`, lasting `lifetime` from `minted`.
     ///
     /// # Panics
     ///
@@ -108,6 +111,7 @@ impl Ticket {
         key: &TicketKey,
         nonce: [u8; Self::NONCE_LEN],
         connection: ConnectionId,
+        lifetime: u64,
         listener: Listener,
         minted: u64,
         hello: &Hello,
@@ -121,6 +125,7 @@ impl Ticket {
         sealed.extend_from_slice(&hello.server);
         let mut ticket = Self {
             connection,
+            lifetime,
             listener,
             minted,
             nonce,
@@ -133,6 +138,14 @@ impl Ticket {
         sealed.extend_from_slice(&tag);
         ticket.sealed = sealed;
         ticket
+    }
+
+    /// Returns the end of its connection's lifetime, in nanoseconds of
+    /// `CLOCK_MONOTONIC`: its mint time plus the lifetime, or the last
+    /// nanosecond a `u64` holds if that is later.
+    #[must_use]
+    pub fn lifetime_end(&self) -> u64 {
+        self.minted.saturating_add(self.lifetime)
     }
 
     /// Returns the hello sealed in it, if it opens under `key`.
@@ -181,6 +194,8 @@ impl Ticket {
         label.copy_from_slice(Self::LABEL);
         let (connection, rest) = rest.split_at_mut(ConnectionId::LEN);
         connection.copy_from_slice(&self.connection.0);
+        let (lifetime, rest) = rest.split_at_mut(Self::TIME_LEN);
+        lifetime.copy_from_slice(&self.lifetime.to_le_bytes());
         let (listener, minted) = rest.split_at_mut(1);
         listener[0] = self.listener as u8;
         minted.copy_from_slice(&self.minted.to_le_bytes());
@@ -435,7 +450,7 @@ pub struct Authorized {
     pub method: Method,
     pub id: u64,
     pub hash: [u8; HASH_LEN],
-    /// In nanoseconds of `CLOCK_MONOTONIC`; `u64::MAX` for never.
+    /// In nanoseconds of `CLOCK_MONOTONIC`.
     pub expiry: u64,
 }
 

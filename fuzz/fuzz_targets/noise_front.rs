@@ -158,6 +158,7 @@ fn session() -> (Transport, Transport) {
                 request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
                 response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
             },
+            60_000_000_000,
         )
         .unwrap()
         .unwrap();

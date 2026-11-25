@@ -169,6 +169,12 @@ fn raw(mut stream: UnixStream, messages: &[u8]) {
 /// Returns the server's messages that fail the first request with
 /// `reason`, then end the connection, none with a `Mac`.
 fn failed(reason: failure::Reason) -> Vec<u8> {
+    failed_then_ended(reason, Reason::Done)
+}
+
+/// Returns the server's messages that fail the first request with
+/// `reason`, then end the connection with `end`, none with a `Mac`.
+fn failed_then_ended(reason: failure::Reason, end: Reason) -> Vec<u8> {
     let mut messages = Vec::new();
     let failure = v1::Failure {
         reason: reason.into(),
@@ -180,7 +186,7 @@ fn failed(reason: failure::Reason) -> Vec<u8> {
     };
     for body in [
         query_server_message::Body::Response(response),
-        query_server_message::Body::End(Reason::Done.into()),
+        query_server_message::Body::End(end.into()),
     ] {
         write_message(&mut messages, &QueryServerMessage { body: Some(body) }).unwrap();
     }
@@ -461,6 +467,32 @@ fn a_connection_cut_before_the_answer_fails_the_command() {
         "{}",
         ran.err
     );
+}
+
+#[test]
+fn a_connection_that_expires_before_the_answer_fails_the_command_unasked_again() {
+    let mut fake = Fake::new([Script::End(Reason::Expired)]);
+    let ran = run(&mut fake, &["search", "late"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err.contains("reached the end of its lifetime"),
+        "{}",
+        ran.err
+    );
+    assert_eq!(fake.waited, []);
+}
+
+#[test]
+fn a_search_answered_unavailable_as_its_connection_expires_is_asked_again() {
+    let mut fake = Fake::new([
+        Script::Raw(failed_then_ended(
+            failure::Reason::Unavailable,
+            Reason::Expired,
+        )),
+        Script::Search(Ok(page(Vec::new(), None))),
+    ]);
+    assert_eq!(run(&mut fake, &["search", "late"]).code, ExitCode::SUCCESS);
+    assert_eq!(fake.scripts.len(), 0);
 }
 
 #[test]

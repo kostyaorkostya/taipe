@@ -40,14 +40,24 @@ pub fn worker_keys() -> WorkerKeys {
 }
 
 /// What a test's ACL server issues vouchers with: a search's holds 5 s, a
-/// show's 1 s.
+/// show's 1 s, a head's or an append's [`DRAIN`] past the end of its
+/// connection's lifetime.
 pub fn vouchers() -> acl::Vouchers {
     acl::Vouchers {
         key: voucher_key(),
         search: Duration::from_secs(5),
         show: Duration::from_secs(1),
+        drain: DRAIN,
     }
 }
+
+/// How long a test's head or append voucher holds past the end of its
+/// connection's lifetime.
+pub const DRAIN: Duration = Duration::from_secs(10);
+
+/// The connection TTL of a test's key holder unless it names one: half an
+/// hour, which no test outlasts.
+pub const TTL: Duration = Duration::from_mins(30);
 
 /// What an ACL server beside [`key_holder`] opens tickets with, for
 /// `listener`, whose primary key's public key is `primary`.
@@ -62,18 +72,19 @@ pub fn tickets(listener: auth::Listener, primary: [u8; 32]) -> acl::Tickets {
 
 /// Starts a key holder on a thread of its own, holding the server key of
 /// `private` bytes and sealing tickets under [`ticket_key`], whose replies
-/// announce `limits` and request keys derived from
-/// [`connection_key_root`].
+/// announce `limits`, request keys derived from [`connection_key_root`] and
+/// lifetimes drawn from `ttl`.
 pub async fn key_holder<L: Limits + Send + 'static>(
     private: u8,
     limits: L,
+    ttl: Duration,
     incarnation: IncarnationId,
     max_frame: usize,
 ) -> Client<KeyHolder> {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     thread::spawn(move || {
         let keys = ServerKeys::from(ServerKey::new(Zeroizing::new([private; 32])));
-        key_holder::Server::new(keys, ticket_key(), connection_key_root(), limits)
+        key_holder::Server::new(keys, ticket_key(), connection_key_root(), limits, ttl)
             .serve(&mut theirs, incarnation, max_frame)
             .unwrap();
     });

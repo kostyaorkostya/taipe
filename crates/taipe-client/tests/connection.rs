@@ -15,7 +15,7 @@ use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
 use taipe_wire::auth::ResponseKey;
 use taipe_wire::message::write_encoded;
-use taipe_wire::noise::{HandshakeError, ServerKey};
+use taipe_wire::noise::{HandshakeError, Lifetime, ServerKey};
 use taipe_wire::query::{
     self, CursorBytes, Event, Failure, QueryServer, Reason, SearchArgs, SendError,
 };
@@ -135,6 +135,22 @@ fn searches_in_turn_and_ends() {
         Some(Event::End(Reason::Done))
     );
     assert_eq!(connection.next_event(deadline).unwrap(), None);
+}
+
+#[test]
+fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried() {
+    let before = Instant::now();
+    let connection = connected(answering);
+    let after = Instant::now();
+    let lasting = Duration::from_nanos(testing::LIFETIME)
+        .checked_sub(Lifetime::MARGIN)
+        .unwrap();
+    let last_start = connection.last_start();
+    assert!(
+        before + lasting <= last_start && last_start <= after + lasting,
+        "{:?}",
+        last_start - before
+    );
 }
 
 #[test]

@@ -16,10 +16,11 @@ ACL server, which opens it and admits the hello, tells it busy, or
 refuses it with one answer that gives no reason.
 
 The ACL server also keeps its group's connection table: the connections
-it admitted, each until its front reports it closed or it is fenced. It
-enforces the caps on connections, in all and per identity, against that
-table. On the ingest listener an admitted connection fences the
-identity's connections whose hello is older than its own.
+it admitted, each until its front reports it closed, it is fenced or its
+lifetime ends. It enforces the caps on connections, in all and per
+identity, against that table. On the ingest listener an admitted
+connection fences the identity's connections whose hello is older than
+its own.
 
 Hellos waiting for the key holder queue in the front, which keeps one
 call to it in flight, so that the front, not the key holder's channel,
@@ -64,10 +65,28 @@ fence voucher that verifies. A client acts on a message only once its
 MAC verifies, but for a fixed few that a front may send alone and that
 leave a request's outcome unknown.
 
+Each connection has a lifetime, drawn by the key holder between half
+`<service>.connection_ttl` and the whole of it. The key holder writes it
+in the reply and in the ticket's associated data, so the ACL server and
+the front count the lifetime from when the ticket was minted, and a
+front cannot lengthen it. The ACL server admits no ticket whose lifetime
+has ended and vouches for no request after the lifetime has ended, and
+the front ends a connection whose lifetime has ended with `EXPIRED`,
+which carries no MAC. A client ends its connection itself shortly before
+then, once its requests are answered, and connects again, so that a
+request is rarely cut off and less work is wasted. The lifetime bounds
+the connection table and how long a connection keeps its request,
+response and transport keys; no authentication rests on it. As in
+Kafka's KIP-368, the server tells the client the lifetime when it
+authenticates; unlike it, the client connects anew before the lifetime
+ends rather than authenticating again on the same connection, and the
+server ends a connection once its lifetime has ended, used or not.
+
 [spec/processes.md](../spec/processes.md) states what the key holder holds,
 how it starts and stops, the calls of the handshake, what a worker
-checks of a request and the vouchers, [spec/wire.md](../spec/wire.md)
-the client's and the worker's MACs and what a client acts on, and
+checks of a request, the vouchers and the connection's lifetime,
+[spec/wire.md](../spec/wire.md) the client's and the worker's MACs, what
+a client acts on and the connection's lifetime, and
 [the threat model](../threat-model.md) what a compromised process gives.
 
 ## Considered options
@@ -121,6 +140,11 @@ the client's and the worker's MACs and what a client acts on, and
   credential, and this design changes none.
 - A MAC on `DEADLINE`. A front can make a search run past its budget by
   delaying it, so the MAC would tell the client nothing.
+- A client that starts no request in the last minute of its connection's
+  lifetime. The operator rejected that idle minute as wasteful.
+- A client that skips its backoff after `EXPIRED` within the last minute
+  of its connection's lifetime. `EXPIRED` carries no MAC, so a front
+  could forge it to make its clients reconnect in a storm.
 
 ## Consequences
 
@@ -141,7 +165,8 @@ the client's and the worker's MACs and what a client acts on, and
   clocks and on the order their hellos are admitted. One whose hello is
   older than the hello of the other's live connection fences nothing: at
   the default per-identity cap of 1 it is told busy until it sends a newer
-  hello, and above 1 both stay live until one reconnects.
+  hello, and above 1 both stay live until one reconnects, which each does
+  within its lifetime, at most `ingest.connection_ttl`.
 - Under a flood from many prefixes, a source not admitted recently waits
   its turn among them, and its handshake may end before its hello is
   tried. The front keeps the sources admitted recently in memory, so
@@ -187,8 +212,9 @@ the client's and the worker's MACs and what a client acts on, and
   worker already runs every request and makes every answer a client
   acts on that does not leave a request's outcome unknown.
 - A voucher outlives a revocation until it expires: a search's or a
-  show's within the search or show cap, a head's or an append's for as
-  long as its group runs.
+  show's within the search or show cap, a head's or an append's until
+  the ingest front's drain timeout past the end of its connection's
+  lifetime.
   Binding the registry's state into vouchers, which would shorten this,
   is deferred.
 - The ACL server records an id before the worker checks the request, so a
@@ -216,6 +242,8 @@ the client's and the worker's MACs and what a client acts on, and
   with `FENCED` only under a fence voucher that verifies under its
   group's voucher key.
 - No id of a connection gets more than one voucher or denial voucher.
+- No request of a connection whose lifetime has ended gets a voucher or
+  a denial voucher.
 
 ## References
 
@@ -258,6 +286,11 @@ the client's and the worker's MACs and what a client acts on, and
 - AWS Signature Version 4, whose signing key is derived from the secret
   key for each date, region and service:
   https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
+- Kafka KIP-368, in which the broker tells a SASL client its session's
+  lifetime in the last authentication response, the client authenticates
+  again on the same connection before it uses it past that lifetime, and
+  the broker closes a connection used past it for anything else:
+  https://cwiki.apache.org/confluence/display/KAFKA/KIP-368%3A+Allow+SASL+Connections+to+Periodically+Re-Authenticate
 - WireGuard's handling of handshakes under load, in wireguard-linux: once
   its queue of incoming handshakes is an eighth full, and for a second
   after, it answers a handshake message whose first MAC is valid but

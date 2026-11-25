@@ -1,6 +1,7 @@
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
 
 use blake3::Hasher;
 use snow::{Builder, HandshakeState};
@@ -51,6 +52,33 @@ pub trait Limits: Sized {
     fn read(bytes: &[u8]) -> Option<Self>;
 }
 
+/// How long a connection lasts from its reply, as the reply announces it,
+/// to the millisecond.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lifetime(Duration);
+
+impl Lifetime {
+    /// How long before the end of its connection's lifetime a client starts
+    /// no more requests: the longest search budget and time for its answer
+    /// to arrive.
+    pub const MARGIN: Duration = Duration::from_secs(10);
+    /// Bytes it takes in the reply's payload: milliseconds, big-endian.
+    const LEN: usize = size_of::<u64>();
+
+    /// Returns the lifetime a reply announces for `nanoseconds`, as its
+    /// client reads it.
+    fn announced(nanoseconds: u64) -> u64 {
+        nanoseconds / 1_000_000
+    }
+
+    /// Returns when the client of a connection whose reply arrived at
+    /// `replied` starts no more requests on it.
+    #[must_use]
+    pub fn last_start(self, replied: Instant) -> Instant {
+        replied + self.0.saturating_sub(Self::MARGIN)
+    }
+}
+
 /// The Noise protocol the listener of `L`'s service speaks, its prologue
 /// naming the service.
 struct Protocol<L> {
@@ -62,9 +90,9 @@ impl<L: Limits> Protocol<L> {
     const PARAMS: &str = "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s";
     const MAJOR: u32 = 1;
     /// The reply's payload without padding: the mask seed, the request key,
-    /// the response key, then the limits.
+    /// the response key, the lifetime, then the limits.
     const REPLY_PAYLOAD: usize =
-        Transport::MASK_SEED_LEN + RequestKey::LEN + ResponseKey::LEN + L::LEN;
+        Transport::MASK_SEED_LEN + RequestKey::LEN + ResponseKey::LEN + Lifetime::LEN + L::LEN;
     /// Message 2 after its representative, without padding: the KEM
     /// ciphertext and the payload, each encrypted.
     const REPLY_REST: usize = MlKem::CIPHERTEXT_LEN + TAG_LEN + Self::REPLY_PAYLOAD + TAG_LEN;
@@ -76,22 +104,31 @@ impl<L: Limits> Protocol<L> {
         }
     }
 
-    /// Returns the mask seed, the connection's keys and the limits at the
-    /// front of a reply's `payload`.
-    fn reply_fields(payload: &[u8]) -> (&[u8; Transport::MASK_SEED_LEN], ConnectionKeys, &[u8]) {
-        const FIELDS: &str = "a reply of a length it can have holds the mask seed, the keys and \
-                              the limits";
+    /// Returns the mask seed, the connection's keys, its lifetime and the
+    /// limits at the front of a reply's `payload`.
+    fn reply_fields(
+        payload: &[u8],
+    ) -> (
+        &[u8; Transport::MASK_SEED_LEN],
+        ConnectionKeys,
+        Lifetime,
+        &[u8],
+    ) {
+        const FIELDS: &str = "a reply of a length it can have holds the mask seed, the keys, the \
+                              lifetime and the limits";
         let (seed, rest) = payload
             .get(..Self::REPLY_PAYLOAD)
             .and_then(<[u8]>::split_first_chunk)
             .expect(FIELDS);
         let (request, rest) = rest.split_first_chunk().expect(FIELDS);
-        let (response, limits) = rest.split_first_chunk().expect(FIELDS);
+        let (response, rest) = rest.split_first_chunk().expect(FIELDS);
+        let (lifetime, limits) = rest.split_first_chunk().expect(FIELDS);
         let keys = ConnectionKeys {
             request: RequestKey::new(Zeroizing::new(*request)),
             response: ResponseKey::new(Zeroizing::new(*response)),
         };
-        (seed, keys, limits)
+        let lifetime = Lifetime(Duration::from_millis(u64::from_be_bytes(*lifetime)));
+        (seed, keys, lifetime, limits)
     }
 
     fn builder(&self) -> Result<Builder<'_>, snow::Error> {
@@ -259,15 +296,17 @@ impl<L: Limits> ClientHandshake<L> {
     }
 
     /// Returns the transport once the server's reply has arrived, with the
-    /// bytes that followed it in the transport's input, and the limits and
-    /// the connection's keys the reply announces.
+    /// bytes that followed it in the transport's input, and the limits, the
+    /// connection's keys and its lifetime the reply announces.
     ///
     /// # Errors
     ///
     /// Returns [`HandshakeError`] if the reply is malformed, fails to
     /// decrypt or announces a zero limit, or the transport was returned
     /// already; the connection is then of no further use.
-    pub fn finish(&mut self) -> Result<Option<(Transport, L, ConnectionKeys)>, HandshakeError> {
+    pub fn finish(
+        &mut self,
+    ) -> Result<Option<(Transport, L, ConnectionKeys, Lifetime)>, HandshakeError> {
         if self.noise.is_none() {
             return Err(HandshakeError::Finished);
         }
@@ -291,13 +330,13 @@ impl<L: Limits> ClientHandshake<L> {
                 + HelloFraming::MAX_PADDING
         ]);
         let len = noise.read_message(reply, &mut payload)?;
-        let (seed, keys, limits) = Protocol::<L>::reply_fields(&payload[..len]);
+        let (seed, keys, lifetime, limits) = Protocol::<L>::reply_fields(&payload[..len]);
         let limits = L::read(limits).ok_or(HandshakeError::Malformed)?;
         let (split, hash) = split(&mut noise);
         let mut transport = Transport::new(&split, &hash, seed, true);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
-        Ok(Some((transport, limits, keys)))
+        Ok(Some((transport, limits, keys, lifetime)))
     }
 }
 
@@ -431,8 +470,9 @@ impl Answer {
 
 impl ServerKeys {
     /// Answers `hello`, a hello as [`HelloReader`] passes it on, with a reply
-    /// announcing `limits` and the connection's `keys`, if it decrypts under
-    /// one of the keys whose indices are `candidates`, tried in turn.
+    /// announcing `limits`, the connection's `keys` and its `lifetime`, in
+    /// nanoseconds, if it decrypts under one of the keys whose indices are
+    /// `candidates`, tried in turn.
     /// Returns `None` if it decrypts under none, if it is longer than any
     /// hello, or if a candidate names no key or the same key as another.
     ///
@@ -446,6 +486,7 @@ impl ServerKeys {
         candidates: &[u32],
         limits: &L,
         connection_keys: &ConnectionKeys,
+        lifetime: u64,
     ) -> Result<Option<Answered>, HandshakeError> {
         if hello.len() > KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING {
             return Ok(None);
@@ -463,7 +504,7 @@ impl ServerKeys {
         let protocol = Protocol::<L>::new();
         for at in keys {
             if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello) {
-                return Self::reply(noise, hello, limits, connection_keys).map(Some);
+                return Self::reply(noise, hello, limits, connection_keys, lifetime).map(Some);
             }
         }
         Ok(None)
@@ -505,6 +546,7 @@ impl ServerKeys {
         hello: Hello,
         limits: &L,
         connection_keys: &ConnectionKeys,
+        lifetime: u64,
     ) -> Result<Answered, HandshakeError> {
         let framing = HelloFraming {
             server: hello.server,
@@ -522,6 +564,8 @@ impl ServerKeys {
         request_field.copy_from_slice(connection_keys.request.as_bytes());
         let (response_field, rest) = rest.split_at_mut(ResponseKey::LEN);
         response_field.copy_from_slice(connection_keys.response.as_bytes());
+        let (lifetime_field, rest) = rest.split_at_mut(Lifetime::LEN);
+        lifetime_field.copy_from_slice(&Lifetime::announced(lifetime).to_be_bytes());
         limits.write(&mut rest[..L::LEN]);
         let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding()?];
         let reply = framing.write(
@@ -689,6 +733,7 @@ mod tests {
                 &reached.candidates,
                 limits,
                 &connection_keys(),
+                LIFETIME,
             )
             .unwrap()
             .unwrap()
@@ -703,6 +748,10 @@ mod tests {
         payload.truncate(len);
         payload
     }
+
+    const LIFETIME_MS: u64 = 0x0102_0304_0506;
+    /// A lifetime of [`LIFETIME_MS`] and a fraction of a millisecond.
+    const LIFETIME: u64 = LIFETIME_MS * 1_000_000 + 999_999;
 
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1,
@@ -737,7 +786,7 @@ mod tests {
         for payload in [7, 8] {
             let hello = hello_with(&public, &vec![0; payload]);
             let answered = keys
-                .answer(&hello, &[0], &LIMITS, &connection_keys())
+                .answer(&hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
                 .unwrap();
             assert_eq!(answered.is_some(), payload == 8, "{payload}");
         }
@@ -754,7 +803,7 @@ mod tests {
             let hello = hello_with(&public, &vec![0; HelloFraming::TIMESTAMP_LEN + padding]);
             assert_eq!(hello.len(), len);
             let answer = keys
-                .answer(&hello, &[0], &LIMITS, &connection_keys())
+                .answer(&hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
                 .unwrap();
             assert_eq!(answer.is_some(), answered, "{len}");
         }
@@ -776,6 +825,7 @@ mod tests {
                 &reached.candidates,
                 &LIMITS,
                 &connection_keys(),
+                LIFETIME,
             )
             .unwrap()
             .unwrap()
@@ -791,9 +841,30 @@ mod tests {
     }
 
     #[test]
-    fn an_ingest_reply_carries_the_mask_seed_then_both_keys_then_the_ceiling_then_the_cap() {
+    fn an_ingest_reply_carries_the_mask_seed_both_keys_the_lifetime_the_ceiling_and_the_cap() {
         let payload = payload_of(&ingest::Limits {
-            line_ceiling: 0x0102_0304_0506_0708,
+            line_ceiling: 0x1112_1314_1516_1718,
+            max_in_flight: 0x090a_0b0c,
+        });
+        assert!(
+            (116..=116 + 1023).contains(&payload.len()),
+            "{}",
+            payload.len()
+        );
+        assert_eq!(payload[32..64], [3; 32]);
+        assert_eq!(payload[64..96], [4; 32]);
+        assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            payload[104..116],
+            [
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 9, 10, 11, 12
+            ]
+        );
+    }
+
+    #[test]
+    fn a_query_reply_carries_the_mask_seed_both_keys_the_lifetime_and_the_cap() {
+        let payload = payload_of(&query::Limits {
             max_in_flight: 0x090a_0b0c,
         });
         assert!(
@@ -803,21 +874,50 @@ mod tests {
         );
         assert_eq!(payload[32..64], [3; 32]);
         assert_eq!(payload[64..96], [4; 32]);
-        assert_eq!(payload[96..108], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(payload[104..108], [9, 10, 11, 12]);
     }
 
     #[test]
-    fn a_query_reply_carries_the_mask_seed_then_both_keys_then_the_cap() {
-        let payload = payload_of(&query::Limits {
-            max_in_flight: 0x090a_0b0c,
-        });
-        assert!(
-            (100..=100 + 1023).contains(&payload.len()),
-            "{}",
-            payload.len()
-        );
-        assert_eq!(payload[32..64], [3; 32]);
-        assert_eq!(payload[64..96], [4; 32]);
-        assert_eq!(payload[96..100], [9, 10, 11, 12]);
+    fn a_client_reads_the_lifetime_its_reply_announces_to_the_millisecond() {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let (mut client, hello) = ClientHandshake::<query::Limits>::start(
+            &[7; KEY_LEN],
+            server.public(),
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
+        let limits = query::Limits { max_in_flight: 1 };
+        let answer = ServerKeys::from(server)
+            .answer(
+                &reached.hello,
+                &reached.candidates,
+                &limits,
+                &connection_keys(),
+                LIFETIME,
+            )
+            .unwrap()
+            .unwrap()
+            .answer;
+        client.push(&answer.reply);
+        let (_, _, _, lifetime) = client.finish().unwrap().unwrap();
+        assert_eq!(lifetime, Lifetime(Duration::from_millis(LIFETIME_MS)));
+    }
+
+    #[test]
+    fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_or_the_reply() {
+        let replied = Instant::now();
+        for (lifetime, last_start) in [
+            (Duration::from_secs(60), Duration::from_secs(50)),
+            (Lifetime::MARGIN, Duration::ZERO),
+            (Duration::from_secs(3), Duration::ZERO),
+        ] {
+            assert_eq!(
+                Lifetime(lifetime).last_start(replied),
+                replied + last_start,
+                "{lifetime:?}"
+            );
+        }
     }
 }

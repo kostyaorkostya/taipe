@@ -103,6 +103,15 @@ its head, which the server commits in the same transaction as the entries
 - It follows each request with a `Mac` under the request key of its
   connection's reply ([wire.md](wire.md)).
 
+## Reconnecting before the lifetime ends
+
+Once it may start no more requests on a connection
+([wire.md](wire.md#lifetime)), the collector waits for the answers to
+those in flight, sends `DONE`, reads on until the server's `End` and
+connects again, as after any connection that ended. After an `End` with
+`EXPIRED` it reconnects after its ordinary backoff
+([operations.md](../operations.md#running-the-collector)).
+
 ## Busy servers
 
 After a `Failure` with `BUSY` the collector sends no request, and after an

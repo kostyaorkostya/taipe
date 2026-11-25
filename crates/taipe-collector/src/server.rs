@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -18,6 +18,7 @@ pub struct Server {
     dialer: Dialer,
     live: Option<Live>,
     limits: Limits,
+    last_start: Instant,
     /// How long the server may take with the next answer, or with its `End`
     /// once the collector finished.
     answer_wait: Duration,
@@ -51,11 +52,12 @@ impl Server {
             backoff: Duration::ZERO,
             busy: None,
         };
-        let (live, limits) = dialer.dial().await;
+        let (live, limits, last_start) = dialer.dial().await;
         Self {
             dialer,
             live: Some(live),
             limits,
+            last_start,
             answer_wait: Self::ANSWER,
         }
     }
@@ -86,17 +88,19 @@ impl Dialer {
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    async fn dial(&mut self) -> (Live, Limits) {
+    /// Connects, waiting between attempts, and returns the connection with
+    /// its limits and the time past which it starts no request on it.
+    async fn dial(&mut self) -> (Live, Limits, Instant) {
         loop {
             let wait = self.wait();
             if !wait.is_zero() {
                 compio::time::sleep(wait).await;
             }
             match self.connect_any().await {
-                Ok((live, limits)) => {
+                Ok((live, limits, last_start)) => {
                     info!(?limits, "connected");
                     self.backoff = Self::BACKOFF_FIRST;
-                    return (live, limits);
+                    return (live, limits, last_start);
                 }
                 Err(error) => {
                     warn!(%error, "cannot connect");
@@ -106,7 +110,7 @@ impl Dialer {
         }
     }
 
-    async fn connect_any(&self) -> Result<(Live, Limits), UploadError> {
+    async fn connect_any(&self) -> Result<(Live, Limits, Instant), UploadError> {
         let mut last = UploadError::Ended("no address to connect to".into());
         for &address in &self.addresses {
             match self.connect_to(address).await {
@@ -117,7 +121,10 @@ impl Dialer {
         Err(last)
     }
 
-    async fn connect_to(&self, address: SocketAddr) -> Result<(Live, Limits), UploadError> {
+    async fn connect_to(
+        &self,
+        address: SocketAddr,
+    ) -> Result<(Live, Limits, Instant), UploadError> {
         let mut stream = timeout(Self::CONNECT, TcpStream::connect(address))
             .await
             .map_err(|_| UploadError::Ended(format!("connecting to {address} timed out")))??;
@@ -143,7 +150,7 @@ impl Dialer {
                 }
             }
         };
-        let (transport, announced, keys) =
+        let (transport, announced, keys, lifetime) =
             timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
                 UploadError::Ended(
                     "the server did not answer the hello: is the credential's server key its key, \
@@ -151,6 +158,7 @@ impl Dialer {
                         .into(),
                 )
             })??;
+        let last_start = lifetime.last_start(Instant::now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
         let limits = Limits::new(announced.line_ceiling, in_flight).ok_or_else(|| {
             UploadError::Ended(format!(
@@ -163,7 +171,7 @@ impl Dialer {
             client: IngestClient::new(announced, keys),
             plain: Vec::new(),
         };
-        Ok((live, limits))
+        Ok((live, limits, last_start))
     }
 
     /// Returns how long to wait before the next attempt, taking the wait a
@@ -229,6 +237,10 @@ impl Upload for Server {
         self.limits
     }
 
+    fn last_start(&self) -> Instant {
+        self.last_start
+    }
+
     fn head(&mut self, stream: &Path) -> Result<(), UploadError> {
         self.live()?.client.head(stream)?;
         Ok(())
@@ -265,9 +277,10 @@ impl Upload for Server {
     fn reconnect(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             self.live = None;
-            let (live, limits) = self.dialer.dial().await;
+            let (live, limits, last_start) = self.dialer.dial().await;
             self.live = Some(live);
             self.limits = limits;
+            self.last_start = last_start;
         })
     }
 
@@ -365,6 +378,8 @@ mod tests {
     use crate::service::{Exit, RunError};
 
     const SERVER: [u8; 32] = [42; 32];
+    /// The lifetime, in nanoseconds, every connection's reply announces.
+    const LIFETIME: u64 = 3_600_000_000_000;
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1 << 20,
         max_in_flight: 4,
@@ -396,6 +411,16 @@ mod tests {
     /// hello as a front and its key holder do, with a reply announcing
     /// `limits`.
     async fn hello(listener: &TcpListener, limits: &ingest::Limits) -> (TcpStream, noise::Answer) {
+        hello_lasting(listener, limits, LIFETIME).await
+    }
+
+    /// Answers a hello as [`hello`] does, with a reply announcing a lifetime
+    /// of `lifetime` nanoseconds.
+    async fn hello_lasting(
+        listener: &TcpListener,
+        limits: &ingest::Limits,
+        lifetime: u64,
+    ) -> (TcpStream, noise::Answer) {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut reader = HelloReader::new(&[*server_key().public()]);
         loop {
@@ -411,6 +436,7 @@ mod tests {
                             request: RequestKey::new([3; RequestKey::LEN].into()),
                             response: response_key(),
                         },
+                        lifetime,
                     )
                     .unwrap()
                     .expect("the collector's hello decrypts");
@@ -493,7 +519,7 @@ mod tests {
         });
         let mut dialer = dialer(address);
         dialer.backoff = Duration::from_millis(600);
-        let (_, limits) = timeout(Duration::from_secs(10), dialer.dial())
+        let (_, limits, _) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
         assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
@@ -636,6 +662,79 @@ mod tests {
     }
 
     #[compio::test]
+    async fn an_expired_end_leaves_the_next_dial_its_ordinary_backoff() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
+            server.close(Reason::Expired);
+        }));
+        let mut server = connect(address).await;
+        server.head(Path::new("/head")).unwrap();
+        let error = server.answer().await.err().unwrap();
+        assert!(matches!(error, UploadError::Ended(_)), "{error}");
+        assert_eq!(server.dialer.busy, None);
+        let wait = server.dialer.wait();
+        assert!(
+            (Dialer::BACKOFF_FIRST / 2..=Dialer::BACKOFF_FIRST * 3 / 2).contains(&wait),
+            "{wait:?}"
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
+        let before = Instant::now();
+        let server = connect(address).await;
+        let after = Instant::now();
+        let lasting = Duration::from_nanos(LIFETIME)
+            .checked_sub(noise::Lifetime::MARGIN)
+            .unwrap();
+        let last_start = server.last_start();
+        assert!(
+            before + lasting <= last_start && last_start <= after + lasting,
+            "{:?}",
+            last_start - before
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_reconnection_takes_the_last_start_its_new_reply_carries() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let mut kept = Vec::new();
+            for lifetime in [LIFETIME, LIFETIME / 2] {
+                let (mut stream, answered) = hello_lasting(&listener, &LIMITS, lifetime).await;
+                let BufResult(written, _) = stream.write_all(answered.reply).await;
+                written.unwrap();
+                kept.push(stream);
+            }
+            kept
+        });
+        let mut server = connect(address).await;
+        let first = server.last_start();
+        server.dialer.backoff = Duration::ZERO;
+        let before = Instant::now();
+        server.reconnect().await;
+        let after = Instant::now();
+        let lasting = Duration::from_nanos(LIFETIME / 2)
+            .checked_sub(noise::Lifetime::MARGIN)
+            .unwrap();
+        let last_start = server.last_start();
+        assert!(
+            before + lasting <= last_start && last_start <= after + lasting,
+            "{:?}",
+            last_start.checked_duration_since(before)
+        );
+        assert!(last_start < first);
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
     async fn a_busy_end_while_finishing_keeps_the_held_wait_for_the_next_dial() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
@@ -749,7 +848,7 @@ mod tests {
         let connected = dialer(address)
             .connect_to(address)
             .await
-            .map(|(_, taken)| taken);
+            .map(|(_, taken, _)| taken);
         serving.await.unwrap();
         connected
     }

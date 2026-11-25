@@ -275,10 +275,13 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   decrypts it. The front then reads on for the keys under which the hello
   is longer, and discards it once none is left.
 - When a key decrypts the hello, the key holder draws a connection id of
-  16 random bytes, derives the connection's request key and response key,
-  writes the reply with both keys and its service's limits from the
-  configuration, and answers with the reply, the connection's transport
-  keys, the handshake hash after the reply, the mask seed and a ticket.
+  16 random bytes and the connection's lifetime, uniformly between half
+  `<service>.connection_ttl` and the whole of it
+  ([operations.md](../operations.md)), derives the connection's request
+  key and response key, writes the reply with both keys, the lifetime and
+  its service's limits from the configuration, and answers with the
+  reply, the connection's transport keys, the handshake hash after the
+  reply, the mask seed and a ticket.
 - A front that, before it sends the reply, reads a byte past the length
   at which the hello decrypted drops the answer: it sends no reply and
   discards what follows, as it does a bad hello. A byte read before the
@@ -326,8 +329,12 @@ The associated data, which the front reads in the clear, is:
 |---|---|
 | 15 | `taipe ticket v1` in ASCII |
 | 16 | The connection id |
+| 8 | The connection's lifetime, `u64` nanoseconds |
 | 1 | The listener: 0 for ingest, 1 for query |
 | 8 | When the ticket was minted, `u64` nanoseconds of `CLOCK_MONOTONIC` |
+
+The end of a connection's lifetime is when its ticket was minted plus
+its lifetime.
 
 ### Request and response keys
 
@@ -349,12 +356,13 @@ the ticket. It then refuses a ticket, checking in this order:
 2. one minted longer ago than
    `<service>.front.accepting.handshake_timeout_max`
    ([operations.md](../operations.md));
-3. one whose connection id is already in its connection table;
-4. one naming another listener than its own;
-5. one whose hello's timestamp lies outside the freshness window
+3. one whose lifetime has ended;
+4. one whose connection id is already in its connection table;
+5. one naming another listener than its own;
+6. one whose hello's timestamp lies outside the freshness window
    ([wire.md](wire.md));
-6. one whose client key the registry refuses ([registry.md](registry.md));
-7. one whose hello it has recorded, or that is no newer than the
+7. one whose client key the registry refuses ([registry.md](registry.md));
+8. one whose hello it has recorded, or that is no newer than the
    identity's horizon
    ([ADR 0019](../decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 
@@ -395,10 +403,13 @@ closes the fenced connection without one.
 ### The connection table
 
 Each ACL server keeps a connection table in memory: each connection it
-admitted, with its identity and its hello's timestamp, until it fences
-the connection or its front sends `Closed` for it. `Closed` for a
-connection not in the table changes nothing. The caps on connections, in
-all and for each identity, count the table's connections
+admitted, with its identity, its hello's timestamp and the end of its
+lifetime, until it fences the connection or its front sends `Closed` for
+it. When it answers an `Admit` or an `Authorize` it first drops the
+connections whose lifetime has ended. `Closed` for a connection not in
+the table changes nothing.
+The caps on connections, in all and for each identity, count the
+table's connections
 ([wire.md](wire.md)); `<service>.front.max_connections` and
 `max_connections_per_identity` set them
 ([operations.md](../operations.md)), and a front counts none of them.
@@ -417,8 +428,10 @@ method, the id and the request's hash, and nothing else.
 The ACL server checks, in this order:
 
 - It refuses, with one answer that names no reason, a request whose
-  connection is not in its connection table, or whose id is not greater
-  than the last id it recorded for the connection. Ids may skip.
+  connection is not in its connection table (a connection whose lifetime
+  has ended is dropped from it first, see The connection table), or
+  whose id is not greater than the last id it recorded for the
+  connection. Ids may skip.
 - It records the id of every other request as the connection's last,
   whatever it then answers, so no id is vouched for twice.
 - It refuses, as above, a request whose method its listener does not
@@ -452,7 +465,8 @@ little-endian.
 
 A search's voucher expires `query.front.max_search_budget` after the ACL
 server made it, and a show's `query.front.show_budget` after. A head's
-and an append's expire at 2⁶⁴ − 1 nanoseconds, which no clock reaches.
+and an append's expire `ingest.front.accepting.drain_timeout` after the
+end of their connection's lifetime.
 
 A denial voucher's tag is BLAKE3 in keyed mode under the group's voucher
 key, over the following, with the same encodings:
@@ -525,6 +539,15 @@ connection either, still answers those it read before, and ends the
 connection with `PROTOCOL`, unless it was already ending for another
 reason, such as `FENCED`.
 
+A front holds the end of each connection's lifetime, from the ticket's
+associated data, and once it has passed by the front's own clock ends
+the connection with `EXPIRED` as [wire.md](wire.md#lifetime) states. A
+refusal the front gets at or after that time ends the connection with
+`EXPIRED` too, whatever its cause. On the ingest listener a request
+answered with a denial voucher or as unavailable at that time is still
+answered as before it; on the query listener it is answered as
+[wire.md](wire.md#lifetime) states.
+
 ## What a front keeps toward its worker
 
 A worker answers the requests of one channel one at a time, in the order
@@ -576,7 +599,7 @@ The query front:
 - never preempts a call: it stays on its lane until the worker answers,
   even past its deadline;
 - cancels, through the cancels table, the running call of a client that
-  went away.
+  went away, and the calls of a connection whose lifetime has ended.
 
 When a worker exits, its requests in flight fail and its front restarts
 with it. Collectors and query CLIs reconnect, and a collector resends.

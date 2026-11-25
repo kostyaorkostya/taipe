@@ -112,6 +112,8 @@ pub enum Reason {
         retry_after_ms: u32,
     },
     Idle,
+    /// The connection reached the end of the lifetime its reply carried.
+    Expired,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -206,6 +208,7 @@ impl From<Reason> for v1::End {
             Reason::Protocol => (end::Reason::Protocol, 0),
             Reason::Busy { retry_after_ms } => (end::Reason::Busy, retry_after_ms),
             Reason::Idle => (end::Reason::Idle, 0),
+            Reason::Expired => (end::Reason::Expired, 0),
         };
         Self {
             reason: reason.into(),
@@ -224,6 +227,7 @@ impl From<v1::End> for Reason {
                 retry_after_ms: end.retry_after_ms,
             },
             Ok(end::Reason::Idle) => Self::Idle,
+            Ok(end::Reason::Expired) => Self::Expired,
             Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
         }
     }

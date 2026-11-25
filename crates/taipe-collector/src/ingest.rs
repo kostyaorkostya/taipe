@@ -147,10 +147,13 @@ impl<'a> Ingestion<'a> {
     /// connection. Discovery runs on a task of its own and leaves what it
     /// finds, the newest per stream, for ingestion to take between answers:
     /// ingestion then waits only for an answer, or with none in flight for
-    /// discovery, and never drops an answer half read to take a change. A
+    /// discovery, and never drops an answer half read to take a change.
+    /// Past [`Upload::last_start`] it sends no request, and once the answers
+    /// in flight are in it finishes the connection and connects again. A
     /// stop waits a while for the answer awaited, if any, and for the
-    /// destination's end, but not for a reconnection; past that it drops the
-    /// connection, which leaves what was in flight of unknown outcome.
+    /// destination's end, but not for a reconnection or for the end of a
+    /// connection being replaced; past that it drops the connection, which
+    /// leaves what was in flight of unknown outcome.
     pub async fn run(
         &mut self,
         discover: Box<dyn Discover>,
@@ -161,6 +164,13 @@ impl<'a> Ingestion<'a> {
         let mut stop = stop.fuse();
         while !stop.is_terminated() {
             self.offer(found.take());
+            if self.is_due_for_replacement() {
+                let replacing = pin!(self.replace_connection());
+                if let Either::Left((replaced, _)) = select(replacing, &mut stop).await {
+                    replaced?;
+                }
+                continue;
+            }
             if let Err(error) = self.pump() {
                 self.lost_unless(error, &mut stop).await?;
                 continue;
@@ -188,15 +198,9 @@ impl<'a> Ingestion<'a> {
             if found.any() {
                 continue;
             }
-            let wake = self.next_wake();
-            let woken = async move {
-                if let Some(at) = wake {
-                    timeout_at(at, listener).await.is_err()
-                } else {
-                    listener.await;
-                    false
-                }
-            };
+            let last_start = self.upload.last_start();
+            let wake = self.next_wake().map_or(last_start, |at| at.min(last_start));
+            let woken = async move { timeout_at(wake, listener).await.is_err() };
             if let Either::Left((true, _)) = select(pin!(woken), &mut stop).await {
                 self.wake();
             }
@@ -212,6 +216,10 @@ impl<'a> Ingestion<'a> {
     #[cfg(test)]
     async fn settle(&mut self) -> Result<(), UploadError> {
         loop {
+            if self.is_due_for_replacement() {
+                self.replace_connection().await?;
+                continue;
+            }
             if let Err(error) = self.pump() {
                 self.lost(error).await?;
                 continue;
@@ -231,12 +239,31 @@ impl<'a> Ingestion<'a> {
         }
     }
 
+    fn is_due_for_replacement(&self) -> bool {
+        self.in_flight.is_empty() && Instant::now() >= self.upload.last_start()
+    }
+
+    /// Finishes the connection, which has nothing in flight, and connects
+    /// again.
+    async fn replace_connection(&mut self) -> Result<(), UploadError> {
+        match self.upload.finish().await {
+            Ok(()) => {
+                self.upload.reconnect().await;
+                self.adopt(self.upload.limits());
+                Ok(())
+            }
+            Err(error) => self.lost(error).await,
+        }
+    }
+
     fn pump(&mut self) -> Result<(), UploadError> {
         if self.busy_until.is_some_and(|until| Instant::now() < until) {
             return Ok(());
         }
         self.busy_until = None;
-        while self.in_flight.len() < self.limits.in_flight.get() {
+        while self.in_flight.len() < self.limits.in_flight.get()
+            && Instant::now() < self.upload.last_start()
+        {
             let Some(path) = self.turns.pop_front() else {
                 break;
             };
@@ -922,5 +949,134 @@ mod tests {
         let mut upload = MemoryUpload::new(Limits::new(256 + 64, 1).unwrap());
         ingest(&mut upload, changes).await;
         assert_eq!(stored(&upload).len(), 250);
+    }
+
+    /// Writes `streams` files of a few lines each under `dir`, and returns
+    /// them as changed, with the texts their lines hold.
+    fn several(dir: &Path, streams: usize) -> (Vec<Changed>, Vec<String>) {
+        let mut changes = Vec::new();
+        let mut texts = Vec::new();
+        for n in 0..streams {
+            let relative = format!("s{n}.jsonl");
+            fs::write(dir.join(&relative), format!("{n}a\n{n}b\n")).unwrap();
+            changes.push(changed(dir, &relative, FileKind::Lines));
+            texts.extend([format!("{n}a\n"), format!("{n}b\n")]);
+        }
+        texts.sort();
+        (changes, texts)
+    }
+
+    #[compio::test]
+    async fn a_connection_past_its_last_start_is_drained_then_replaced_without_loss_or_repeats() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (changes, written) = several(dir.path(), 6);
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(3);
+        ingest(&mut upload, changes).await;
+        assert_eq!(texts(&upload), written);
+        assert_eq!(upload.finished, 4, "12 requests, 3 a connection");
+        assert_eq!(upload.past_last_start, 0);
+        assert_eq!(upload.dropped, 0);
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn running_replaces_a_connection_past_its_last_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (found, written) = several(dir.path(), 2);
+        let mut changes = crate::Changes::default();
+        changes.push(found);
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(2);
+        let mut ingestion = Ingestion::new(&mut upload);
+        ingestion
+            .run(Box::new(changes), stop_after(Duration::from_millis(300)))
+            .await
+            .unwrap();
+        assert_eq!(texts(&upload), written);
+        assert_eq!(upload.finished, 3, "two replaced, then the stop's");
+        assert_eq!(upload.past_last_start, 0);
+        assert_eq!(upload.dropped, 0);
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn a_fence_met_finishing_a_connection_past_its_last_start_ends_ingestion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(1);
+        upload.fenced = true;
+        let mut ingestion = Ingestion::new(&mut upload);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        let settled = ingestion.settle().await;
+        assert!(
+            matches!(settled, Err(UploadError::Fenced { .. })),
+            "{settled:?}"
+        );
+        assert_eq!(upload.finished, 1);
+
+        let mut changes = crate::Changes::default();
+        changes.push(lines(dir.path(), "s.jsonl"));
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(1);
+        upload.fenced = true;
+        let ran = Ingestion::new(&mut upload)
+            .run(Box::new(changes), stop_after(Duration::from_secs(10)))
+            .await;
+        assert!(matches!(ran, Err(UploadError::Fenced { .. })), "{ran:?}");
+        assert_eq!(upload.finished, 1);
+    }
+
+    #[compio::test]
+    async fn a_stop_does_not_wait_for_a_connection_being_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut changes = crate::Changes::default();
+        changes.push(lines(dir.path(), "s.jsonl"));
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(1);
+        upload.vanish_on_finish = true;
+        let mut ingestion = Ingestion::new(&mut upload);
+        let ran = compio::time::timeout(
+            Duration::from_secs(2),
+            ingestion.run(Box::new(changes), stop_after(Duration::from_millis(100))),
+        )
+        .await;
+        assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+        assert_eq!(upload.finished, 2, "the replaced one's, then the stop's");
+    }
+
+    #[compio::test]
+    async fn running_sends_again_once_a_busy_servers_wait_has_passed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut changes = crate::Changes::default();
+        changes.push(lines(dir.path(), "s.jsonl"));
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Busy(Duration::from_millis(50)));
+        let mut ingestion = Ingestion::new(&mut upload);
+        ingestion
+            .run(Box::new(changes), stop_after(Duration::from_millis(500)))
+            .await
+            .unwrap();
+        assert_eq!(texts(&upload), ["a\n"]);
+    }
+
+    #[compio::test]
+    async fn an_idle_collector_replaces_its_connection_at_its_last_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut changes = crate::Changes::default();
+        changes.push(lines(dir.path(), "s.jsonl"));
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_at(Instant::now() + Duration::from_millis(100));
+        let mut ingestion = Ingestion::new(&mut upload);
+        ingestion
+            .run(Box::new(changes), stop_after(Duration::from_millis(300)))
+            .await
+            .unwrap();
+        assert_eq!(texts(&upload), ["a\n"]);
+        assert_eq!(upload.finished, 2, "one replaced, then the stop's");
     }
 }

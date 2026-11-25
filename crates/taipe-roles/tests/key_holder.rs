@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::os::unix::net;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::registry::PublicKey;
@@ -8,7 +9,7 @@ use taipe_ipc::frame::write_frame;
 use taipe_ipc::{Client, Error, IncarnationId, Monotonic, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Listener, Method, TicketKey};
-use taipe_wire::noise::{ClientHandshake, HelloReader, ServerKey, ServerKeys};
+use taipe_wire::noise::{ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys};
 use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
 
@@ -19,6 +20,7 @@ const LIMITS: ingest::Limits = ingest::Limits {
     max_in_flight: 8,
 };
 const CLIENT: [u8; 32] = [7; 32];
+const TTL: Duration = Duration::from_secs(120);
 
 fn ticket_key() -> TicketKey {
     TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
@@ -40,6 +42,7 @@ fn key_holder() -> Server<ingest::Limits> {
         ticket_key(),
         root(),
         LIMITS,
+        TTL,
     )
 }
 
@@ -58,16 +61,17 @@ fn hello<L: taipe_wire::noise::Limits>(server: &ServerKey) -> (ClientHandshake<L
 
 /// Completes the handshake of `client` with `handshaken`, and checks that a
 /// frame each way arrives and that the reply carries the request key of the
-/// connection its ticket names.
+/// connection its ticket names. Returns the limits and the lifetime the
+/// reply carries.
 fn complete<L: taipe_wire::noise::Limits>(
     mut client: ClientHandshake<L>,
     handshaken: Handshaken,
-) -> L {
+) -> (L, Lifetime) {
     let connection = handshaken.ticket.connection;
     let (mut server, mut wire) = handshaken.answer.into_parts();
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
-    let (mut client, limits, key) = client.finish().unwrap().unwrap();
+    let (mut client, limits, key, lifetime) = client.finish().unwrap().unwrap();
     assert_eq!(
         key.request.mac(Method::Head, 1, &[2; 32]),
         mac_of(connection)
@@ -81,7 +85,7 @@ fn complete<L: taipe_wire::noise::Limits>(
     data.clear();
     server.open(&mut data).unwrap();
     assert_eq!(data, b"from the client");
-    limits
+    (limits, lifetime)
 }
 
 /// Returns the MAC of a head request 1 hashing to `[2; 32]` under the
@@ -105,29 +109,45 @@ fn a_key_holder_answers_a_hello_with_a_ticket_naming_its_client_and_key() {
         let sealed = ticket.open(&ticket_key()).unwrap();
         assert_eq!(sealed.key, PublicKey::of(&CLIENT));
         assert_eq!(sealed.server, *server_key(byte).public());
-        assert_eq!(complete(client, handshaken), LIMITS);
+        assert_eq!(complete(client, handshaken).0, LIMITS);
     }
 }
 
 #[test]
 fn a_query_key_holder_mints_tickets_for_the_query_listener() {
     let limits = query::Limits { max_in_flight: 3 };
-    let key_holder = Server::new(server_key(42).into(), ticket_key(), root(), limits);
+    let key_holder = Server::new(server_key(42).into(), ticket_key(), root(), limits, TTL);
     let (client, mut request) = hello::<query::Limits>(&server_key(42));
     request.candidates = vec![0];
     let handshaken = key_holder.handshake(&request, Monotonic(0)).unwrap();
     assert_eq!(handshaken.ticket.listener, Listener::Query);
-    assert_eq!(complete(client, handshaken), limits);
+    assert_eq!(complete(client, handshaken).0, limits);
 }
 
 #[test]
-fn a_key_holder_draws_a_connection_id_and_a_nonce_for_each_ticket() {
+fn a_ticket_carries_a_lifetime_within_the_ttl_that_its_reply_carries_to_the_millisecond() {
+    let (client, request) = hello::<ingest::Limits>(&server_key(42));
+    let handshaken = key_holder().handshake(&request, Monotonic(0)).unwrap();
+    let lifetime = handshaken.ticket.lifetime;
+    let ttl = u64::try_from(TTL.as_nanos()).unwrap();
+    assert!(ttl / 2 <= lifetime && lifetime <= ttl, "{lifetime}");
+    let (_, announced) = complete(client, handshaken);
+    let replied = Instant::now();
+    let lasting = Duration::from_millis(lifetime / 1_000_000)
+        .checked_sub(Lifetime::MARGIN)
+        .unwrap();
+    assert_eq!(announced.last_start(replied), replied + lasting);
+}
+
+#[test]
+fn a_key_holder_draws_a_connection_id_a_lifetime_and_a_nonce_for_each_ticket() {
     let (_, request) = hello::<ingest::Limits>(&server_key(42));
     let key_holder = key_holder();
     let first = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
     let second = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
     assert_ne!(first.connection, second.connection);
     assert_ne!(first.nonce, second.nonce);
+    assert_ne!(first.lifetime, second.lifetime);
     assert_eq!(first.open(&ticket_key()), second.open(&ticket_key()));
 }
 
@@ -159,7 +179,7 @@ async fn a_key_holder_answers_its_front_over_its_channel_until_the_front_closes(
     let (client, request) = hello::<ingest::Limits>(&server_key(43));
     let handshaken = front.call(request.clone()).await.unwrap().unwrap();
     assert!(handshaken.ticket.minted <= Monotonic::now().0);
-    assert_eq!(complete(client, handshaken), LIMITS);
+    assert_eq!(complete(client, handshaken).0, LIMITS);
     let (_, mut unanswerable) = hello::<ingest::Limits>(&server_key(44));
     unanswerable.candidates.push(0);
     assert!(front.call(unanswerable).await.unwrap().is_none());

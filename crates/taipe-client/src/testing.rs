@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 /// The limits [`hello`]'s reply announces: 4 requests in flight.
 pub const LIMITS: query::Limits = query::Limits { max_in_flight: 4 };
 
+/// The lifetime each reply announces, in nanoseconds: half an hour.
+pub const LIFETIME: u64 = 30 * 60 * 1_000_000_000;
+
 /// The id every connection gets.
 const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
 
@@ -156,7 +159,7 @@ fn read(stream: &mut dyn Read) -> Option<Vec<u8>> {
 /// answers it as a front and its key holder do, with a reply announcing
 /// [`LIMITS`]. A hello it cannot answer, such as one to another key, is read
 /// and discarded until the client leaves, as the server does, and gives
-/// `None`.
+/// `None`. The reply announces [`LIFETIME`] too.
 pub fn hello(stream: &mut dyn Read, key: &ServerKey) -> Option<Answer> {
     hello_announcing(stream, key, &LIMITS)
 }
@@ -182,6 +185,7 @@ pub fn hello_announcing(
                     &reached.candidates,
                     limits,
                     &connection_keys,
+                    LIFETIME,
                 )
                 .expect("a reply");
             if let Some(answered) = answered {

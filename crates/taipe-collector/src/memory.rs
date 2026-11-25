@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use taipe_core::log::{
-    Append, AppendError, Head, IdentityId, LogWrite, MemoryLog, StreamId, TopicId, Unredacted,
+    Append, AppendError, Appended, Head, IdentityId, LogWrite, MemoryLog, StreamId, TopicId,
+    Unredacted,
 };
 
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
@@ -15,6 +16,25 @@ pub struct MemoryUpload {
     faults: VecDeque<Fault>,
     connection: Connection,
     next_limits: Option<Limits>,
+    created: Instant,
+    /// Requests each connection takes before [`Upload::last_start`]
+    /// passes, if any number does.
+    requests_before_last_start: Option<usize>,
+    /// The connection's [`Upload::last_start`], if set.
+    last_start: Option<Instant>,
+    /// Requests the connection took.
+    requests: usize,
+    pub finished: usize,
+    /// Answers dropped by finishing.
+    pub dropped: usize,
+    /// Appends answered as duplicates.
+    pub duplicates: usize,
+    /// Requests made past their connection's [`Upload::last_start`].
+    pub past_last_start: usize,
+    /// Whether finishing finds the connection fenced.
+    pub fenced: bool,
+    /// Whether finishing leaves the destination out of reach.
+    pub vanish_on_finish: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +71,28 @@ impl MemoryUpload {
             faults: VecDeque::new(),
             connection: Connection::Up,
             next_limits: None,
+            created: Instant::now(),
+            requests_before_last_start: None,
+            last_start: None,
+            requests: 0,
+            finished: 0,
+            dropped: 0,
+            duplicates: 0,
+            past_last_start: 0,
+            fenced: false,
+            vanish_on_finish: false,
         }
+    }
+
+    /// Has each connection's [`Upload::last_start`] pass once it took
+    /// `requests`.
+    pub fn last_start_after(&mut self, requests: usize) {
+        self.requests_before_last_start = Some(requests);
+    }
+
+    /// Has the connection's [`Upload::last_start`] be `at`.
+    pub fn last_start_at(&mut self, at: Instant) {
+        self.last_start = Some(at);
     }
 
     pub fn fault(&mut self, fault: Fault) {
@@ -88,6 +129,10 @@ impl MemoryUpload {
         if self.ended() {
             return Err(UploadError::Ended("dropped".into()));
         }
+        if Instant::now() >= self.last_start() {
+            self.past_last_start += 1;
+        }
+        self.requests += 1;
         let fault = match self.connection {
             Connection::Hung => Fault::Hang,
             _ => self.faults.pop_front().unwrap_or(Fault::Pass),
@@ -96,6 +141,9 @@ impl MemoryUpload {
             Fault::Busy(retry_after) => Answer::Busy { retry_after },
             _ => carry_out(&mut self.log)?,
         };
+        if let Answer::Appended(Appended::Duplicate(_)) = answer {
+            self.duplicates += 1;
+        }
         match fault {
             Fault::Pass | Fault::Busy(_) => self.answers.push_back(answer),
             Fault::Drop => self.connection = Connection::Ended,
@@ -109,6 +157,15 @@ impl MemoryUpload {
 impl Upload for MemoryUpload {
     fn limits(&self) -> Limits {
         self.limits
+    }
+
+    fn last_start(&self) -> Instant {
+        match self.requests_before_last_start {
+            Some(requests) if self.requests >= requests => self.created,
+            _ => self
+                .last_start
+                .unwrap_or(self.created + Duration::from_hours(24)),
+        }
     }
 
     fn head(&mut self, stream: &Path) -> Result<(), UploadError> {
@@ -145,6 +202,8 @@ impl Upload for MemoryUpload {
         }
         self.answers.clear();
         self.connection = Connection::Up;
+        self.requests = 0;
+        self.last_start = None;
         if let Some(limits) = self.next_limits.take() {
             self.limits = limits;
         }
@@ -152,9 +211,22 @@ impl Upload for MemoryUpload {
     }
 
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+        self.finished += 1;
+        self.dropped += self.answers.len();
         self.answers.clear();
-        self.connection = Connection::Ended;
-        Box::pin(async { Ok(()) })
+        self.connection = if self.vanish_on_finish {
+            Connection::Vanished
+        } else {
+            Connection::Ended
+        };
+        let finished = if self.fenced {
+            Err(UploadError::Fenced {
+                hello: jiff::Timestamp::UNIX_EPOCH,
+            })
+        } else {
+            Ok(())
+        };
+        Box::pin(async { finished })
     }
 }
 
@@ -170,6 +242,20 @@ mod tests {
     #[compio::test]
     async fn a_memory_upload_is_an_upload() {
         crate::conformance::run(&mut MemoryUpload::new(limits())).await;
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_counts_the_requests_made_past_the_last_start() {
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(1);
+        let stream = Path::new("claude/p/s.jsonl");
+        upload.head(stream).unwrap();
+        assert_eq!(upload.past_last_start, 0);
+        upload.head(stream).unwrap();
+        assert_eq!(upload.past_last_start, 1);
+        upload.reconnect().await;
+        upload.head(stream).unwrap();
+        assert_eq!(upload.past_last_start, 1);
     }
 
     #[compio::test]

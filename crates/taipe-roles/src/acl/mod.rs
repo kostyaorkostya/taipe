@@ -30,7 +30,7 @@ pub enum Request {
 
 /// Asks whether the connection that `ticket` names may be served, and as
 /// which identity. A connection accepted stays recorded until a [`Closed`]
-/// names it or a newer hello fences it.
+/// names it, a newer hello fences it or the end of its lifetime passes.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Admit {
     pub ticket: Ticket,
@@ -121,7 +121,8 @@ pub enum Unauthorized {
     #[error("the request cannot be authorized now")]
     Unavailable,
     /// The request is not one the client may make on its connection: the
-    /// connection is not recorded, its id does not follow the last, or its
+    /// connection is not recorded, as once it closed, was fenced or reached
+    /// the end of its lifetime, its id does not follow the last, or its
     /// method is another listener's.
     #[error("the request is refused")]
     Refused,

@@ -32,11 +32,14 @@ fn hello() -> Hello {
     }
 }
 
+const LIFETIME: u64 = 0x1112_1314_1516_1718;
+
 fn ticket() -> Ticket {
     Ticket::seal(
         &key(9),
         [4; Ticket::NONCE_LEN],
         ConnectionId([5; 16]),
+        LIFETIME,
         Listener::Ingest,
         0x0102_0304_0506_0708,
         &hello(),
@@ -49,9 +52,10 @@ fn a_ticket_opens_to_the_hello_it_sealed() {
 }
 
 #[test]
-fn a_ticket_carries_its_connection_listener_and_mint_time_in_the_clear() {
+fn a_ticket_carries_its_connection_lifetime_listener_and_mint_time_in_the_clear() {
     let ticket = ticket();
     assert_eq!(ticket.connection, ConnectionId([5; 16]));
+    assert_eq!(ticket.lifetime, LIFETIME);
     assert_eq!(ticket.listener, Listener::Ingest);
     assert_eq!(ticket.minted, 0x0102_0304_0506_0708);
     assert_eq!(ticket.nonce, [4; Ticket::NONCE_LEN]);
@@ -73,6 +77,7 @@ fn a_ticket_is_xchacha20_poly1305_over_its_fields_as_the_layout_lays_them_out() 
     let minted = 0x0102_0304_0506_0708_u64;
     let mut ad = b"taipe ticket v1".to_vec();
     ad.extend_from_slice(&[5; 16]);
+    ad.extend_from_slice(&LIFETIME.to_le_bytes());
     ad.push(0);
     ad.extend_from_slice(&minted.to_le_bytes());
     let mut sealed = [1; 32].to_vec();
@@ -92,7 +97,8 @@ fn a_ticket_is_xchacha20_poly1305_over_its_fields_as_the_layout_lays_them_out() 
 /// ```python
 /// import struct
 /// from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt as enc
-/// ad = b"taipe ticket v1" + bytes([5]) * 16 + bytes([0]) + struct.pack("<Q", 0x0102030405060708)
+/// ad = (b"taipe ticket v1" + bytes([5]) * 16 + struct.pack("<Q", 0x1112131415161718)
+///       + bytes([0]) + struct.pack("<Q", 0x0102030405060708))
 /// pt = (bytes([1]) * 32 + struct.pack("<Q", 1_800_000_000_123_456_789)
 ///       + bytes([2]) * 32 + bytes([3]) * 32)
 /// print(enc(pt, ad, bytes([4]) * 24, bytes([9]) * 32).hex())
@@ -100,7 +106,7 @@ fn a_ticket_is_xchacha20_poly1305_over_its_fields_as_the_layout_lays_them_out() 
 const SEALED: &str = "ffcd9017631146c9d4be6dd434ad23d76e3737e8ac398a1d37d517fd4d4db89c\
                       27d5fd1f3b987a7e1f6cb054960f21f19f04ea750417aba1d77fea3599b6cba0\
                       2097cfcc4a15a6e7f885e4a7af302a1cbaf433fded01ae9be3d43afebe097de2\
-                      2504c6cf6d4d8387f558526073fb9200f6b461ad1fe44379";
+                      2504c6cf6d4d838721d85fbe1a6333ec2c0809df5854d569";
 
 #[test]
 fn a_ticket_seals_as_libsodium_does() {
@@ -117,16 +123,40 @@ fn a_ticket_does_not_open_under_another_key() {
 }
 
 #[test]
-fn a_ticket_for_another_connection_listener_or_time_does_not_open() {
+fn a_ticket_for_another_connection_lifetime_listener_or_time_does_not_open() {
     let mut other = ticket();
     other.connection.0[15] ^= 1;
     assert_eq!(other.open(&key(9)), Err(Unopened));
+    for lifetime in [LIFETIME + 1, LIFETIME - 1, u64::MAX] {
+        let mut other = ticket();
+        other.lifetime = lifetime;
+        assert_eq!(other.open(&key(9)), Err(Unopened), "{lifetime}");
+    }
     let mut other = ticket();
     other.listener = Listener::Query;
     assert_eq!(other.open(&key(9)), Err(Unopened));
     let mut other = ticket();
     other.minted += 1;
     assert_eq!(other.open(&key(9)), Err(Unopened));
+}
+
+proptest! {
+    #[test]
+    fn a_tickets_lifetime_ends_at_its_mint_time_plus_its_lifetime_or_the_last_u64(
+        minted: u64,
+        lifetime: u64,
+    ) {
+        let ticket = Ticket {
+            minted,
+            lifetime,
+            ..ticket()
+        };
+        let end = u128::from(minted) + u128::from(lifetime);
+        prop_assert_eq!(
+            u128::from(ticket.lifetime_end()),
+            end.min(u128::from(u64::MAX))
+        );
+    }
 }
 
 #[test]

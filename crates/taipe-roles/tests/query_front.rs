@@ -99,8 +99,8 @@ fn registry() -> MemoryRegistry {
     registry
 }
 
-async fn key_holder(limits: Limits) -> Client<KeyHolder> {
-    support::key_holder(SERVER, limits, INCARNATION, MAX_FRAME).await
+async fn key_holder(limits: Limits, ttl: Duration) -> Client<KeyHolder> {
+    support::key_holder(SERVER, limits, ttl, INCARNATION, MAX_FRAME).await
 }
 
 /// Starts a query ACL server on a thread of its own, reading `registry`,
@@ -377,7 +377,19 @@ async fn front_over(
     workers: Vec<Client<Queries>>,
     searched: Searched,
 ) -> Listening {
-    let key_holder = key_holder(config.limits()).await;
+    front_lasting(config, acl, workers, searched, support::TTL).await
+}
+
+/// A front as [`front_over`] makes, whose connections last between half of
+/// `ttl` and `ttl`.
+async fn front_lasting(
+    config: Config,
+    acl: Client<Acl>,
+    workers: Vec<Client<Queries>>,
+    searched: Searched,
+    ttl: Duration,
+) -> Listening {
+    let key_holder = key_holder(config.limits(), ttl).await;
     let front =
         Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, workers).unwrap());
     let arrivals = Arrivals::default();
@@ -461,7 +473,7 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (transport, limits, key) = loop {
+    let (transport, limits, key, _) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -1042,6 +1054,36 @@ async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
 }
 
 #[compio::test]
+async fn a_search_running_at_the_end_of_its_connections_lifetime_is_cancelled_as_unavailable() {
+    let config = config();
+    let acl = acl_server(&registry(), &config).await;
+    let searched = Searched::default();
+    let workers = workers(1, &searched).await;
+    let ttl = Duration::from_millis(300);
+    let front = front_lasting(config, acl, workers, searched, ttl).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("slow", Some(Duration::from_secs(5))).await;
+    front.started("slow").await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Unavailable),
+            ..
+        })
+    ));
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Expired)));
+    assert_eq!(cli.event().await, None);
+    let mut next = connect(&front, SEARCHER).await;
+    let started = Instant::now();
+    assert!(next.page("alpha").await.is_ok());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the lane was free only after {:?}",
+        started.elapsed()
+    );
+}
+
+#[compio::test]
 async fn a_search_whose_cli_left_is_cancelled_and_frees_its_lane() {
     let front = front_with(config(), 1).await;
     let mut left = connect(&front, READER).await;
@@ -1106,7 +1148,7 @@ async fn budgets_too_short_to_run_are_refused() {
         ..config()
     };
     let acl = acl_server(&registry, &config).await;
-    let key_holder = key_holder(config.limits()).await;
+    let key_holder = key_holder(config.limits(), support::TTL).await;
     assert!(
         Front::new(
             config,

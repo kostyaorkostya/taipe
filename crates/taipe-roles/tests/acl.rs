@@ -43,6 +43,9 @@ const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// When the tickets of these tests are minted, on the shared clock.
 const MINTED: u64 = 1 << 40;
+/// The lifetime of the tickets' connections, past every time the tests
+/// authorize at, the shared clock's included.
+const LIFETIME: u64 = 1 << 62;
 
 fn started() -> Timestamp {
     Timestamp::from_second(1_800_000_000).unwrap()
@@ -101,12 +104,14 @@ fn voucher_key() -> VoucherKey {
 
 const SEARCH_VOUCHER: Duration = Duration::from_secs(5);
 const SHOW_VOUCHER: Duration = Duration::from_secs(1);
+const DRAIN: Duration = Duration::from_secs(10);
 
 fn vouchers() -> Vouchers {
     Vouchers {
         key: voucher_key(),
         search: SEARCH_VOUCHER,
         show: SHOW_VOUCHER,
+        drain: DRAIN,
     }
 }
 
@@ -207,12 +212,25 @@ fn ticket_for(hello: &Hello, connection: ConnectionId) -> Admit {
 }
 
 fn sealed(hello: &Hello, listener: Listener, key: &TicketKey, connection: ConnectionId) -> Admit {
+    lasting(hello, listener, key, connection, LIFETIME)
+}
+
+/// Returns the ticket of `hello` minted at `MINTED` for `connection`,
+/// lasting `lifetime`.
+fn lasting(
+    hello: &Hello,
+    listener: Listener,
+    key: &TicketKey,
+    connection: ConnectionId,
+    lifetime: u64,
+) -> Admit {
     let n = hello.hash[0];
     Admit {
         ticket: Ticket::seal(
             key,
             [n; Ticket::NONCE_LEN],
             connection,
+            lifetime,
             listener,
             MINTED,
             hello,
@@ -727,13 +745,184 @@ fn a_request_on_a_recorded_connection_gets_a_voucher_naming_its_identity_and_top
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
     let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    let expiry = MINTED + LIFETIME + u64::try_from(DRAIN.as_nanos()).unwrap();
     for (method, id) in [(Method::Head, 1), (Method::Append, 2)] {
         let request = request(connection, method, id);
         assert_eq!(
             authorize(&mut server, &request),
-            Ok(voucher(&request, WRITER, u64::MAX))
+            Ok(voucher(&request, WRITER, expiry))
         );
     }
+}
+
+#[test]
+fn a_head_or_append_voucher_expires_the_drain_timeout_after_its_lifetime_ends() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let hello = hello(WRITER_KEY, after_start(10));
+    let lifetime = 1_000_000_000;
+    let admit = lasting(
+        &hello,
+        Listener::Ingest,
+        &ticket_key(5),
+        connection_of(&hello),
+        lifetime,
+    );
+    let admitted = server.admit_at(&admit, after_start(10), Monotonic(MINTED));
+    assert!(matches!(admitted, Ok(Admitted::Accepted { .. })));
+    let connection = admit.ticket.connection;
+    let expiry = MINTED + lifetime + u64::try_from(DRAIN.as_nanos()).unwrap();
+    for (method, id, at) in [(Method::Head, 1, MINTED), (Method::Append, 2, MINTED + 5)] {
+        let request = request(connection, method, id);
+        let given = server.authorize_at(&request, Monotonic(at)).unwrap();
+        assert_eq!(vouched(given), voucher(&request, WRITER, expiry));
+    }
+}
+
+/// Admits at `MINTED` a ticket of a fresh hello of `key` at `listener`,
+/// lasting `lifetime`, and returns its connection.
+fn connected_for(
+    server: &mut Server<'_>,
+    key: PublicKey,
+    listener: Listener,
+    lifetime: u64,
+    sent: i64,
+) -> ConnectionId {
+    let hello = hello(key, after_start(sent));
+    let admit = lasting(
+        &hello,
+        listener,
+        &ticket_key(5),
+        connection_of(&hello),
+        lifetime,
+    );
+    let admitted = server.admit_at(&admit, after_start(60), Monotonic(MINTED));
+    assert!(
+        matches!(admitted, Ok(Admitted::Accepted { .. })),
+        "{admitted:?}"
+    );
+    admit.ticket.connection
+}
+
+#[test]
+fn a_request_once_its_connections_lifetime_has_ended_is_refused() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let lifetime_end = MINTED + 1_000_000_000;
+    let connection = connected_for(&mut server, WRITER_KEY, Listener::Ingest, 1_000_000_000, 10);
+    let before = request(connection, Method::Append, 1);
+    assert!(
+        server
+            .authorize_at(&before, Monotonic(lifetime_end - 1))
+            .is_ok()
+    );
+    let past = request(connection, Method::Append, 2);
+    let log = Log::start();
+    let refused = server.authorize_at(&past, Monotonic(lifetime_end));
+    let logged = log.take();
+    assert!(matches!(refused, Err(Unauthorized::Refused)), "{refused:?}");
+    assert!(logged.contains("not recorded"), "{logged}");
+}
+
+#[test]
+fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    let lifetime_end = MINTED + 1_000_000_000;
+    let ended = connected_for(&mut server, WRITER_KEY, Listener::Ingest, 1_000_000_000, 10);
+    let newer = hello(WRITER_KEY, after_start(20));
+    let admit = sealed(
+        &newer,
+        Listener::Ingest,
+        &ticket_key(5),
+        connection_of(&newer),
+    );
+    assert_eq!(
+        seen(server.admit_at(&admit, after_start(60), Monotonic(lifetime_end - 1))),
+        Ok(Answer::Accepted {
+            identity: WRITER,
+            fenced: vec![ended]
+        })
+    );
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    connected_for(&mut server, WRITER_KEY, Listener::Ingest, 1_000_000_000, 10);
+    assert_eq!(
+        seen(server.admit_at(&admit, after_start(60), Monotonic(lifetime_end))),
+        Ok(Answer::Accepted {
+            identity: WRITER,
+            fenced: Vec::new()
+        })
+    );
+    let mut reader = registry.reader();
+    let mut server = capped(&mut reader, ingest(), caps(1, 1));
+    connected_for(&mut server, WRITER_KEY, Listener::Ingest, 1_000_000_000, 10);
+    let other = |n| {
+        let hello = other_hello(OTHER_WRITER_KEY, after_start(20), n);
+        sealed(
+            &hello,
+            Listener::Ingest,
+            &ticket_key(5),
+            connection_of(&hello),
+        )
+    };
+    assert_eq!(
+        seen(server.admit_at(&other(1), after_start(60), Monotonic(lifetime_end - 1))),
+        Ok(Answer::Busy)
+    );
+    assert_eq!(
+        seen(server.admit_at(&other(2), after_start(60), Monotonic(lifetime_end))),
+        Ok(Answer::Accepted {
+            identity: OTHER_WRITER,
+            fenced: Vec::new()
+        })
+    );
+}
+
+#[test]
+fn a_ticket_whose_connection_has_ended_is_refused_after_the_mint_check_and_before_the_table() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let lifetime = 1_000_000_000;
+    let lifetime_end = MINTED + lifetime;
+    let now = after_start(10);
+    let live = connected_for(&mut server, WRITER_KEY, Listener::Ingest, LIFETIME, 5);
+    let ended = lasting(
+        &other_hello(WRITER_KEY, now, 1),
+        Listener::Ingest,
+        &ticket_key(5),
+        live,
+        lifetime,
+    );
+    let log = Log::start();
+    let refused = seen(server.admit_at(&ended, now, Monotonic(lifetime_end)));
+    let logged = log.take();
+    assert_eq!(refused, Err(Refused));
+    assert!(logged.contains("past the end of its lifetime"), "{logged}");
+    let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
+    let log = Log::start();
+    let _ = server.admit_at(&ended, now, late);
+    let logged = log.take();
+    assert!(logged.contains("minted longer ago"), "{logged}");
+    let fresh = other_hello(WRITER_KEY, now, 2);
+    let on_time = lasting(
+        &fresh,
+        Listener::Ingest,
+        &ticket_key(5),
+        connection_of(&fresh),
+        lifetime,
+    );
+    assert_eq!(
+        seen(server.admit_at(&on_time, now, Monotonic(lifetime_end - 1))),
+        Ok(Answer::Accepted {
+            identity: WRITER,
+            fenced: vec![live]
+        })
+    );
 }
 
 #[test]
@@ -996,6 +1185,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             &ticket_key(5),
             [1; Ticket::NONCE_LEN],
             ConnectionId([1; 16]),
+            LIFETIME,
             Listener::Ingest,
             Monotonic::now().0,
             &hello(WRITER_KEY, now),
@@ -1007,6 +1197,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             &ticket_key(5),
             [2; Ticket::NONCE_LEN],
             ConnectionId([2; 16]),
+            LIFETIME,
             Listener::Ingest,
             0,
             &other_hello(WRITER_KEY, now, 2),

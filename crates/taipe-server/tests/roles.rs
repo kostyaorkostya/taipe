@@ -848,6 +848,54 @@ fn a_verifier_waits_between_passes() {
 }
 
 #[test]
+fn a_connection_ttl_is_half_an_hour_unless_set_and_at_least_two_minutes() {
+    let defaults = server_config(LEAST).unwrap();
+    let half_an_hour = Duration::from_mins(30);
+    assert_eq!(defaults.ingest.connection_ttl, half_an_hour);
+    assert_eq!(defaults.query.connection_ttl, half_an_hour);
+    for service in ["ingest", "query"] {
+        let config = |ttl: &str| {
+            server_config(&format!("{LEAST}[{service}]\nconnection_ttl = \"{ttl}\"\n"))
+                .unwrap()
+                .validate()
+        };
+        assert!(config("2m").is_ok(), "{service}");
+        let refused = config("119s");
+        assert!(
+            matches!(refused, Err(ConfigError::ConnectionTtl(named)) if named == service),
+            "{service}"
+        );
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("at least 2m,"), "{message}");
+    }
+}
+
+#[test]
+fn each_key_holder_draws_from_its_services_ttl_and_head_vouchers_hold_the_drain_timeout() {
+    let text = format!(
+        "{LEAST}[ingest]\nconnection_ttl = \"3m\"\n[ingest.front.accepting]\n\
+         drain_timeout = \"7s\"\n[query]\nconnection_ttl = \"4m\"\n"
+    );
+    let ttl = |config: ServerConfig, ingest: bool| {
+        if ingest {
+            config.into_ingest_key_holder().connection_ttl
+        } else {
+            config.into_query_key_holder().connection_ttl
+        }
+    };
+    assert_eq!(
+        ttl(server_config(&text).unwrap(), true),
+        Duration::from_secs(180)
+    );
+    assert_eq!(
+        ttl(server_config(&text).unwrap(), false),
+        Duration::from_secs(240)
+    );
+    let drain = server_config(&text).unwrap().into_ingest_acl().drain;
+    assert_eq!(drain, Duration::from_secs(7));
+}
+
+#[test]
 fn a_line_ceiling_leaves_every_entry_room_in_a_backup() {
     let config = |ceiling: u64| {
         server_config(&format!(
@@ -973,6 +1021,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             &ticket_key(),
             [1; Ticket::NONCE_LEN],
             ConnectionId([1; 16]),
+            LIFETIME,
             auth::Listener::Ingest,
             Monotonic::now().0,
             &hello,
@@ -1004,6 +1053,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             &ticket_key(),
             [2; Ticket::NONCE_LEN],
             connection,
+            LIFETIME,
             auth::Listener::Ingest,
             Monotonic::now().0,
             &hello,
@@ -1052,8 +1102,12 @@ fn acl_config(data: &Path, listener: auth::Listener, accesses: Vec<Access>) -> A
         caps: CAPS,
         search: Duration::from_secs(5),
         show: Duration::from_secs(1),
+        drain: Duration::from_secs(10),
     }
 }
+
+/// The lifetime of the tests' connections, in nanoseconds: half an hour.
+const LIFETIME: u64 = 1_800_000_000_000;
 
 /// Caps on connections that the tests' ACL servers never reach.
 const CAPS: acl::Caps = acl::Caps {
@@ -1085,7 +1139,8 @@ fn key_holder<L: Limits + Send + 'static>(
 ) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = thread::spawn(move || {
-        key_holder::Server::new(server_key().into(), ticket_key(), root(), limits).serve(
+        let ttl = Duration::from_nanos(LIFETIME);
+        key_holder::Server::new(server_key().into(), ticket_key(), root(), limits, ttl).serve(
             &mut theirs,
             INCARNATION,
             MAX_FRAME,
@@ -1257,7 +1312,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key) = loop {
+    let (mut transport, limits, key, _) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -1440,7 +1495,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key) = loop {
+    let (mut transport, limits, key, _) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);

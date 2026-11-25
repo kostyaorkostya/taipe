@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ static KEY_HOLDER: LazyLock<key_holder::Server<wire::Limits>> = LazyLock::new(||
             line_ceiling: 1 << 20,
             max_in_flight: 8,
         },
+        Duration::from_secs(1800),
     )
 });
 

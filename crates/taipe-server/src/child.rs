@@ -296,12 +296,24 @@ impl Child {
         let mut front = self.fds.take_stream(fds::FRONT)?;
         let incarnation = self.incarnation;
         if self.process == Process::IngestKeyHolder {
-            let limits = self.config.into_ingest_key_holder();
-            let server = key_holder::Server::new(keys, ticket_key, root, limits);
+            let config = self.config.into_ingest_key_holder();
+            let server = key_holder::Server::new(
+                keys,
+                ticket_key,
+                root,
+                config.limits,
+                config.connection_ttl,
+            );
             server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         } else {
-            let limits = self.config.into_query_key_holder();
-            let server = key_holder::Server::new(keys, ticket_key, root, limits);
+            let config = self.config.into_query_key_holder();
+            let server = key_holder::Server::new(
+                keys,
+                ticket_key,
+                root,
+                config.limits,
+                config.connection_ttl,
+            );
             server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         }
         Ok(())

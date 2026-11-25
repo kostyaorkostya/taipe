@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::io::{AsyncRead, AsyncWrite};
-use compio::runtime::JoinHandle;
+use compio::runtime::{CancelToken, JoinHandle};
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use futures_util::future::{Either, select, try_join};
@@ -301,6 +301,39 @@ enum Unvouched {
 /// none.
 type Authorizing = Pin<Box<dyn Future<Output = Result<Voucher, Unvouched>>>>;
 
+impl Unvouched {
+    /// Returns the voucher in what the ACL server `answered`, taken at `now`,
+    /// about a request of `identity` on a connection whose lifetime ends at
+    /// `lifetime_end`, or why there is none.
+    fn of(
+        answered: Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>,
+        identity: IdentityId,
+        lifetime_end: Instant,
+        now: Instant,
+    ) -> Result<Voucher, Self> {
+        let unavailable = Some(Given::Unauthenticated(Unauthenticated::Unavailable));
+        let (given, close) = match answered {
+            Ok(Ok(voucher)) => return Ok(voucher),
+            Ok(Err(Unauthorized::Denied(voucher))) => {
+                debug!(?identity, "request denied");
+                return Err(Self::Denied(voucher));
+            }
+            Ok(Err(Unauthorized::Unavailable)) => (unavailable, None),
+            // The ACL server forgets a connection at the end of its
+            // lifetime, so its refusal past then does not say why.
+            Ok(Err(Unauthorized::Refused)) => {
+                debug!(?identity, "request refused by the ACL server");
+                (None, (now >= lifetime_end).then_some(Reason::Expired))
+            }
+            Err(error) => {
+                warn!(%error, "the ACL server did not answer");
+                (unavailable, Some(Reason::Shutdown))
+            }
+        };
+        Err(Self::Failed { given, close })
+    }
+}
+
 impl Front {
     /// The topic the scheduler queues every denial under, beside the real
     /// topics, as a denial voucher names none: denials share one topic's
@@ -373,17 +406,23 @@ impl Front {
         }
     }
 
+    /// Serves `connection`, recorded as `recorded` for `identity`, until it
+    /// ends. At the end of its lifetime it closes it as expired and answers
+    /// each request the worker has not answered `UNAVAILABLE`, cancelling
+    /// its call.
     async fn drive(
         &self,
         identity: IdentityId,
-        id: ConnectionId,
+        recorded: &Recorded,
         connection: &Connection<QueryServer>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
         let (requests, received) = mpsc::unbounded();
         let active = &Cell::new(Instant::now());
+        let expired = &CancelToken::new();
         connection.writable.notify_all();
+        let (id, lifetime_end) = (recorded.connection(), recorded.lifetime_end());
         let work = async {
             let read = connection.read(identity, reader, move || {
                 let mut server = connection.server.borrow_mut();
@@ -391,7 +430,13 @@ impl Front {
                     match server.next_request() {
                         Ok(Some(request)) => {
                             active.set(Instant::now());
-                            let acl = Self::authorize(&self.gate, identity, id, request.sent());
+                            let acl = Self::authorize(
+                                &self.gate,
+                                identity,
+                                id,
+                                lifetime_end,
+                                request.sent(),
+                            );
                             let _ = requests.unbounded_send((request, Instant::now(), acl));
                         }
                         Ok(None) => break,
@@ -405,14 +450,22 @@ impl Front {
             let handle = async {
                 received
                     .for_each_concurrent(None, |(request, read, acl)| async move {
-                        self.answer(identity, connection, request, read, acl).await;
+                        self.answer(identity, connection, request, read, acl, expired)
+                            .await;
                         active.set(Instant::now());
                     })
                     .await;
                 Ok(())
             };
             let serving = pin!(try_join(read, handle));
-            match select(serving, pin!(self.watch_idle(connection, active))).await {
+            let watching = async {
+                let expiring = async {
+                    connection.close_at(lifetime_end, Reason::Expired).await;
+                    expired.clone().cancel();
+                };
+                select(pin!(self.watch_idle(connection, active)), pin!(expiring)).await;
+            };
+            match select(serving, pin!(watching)).await {
                 Either::Left((served, _)) => served.map(drop),
                 Either::Right(((), serving)) => serving.await.map(drop),
             }
@@ -427,7 +480,8 @@ impl Front {
 
     /// Answers one request once `acl` gives the ACL server's answer about
     /// it: queues it for the worker, and gives the server its answer, which
-    /// the server sends in its turn.
+    /// the server sends in its turn, or `UNAVAILABLE` once `expired` is
+    /// cancelled, dropping the worker's call.
     async fn answer(
         &self,
         identity: IdentityId,
@@ -435,6 +489,7 @@ impl Front {
         request: Request,
         read: Instant,
         acl: Authorizing,
+        expired: &CancelToken,
     ) {
         let (sent, reply, deadline, job): (_, _, _, fn(Forwarded, _) -> Job) = match request {
             Request::Search {
@@ -454,9 +509,11 @@ impl Front {
                 |forwarded, sender| Job::Show(Show { forwarded }, sender),
             ),
         };
-        let given = self
-            .ask(identity, connection, acl, sent, deadline, job)
-            .await;
+        let asked = pin!(self.ask(identity, connection, acl, sent, deadline, job));
+        let given = match select(asked, pin!(expired.clone().wait())).await {
+            Either::Left((given, _)) => given,
+            Either::Right(((), _)) => Some(Given::Unauthenticated(Unauthenticated::Unavailable)),
+        };
         let mut server = connection.server.borrow_mut();
         match given {
             Some(Given::Authenticated(answer)) => server.answer(reply, answer),
@@ -505,12 +562,14 @@ impl Front {
     }
 
     /// Asks the ACL server of `gate` for a voucher for the request `sent` of
-    /// `identity` on the connection `connection` before returning, so that
-    /// it is asked in the order of these calls.
+    /// `identity` on the connection `connection`, whose lifetime ends at
+    /// `lifetime_end`, before returning, so that it is asked in the order of
+    /// these calls.
     fn authorize(
         gate: &Gate,
         identity: IdentityId,
         connection: ConnectionId,
+        lifetime_end: Instant,
         sent: &Sent,
     ) -> Authorizing {
         let call = gate.authorize(Authorize {
@@ -520,24 +579,8 @@ impl Front {
             hash: sent.hash,
         });
         Box::pin(async move {
-            let unavailable = Some(Given::Unauthenticated(Unauthenticated::Unavailable));
-            let (given, close) = match call.await {
-                Ok(Ok(voucher)) => return Ok(voucher),
-                Ok(Err(Unauthorized::Denied(voucher))) => {
-                    debug!(?identity, "request denied");
-                    return Err(Unvouched::Denied(voucher));
-                }
-                Ok(Err(Unauthorized::Unavailable)) => (unavailable, None),
-                Ok(Err(Unauthorized::Refused)) => {
-                    debug!(?identity, "request refused by the ACL server");
-                    (None, None)
-                }
-                Err(error) => {
-                    warn!(%error, "the ACL server did not answer");
-                    (unavailable, Some(Reason::Shutdown))
-                }
-            };
-            Err(Unvouched::Failed { given, close })
+            let answered = call.await;
+            Unvouched::of(answered, identity, lifetime_end, Instant::now())
         })
     }
 
@@ -602,13 +645,15 @@ impl shared::Front for Front {
             transport,
             reply,
         ));
-        let id = recorded.connection();
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
-            return self.drive(identity, id, &connection, reader, writer).await;
+            return self
+                .drive(identity, &recorded, &connection, reader, writer)
+                .await;
         }
-        let _listed = Listed::new(&self.connections, id, &connection);
-        self.drive(identity, id, &connection, reader, writer).await
+        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
+        self.drive(identity, &recorded, &connection, reader, writer)
+            .await
     }
 
     async fn busy(
@@ -794,5 +839,31 @@ impl Session for QueryServer {
 
     fn eof(&mut self) -> Result<(), String> {
         QueryServer::eof(self).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the reason the connection ends for after a refusal answered
+    /// at `now` on a connection whose lifetime ends at `lifetime_end`.
+    fn closed_after_a_refusal(lifetime_end: Instant, now: Instant) -> Option<Reason> {
+        let refused = Ok(Err(Unauthorized::Refused));
+        match Unvouched::of(refused, IdentityId([7; 16]), lifetime_end, now) {
+            Err(Unvouched::Failed { given: None, close }) => close,
+            _ => panic!("a refusal gets no answer"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_from_the_end_of_its_connections_lifetime_ends_it_as_expired() {
+        let before = Instant::now();
+        let lifetime_end = before + Duration::from_nanos(1);
+        assert_eq!(
+            closed_after_a_refusal(lifetime_end, lifetime_end),
+            Some(Reason::Expired)
+        );
+        assert_eq!(closed_after_a_refusal(lifetime_end, before), None);
     }
 }

@@ -161,10 +161,13 @@ keeps, nor make a collector exit or stop sending a stream. It still
 reads every connection's traffic, and with an answer of those few can
 make a client send again or reconnect, or make the query CLI give up a
 request, as cutting the connection can. It can drop, delay and withhold
-requests, and pass a withheld one on at any later time while its group
-runs. It can have the worker run a request the ACL server vouched for
-again: an append then comes back `Duplicate` or `Conflict`, and a query
-runs again until its voucher expires. It cannot reach the database
+requests, and pass a withheld one on until the end of its connection's
+lifetime, or, once the ACL server has vouched for it, until its voucher
+expires: a head or an append `ingest.front.accepting.drain_timeout` past
+the end of that lifetime ([spec/processes.md](spec/processes.md)). It
+can have the worker run a request the ACL server vouched for again: an
+append then comes back `Duplicate` or `Conflict`, and a query runs again
+until its voucher expires. It cannot reach the database
 files, the host's network beyond its listener or the other service's
 worker, and it cannot decrypt frames recorded before the compromise,
 since both ends replace their keys after every frame.
@@ -279,12 +282,14 @@ collide with one whose streams the logs still hold
 - Two collectors sharing an identity whose clocks differ within the
   freshness window, or whose newer hello is admitted first, are not
   fenced: above a per-identity cap of 1 both stay live until one
-  reconnects, at 1 the older hello is told busy
+  reconnects, which each does within its lifetime, at most
+  `ingest.connection_ttl`; at 1 the older hello is told busy
   ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - A request authorized before its identity is revoked still runs under
   its voucher until the voucher expires: a search or a show within the
-  search or show cap it was authorized under, a head or an append
-  whenever its front passes it on while its group runs
+  search or show cap it was authorized under, a head or an append until
+  `ingest.front.accepting.drain_timeout` past the end of its connection's
+  lifetime
   ([spec/processes.md](spec/processes.md)).
 - Key material is not wiped everywhere: snow keeps its chaining key, the
   handshake's cipher key and its own copy of the transport keys when
