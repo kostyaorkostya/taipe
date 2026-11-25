@@ -127,19 +127,7 @@ impl Stub {
         suffix: Bytes,
         chaining_values: Bytes,
     ) -> Result<Self, ProofError> {
-        if prefix.len() as u64 != cuts.prefix
-            || suffix.len() as u64 != cuts.suffix
-            || chaining_values.len() != cuts.chaining_value_count * CHAINING_VALUE_LEN
-        {
-            return Err(ProofError::Lengths);
-        }
-        let digest = Descent {
-            cuts,
-            prefix: &prefix,
-            suffix: &suffix,
-            chaining_values: chaining_values.as_chunks().0.iter(),
-        }
-        .root();
+        let digest = Descent::new(cuts, &prefix, &suffix, &chaining_values)?.root();
         Ok(Self {
             cuts,
             prefix,
@@ -203,8 +191,27 @@ impl Stub {
         Kept::Stub {
             prefix: self.prefix,
             suffix: self.suffix,
+            chaining_values: self.chaining_values,
         }
     }
+}
+
+/// Returns the digest of a line of `len` that a stub's kept bytes and
+/// chaining values give, as [`Stub::new`] computes it.
+///
+/// # Errors
+///
+/// Returns the error of [`Cuts::new`] for the lengths of `prefix` and
+/// `suffix`, and [`ProofError::Lengths`] unless `chaining_values` are as
+/// many as those cuts take.
+pub fn digest(
+    len: u64,
+    prefix: &[u8],
+    suffix: &[u8],
+    chaining_values: &[u8],
+) -> Result<Digest, ProofError> {
+    let cuts = Cuts::new(len, prefix.len() as u64, suffix.len() as u64)?;
+    Ok(Descent::new(cuts, prefix, suffix, chaining_values)?.root())
 }
 
 /// A walk down a stub's line's BLAKE3 tree that hashes the subtrees within
@@ -217,7 +224,29 @@ struct Descent<'a> {
     chaining_values: slice::Iter<'a, ChainingValue>,
 }
 
-impl Descent<'_> {
+impl<'a> Descent<'a> {
+    /// Returns the walk down the tree of a stub cut at `cuts`, once its
+    /// bytes and chaining values are as long as the cuts say.
+    fn new(
+        cuts: Cuts,
+        prefix: &'a [u8],
+        suffix: &'a [u8],
+        chaining_values: &'a [u8],
+    ) -> Result<Self, ProofError> {
+        if prefix.len() as u64 != cuts.prefix
+            || suffix.len() as u64 != cuts.suffix
+            || chaining_values.len() != cuts.chaining_value_count * CHAINING_VALUE_LEN
+        {
+            return Err(ProofError::Lengths);
+        }
+        Ok(Self {
+            cuts,
+            prefix,
+            suffix,
+            chaining_values: chaining_values.as_chunks().0.iter(),
+        })
+    }
+
     fn root(mut self) -> Digest {
         let len = self.cuts.len;
         let left = Self::left_len(len);
@@ -565,6 +594,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stub.digest(), merged_stub(&stub));
+        assert_eq!(
+            digest(
+                u64::MAX,
+                stub.prefix(),
+                stub.suffix(),
+                stub.chaining_values()
+            ),
+            Ok(stub.digest())
+        );
     }
 
     #[test]
@@ -608,6 +646,31 @@ mod tests {
                 prefix: 1024,
                 at: 3073
             })
+        );
+    }
+
+    #[test]
+    fn a_digest_of_bytes_cut_off_a_chunk_boundary_is_refused() {
+        let line = line(4097, 1);
+        let honest = Stub::of(&line, 1024, 1).unwrap();
+        let (prefix, suffix) = (honest.prefix(), honest.suffix());
+        assert_eq!(
+            digest(4097, &prefix[1..], suffix, honest.chaining_values()),
+            Err(ProofError::Unaligned {
+                prefix: 1023,
+                at: 4096
+            })
+        );
+        assert_eq!(
+            digest(4097, prefix, &line[4095..], honest.chaining_values()),
+            Err(ProofError::Unaligned {
+                prefix: 1024,
+                at: 4095
+            })
+        );
+        assert_eq!(
+            digest(4097, prefix, &[], honest.chaining_values()),
+            Err(ProofError::NoSuffix)
         );
     }
 
@@ -679,6 +742,42 @@ mod tests {
             let line = line(len, seed);
             let stub = stub_of(&line, cuts(len, a, b));
             prop_assert_eq!(stub.digest(), Digest::of(&line));
+        }
+
+        #[test]
+        fn a_stub_s_kept_bytes_and_chaining_values_give_its_digest_again(
+            len in 2049..300_000_u64,
+            a: u64,
+            b: u64,
+            seed: u8,
+        ) {
+            let line = line(len, seed);
+            let stub = stub_of(&line, cuts(len, a, b));
+            prop_assert_eq!(
+                digest(len, stub.prefix(), stub.suffix(), stub.chaining_values()),
+                Ok(Digest::of(&line))
+            );
+        }
+
+        #[test]
+        fn a_stub_s_digest_is_refused_with_chaining_values_short_or_long_by_any_count(
+            len in 2049..300_000_u64,
+            a: u64,
+            b: u64,
+            drop in 1..=Cuts::MAX_CHAINING_VALUES,
+            add in 1..=Cuts::MAX_CHAINING_VALUES,
+        ) {
+            let line = line(len, 3);
+            let stub = stub_of(&line, cuts(len, a, b));
+            let values = stub.chaining_values();
+            let fewer = &values[..values.len().saturating_sub(drop * CHAINING_VALUE_LEN)];
+            let more = [values.as_ref(), &vec![0; add * CHAINING_VALUE_LEN]].concat();
+            for wrong in [fewer, &more] {
+                prop_assert_eq!(
+                    digest(len, stub.prefix(), stub.suffix(), wrong),
+                    Err(ProofError::Lengths)
+                );
+            }
         }
 
         #[test]
@@ -807,6 +906,10 @@ mod tests {
             )
             .unwrap();
             prop_assert_eq!(stub.digest(), merged_stub(&stub));
+            prop_assert_eq!(
+                digest(len, stub.prefix(), stub.suffix(), stub.chaining_values()),
+                Ok(stub.digest())
+            );
         }
 
         #[test]

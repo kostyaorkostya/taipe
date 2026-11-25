@@ -65,3 +65,22 @@ shorter than 8 TiB.
 The Bao crates, which verify slices of a BLAKE3 input against its root,
 were not used, for the memory of the tree they keep beside the input or
 the larger slices they send.
+
+The log keeps the chaining values of a stub that is not redacted, and
+backups and archive files carry them, so a restore, an unarchive and a
+scrub check such a stub's `digest` from what it keeps, as they check a
+whole line's ([spec/log.md](../spec/log.md#stubs)). For these stubs too
+this supersedes the consequence that the server cannot check a stub's
+digest. A redacted stub keeps none: its kept bytes no longer give its
+digest. A restore no longer checks that a redacted stub keeps fewer
+bytes than `len`: a placeholder can be longer than what it replaces, so
+a stub an append stored could keep more. For redacted stubs this
+supersedes the consequence's "only that what it keeps is shorter than
+the line". When any redaction rule is configured, a stub keeps them
+only if the run of token bytes that opens its suffix is shorter than 8
+bytes, since one of 8 bytes or more is redacted
+([spec/log.md](../spec/log.md#redaction)). The
+operator chose that no answer of the query service carries them
+([spec/search.md](../spec/search.md#show));
+[threat-model.md](../threat-model.md#accepted-costs) has what keeping
+them costs.

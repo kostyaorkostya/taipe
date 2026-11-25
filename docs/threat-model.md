@@ -26,7 +26,7 @@ decision records; this file states the positions and links both.
   mode and an unarchive of the topic the operation names
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - The backup a restore is given. A full restore stores what it holds,
-  checked only against the ends it names itself.
+  checked only against itself.
 - The operator's wiring: the collector's read access to its roots, the
   path from a sandbox to the server, and how credentials reach their
   hosts. taipe provides the tools and does none of this itself.
@@ -291,6 +291,14 @@ collide with one whose streams the logs still hold
   `ingest.front.accepting.drain_timeout` past the end of its connection's
   lifetime
   ([spec/processes.md](spec/processes.md)).
+- A stub that is not redacted keeps the chaining values of the bytes it
+  leaves out, in its log and in the backups and archive files that hold
+  it. A chaining value lets whoever reads it there and knows the rest of
+  the bytes it stands for guess a short secret among them offline; the
+  smallest stand for one 1024-byte chunk. No answer of the query service
+  carries one
+  ([spec/search.md](spec/search.md#show),
+  [ADR 0005](decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)).
 - Key material is not wiped everywhere: snow keeps its chaining key, the
   handshake's cipher key and its own copy of the transport keys when
   dropped, libcrux the ephemeral ML-KEM private key and BLAKE3 the state

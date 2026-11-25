@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
         Kept::Stub {
             prefix: Bytes::copy_from_slice(prefix),
             suffix: Bytes::copy_from_slice(suffix),
+            chaining_values: Bytes::new(),
         },
         data.len(),
     );

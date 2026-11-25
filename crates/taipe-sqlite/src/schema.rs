@@ -226,7 +226,11 @@ CREATE TABLE entries (
     bytes BLOB NOT NULL,
     suffix_len INTEGER,
     redacted_len INTEGER,
+    chaining_values BLOB,
     CHECK (dictionary IS NULL OR codec = 1),
+    CHECK (chaining_values IS NULL
+           OR (length(chaining_values) > 0 AND length(chaining_values) % 32 = 0)),
+    CHECK ((chaining_values IS NOT NULL) = (suffix_len IS NOT NULL AND redacted_len IS NULL)),
     FOREIGN KEY (stream, generation) REFERENCES heads (stream, generation),
     UNIQUE (stream, generation, seq),
     UNIQUE (stream, generation, offset)

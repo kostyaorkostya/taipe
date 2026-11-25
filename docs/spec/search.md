@@ -121,7 +121,9 @@ Matching is `grep -F -i` per term
 `show` returns the entry a hit names and the entries of its stream's
 generation around it, each as the docs the index holds for it, never as
 the entries' bytes
-([ADR 0012](../decisions/0012-show-serves-docs-not-raw-entries.md)). The
+([ADR 0012](../decisions/0012-show-serves-docs-not-raw-entries.md)). No
+answer of the query service carries a stub's chaining values
+([ADR 0005](../decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)). The
 query worker parses nothing: a line that did not parse is a doc of its raw
 text, and a skipped entry is a doc saying so.
 

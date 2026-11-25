@@ -6,10 +6,11 @@ use std::collections::HashMap;
 
 use super::backend::Commit;
 use super::rules::VerifiedLine;
+use super::stub::{self, ProofError};
 use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, TopicId};
 
 /// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
-/// topic chain follow from its place in its section and what it keeps.
+/// topic chain follow from its place in its section and the bytes it keeps.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
@@ -20,6 +21,25 @@ pub struct Entry {
     pub digest: Digest,
     pub kept: Kept,
     pub redacted: bool,
+}
+
+impl Entry {
+    /// Returns the digest of the line an unredacted entry keeps.
+    fn line_digest(&self) -> Result<Digest, RestoreError> {
+        match &self.kept {
+            Kept::Whole(bytes) => Ok(Digest::of(bytes)),
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } => stub::digest(self.len, prefix, suffix, chaining_values).map_err(|error| {
+                RestoreError::Unproven {
+                    stream: self.stream.clone(),
+                    error,
+                }
+            }),
+        }
+    }
 }
 
 impl From<super::Entry> for Entry {
@@ -52,10 +72,12 @@ pub enum RestoreError {
         "an entry of generation {generation} follows neither its stream's generation nor the next"
     )]
     Generation { stream: StreamId, generation: u32 },
-    #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
-    InvalidStub { kept: u64, len: u64 },
     #[error("an entry of {stream:?} keeps a line other than its digest names")]
     Altered { stream: StreamId },
+    #[error("an unredacted stub of {stream:?} cannot give its line's digest: {error}")]
+    Unproven { stream: StreamId, error: ProofError },
+    #[error("a redacted stub of {stream:?} keeps chaining values")]
+    RedactedChainingValues { stream: StreamId },
     #[error("the entries continue LSN {}, but the log ends at LSN {}", .after.lsn.0, .end.lsn.0)]
     Moved { after: End, end: End },
     #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
@@ -93,8 +115,9 @@ impl Fold {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError::Generation`], [`RestoreError::InvalidStub`]
-    /// or [`RestoreError::Altered`] if no log would store it.
+    /// Returns [`RestoreError::Generation`], [`RestoreError::Altered`],
+    /// [`RestoreError::Unproven`] or [`RestoreError::RedactedChainingValues`]
+    /// if no log would store it.
     pub fn check(&mut self, entry: &Entry) -> Result<(), RestoreError> {
         self.push(entry, |_| Ok(None))?;
         self.commit.forget();
@@ -125,13 +148,14 @@ impl Fold {
                 generation: entry.generation,
             });
         }
-        if entry.kept.is_stub() && entry.kept.len() >= entry.len {
-            return Err(RestoreError::InvalidStub {
-                kept: entry.kept.len(),
-                len: entry.len,
-            });
-        }
-        if !entry.kept.is_stub() && !entry.redacted && entry.kept.digest() != entry.digest {
+        if entry.redacted {
+            if matches!(&entry.kept, Kept::Stub { chaining_values, .. } if !chaining_values.is_empty())
+            {
+                return Err(RestoreError::RedactedChainingValues {
+                    stream: entry.stream.clone(),
+                });
+            }
+        } else if entry.line_digest()? != entry.digest {
             return Err(RestoreError::Altered {
                 stream: entry.stream.clone(),
             });

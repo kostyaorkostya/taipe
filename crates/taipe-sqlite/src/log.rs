@@ -435,10 +435,11 @@ impl<'c> Writer<'c> {
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
                  (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
-                  bytes, suffix_len, redacted_len, len, stored_digest, topic_chain)
+                  bytes, suffix_len, redacted_len, chaining_values, len, stored_digest,
+                  topic_chain)
              VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec,
-                     :dictionary, :bytes, :suffix_len, :redacted_len, :len, :stored_digest,
-                     :topic_chain)",
+                     :dictionary, :bytes, :suffix_len, :redacted_len, :chaining_values, :len,
+                     :stored_digest, :topic_chain)",
         )?;
         let mut trainable = 0;
         for entry in commit.entries() {
@@ -451,13 +452,7 @@ impl<'c> Writer<'c> {
                 row
             };
             trainable += entry.kept.trainable();
-            let (kept, suffix_len) = match entry.kept {
-                Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None),
-                Kept::Stub { prefix, suffix } => (
-                    Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat()),
-                    Some(suffix.len() as u64),
-                ),
-            };
+            let (kept, suffix_len, chaining_values) = Self::columns(entry.kept);
             let stored = encoder.encode(&kept)?;
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
@@ -473,6 +468,7 @@ impl<'c> Writer<'c> {
                 ":bytes": stored.bytes.as_ref(),
                 ":suffix_len": suffix_len,
                 ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
+                ":chaining_values": chaining_values,
                 ":len": leaf.len,
                 ":stored_digest": (leaf.stored_digest != leaf.digest)
                     .then_some(leaf.stored_digest.as_bytes()),
@@ -482,6 +478,23 @@ impl<'c> Writer<'c> {
             .prepare_cached("UPDATE topic SET trainable = trainable + :trainable")?
             .execute(named_params! { ":trainable": trainable })?;
         Ok(Stored::Committed(commit.end()))
+    }
+
+    /// Returns what an entry's `bytes`, `suffix_len` and `chaining_values`
+    /// columns hold of `kept`, before `bytes` is encoded.
+    fn columns(kept: &Kept) -> (Cow<'_, [u8]>, Option<u64>, Option<&[u8]>) {
+        match kept {
+            Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None, None),
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } => (
+                Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat()),
+                Some(suffix.len() as u64),
+                (!chaining_values.is_empty()).then_some(chaining_values.as_ref()),
+            ),
+        }
     }
 
     fn insert_stream(&self, stream: &StreamId) -> rusqlite::Result<i64> {
@@ -513,7 +526,9 @@ impl<'c> Writer<'c> {
 mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
-    use taipe_core::log::{Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, TopicId};
+    use taipe_core::log::{
+        Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, Scrub, TopicId,
+    };
 
     use taipe_core::log::conformance::{MIB, SECRET, push, records, stream};
 
@@ -521,13 +536,37 @@ mod tests {
     use crate::SqliteReader;
     use crate::codec::Codec;
     use crate::sql::RowExt;
-    use crate::testing::{RECORD, add_dictionary, dictionaries_used, kept};
+    use crate::testing::{RECORD, add_dictionary, dictionaries_used, kept, push_stub};
 
     fn in_memory() -> SqliteLog {
         SqliteLog::create_in_memory(TopicId([1; 16])).expect("open in-memory log")
     }
 
     taipe_core::log_conformance!(in_memory);
+
+    #[test]
+    fn the_schema_refuses_chaining_values_that_do_not_fit_their_row() {
+        let mut log = in_memory();
+        let s = stream(1, "a");
+        let head = push(&mut log, &s, "claude-code", &["one\n"]);
+        push_stub(&mut log, &s, head);
+        let stub_row = "WHERE suffix_len IS NOT NULL";
+        for damage in [
+            format!("UPDATE entries SET chaining_values = zeroblob(31) {stub_row}"),
+            format!("UPDATE entries SET chaining_values = zeroblob(0) {stub_row}"),
+            format!("UPDATE entries SET chaining_values = NULL {stub_row}"),
+            format!("UPDATE entries SET redacted_len = 2048 {stub_row}"),
+            "UPDATE entries SET chaining_values = zeroblob(32) WHERE suffix_len IS NULL".to_owned(),
+        ] {
+            let refused = log.db.conn().execute(&damage, []).unwrap_err();
+            assert_eq!(
+                refused.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation),
+                "{damage}"
+            );
+        }
+        assert_eq!(log.scrub().unwrap().problems, []);
+    }
 
     #[test]
     fn reopened_file_keeps_entries_and_heads() {

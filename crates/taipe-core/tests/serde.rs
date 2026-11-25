@@ -143,6 +143,7 @@ fn entries_survive_a_round_trip() {
         Kept::Stub {
             prefix: Bytes::from_static(b"{\"a\""),
             suffix: Bytes::from_static(b"}\n"),
+            chaining_values: Bytes::from_static(&[7; 64]),
         },
     ] {
         let entry = Entry {

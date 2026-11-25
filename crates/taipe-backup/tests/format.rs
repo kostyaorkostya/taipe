@@ -21,10 +21,16 @@ const FIRST_CHUNK: &str = "8a74616970650d0a21cf3096dc3acdd25aef68850d24e96448a8d
 
 fn entry(n: usize, len: usize) -> section::Entry {
     let line: Vec<u8> = (0..len).map(|i| b"abcdefgh\n"[(i + n) % 9]).collect();
+    let redacted = n.is_multiple_of(3);
     let kept = if n % 5 == 4 && len > 4 {
         Kept::Stub {
             prefix: Bytes::copy_from_slice(&line[..2]),
             suffix: Bytes::copy_from_slice(&line[len - 2..]),
+            chaining_values: if redacted {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![u8::try_from(n % 256).unwrap(); 64])
+            },
         }
     } else {
         Kept::Whole(Bytes::from(line.clone()))
@@ -39,7 +45,7 @@ fn entry(n: usize, len: usize) -> section::Entry {
         len: len as u64,
         digest: Digest::of(&line),
         kept,
-        redacted: n.is_multiple_of(3),
+        redacted,
     }
 }
 
@@ -128,7 +134,7 @@ fn read_records(bytes: &[u8]) -> Result<Vec<Record>, ReadError> {
     Ok(read(&mut Reader::new(), bytes, &[])?
         .into_iter()
         .map(|event| match event {
-            Event::Record(record) => record,
+            Event::Record(record) => *record,
             damaged @ Event::Damaged { .. } => panic!("a strict reader yielded {damaged:?}"),
         })
         .collect())
@@ -242,7 +248,7 @@ fn flipping_any_byte_fails_the_strict_reader_and_loses_only_its_chunk_to_salvage
                     error: ChunkError::Magic,
                 });
             } else {
-                expected.extend(records.iter().cloned().map(Event::Record));
+                expected.extend(records.iter().cloned().map(Box::new).map(Event::Record));
             }
         }
         let events: Vec<Event> = events
@@ -420,7 +426,7 @@ proptest! {
         let read: Vec<Record> = events
             .into_iter()
             .map(|event| match event {
-                Event::Record(record) => record,
+                Event::Record(record) => *record,
                 damaged @ Event::Damaged { .. } => panic!("{damaged:?}"),
             })
             .collect();
@@ -435,6 +441,7 @@ fn records_convert_to_the_core_types_and_back() {
         IdentityId([7; 16]),
         <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, b'/', 0x80]),
     );
+    assert!(matches!(&odd.kept, Kept::Stub { chaining_values, .. } if chaining_values.len() == 64));
     for entry in [entry(0, 10), odd] {
         assert_eq!(
             section::Entry::from_record(entry.clone().into_record()).unwrap(),

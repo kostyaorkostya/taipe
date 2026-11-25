@@ -57,7 +57,7 @@ impl Parser for Text {
     fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
         let text = match &entry.kept {
             Kept::Whole(bytes) => std::str::from_utf8(bytes).unwrap().trim_end(),
-            Kept::Stub { prefix, suffix } => {
+            Kept::Stub { prefix, suffix, .. } => {
                 let both = [&prefix[..], &suffix[..]].concat();
                 arena.alloc_str(std::str::from_utf8(&both).unwrap().trim_end())
             }
@@ -659,13 +659,18 @@ fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     let line = format!("{{\"long\":\"{}\"}}\n", ".".repeat(3000));
     let at = 2048;
     let stub = Stub::of(line.as_bytes(), 1024, (line.len() - at) as u64).unwrap();
-    assert!(!stub.chaining_values().is_empty());
+    let chaining_values = stub.chaining_values().clone();
+    assert!(!chaining_values.is_empty());
     let append = log::Append::continuing(
         log::Head::empty(0),
         Harness::from("lines"),
         vec![Line::Stub(stub)],
     );
     log.append(&stream(1, "a"), append, &Unredacted).unwrap();
+    let stored = &log.read(Lsn(1), ReadLimit::entries(1)).unwrap()[0];
+    assert!(
+        matches!(&stored.kept, Kept::Stub { chaining_values: kept, .. } if *kept == chaining_values)
+    );
     let entry = reference(&log, 1);
 
     let mut readers = indexed(log);

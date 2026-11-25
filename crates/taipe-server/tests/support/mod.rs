@@ -513,7 +513,7 @@ pub fn records(path: &Path) -> Vec<Record> {
         let FileEvent::Record(record) = event else {
             panic!("{event:?}");
         };
-        records.push(record);
+        records.push(*record);
     }
     reader.finish().unwrap();
     records

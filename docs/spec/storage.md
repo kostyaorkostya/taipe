@@ -154,6 +154,8 @@ each has exactly one writing process
   requirement on the configuration ([operations.md](../operations.md)).
 - A stub's kept prefix and suffix are stored as one value, with the
   suffix's length beside it (`suffix_len`).
+- An unredacted stub's chaining values are stored uncompressed, in a
+  column of their own (`chaining_values`).
 - A redacted entry stores the length of what was kept (`redacted_len`).
   That length, and not the line's, bounds decompression, since a
   placeholder can be longer than the secret it replaces.
@@ -210,7 +212,9 @@ not stop at the first:
 - each dictionary against its digest, a bad one reported once and not as
   every entry it fails to decode;
 - each entry's decoded bytes against its stored digest and, for a line
-  kept whole and unredacted, against its digest;
+  kept whole and unredacted, against its digest, for an unredacted stub,
+  with its chaining values against its digest, and for a redacted stub,
+  that it keeps no chaining values ([log.md](log.md#stubs));
 - each generation's generation chain, relinked, against its head;
 - the topic chain, relinked in LSN order, with every point where the
   stored value disagrees;

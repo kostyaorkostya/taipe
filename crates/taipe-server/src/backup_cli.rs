@@ -321,7 +321,7 @@ impl Records {
     fn next(&mut self) -> Result<Option<Record>, CliError> {
         loop {
             match self.next_event()? {
-                Some(FileEvent::Record(record)) => return Ok(Some(record)),
+                Some(FileEvent::Record(record)) => return Ok(Some(*record)),
                 Some(FileEvent::Damaged { .. }) => {}
                 None => return Ok(None),
             }

@@ -1,4 +1,4 @@
-use super::{Digest, Entry, Head, Kept, Lsn, StorageError, StreamId};
+use super::{Digest, Entry, Head, Kept, Lsn, StorageError, StreamId, stub};
 
 pub trait Scrub {
     /// Checks every stored entry and head against each other, and the topic
@@ -58,7 +58,9 @@ pub enum ProblemKind {
     StoredDigest {
         seq: u64,
     },
-    /// A whole line's `stored_digest` is not its `digest`.
+    /// An entry contradicts its `digest`: an unredacted one's kept bytes, with
+    /// a stub's chaining values (missing ones included), do not give it, or a
+    /// redacted stub keeps chaining values.
     Digest {
         seq: u64,
     },
@@ -110,6 +112,11 @@ impl GenerationCheck {
             self.problem(ProblemKind::StoredDigest { seq });
         }
         match &entry.kept {
+            Kept::Stub {
+                chaining_values, ..
+            } if entry.redacted && !chaining_values.is_empty() => {
+                self.problem(ProblemKind::Digest { seq });
+            }
             _ if entry.redacted => {}
             Kept::Whole(bytes) if bytes.len() as u64 != entry.len => {
                 self.problem(ProblemKind::Length { seq });
@@ -119,6 +126,13 @@ impl GenerationCheck {
             }
             Kept::Stub { .. } if entry.kept.len() >= entry.len => {
                 self.problem(ProblemKind::Length { seq });
+            }
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } if stub::digest(entry.len, prefix, suffix, chaining_values) != Ok(entry.digest) => {
+                self.problem(ProblemKind::Digest { seq });
             }
             _ => {}
         }
@@ -243,6 +257,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::log::stub::Stub;
     use crate::log::{Harness, IdentityId, Lsn, TopicId};
 
     fn stream() -> StreamId {
@@ -380,17 +395,14 @@ mod tests {
         );
     }
 
-    fn stub_of_three(prefix: &'static [u8], suffix: &'static [u8]) -> Kept {
-        Kept::Stub {
-            prefix: Bytes::from_static(prefix),
-            suffix: Bytes::from_static(suffix),
-        }
-    }
-
     #[test]
     fn stub_keeping_its_whole_line_is_reported() {
         let (mut entries, head) = entries(&["one\n", "three\n"]);
-        entries[1].kept = stub_of_three(b"thr", b"ee\n");
+        entries[1].kept = Kept::Stub {
+            prefix: Bytes::from_static(b"thr"),
+            suffix: Bytes::from_static(b"ee\n"),
+            chaining_values: Bytes::new(),
+        };
         entries[1].stored_digest = entries[1].kept.digest();
         assert_eq!(
             check(&entries, Some(head)),
@@ -398,16 +410,91 @@ mod tests {
         );
     }
 
+    /// Returns a generation whose second entry is the stub of a line of
+    /// three chunks and a byte, keeping its first and last chunks, and that
+    /// stub.
+    fn stubbed() -> (Vec<Entry>, Head, Stub) {
+        let line = "a line of three chunks and one byte ".repeat(86)[..3073].to_owned();
+        let (mut entries, head) = entries(&["one\n", &line]);
+        let stub = Stub::of(line.as_bytes(), 1024, 1).expect("a line of more than three chunks");
+        assert_eq!(stub.cuts().chaining_value_count(), 2);
+        entries[1].kept = stub.clone().into_kept();
+        entries[1].stored_digest = entries[1].kept.digest();
+        (entries, head, stub)
+    }
+
+    /// Makes `entry` keep `prefix`, `suffix` and `chaining_values` as a stub.
+    fn keep(entry: &mut Entry, prefix: &[u8], suffix: &[u8], chaining_values: &[u8]) {
+        entry.kept = Kept::Stub {
+            prefix: Bytes::copy_from_slice(prefix),
+            suffix: Bytes::copy_from_slice(suffix),
+            chaining_values: Bytes::copy_from_slice(chaining_values),
+        };
+    }
+
+    #[test]
+    fn stub_whose_chaining_values_give_its_digest_has_no_problems() {
+        let (entries, head, _) = stubbed();
+        assert_eq!(check(&entries, Some(head)), []);
+    }
+
     #[test]
     fn stub_with_its_split_moved_is_reported() {
-        let (mut entries, head) = entries(&["one\n", "three\n"]);
-        entries[1].kept = stub_of_three(b"th", b"e\n");
-        entries[1].stored_digest = entries[1].kept.digest();
-        assert_eq!(check(&entries, Some(head)), []);
-        entries[1].kept = stub_of_three(b"t", b"he\n");
+        let (mut entries, head, stub) = stubbed();
+        let (prefix, suffix) = (stub.prefix(), stub.suffix());
+        let moved = [&prefix[prefix.len() - 1..], suffix.as_ref()].concat();
+        keep(
+            &mut entries[1],
+            &prefix[..prefix.len() - 1],
+            &moved,
+            stub.chaining_values(),
+        );
         assert_eq!(
             check(&entries, Some(head)),
-            [ProblemKind::StoredDigest { seq: 1 }]
+            [
+                ProblemKind::StoredDigest { seq: 1 },
+                ProblemKind::Digest { seq: 1 }
+            ]
+        );
+    }
+
+    #[test]
+    fn stub_with_an_altered_chaining_value_is_reported() {
+        let (mut entries, head, stub) = stubbed();
+        let mut altered = stub.chaining_values().to_vec();
+        altered[40] ^= 1;
+        keep(&mut entries[1], stub.prefix(), stub.suffix(), &altered);
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Digest { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn unredacted_stub_without_chaining_values_is_reported() {
+        let (mut entries, head, stub) = stubbed();
+        keep(&mut entries[1], stub.prefix(), stub.suffix(), &[]);
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Digest { seq: 1 }]
+        );
+    }
+
+    #[test]
+    fn redacted_stub_without_chaining_values_has_no_problems() {
+        let (mut entries, head, stub) = stubbed();
+        keep(&mut entries[1], stub.prefix(), stub.suffix(), &[]);
+        entries[1].redacted = true;
+        assert_eq!(check(&entries, Some(head)), []);
+    }
+
+    #[test]
+    fn redacted_stub_with_chaining_values_is_reported() {
+        let (mut entries, head, _) = stubbed();
+        entries[1].redacted = true;
+        assert_eq!(
+            check(&entries, Some(head)),
+            [ProblemKind::Digest { seq: 1 }]
         );
     }
 

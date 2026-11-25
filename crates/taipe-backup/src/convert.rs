@@ -29,7 +29,15 @@ impl Convert for section::Entry {
     fn into_record(self) -> backup::Entry {
         let kept = match self.kept {
             Kept::Whole(bytes) => entry::Kept::Whole(bytes),
-            Kept::Stub { prefix, suffix } => entry::Kept::Stub(backup::Stub { prefix, suffix }),
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } => entry::Kept::Stub(backup::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            }),
         };
         backup::Entry {
             identity: self.stream.identity.0.into_wire(),
@@ -46,7 +54,15 @@ impl Convert for section::Entry {
     fn from_record(entry: backup::Entry) -> Result<Self, Violation> {
         let kept = match entry.kept.ok_or(Violation::Missing("kept"))? {
             entry::Kept::Whole(bytes) => Kept::Whole(bytes),
-            entry::Kept::Stub(backup::Stub { prefix, suffix }) => Kept::Stub { prefix, suffix },
+            entry::Kept::Stub(backup::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            }) => Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            },
         };
         Ok(Self {
             stream: StreamId::new(

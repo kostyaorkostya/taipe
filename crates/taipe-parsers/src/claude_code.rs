@@ -124,7 +124,7 @@ impl Parser for ClaudeCode {
                     out.push(raw(entry, line, arena));
                 }
             }
-            Kept::Stub { prefix, suffix } => out.push(stub(entry, prefix, suffix, arena)),
+            Kept::Stub { prefix, suffix, .. } => out.push(stub(entry, prefix, suffix, arena)),
         }
     }
 }

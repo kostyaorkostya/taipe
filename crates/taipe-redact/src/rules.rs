@@ -171,6 +171,7 @@ impl RedactionRules {
         Some(Kept::Stub {
             prefix: span::replace(prefix, head).unwrap_or_else(|| prefix.clone()),
             suffix: span::replace(suffix, tail).unwrap_or_else(|| suffix.clone()),
+            chaining_values: Bytes::new(),
         })
     }
 }
@@ -179,7 +180,7 @@ impl Redact for RedactionRules {
     fn redact(&self, kept: &Kept) -> Option<Kept> {
         match kept {
             Kept::Whole(line) => span::replace(line, self.matches(line)).map(Kept::Whole),
-            Kept::Stub { prefix, suffix } => self.redact_stub(prefix, suffix),
+            Kept::Stub { prefix, suffix, .. } => self.redact_stub(prefix, suffix),
         }
     }
 }

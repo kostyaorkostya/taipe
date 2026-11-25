@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io;
 use std::ops::Range;
 
+use bytes::Bytes;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
@@ -21,8 +22,9 @@ use crate::sql::{RowExt, bound, path_bytes};
 macro_rules! entry_columns {
     () => {
         "e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset,
-         e.digest, e.codec, e.dictionary, e.bytes, e.suffix_len, e.redacted_len, e.len,
-         coalesce(e.stored_digest, e.digest) AS stored_digest, e.topic_chain"
+         e.digest, e.codec, e.dictionary, e.bytes, e.suffix_len, e.redacted_len,
+         e.chaining_values, e.len, coalesce(e.stored_digest, e.digest) AS stored_digest,
+         e.topic_chain"
     };
 }
 
@@ -423,6 +425,9 @@ impl LogDb {
                 Kept::Stub {
                     prefix: bytes.slice(..split),
                     suffix: bytes.slice(split..),
+                    chaining_values: row
+                        .get::<_, Option<Vec<u8>>>("chaining_values")?
+                        .map_or_else(Bytes::new, Bytes::from),
                 }
             }
         };

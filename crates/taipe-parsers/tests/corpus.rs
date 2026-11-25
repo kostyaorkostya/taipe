@@ -34,6 +34,7 @@ fn kept(line: &[u8]) -> Kept {
     Kept::Stub {
         prefix: Bytes::copy_from_slice(&line[..half]),
         suffix: Bytes::copy_from_slice(&line[line.len() - half..]),
+        chaining_values: Bytes::new(),
     }
 }
 

@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 use super::backend::{Commit, Verified};
 use super::section;
-use super::stub::Stub;
+use super::stub::{ProofError, Stub};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
     IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
@@ -50,15 +50,17 @@ macro_rules! log_conformance {
             first_lsn_is_one,
             read_respects_from_and_limit,
             read_stops_at_the_entry_that_reaches_the_byte_limit,
+            read_counts_a_stub_s_chaining_values_toward_the_byte_limit,
             read_stream_selects_generation_and_seqs,
             identities_never_share_a_stream,
             stub_covers_the_whole_line,
+            an_unredacted_stub_keeps_its_chaining_values,
             stub_resent_whole_is_duplicate,
             a_stub_whose_bytes_are_not_its_line_s_is_corrupt,
             scrub_finds_nothing_in_a_healthy_log,
             redaction_keeps_what_the_collector_sent,
             redacted_line_resent_is_duplicate,
-            stub_is_redacted_at_both_ends,
+            stub_is_redacted_at_both_ends_and_keeps_no_chaining_values,
             scrub_accepts_redacted_entries,
             topic_chain_starts_at_a_fixed_seed,
             topic_chain_links_entries_in_lsn_order,
@@ -76,6 +78,11 @@ macro_rules! log_conformance {
             a_restore_in_several_batches_equals_one_in_one,
             a_generation_that_skips_is_not_restored,
             a_stub_that_keeps_too_much_is_not_restored,
+            a_redacted_stub_that_keeps_more_than_its_line_is_restored,
+            an_unredacted_stub_without_chaining_values_is_not_restored,
+            a_stub_with_another_count_of_chaining_values_is_not_restored,
+            a_stub_whose_chaining_values_give_another_digest_is_not_restored,
+            a_redacted_stub_with_chaining_values_is_not_restored,
             a_batch_that_does_not_continue_the_end_is_not_restored,
             a_stopped_log_restores_nothing,
             a_new_log_has_nothing_trainable,
@@ -562,6 +569,23 @@ pub fn read_stops_at_the_entry_that_reaches_the_byte_limit(log: &mut dyn Log) {
     );
 }
 
+pub fn read_counts_a_stub_s_chaining_values_toward_the_byte_limit(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let sent = stub(&long_line());
+    let kept = sent.cuts().prefix() + sent.cuts().suffix();
+    let stored = kept + sent.chaining_values().len() as u64;
+    let lines = vec![Line::Stub(sent.clone()), Line::Stub(sent)];
+    commit(log, &s, append_lines(Head::empty(0), lines));
+    let entries = all(log);
+    let bytes = |bytes: u64| ReadLimit {
+        entries: usize::MAX,
+        bytes,
+    };
+    assert_eq!(read(log, Lsn(0), bytes(kept + 1)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), bytes(stored)), entries[..1]);
+    assert_eq!(read(log, Lsn(0), bytes(stored + 1)), entries[..2]);
+}
+
 pub fn read_stream_selects_generation_and_seqs(log: &mut dyn Log) {
     let s = stream(1, "a");
     let other = stream(1, "b");
@@ -610,13 +634,14 @@ fn cut(line: &str) -> (usize, usize) {
     (1024, line.len() - (line.len() - 1) / 1024 * 1024)
 }
 
-/// Returns what a stub of `line` keeps: its first `prefix` and last `suffix`
-/// bytes.
+/// Returns a stub of `line` that keeps its first `prefix` and last `suffix`
+/// bytes and no chaining values.
 fn kept(line: &str, prefix: usize, suffix: usize) -> Kept {
     let bytes = line.as_bytes();
     Kept::Stub {
         prefix: Bytes::copy_from_slice(&bytes[..prefix]),
         suffix: Bytes::copy_from_slice(&bytes[bytes.len() - suffix..]),
+        chaining_values: Bytes::new(),
     }
 }
 
@@ -630,8 +655,7 @@ fn whole(entry: &Entry) -> Bytes {
 
 /// Returns what the stub of `line` keeps, as [`cut`] cuts it.
 fn stub_kept(line: &str) -> Kept {
-    let (prefix, suffix) = cut(line);
-    kept(line, prefix, suffix)
+    stub(line).into_kept()
 }
 
 /// Returns the stub of `line`, as [`cut`] cuts it.
@@ -676,6 +700,17 @@ pub fn stub_covers_the_whole_line(log: &mut dyn Log) {
     assert_eq!(entries[0].stored_digest, entries[0].digest);
     assert_eq!(entries[2].offset, stubbed.offset + line.len() as u64);
     assert!(!entries[0].is_stub() && !entries[2].is_stub());
+}
+
+pub fn an_unredacted_stub_keeps_its_chaining_values(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let sent = stub(&long_line());
+    commit(log, &s, append_lines(head, vec![Line::Stub(sent.clone())]));
+    let stored = all(log).pop().expect("entries");
+    assert!(!stored.redacted);
+    assert!(!sent.chaining_values().is_empty());
+    assert_eq!(stored.kept, sent.into_kept());
 }
 
 pub fn stub_resent_whole_is_duplicate(log: &mut dyn Log) {
@@ -751,7 +786,9 @@ pub fn scrub_finds_nothing_in_a_healthy_log(log: &mut dyn Log) {
 pub const SECRET: &str = "s3cr3t";
 
 /// Redacts every occurrence of [`SECRET`], so the suite can check what
-/// redaction does to entries. Logs under test are built with it.
+/// redaction does to entries. Logs under test are built with it. It hands a
+/// stub's chaining values back as they were, so the suite checks that a log
+/// drops them.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RedactSecret;
 
@@ -778,11 +815,16 @@ impl Redact for RedactSecret {
     fn redact(&self, kept: &Kept) -> Option<Kept> {
         match kept {
             Kept::Whole(bytes) => replace_secret(bytes).map(Kept::Whole),
-            Kept::Stub { prefix, suffix } => {
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } => {
                 let (new_prefix, new_suffix) = (replace_secret(prefix), replace_secret(suffix));
                 (new_prefix.is_some() || new_suffix.is_some()).then(|| Kept::Stub {
                     prefix: new_prefix.unwrap_or_else(|| prefix.clone()),
                     suffix: new_suffix.unwrap_or_else(|| suffix.clone()),
+                    chaining_values: chaining_values.clone(),
                 })
             }
         }
@@ -836,7 +878,7 @@ fn secret_at_both_ends() -> String {
     format!("{SECRET}, then {middle}, then {SECRET}\n")
 }
 
-pub fn stub_is_redacted_at_both_ends(log: &mut dyn Log) {
+pub fn stub_is_redacted_at_both_ends_and_keeps_no_chaining_values(log: &mut dyn Log) {
     let s = stream(1, "a");
     let head = seed(log, &s, A);
     let line = secret_at_both_ends();
@@ -1280,7 +1322,94 @@ pub fn a_stub_that_keeps_too_much_is_not_restored(log: &mut dyn Log) {
     let entries = vec![kept_whole(&s, 0, "one\n"), whole];
     assert!(matches!(
         assert_not_restored(log, entries),
-        section::RestoreError::InvalidStub { .. }
+        section::RestoreError::Unproven {
+            error: ProofError::NoMiddle { .. },
+            ..
+        }
+    ));
+}
+
+pub fn a_redacted_stub_that_keeps_more_than_its_line_is_restored(log: &mut dyn Log) {
+    let mut source = MemoryLog::new(TopicId([0x5; 16]));
+    let s = stream(1, "a");
+    let line = SECRET.repeat(512);
+    let stub = Stub::of(line.as_bytes(), 1024, 1024).expect("a line of three chunks");
+    commit(
+        &mut source,
+        &s,
+        append_lines(Head::empty(0), vec![Line::Stub(stub)]),
+    );
+    let section = section_of(&source);
+    assert!(section[0].redacted && section[0].kept.len() > section[0].len);
+    let end = end_of(log);
+    restore(log, end, section);
+    assert_restored_from(log, &source);
+}
+
+/// Returns the redacted mark and the chaining values of the stub in
+/// `section`, to change them.
+fn stub_in(section: &mut [section::Entry]) -> (&mut bool, &mut Bytes) {
+    section
+        .iter_mut()
+        .find_map(|entry| match &mut entry.kept {
+            Kept::Stub {
+                chaining_values, ..
+            } => Some((&mut entry.redacted, chaining_values)),
+            Kept::Whole(_) => None,
+        })
+        .expect("the section holds a stub")
+}
+
+/// Returns the section of [`source`] with its stub's chaining values as
+/// `change` makes them.
+fn section_with_chaining_values(change: impl FnOnce(&Bytes) -> Bytes) -> Vec<section::Entry> {
+    let mut section = section_of(&source());
+    let (_, chaining_values) = stub_in(&mut section);
+    *chaining_values = change(chaining_values);
+    section
+}
+
+pub fn an_unredacted_stub_without_chaining_values_is_not_restored(log: &mut dyn Log) {
+    let section = section_with_chaining_values(|_| Bytes::new());
+    assert!(matches!(
+        assert_not_restored(log, section),
+        section::RestoreError::Unproven {
+            error: ProofError::Lengths,
+            ..
+        }
+    ));
+}
+
+pub fn a_stub_with_another_count_of_chaining_values_is_not_restored(log: &mut dyn Log) {
+    let section =
+        section_with_chaining_values(|values| [values.as_ref(), &[0; 32]].concat().into());
+    assert!(matches!(
+        assert_not_restored(log, section),
+        section::RestoreError::Unproven {
+            error: ProofError::Lengths,
+            ..
+        }
+    ));
+}
+
+pub fn a_stub_whose_chaining_values_give_another_digest_is_not_restored(log: &mut dyn Log) {
+    let section = section_with_chaining_values(|values| {
+        let mut altered = values.to_vec();
+        altered[0] ^= 1;
+        altered.into()
+    });
+    assert!(matches!(
+        assert_not_restored(log, section),
+        section::RestoreError::Altered { .. }
+    ));
+}
+
+pub fn a_redacted_stub_with_chaining_values_is_not_restored(log: &mut dyn Log) {
+    let mut section = section_of(&source());
+    *stub_in(&mut section).0 = true;
+    assert!(matches!(
+        assert_not_restored(log, section),
+        section::RestoreError::RedactedChainingValues { .. }
     ));
 }
 

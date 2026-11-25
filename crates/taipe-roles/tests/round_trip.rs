@@ -6,9 +6,13 @@ use taipe_roles::Mode;
 
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
-use taipe_core::log::conformance::{push, stream};
+use taipe_core::log::conformance::{RedactSecret, SECRET, push, stream};
 use taipe_core::log::section::Section;
-use taipe_core::log::{LogRead, LogWrite, Logs, Lsn, MemoryLogs, StorageError, TopicId};
+use taipe_core::log::stub::Stub;
+use taipe_core::log::{
+    Append, Harness, Head, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLogs, ReadLimit,
+    StorageError, TopicId,
+};
 use taipe_core::registry::{Audited, MemoryRegistry, Topic, TopicState};
 use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
@@ -179,7 +183,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     reader.push(file);
     let mut records = Vec::new();
     while let Some(Event::Record(read)) = reader.next_event().unwrap() {
-        records.push(read);
+        records.push(*read);
     }
     reader.finish().unwrap();
     let mut audited = Vec::new();
@@ -270,7 +274,24 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
         "h",
         &["one\n", "two\n", "three\n", "four\n", "five\n"],
     );
-    Logs::create(&mut logs, ids[1]).unwrap();
+    let notes = Logs::create(&mut logs, ids[1]).unwrap();
+    let proven = Stub::of(&b"a long line ".repeat(300), 1024, 3600 - 3072).unwrap();
+    let secrets = Stub::of(SECRET.repeat(512).as_bytes(), 1024, 1024).unwrap();
+    let stubs = Append::continuing(
+        Head::empty(0),
+        Harness::from("h"),
+        vec![Line::Stub(proven), Line::Stub(secrets)],
+    );
+    notes.append(&s, stubs, &RedactSecret).unwrap();
+    let stored = logs
+        .get(ids[1])
+        .unwrap()
+        .read(Lsn(0), ReadLimit::UNLIMITED)
+        .unwrap();
+    assert!(
+        matches!(&stored[0].kept, Kept::Stub { chaining_values, .. } if !chaining_values.is_empty())
+    );
+    assert!(stored[1].redacted && stored[1].kept.len() > stored[1].len);
 
     let first = backup(&mut registry, &logs);
     let (mut restored, restored_logs) = restore(&first);
@@ -279,6 +300,14 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     assert_eq!(
         LogWrite::end(restored_logs.get(ids[0]).unwrap()).unwrap(),
         LogWrite::end(logs.get(ids[0]).unwrap()).unwrap()
+    );
+    assert_eq!(
+        restored_logs
+            .get(ids[1])
+            .unwrap()
+            .read(Lsn(0), ReadLimit::UNLIMITED)
+            .unwrap(),
+        stored
     );
     assert!(restored_logs.get(ids[2]).is_none());
 }

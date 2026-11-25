@@ -21,7 +21,7 @@ pub enum ReadError {
 /// What a [`Reader`] read.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Event {
-    Record(Record),
+    Record(Box<Record>),
     /// A chunk that does not check, which a salvaging reader passes over.
     Damaged {
         offset: u64,
@@ -89,7 +89,7 @@ impl Reader {
                 if let Some(order) = &mut self.order {
                     order.push(&record)?;
                 }
-                return Ok(Some(Event::Record(record)));
+                return Ok(Some(Event::Record(Box::new(record))));
             }
             match self.next_chunk() {
                 Ok(true) => {}

@@ -51,7 +51,7 @@ impl PrintArgs {
         let mut records = Records::reading(Box::new(File::open(&self.file)?), reader);
         while let Some(event) = records.next_event()? {
             let line = match event {
-                Event::Record(record) => Self::record_json(record)?,
+                Event::Record(record) => Self::record_json(*record)?,
                 Event::Damaged { offset, error } => {
                     json!({ "damaged": { "offset": offset, "error": error.to_string() } })
                 }
@@ -116,10 +116,20 @@ impl PrintArgs {
         json.insert("digest".into(), hex::encode(digest.as_bytes()).into());
         match kept {
             Kept::Whole(bytes) => Self::insert_bytes(&mut json, "whole", &bytes),
-            Kept::Stub { prefix, suffix } => {
+            Kept::Stub {
+                prefix,
+                suffix,
+                chaining_values,
+            } => {
                 let mut stub = Map::new();
                 Self::insert_bytes(&mut stub, "prefix", &prefix);
                 Self::insert_bytes(&mut stub, "suffix", &suffix);
+                if !chaining_values.is_empty() {
+                    stub.insert(
+                        "chaining_values".into(),
+                        hex::encode(chaining_values).into(),
+                    );
+                }
                 json.insert("stub".into(), stub.into());
             }
         }

@@ -350,10 +350,21 @@ impl ReadLimit {
             let Some(entry) = entries.next().transpose()? else {
                 break;
             };
-            bytes = bytes.saturating_add(entry.kept.len());
+            bytes = bytes.saturating_add(Self::stored(&entry.kept));
             taken.push(entry);
         }
         Ok(taken)
+    }
+
+    /// Returns the bytes the log stores of what an entry keeps: its kept
+    /// bytes and a stub's chaining values.
+    fn stored(kept: &Kept) -> u64 {
+        match kept {
+            Kept::Whole(_) => kept.len(),
+            Kept::Stub {
+                chaining_values, ..
+            } => kept.len() + chaining_values.len() as u64,
+        }
     }
 }
 
@@ -495,7 +506,13 @@ pub enum Line {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kept {
     Whole(Bytes),
-    Stub { prefix: Bytes, suffix: Bytes },
+    Stub {
+        prefix: Bytes,
+        suffix: Bytes,
+        /// The stub's chaining values, which with its prefix and suffix give
+        /// its line's digest; empty when the entry is redacted.
+        chaining_values: Bytes,
+    },
 }
 
 impl Kept {
@@ -514,12 +531,13 @@ impl Kept {
         }
     }
 
-    /// Returns the number of bytes kept.
+    /// Returns the number of bytes kept of the line, without a stub's
+    /// chaining values.
     #[must_use]
     pub fn len(&self) -> u64 {
         match self {
             Self::Whole(bytes) => bytes.len() as u64,
-            Self::Stub { prefix, suffix } => (prefix.len() + suffix.len()) as u64,
+            Self::Stub { prefix, suffix, .. } => (prefix.len() + suffix.len()) as u64,
         }
     }
 
@@ -534,12 +552,13 @@ impl Kept {
     }
 
     /// Returns the server's digest of the kept bytes. A stub's covers where its
-    /// prefix ends, so moving bytes between prefix and suffix changes it.
+    /// prefix ends but not its chaining values, so moving bytes between
+    /// prefix and suffix changes it.
     #[must_use]
     pub fn digest(&self) -> Digest {
         match self {
             Self::Whole(bytes) => Digest::of(bytes),
-            Self::Stub { prefix, suffix } => {
+            Self::Stub { prefix, suffix, .. } => {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(&(prefix.len() as u64).to_le_bytes());
                 hasher.update(prefix);

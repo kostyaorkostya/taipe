@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use bytes::Bytes;
+
 use super::{
     Append, AppendError, Corrupt, Digest, End, Entry, Harness, Head, Kept, Leaf, Lsn, Redact,
     StorageError, StreamId,
@@ -48,7 +50,7 @@ impl VerifiedLine {
 
 impl Append {
     /// Recomputes the chain over the lines as sent, then redacts what each
-    /// keeps.
+    /// keeps. A redacted stub keeps no chaining values.
     ///
     /// # Errors
     ///
@@ -81,7 +83,13 @@ impl Append {
             .into());
         }
         for line in &mut lines {
-            if let Some(kept) = redact.redact(&line.kept) {
+            if let Some(mut kept) = redact.redact(&line.kept) {
+                if let Kept::Stub {
+                    chaining_values, ..
+                } = &mut kept
+                {
+                    *chaining_values = Bytes::new();
+                }
                 line.kept = kept;
                 line.redacted = true;
             }

@@ -119,12 +119,13 @@ line
 
 **Stub**:
 What is kept of a line too long to store whole: its first and last
-bytes, with the whole line's length and digest.
+bytes, with the whole line's length and digest and, unless it is
+redacted, the chaining values of the bytes between.
 _Avoid_: truncated line, truncated entry
 
 **Chaining values**:
 Values from BLAKE3's tree that stand for the bytes a stub leaves out,
-which the collector sends with the stub.
+which the collector sends with the stub and the log keeps with it.
 _Avoid_: proof alone, outboard
 
 **Redaction**:

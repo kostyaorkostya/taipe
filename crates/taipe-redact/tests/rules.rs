@@ -38,9 +38,10 @@ fn stub(rules: &RedactionRules, prefix: &str, suffix: &str) -> Option<(String, S
     let kept = Kept::Stub {
         prefix: Bytes::copy_from_slice(prefix.as_bytes()),
         suffix: Bytes::copy_from_slice(suffix.as_bytes()),
+        chaining_values: Bytes::new(),
     };
     match rules.redact(&kept)? {
-        Kept::Stub { prefix, suffix } => Some((
+        Kept::Stub { prefix, suffix, .. } => Some((
             String::from_utf8(prefix.to_vec()).unwrap(),
             String::from_utf8(suffix.to_vec()).unwrap(),
         )),
@@ -313,6 +314,7 @@ fn adversarial_lines_take_linear_time() {
             rules.redact(&Kept::Stub {
                 prefix: format!("{}{end}", &line[..1 << 16]).into(),
                 suffix: Bytes::copy_from_slice(&line.as_bytes()[..1 << 16]),
+                chaining_values: Bytes::new(),
             });
         }
     }

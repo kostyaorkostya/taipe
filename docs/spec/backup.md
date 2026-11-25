@@ -48,9 +48,9 @@ operation, and the server runs one at a time
   holds the entries from LSN 1 to the end in LSN order.
 - An entry holds its stream (identity and path), harness, generation,
   `len`, `digest`, what the log kept (the line, or a stub's prefix and
-  suffix) and whether it is redacted. Its LSN, seq, offset,
-  `stored_digest` and topic chain follow from its place and what it
-  keeps, and are not held.
+  suffix with its chaining values, if it has any) and whether it is
+  redacted. Its LSN, seq, offset, `stored_digest` and topic chain follow
+  from its place and the bytes it keeps, and are not held.
 - Nothing else. Heads, streams, harnesses and trainable totals are folds
   over the entries, and dictionaries and an index are made from its log.
   A backup holds no dictionary, no index, no entry the watchdog skips,
@@ -77,7 +77,8 @@ socket:
 - A live topic whose log does not exist when its end is read gets an
   empty section.
 - The backup links the topic chain over each section's entries as it
-  reads them, and fails if it does not come to the section's end.
+  reads them, and fails if it does not come to the section's end, or at
+  an entry a restore would refuse ([log.md](log.md#stores)).
 
 ## Determinism
 
@@ -298,7 +299,9 @@ mode ([operations.md](../operations.md),
    record with the id of the operation in progress, and until then
    answers that the end is pending. The admin CLI reads the section up to
    the end, writes the archive file, syncs it and its directory, reads it
-   back, and checks that it ends there.
+   back, and checks that it ends there. Reading the section and reading
+   the file back each fail at an entry a restore would refuse
+   ([log.md](log.md#stores)).
 4. The admin CLI asks before it goes on, and ends the operation unless
    told to go on.
 5. The admin CLI completes the archiving, naming the end. The admin
@@ -358,7 +361,8 @@ mode ([operations.md](../operations.md),
 record, and stops at a chunk that does not check; salvaging, it prints
 such a chunk as a line of its own and goes on. Kept bytes
 and paths are printed as strings when they are UTF-8, and otherwise in
-base64 under a key of their own, with the suffix `_base64`. The command is in [operations.md](../operations.md).
+base64 under a key of their own, with the suffix `_base64`. A stub's
+chaining values, when it has any, are printed in hex. The command is in [operations.md](../operations.md).
 
 ## References
 

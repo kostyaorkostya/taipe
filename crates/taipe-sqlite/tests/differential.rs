@@ -64,31 +64,47 @@ enum LogOp {
 }
 
 /// A section entry of a stream, in its current generation or `skip`
-/// generations past it, kept whole or as a stub of `prefix` and `suffix`
-/// bytes.
+/// generations past it, keeping what `kept` says of `line`.
 #[derive(Clone, Debug)]
 struct SectionSpec {
     stream: usize,
     skip: u32,
     line: Vec<u8>,
-    stub: Option<(usize, usize)>,
-    redacted: bool,
+    kept: SpecKept,
+}
+
+/// What a [`SectionSpec`] keeps of its line.
+#[derive(Clone, Debug)]
+enum SpecKept {
+    /// The line whole, marked redacted if `redacted`.
+    Whole { redacted: bool },
+    /// A redacted stub of `prefix` and `suffix` bytes, with no chaining
+    /// values.
+    Redacted { prefix: usize, suffix: usize },
+    /// The stub [`cut`] makes of the line with `prefix` and `at`, with its
+    /// chaining values.
+    Proven { prefix: u64, at: u64 },
 }
 
 fn section_spec() -> impl Strategy<Value = SectionSpec> {
+    let kept = prop_oneof![
+        4 => (line(), prop::bool::weighted(0.2))
+            .prop_map(|(line, redacted)| (line, SpecKept::Whole { redacted })),
+        2 => (line(), 0..6usize, 0..6usize)
+            .prop_map(|(line, prefix, suffix)| (line, SpecKept::Redacted { prefix, suffix })),
+        2 => (long_line(), any::<u64>(), any::<u64>())
+            .prop_map(|(line, prefix, at)| (line, SpecKept::Proven { prefix, at })),
+    ];
     (
         0..STREAMS.len(),
         prop_oneof![6 => Just(0u32), 2 => Just(1u32), 1 => Just(2u32)],
-        line(),
-        prop::option::of((0..6usize, 0..6usize)),
-        prop::bool::weighted(0.2),
+        kept,
     )
-        .prop_map(|(stream, skip, line, stub, redacted)| SectionSpec {
+        .prop_map(|(stream, skip, (line, kept))| SectionSpec {
             stream,
             skip,
             line,
-            stub,
-            redacted,
+            kept,
         })
 }
 
@@ -151,13 +167,22 @@ fn whole(lines: &[Vec<u8>]) -> Vec<Line> {
 }
 
 /// Returns the line `entry` stores, as it was sent: a stub's from
-/// `originals`, by its digest, since the log keeps none of its chaining
-/// values.
+/// `originals`, by its digest.
 fn stored_line(entry: &Entry, originals: &HashMap<Digest, Line>) -> Line {
     match &entry.kept {
         Kept::Stub { .. } => originals[&entry.digest].clone(),
         Kept::Whole(bytes) => Line::Whole(bytes.clone()),
     }
+}
+
+/// Returns the stub of `line`, of more than two chunks, whose cuts `prefix`
+/// and `at` pick.
+fn cut(line: &[u8], prefix: u64, at: u64) -> Stub {
+    let len = line.len() as u64;
+    let last = (len - 1) / 1024;
+    let prefix = 1 + prefix % (last - 1);
+    let at = prefix + 1 + at % (last - prefix);
+    Stub::of(line, prefix * 1024, len - at * 1024).unwrap()
 }
 
 /// Turns `specs` into section entries, reading the generations they refer to
@@ -168,16 +193,21 @@ fn section_entries(log: &MemoryLog, specs: &[SectionSpec]) -> Vec<section::Entry
         .map(|spec| {
             let s = stream(spec.stream);
             let current = log.head(&s).unwrap().map_or(0, |head| head.generation);
-            let kept = match spec.stub {
-                None => Kept::Whole(Bytes::copy_from_slice(&spec.line)),
-                Some((prefix, suffix)) => {
+            let (kept, redacted) = match spec.kept {
+                SpecKept::Whole { redacted } => {
+                    (Kept::Whole(Bytes::copy_from_slice(&spec.line)), redacted)
+                }
+                SpecKept::Redacted { prefix, suffix } => {
                     let prefix = prefix.min(spec.line.len());
                     let suffix = suffix.min(spec.line.len() - prefix);
-                    Kept::Stub {
+                    let kept = Kept::Stub {
                         prefix: Bytes::copy_from_slice(&spec.line[..prefix]),
                         suffix: Bytes::copy_from_slice(&spec.line[spec.line.len() - suffix..]),
-                    }
+                        chaining_values: Bytes::new(),
+                    };
+                    (kept, true)
                 }
+                SpecKept::Proven { prefix, at } => (cut(&spec.line, prefix, at).into_kept(), false),
             };
             section::Entry {
                 stream: s,
@@ -186,7 +216,7 @@ fn section_entries(log: &MemoryLog, specs: &[SectionSpec]) -> Vec<section::Entry
                 len: spec.line.len() as u64,
                 digest: Digest::of(&spec.line),
                 kept,
-                redacted: spec.redacted,
+                redacted,
             }
         })
         .collect()
@@ -255,11 +285,7 @@ fn resolve(log: &MemoryLog, op: &LogOp, originals: &HashMap<Digest, Line>) -> (S
             at,
         } => {
             let s = stream(*s);
-            let len = line.len() as u64;
-            let last = (len - 1) / 1024;
-            let prefix = 1 + prefix % (last - 1);
-            let at = prefix + 1 + at % (last - prefix);
-            let stub = Stub::of(line, prefix * 1024, len - at * 1024).unwrap();
+            let stub = cut(line, *prefix, *at);
             let append = Append::continuing(current(&s), harness(0), vec![Line::Stub(stub)]);
             (s, append)
         }
@@ -453,7 +479,7 @@ proptest! {
         let mut originals = HashMap::new();
         for op in &ops {
             if let LogOp::Restore { entries, stale } = op {
-                for spec in entries.iter().filter(|spec| spec.stub.is_some()) {
+                for spec in entries.iter().filter(|spec| !matches!(spec.kept, SpecKept::Whole { .. })) {
                     let line = Line::Whole(Bytes::copy_from_slice(&spec.line));
                     originals.insert(Digest::of(&spec.line), line);
                 }

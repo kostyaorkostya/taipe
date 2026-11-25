@@ -189,10 +189,11 @@ bytes and compresses the lines, in one transaction.
 - A restore's are verified from a section of a backup or an archive file
   ([backup.md](backup.md)). Each entry is stored as kept, with its
   redacted mark, and is not redacted again. Its generation must be its
-  stream's current one or the next, as an append's must; a stub must
-  keep fewer bytes than its `len`; a line kept whole and not redacted
-  must have its `digest`; and its `stored_digest` is computed from what
-  it keeps.
+  stream's current one or the next, as an append's must; a stub that is
+  not redacted must be cut as [Stubs](#stubs) states and carry the
+  chaining values that give its `digest`, and a redacted one must carry
+  none; a line kept whole and not redacted must have its `digest`; and
+  its `stored_digest` is computed from the bytes it keeps.
 - After a restore's last entry the log must end at the end the section
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken
@@ -209,11 +210,12 @@ bytes and compresses the lines, in one transaction.
   and last bytes, with the whole line's length and digest. A stub sent in
   an append carries the chaining values of the bytes between its first
   and last ones, and what it keeps and its chaining values together are
-  within the line ceiling less 256 bytes.
-- A stub sent in an append cuts its line on BLAKE3's 1024-byte chunks.
-  With p the prefix's length and q the line's `len` less the suffix's
-  length: p is greater than 0, p and q are multiples of 1024, and p < q <
-  `len`.
+  within the line ceiling less 256 bytes. The log keeps them with the
+  stub unless the stub is redacted.
+- A stub sent in an append, and one the log keeps that is not redacted,
+  cuts its line on BLAKE3's 1024-byte chunks. With p the prefix's length
+  and q the line's `len` less the suffix's length: p is greater than 0,
+  p and q are multiples of 1024, and p < q < `len`.
 - Its chaining values are those of the subtrees of the line's BLAKE3 tree
   that lie within [p, q) and whose parent does not, 32 bytes each, in
   the order of their offsets. These subtrees cover [p, q) exactly once,
@@ -222,7 +224,9 @@ bytes and compresses the lines, in one transaction.
   of a line `len` bytes long whose first p bytes are the prefix and whose
   bytes from q on are the suffix, taking the chaining value of each
   subtree above from the stub instead of hashing its bytes
-  (`crates/taipe-core/src/log/stub.rs`).
+  (`crates/taipe-core/src/log/stub.rs`). A restore or an unarchive
+  ([Stores](#stores)) and a scrub ([storage.md](storage.md#scrub)) check
+  the `digest` of a stub that is not redacted this way.
 - A stub sent in an append whose `len` is at most the line ceiling less
   256 bytes, or whose cuts, or whose kept bytes and chaining values
   together, break a rule above, ends the connection with `PROTOCOL`

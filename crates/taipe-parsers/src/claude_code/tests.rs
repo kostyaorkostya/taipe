@@ -244,6 +244,7 @@ fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
     let entry = entry(Kept::Stub {
         prefix: Bytes::from_static(b"{\"type\":\"user\",\"message\":{\"content\":\"start"),
         suffix: Bytes::from_static(b"end\"},\"uuid\":\"u-9\"}"),
+        chaining_values: Bytes::new(),
     });
     let docs = parse_entry(&entry);
     assert_eq!(docs.len(), 1);

@@ -119,7 +119,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::read::TOPIC_BATCH;
-    use crate::testing::{RECORD, add_dictionary, dictionaries_used};
+    use crate::testing::{RECORD, add_dictionary, dictionaries_used, push_stub};
 
     use super::SqliteReader;
     use crate::SqliteLog;
@@ -256,7 +256,8 @@ mod tests {
     }
 
     /// Scrubs a topic holding generation 0 (two raw lines and one compressed
-    /// line) and generation 1 (one line) after running `damage` on it.
+    /// line) and generation 1 (one line, then a stub with two chaining
+    /// values) after running `damage` on it.
     fn report_after(damage: &str) -> Report {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
@@ -269,7 +270,8 @@ mod tests {
             "claude-code",
             &[b"one\n", b"two\n", &repetitive[..]],
         );
-        restart(&mut log, &stream, "claude-code", &[b"four\n"]);
+        let head = restart(&mut log, &stream, "claude-code", &[b"four\n"]);
+        push_stub(&mut log, &stream, head);
         drop(log);
 
         Connection::open(&path)
@@ -368,6 +370,20 @@ mod tests {
             ),
             [ProblemKind::StoredDigest { seq: 1 }]
         );
+    }
+
+    #[test]
+    fn scrub_finds_a_stub_whose_stored_chaining_values_changed() {
+        for damage in [
+            "UPDATE entries SET chaining_values = zeroblob(64) WHERE suffix_len IS NOT NULL",
+            "UPDATE entries SET chaining_values = zeroblob(32) WHERE suffix_len IS NOT NULL",
+        ] {
+            assert_eq!(
+                scrub_after(damage),
+                [ProblemKind::Digest { seq: 1 }],
+                "{damage}"
+            );
+        }
     }
 
     #[test]
