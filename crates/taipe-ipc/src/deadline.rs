@@ -20,13 +20,13 @@ pub struct Monotonic(pub u64);
 impl Monotonic {
     #[must_use]
     pub fn now() -> Self {
-        Self::of(clock())
+        Self::of(Self::clock())
     }
 
     /// Returns `instant` on the shared clock.
     #[must_use]
     pub(crate) fn from_instant(instant: Instant) -> Self {
-        let (now, clock) = (Instant::now(), clock());
+        let (now, clock) = (Instant::now(), Self::clock());
         Self::of(match instant.checked_duration_since(now) {
             Some(ahead) => clock.saturating_add(ahead),
             None => clock.saturating_sub(now.duration_since(instant)),
@@ -37,7 +37,7 @@ impl Monotonic {
     /// be one.
     #[must_use]
     pub fn to_instant(self) -> Option<Instant> {
-        let (now, clock) = (Instant::now(), clock());
+        let (now, clock) = (Instant::now(), Self::clock());
         let at = Duration::from_nanos(self.0);
         match at.checked_sub(clock) {
             Some(ahead) => now.checked_add(ahead),
@@ -48,10 +48,11 @@ impl Monotonic {
     fn of(at: Duration) -> Self {
         Self(u64::try_from(at.as_nanos()).unwrap_or(u64::MAX))
     }
-}
 
-fn clock() -> Duration {
-    Duration::try_from(clock_gettime(ClockId::Monotonic)).unwrap_or_default()
+    fn clock() -> Duration {
+        Duration::try_from(clock_gettime(ClockId::Monotonic))
+            .expect("CLOCK_MONOTONIC is never negative")
+    }
 }
 
 #[expect(clippy::ref_option, reason = "serde's `with` passes a reference")]
