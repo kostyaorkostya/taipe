@@ -15,13 +15,38 @@ use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl;
 use taipe_roles::ingest::front::{Listener, Source};
 use taipe_roles::key_holder::{self, KeyHolder};
-use taipe_wire::auth::{self, TicketKey};
+use taipe_wire::auth::{self, ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
 use taipe_wire::noise::{Limits, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 /// The ticket key a test's key holder and ACL server share.
 pub fn ticket_key() -> TicketKey {
     TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
+}
+
+/// The root a test's key holder and worker derive request keys from.
+pub fn connection_key_root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
+}
+
+/// The voucher key a test's ACL server and worker share.
+pub fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
+}
+
+/// What a test's worker checks forwarded requests with.
+pub fn worker_keys() -> WorkerKeys {
+    WorkerKeys::new(voucher_key(), connection_key_root())
+}
+
+/// What a test's ACL server issues vouchers with: a search's holds 5 s, a
+/// show's 1 s.
+pub fn vouchers() -> acl::Vouchers {
+    acl::Vouchers {
+        key: voucher_key(),
+        search: Duration::from_secs(5),
+        show: Duration::from_secs(1),
+    }
 }
 
 /// What an ACL server beside [`key_holder`] opens tickets with, for
@@ -37,7 +62,8 @@ pub fn tickets(listener: auth::Listener, primary: [u8; 32]) -> acl::Tickets {
 
 /// Starts a key holder on a thread of its own, holding the server key of
 /// `private` bytes and sealing tickets under [`ticket_key`], whose replies
-/// announce `limits`.
+/// announce `limits` and request keys derived from
+/// [`connection_key_root`].
 pub async fn key_holder<L: Limits + Send + 'static>(
     private: u8,
     limits: L,
@@ -47,7 +73,7 @@ pub async fn key_holder<L: Limits + Send + 'static>(
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     thread::spawn(move || {
         let keys = ServerKeys::from(ServerKey::new(Zeroizing::new([private; 32])));
-        key_holder::Server::new(keys, ticket_key(), limits)
+        key_holder::Server::new(keys, ticket_key(), connection_key_root(), limits)
             .serve(&mut theirs, incarnation, max_frame)
             .unwrap();
     });

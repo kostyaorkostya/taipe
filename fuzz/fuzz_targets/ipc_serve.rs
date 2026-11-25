@@ -5,8 +5,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, TopicId};
-use taipe_core::registry::Denied;
+use taipe_core::log::{self, IdentityId, TopicId};
 use taipe_core::search::{Interrupt, Page};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{IncarnationId, Method, Protocol, serve};
@@ -14,9 +13,10 @@ use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries};
-use taipe_wire::auth::TicketKey;
+use taipe_wire::auth::{Authorized, ConnectionKeyRoot, TicketKey, Voucher, VoucherKey, WorkerKeys};
 use taipe_wire::ingest as wire;
 use taipe_wire::noise::ServerKey;
+use taipe_wire::query as query_wire;
 use zeroize::Zeroizing;
 
 const INCARNATION: IncarnationId = IncarnationId([1; 32]);
@@ -28,12 +28,25 @@ static KEY_HOLDER: LazyLock<key_holder::Server<wire::Limits>> = LazyLock::new(||
     key_holder::Server::new(
         ServerKey::new(Zeroizing::new([42; 32])).into(),
         TicketKey::new(Zeroizing::new([5; TicketKey::LEN])),
+        root(),
         wire::Limits {
             line_ceiling: 1 << 20,
             max_in_flight: 8,
         },
     )
 });
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
+}
+
+/// The keys of a worker whose voucher key no fuzzer holds, so that no
+/// request it decodes passes the worker's checks.
+static WORKER_KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([7; VoucherKey::LEN]))
+}
 
 struct Fuzz;
 
@@ -59,11 +72,21 @@ enum Request {
 struct Refuse;
 
 impl ingest::Service for Refuse {
-    fn head(&mut self, _: ingest::Head) -> Result<Option<log::Head>, ingest::LogError> {
-        Err(ingest::LogError::UnknownTopic)
+    fn head(&mut self, head: ingest::Head) -> Result<Option<log::Head>, ingest::HeadError> {
+        let opened = wire::open_head(&WORKER_KEYS, &head.forwarded, 0);
+        assert!(
+            opened.is_err(),
+            "no request a fuzzer makes passes the checks"
+        );
+        Err(ingest::LogError::UnknownTopic.into())
     }
 
-    fn append(&mut self, _: ingest::Append) -> Result<ingest::Stored, ingest::AppendError> {
+    fn append(&mut self, append: ingest::Append) -> Result<ingest::Stored, ingest::AppendError> {
+        let opened = wire::open_append(&WORKER_KEYS, &append.forwarded, 0, u64::MAX);
+        assert!(
+            opened.is_err(),
+            "no request a fuzzer makes passes the checks"
+        );
         Err(ingest::LogError::UnknownTopic.into())
     }
 
@@ -73,11 +96,21 @@ impl ingest::Service for Refuse {
 }
 
 impl query::Service for Refuse {
-    fn search(&mut self, _: query::Search, _: &Interrupt) -> Result<Page, query::SearchError> {
+    fn search(&mut self, search: query::Search, _: &Interrupt) -> Result<Page, query::SearchError> {
+        let opened = query_wire::open_search(&WORKER_KEYS, &search.forwarded, 0);
+        assert!(
+            opened.is_err(),
+            "no request a fuzzer makes passes the checks"
+        );
         Err(query::SearchError::NotIndexed)
     }
 
-    fn show(&mut self, _: query::Show) -> Result<taipe_core::search::Shown, query::ShowError> {
+    fn show(&mut self, show: query::Show) -> Result<taipe_core::search::Shown, query::ShowError> {
+        let opened = query_wire::open_show(&WORKER_KEYS, &show.forwarded, 0);
+        assert!(
+            opened.is_err(),
+            "no request a fuzzer makes passes the checks"
+        );
         Err(query::ShowError::Stale)
     }
 }
@@ -91,8 +124,21 @@ impl acl::Service for Refuse {
         Err(acl::Refused)
     }
 
-    fn authorize(&mut self, _: acl::Authorize) -> Result<TopicId, acl::AclError> {
-        Err(Denied::UnknownIdentity.into())
+    fn authorize(&mut self, authorize: acl::Authorize) -> Result<Voucher, acl::Unauthorized> {
+        match authorize.id % 4 {
+            0 => Ok(voucher_key().issue(Authorized {
+                connection: authorize.connection,
+                identity: IdentityId([1; 16]),
+                topic: TopicId([2; 16]),
+                method: authorize.method,
+                id: authorize.id,
+                hash: authorize.hash,
+                expiry: u64::MAX,
+            })),
+            1 => Err(acl::Unauthorized::Denied),
+            2 => Err(acl::Unauthorized::Unavailable),
+            _ => Err(acl::Unauthorized::Refused),
+        }
     }
 
     fn closed(&mut self, _: acl::Closed) {}

@@ -7,10 +7,13 @@ mod train;
 mod worker;
 
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, Corrupt, StreamId, TopicId, Trainable, Trained};
+use taipe_core::log::{self, Appended, Corrupt, TopicId, Trainable, Trained};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
+use taipe_wire::auth::Forwarded;
 
-pub use worker::{Config, Synced, Taken, Worker};
+use crate::Unchecked;
+
+pub use worker::{Config, Serving, Synced, Taken, Worker};
 
 /// The channel between the ingest front and the ingest worker.
 pub struct Ingest;
@@ -20,25 +23,27 @@ impl Protocol for Ingest {
     type Request = Request;
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Head(Head),
     Append(Append),
     Train(Train),
 }
 
-/// Asks for the head of a stream's current generation.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// Asks for the head of a stream's current generation, as the client's
+/// head request in `forwarded` does: the stream of the path it names and
+/// of its voucher's identity, in its voucher's topic.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Head {
-    pub topic: TopicId,
-    pub stream: StreamId,
+    pub forwarded: Forwarded,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// Appends to a stream, as the client's append in `forwarded` does: to
+/// the stream of the path it names and of its voucher's identity, in its
+/// voucher's topic.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Append {
-    pub topic: TopicId,
-    pub stream: StreamId,
-    pub append: log::Append,
+    pub forwarded: Forwarded,
 }
 
 /// Asks the topic's log to train, as [`LogWrite::train`](log::LogWrite::train)
@@ -78,7 +83,7 @@ impl From<Train> for Request {
 }
 
 impl Method<Ingest> for Head {
-    type Response = Result<Option<log::Head>, LogError>;
+    type Response = Result<Option<log::Head>, HeadError>;
 }
 
 impl Method<Ingest> for Append {
@@ -91,7 +96,7 @@ impl Method<Ingest> for Train {
 
 /// What answers the ingest protocol's methods.
 pub trait Service {
-    fn head(&mut self, request: Head) -> Result<Option<log::Head>, LogError>;
+    fn head(&mut self, request: Head) -> Result<Option<log::Head>, HeadError>;
     fn append(&mut self, request: Append) -> Result<Stored, AppendError>;
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError>;
 }
@@ -124,9 +129,19 @@ pub enum LogError {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum HeadError {
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Unchecked(#[from] Unchecked),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum AppendError {
     #[error(transparent)]
     Log(#[from] LogError),
+    #[error(transparent)]
+    Unchecked(#[from] Unchecked),
     #[error(transparent)]
     Corrupt(Corrupt),
     #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]

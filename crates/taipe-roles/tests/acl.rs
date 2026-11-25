@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
@@ -8,18 +8,20 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use taipe_core::index;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::{IdentityId, StorageError, TopicId};
 use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{
-    Access, Capabilities, Change, Denied, MemoryRegistry, Operation, OperationId, PublicKey,
-    RegistryRead, RegistryWrite,
+    Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryRead,
+    RegistryWrite,
 };
 use taipe_ipc::{Client, IncarnationId, Monotonic};
 use taipe_roles::acl::{
-    Acl, AclError, Admit, Admitted, Authorize, Caps, Closed, Config, Refused, Request, Server,
-    Service, Tickets,
+    Acl, Admit, Admitted, Authorize, Caps, Closed, Config, Refused, Request, Server, Service,
+    Tickets, Unauthorized, Vouchers,
 };
-use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey};
+use taipe_wire::auth::{
+    Authorized, ConnectionId, Listener, MAC_LEN, Method, Ticket, TicketKey, Voucher, VoucherKey,
+};
 use taipe_wire::noise::Hello;
 use zeroize::Zeroizing;
 
@@ -87,7 +89,22 @@ fn server(registry: &mut dyn RegistryRead, config: Config) -> Server<'_> {
 }
 
 fn capped(registry: &mut dyn RegistryRead, config: Config, caps: Caps) -> Server<'_> {
-    Server::new(registry, config, tickets(), caps, started())
+    Server::new(registry, config, tickets(), vouchers(), caps, started())
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
+}
+
+const SEARCH_VOUCHER: Duration = Duration::from_secs(5);
+const SHOW_VOUCHER: Duration = Duration::from_secs(1);
+
+fn vouchers() -> Vouchers {
+    Vouchers {
+        key: voucher_key(),
+        search: SEARCH_VOUCHER,
+        show: SHOW_VOUCHER,
+    }
 }
 
 fn apply(registry: &mut MemoryRegistry, change: Change) {
@@ -598,30 +615,156 @@ fn an_identity_admitted_through_a_previous_key_is_reported_once() {
     }
 }
 
+/// The time on the shared clock the tests authorize at.
+const AUTHORIZED: u64 = 1 << 41;
+
+/// Admits a fresh hello of `key` at `listener`, and returns its connection.
+fn connected(server: &mut Server<'_>, key: PublicKey, listener: Listener) -> ConnectionId {
+    let hello = hello(key, after_start(10));
+    let admit = minted(&hello, listener, &ticket_key(5));
+    assert!(matches!(
+        self::admit(server, &admit, after_start(60)),
+        Ok(Admitted::Accepted { .. })
+    ));
+    admit.ticket.connection
+}
+
+/// Returns a request of `method` and `id` on `connection`, its messages
+/// hashing to `[id; 32]`.
+fn request(connection: ConnectionId, method: Method, id: u8) -> Authorize {
+    Authorize {
+        connection,
+        method,
+        id: id.into(),
+        hash: [id; 32],
+    }
+}
+
+fn authorize(server: &mut Server<'_>, request: &Authorize) -> Result<Vouched, Unauthorized> {
+    server
+        .authorize_at(request, Monotonic(AUTHORIZED))
+        .map(vouched)
+}
+
+/// A voucher as its fields, to compare whole.
+type Vouched = (Authorized, [u8; MAC_LEN]);
+
+fn vouched(voucher: Voucher) -> Vouched {
+    (voucher.authorized, voucher.tag)
+}
+
+/// Returns the voucher the ACL server issues for `request` as `identity`'s,
+/// expiring at `expiry`.
+fn voucher(request: &Authorize, identity: IdentityId, expiry: u64) -> Vouched {
+    vouched(voucher_key().issue(Authorized {
+        connection: request.connection,
+        identity,
+        topic: TOPIC,
+        method: request.method,
+        id: request.id,
+        hash: request.hash,
+        expiry,
+    }))
+}
+
+/// A query server reading `reader`, its tickets and accesses the query
+/// listener's.
+fn query_server(reader: &mut dyn RegistryRead) -> Server<'_> {
+    let config = Config {
+        accesses: vec![Access::Read, Access::Search],
+        ..ingest()
+    };
+    let tickets = Tickets {
+        listener: Listener::Query,
+        ..tickets()
+    };
+    Server::new(reader, config, tickets, vouchers(), roomy(), started())
+}
+
 #[test]
-fn only_the_configured_accesses_are_authorized() {
+fn a_request_on_a_recorded_connection_gets_a_voucher_naming_its_identity_and_topic() {
     let registry = registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
-    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
-    assert_eq!(
-        server.authorize(Authorize {
-            identity: READER,
-            access: Access::Read,
-        }),
-        Err(AclError::Denied(Denied::Lacks(Access::Read)))
-    );
-    assert_eq!(
-        server.authorize(write(READER)),
-        Err(AclError::Denied(Denied::Lacks(Access::Write)))
-    );
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    for (method, id) in [(Method::Head, 1), (Method::Append, 2)] {
+        let request = request(connection, method, id);
+        assert_eq!(
+            authorize(&mut server, &request),
+            Ok(voucher(&request, WRITER, u64::MAX))
+        );
+    }
 }
 
-fn write(identity: IdentityId) -> Authorize {
-    Authorize {
-        identity,
-        access: Access::Write,
+#[test]
+fn a_query_voucher_expires_its_budget_after_it_is_issued() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, READER_KEY, Listener::Query);
+    for (method, id, lifetime) in [
+        (Method::Search, 1, SEARCH_VOUCHER),
+        (Method::Show, 2, SHOW_VOUCHER),
+    ] {
+        let request = request(connection, method, id);
+        let expiry = AUTHORIZED + u64::try_from(lifetime.as_nanos()).unwrap();
+        assert_eq!(
+            authorize(&mut server, &request),
+            Ok(voucher(&request, READER, expiry))
+        );
     }
+}
+
+#[test]
+fn a_method_of_another_listener_is_refused_and_its_id_consumed() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    for (method, id) in [(Method::Search, 1), (Method::Show, 2)] {
+        let (refused, logged) =
+            reported(|| authorize(&mut server, &request(connection, method, id)));
+        assert_eq!(refused, Err(Unauthorized::Refused));
+        assert!(logged.contains("another listener's"), "{logged}");
+    }
+    assert_eq!(
+        authorize(&mut server, &request(connection, Method::Append, 2)),
+        Err(Unauthorized::Refused)
+    );
+
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, READER_KEY, Listener::Query);
+    for (method, id) in [(Method::Head, 1), (Method::Append, 2)] {
+        assert_eq!(
+            authorize(&mut server, &request(connection, method, id)),
+            Err(Unauthorized::Refused)
+        );
+    }
+}
+
+#[test]
+fn a_capability_the_identity_lacks_is_denied() {
+    let mut registry = registry();
+    let searcher = PublicKey([20; 32]);
+    add(
+        &mut registry,
+        IdentityId([20; 16]),
+        "searcher",
+        searcher,
+        Capabilities {
+            search: true,
+            ..Capabilities::default()
+        },
+    );
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, searcher, Listener::Query);
+    assert!(authorize(&mut server, &request(connection, Method::Search, 1)).is_ok());
+    let (denied, logged) =
+        reported(|| authorize(&mut server, &request(connection, Method::Show, 2)));
+    assert_eq!(denied, Err(Unauthorized::Denied));
+    assert!(logged.contains("lacks"), "{logged}");
 }
 
 #[test]
@@ -629,20 +772,21 @@ fn a_change_to_the_registry_applies_to_the_next_request() {
     let mut registry = registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
-    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    assert!(authorize(&mut server, &request(connection, Method::Append, 1)).is_ok());
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     assert_eq!(
-        server.authorize(write(WRITER)),
-        Err(AclError::Denied(Denied::Revoked))
+        authorize(&mut server, &request(connection, Method::Append, 2)),
+        Err(Unauthorized::Denied)
     );
 }
 
 #[test]
-fn writes_are_denied_while_the_topic_is_being_archived() {
+fn writes_are_unavailable_while_the_topic_is_being_archived_and_their_ids_consumed() {
     let mut registry = registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
-    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
     registry
         .begin(Operation::Archiving {
             id: OperationId([1; 16]),
@@ -650,36 +794,144 @@ fn writes_are_denied_while_the_topic_is_being_archived() {
         })
         .unwrap();
     assert_eq!(
-        server.authorize(write(WRITER)),
-        Err(AclError::Denied(Denied::BeingArchived))
+        authorize(&mut server, &request(connection, Method::Append, 1)),
+        Err(Unauthorized::Unavailable)
     );
     registry.end_operation().unwrap();
-    assert_eq!(server.authorize(write(WRITER)), Ok(TOPIC));
+    assert_eq!(
+        authorize(&mut server, &request(connection, Method::Append, 1)),
+        Err(Unauthorized::Refused)
+    );
+    assert!(authorize(&mut server, &request(connection, Method::Append, 2)).is_ok());
+}
+
+/// A registry that fails to be read once `failing` is set.
+struct Failing<'a> {
+    registry: &'a mut dyn RegistryRead,
+    failing: &'a Cell<bool>,
+}
+
+impl RegistryRead for Failing<'_> {
+    fn refresh(&mut self) -> Result<Option<taipe_core::registry::Registry>, StorageError> {
+        if self.failing.get() {
+            return Err(StorageError::new("unreadable"));
+        }
+        self.registry.refresh()
+    }
 }
 
 #[test]
-fn a_missing_registry_denies_everything() {
-    let mut reader = MemoryRegistry::new().reader();
-    let mut server = server(&mut reader, ingest());
+fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_reported_as_an_error() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let failing = Cell::new(false);
+    let mut failing_reader = Failing {
+        registry: &mut reader,
+        failing: &failing,
+    };
+    let mut server = server(&mut failing_reader, ingest());
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    failing.set(true);
+    let (unavailable, logged) =
+        reported(|| authorize(&mut server, &request(connection, Method::Append, 1)));
+    assert_eq!(unavailable, Err(Unauthorized::Unavailable));
+    assert!(logged.contains("ERROR"), "{logged}");
+    failing.set(false);
     assert_eq!(
-        server.authorize(write(WRITER)),
-        Err(AclError::Denied(Denied::UnknownIdentity))
+        authorize(&mut server, &request(connection, Method::Append, 1)),
+        Err(Unauthorized::Refused)
     );
 }
 
 #[test]
-fn a_registry_that_cannot_be_read_fails_the_request() {
+fn a_registry_that_cannot_be_read_admits_nothing() {
     let mut reader = Unreadable;
     let mut server = server(&mut reader, ingest());
-    assert!(matches!(
-        server.authorize(write(WRITER)),
-        Err(AclError::Storage(_))
-    ));
     let now = after_start(1);
     assert_eq!(
         admit(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
         Err(Refused)
     );
+}
+
+#[test]
+fn ids_must_increase_on_a_connection_with_gaps_allowed() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    let other = connected(&mut server, OTHER_WRITER_KEY, Listener::Ingest);
+    assert!(authorize(&mut server, &request(connection, Method::Head, 5)).is_ok());
+    for id in [5, 3] {
+        let (refused, logged) =
+            reported(|| authorize(&mut server, &request(connection, Method::Append, id)));
+        assert_eq!(refused, Err(Unauthorized::Refused));
+        assert!(logged.contains("does not follow request 5"), "{logged}");
+    }
+    assert!(authorize(&mut server, &request(other, Method::Head, 3)).is_ok());
+    assert!(authorize(&mut server, &request(connection, Method::Append, 9)).is_ok());
+}
+
+#[test]
+fn a_connection_not_recorded_closed_or_fenced_gets_no_voucher() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let (refused, logged) = reported(|| {
+        authorize(
+            &mut server,
+            &request(ConnectionId([9; 16]), Method::Head, 1),
+        )
+    });
+    assert_eq!(refused, Err(Unauthorized::Refused));
+    assert!(logged.contains("not recorded"), "{logged}");
+
+    let closed = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    server.closed(Closed { connection: closed });
+    assert_eq!(
+        authorize(&mut server, &request(closed, Method::Head, 1)),
+        Err(Unauthorized::Refused)
+    );
+
+    let older = ticket(&other_hello(OTHER_WRITER_KEY, after_start(10), 1));
+    assert_eq!(
+        admit(&mut server, &older, after_start(60)),
+        Ok(fencing(OTHER_WRITER, &[]))
+    );
+    let newer = ticket(&other_hello(OTHER_WRITER_KEY, after_start(20), 2));
+    assert_eq!(
+        admit(&mut server, &newer, after_start(60)),
+        Ok(fencing(OTHER_WRITER, &[&older]))
+    );
+    assert_eq!(
+        authorize(
+            &mut server,
+            &request(older.ticket.connection, Method::Head, 1)
+        ),
+        Err(Unauthorized::Refused)
+    );
+    assert!(
+        authorize(
+            &mut server,
+            &request(newer.ticket.connection, Method::Head, 1)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_request_through_the_service_gets_a_voucher_expiring_from_the_clock_of_the_moment() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, READER_KEY, Listener::Query);
+    let before = Monotonic::now().0;
+    let voucher = server
+        .authorize(request(connection, Method::Show, 1))
+        .unwrap();
+    let after = Monotonic::now().0;
+    let lifetime = u64::try_from(SHOW_VOUCHER.as_nanos()).unwrap();
+    assert!((before + lifetime..=after + lifetime).contains(&voucher.authorized.expiry));
 }
 
 #[test]
@@ -691,6 +943,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
         &mut reader,
         ingest(),
         tickets(),
+        vouchers(),
         roomy(),
         now - SignedDuration::from_secs(60),
     );
@@ -873,7 +1126,7 @@ fn query_connections_are_never_fenced() {
         listener: Listener::Query,
         ..tickets()
     };
-    let mut server = Server::new(&mut reader, config, tickets, roomy(), started());
+    let mut server = Server::new(&mut reader, config, tickets, vouchers(), roomy(), started());
     let now = after_start(60);
     for second in [10, 20] {
         let hello = hello(READER_KEY, after_start(second));

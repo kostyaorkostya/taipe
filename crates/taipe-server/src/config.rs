@@ -290,9 +290,11 @@ impl ServerConfig {
     /// most one wire message holds.
     pub const CHANNEL_FRAME: usize = 1 << 20;
 
-    /// Returns the longest frame on the ingest worker's channel: an append
-    /// is at most the line ceiling, its lines counted at more than they cost
-    /// encoded, with room for its stream and head.
+    /// Returns the longest frame on the ingest worker's channel: a forwarded
+    /// append is its request message, whose lines' headers cost less than
+    /// the 256 bytes each line counts against the ceiling, its lines' bytes,
+    /// at most the ceiling, in `AppendData` messages, and its voucher and
+    /// MAC.
     pub fn ingest_frame(&self) -> usize {
         let ceiling = usize::try_from(self.ingest.front.line_ceiling.get()).unwrap_or(usize::MAX);
         ceiling.saturating_mul(2).saturating_add(64 << 10)
@@ -303,6 +305,7 @@ impl ServerConfig {
             data: self.data,
             checkpoints: self.checkpoints,
             ingest: self.ingest.worker,
+            line_ceiling: self.ingest.front.line_ceiling.get(),
         }
     }
 
@@ -319,6 +322,8 @@ impl ServerConfig {
                 connections: self.ingest.front.max_connections,
                 per_identity: self.ingest.front.max_connections_per_identity,
             },
+            search: self.query.front.max_search_budget,
+            show: self.query.front.show_budget,
         }
     }
 
@@ -327,7 +332,10 @@ impl ServerConfig {
     }
 
     pub fn into_query_worker(self) -> QueryConfig {
-        QueryConfig { data: self.data }
+        QueryConfig {
+            data: self.data,
+            budgets: self.query.front.search_budgets(),
+        }
     }
 
     pub fn into_query_acl(self) -> AclConfig {
@@ -343,6 +351,8 @@ impl ServerConfig {
                 connections: self.query.front.max_connections,
                 per_identity: self.query.front.max_connections_per_identity,
             },
+            search: self.query.front.max_search_budget,
+            show: self.query.front.show_budget,
         }
     }
 
@@ -377,5 +387,102 @@ impl ServerConfig {
             "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n{extra}"
         ))
         .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use taipe_core::log::{self, Digest, Harness, IdentityId, Line, TopicId};
+    use taipe_roles::ingest::{Append, Request};
+    use taipe_wire::auth::{Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey};
+    use taipe_wire::ingest::{
+        Budget, IngestClient, IngestServer, LINE_COST, Limits, MAX_HARNESS, MAX_PATH,
+    };
+    use taipe_wire::message::MAX_MESSAGE;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    /// Returns the bytes the front's call to the ingest worker takes in a
+    /// frame for an append of `lines` with the longest path and harness name,
+    /// under a ceiling of `ceiling`, taking its id at its longest.
+    fn forwarded_append(ceiling: u64, lines: Vec<Line>) -> usize {
+        let limits = Limits {
+            line_ceiling: ceiling,
+            max_in_flight: 1,
+        };
+        let connection = ConnectionId([1; ConnectionId::LEN]);
+        let root = ConnectionKeyRoot::new(Zeroizing::new([2; ConnectionKeyRoot::LEN]));
+        let mut client = IngestClient::new(limits, root.request_key(connection));
+        let append = log::Append::continuing(
+            log::Head::empty(u32::MAX),
+            Harness("h".repeat(MAX_HARNESS)),
+            lines,
+        );
+        let path = "p".repeat(MAX_PATH);
+        client.append(Path::new(&path), &append).unwrap();
+        let mut bytes = Vec::new();
+        client.drain_output(&mut bytes);
+        let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+        server.push(&bytes);
+        let request = server.next_request(Instant::now()).unwrap().unwrap();
+        let sent = request.sent();
+        let voucher = VoucherKey::new(Zeroizing::new([3; VoucherKey::LEN])).issue(Authorized {
+            connection,
+            identity: IdentityId([4; 16]),
+            topic: TopicId([5; 16]),
+            method: sent.method,
+            id: u64::MAX,
+            hash: sent.hash,
+            expiry: u64::MAX,
+        });
+        let call = (
+            u64::MAX,
+            None::<u64>,
+            Request::Append(Append {
+                forwarded: Forwarded::new(voucher, sent.clone()),
+            }),
+        );
+        let mut frame = Vec::new();
+        taipe_ipc::frame::write_message(&mut frame, usize::MAX, &call).unwrap();
+        frame.len()
+    }
+
+    /// Returns the appends that take most of a frame under `ceiling`: one
+    /// whole line as long as the ceiling allows, and as many stubs keeping
+    /// nothing of the longest lines as one message holds.
+    fn largest_appends(ceiling: u64) -> [Vec<Line>; 2] {
+        let whole = ceiling
+            .checked_sub(LINE_COST)
+            .filter(|&len| len > 0)
+            .map(|len| Line::Whole(Bytes::from(vec![b'x'; usize::try_from(len).unwrap()])));
+        let stub = Line::Stub {
+            prefix: Bytes::new(),
+            suffix: Bytes::new(),
+            len: u64::MAX,
+            digest: Digest::of(b"line"),
+        };
+        let stubs = usize::try_from(ceiling / LINE_COST)
+            .unwrap()
+            .min((MAX_MESSAGE - (8 << 10)) / 80);
+        [whole.into_iter().collect(), vec![stub; stubs]]
+    }
+
+    #[test]
+    fn the_largest_append_a_front_forwards_fits_the_ingest_workers_frame() {
+        let largest = taipe_backup::Writer::MAX_RECORD - crate::backup::max_record(0);
+        for ceiling in [1, 4096 + LINE_COST, 1 << 20, largest] {
+            let mut config = ServerConfig::for_test("");
+            config.ingest.front.line_ceiling = std::num::NonZeroU64::new(ceiling).unwrap();
+            let frame = config.ingest_frame();
+            for lines in largest_appends(ceiling) {
+                let taken = forwarded_append(ceiling, lines);
+                assert!(taken <= frame, "{ceiling}: {taken} > {frame}");
+            }
+        }
     }
 }

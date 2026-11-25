@@ -41,3 +41,14 @@ machines as the fronts on compio.
   https://noiseprotocol.org/noise.html
 - compio-quic, `src/connection.rs`: compio driving the sans-IO
   quinn-proto state machine in the same way.
+
+## Update, 2026-11-25
+
+A client's protobuf messages now cross one channel between the server's
+processes: a front passes a request's messages to its worker as the
+client sent them, as bytes inside a postcard message, and the worker
+decodes them itself. The worker checks the client's MAC over exactly the
+bytes it decodes, which it could not over a request its front decoded and
+encoded again ([ADR 0034](0034-a-key-holder-per-group.md)). The channels
+stay postcard, and the invariant above holds for these bytes as for the
+wire.

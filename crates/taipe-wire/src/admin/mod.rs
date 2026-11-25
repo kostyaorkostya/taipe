@@ -305,7 +305,7 @@ pub enum Violation {
     Missing(&'static str),
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
-    #[error("response {id} does not fit its request's kind")]
+    #[error("response {id} does not fit its request's method")]
     WrongKind { id: u64 },
     #[error("a record of {length} bytes is longer than {bound}")]
     RecordTooLong { length: u64, bound: u64 },

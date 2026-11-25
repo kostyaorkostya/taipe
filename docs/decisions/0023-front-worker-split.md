@@ -70,3 +70,16 @@ Each group gains a key holder, which holds the server's private keys
 server and its key holder restart together. Like workers and ACL servers,
 the key holder decodes what its front sends, so the invariants above hold
 for its channel.
+
+## Update, 2026-11-25
+
+A worker no longer trusts the identity and topic its front attaches. It
+runs a request only under its ACL server's voucher and the client's MAC
+of the request, and takes the identity and topic from the voucher
+([ADR 0034](0034-a-key-holder-per-group.md)). A compromised front can no
+longer act as any identity of its listener, on any topic: it can make up
+no request and alter none, though it still reads every connection's
+traffic and makes every answer ([the threat model](../threat-model.md)).
+Protobuf now crosses one channel
+([ADR 0021](0021-protobuf-over-noise-without-grpc-or-http.md)), and the
+invariants above cover the worker's decoder of it too.

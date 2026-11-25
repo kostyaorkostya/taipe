@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
+use bytes::Bytes;
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 use taipe_core::log::{self, Appended, Corrupt, Line};
 use taipe_proto::ingest::v1::{
@@ -12,6 +13,7 @@ use super::{
     AppendFailure, Error, Failure, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
     ShapeError, Violation, Wire, path_bytes,
 };
+use crate::auth::{Method, RequestKey};
 use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
 
 /// The collector's end of one ingest connection.
@@ -19,6 +21,7 @@ pub struct IngestClient {
     reader: MessageReader,
     out: Vec<u8>,
     limits: Limits,
+    key: RequestKey,
     next_id: u64,
     pending: VecDeque<(u64, Kind)>,
     finished: bool,
@@ -66,13 +69,15 @@ impl IngestClient {
     const DATA_FIELD: u32 = 2;
     const DATA_BYTES_FIELD: u32 = 1;
 
-    /// Opens a connection whose reply announced `limits`.
+    /// Opens a connection whose reply announced `limits` and `key`, the key
+    /// its requests are MAC'd under.
     #[must_use]
-    pub fn new(limits: Limits) -> Self {
+    pub fn new(limits: Limits, key: RequestKey) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
             limits,
+            key,
             next_id: 0,
             pending: VecDeque::new(),
             finished: false,
@@ -121,9 +126,10 @@ impl IngestClient {
         }
         let path = checked_path(path)?;
         let id = self.next_id;
+        let start = self.out.len();
         self.send_request(id, ingest_request::Body::Head(v1::HeadRequest { path }))
             .map_err(|_| SendError::TooLarge)?;
-        self.sent(id, Kind::Head);
+        self.sent(start, id, Kind::Head);
         Ok(id)
     }
 
@@ -149,6 +155,7 @@ impl IngestClient {
         let shapes: Vec<Shape> = append.lines.iter().map(Shape::of).collect();
         Shape::check_all(&shapes, self.limits.line_ceiling)?;
         let id = self.next_id;
+        let start = self.out.len();
         self.send_request(
             id,
             ingest_request::Body::Append(v1::AppendRequest {
@@ -163,7 +170,7 @@ impl IngestClient {
         )
         .map_err(|_| SendError::TooLarge)?;
         self.send_data(&append.lines);
-        self.sent(id, Kind::Append);
+        self.sent(start, id, Kind::Append);
         Ok(id)
     }
 
@@ -276,7 +283,18 @@ impl IngestClient {
         })
     }
 
-    fn sent(&mut self, id: u64, kind: Kind) {
+    /// Sends the `Mac` of request `id`, whose messages are the output from
+    /// `start` on, and counts the request in flight.
+    fn sent(&mut self, start: usize, id: u64, kind: Kind) {
+        let method = match kind {
+            Kind::Head => Method::Head,
+            Kind::Append => Method::Append,
+        };
+        let hash = blake3::hash(&self.out[start..]);
+        let mac = self.key.mac(method, id, hash.as_bytes());
+        self.send(ingest_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(&mac),
+        }));
         self.pending.push_back((id, kind));
         self.next_id += 1;
     }
@@ -319,15 +337,43 @@ impl IngestClient {
 
     fn send(&mut self, body: ingest_client_message::Body) {
         write_message(&mut self.out, &IngestClientMessage { body: Some(body) })
-            .expect("data and end messages fit one message");
+            .expect("data, MAC and end messages fit one message");
+    }
+
+    /// Returns the bytes the `AppendData` messages carrying `total` bytes
+    /// of an append take as [`Self::append`] sends them, prefixes included:
+    /// each carries [`MAX_DATA`] bytes, but the last, which carries the
+    /// rest.
+    pub(super) fn data_messages_len(total: usize) -> usize {
+        let (full, rest) = (total / MAX_DATA, total % MAX_DATA);
+        let last = if rest > 0 {
+            Self::data_message_len(rest)
+        } else {
+            0
+        };
+        full * Self::data_message_len(MAX_DATA) + last
+    }
+
+    /// Returns the bytes an `AppendData` message carrying `len` bytes takes,
+    /// prefix included.
+    fn data_message_len(len: usize) -> usize {
+        let outer = Self::data_lens(len).1;
+        encoded_len_varint(outer as u64) + outer
+    }
+
+    /// Returns the lengths of the `AppendData` that carries `len` bytes, and
+    /// of the `IngestClientMessage` that holds it.
+    fn data_lens(len: usize) -> (usize, usize) {
+        let inner = key_len(Self::DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
+        let outer = key_len(Self::DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
+        (inner, outer)
     }
 
     /// Writes what precedes `len` bytes of data in an `IngestClientMessage`
     /// holding one `AppendData`: the message's length prefix and the two
     /// fields' keys and lengths.
     fn write_data_prefix(out: &mut Vec<u8>, len: usize) {
-        let inner = key_len(Self::DATA_BYTES_FIELD) + encoded_len_varint(len as u64) + len;
-        let outer = key_len(Self::DATA_FIELD) + encoded_len_varint(inner as u64) + inner;
+        let (inner, outer) = Self::data_lens(len);
         debug_assert!(outer <= MAX_MESSAGE);
         encode_varint(outer as u64, out);
         encode_key(Self::DATA_FIELD, WireType::LengthDelimited, out);

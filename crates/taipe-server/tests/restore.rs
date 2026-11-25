@@ -83,6 +83,24 @@ fn restoring() -> (TempDir, Server) {
     (dir, server)
 }
 
+#[test]
+fn a_restoring_ingest_worker_is_handed_no_group_key() {
+    let (_dir, server) = restoring();
+    let fds = server
+        .environment("ingest-worker")
+        .into_iter()
+        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
+        .unwrap();
+    let names: Vec<&str> = fds
+        .split(',')
+        .map(|named| named.split_once(':').unwrap().0)
+        .collect();
+    for key in ["ticket-key", "voucher-key", "connection-key-root"] {
+        assert!(!names.contains(&key), "{names:?}");
+    }
+    assert!(names.contains(&"control"), "{names:?}");
+}
+
 fn restore(dir: &Path, file: &Path) -> Output {
     ran(admin(dir).arg("restore").arg(file))
 }

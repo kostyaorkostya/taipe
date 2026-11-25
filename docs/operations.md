@@ -47,8 +47,8 @@ and how to turn each on.
 | `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. A restore or an unarchiving in progress is checked for more often. | `1s` |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
-| `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest appends. | 256 MiB |
-| `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what they read; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 4096 |
+| `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest requests, `2 × max_in_flight` of them: the line ceiling plus 4,160 bytes for the longest path and harness name, or 4,352 bytes for a head naming the longest path if that is more. | 256 MiB |
+| `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what their ACL server answered before the fencing; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 4096 |
 | `ingest.front.max_connections_per_identity` | Connections served at once for one identity, not counting those a newer hello fences. At 1 a collector that reconnects is still admitted, since its newer hello fences its old connection. At most 65,533, fewer with a line ceiling under 480 KiB, so that the ACL server's answer naming each connection a hello fences fits a frame; the bound applies to the lower of this and `max_connections`. | 1 |
 | `ingest.front.retry_after` | About how long a collector refused as busy waits. | `5s` |
 | `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
@@ -299,7 +299,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - A process's limit is never below its floor: 32 MiB plus what its
   configuration lets it hold. That is, for the ingest front, the memory
   budget and two messages for each of `max_connections` connections served
-  and as many fenced ones finishing what they read; its connections' buffers for the query
+  and as many fenced ones finishing what their ACL server answered before the
+  fencing; its connections' buffers for the query
   front; a batch and a line for the indexer and the verifier; and 8 MiB a
   lane for the query worker.
 - A limit set below a floor, or floors past the server's limit, stop the
@@ -401,6 +402,10 @@ Events an operator acts on:
   unarchiving it refused (`refused a batch`), with the reason, and one its
   log held already; an unarchived log moved into place; and `restored` once
   a restore finished;
+- from a worker, `a forwarded request failed a check` for a voucher whose
+  tag does not verify, bytes that are not the voucher's request, or an
+  ingest request that breaks a rule of its listener, which no honest front
+  forwards;
 - from the backup server: a section of which the ingest worker stored
   nothing more for 30 s, and a restore the ingest worker did not finish
   within 30 s of being asked to; either fails the command;

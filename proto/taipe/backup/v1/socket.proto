@@ -109,7 +109,7 @@ message Failure {
     // Storage failed or the server is restarting; the request may succeed
     // if sent again.
     REASON_UNAVAILABLE = 1;
-    // The server does not know the request's kind.
+    // The server does not know the request's method.
     REASON_UNSUPPORTED = 2;
     // The request is malformed as `detail` states.
     REASON_INVALID = 3;

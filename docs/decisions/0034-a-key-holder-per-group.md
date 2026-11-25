@@ -32,9 +32,23 @@ admitted recently either. Sources whose hello was admitted recently are
 served first, so clients that connected recently go ahead of a flood from
 sources that did not.
 
+Requests are checked past the front. The key holder derives each
+connection's request key from a connection-key root it shares with the
+worker, and sends it to the client inside the reply, which the front
+cannot read. The client MACs each request under it, over the request's
+messages as sent. The front asks the ACL server to authorize the request
+by its connection, method, id and hash; the ACL server, which holds no
+per-connection secret, checks the connection and that the id is above
+the connection's last, and answers with a voucher: a MAC under a voucher
+key it shares with the worker, naming the identity and topic. The worker
+checks the voucher and the client's MAC over the bytes it decodes itself,
+and trusts nothing else its front sends. Neither the front nor the ACL
+server can make up a request alone.
+
 [spec/processes.md](../spec/processes.md) states what the key holder holds,
-how it starts and stops, and the calls of the handshake, and
-[the threat model](../threat-model.md) what a compromised one gives.
+how it starts and stops, the calls of the handshake and what a worker
+checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
+[the threat model](../threat-model.md) what a compromised process gives.
 
 ## Considered options
 
@@ -57,6 +71,29 @@ how it starts and stops, and the calls of the handshake, and
 - Naming the server key a hello decrypted under by its index in the
   ticket. The ACL server, which reports the identities that pin a previous
   key, would then need the server's public keys handed to it as well.
+- The ACL server checking the client's MAC under a per-connection key. It
+  could then make up requests with a front.
+- The worker calling the ACL server itself. It would put a call to the
+  ACL server in the ingest worker's serial path, and the query worker's
+  lanes would ask about a connection's ids out of order.
+- A digest over the request's decoded fields. Each field would need a
+  canonical form, a trap for paths, decoded cursors and the search
+  budget; the hash covers the messages as sent instead.
+- Hashing the MAC's and the voucher's inputs with SequenceHash. Messages
+  carry their length and every other input has a fixed width, so plain
+  keyed BLAKE3 is unambiguous.
+- A voucher sealed with an AEAD, carrying a key for the worker. It needs
+  nonces managed under the voucher key, and the worker derives each
+  connection's keys from the connection-key root, so a MAC does the same.
+- Ids that must each be the last plus one. They break on the first
+  `BUSY`, which the front answers without asking the ACL server.
+- A request key derived from the static-static exchange. That exchange is
+  the same on every connection of a client under one server key, and
+  authentication resting on it is open to key-compromise impersonation
+  (Noise, revision 34, §7.7, property 2): whoever holds the server's
+  private key could MAC requests as any client.
+- A signing key for each identity. It would change every credential, and
+  this design changes none.
 
 ## Consequences
 
@@ -102,15 +139,43 @@ how it starts and stops, and the calls of the handshake, and
 - A credential admitted from more sources than
   `<service>.front.max_connections` pushes every other source out of
   the sources admitted recently.
+- A front can make up no request and alter none, act as no identity that
+  has not connected and reach no topic or capability the identity lacks.
+  It still decides which requests reach the worker and when: it can
+  withhold a request and pass it on later, and have the worker run a
+  request vouched for again, which an append answers with `Duplicate` or
+  `Conflict` and a query only until its voucher expires.
+- The ACL server, alone, can vouch for a client's request as another
+  identity or on another topic, and vouch for one id twice; it cannot
+  make up a request.
+- The key holder and the worker each hold the connection-key root, so
+  each can derive every connection's request key. The worker already
+  runs every request.
+- A voucher outlives a revocation until it expires: a search's or a
+  show's within the search or show cap, a head's or an append's for as
+  long as its group runs.
+  Binding the registry's state into vouchers, which would shorten this,
+  is deferred.
+- The ACL server records an id before the worker checks the request, so a
+  request whose MAC fails at the worker has used up its id.
+- The starter draws the voucher key and the connection-key root each
+  time a group starts, so a voucher and a request key hold only in the run
+  of the group that made them.
 
 ## Invariants
 
 - The key holder has no channel but its control channel and the one to
   its front, and on that one it answers and never calls.
-- No front holds a server private key or the ticket key.
+- No front holds a server private key, the ticket key, the voucher key,
+  the connection-key root or a request key.
+- No ACL server holds the connection-key root or a request key.
 - A front has at most one call to its key holder in flight.
 - An ACL server admits a hello only through a ticket that opens under its
   group's ticket key.
+- A worker runs a request its front passes only under a voucher that
+  verifies under its group's voucher key and a client's MAC that verifies
+  over the bytes it decodes.
+- No id of a connection gets two vouchers.
 
 ## References
 
@@ -131,6 +196,19 @@ how it starts and stops, and the calls of the handshake, and
 - Kerberos tickets, sealed for a service and carried by a client that
   cannot read them: RFC 4120, §5.3,
   https://www.rfc-editor.org/rfc/rfc4120#section-5.3
+- Noise Protocol Framework, revision 34, §7.7, on the authentication
+  properties of each pattern's payloads:
+  https://noiseprotocol.org/noise.html
+- Kerberos KRB_SAFE, a message protected by a keyed checksum under the
+  session key or a subkey, with a timestamp or a sequence number against
+  replay: RFC 4120, §3.4,
+  https://www.rfc-editor.org/rfc/rfc4120#section-3.4
+- HTTP Message Signatures, which sign a canonical form of chosen message
+  components, since intermediaries change messages in transit: RFC 9421,
+  §1.2 and §2.5, https://www.rfc-editor.org/rfc/rfc9421
+- AWS Signature Version 4, whose signing key is derived from the secret
+  key for each date, region and service:
+  https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
 - WireGuard's handling of handshakes under load, in wireguard-linux: once
   its queue of incoming handshakes is an eighth full, and for a second
   after, it answers a handshake message whose first MAC is valid but

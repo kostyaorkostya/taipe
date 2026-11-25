@@ -6,6 +6,8 @@ message QueryClientMessage {
   oneof body {
     QueryRequest request = 1;
     End end = 2;
+    // Follows each request.
+    Mac mac = 3;
   }
 }
 
@@ -25,6 +27,13 @@ message QueryRequest {
     // Needs the `read` capability.
     ShowRequest show = 3;
   }
+}
+
+// Authenticates the request before it under the request key the reply
+// announced.
+message Mac {
+  // 32 bytes.
+  bytes tag = 1;
 }
 
 message QueryResponse {
@@ -255,10 +264,10 @@ message Failure {
     // The identity may not make the request: it lacks the capability, is
     // revoked, or its topic is gone.
     REASON_DENIED = 1;
-    // Storage failed or the server is restarting; the request may succeed
-    // if sent again.
+    // Storage failed, the server is restarting, or the request's voucher
+    // expired before it ran; the request may succeed if sent again.
     REASON_UNAVAILABLE = 2;
-    // The server does not know the request's kind.
+    // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;
     // The request breaks a rule that `detail` states, such as a cap, an
     // unknown enum value, or terms all too short to search for.

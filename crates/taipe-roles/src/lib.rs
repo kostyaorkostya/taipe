@@ -7,6 +7,7 @@ pub mod acl;
 pub mod admin;
 pub mod backup;
 mod fair;
+mod forwarded;
 mod front;
 pub mod handover;
 pub mod indexer;
@@ -14,6 +15,8 @@ pub mod ingest;
 pub mod key_holder;
 pub mod query;
 pub mod verifier;
+
+pub use forwarded::Unchecked;
 
 /// How the server runs: serving, as it usually does, or in restore mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

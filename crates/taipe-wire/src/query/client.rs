@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use bytes::Bytes;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
@@ -8,6 +9,7 @@ use taipe_proto::query::v1::{
 
 use super::convert::Wire;
 use super::{CursorBytes, Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
+use crate::auth::{Method, RequestKey};
 use crate::message::{MessageReader, write_message};
 
 /// The query CLI's end of one query connection.
@@ -15,6 +17,7 @@ pub struct QueryClient {
     reader: MessageReader,
     out: Vec<u8>,
     limits: Limits,
+    key: RequestKey,
     next_id: u64,
     pending: VecDeque<(u64, Kind)>,
     finished: bool,
@@ -50,13 +53,15 @@ pub enum SendError {
 }
 
 impl QueryClient {
-    /// Opens a connection whose reply announced `limits`.
+    /// Opens a connection whose reply announced `limits` and `key`, the key
+    /// its requests are MAC'd under.
     #[must_use]
-    pub fn new(limits: Limits) -> Self {
+    pub fn new(limits: Limits, key: RequestKey) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
             limits,
+            key,
             next_id: 0,
             pending: VecDeque::new(),
             finished: false,
@@ -173,7 +178,17 @@ impl QueryClient {
                 body: Some(body),
             })),
         };
+        let start = self.out.len();
         write_message(&mut self.out, &message).map_err(|_| SendError::TooLarge)?;
+        let method = match kind {
+            Kind::Search => Method::Search,
+            Kind::Show => Method::Show,
+        };
+        let hash = blake3::hash(&self.out[start..]);
+        let mac = self.key.mac(method, id, hash.as_bytes());
+        self.send(query_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(&mac),
+        }));
         self.next_id += 1;
         self.pending.push_back((id, kind));
         Ok(id)
@@ -223,7 +238,7 @@ impl QueryClient {
     fn send(&mut self, body: query_client_message::Body) {
         if !self.ended {
             write_message(&mut self.out, &QueryClientMessage { body: Some(body) })
-                .expect("an end is smaller than the cap");
+                .expect("a MAC or an end is smaller than the cap");
         }
     }
 }

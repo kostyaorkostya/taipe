@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,20 +17,20 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
-    Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
+    Digest, Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
 };
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
 use taipe_core::search::{
-    GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
+    EntryRef, Filter, GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
-use taipe_roles::acl::{self, Acl, AclError};
+use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
-use taipe_wire::auth;
+use taipe_wire::auth::{self, Method};
 use taipe_wire::noise::{ClientHandshake, Transport};
 use taipe_wire::query::{
     CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
@@ -104,7 +104,13 @@ async fn key_holder(limits: Limits) -> Client<KeyHolder> {
 /// Starts a query ACL server on a thread of its own, reading `registry`,
 /// with the caps of `config`.
 async fn acl_server(registry: &MemoryRegistry, config: &Config) -> Client<Acl> {
-    acl_server_asking(registry, config, Box::new(|_| Asked::Answer)).await
+    acl_server_asking(
+        registry,
+        config,
+        support::vouchers(),
+        Box::new(|_| Asked::Answer),
+    )
+    .await
 }
 
 /// What a test's ACL server does with a request.
@@ -112,7 +118,7 @@ enum Asked {
     Answer,
     /// Answers an `Authorize` with this error, and hangs up on any other
     /// request.
-    Refuse(AclError),
+    Refuse(Unauthorized),
     HangUp,
 }
 
@@ -121,6 +127,7 @@ enum Asked {
 async fn acl_server_asking(
     registry: &MemoryRegistry,
     config: &Config,
+    vouchers: acl::Vouchers,
     mut asked: Box<dyn FnMut(&acl::Request) -> Asked + Send>,
 ) -> Client<Acl> {
     let caps = acl::Caps {
@@ -137,7 +144,7 @@ async fn acl_server_asking(
             recorded: 256,
         };
         let tickets = support::tickets(auth::Listener::Query, public(SERVER));
-        let mut server = acl::Server::new(&mut reader, config, tickets, caps, started);
+        let mut server = acl::Server::new(&mut reader, config, tickets, vouchers, caps, started);
         let _ = taipe_ipc::serve::<Acl>(
             &mut theirs,
             None,
@@ -180,7 +187,8 @@ impl HeldAcl {
                 Asked::HangUp
             }
         };
-        let client = acl_server_asking(&registry(), config, Box::new(held)).await;
+        let client =
+            acl_server_asking(&registry(), config, support::vouchers(), Box::new(held)).await;
         Self { client, asked, go }
     }
 
@@ -301,7 +309,14 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
         thread::spawn(move || {
             let mut readers = readers(searched);
             Worker::new(&mut readers)
-                .serve(&mut theirs, Some(&theirs_cancels), INCARNATION, MAX_FRAME)
+                .serve(
+                    &mut theirs,
+                    Some(&theirs_cancels),
+                    &support::worker_keys(),
+                    config().search_budgets(),
+                    INCARNATION,
+                    MAX_FRAME,
+                )
                 .unwrap();
         });
         let (client, driver) = Client::<Queries>::connect_cancellable(
@@ -332,9 +347,20 @@ async fn front_with(config: Config, lanes: usize) -> Listening {
 
 /// A front asking `acl` about each ticket and request.
 async fn front_on(config: Config, lanes: usize, acl: Client<Acl>) -> Listening {
-    let key_holder = key_holder(config.limits()).await;
     let searched = Arc::default();
     let workers = workers(lanes, &searched).await;
+    front_over(config, acl, workers, searched).await
+}
+
+/// A front asking `acl` about each ticket and request, and `workers` the
+/// requests, which tell of the searches they start in `searched`.
+async fn front_over(
+    config: Config,
+    acl: Client<Acl>,
+    workers: Vec<Client<Queries>>,
+    searched: Searched,
+) -> Listening {
+    let key_holder = key_holder(config.limits()).await;
     let front =
         Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, workers).unwrap());
     let arrivals = Arrivals::default();
@@ -393,7 +419,23 @@ async fn connect(front: &Listening, identity: IdentityId) -> Cli<UnixStream> {
     shake(open(front), identity).await
 }
 
-async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -> Cli<S> {
+/// Connects as [`connect`] does, with a client that sends up to 1000
+/// requests at once, whatever the reply announced.
+async fn connect_past_the_cap(front: &Listening, identity: IdentityId) -> Cli<UnixStream> {
+    shake_sending(open(front), identity, Some(1000)).await
+}
+
+async fn shake<S: AsyncRead + AsyncWrite>(stream: S, identity: IdentityId) -> Cli<S> {
+    shake_sending(stream, identity, None).await
+}
+
+/// Completes a handshake as `identity` on `stream`, with a client that sends
+/// up to `in_flight` requests at once, or as many as the reply announced.
+async fn shake_sending<S: AsyncRead + AsyncWrite>(
+    mut stream: S,
+    identity: IdentityId,
+    in_flight: Option<u32>,
+) -> Cli<S> {
     let (mut handshake, hello) = ClientHandshake::<Limits>::start(
         &[identity.0[0]; 32],
         &public(SERVER),
@@ -402,7 +444,7 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (transport, limits) = loop {
+    let (transport, limits, key) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -410,8 +452,9 @@ async fn shake<S: AsyncRead + AsyncWrite>(mut stream: S, identity: IdentityId) -
             break finished;
         }
     };
+    let sending = in_flight.map_or(limits, |max_in_flight| Limits { max_in_flight });
     Cli {
-        client: QueryClient::new(limits),
+        client: QueryClient::new(sending, key),
         limits,
         transport,
         stream,
@@ -610,6 +653,52 @@ async fn an_idle_connection_is_ended() {
 }
 
 #[compio::test]
+async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_connection_answered() {
+    let config = Config {
+        max_in_flight: NonZeroU32::new(8).unwrap(),
+        max_queued_per_identity: NonZeroUsize::new(1).unwrap(),
+        ..config()
+    };
+    let front = front_with(config, 1).await;
+    let mut cli = connect(&front, READER).await;
+    let page = cli.page("beta").await.unwrap();
+    cli.search("slow", Some(Duration::from_secs(5))).await;
+    front.started("slow").await;
+    cli.search("alpha", None).await;
+    front.settle().await;
+    cli.client
+        .show(&ShowArgs {
+            entry: page.hits[0].entry,
+            before: 0,
+            after: 0,
+            from: None,
+        })
+        .unwrap();
+    cli.flush().await;
+    front.settle().await;
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Deadline),
+            ..
+        })
+    ));
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+    assert!(cli.page("gamma").await.is_ok());
+}
+
+#[compio::test]
 async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;
@@ -701,22 +790,22 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
     cli.client.show(&show).unwrap();
     cli.client.search(&search).unwrap();
     cli.flush().await;
-    let mut accesses = Vec::new();
+    let mut methods = Vec::new();
     for _ in 0..5 {
         let acl::Request::Authorize(authorize) = held.answered().await else {
             panic!("not an authorize");
         };
-        accesses.push(authorize.access);
+        methods.push(authorize.method);
     }
     front.searched.lock().unwrap().stopped = true;
     assert_eq!(
-        accesses,
+        methods,
         [
-            Access::Read,
-            Access::Search,
-            Access::Read,
-            Access::Read,
-            Access::Search
+            Method::Show,
+            Method::Search,
+            Method::Show,
+            Method::Show,
+            Method::Search
         ]
     );
 }
@@ -728,18 +817,123 @@ async fn front_asking(authorize: fn() -> Asked) -> Listening {
         acl::Request::Authorize(_) => authorize(),
         _ => Asked::Answer,
     };
-    let acl = acl_server_asking(&registry(), &config(), Box::new(asked)).await;
+    let acl = acl_server_asking(&registry(), &config(), support::vouchers(), Box::new(asked)).await;
     front_on(config(), 1, acl).await
 }
 
 #[compio::test]
 async fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_the_connection_stays_open() {
-    let front = front_asking(|| Asked::Refuse(AclError::Storage("broken".into()))).await;
+    let front = front_asking(|| Asked::Refuse(Unauthorized::Unavailable)).await;
     let mut cli = connect(&front, READER).await;
     assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
     cli.client.finish();
     cli.flush().await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connection_as_broken() {
+    let front = front_asking(|| Asked::Refuse(Unauthorized::Refused)).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("alpha", None).await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_request_the_registry_denies_is_denied_and_the_connection_stays_open() {
+    let front = front_asking(|| Asked::Refuse(Unauthorized::Denied)).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.page("alpha").await, Err(Failure::Denied));
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn a_search_the_worker_cannot_run_as_asked_is_invalid_and_the_connection_stays_open() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    let backwards = Query {
+        terms: vec!["alpha".to_owned()],
+        filter: Filter {
+            time: Some(Timestamp(2)..Timestamp(1)),
+            ..Filter::default()
+        },
+        ..Query::default()
+    };
+    cli.client
+        .search(&SearchArgs {
+            query: backwards,
+            budget: None,
+        })
+        .unwrap();
+    cli.flush().await;
+    let Some(Event::Search { answer, .. }) = cli.event().await else {
+        panic!("no answer");
+    };
+    assert_eq!(
+        answer,
+        Err(Failure::Invalid(
+            "the time range starts after it ends".to_owned()
+        ))
+    );
+    assert!(cli.page("alpha").await.is_ok());
+}
+
+#[compio::test]
+async fn a_request_whose_voucher_expired_is_unavailable_and_the_connection_stays_open() {
+    let expiring = acl::Vouchers {
+        search: Duration::ZERO,
+        ..support::vouchers()
+    };
+    let acl = acl_server_asking(
+        &registry(),
+        &config(),
+        expiring,
+        Box::new(|_| Asked::Answer),
+    )
+    .await;
+    let front = front_on(config(), 1, acl).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broken() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.client = QueryClient::new(
+        cli.limits,
+        auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+    );
+    cli.search("alpha", None).await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_show_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broken() {
+    let front = front_with(config(), 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.client = QueryClient::new(
+        cli.limits,
+        auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+    );
+    cli.client
+        .show(&ShowArgs {
+            entry: EntryRef {
+                lsn: Lsn(1),
+                topic_chain: Digest::of(b"one"),
+            },
+            before: 0,
+            after: 0,
+            from: None,
+        })
+        .unwrap();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
 }
 
 #[compio::test]
@@ -824,6 +1018,52 @@ async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
 }
 
 #[compio::test]
+async fn a_search_whose_cli_left_is_cancelled_and_frees_its_lane() {
+    let front = front_with(config(), 1).await;
+    let mut left = connect(&front, READER).await;
+    left.search("slow", Some(Duration::from_secs(5))).await;
+    front.started("slow").await;
+    let mut next = connect(&front, SEARCHER).await;
+    next.search("alpha", None).await;
+    front.settle().await;
+    left.send_a_frame_that_fails().await;
+    let started = Instant::now();
+    read_until_closed(&mut left.stream).await;
+    assert!(matches!(
+        next.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[compio::test]
+async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_the_connection_stays_open() {
+    let config = config();
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Queries>(&mut theirs, None, INCARNATION, MAX_FRAME, |_, _| {
+            Err(taipe_ipc::Error::Closed)
+        });
+    });
+    let (worker, driver) =
+        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+    compio::runtime::spawn(driver).detach();
+    let acl = acl_server(&registry(), &config).await;
+    let front = front_over(config, acl, vec![worker], Arc::default()).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
 async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;
@@ -866,10 +1106,7 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
         after: 0,
         from: None,
     };
-    let mut cli = connect(&front, OTHER).await;
-    cli.client = QueryClient::new(Limits {
-        max_in_flight: 1000,
-    });
+    let mut cli = connect_past_the_cap(&front, OTHER).await;
     for _ in 0..20 {
         cli.client.show(&show).unwrap();
     }
@@ -897,10 +1134,7 @@ async fn a_cli_that_never_reads_is_dropped_and_frees_its_slot() {
         after: 0,
         from: None,
     };
-    let mut cli = connect(&front, READER).await;
-    cli.client = QueryClient::new(Limits {
-        max_in_flight: 1000,
-    });
+    let mut cli = connect_past_the_cap(&front, READER).await;
     for _ in 0..60 {
         cli.client.show(&show).unwrap();
     }

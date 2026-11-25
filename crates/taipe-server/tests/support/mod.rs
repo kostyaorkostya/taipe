@@ -357,7 +357,7 @@ impl Collector {
             ClientHandshake::<ingest::Limits>::start(key, pinned, jiff::Timestamp::now()).unwrap();
         let BufResult(written, _) = stream.write_all(hello).await;
         written.ok()?;
-        let (transport, limits) = loop {
+        let (transport, limits, key) = loop {
             let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
             if read.ok()? == 0 {
                 return None;
@@ -368,7 +368,7 @@ impl Collector {
             }
         };
         Some(Self {
-            client: IngestClient::new(limits),
+            client: IngestClient::new(limits, key),
             transport,
             stream,
         })

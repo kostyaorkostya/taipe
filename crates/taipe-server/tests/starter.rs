@@ -1555,9 +1555,13 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
         let front = handed(&format!("{service}-front"));
         assert!(front.contains(&"public-keys".to_owned()), "{front:?}");
         let key_holder = handed(&format!("{service}-key-holder"));
-        for name in ["key", "previous-key-0", "ticket-key"] {
+        for name in ["key", "previous-key-0", "ticket-key", "connection-key-root"] {
             assert!(key_holder.contains(&name.to_owned()), "{key_holder:?}");
         }
+        assert!(
+            !key_holder.contains(&"voucher-key".to_owned()),
+            "{key_holder:?}"
+        );
         let acl = handed(&format!("{service}-acl"));
         assert!(acl.contains(&"ticket-key".to_owned()), "{acl:?}");
     }
@@ -1577,5 +1581,14 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
         assert!(!names.iter().any(private), "{role}: {names:?}");
         let ticket_key = names.contains(&"ticket-key".to_owned());
         assert_eq!(ticket_key, role.ends_with("acl"), "{role}: {names:?}");
+        let voucher_key = names.contains(&"voucher-key".to_owned());
+        let worker = role.ends_with("worker");
+        assert_eq!(
+            voucher_key,
+            worker || role.ends_with("acl"),
+            "{role}: {names:?}"
+        );
+        let root = names.contains(&"connection-key-root".to_owned());
+        assert_eq!(root, worker, "{role}: {names:?}");
     }
 }

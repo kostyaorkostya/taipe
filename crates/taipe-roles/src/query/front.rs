@@ -15,18 +15,18 @@ use futures_util::future::{Either, select, try_join};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::Access;
 use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
-use taipe_wire::auth::ConnectionId;
+use taipe_wire::auth::{ConnectionId, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
 use tracing::{debug, error, warn};
 
 use super::schedule::{self, Next, Scheduler};
-use super::{Queries, ReadError, Search, SearchError, Show, ShowError};
-use crate::acl::{Acl, AclError, Authorize};
+use super::{Queries, ReadError, Search, SearchBudgets, SearchError, Show, ShowError};
+use crate::Unchecked;
+use crate::acl::{Acl, Authorize, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
@@ -163,6 +163,16 @@ impl Config {
         self.min_run.saturating_mul(2)
     }
 
+    /// Returns the budgets a search is given.
+    #[must_use]
+    pub fn search_budgets(&self) -> SearchBudgets {
+        SearchBudgets {
+            default: self.search_budget,
+            least: self.least_budget(),
+            most: self.max_search_budget,
+        }
+    }
+
     fn schedule(&self, lanes: usize) -> schedule::Config {
         schedule::Config {
             lanes,
@@ -261,13 +271,18 @@ struct Work {
 /// A request waiting for the worker, with its deadline and where its answer
 /// goes.
 enum Job {
-    Search(Box<Search>, oneshot::Sender<Result<Page, Failure>>),
-    Show(Show, oneshot::Sender<Result<Shown, Failure>>),
+    Search(Search, oneshot::Sender<Result<Page, Failed>>),
+    Show(Show, oneshot::Sender<Result<Shown, Failed>>),
 }
 
-/// The ACL server's answer about one request: the topic it may reach, or
-/// the failure that answers it and whether the connection ends after it.
-type Authorizing = Pin<Box<dyn Future<Output = Result<TopicId, (Failure, Option<Reason>)>>>>;
+/// The failure that answers a request (`None`: no answer, and the
+/// connection ends `PROTOCOL`), and the reason the connection ends after it,
+/// if any.
+type Failed = (Option<Failure>, Option<Reason>);
+
+/// The ACL server's answer about one request: its voucher, or why it has
+/// none.
+type Authorizing = Pin<Box<dyn Future<Output = Result<Voucher, Failed>>>>;
 
 impl Front {
     /// Serves hellos to the server's keys whose public keys are `keys`, the
@@ -338,6 +353,7 @@ impl Front {
     async fn drive(
         &self,
         identity: IdentityId,
+        id: ConnectionId,
         connection: &Connection<QueryServer>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
@@ -352,8 +368,7 @@ impl Front {
                     match server.next_request() {
                         Ok(Some(request)) => {
                             active.set(Instant::now());
-                            let access = Self::access(&request);
-                            let acl = Self::authorize(self.gate.acl(), identity, access);
+                            let acl = Self::authorize(&self.gate, identity, id, request.sent());
                             let _ = requests.unbounded_send((request, Instant::now(), acl));
                         }
                         Ok(None) => break,
@@ -387,13 +402,6 @@ impl Front {
         }
     }
 
-    fn access(request: &Request) -> Access {
-        match request {
-            Request::Search { .. } => Access::Search,
-            Request::Show { .. } => Access::Read,
-        }
-    }
-
     /// Answers one request once `acl` gives the ACL server's answer about
     /// it: queues it for the worker, and gives the server its answer, which
     /// the server sends in its turn.
@@ -406,82 +414,105 @@ impl Front {
         acl: Authorizing,
     ) {
         match request {
-            Request::Search { search, reply } => {
-                let budget = search
-                    .budget
-                    .unwrap_or(self.config.search_budget)
-                    .clamp(self.config.least_budget(), self.config.max_search_budget);
-                let job = |topic, sender| {
-                    let search = Search {
-                        topic,
-                        query: search.query,
-                    };
-                    Job::Search(Box::new(search), sender)
+            Request::Search {
+                budget,
+                sent,
+                reply,
+            } => {
+                let budget = self.config.search_budgets().clamp(budget);
+                let job = |voucher, sender| {
+                    let forwarded = Forwarded::new(voucher, sent);
+                    Job::Search(Search { forwarded }, sender)
                 };
                 let answer = self
                     .ask(identity, connection, acl, read + budget, job)
                     .await;
-                connection.server.borrow_mut().answer_search(reply, answer);
+                let mut server = connection.server.borrow_mut();
+                match answer {
+                    Some(answer) => server.answer_search(reply, answer),
+                    None => server.abandon_search(reply),
+                }
             }
-            Request::Show { show, reply } => {
-                let job = |topic, sender| {
-                    let show = Show {
-                        topic,
-                        entry: show.entry,
-                        before: show.before,
-                        after: show.after,
-                        from: show.from,
-                    };
-                    Job::Show(show, sender)
+            Request::Show { sent, reply } => {
+                let job = |voucher, sender| {
+                    let forwarded = Forwarded::new(voucher, sent);
+                    Job::Show(Show { forwarded }, sender)
                 };
                 let deadline = read + self.config.show_budget;
                 let answer = self.ask(identity, connection, acl, deadline, job).await;
-                connection.server.borrow_mut().answer_show(reply, answer);
+                let mut server = connection.server.borrow_mut();
+                match answer {
+                    Some(answer) => server.answer_show(reply, answer),
+                    None => server.abandon_show(reply),
+                }
             }
         }
         connection.wake();
     }
 
-    /// Queues the job `job` makes of the topic `acl` resolves to, and
-    /// returns the worker's answer.
+    /// Queues the job `job` makes of the voucher `acl` resolves to, of its
+    /// topic, and returns the worker's answer, `None` for no answer, closing
+    /// the connection if the failure that answers it says to.
     async fn ask<T>(
         &self,
         identity: IdentityId,
         connection: &Connection<QueryServer>,
         acl: Authorizing,
         deadline: Instant,
-        job: impl FnOnce(TopicId, oneshot::Sender<Result<T, Failure>>) -> Job,
-    ) -> Result<T, Failure> {
-        match acl.await {
-            Ok(topic) => {
+        job: impl FnOnce(Voucher, oneshot::Sender<Result<T, Failed>>) -> Job,
+    ) -> Option<Result<T, Failure>> {
+        let answer = match acl.await {
+            Ok(voucher) => {
+                let topic = voucher.authorized.topic;
                 let (sender, receiver) = oneshot::channel();
-                self.queue(topic, identity, deadline, job(topic, sender));
-                receiver.await.unwrap_or(Err(Failure::Unavailable))
+                self.queue(topic, identity, deadline, job(voucher, sender));
+                receiver
+                    .await
+                    .unwrap_or(Err((Some(Failure::Unavailable), None)))
             }
+            Err(failed) => Err(failed),
+        };
+        match answer {
+            Ok(answer) => Some(Ok(answer)),
             Err((failure, close_with)) => {
                 if let Some(reason) = close_with {
                     connection.close(reason);
                 }
-                Err(failure)
+                failure.map(Err)
             }
         }
     }
 
-    /// Asks `acl` for the topic `identity` may reach with `access` before
-    /// returning, so that it is asked in the order of these calls.
-    fn authorize(acl: &Client<Acl>, identity: IdentityId, access: Access) -> Authorizing {
-        let call = acl.call(Authorize { identity, access });
+    /// Asks the ACL server of `gate` for a voucher for the request `sent` of
+    /// `identity` on the connection `connection` before returning, so that
+    /// it is asked in the order of these calls.
+    fn authorize(
+        gate: &Gate,
+        identity: IdentityId,
+        connection: ConnectionId,
+        sent: &Sent,
+    ) -> Authorizing {
+        let call = gate.authorize(Authorize {
+            connection,
+            method: sent.method,
+            id: sent.id,
+            hash: sent.hash,
+        });
         Box::pin(async move {
             match call.await {
-                Ok(Ok(topic)) => Ok(topic),
-                Ok(Err(AclError::Denied(denied))) => {
-                    debug!(?identity, %denied, "request refused");
-                    Err((Failure::Denied, None))
+                Ok(Ok(voucher)) => Ok(voucher),
+                Ok(Err(Unauthorized::Denied)) => {
+                    debug!(?identity, "request denied");
+                    Err((Some(Failure::Denied), None))
                 }
-                Ok(Err(AclError::Storage(_))) => Err((Failure::Unavailable, None)),
+                Ok(Err(Unauthorized::Unavailable)) => Err((Some(Failure::Unavailable), None)),
+                Ok(Err(Unauthorized::Refused)) => {
+                    debug!(?identity, "request refused by the ACL server");
+                    Err((None, None))
+                }
                 Err(error) => {
                     warn!(%error, "the ACL server did not answer");
-                    Err((Failure::Unavailable, Some(Reason::Shutdown)))
+                    Err((Some(Failure::Unavailable), Some(Reason::Shutdown)))
                 }
             }
         })
@@ -548,12 +579,13 @@ impl shared::Front for Front {
             transport,
             reply,
         ));
+        let id = recorded.connection();
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
-            return self.drive(identity, &connection, reader, writer).await;
+            return self.drive(identity, id, &connection, reader, writer).await;
         }
-        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
-        self.drive(identity, &connection, reader, writer).await
+        let _listed = Listed::new(&self.connections, id, &connection);
+        self.drive(identity, id, &connection, reader, writer).await
     }
 
     async fn busy(
@@ -626,10 +658,10 @@ impl Job {
     fn fail(self, failure: Failure) {
         match self {
             Self::Search(_, answer) => {
-                let _ = answer.send(Err(failure));
+                let _ = answer.send(Err((Some(failure), None)));
             }
             Self::Show(_, answer) => {
-                let _ = answer.send(Err(failure));
+                let _ = answer.send(Err((Some(failure), None)));
             }
         }
     }
@@ -638,10 +670,12 @@ impl Job {
     async fn run(self, worker: &Client<Queries>, deadline: Instant) {
         match self {
             Self::Search(search, answer) => {
-                Self::submit(worker, search.topic, *search, deadline, answer).await;
+                let topic = search.forwarded.voucher.authorized.topic;
+                Self::submit(worker, topic, search, deadline, answer).await;
             }
             Self::Show(show, answer) => {
-                Self::submit(worker, show.topic, show, deadline, answer).await;
+                let topic = show.forwarded.voucher.authorized.topic;
+                Self::submit(worker, topic, show, deadline, answer).await;
             }
         }
     }
@@ -654,10 +688,10 @@ impl Job {
         topic: TopicId,
         request: M,
         deadline: Instant,
-        mut answer: oneshot::Sender<Result<T, Failure>>,
+        mut answer: oneshot::Sender<Result<T, Failed>>,
     ) where
         M: Method<Queries, Response = Result<T, E>>,
-        E: Into<Failure>,
+        E: Failing,
     {
         let mut call = pin!(worker.submit(request, Some(deadline)));
         let answered = match select(call.as_mut(), answer.cancellation()).await {
@@ -672,44 +706,64 @@ impl Job {
 
     /// Returns what answers the client from what the worker said about a
     /// request of `topic`.
-    fn failed<T, E: Into<Failure>>(
+    fn failed<T, E: Failing>(
         topic: TopicId,
         answered: Result<Result<T, E>, taipe_ipc::Error>,
-    ) -> Result<T, Failure> {
+    ) -> Result<T, Failed> {
         match answered {
-            Ok(answer) => answer.map_err(Into::into),
-            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => Err(Failure::Deadline),
-            Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => Err(Failure::Unavailable),
+            Ok(answer) => answer.map_err(Failing::failed),
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => {
+                Err((Some(Failure::Deadline), None))
+            }
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => {
+                Err((Some(Failure::Unavailable), None))
+            }
             Err(error) => {
                 error!(?topic, %error, "the query worker did not answer");
-                Err(Failure::Unavailable)
+                Err((Some(Failure::Unavailable), None))
             }
         }
     }
 }
 
-impl From<SearchError> for Failure {
-    fn from(error: SearchError) -> Self {
-        match error {
-            SearchError::Read(ReadError::UnknownTopic) | SearchError::NotIndexed => {
-                Self::NotIndexed
-            }
-            SearchError::Read(ReadError::Storage(_)) => Self::Unavailable,
-            SearchError::StaleCursor(_) | SearchError::CursorOrder => Self::Stale,
-            SearchError::Invalid(detail) => Self::Invalid(detail),
-            SearchError::Interrupted => Self::Deadline,
+/// A worker's error, as what answers its request.
+trait Failing {
+    fn failed(self) -> Failed;
+}
+
+impl Failing for Unchecked {
+    fn failed(self) -> Failed {
+        match self {
+            Self::Rejected => (None, None),
+            Self::Expired => (Some(Failure::Unavailable), None),
         }
     }
 }
 
-impl From<ShowError> for Failure {
-    fn from(error: ShowError) -> Self {
-        match error {
-            ShowError::Read(ReadError::UnknownTopic) | ShowError::Stale => Self::Stale,
-            ShowError::Read(ReadError::Storage(_)) => Self::Unavailable,
-            ShowError::NotIndexed => Self::NotIndexed,
-            ShowError::Invalid(detail) => Self::Invalid(detail),
-        }
+impl Failing for SearchError {
+    fn failed(self) -> Failed {
+        let failure = match self {
+            Self::Read(ReadError::UnknownTopic) | Self::NotIndexed => Failure::NotIndexed,
+            Self::Read(ReadError::Storage(_)) => Failure::Unavailable,
+            Self::StaleCursor(_) | Self::CursorOrder => Failure::Stale,
+            Self::Invalid(detail) => Failure::Invalid(detail),
+            Self::Interrupted => Failure::Deadline,
+            Self::Unchecked(unchecked) => return unchecked.failed(),
+        };
+        (Some(failure), None)
+    }
+}
+
+impl Failing for ShowError {
+    fn failed(self) -> Failed {
+        let failure = match self {
+            Self::Read(ReadError::UnknownTopic) | Self::Stale => Failure::Stale,
+            Self::Read(ReadError::Storage(_)) => Failure::Unavailable,
+            Self::NotIndexed => Failure::NotIndexed,
+            Self::Invalid(detail) => Failure::Invalid(detail),
+            Self::Unchecked(unchecked) => return unchecked.failed(),
+        };
+        (Some(failure), None)
     }
 }
 
@@ -743,43 +797,67 @@ impl Session for QueryServer {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net;
-    use std::sync::mpsc;
-    use std::thread;
-
-    use taipe_ipc::IncarnationId;
+    use taipe_core::log::Lsn;
 
     use super::*;
-    use crate::acl::Request as AclRequest;
 
-    const INCARNATION: IncarnationId = IncarnationId([3; 32]);
-    const MAX_FRAME: usize = 1 << 16;
+    #[test]
+    fn a_search_error_answers_with_its_failure_and_a_rejection_goes_unanswered() {
+        let storage = || ReadError::Storage("gone".to_owned());
+        for (error, failed) in [
+            (
+                SearchError::Read(ReadError::UnknownTopic),
+                (Some(Failure::NotIndexed), None),
+            ),
+            (SearchError::NotIndexed, (Some(Failure::NotIndexed), None)),
+            (
+                SearchError::Read(storage()),
+                (Some(Failure::Unavailable), None),
+            ),
+            (
+                SearchError::StaleCursor(Lsn(1)),
+                (Some(Failure::Stale), None),
+            ),
+            (SearchError::CursorOrder, (Some(Failure::Stale), None)),
+            (
+                SearchError::Invalid("why".to_owned()),
+                (Some(Failure::Invalid("why".to_owned())), None),
+            ),
+            (SearchError::Interrupted, (Some(Failure::Deadline), None)),
+            (SearchError::Unchecked(Unchecked::Rejected), (None, None)),
+            (
+                SearchError::Unchecked(Unchecked::Expired),
+                (Some(Failure::Unavailable), None),
+            ),
+        ] {
+            assert_eq!(error.failed(), failed);
+        }
+    }
 
-    #[compio::test]
-    async fn authorize_asks_the_acl_server_before_its_answer_is_awaited() {
-        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-        let (asked_tx, asked) = mpsc::channel();
-        let serving = thread::spawn(move || {
-            taipe_ipc::serve::<Acl>(&mut theirs, None, INCARNATION, MAX_FRAME, |request, _| {
-                asked_tx.send(request).unwrap();
-                Err(taipe_ipc::Error::Closed)
-            })
-        });
-        let stream = compio::net::UnixStream::from_std(ours).unwrap();
-        let (acl, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
-            .await
-            .unwrap();
-        let identity = IdentityId([7; 16]);
-        drop(Front::authorize(&acl, identity, Access::Search));
-        drop(acl);
-        let _ = driver.await;
-        let _ = serving.join().unwrap();
-        assert_eq!(
-            asked.try_recv(),
-            Ok(AclRequest::Authorize(Authorize {
-                identity,
-                access: Access::Search
-            }))
-        );
+    #[test]
+    fn a_show_error_answers_with_its_failure_and_a_rejection_goes_unanswered() {
+        for (error, failed) in [
+            (
+                ShowError::Read(ReadError::UnknownTopic),
+                (Some(Failure::Stale), None),
+            ),
+            (ShowError::Stale, (Some(Failure::Stale), None)),
+            (
+                ShowError::Read(ReadError::Storage("gone".to_owned())),
+                (Some(Failure::Unavailable), None),
+            ),
+            (ShowError::NotIndexed, (Some(Failure::NotIndexed), None)),
+            (
+                ShowError::Invalid("why".to_owned()),
+                (Some(Failure::Invalid("why".to_owned())), None),
+            ),
+            (ShowError::Unchecked(Unchecked::Rejected), (None, None)),
+            (
+                ShowError::Unchecked(Unchecked::Expired),
+                (Some(Failure::Unavailable), None),
+            ),
+        ] {
+            assert_eq!(error.failed(), failed);
+        }
     }
 }

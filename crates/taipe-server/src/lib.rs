@@ -38,7 +38,7 @@ use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
-use taipe_wire::auth::{self, TicketKey};
+use taipe_wire::auth::{self, TicketKey, VoucherKey, WorkerKeys};
 use taipe_wire::noise::KEY_LEN;
 use tracing::{info, info_span, warn};
 
@@ -92,12 +92,16 @@ pub struct IngestConfig {
     pub data: PathBuf,
     pub checkpoints: Checkpoints,
     pub ingest: ingest::Config,
+    /// The ingest front's, which the worker checks appends against.
+    pub line_ceiling: u64,
 }
 
 #[derive(Debug)]
 pub struct QueryConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
+    /// The query front's, which the worker keeps searches to.
+    pub budgets: query::SearchBudgets,
 }
 
 #[derive(Debug)]
@@ -111,6 +115,11 @@ pub struct AclConfig {
     pub handshake_timeout: Duration,
     /// The caps on its front's connections.
     pub caps: acl::Caps,
+    /// How long a search's voucher holds: the query front's longest search
+    /// budget.
+    pub search: Duration,
+    /// How long a show's voucher holds: the query front's show budget.
+    pub show: Duration,
 }
 
 #[derive(Debug)]
@@ -148,7 +157,8 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 
 /// Runs the ingest worker on the logs under `config.data`, following the
 /// topic registry in its control database, with a checkpointer beside it,
-/// until the ingest front closes `stream`.
+/// until the ingest front closes `stream`. It checks the front's requests
+/// with `keys`.
 ///
 /// # Errors
 ///
@@ -157,6 +167,7 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 pub fn ingest(
     config: IngestConfig,
     stream: &mut UnixStream,
+    keys: &WorkerKeys,
     incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), RunError> {
@@ -173,6 +184,8 @@ pub fn ingest(
         .map_err(RunError::Checkpointer)?;
     ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.serve(
         stream,
+        keys,
+        config.line_ceiling,
         incarnation,
         max_frame,
     )?;
@@ -226,7 +239,7 @@ pub fn ingest_restoring(
 /// Runs the query worker on the logs and indexes under `config.data`, a
 /// thread for each of `channels` with readers of its own, until the query
 /// front closes them all, stopping the requests it marks in each channel's
-/// cancels table.
+/// cancels table. It checks the front's requests with `keys`.
 ///
 /// # Errors
 ///
@@ -234,6 +247,7 @@ pub fn ingest_restoring(
 pub fn query(
     config: &QueryConfig,
     channels: Vec<(UnixStream, Cancels)>,
+    keys: &WorkerKeys,
     incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
@@ -248,6 +262,8 @@ pub fn query(
                     query::Worker::new(&mut readers).serve(
                         &mut stream,
                         Some(&cancels),
+                        keys,
+                        config.budgets,
                         incarnation,
                         max_frame,
                     )
@@ -268,8 +284,9 @@ pub fn query(
 
 /// Runs an ACL server on the control database under `config.data`, read
 /// again whenever it changed, until its front closes `stream`. It opens
-/// tickets with `ticket_key`, and reports an identity whose hello was to a
-/// key other than the one whose public key is `primary`.
+/// tickets with `ticket_key`, issues vouchers with `voucher_key`, and
+/// reports an identity whose hello was to a key other than the one whose
+/// public key is `primary`.
 ///
 /// # Errors
 ///
@@ -277,6 +294,7 @@ pub fn query(
 pub fn acl(
     config: AclConfig,
     ticket_key: TicketKey,
+    voucher_key: VoucherKey,
     primary: [u8; KEY_LEN],
     stream: &mut (impl Read + Write),
     incarnation: IncarnationId,
@@ -290,10 +308,16 @@ pub fn acl(
         handshake_timeout: config.handshake_timeout,
         primary,
     };
+    let vouchers = acl::Vouchers {
+        key: voucher_key,
+        search: config.search,
+        show: config.show,
+    };
     acl::Server::new(
         &mut registry,
         config.acl,
         tickets,
+        vouchers,
         config.caps,
         jiff::Timestamp::now(),
     )

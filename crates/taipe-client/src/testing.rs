@@ -3,11 +3,78 @@
 
 use std::io::{self, Read, Write};
 
+use taipe_core::log::{IdentityId, TopicId};
+use taipe_wire::auth::{
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
+};
 use taipe_wire::noise::{Answer, HelloReader, ServerKey, ServerKeys, Transport};
-use taipe_wire::query::{self, QueryServer, Request};
+use taipe_wire::query::{self, QueryServer, SearchArgs, SearchReply, ShowArgs, ShowReply};
+use zeroize::Zeroizing;
 
 /// The limits [`hello`]'s reply announces: 4 requests in flight.
 pub const LIMITS: query::Limits = query::Limits { max_in_flight: 4 };
+
+/// The id every connection gets.
+const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
+}
+
+/// A request a client sent, as the query worker reads it.
+#[derive(Debug)]
+pub enum Request {
+    Search {
+        search: Box<SearchArgs>,
+        reply: SearchReply,
+    },
+    Show {
+        show: ShowArgs,
+        reply: ShowReply,
+    },
+}
+
+/// Reads `request`, as a query front hands it out, as the query worker
+/// does, with a voucher it issues itself.
+///
+/// # Panics
+///
+/// Panics if the request fails the worker's checks or is not one it can
+/// run as asked.
+#[must_use]
+pub fn open(request: query::Request) -> Request {
+    let sent = request.sent();
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([0; 16]),
+        topic: TopicId([0; 16]),
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    let keys = WorkerKeys::new(voucher_key(), root());
+    match request {
+        query::Request::Search { sent, reply, .. } => {
+            let search = query::open_search(&keys, &Forwarded::new(voucher, sent), 0)
+                .expect("a request its client sent")
+                .expect("a search the worker can run");
+            Request::Search {
+                search: Box::new(search),
+                reply,
+            }
+        }
+        query::Request::Show { sent, reply } => {
+            let show = query::open_show(&keys, &Forwarded::new(voucher, sent), 0)
+                .expect("a request its client sent");
+            Request::Show { show, reply }
+        }
+    }
+}
 
 /// Most bytes one read takes from the stream.
 const READ_CHUNK: usize = 1 << 16;
@@ -39,11 +106,12 @@ pub fn hello_announcing(
     limits: &query::Limits,
 ) -> Option<Answer> {
     let keys = ServerKeys::from(key.clone());
+    let request_key = root().request_key(CONNECTION);
     let mut reader = HelloReader::new(&[*key.public()]);
     loop {
         if let Some(reached) = reader.push(&read(stream)?) {
             let answered = keys
-                .answer(&reached.hello, &reached.candidates, limits)
+                .answer(&reached.hello, &reached.candidates, limits, &request_key)
                 .expect("a reply");
             if let Some(answered) = answered {
                 return Some(answered.answer);
@@ -90,7 +158,8 @@ impl<S: Read + Write> Server<S> {
     }
 
     /// Sends what the server has to send, then returns the next request,
-    /// reading until one arrives; `None` once the client left or ended.
+    /// reading until one arrives, as [`open`] reads it; `None` once the
+    /// client left or ended.
     ///
     /// # Panics
     ///
@@ -98,7 +167,7 @@ impl<S: Read + Write> Server<S> {
     pub fn request(&mut self) -> Option<Request> {
         loop {
             if let Some(request) = self.queries.next_request().expect("a valid request") {
-                return Some(request);
+                return Some(open(request));
             }
             if self.flush().is_err() || self.queries.is_finished() {
                 return None;

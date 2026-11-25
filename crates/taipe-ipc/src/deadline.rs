@@ -36,7 +36,7 @@ impl Monotonic {
     /// Returns this time as an [`Instant`]; `None` if it is too far ahead to
     /// be one.
     #[must_use]
-    pub(crate) fn to_instant(self) -> Option<Instant> {
+    pub fn to_instant(self) -> Option<Instant> {
         let (now, clock) = (Instant::now(), clock());
         let at = Duration::from_nanos(self.0);
         match at.checked_sub(clock) {

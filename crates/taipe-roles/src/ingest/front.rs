@@ -4,7 +4,6 @@ use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::Path;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,10 +15,9 @@ use futures_util::future::{Either, join3, select};
 use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, IdentityId, StreamId, TopicId, Trainable};
-use taipe_core::registry::{Access, Denied};
+use taipe_core::log::{self, Appended, IdentityId, TopicId, Trainable};
 use taipe_ipc::{Client, Method};
-use taipe_wire::auth::ConnectionId;
+use taipe_wire::auth::{ConnectionId, Forwarded, Voucher};
 use taipe_wire::ingest::{
     self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
 };
@@ -28,8 +26,9 @@ use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
 use super::train::Training;
-use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train};
-use crate::acl::{AclError, Authorize};
+use super::{Append, AppendError, Head, HeadError, Ingest, LogError, Stored, Train};
+use crate::Unchecked;
+use crate::acl::{Authorize, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
@@ -124,15 +123,16 @@ impl Config {
     ///
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
     /// refused, and [`ConfigError::BudgetTooSmall`] if the memory budget
-    /// cannot hold two connections' windows of appends as long as the
-    /// ceiling: alone, a connection's fair part is half the budget, so a lone
-    /// collector could not fill its window.
+    /// cannot hold two connections' windows of the largest requests: alone,
+    /// a connection's fair part is half the budget, so a lone collector could
+    /// not fill its window, and one request past the budget is refused as
+    /// busy every time it is sent.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
         if self.memory_budget
             < self
-                .line_ceiling
-                .get()
+                .limits()
+                .largest_request()
                 .saturating_mul(self.max_in_flight.get().into())
                 .saturating_mul(2)
         {
@@ -147,7 +147,7 @@ pub enum ConfigError {
     #[error("ingest.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
     #[error(
-        "ingest.front.memory_budget must hold at least two whole windows of the largest appends"
+        "ingest.front.memory_budget must hold at least two whole windows of the largest requests"
     )]
     BudgetTooSmall,
 }
@@ -256,6 +256,7 @@ impl Front {
     async fn drive(
         &self,
         identity: IdentityId,
+        id: ConnectionId,
         connection: &Connection<IngestServer>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
@@ -265,7 +266,7 @@ impl Front {
         connection.writable.notify_all();
         let work = async {
             let read = connection.read(identity, reader, move || {
-                self.take_requests(identity, connection, &authorizing);
+                self.take_requests(identity, id, connection, &authorizing);
             });
             let (read, (), ()) = join3(
                 read,
@@ -284,10 +285,12 @@ impl Front {
     }
 
     /// Takes every request the server has read whole, asking the ACL server
-    /// about each as it arrives, so the questions overlap.
+    /// for a voucher for each as it arrives, in the order read, so the
+    /// questions overlap.
     fn take_requests(
         &self,
         identity: IdentityId,
+        id: ConnectionId,
         connection: &Connection<IngestServer>,
         authorizing: &mpsc::UnboundedSender<Authorizing>,
     ) {
@@ -295,14 +298,17 @@ impl Front {
         loop {
             match server.next_request(Instant::now()) {
                 Ok(Some(request)) => {
-                    let call = self.gate.acl().call(Authorize {
-                        identity,
-                        access: Access::Write,
+                    let sent = request.sent();
+                    let call = self.gate.authorize(Authorize {
+                        connection: id,
+                        method: sent.method,
+                        id: sent.id,
+                        hash: sent.hash,
                     });
                     let acl = Box::pin(async move {
                         call.await
-                            .map_err(Unauthorized::Unanswered)?
-                            .map_err(Unauthorized::Refused)
+                            .map_err(Unvouched::Unanswered)?
+                            .map_err(Unvouched::Unauthorized)
                     });
                     let _ = authorizing.unbounded_send(Authorizing { acl, request });
                 }
@@ -315,47 +321,47 @@ impl Front {
         }
     }
 
-    /// Queues each request, once allowed, for the worker in the order it was
-    /// read, so that pipelined appends reach the log in the order sent.
+    /// Queues each request, once its voucher is given, for the worker in the
+    /// order it was read, so that pipelined appends reach the log in the
+    /// order sent. Once its ACL server refused one, it queues none of those
+    /// read after it, which go unanswered with it.
     async fn call_worker(
         &self,
         identity: IdentityId,
         mut authorized: mpsc::UnboundedReceiver<Authorizing>,
         answering: mpsc::UnboundedSender<Pending>,
     ) {
+        let mut refused = false;
         while let Some(Authorizing { acl, request }) = authorized.next().await {
-            let topic = acl.await;
-            let pending: Pending = match (topic, request) {
-                (Err(error), Request::Head { reply, .. }) => {
-                    let (failure, close) = error.failure(identity);
-                    Box::pin(async move { (Answer::Head(reply, Err(failure)), close) })
+            let outcome = if refused {
+                Err((None, None))
+            } else {
+                acl.await.map_err(|error| error.failure(identity))
+            };
+            refused = matches!(outcome, Err((None, _)));
+            let pending: Pending = match (outcome, request) {
+                (Err((failure, close)), Request::Head { reply, .. }) => {
+                    let answer = Answer::Head(reply, failure.map(Err));
+                    Box::pin(async move { (answer, close) })
                 }
-                (Err(error), Request::Append { reply, .. }) => {
-                    let (failure, close) = error.failure(identity);
-                    Box::pin(async move { (Answer::Append(reply, Err(failure.into())), close) })
+                (Err((failure, close)), Request::Append { reply, .. }) => {
+                    let answer = Answer::Append(reply, failure.map(|failure| Err(failure.into())));
+                    Box::pin(async move { (answer, close) })
                 }
-                (Ok(topic), Request::Head { path, reply }) => {
+                (Ok(voucher), Request::Head { path, sent, reply }) => {
+                    let topic = voucher.authorized.topic;
                     let flow = (topic, identity, Work::key(&path));
                     let head = Head {
-                        topic,
-                        stream: StreamId::new(identity, path),
+                        forwarded: Forwarded::new(voucher, sent),
                     };
                     let call = self.work.call(flow, reply.cost(), head, Job::Head);
                     Box::pin(async move { Answer::head(reply, topic, call.await) })
                 }
-                (
-                    Ok(topic),
-                    Request::Append {
-                        path,
-                        append,
-                        reply,
-                    },
-                ) => {
+                (Ok(voucher), Request::Append { path, sent, reply }) => {
+                    let topic = voucher.authorized.topic;
                     let flow = (topic, identity, Work::key(&path));
                     let append = Append {
-                        topic,
-                        stream: StreamId::new(identity, path),
-                        append,
+                        forwarded: Forwarded::new(voucher, sent),
                     };
                     let call = self.work.call(flow, reply.cost(), append, Job::Append);
                     Box::pin(async move {
@@ -380,7 +386,7 @@ impl Work {
 
     /// Keys a stream for the scheduler; two streams sharing a key only share
     /// one order, which keeps each in its own.
-    fn key(path: &Path) -> u64 {
+    fn key(path: &[u8]) -> u64 {
         let mut hasher = DefaultHasher::new();
         path.hash(&mut hasher);
         hasher.finish()
@@ -468,7 +474,7 @@ impl Job {
         match self {
             Self::Head(request, answer) => Self::forward(worker.call(request), answer),
             Self::Append(request, answer) => {
-                let topic = request.topic;
+                let topic = request.forwarded.voucher.authorized.topic;
                 let call = worker.call(request).inspect(move |answered| {
                     if let Ok(Ok(Stored {
                         trainable: Some(trainable),
@@ -519,11 +525,14 @@ impl shared::Front for Front {
         let connection = Rc::new(Connection::new(session, transport, reply));
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
-            return self.drive(identity, &connection, reader, writer).await;
+            return self
+                .drive(identity, recorded.connection(), &connection, reader, writer)
+                .await;
         }
         let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
         let driven = {
-            let driven = pin!(self.drive(identity, &connection, reader, &mut writer));
+            let id = recorded.connection();
+            let driven = pin!(self.drive(identity, id, &connection, reader, &mut writer));
             match select(pin!(recorded.fenced()), driven).await {
                 Either::Left(((), _)) if self.draining.get() >= self.max_connections => None,
                 Either::Left(((), driven)) => {
@@ -621,8 +630,10 @@ impl IngestConnection {
             {
                 let mut server = self.server.borrow_mut();
                 match answer {
-                    Answer::Head(reply, answer) => server.answer_head(reply, answer),
-                    Answer::Append(reply, answer) => server.answer_append(reply, answer),
+                    Answer::Head(reply, Some(answer)) => server.answer_head(reply, answer),
+                    Answer::Head(reply, None) => server.abandon_head(reply),
+                    Answer::Append(reply, Some(answer)) => server.answer_append(reply, answer),
+                    Answer::Append(reply, None) => server.abandon_append(reply),
                 }
                 if let Some(reason) = close {
                     server.close(reason);
@@ -634,7 +645,7 @@ impl IngestConnection {
 }
 
 struct Authorizing {
-    acl: Pin<Box<dyn Future<Output = Result<TopicId, Unauthorized>>>>,
+    acl: Pin<Box<dyn Future<Output = Result<Voucher, Unvouched>>>>,
     request: Request,
 }
 
@@ -642,9 +653,11 @@ struct Authorizing {
 /// connection ends after it.
 type Pending = Pin<Box<dyn Future<Output = (Answer, Option<Reason>)>>>;
 
+/// The answer to one request; `None` for none, and the connection then ends
+/// as broken unless it was closed before.
 enum Answer {
-    Head(HeadReply, Result<Option<log::Head>, Failure>),
-    Append(AppendReply, Result<Appended, AppendFailure>),
+    Head(HeadReply, Option<Result<Option<log::Head>, Failure>>),
+    Append(AppendReply, Option<Result<Appended, AppendFailure>>),
 }
 
 impl Answer {
@@ -653,11 +666,12 @@ impl Answer {
     fn head(
         reply: HeadReply,
         topic: TopicId,
-        answer: Result<Result<Option<log::Head>, LogError>, taipe_ipc::Error>,
+        answer: Result<Result<Option<log::Head>, HeadError>, taipe_ipc::Error>,
     ) -> (Self, Option<Reason>) {
         let (answer, close) = match answer {
-            Ok(Ok(head)) => (Ok(head), None),
-            Ok(Err(error)) => error.failure(topic),
+            Ok(Ok(head)) => (Some(Ok(head)), None),
+            Ok(Err(HeadError::Log(error))) => error.failure(topic),
+            Ok(Err(HeadError::Unchecked(unchecked))) => unchecked.failure(),
             Err(error) => Self::worker_failed(&error),
         };
         (Self::Head(reply, answer), close)
@@ -671,74 +685,96 @@ impl Answer {
         answer: Result<Result<Appended, AppendError>, taipe_ipc::Error>,
     ) -> (Self, Option<Reason>) {
         let (answer, close) = match answer {
-            Ok(Ok(appended)) => (Ok(appended), None),
-            Ok(Err(AppendError::Corrupt(corrupt))) => (Err(AppendFailure::Corrupt(corrupt)), None),
-            Ok(Err(AppendError::Log(error))) => {
-                let (failure, close) = error.failure(topic);
-                (failure.map_err(AppendFailure::from), close)
+            Ok(Ok(appended)) => (Some(Ok(appended)), None),
+            Ok(Err(AppendError::Corrupt(corrupt))) => {
+                (Some(Err(AppendFailure::Corrupt(corrupt))), None)
             }
+            Ok(Err(AppendError::Log(error))) => Self::of_append(error.failure(topic)),
+            Ok(Err(AppendError::Unchecked(unchecked))) => Self::of_append(unchecked.failure()),
             Ok(Err(error @ AppendError::InvalidStub { .. })) => {
                 warn!(?topic, %error, "the worker refused a stub the front let through");
-                (Err(Failure::Unavailable.into()), None)
+                (Some(Err(Failure::Unavailable.into())), None)
             }
-            Err(error) => {
-                let (failure, close) = Self::worker_failed(&error);
-                (failure.map_err(AppendFailure::from), close)
-            }
+            Err(error) => Self::of_append(Self::worker_failed(&error)),
         };
         (Self::Append(reply, answer), close)
     }
 
-    fn worker_failed<T>(error: &taipe_ipc::Error) -> (Result<T, Failure>, Option<Reason>) {
+    /// Returns the answer and close reason of a request as an append's.
+    fn of_append(
+        (answer, close): (Option<Result<Appended, Failure>>, Option<Reason>),
+    ) -> (Option<Result<Appended, AppendFailure>>, Option<Reason>) {
+        (
+            answer.map(|answer| answer.map_err(AppendFailure::from)),
+            close,
+        )
+    }
+
+    fn worker_failed<T>(error: &taipe_ipc::Error) -> (Option<Result<T, Failure>>, Option<Reason>) {
         warn!(%error, "the ingest worker did not answer");
-        (Err(Failure::Unavailable), Some(Reason::Shutdown))
+        (Some(Err(Failure::Unavailable)), Some(Reason::Shutdown))
     }
 }
 
 impl LogError {
     /// Returns the failure that answers a request about `topic`, and whether
     /// the connection ends after it.
-    fn failure<T>(&self, topic: TopicId) -> (Result<T, Failure>, Option<Reason>) {
+    fn failure<T>(&self, topic: TopicId) -> (Option<Result<T, Failure>>, Option<Reason>) {
         match self {
             Self::UnknownTopic => {
                 debug!(?topic, error = %self, "request refused");
-                (Err(Failure::Denied), Some(Reason::Denied))
+                (Some(Err(Failure::Denied)), Some(Reason::Denied))
             }
             Self::Stopped => {
                 debug!(?topic, error = %self, "request refused for now");
-                (Err(Failure::Unavailable), None)
+                (Some(Err(Failure::Unavailable)), None)
             }
-            Self::Storage(_) => (Err(Failure::Unavailable), None),
+            Self::Storage(_) => (Some(Err(Failure::Unavailable)), None),
         }
     }
 }
 
-/// Why a request was not allowed.
-enum Unauthorized {
-    Refused(AclError),
+impl Unchecked {
+    /// Returns the answer to a request the worker did not run, and whether
+    /// the connection ends after it: one it rejected gets none.
+    fn failure<T>(self) -> (Option<Result<T, Failure>>, Option<Reason>) {
+        match self {
+            Self::Rejected => (None, None),
+            Self::Expired => (Some(Err(Failure::Unavailable)), None),
+        }
+    }
+}
+
+/// Why a request got no voucher.
+enum Unvouched {
+    Unauthorized(Unauthorized),
     Unanswered(taipe_ipc::Error),
 }
 
-impl Unauthorized {
-    /// Returns the failure that answers the request, and whether the
+impl Unvouched {
+    /// Returns the failure that answers a request of `identity`, `None` for
+    /// one the ACL server refused, which gets no answer, and whether the
     /// connection ends after it.
-    fn failure(self, identity: IdentityId) -> (Failure, Option<Reason>) {
+    fn failure(self, identity: IdentityId) -> (Option<Failure>, Option<Reason>) {
         match self {
-            Self::Refused(AclError::Denied(Denied::BeingArchived)) => {
-                debug!(
-                    ?identity,
-                    "request refused while the topic is being archived"
-                );
-                (Failure::Unavailable, None)
+            Self::Unauthorized(Unauthorized::Denied) => {
+                debug!(?identity, "request denied");
+                (Some(Failure::Denied), Some(Reason::Denied))
             }
-            Self::Refused(AclError::Denied(denied)) => {
-                debug!(?identity, %denied, "request refused");
-                (Failure::Denied, Some(Reason::Denied))
+            Self::Unauthorized(Unauthorized::Unavailable) => (Some(Failure::Unavailable), None),
+            // A connection fenced by an `Admit` answered before this refusal
+            // is closed as fenced first, and an abandoned request ends a
+            // connection as broken only if it was not closed before:
+            // `Gate::authorize` returns a refusal only once those answers
+            // are taken, and `established` polls the fence before the
+            // connection's requests.
+            Self::Unauthorized(Unauthorized::Refused) => {
+                debug!(?identity, "request refused by the ACL server");
+                (None, None)
             }
-            Self::Refused(AclError::Storage(_)) => (Failure::Unavailable, None),
             Self::Unanswered(error) => {
                 warn!(%error, "the ACL server did not answer");
-                (Failure::Unavailable, Some(Reason::Shutdown))
+                (Some(Failure::Unavailable), Some(Reason::Shutdown))
             }
         }
     }

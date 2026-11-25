@@ -45,6 +45,12 @@ impl From<Violation> for Refusal {
     }
 }
 
+/// Returns the time a search request's `budget_ms` allows it, `None` for
+/// the server's default.
+pub(super) fn budget(budget_ms: u32) -> Option<Duration> {
+    (budget_ms > 0).then(|| Duration::from_millis(budget_ms.into()))
+}
+
 impl SearchArgs {
     /// Reads the search a request asks for.
     pub(super) fn from_wire(request: v1::SearchRequest) -> Result<Self, Refusal> {
@@ -130,9 +136,10 @@ impl SearchArgs {
                 .map(Digest::from_wire)
                 .collect::<Result<_, _>>()?,
         };
-        let budget =
-            (request.budget_ms > 0).then(|| Duration::from_millis(request.budget_ms.into()));
-        Ok(Self { query, budget })
+        Ok(Self {
+            query,
+            budget: budget(request.budget_ms),
+        })
     }
 }
 

@@ -31,7 +31,7 @@ use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
-use taipe_wire::auth::TicketKey;
+use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey};
 use taipe_wire::noise::ServerKey;
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
@@ -968,23 +968,32 @@ impl Starter {
             members.push(self.spawn(Process::IngestWorker, &[])?);
             return Ok(());
         };
-        let ticket_key = ticket_key()?;
+        let keys = GroupKeys::draw()?;
         let (front_worker, worker) = UnixStream::pair()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
-        members.push(self.spawn(Process::IngestWorker, &[(fds::FRONT, worker.as_fd())])?);
+        members.push(self.spawn(
+            Process::IngestWorker,
+            &[
+                (fds::FRONT, worker.as_fd()),
+                (fds::VOUCHER_KEY, keys.voucher.as_fd()),
+                (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
+            ],
+        )?);
         members.push(self.spawn(
             Process::IngestAcl,
             &[
                 (fds::FRONT, acl.as_fd()),
-                (fds::TICKET_KEY, ticket_key.as_fd()),
+                (fds::TICKET_KEY, keys.ticket.as_fd()),
+                (fds::VOUCHER_KEY, keys.voucher.as_fd()),
             ],
         )?);
         let previous = self.shared.previous_key_names();
         let mut key_holder_fds = self.shared.key_fds(&previous);
         key_holder_fds.extend([
             (fds::FRONT, key_holder.as_fd()),
-            (fds::TICKET_KEY, ticket_key.as_fd()),
+            (fds::TICKET_KEY, keys.ticket.as_fd()),
+            (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
         ]);
         members.push(self.spawn(Process::IngestKeyHolder, &key_holder_fds)?);
         members.push(self.spawn(
@@ -1024,7 +1033,11 @@ impl Starter {
             lane_names(fds::WORKER),
             lane_names(fds::CANCELS),
         );
-        let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = Vec::new();
+        let keys = GroupKeys::draw()?;
+        let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = vec![
+            (fds::VOUCHER_KEY, keys.voucher.as_fd()),
+            (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
+        ];
         let mut front_fds = vec![(fds::PUBLIC_KEYS, self.shared.public_keys.as_fd())];
         for lane in 0..lanes {
             worker_fds.push((&fronts[lane], worker_ends[lane].as_fd()));
@@ -1032,7 +1045,6 @@ impl Starter {
             front_fds.push((&workers[lane], front_ends[lane].as_fd()));
             front_fds.push((&cancels[lane], tables[lane].as_fd()));
         }
-        let ticket_key = ticket_key()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
         front_fds.push((fds::LISTENER, query.as_fd()));
@@ -1043,14 +1055,16 @@ impl Starter {
             Process::QueryAcl,
             &[
                 (fds::FRONT, acl.as_fd()),
-                (fds::TICKET_KEY, ticket_key.as_fd()),
+                (fds::TICKET_KEY, keys.ticket.as_fd()),
+                (fds::VOUCHER_KEY, keys.voucher.as_fd()),
             ],
         )?);
         let previous = self.shared.previous_key_names();
         let mut key_holder_fds = self.shared.key_fds(&previous);
         key_holder_fds.extend([
             (fds::FRONT, key_holder.as_fd()),
-            (fds::TICKET_KEY, ticket_key.as_fd()),
+            (fds::TICKET_KEY, keys.ticket.as_fd()),
+            (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
         ]);
         members.push(self.spawn(Process::QueryKeyHolder, &key_holder_fds)?);
         members.push(self.spawn(Process::QueryFront, &front_fds)?);
@@ -1480,12 +1494,29 @@ fn listener(
     TcpListener::bind(address).map_err(|error| StartError::Listen { name, error })
 }
 
-/// Draws a ticket key for one start of a service's group, and returns it in
-/// a memfd as [`sealed_copy`] makes one.
-fn ticket_key() -> io::Result<OwnedFd> {
-    let mut key = Zeroizing::new([0; TicketKey::LEN]);
-    getrandom::fill(&mut *key).map_err(io::Error::other)?;
-    sealed_copy("taipe-ticket-key", &*key)
+/// The keys drawn for one start of a service's group, each in a memfd as
+/// [`sealed_copy`] makes one.
+struct GroupKeys {
+    ticket: OwnedFd,
+    voucher: OwnedFd,
+    root: OwnedFd,
+}
+
+impl GroupKeys {
+    fn draw() -> io::Result<Self> {
+        Ok(Self {
+            ticket: Self::key::<{ TicketKey::LEN }>("taipe-ticket-key")?,
+            voucher: Self::key::<{ VoucherKey::LEN }>("taipe-voucher-key")?,
+            root: Self::key::<{ ConnectionKeyRoot::LEN }>("taipe-connection-key-root")?,
+        })
+    }
+
+    /// Draws a key of `LEN` bytes and returns it in a memfd named `name`.
+    fn key<const LEN: usize>(name: &str) -> io::Result<OwnedFd> {
+        let mut key = Zeroizing::new([0; LEN]);
+        getrandom::fill(&mut *key).map_err(io::Error::other)?;
+        sealed_copy(name, &*key)
+    }
 }
 
 /// Returns a memfd named `name` holding `bytes`, sealed so that no process

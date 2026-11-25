@@ -18,18 +18,18 @@ use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
     self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
 };
-use taipe_core::registry::{Access, Capabilities, Change, Denied, PublicKey, RegistryWrite};
-use taipe_core::search::{Interrupt, Query, Search};
+use taipe_core::registry::{Access, Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_core::search::{Interrupt, Query, Search as _};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol};
 use taipe_redact::Rule;
-use taipe_roles::acl::{self, Acl, AclError};
+use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::front::{self, Listener, Source};
-use taipe_roles::ingest::{Append, Head, Ingest, LogError};
+use taipe_roles::ingest::{Append, Head, HeadError, Ingest, LogError};
 use taipe_roles::key_holder::{self, KeyHolder};
-use taipe_roles::query::{self, Queries, ReadError, SearchError, Show};
+use taipe_roles::query::{self, Queries, ReadError, Search, SearchError, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontError, IndexerConfig, IngestConfig,
     IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig,
@@ -40,12 +40,15 @@ use taipe_sqlite::{
     SqliteRegistryReader, create_index, index_path, log_path,
 };
 use taipe_sys::SharedTable;
-use taipe_wire::auth::{self, ConnectionId, Ticket, TicketKey};
-use taipe_wire::ingest::{self as wire, Event, IngestClient, Reason};
+use taipe_wire::auth::{
+    self, Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Sent, Ticket, TicketKey,
+    VoucherKey, WorkerKeys,
+};
+use taipe_wire::ingest::{self as wire, Event, IngestClient, IngestServer, Reason};
 use taipe_wire::noise::{ClientHandshake, Hello, Limits, ServerKey, Transport};
 use taipe_wire::query::{
-    Event as QueryEvent, Limits as QueryLimits, QueryClient, Reason as QueryReason, SearchArgs,
-    ShowArgs,
+    Event as QueryEvent, Limits as QueryLimits, QueryClient, QueryServer, Reason as QueryReason,
+    SearchArgs, ShowArgs,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -95,6 +98,80 @@ async fn eventually(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// The connection the requests these tests forward by hand were sent on.
+const CONNECTION: ConnectionId = ConnectionId([4; ConnectionId::LEN]);
+
+/// The voucher key the ACL servers and workers of these tests share.
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([6; VoucherKey::LEN]))
+}
+
+/// The connection-key root the key holders and workers of these tests
+/// share.
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([8; ConnectionKeyRoot::LEN]))
+}
+
+fn worker_keys() -> WorkerKeys {
+    WorkerKeys::new(voucher_key(), root())
+}
+
+/// Returns `sent` as a front forwards it, with the voucher an ACL server
+/// gives it as `identity`'s on `topic`.
+fn vouched(sent: &Sent, identity: IdentityId, topic: TopicId) -> Forwarded {
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity,
+        topic,
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    Forwarded::new(voucher, sent.clone())
+}
+
+/// Returns the one request `send` has a collector send on [`CONNECTION`],
+/// as its front forwards it as `identity`'s on `topic`.
+fn ingest_request(
+    identity: IdentityId,
+    topic: TopicId,
+    send: impl FnOnce(&mut IngestClient),
+) -> Forwarded {
+    let limits = front::Config::default().limits();
+    let mut client = IngestClient::new(limits, root().request_key(CONNECTION));
+    send(&mut client);
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let mut server = IngestServer::new(limits, wire::Budget::new(u64::MAX, Duration::from_secs(1)));
+    server.push(&bytes);
+    let request = server.next_request(Instant::now()).unwrap().unwrap();
+    vouched(request.sent(), identity, topic)
+}
+
+/// Returns the head request of the stream `stream(1, "a.jsonl")` names, as
+/// its front forwards it for `topic`.
+fn head_of(topic: TopicId) -> Head {
+    let forwarded = ingest_request(IdentityId([1; 16]), topic, |client| {
+        client.head(Path::new("a.jsonl")).unwrap();
+    });
+    Head { forwarded }
+}
+
+/// Returns the one request `send` has a query CLI send on [`CONNECTION`],
+/// as its front forwards it on `topic`.
+fn query_request(topic: TopicId, send: impl FnOnce(&mut QueryClient)) -> Forwarded {
+    let limits = query::front::Config::default().limits();
+    let mut client = QueryClient::new(limits, root().request_key(CONNECTION));
+    send(&mut client);
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let mut server = QueryServer::new(limits);
+    server.push(&bytes);
+    let request = server.next_request().unwrap().unwrap();
+    vouched(request.sent(), IdentityId([9; 16]), topic)
+}
+
 fn wal_len(database: &Path) -> u64 {
     let mut wal = database.as_os_str().to_owned();
     wal.push("-wal");
@@ -112,9 +189,11 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
             every: Duration::from_millis(10),
         },
         ingest: ingest_config(),
+        line_ceiling: front::Config::default().line_ceiling.get(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || ingest(config, &mut theirs, INCARNATION, MAX_FRAME));
+    let server =
+        thread::spawn(move || ingest(config, &mut theirs, &worker_keys(), INCARNATION, MAX_FRAME));
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -126,14 +205,10 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         Harness::from("claude-code"),
         vec![log::Line::Whole("one\n".into())],
     );
-    let appended = client
-        .call(Append {
-            topic: TOPIC,
-            stream: stream(1, "a.jsonl"),
-            append,
-        })
-        .await
-        .unwrap();
+    let forwarded = ingest_request(IdentityId([1; 16]), TOPIC, |client| {
+        client.append(Path::new("a.jsonl"), &append).unwrap();
+    });
+    let appended = client.call(Append { forwarded }).await.unwrap();
     assert!(matches!(
         appended.map(|stored| stored.appended),
         Ok(Appended::Committed(_))
@@ -163,9 +238,11 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
         data: data.path().to_owned(),
         checkpoints: Checkpoints::default(),
         ingest: ingest_config(),
+        line_ceiling: front::Config::default().line_ceiling.get(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || ingest(config, &mut theirs, INCARNATION, MAX_FRAME));
+    let server =
+        thread::spawn(move || ingest(config, &mut theirs, &worker_keys(), INCARNATION, MAX_FRAME));
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -174,14 +251,8 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
     let path = log_path(data.path(), TOPIC);
     assert!(eventually(|| path.is_file()).await);
 
-    let unknown = client
-        .call(Head {
-            topic: OTHER,
-            stream: stream(1, "a.jsonl"),
-        })
-        .await
-        .unwrap();
-    assert_eq!(unknown, Err(LogError::UnknownTopic));
+    let unknown = client.call(head_of(OTHER)).await.unwrap();
+    assert_eq!(unknown, Err(HeadError::Log(LogError::UnknownTopic)));
     registry
         .apply(
             Change::CreateTopic {
@@ -191,27 +262,15 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
             Timestamp(1),
         )
         .unwrap();
-    let found = client
-        .call(Head {
-            topic: OTHER,
-            stream: stream(1, "a.jsonl"),
-        })
-        .await
-        .unwrap();
+    let found = client.call(head_of(OTHER)).await.unwrap();
     assert_eq!(found, Ok(None));
 
     registry
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(2))
         .unwrap();
     assert!(eventually(|| !path.exists()).await);
-    let refused = client
-        .call(Head {
-            topic: TOPIC,
-            stream: stream(1, "a.jsonl"),
-        })
-        .await
-        .unwrap();
-    assert_eq!(refused, Err(LogError::UnknownTopic));
+    let refused = client.call(head_of(TOPIC)).await.unwrap();
+    assert_eq!(refused, Err(HeadError::Log(LogError::UnknownTopic)));
     assert!(log_path(data.path(), OTHER).is_file());
 
     drop(client);
@@ -236,10 +295,12 @@ async fn query_searches_and_shows_from_sqlite() {
 
     let config = QueryConfig {
         data: data.path().to_owned(),
+        budgets: query::front::Config::default().search_budgets(),
     };
     let (ours, theirs) = query_channels(2);
-    let server =
-        thread::spawn(move || taipe_server::query(&config, theirs, INCARNATION, MAX_FRAME));
+    let server = thread::spawn(move || {
+        taipe_server::query(&config, theirs, &worker_keys(), INCARNATION, MAX_FRAME)
+    });
     let mut clients = Vec::new();
     let mut drivers = Vec::new();
     for (stream, cancels) in ours {
@@ -254,25 +315,30 @@ async fn query_searches_and_shows_from_sqlite() {
         panic!("two channels");
     };
 
-    let search = |topic| query::Search {
-        topic,
-        query: Query {
-            terms: vec!["alpha7".to_owned()],
-            ..Query::default()
-        },
+    let search = |topic| {
+        let forwarded = query_request(topic, |client| {
+            let search = SearchArgs {
+                query: Query {
+                    terms: vec!["alpha7".to_owned()],
+                    ..Query::default()
+                },
+                budget: None,
+            };
+            client.search(&search).unwrap();
+        });
+        Search { forwarded }
     };
     let page = other_lane.call(search(TOPIC)).await.unwrap().unwrap();
-    let shown = client
-        .call(Show {
-            topic: TOPIC,
+    let forwarded = query_request(TOPIC, |client| {
+        let show = ShowArgs {
             entry: page.hits[0].entry,
             before: 1,
             after: 1,
             from: None,
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        };
+        client.show(&show).unwrap();
+    });
+    let shown = client.call(Show { forwarded }).await.unwrap().unwrap();
     assert_eq!(shown.entries.len(), 3);
     assert_eq!(
         client.call(search(OTHER)).await.unwrap(),
@@ -768,22 +834,13 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             Timestamp(0),
         )
         .unwrap();
-    let config = AclConfig {
-        data: data.path().to_owned(),
-        acl: acl::Config {
-            accesses: vec![Access::Write],
-            freshness: Duration::from_secs(120),
-            recorded: 256,
-        },
-        listener: auth::Listener::Ingest,
-        handshake_timeout: Duration::from_secs(90),
-        caps: CAPS,
-    };
+    let config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         taipe_server::acl(
             config,
             ticket_key(),
+            voucher_key(),
             server_public(),
             &mut theirs,
             INCARNATION,
@@ -825,22 +882,65 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     };
     client.call(closed).await.unwrap();
     assert_eq!(client.call(admit).await.unwrap(), Err(acl::Refused));
-    let write = acl::Authorize {
-        identity: writer,
-        access: Access::Write,
+    let hello = Hello {
+        hash: [2; 32],
+        ..hello
     };
-    assert_eq!(client.call(write.clone()).await.unwrap(), Ok(TOPIC));
+    let connection = ConnectionId([2; 16]);
+    let admit = acl::Admit {
+        ticket: Ticket::seal(
+            &ticket_key(),
+            [2; Ticket::NONCE_LEN],
+            connection,
+            auth::Listener::Ingest,
+            Monotonic::now().0,
+            &hello,
+        ),
+    };
+    assert!(matches!(
+        client.call(admit).await.unwrap(),
+        Ok(acl::Admitted::Accepted { .. })
+    ));
+    let write = |id| acl::Authorize {
+        connection,
+        method: Method::Append,
+        id,
+        hash: [3; 32],
+    };
+    let voucher = client.call(write(0)).await.unwrap().unwrap();
+    assert_eq!(
+        (voucher.authorized.identity, voucher.authorized.topic),
+        (writer, TOPIC)
+    );
     registry
         .apply(Change::RevokeIdentity { id: writer }, Timestamp(1))
         .unwrap();
     assert_eq!(
-        client.call(write).await.unwrap(),
-        Err(AclError::Denied(Denied::Revoked))
+        client.call(write(1)).await.unwrap().unwrap_err(),
+        Unauthorized::Denied
     );
 
     drop(client);
     driver.await.unwrap().unwrap();
     server.join().unwrap().unwrap();
+}
+
+/// Returns how the tests' ACL servers on the control database under `data`
+/// serve `listener`, whose requests may take `accesses`.
+fn acl_config(data: &Path, listener: auth::Listener, accesses: Vec<Access>) -> AclConfig {
+    AclConfig {
+        data: data.to_owned(),
+        acl: acl::Config {
+            accesses,
+            freshness: Duration::from_secs(120),
+            recorded: 256,
+        },
+        listener,
+        handshake_timeout: Duration::from_secs(90),
+        caps: CAPS,
+        search: Duration::from_secs(5),
+        show: Duration::from_secs(1),
+    }
 }
 
 /// Caps on connections that the tests' ACL servers never reach.
@@ -873,7 +973,7 @@ fn key_holder<L: Limits + Send + 'static>(
 ) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = thread::spawn(move || {
-        key_holder::Server::new(server_key().into(), ticket_key(), limits).serve(
+        key_holder::Server::new(server_key().into(), ticket_key(), root(), limits).serve(
             &mut theirs,
             INCARNATION,
             MAX_FRAME,
@@ -989,25 +1089,24 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         data: data.path().to_owned(),
         checkpoints: Checkpoints::default(),
         ingest: ingest_config(),
+        line_ceiling: front::Config::default().line_ceiling.get(),
     };
-    let worker =
-        thread::spawn(move || ingest(ingest_config, &mut worker_theirs, INCARNATION, MAX_FRAME));
+    let worker = thread::spawn(move || {
+        ingest(
+            ingest_config,
+            &mut worker_theirs,
+            &worker_keys(),
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
-    let acl_config = AclConfig {
-        data: data.path().to_owned(),
-        acl: acl::Config {
-            accesses: vec![Access::Write],
-            freshness: Duration::from_secs(120),
-            recorded: 256,
-        },
-        listener: auth::Listener::Ingest,
-        handshake_timeout: Duration::from_secs(90),
-        caps: CAPS,
-    };
+    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
             acl_config,
             ticket_key(),
+            voucher_key(),
             server_public(),
             &mut acl_theirs,
             INCARNATION,
@@ -1046,7 +1145,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits) = loop {
+    let (mut transport, limits, key) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -1062,7 +1161,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             max_in_flight: announced.max_in_flight.get(),
         }
     );
-    let mut client = IngestClient::new(limits);
+    let mut client = IngestClient::new(limits, key);
     let append = log::Append::continuing(
         log::Head::empty(0),
         Harness::from("claude-code"),
@@ -1175,25 +1274,22 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let (workers, worker_ends) = query_channels(2);
     let config = QueryConfig {
         data: data.path().to_owned(),
+        budgets: query::front::Config::default().search_budgets(),
     };
-    let worker =
-        thread::spawn(move || taipe_server::query(&config, worker_ends, INCARNATION, MAX_FRAME));
+    let worker = thread::spawn(move || {
+        taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)
+    });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
-    let acl_config = AclConfig {
-        data: data.path().to_owned(),
-        acl: acl::Config {
-            accesses: vec![Access::Read, Access::Search],
-            freshness: Duration::from_secs(120),
-            recorded: 256,
-        },
-        listener: auth::Listener::Query,
-        handshake_timeout: Duration::from_secs(90),
-        caps: CAPS,
-    };
+    let acl_config = acl_config(
+        data.path(),
+        auth::Listener::Query,
+        vec![Access::Read, Access::Search],
+    );
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
             acl_config,
             ticket_key(),
+            voucher_key(),
             server_public(),
             &mut acl_theirs,
             INCARNATION,
@@ -1232,7 +1328,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits) = loop {
+    let (mut transport, limits, key) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -1246,7 +1342,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             max_in_flight: query::front::Config::default().max_in_flight.get(),
         }
     );
-    let mut client = QueryClient::new(limits);
+    let mut client = QueryClient::new(limits, key);
     let query = Query {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()
@@ -1319,21 +1415,12 @@ async fn front_beside(
     let data = TempDir::new().unwrap();
     register(data.path(), TOPIC);
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
-    let acl_config = AclConfig {
-        data: data.path().to_owned(),
-        acl: acl::Config {
-            accesses: vec![Access::Write],
-            freshness: Duration::from_secs(120),
-            recorded: 256,
-        },
-        listener: auth::Listener::Ingest,
-        handshake_timeout: Duration::from_secs(90),
-        caps: CAPS,
-    };
+    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
             acl_config,
             ticket_key(),
+            voucher_key(),
             server_public(),
             &mut acl_theirs,
             INCARNATION,
@@ -1349,9 +1436,12 @@ async fn front_beside(
             data: data.path().to_owned(),
             checkpoints: Checkpoints::default(),
             ingest: ingest_config(),
+            line_ceiling: front::Config::default().line_ceiling.get(),
         };
-        let worker =
-            thread::spawn(move || ingest(config, &mut worker_theirs, INCARNATION, MAX_FRAME));
+        let checks = worker_keys();
+        let worker = thread::spawn(move || {
+            ingest(config, &mut worker_theirs, &checks, INCARNATION, MAX_FRAME)
+        });
         let channels = IngestFrontChannels {
             worker: UnixStream::from_std(worker_ours).unwrap(),
             acl,
@@ -1381,9 +1471,10 @@ async fn front_beside(
         let (workers, worker_ends) = query_channels(1);
         let config = QueryConfig {
             data: data.path().to_owned(),
+            budgets: query::front::Config::default().search_budgets(),
         };
         let worker = thread::spawn(move || {
-            taipe_server::query(&config, worker_ends, INCARNATION, MAX_FRAME)
+            taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)
         });
         let channels = QueryFrontChannels {
             workers,

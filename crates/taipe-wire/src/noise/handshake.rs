@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use super::resolver::{HiddenResolver, MlKem};
 use super::transport::{Split, Transport};
 use super::{HASH_LEN, KEY_LEN, Padding, TAG_LEN};
-use crate::auth::Listener;
+use crate::auth::{Listener, RequestKey};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
@@ -61,8 +61,9 @@ struct Protocol<L> {
 impl<L: Limits> Protocol<L> {
     const PARAMS: &str = "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s";
     const MAJOR: u32 = 1;
-    /// The reply's payload without padding: the mask seed, then the limits.
-    const REPLY_PAYLOAD: usize = Transport::MASK_SEED_LEN + L::LEN;
+    /// The reply's payload without padding: the mask seed, the request key,
+    /// then the limits.
+    const REPLY_PAYLOAD: usize = Transport::MASK_SEED_LEN + RequestKey::LEN + L::LEN;
     /// Message 2 after its representative, without padding: the KEM
     /// ciphertext and the payload, each encrypted.
     const REPLY_REST: usize = MlKem::CIPHERTEXT_LEN + TAG_LEN + Self::REPLY_PAYLOAD + TAG_LEN;
@@ -74,13 +75,23 @@ impl<L: Limits> Protocol<L> {
         }
     }
 
-    /// Returns the mask seed and the limits at the front of a reply's
-    /// `payload`.
-    fn reply_fields(payload: &[u8]) -> (&[u8; Transport::MASK_SEED_LEN], &[u8]) {
-        payload
+    /// Returns the mask seed, the request key and the limits at the front
+    /// of a reply's `payload`.
+    fn reply_fields(
+        payload: &[u8],
+    ) -> (
+        &[u8; Transport::MASK_SEED_LEN],
+        &[u8; RequestKey::LEN],
+        &[u8],
+    ) {
+        const FIELDS: &str =
+            "a reply of a length it can have holds the mask seed, the request key and the limits";
+        let (seed, rest) = payload
             .get(..Self::REPLY_PAYLOAD)
             .and_then(<[u8]>::split_first_chunk)
-            .expect("a reply of a length it can have holds the mask seed and the limits")
+            .expect(FIELDS);
+        let (key, limits) = rest.split_first_chunk().expect(FIELDS);
+        (seed, key, limits)
     }
 
     fn builder(&self) -> Result<Builder<'_>, snow::Error> {
@@ -248,15 +259,15 @@ impl<L: Limits> ClientHandshake<L> {
     }
 
     /// Returns the transport once the server's reply has arrived, with the
-    /// bytes that followed it in the transport's input, and the limits the
-    /// reply announces.
+    /// bytes that followed it in the transport's input, and the limits and
+    /// the request key the reply announces.
     ///
     /// # Errors
     ///
     /// Returns [`HandshakeError`] if the reply is malformed, fails to
     /// decrypt or announces a zero limit, or the transport was returned
     /// already; the connection is then of no further use.
-    pub fn finish(&mut self) -> Result<Option<(Transport, L)>, HandshakeError> {
+    pub fn finish(&mut self) -> Result<Option<(Transport, L, RequestKey)>, HandshakeError> {
         if self.noise.is_none() {
             return Err(HandshakeError::Finished);
         }
@@ -280,13 +291,14 @@ impl<L: Limits> ClientHandshake<L> {
                 + HelloFraming::MAX_PADDING
         ]);
         let len = noise.read_message(reply, &mut payload)?;
-        let (seed, limits) = Protocol::<L>::reply_fields(&payload[..len]);
+        let (seed, key, limits) = Protocol::<L>::reply_fields(&payload[..len]);
         let limits = L::read(limits).ok_or(HandshakeError::Malformed)?;
+        let key = RequestKey::new(Zeroizing::new(*key));
         let (keys, hash) = split(&mut noise);
         let mut transport = Transport::new(&keys, &hash, seed, true);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
-        Ok(Some((transport, limits)))
+        Ok(Some((transport, limits, key)))
     }
 }
 
@@ -420,10 +432,10 @@ impl Answer {
 
 impl ServerKeys {
     /// Answers `hello`, a hello as [`HelloReader`] passes it on, with a reply
-    /// announcing `limits`, if it decrypts under one of the keys whose
-    /// indices are `candidates`, tried in turn. Returns `None` if it decrypts
-    /// under none, if it is longer than any hello, or if a candidate names no
-    /// key or the same key as another.
+    /// announcing `limits` and `request_key`, if it decrypts under one of
+    /// the keys whose indices are `candidates`, tried in turn. Returns
+    /// `None` if it decrypts under none, if it is longer than any hello, or
+    /// if a candidate names no key or the same key as another.
     ///
     /// # Errors
     ///
@@ -434,6 +446,7 @@ impl ServerKeys {
         hello: &[u8],
         candidates: &[u32],
         limits: &L,
+        request_key: &RequestKey,
     ) -> Result<Option<Answered>, HandshakeError> {
         if hello.len() > KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING {
             return Ok(None);
@@ -451,7 +464,7 @@ impl ServerKeys {
         let protocol = Protocol::<L>::new();
         for at in keys {
             if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello) {
-                return Self::reply(noise, hello, limits).map(Some);
+                return Self::reply(noise, hello, limits, request_key).map(Some);
             }
         }
         Ok(None)
@@ -492,6 +505,7 @@ impl ServerKeys {
         mut noise: HandshakeState,
         hello: Hello,
         limits: &L,
+        request_key: &RequestKey,
     ) -> Result<Answered, HandshakeError> {
         let framing = HelloFraming {
             server: hello.server,
@@ -503,8 +517,11 @@ impl ServerKeys {
             Protocol::<L>::REPLY_PAYLOAD
                 + HelloFraming::MAX_PADDING
         ]);
-        payload[..Transport::MASK_SEED_LEN].copy_from_slice(&*seed);
-        limits.write(&mut payload[Transport::MASK_SEED_LEN..Protocol::<L>::REPLY_PAYLOAD]);
+        let (seed_field, rest) = payload.split_at_mut(Transport::MASK_SEED_LEN);
+        seed_field.copy_from_slice(&*seed);
+        let (key_field, rest) = rest.split_at_mut(RequestKey::LEN);
+        key_field.copy_from_slice(request_key.as_bytes());
+        limits.write(&mut rest[..L::LEN]);
         let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding()?];
         let reply = framing.write(
             &mut noise,
@@ -650,6 +667,10 @@ mod tests {
     use super::*;
     use crate::{ingest, query};
 
+    fn request_key() -> RequestKey {
+        RequestKey::new(Zeroizing::new([3; RequestKey::LEN]))
+    }
+
     /// Runs a handshake of `L`'s service whose reply announces `limits`, and
     /// returns the reply's payload as the client's snow state reads it.
     fn payload_of<L: Limits>(limits: &L) -> Vec<u8> {
@@ -659,7 +680,7 @@ mod tests {
                 .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
         let mut reply = ServerKeys::from(server)
-            .answer(&reached.hello, &reached.candidates, limits)
+            .answer(&reached.hello, &reached.candidates, limits, &request_key())
             .unwrap()
             .unwrap()
             .answer
@@ -706,7 +727,7 @@ mod tests {
         let keys = ServerKeys::from(server);
         for payload in [7, 8] {
             let hello = hello_with(&public, &vec![0; payload]);
-            let answered = keys.answer(&hello, &[0], &LIMITS).unwrap();
+            let answered = keys.answer(&hello, &[0], &LIMITS, &request_key()).unwrap();
             assert_eq!(answered.is_some(), payload == 8, "{payload}");
         }
     }
@@ -721,7 +742,7 @@ mod tests {
             let padding = len - (KEY_LEN + HelloFraming::HELLO_REST);
             let hello = hello_with(&public, &vec![0; HelloFraming::TIMESTAMP_LEN + padding]);
             assert_eq!(hello.len(), len);
-            let answer = keys.answer(&hello, &[0], &LIMITS).unwrap();
+            let answer = keys.answer(&hello, &[0], &LIMITS, &request_key()).unwrap();
             assert_eq!(answer.is_some(), answered, "{len}");
         }
     }
@@ -737,7 +758,7 @@ mod tests {
         .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
         let answer = ServerKeys::from(server)
-            .answer(&reached.hello, &reached.candidates, &LIMITS)
+            .answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
             .unwrap()
             .unwrap()
             .answer;
@@ -752,29 +773,31 @@ mod tests {
     }
 
     #[test]
-    fn an_ingest_reply_carries_the_mask_seed_then_the_ceiling_then_the_cap() {
+    fn an_ingest_reply_carries_the_mask_seed_then_the_request_key_then_the_ceiling_then_the_cap() {
         let payload = payload_of(&ingest::Limits {
             line_ceiling: 0x0102_0304_0506_0708,
             max_in_flight: 0x090a_0b0c,
         });
         assert!(
-            (44..=44 + 1023).contains(&payload.len()),
+            (76..=76 + 1023).contains(&payload.len()),
             "{}",
             payload.len()
         );
-        assert_eq!(payload[32..44], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(payload[32..64], [3; 32]);
+        assert_eq!(payload[64..76], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     #[test]
-    fn a_query_reply_carries_the_mask_seed_then_the_cap() {
+    fn a_query_reply_carries_the_mask_seed_then_the_request_key_then_the_cap() {
         let payload = payload_of(&query::Limits {
             max_in_flight: 0x090a_0b0c,
         });
         assert!(
-            (36..=36 + 1023).contains(&payload.len()),
+            (68..=68 + 1023).contains(&payload.len()),
             "{}",
             payload.len()
         );
-        assert_eq!(payload[32..36], [9, 10, 11, 12]);
+        assert_eq!(payload[32..64], [3; 32]);
+        assert_eq!(payload[64..68], [9, 10, 11, 12]);
     }
 }

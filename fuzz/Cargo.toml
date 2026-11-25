@@ -72,6 +72,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "worker_open"
+path = "fuzz_targets/worker_open.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 [[bin]]

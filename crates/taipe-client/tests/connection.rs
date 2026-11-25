@@ -8,14 +8,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use taipe_client::testing::{self, Server};
+use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential, Error};
 use taipe_core::log::Lsn;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
 use taipe_wire::noise::{HandshakeError, ServerKey};
 use taipe_wire::query::{
-    self, CursorBytes, Event, Failure, QueryServer, Reason, Request, SearchArgs, SendError,
+    self, CursorBytes, Event, Failure, QueryServer, Reason, SearchArgs, SendError,
 };
 use zeroize::Zeroizing;
 

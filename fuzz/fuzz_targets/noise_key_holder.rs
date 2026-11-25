@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
 use taipe_core::registry::PublicKey;
+use taipe_wire::auth::RequestKey;
 use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys};
 use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
@@ -29,6 +30,8 @@ fn keys() -> Keys {
     }
 }
 
+static REQUEST_KEY: LazyLock<RequestKey> =
+    LazyLock::new(|| RequestKey::new(Zeroizing::new([3; RequestKey::LEN])));
 static SERVER: LazyLock<Keys> = LazyLock::new(keys);
 static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
 static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
@@ -101,7 +104,9 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn raw_hello(bytes: &[u8], candidates: &[u32]) {
-    let answered = KEYS.answer(bytes, candidates, &INGEST).unwrap();
+    let answered = KEYS
+        .answer(bytes, candidates, &INGEST, &REQUEST_KEY)
+        .unwrap();
     assert!(answered.is_none(), "only a genuine hello is answered");
 }
 
@@ -115,7 +120,10 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
     let genuine = &HELLOS[which];
     let mut hello = genuine.clone();
     mutate(&mut hello, ops);
-    let Some(answered) = KEYS.answer(&hello, candidates, &INGEST).unwrap() else {
+    let Some(answered) = KEYS
+        .answer(&hello, candidates, &INGEST, &REQUEST_KEY)
+        .unwrap()
+    else {
         return;
     };
     assert_eq!(hello, *genuine, "only the genuine hello is answered");

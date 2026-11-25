@@ -3,11 +3,16 @@ use std::io::{Read, Write};
 use taipe_core::index::Checkpoint;
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
 use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
-use taipe_ipc::{Cancels, IncarnationId, serve};
+use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
+use taipe_wire::auth::{Method, WorkerKeys};
+use taipe_wire::query::{self as wire, ShowArgs};
 use tracing::{debug, error};
 
-use super::show::Around;
-use super::{Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch};
+use super::show::{self, Around};
+use super::{
+    Queries, ReadError, Search, SearchBudgets, SearchError, Service, Show, ShowError, dispatch,
+};
+use crate::Unchecked;
 
 /// Searches and reads every topic in `readers`, one request at a time.
 pub struct Worker<'a> {
@@ -19,8 +24,9 @@ impl<'a> Worker<'a> {
         Self { readers }
     }
 
-    /// Answers the query front's requests on `stream` until it closes,
-    /// stopping those the front marks in `cancels`.
+    /// Answers the query front's requests on `stream` until it closes, as
+    /// [`Self::serving`] with `keys` and `budgets` does, stopping those the
+    /// front marks in `cancels`.
     ///
     /// # Errors
     ///
@@ -29,22 +35,62 @@ impl<'a> Worker<'a> {
         &mut self,
         stream: &mut (impl Read + Write),
         cancels: Option<&Cancels>,
+        keys: &WorkerKeys,
+        budgets: SearchBudgets,
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
+        let mut serving = self.serving(keys, budgets);
         serve::<Queries>(stream, cancels, incarnation, max_frame, |request, reply| {
-            dispatch(self, request, reply)
+            dispatch(&mut serving, request, reply)
         })
+    }
+
+    /// Returns the worker as it serves its front: it runs a request the
+    /// front forwards only once it checked it with `keys`, as a request its
+    /// client sent and its ACL server vouched for, and runs a search no
+    /// longer than `budgets` give it from when the ACL server vouched for
+    /// it.
+    pub fn serving<'w>(
+        &'w mut self,
+        keys: &'w WorkerKeys,
+        budgets: SearchBudgets,
+    ) -> Serving<'w, 'a> {
+        Serving {
+            worker: self,
+            keys,
+            budgets,
+        }
     }
 }
 
-impl Service for Worker<'_> {
+/// A worker serving its front, as [`Worker::serving`] returns it.
+pub struct Serving<'w, 'a> {
+    worker: &'w mut Worker<'a>,
+    keys: &'w WorkerKeys,
+    budgets: SearchBudgets,
+}
+
+impl Service for Serving<'_, '_> {
     fn search(
         &mut self,
-        Search { topic, query }: Search,
+        Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Page, SearchError> {
-        let page = self.search_topic(topic, &query, interrupt);
+        let search = wire::open_search(self.keys, &forwarded, Monotonic::now().0)
+            .map_err(|error| Unchecked::of(&error, Method::Search))?;
+        let authorized = forwarded.voucher.authorized;
+        let topic = authorized.topic;
+        let search = match search {
+            Ok(search) => search,
+            Err(detail) => {
+                debug!(?topic, detail, "search refused as invalid");
+                return Err(SearchError::Invalid(detail));
+            }
+        };
+        let until = self.budgets.until(authorized.expiry, search.budget);
+        let interrupt = interrupt.clone().or_by(until);
+        let page = self.worker.search_topic(topic, &search.query, &interrupt);
         match &page {
             Err(error @ SearchError::Read(ReadError::Storage(_))) => {
                 error!(?topic, %error, "search failed");
@@ -55,9 +101,11 @@ impl Service for Worker<'_> {
         page
     }
 
-    fn show(&mut self, show: Show) -> Result<Shown, ShowError> {
-        let topic = show.topic;
-        let shown = self.show_entry(&show);
+    fn show(&mut self, Show { forwarded }: Show) -> Result<Shown, ShowError> {
+        let show = wire::open_show(self.keys, &forwarded, Monotonic::now().0)
+            .map_err(|error| Unchecked::of(&error, Method::Show))?;
+        let topic = forwarded.voucher.authorized.topic;
+        let shown = self.worker.show_entry(topic, &show);
         match &shown {
             Err(error @ ShowError::Read(ReadError::Storage(_))) => {
                 error!(?topic, %error, "show failed");
@@ -88,10 +136,10 @@ impl Worker<'_> {
         Ok(search.search(query, interrupt)?)
     }
 
-    fn show_entry(&mut self, request: &Show) -> Result<Shown, ShowError> {
+    fn show_entry(&mut self, topic: TopicId, request: &ShowArgs) -> Result<Shown, ShowError> {
         let log = self
             .readers
-            .log(request.topic)
+            .log(topic)
             .map_err(ReadError::from)?
             .ok_or(ReadError::UnknownTopic)?;
         let named = log
@@ -120,7 +168,7 @@ impl Worker<'_> {
         );
         let index = self
             .readers
-            .index(request.topic)
+            .index(topic)
             .map_err(ReadError::from)?
             .ok_or(ShowError::NotIndexed)?;
         let held: Vec<Checkpoint> = entries
@@ -136,7 +184,7 @@ impl Worker<'_> {
             .zip(docs)
             .map(|(entry, docs)| Around { entry, docs })
             .collect();
-        request.shown(named.stream, &around, at, ends, index)
+        show::shown(request, named.stream, &around, at, ends, index)
     }
 }
 

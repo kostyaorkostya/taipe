@@ -4,8 +4,8 @@ What a client and the server exchange on a connection: the Noise handshake
 and frames as bytes, the messages above them, and the rules every request
 follows. The code is `crates/taipe-wire`; `crates/taipe-wire/tests` and the
 fuzz targets `noise_front`, `noise_key_holder`, `wire_messages`,
-`wire_ingest_server`, `wire_query_server` and `wire_backup_server` test it
-byte for byte, without sockets.
+`wire_ingest_server`, `wire_query_server`, `wire_backup_server` and
+`worker_open` test it byte for byte, without sockets.
 
 The messages themselves are the `.proto` files, whose comments state each
 field's limits and meaning, and this file does not repeat them:
@@ -98,18 +98,19 @@ The reply, Noise message 2, has this rest:
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| (44 for ingest, 36 for query) + padding + 16 | The payload, encrypted |
+| (76 for ingest, 68 for query) + padding + 16 | The payload, encrypted |
 
-Its payload is the mask seed and the limits the client must keep, then
-padding:
+Its payload is the mask seed, the connection's request key and the limits
+the client must keep, then padding:
 
 | Bytes | Content |
 |---|---|
 | 32 | The mask seed, random |
+| 32 | The request key |
 | 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
 | 4 | `max_in_flight`, big-endian `u32` |
 
-The rest is 1164 to 2187 bytes long for ingest and 1156 to 2179 for query.
+The rest is 1196 to 2219 bytes long for ingest and 1188 to 2211 for query.
 
 Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
 ignores its content.
@@ -228,7 +229,7 @@ Rules common to every protocol:
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
 - A request the server cannot answer as asked gets a `Failure` with a
   reason. No failure carries the text of a storage error.
-- A request kind the server does not know is answered `UNSUPPORTED`, which
+- A method the server does not know is answered `UNSUPPORTED`, which
   is how a newer client learns what an older server lacks. A client reads
   a failure or end reason it does not know as one of unknown cause.
 - A peer that breaks a rule is ended with `PROTOCOL`. Past the handshake
@@ -236,11 +237,39 @@ Rules common to every protocol:
   nothing.
 - A request still unanswered when the connection ends has an unknown
   outcome.
+- On the ingest and query listeners, a client follows each request's
+  messages with one `Mac` message, and sends a `Mac` nowhere else. The
+  server runs a request only once its `Mac` verifies; see Request MACs.
 - A front that is stopping closes the connections still in their
   handshake at once. A connection whose handshake completes just then
   gets `End` with `SHUTDOWN` right after the reply. The others get `End`
   with `SHUTDOWN` once the front has answered what it read from them, and
   those still open after the drain timeout are dropped.
+
+### Request MACs
+
+A `Mac`'s tag is BLAKE3 in keyed mode under the connection's request key,
+which the reply carries, over:
+
+| Bytes | Content |
+|---|---|
+| 16 | `taipe request v1` in ASCII |
+| 1 | The method: 1 for a head, 2 for an append, 3 for a search, 4 for a show |
+| 8 | The request's id, little-endian `u64` |
+| 32 | The request's hash |
+
+- The request's hash is BLAKE3 over the request's messages as sent, each
+  with its length prefix: the request message, then, for an append, each
+  of its `AppendData` messages. It does not cover the `Mac`. A length
+  prefix is hashed as it was sent, also when its varint is longer than it
+  needs to be.
+- A request whose messages are not followed by a `Mac`, a `Mac` anywhere
+  else and a tag that is not 32 bytes each break the protocol: the server
+  ends the connection with `PROTOCOL` at once and answers nothing more.
+- A tag that does not verify is found by the worker: that request and
+  every one sent after it get no answer, those sent before it are
+  answered, and the connection ends with `PROTOCOL`, unless it was already
+  ending for another reason ([processes.md](processes.md)).
 
 ### Ingest
 
@@ -256,15 +285,15 @@ Rules common to every protocol:
   exceeds it only stalls.
 - Push-back is the memory budget. A request takes its charge when its
   header is read and gives it back when it is answered: an append the
-  bytes of its lines and 256 for each line, a head request 256 and its
-  path's length. The 256 is about what the server holds for a line, and
-  keeps a header that declares thousands of tiny lines from being cheap.
-  One that does not fit is answered `BUSY` with
-  `retry_after_ms`, and its data is read and dropped. Every later request
-  on the connection gets the same answer until that wait has passed by the
-  server's clock, counted from the first refusal, so that no append is
-  admitted after a refused one. The collector waits, then sends again from
-  the first request refused.
+  bytes of its lines, 256 for each line and the lengths of its path and
+  harness name, a head request 256 and its path's length. The 256 is about
+  what the server holds for a line, and keeps a header that declares
+  thousands of tiny lines from being cheap. One that does not fit is
+  answered `BUSY` with `retry_after_ms`, and its data is read and dropped.
+  Every later request on the connection gets the same answer until that
+  wait has passed by the server's clock, counted from the first refusal,
+  so that no append is admitted after a refused one. The collector waits,
+  then sends again from the first request refused.
 - A connection holding none of the memory budget is always read. One
   holding some is read only below its part, the memory budget split
   evenly between the connections holding some and one more, and only
@@ -279,11 +308,12 @@ Rules common to every protocol:
   connection fences nothing.
 - A connection admitted for an identity ends with `FENCED` each of the
   identity's connections whose hello's timestamp is older than its
-  own. Equal timestamps fence nothing. A server already finishing what it
-  read on as many fenced connections as its cap on connections in all
-  cuts a newly fenced one short instead: it drops what that connection
-  had left to send, and sends the `End` only if the socket takes it at
-  once ([processes.md](processes.md)).
+  own. Equal timestamps fence nothing. A fenced connection is answered
+  what its ACL server answered before the fencing, and no request after.
+  A server already finishing that on as many fenced connections as its
+  cap on connections in all cuts a newly fenced one short instead: it
+  drops what that connection had left to send, and sends the `End` only
+  if the socket takes it at once ([processes.md](processes.md)).
 - After `DENIED` the server ends the connection, since every later request
   would be refused alike.
 - A request to write a topic being archived is answered `UNAVAILABLE`, and
@@ -295,7 +325,12 @@ Rules common to every protocol:
 - `PROTOCOL` covers: a message over the limit or without a known body, an
   id that does not increase, a digest that is not 32 bytes, a path or
   harness name past its cap, an append of the wrong shape, `AppendData`
-  outside an append or past its total, and any other message inside one.
+  outside an append or past its total, any other message inside one, a
+  head, append or `AppendData` message longer than protobuf's encoding of
+  what it holds (a field the server does not know, a field repeated, a
+  field at its default value, a varint or length prefix longer than it
+  needs), an `AppendData` holding other than 65528 bytes or, if fewer are
+  left, the rest, and a `Mac` that breaks a rule of Request MACs.
 - After a connection ends with requests unanswered, the collector reads
   each stream's head again; conditional appends make the resend safe
   ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
@@ -322,8 +357,9 @@ Rules common to every protocol:
   completes its handshake and gets `End` with `BUSY` and a wait. There is
   no cap for a topic.
 - `PROTOCOL` covers: a message over the limit or without a known body, an
-  id that does not increase, a digest that is not 32 bytes, and a request
-  without a field it must have.
+  id that does not increase, a digest that is not 32 bytes, a request
+  without a field it must have, and a `Mac` that breaks a rule of Request
+  MACs.
 
 ### Admin
 

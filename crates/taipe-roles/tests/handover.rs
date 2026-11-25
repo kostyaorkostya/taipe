@@ -1615,8 +1615,15 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
     let now = std::time::Instant::now();
     assert_eq!(worker.tick_alone(now).failed.len(), 1);
     assert_eq!(worker.next_tick(now), config().sync);
+    let keys = taipe_wire::auth::WorkerKeys::new(
+        taipe_wire::auth::VoucherKey::new([4; 32].into()),
+        taipe_wire::auth::ConnectionKeyRoot::new([6; 32].into()),
+    );
     assert_eq!(
-        taipe_ipc::Handler::<taipe_roles::ingest::Ingest>::next_tick(&worker, now),
+        taipe_ipc::Handler::<taipe_roles::ingest::Ingest>::next_tick(
+            &worker.serving(&keys, 1),
+            now
+        ),
         Some(config().sync)
     );
 }

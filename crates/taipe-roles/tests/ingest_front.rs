@@ -154,9 +154,16 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
             recorded: 256,
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
-        acl::Server::new(&mut reader, config, tickets, caps, started)
-            .serve(&mut theirs, INCARNATION, MAX_FRAME)
-            .unwrap();
+        acl::Server::new(
+            &mut reader,
+            config,
+            tickets,
+            support::vouchers(),
+            caps,
+            started,
+        )
+        .serve(&mut theirs, INCARNATION, MAX_FRAME)
+        .unwrap();
     });
     let stream = UnixStream::from_std(ours).unwrap();
     let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
@@ -200,7 +207,13 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
         };
         Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
-            .serve(&mut theirs, INCARNATION, MAX_FRAME)
+            .serve(
+                &mut theirs,
+                &support::worker_keys(),
+                CONFIG.line_ceiling.get(),
+                INCARNATION,
+                MAX_FRAME,
+            )
             .unwrap();
         logs
     });
@@ -302,7 +315,7 @@ async fn shake_at<S: AsyncRead + AsyncWrite>(
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (transport, limits) = loop {
+    let (transport, limits, key) = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -311,7 +324,7 @@ async fn shake_at<S: AsyncRead + AsyncWrite>(
         }
     };
     Collector {
-        client: IngestClient::new(limits),
+        client: IngestClient::new(limits, key),
         limits,
         transport,
         stream,
@@ -1059,9 +1072,30 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
 }
 
 #[test]
-fn a_budget_too_small_for_two_windows_is_refused() {
+fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
+    for line_ceiling in [CONFIG.line_ceiling, NonZeroU64::MIN] {
+        let config = Config {
+            line_ceiling,
+            ..CONFIG
+        };
+        let windows = 2 * config.limits().largest_request() * u64::from(CONFIG.max_in_flight.get());
+        for (memory_budget, refused) in [(windows - 1, true), (windows, false)] {
+            let config = Config {
+                memory_budget,
+                ..config
+            };
+            assert_eq!(
+                matches!(
+                    config.validate(),
+                    Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
+                ),
+                refused,
+                "{config:?}"
+            );
+        }
+    }
     let config = Config {
-        memory_budget: 2 * CONFIG.line_ceiling.get() * u64::from(CONFIG.max_in_flight.get()) - 1,
+        memory_budget: 0,
         ..CONFIG
     };
     compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -1363,7 +1397,12 @@ impl Held {
                     .map(|private| ServerKey::new(Zeroizing::new(private)))
                     .collect(),
             );
-            let server = key_holder::Server::new(keys, support::ticket_key(), CONFIG.limits());
+            let server = key_holder::Server::new(
+                keys,
+                support::ticket_key(),
+                support::connection_key_root(),
+                CONFIG.limits(),
+            );
             let _ = taipe_ipc::serve::<KeyHolder>(
                 &mut theirs,
                 None,
@@ -1438,7 +1477,14 @@ impl HeldAcl {
                 ..acl::Config::default()
             };
             let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
-            let mut server = acl::Server::new(&mut reader, config, tickets, caps, started);
+            let mut server = acl::Server::new(
+                &mut reader,
+                config,
+                tickets,
+                support::vouchers(),
+                caps,
+                started,
+            );
             let _ = taipe_ipc::serve::<Acl>(
                 &mut theirs,
                 None,
@@ -1929,4 +1975,401 @@ async fn past_as_many_fenced_connections_draining_as_it_serves_a_fenced_one_is_c
     assert_eq!(last.event().await, Some(Event::End(Reason::Fenced)));
     assert_eq!(last.event().await, None);
     serving(&front, 1).await;
+}
+
+#[compio::test]
+async fn a_request_read_after_the_admit_fencing_its_connection_goes_unanswered_and_ends_it_as_fenced()
+ {
+    let held = HeldAcl::start().await;
+    let (front, _running) = front_on(&held).await;
+    let arrivals = listen(&front);
+    let (mut older, _) = join(connect(&arrivals, WRITER), held.answered()).await;
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    let mut newer = arrivals.arrive(1);
+    write(&mut newer, &hello).await;
+    assert!(matches!(held.asked().await, acl::Request::Admit(_)));
+    let id = older.client.head(Path::new("/a")).unwrap();
+    older.flush().await;
+    compio::time::sleep(Duration::from_millis(200)).await;
+    held.go.send(()).unwrap();
+    assert!(matches!(
+        held.answered().await,
+        acl::Request::Authorize(acl::Authorize { id: 0, .. })
+    ));
+    assert_eq!(id, 0);
+    assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
+}
+
+#[compio::test]
+async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broken() {
+    let (front, _registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.client = IngestClient::new(
+        collector.limits,
+        auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+    );
+    collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connection_as_broken() {
+    let held = HeldAcl::start().await;
+    let (front, _running) = front_on(&held).await;
+    let arrivals = listen(&front);
+    let (mut collector, admitted) = join(connect(&arrivals, WRITER), held.answered()).await;
+    let forgotten = held.client.call(acl::Closed {
+        connection: admitting(&admitted),
+    });
+    held.answered().await;
+    forgotten.await.unwrap();
+    collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert!(matches!(
+        held.answered().await,
+        acl::Request::Authorize(acl::Authorize { id: 0, .. })
+    ));
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_head_of_a_topic_the_worker_has_no_log_of_is_denied_and_ends_the_connection() {
+    let (front, _registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, OTHER_TOPIC_WRITER).await;
+    let id = collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id,
+            answer: Err(Failure::Denied)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Denied)));
+}
+
+#[compio::test]
+async fn an_append_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broken() {
+    let (front, _registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.client = IngestClient::new(
+        collector.limits,
+        auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+    );
+    collector
+        .client
+        .append(Path::new("/a"), &after(log::Head::empty(0), "one\n"))
+        .unwrap();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_request_the_acl_server_leaves_unanswered_is_unavailable_and_ends_the_connection() {
+    let held = HeldAcl::start().await;
+    let (front, _running) = front_on(&held).await;
+    let arrivals = listen(&front);
+    let (mut collector, _) = join(connect(&arrivals, WRITER), held.answered()).await;
+    drop(held.go);
+    let id = collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id,
+            answer: Err(Failure::Unavailable)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
+}
+
+/// Starts an ingest ACL server reading `registry()` that issues vouchers
+/// already expired.
+async fn expiring_acl() -> Client<Acl> {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let registry = registry();
+    let started = jiff::Timestamp::now();
+    thread::spawn(move || {
+        let mut reader = registry.reader();
+        let config = acl::Config {
+            accesses: vec![Access::Write],
+            ..acl::Config::default()
+        };
+        let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
+        let caps = caps(&CONFIG);
+        let mut server = acl::Server::new(
+            &mut reader,
+            config,
+            tickets,
+            support::vouchers(),
+            caps,
+            started,
+        );
+        let _ = taipe_ipc::serve::<Acl>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| match request {
+                acl::Request::Authorize(authorize) => reply.answer(authorize, |authorize| {
+                    let voucher = server.authorize_at(&authorize, Monotonic::now())?;
+                    Ok(support::voucher_key().issue(auth::Authorized {
+                        expiry: 0,
+                        ..voucher.authorized
+                    }))
+                }),
+                request => acl::dispatch(&mut server, request, reply),
+            },
+        );
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    client
+}
+
+#[compio::test]
+async fn a_request_whose_voucher_expired_is_unavailable_and_the_connection_stays_open() {
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let (front, _running) = front_holding(
+        CONFIG,
+        vec![public(SERVER)],
+        key_holder,
+        expiring_acl().await,
+    )
+    .await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    let id = collector.client.head(Path::new("/a")).unwrap();
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id,
+            answer: Err(Failure::Unavailable)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn an_append_that_does_not_chain_to_its_after_is_answered_corrupt() {
+    let (front, _registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    let mut corrupt = after(log::Head::empty(0), "one\n");
+    corrupt.after = log::Digest::of(b"another chain");
+    let id = collector.client.append(Path::new("/a"), &corrupt).unwrap();
+    collector.flush().await;
+    let Some(Event::Append {
+        id: answered,
+        answer: Err(AppendFailure::Corrupt(found)),
+    }) = collector.event().await
+    else {
+        panic!("not corrupt");
+    };
+    assert_eq!((answered, found.claimed), (id, corrupt.after));
+}
+
+#[compio::test]
+async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_ends_the_connection() {
+    for append in [false, true] {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let served = thread::spawn(move || {
+            let _ =
+                taipe_ipc::serve::<Ingest>(&mut theirs, None, INCARNATION, MAX_FRAME, |_, _| {
+                    Err(taipe_ipc::Error::Closed)
+                });
+            MemoryLogs::default()
+        });
+        let (front, _running) = front_over(UnixStream::from_std(ours).unwrap(), served).await;
+        let arrivals = listen(&front);
+        let mut collector = connect(&arrivals, WRITER).await;
+        let id = if append {
+            let one = after(log::Head::empty(0), "one\n");
+            collector.client.append(Path::new("/a"), &one).unwrap()
+        } else {
+            collector.client.head(Path::new("/a")).unwrap()
+        };
+        collector.flush().await;
+        let answered = collector.event().await;
+        if append {
+            assert_eq!(
+                answered,
+                Some(Event::Append {
+                    id,
+                    answer: Err(AppendFailure::Failure(Failure::Unavailable))
+                })
+            );
+        } else {
+            assert_eq!(
+                answered,
+                Some(Event::Head {
+                    id,
+                    answer: Err(Failure::Unavailable)
+                })
+            );
+        }
+        assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
+    }
+}
+
+/// Starts a worker that answers each head `Ok(None)` and the appends with
+/// `appends` in turn, and sends the test each request it is asked.
+fn scripted_worker(
+    mut appends: Vec<Result<ingest::Stored, ingest::AppendError>>,
+) -> (
+    UnixStream,
+    Served,
+    std::sync::mpsc::Receiver<ingest::Request>,
+) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (asked, asks) = std::sync::mpsc::channel();
+    appends.reverse();
+    let served = thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Ingest>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| {
+                let _ = asked.send(request.clone());
+                match request {
+                    ingest::Request::Head(head) => reply.answer(head, |_| Ok(None)),
+                    ingest::Request::Append(append) => {
+                        let answer = appends.pop().expect("an answer for each append");
+                        reply.answer(append, |_| answer)
+                    }
+                    ingest::Request::Train(train) => {
+                        reply.answer(train, |_| Err(ingest::TrainError::NotDue))
+                    }
+                }
+            },
+        );
+        MemoryLogs::default()
+    });
+    (UnixStream::from_std(ours).unwrap(), served, asks)
+}
+
+#[compio::test]
+async fn an_append_its_worker_cannot_store_is_unavailable_and_the_connection_stays_open() {
+    let (stream, served, _asks) = scripted_worker(vec![
+        Err(ingest::AppendError::InvalidStub { kept: 2, len: 1 }),
+        Err(ingest::LogError::Storage("gone".to_owned()).into()),
+    ]);
+    let (front, _running) = front_over(stream, served).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    let one = after(log::Head::empty(0), "one\n");
+    let ids = [
+        collector.client.append(Path::new("/a"), &one).unwrap(),
+        collector.client.append(Path::new("/a"), &one).unwrap(),
+    ];
+    collector.client.finish();
+    collector.flush().await;
+    for id in ids {
+        assert_eq!(
+            collector.event().await,
+            Some(Event::Append {
+                id,
+                answer: Err(AppendFailure::Failure(Failure::Unavailable))
+            })
+        );
+    }
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+}
+
+/// Starts an ingest ACL server reading `registry()` that refuses every head
+/// with id 0.
+async fn refusing_acl() -> Client<Acl> {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let registry = registry();
+    let started = jiff::Timestamp::now();
+    thread::spawn(move || {
+        let mut reader = registry.reader();
+        let config = acl::Config {
+            accesses: vec![Access::Write],
+            ..acl::Config::default()
+        };
+        let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
+        let mut server = acl::Server::new(
+            &mut reader,
+            config,
+            tickets,
+            support::vouchers(),
+            caps(&CONFIG),
+            started,
+        );
+        let _ = taipe_ipc::serve::<Acl>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| match request {
+                acl::Request::Authorize(authorize)
+                    if authorize.id == 0 && authorize.method == auth::Method::Head =>
+                {
+                    reply.answer(authorize, |_| Err(acl::Unauthorized::Refused))
+                }
+                request => acl::dispatch(&mut server, request, reply),
+            },
+        );
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    client
+}
+
+#[compio::test]
+async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_worker() {
+    let committed = ingest::Stored {
+        appended: Appended::Committed(log::Head::empty(0)),
+        trainable: None,
+    };
+    let (stream, served, asks) = scripted_worker(vec![Ok(committed)]);
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    let _running = Running {
+        served,
+        driver: compio::runtime::spawn(driver),
+    };
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let acl = refusing_acl().await;
+    let front = Rc::new(Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap());
+    let arrivals = listen(&front);
+    let mut refused = connect(&arrivals, WRITER).await;
+    refused.client.head(Path::new("/a")).unwrap();
+    refused.client.head(Path::new("/a")).unwrap();
+    refused.flush().await;
+    assert_eq!(refused.event().await, Some(Event::End(Reason::Protocol)));
+
+    let mut collector = connect(&arrivals, WRITER).await;
+    let one = after(log::Head::empty(0), "one\n");
+    let id = collector.client.append(Path::new("/a"), &one).unwrap();
+    collector.flush().await;
+    assert!(matches!(
+        collector.event().await,
+        Some(Event::Append { id: answered, answer: Ok(_) }) if answered == id
+    ));
+    let asked: Vec<_> = asks.try_iter().collect();
+    assert!(
+        matches!(asked[..], [ingest::Request::Append(_)]),
+        "{asked:?}"
+    );
 }

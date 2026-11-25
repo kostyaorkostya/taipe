@@ -1,6 +1,6 @@
 //! Messages: protobuf messages, each prefixed with its length as a varint.
 
-use bytes::{Buf, BytesMut};
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 
 /// Longest a message may be, prefix excluded.
@@ -14,6 +14,24 @@ pub enum Error {
     Decode(#[from] prost::DecodeError),
     #[error("the stream ends inside a message")]
     Truncated,
+}
+
+/// A message with its bytes as they arrived, prefix included.
+pub struct Framed<M> {
+    pub message: M,
+    pub bytes: Bytes,
+}
+
+impl<M: Message> Framed<M> {
+    /// Returns whether its bytes are no more than protobuf's encoding of
+    /// the message: no field it does not know, holds twice or holds at its
+    /// default value, and no varint, the prefix's included, longer than it
+    /// needs.
+    #[must_use]
+    pub fn is_minimal(&self) -> bool {
+        let len = self.message.encoded_len();
+        self.bytes.len() == prost::encoding::encoded_len_varint(len as u64) + len
+    }
 }
 
 /// Splits a byte stream into messages, refusing any message longer than
@@ -47,6 +65,16 @@ impl MessageReader {
     /// than [`MAX_MESSAGE`], and [`Error::Decode`] if its bytes are not one
     /// `M`.
     pub fn next_message<M: Message + Default>(&mut self) -> Result<Option<M>, Error> {
+        Ok(self.next_framed()?.map(|framed| framed.message))
+    }
+
+    /// Returns the next whole message, as [`Self::next_message`] does, with
+    /// its bytes as they arrived, prefix included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::next_message`].
+    pub fn next_framed<M: Message + Default>(&mut self) -> Result<Option<Framed<M>>, Error> {
         let Some((prefix, len)) = self.prefix()? else {
             return Ok(None);
         };
@@ -54,8 +82,9 @@ impl MessageReader {
             self.buf.reserve(prefix + len - self.buf.len());
             return Ok(None);
         }
-        self.buf.advance(prefix);
-        Ok(Some(M::decode(self.buf.split_to(len).freeze())?))
+        let bytes = self.buf.split_to(prefix + len).freeze();
+        let message = M::decode(bytes.slice(prefix..))?;
+        Ok(Some(Framed { message, bytes }))
     }
 
     /// Checks that the stream ended between messages.

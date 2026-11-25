@@ -5,7 +5,9 @@ use taipe_core::search::{
     TextPosition,
 };
 
-use super::{ReadError, Show, ShowError};
+use taipe_wire::query::ShowArgs;
+
+use super::{ReadError, ShowError};
 
 /// An entry of the stream around the named one, with the docs the index
 /// holds for it, or `None` if it does not hold the entry.
@@ -34,83 +36,81 @@ impl Cost {
     }
 }
 
-impl Show {
-    /// Builds what the request shows of `around`, the entries of `stream`
-    /// read around the named one, which is at `named`, in stream order,
-    /// reading the texts it shows from `index`. `ends` says whether the read
-    /// reached the generation's start and its end.
-    ///
-    /// The named entry comes first, then the entries around it nearest first,
-    /// alternating before and after, until either side has as many as asked,
-    /// reaches an entry the index does not hold, or one does not fit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ShowError::Stale`] if the index does not hold the named
-    /// entry, or no longer holds one it shows, [`ShowError::Invalid`] if the
-    /// request asks for more context than [`MAX_CONTEXT`] or starts its text
-    /// where it has none, and [`ShowError::Read`] if `index` fails.
-    pub(super) fn shown(
-        &self,
-        stream: StreamId,
-        around: &[Around],
-        named: usize,
-        ends: (bool, bool),
-        index: &dyn IndexRead,
-    ) -> Result<Shown, ShowError> {
-        if self.before > MAX_CONTEXT || self.after > MAX_CONTEXT {
-            return Err(ShowError::Invalid(format!(
-                "context of {} before and {} after exceeds {MAX_CONTEXT} on a side",
-                self.before, self.after
-            )));
-        }
-        let shown = &around[named];
-        let docs = shown.docs.as_ref().ok_or(ShowError::Stale)?;
-        let from = Around::start(docs, self.from)?;
-        let path = stream.path.as_os_str().len();
-        let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + path);
-        let (named_entry, mut used) = shown
-            .fill(docs, from, ENTRY_BYTES.min(budget), true, index)?
-            .expect("the named entry is always shown");
-        let mut before = Side::new(self.before, ends.0, |i| i.checked_sub(1), around, named);
-        let mut after = Side::new(self.after, ends.1, |i| i.checked_add(1), around, named);
-        let (mut earlier, mut later) = (Vec::new(), Vec::new());
-        let mut turn_before = true;
-        while before.open || after.open {
-            let (side, list) = if turn_before && before.open || !after.open {
-                (&mut before, &mut earlier)
-            } else {
-                (&mut after, &mut later)
-            };
-            turn_before.toggle();
-            let Some(i) = side.next(around, named) else {
-                continue;
-            };
-            let docs = around[i]
-                .docs
-                .as_ref()
-                .expect("a side stops at an entry not held");
-            let limit = CONTEXT_BYTES.min(budget.saturating_sub(used));
-            match around[i].fill(docs, (0, 0), limit, false, index)? {
-                Some((entry, cost)) => {
-                    list.push(entry);
-                    used += cost;
-                    side.taken(i, around);
-                }
-                None => side.stop(true),
-            }
-        }
-        earlier.reverse();
-        earlier.push(named_entry);
-        earlier.append(&mut later);
-        Ok(Shown {
-            stream,
-            generation: shown.entry.generation,
-            entries: earlier,
-            more_before: before.more,
-            more_after: after.more,
-        })
+/// Builds what `show` shows of `around`, the entries of `stream`
+/// read around the named one, which is at `named`, in stream order,
+/// reading the texts it shows from `index`. `ends` says whether the read
+/// reached the generation's start and its end.
+///
+/// The named entry comes first, then the entries around it nearest first,
+/// alternating before and after, until either side has as many as asked,
+/// reaches an entry the index does not hold, or one does not fit.
+///
+/// # Errors
+///
+/// Returns [`ShowError::Stale`] if the index does not hold the named
+/// entry, or no longer holds one it shows, [`ShowError::Invalid`] if the
+/// request asks for more context than [`MAX_CONTEXT`] or starts its text
+/// where it has none, and [`ShowError::Read`] if `index` fails.
+pub(super) fn shown(
+    show: &ShowArgs,
+    stream: StreamId,
+    around: &[Around],
+    named: usize,
+    ends: (bool, bool),
+    index: &dyn IndexRead,
+) -> Result<Shown, ShowError> {
+    if show.before > MAX_CONTEXT || show.after > MAX_CONTEXT {
+        return Err(ShowError::Invalid(format!(
+            "context of {} before and {} after exceeds {MAX_CONTEXT} on a side",
+            show.before, show.after
+        )));
     }
+    let shown = &around[named];
+    let docs = shown.docs.as_ref().ok_or(ShowError::Stale)?;
+    let from = Around::start(docs, show.from)?;
+    let path = stream.path.as_os_str().len();
+    let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + path);
+    let (named_entry, mut used) = shown
+        .fill(docs, from, ENTRY_BYTES.min(budget), true, index)?
+        .expect("the named entry is always shown");
+    let mut before = Side::new(show.before, ends.0, |i| i.checked_sub(1), around, named);
+    let mut after = Side::new(show.after, ends.1, |i| i.checked_add(1), around, named);
+    let (mut earlier, mut later) = (Vec::new(), Vec::new());
+    let mut turn_before = true;
+    while before.open || after.open {
+        let (side, list) = if turn_before && before.open || !after.open {
+            (&mut before, &mut earlier)
+        } else {
+            (&mut after, &mut later)
+        };
+        turn_before.toggle();
+        let Some(i) = side.next(around, named) else {
+            continue;
+        };
+        let docs = around[i]
+            .docs
+            .as_ref()
+            .expect("a side stops at an entry not held");
+        let limit = CONTEXT_BYTES.min(budget.saturating_sub(used));
+        match around[i].fill(docs, (0, 0), limit, false, index)? {
+            Some((entry, cost)) => {
+                list.push(entry);
+                used += cost;
+                side.taken(i, around);
+            }
+            None => side.stop(true),
+        }
+    }
+    earlier.reverse();
+    earlier.push(named_entry);
+    earlier.append(&mut later);
+    Ok(Shown {
+        stream,
+        generation: shown.entry.generation,
+        entries: earlier,
+        more_before: before.more,
+        more_after: after.more,
+    })
 }
 
 /// How far one side of the named entry has been shown.

@@ -21,8 +21,8 @@ use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_roles::key_holder;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
-use taipe_wire::auth::TicketKey;
-use taipe_wire::noise::{KEY_LEN, Limits, ServerKey, ServerKeys};
+use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
+use taipe_wire::noise::{KEY_LEN, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
@@ -47,6 +47,8 @@ pub(crate) mod fds {
     pub const PREVIOUS_KEY: &str = "previous-key";
     pub const PUBLIC_KEYS: &str = "public-keys";
     pub const TICKET_KEY: &str = "ticket-key";
+    pub const VOUCHER_KEY: &str = "voucher-key";
+    pub const CONNECTION_KEY_ROOT: &str = "connection-key-root";
     pub const LISTENER: &str = "listener";
     pub const WORKER: &str = "worker";
     pub const ACL: &str = "acl";
@@ -180,10 +182,12 @@ impl Child {
             }
             Process::IngestWorker => {
                 let frame = self.config.ingest_frame();
+                let keys = self.take_worker_keys()?;
                 let mut front = self.fds.take_stream(fds::FRONT)?;
                 crate::ingest(
                     self.config.into_ingest_worker(),
                     &mut front,
+                    &keys,
                     self.incarnation,
                     frame,
                 )?;
@@ -192,6 +196,7 @@ impl Child {
             Process::IngestAcl | Process::QueryAcl => self.run_acl(),
             Process::IngestKeyHolder | Process::QueryKeyHolder => self.run_key_holder(),
             Process::QueryWorker => {
+                let keys = self.take_worker_keys()?;
                 let lanes = (0..self.config.query.worker.lanes.get())
                     .map(|lane| {
                         let front = self.fds.take_stream(&fds::lane(fds::FRONT, lane))?;
@@ -201,6 +206,7 @@ impl Child {
                 crate::query(
                     &self.config.into_query_worker(),
                     lanes,
+                    &keys,
                     self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
                 )?;
@@ -259,7 +265,8 @@ impl Child {
     }
 
     fn run_acl(mut self) -> Result<(), ChildError> {
-        let ticket_key = self.take_ticket_key()?;
+        let ticket_key = TicketKey::new(self.take_group_key(fds::TICKET_KEY)?);
+        let voucher_key = VoucherKey::new(self.take_group_key(fds::VOUCHER_KEY)?);
         let primary = env::var(SERVER_KEY_VAR)
             .ok()
             .and_then(|hex| <[u8; KEY_LEN]>::from_hex(hex).ok())
@@ -273,6 +280,7 @@ impl Child {
         crate::acl(
             config,
             ticket_key,
+            voucher_key,
             primary,
             &mut front,
             self.incarnation,
@@ -283,15 +291,18 @@ impl Child {
 
     fn run_key_holder(mut self) -> Result<(), ChildError> {
         let keys = self.take_keys()?;
-        let ticket_key = self.take_ticket_key()?;
+        let ticket_key = TicketKey::new(self.take_group_key(fds::TICKET_KEY)?);
+        let root = ConnectionKeyRoot::new(self.take_group_key(fds::CONNECTION_KEY_ROOT)?);
         let mut front = self.fds.take_stream(fds::FRONT)?;
         let incarnation = self.incarnation;
         if self.process == Process::IngestKeyHolder {
             let limits = self.config.into_ingest_key_holder();
-            serve_key_holder(keys, ticket_key, limits, &mut front, incarnation)?;
+            let server = key_holder::Server::new(keys, ticket_key, root, limits);
+            server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         } else {
             let limits = self.config.into_query_key_holder();
-            serve_key_holder(keys, ticket_key, limits, &mut front, incarnation)?;
+            let server = key_holder::Server::new(keys, ticket_key, root, limits);
+            server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         }
         Ok(())
     }
@@ -433,36 +444,32 @@ impl Child {
         Ok(file)
     }
 
-    fn take_ticket_key(&mut self) -> Result<TicketKey, ChildError> {
-        let file = self.take_sealed(fds::TICKET_KEY)?;
-        if file.metadata()?.len() != TicketKey::LEN as u64 {
-            return Err(ChildError::Size(fds::TICKET_KEY));
+    /// Takes the key of `LEN` bytes drawn for this start of the group, in
+    /// the memfd named `name`.
+    fn take_group_key<const LEN: usize>(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Zeroizing<[u8; LEN]>, ChildError> {
+        let file = self.take_sealed(name)?;
+        if file.metadata()?.len() != LEN as u64 {
+            return Err(ChildError::Size(name));
         }
-        let mut key = Zeroizing::new([0; TicketKey::LEN]);
+        let mut key = Zeroizing::new([0; LEN]);
         file.read_exact_at(key.as_mut_slice(), 0)?;
-        Ok(TicketKey::new(key))
+        Ok(key)
+    }
+
+    /// Takes the keys a worker checks its front's requests with.
+    fn take_worker_keys(&mut self) -> Result<WorkerKeys, ChildError> {
+        let voucher = VoucherKey::new(self.take_group_key(fds::VOUCHER_KEY)?);
+        let root = ConnectionKeyRoot::new(self.take_group_key(fds::CONNECTION_KEY_ROOT)?);
+        Ok(WorkerKeys::new(voucher, root))
     }
 
     fn take_cancels(&mut self, lane: usize) -> Result<Cancels, ChildError> {
         let table = self.fds.take_file(&fds::lane(fds::CANCELS, lane))?;
         Ok(Cancels::new(SharedTable::map(&table, CANCEL_SLOTS)?))
     }
-}
-
-/// Serves a key holder with `keys` and `ticket_key` whose replies announce
-/// `limits` on `front` until the front closes it.
-fn serve_key_holder<L: Limits>(
-    keys: ServerKeys,
-    ticket_key: TicketKey,
-    limits: L,
-    front: &mut UnixStream,
-    incarnation: IncarnationId,
-) -> Result<(), taipe_ipc::Error> {
-    key_holder::Server::new(keys, ticket_key, limits).serve(
-        front,
-        incarnation,
-        ServerConfig::CHANNEL_FRAME,
-    )
 }
 
 /// Reads all of `file` from its start, without moving the offset it shares

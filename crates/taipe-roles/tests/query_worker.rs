@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+use std::io;
 use std::ops::Range;
 use std::os::unix::net;
+use std::sync::{LazyLock, Once};
 
 use bytes::Bytes;
 use std::thread;
@@ -12,17 +15,28 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::{
-    self, Digest, Entry, EntryMeta, Harness, Kept, Line, LogRead, LogWrite, Lsn, MemoryLog,
-    ReadLimit, StorageError, StreamId, TopicId, Unredacted,
+    self, Digest, Entry, EntryMeta, Harness, IdentityId, Kept, Line, LogRead, LogWrite, Lsn,
+    MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
     CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Interrupt, MAX_CONTEXT, MemoryReaders, Page,
     Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
-use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
+use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
+use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
+use taipe_roles::Unchecked;
 use taipe_roles::query::{
-    Queries, ReadError, Search, SearchError, Service, Show, ShowError, Worker,
+    Queries, ReadError, Search, SearchBudgets, SearchError, Service, Show, ShowError, Worker,
 };
+use taipe_wire::auth::Method;
+use taipe_wire::auth::{
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Sent, VoucherKey, WorkerKeys,
+};
+use taipe_wire::message::write_message;
+use taipe_wire::query::{
+    self as wire, CursorBytes, QueryClient, QueryServer, SearchArgs, ShowArgs,
+};
+use zeroize::Zeroizing;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -107,8 +121,127 @@ fn indexed(log: MemoryLog) -> MemoryReaders {
     worker_over(log, Some(index))
 }
 
-fn search(terms: &[&str]) -> Search {
-    Search {
+const CONNECTION: ConnectionId = ConnectionId([2; ConnectionId::LEN]);
+const BUDGETS: SearchBudgets = SearchBudgets {
+    default: Duration::from_secs(2),
+    least: Duration::from_millis(100),
+    most: Duration::from_secs(5),
+};
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
+}
+
+static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
+
+/// Returns the request `send` makes a query CLI send, as its front reads it.
+fn sent(send: impl FnOnce(&mut QueryClient)) -> Sent {
+    let limits = wire::Limits { max_in_flight: 1 };
+    let mut client = QueryClient::new(limits, root().request_key(CONNECTION));
+    send(&mut client);
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let mut server = QueryServer::new(limits);
+    server.push(&bytes);
+    server.next_request().unwrap().unwrap().sent().clone()
+}
+
+/// Returns `sent` as its front forwards it to the worker of `topic`, under
+/// a voucher expiring at `expiry`.
+fn forwarded(sent: Sent, topic: TopicId, expiry: u64) -> Forwarded {
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([1; 16]),
+        topic,
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry,
+    });
+    Forwarded::new(voucher, sent)
+}
+
+/// A search as a test asks it: of `query` in `topic`.
+struct Searching {
+    topic: TopicId,
+    query: Query,
+}
+
+impl From<Searching> for Search {
+    fn from(Searching { topic, query }: Searching) -> Self {
+        let args = SearchArgs {
+            query: Query {
+                terms: query.terms,
+                exclude: query.exclude,
+                filter: query.filter,
+                order: query.order,
+                collapse: query.collapse,
+                limit: query.limit,
+                after: query.after.map(CursorBytes::from),
+                exclude_entries: query.exclude_entries,
+                exclude_texts: query.exclude_texts,
+            },
+            budget: None,
+        };
+        let sent = sent(|client| {
+            client.search(&args).unwrap();
+        });
+        Search {
+            forwarded: forwarded(sent, topic, u64::MAX),
+        }
+    }
+}
+
+/// A show as a test asks it: of `entry` in `topic`.
+struct Showing {
+    topic: TopicId,
+    entry: EntryRef,
+    before: u32,
+    after: u32,
+    from: Option<TextPosition>,
+}
+
+impl From<Showing> for Show {
+    fn from(showing: Showing) -> Self {
+        let args = ShowArgs {
+            entry: showing.entry,
+            before: showing.before,
+            after: showing.after,
+            from: showing.from,
+        };
+        let sent = sent(|client| {
+            client.show(&args).unwrap();
+        });
+        Show {
+            forwarded: forwarded(sent, showing.topic, u64::MAX),
+        }
+    }
+}
+
+/// What the tests ask a worker serving its front, with the tests' keys and
+/// budgets.
+trait Asked {
+    fn search(&mut self, search: Searching, interrupt: &Interrupt) -> Result<Page, SearchError>;
+    fn show(&mut self, show: Showing) -> Result<Shown, ShowError>;
+}
+
+impl Asked for Worker<'_> {
+    fn search(&mut self, search: Searching, interrupt: &Interrupt) -> Result<Page, SearchError> {
+        self.serving(&KEYS, BUDGETS)
+            .search(search.into(), interrupt)
+    }
+
+    fn show(&mut self, show: Showing) -> Result<Shown, ShowError> {
+        self.serving(&KEYS, BUDGETS).show(show.into())
+    }
+}
+
+fn search(terms: &[&str]) -> Searching {
+    Searching {
         topic: TOPIC,
         query: Query {
             terms: terms.iter().map(|&term| term.to_owned()).collect(),
@@ -117,8 +250,8 @@ fn search(terms: &[&str]) -> Search {
     }
 }
 
-fn show(entry: EntryRef, before: u32, after: u32) -> Show {
-    Show {
+fn show(entry: EntryRef, before: u32, after: u32) -> Showing {
+    Showing {
         topic: TOPIC,
         entry,
         before,
@@ -205,6 +338,171 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
     let mut indexed = self::readers(STREAMS, true);
     let entry = hit(&mut Worker::new(&mut indexed), "alpha5");
     assert_eq!(worker.show(show(entry, 0, 0)), Err(ShowError::NotIndexed));
+}
+
+/// Returns `body` as a client on `CONNECTION` sends it, as request 0 of
+/// `method`, as its front reads it.
+fn raw_sent(body: query_request::Body, method: Method) -> Sent {
+    let mut bytes = Vec::new();
+    let message = QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id: 0,
+            body: Some(body),
+        })),
+    };
+    write_message(&mut bytes, &message).unwrap();
+    let placeholder = QueryClientMessage {
+        body: Some(query_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::from_static(&[0; 32]),
+        })),
+    };
+    write_message(&mut bytes, &placeholder).unwrap();
+    let mut server = QueryServer::new(wire::Limits { max_in_flight: 1 });
+    server.push(&bytes);
+    let sent = server.next_request().unwrap().unwrap().sent().clone();
+    Sent {
+        method,
+        mac: root().request_key(CONNECTION).mac(method, 0, &sent.hash),
+        ..sent
+    }
+}
+
+/// Returns a search of `request` as its front forwards it to the worker
+/// of `TOPIC`.
+fn raw_search(request: v1::SearchRequest) -> Search {
+    let sent = raw_sent(query_request::Body::Search(request), Method::Search);
+    Search {
+        forwarded: forwarded(sent, TOPIC, u64::MAX),
+    }
+}
+
+#[test]
+fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
+    let mut readers = readers(STREAMS, true);
+    let unset = raw_search(v1::SearchRequest {
+        limit: 10,
+        ..v1::SearchRequest::default()
+    });
+    assert_eq!(
+        Worker::new(&mut readers)
+            .serving(&KEYS, BUDGETS)
+            .search(unset, &Interrupt::NEVER),
+        Err(SearchError::Invalid("the order is unset".to_owned()))
+    );
+}
+
+#[test]
+fn a_search_stops_once_its_budget_from_its_voucher_has_passed() {
+    let mut readers = readers(STREAMS, true);
+    let mut search = Search::from(search(&["alpha5"]));
+    let expiry = Monotonic::now().0 + 1_000_000_000;
+    search.forwarded.voucher = voucher_key().issue(taipe_wire::auth::Authorized {
+        expiry,
+        ..search.forwarded.voucher.authorized
+    });
+    assert_eq!(
+        Worker::new(&mut readers)
+            .serving(&KEYS, BUDGETS)
+            .search(search, &Interrupt::NEVER),
+        Err(SearchError::Interrupted)
+    );
+}
+
+thread_local! {
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes what is logged on a thread to that thread's [`LOGGED`].
+struct ThreadLog;
+
+impl io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `run`, and returns what it logged.
+fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
+    static SUBSCRIBED: Once = Once::new();
+    SUBSCRIBED.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LOGGED.with_borrow_mut(Vec::clear);
+    let ran = run();
+    let logged = LOGGED.with_borrow_mut(std::mem::take);
+    (ran, String::from_utf8(logged).unwrap())
+}
+
+/// Asserts that `logged` reports a failed check at `level` alone.
+fn failed_a_check_at(logged: &str, level: &str) {
+    assert!(
+        logged.contains("a forwarded request failed a check"),
+        "{logged}"
+    );
+    let other = if level == "ERROR" { "DEBUG" } else { "ERROR" };
+    assert!(
+        logged.contains(level) && !logged.contains(other),
+        "{logged}"
+    );
+}
+
+#[test]
+fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by_whose_doing_it_is()
+{
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(&mut readers);
+    let mut forged = Search::from(search(&["alpha5"]));
+    forged.forwarded.voucher.authorized.topic = OTHER;
+    let mut bad_mac = Search::from(search(&["alpha5"]));
+    bad_mac.forwarded.mac[0] ^= 1;
+    for (request, level) in [(forged, "ERROR"), (bad_mac, "DEBUG")] {
+        let (searched, logged) = reported(|| {
+            worker
+                .serving(&KEYS, BUDGETS)
+                .search(request, &Interrupt::NEVER)
+        });
+        assert_eq!(searched, Err(SearchError::Unchecked(Unchecked::Rejected)));
+        failed_a_check_at(&logged, level);
+    }
+
+    let entry = hit(&mut worker, "alpha5");
+    let mut expired = Show::from(show(entry, 0, 0));
+    expired.forwarded.voucher = voucher_key().issue(taipe_wire::auth::Authorized {
+        expiry: Monotonic::now().0,
+        ..expired.forwarded.voucher.authorized
+    });
+    let (shown, logged) = reported(|| worker.serving(&KEYS, BUDGETS).show(expired));
+    assert_eq!(shown, Err(ShowError::Unchecked(Unchecked::Expired)));
+    failed_a_check_at(&logged, "DEBUG");
+
+    let no_entry = raw_sent(
+        query_request::Body::Show(v1::ShowRequest::default()),
+        Method::Show,
+    );
+    let mut twice = no_entry.bytes.to_vec();
+    twice.extend_from_slice(&no_entry.bytes);
+    let twice = Sent {
+        bytes: Bytes::from(twice),
+        ..no_entry.clone()
+    };
+    for (sent, level) in [(no_entry, "DEBUG"), (twice, "ERROR")] {
+        let show = Show {
+            forwarded: forwarded(sent, TOPIC, u64::MAX),
+        };
+        let (shown, logged) = reported(|| worker.serving(&KEYS, BUDGETS).show(show));
+        assert_eq!(shown, Err(ShowError::Unchecked(Unchecked::Rejected)));
+        failed_a_check_at(&logged, level);
+    }
 }
 
 #[test]
@@ -517,7 +815,7 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers).serve(&mut theirs, None, INCARNATION, MAX_FRAME)
+        Worker::new(&mut readers).serve(&mut theirs, None, &KEYS, BUDGETS, INCARNATION, MAX_FRAME)
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -525,9 +823,13 @@ async fn search_and_show_answer_over_the_channel() {
             .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let page = client.call(search(&["beta2"])).await.unwrap().unwrap();
+    let page = client
+        .call(Search::from(search(&["beta2"])))
+        .await
+        .unwrap()
+        .unwrap();
     let shown = client
-        .call(show(page.hits[0].entry, 1, 1))
+        .call(Show::from(show(page.hits[0].entry, 1, 1)))
         .await
         .unwrap()
         .unwrap();
@@ -555,7 +857,14 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
         let cancels = cancels.clone();
         move || {
             let mut readers = readers(STREAMS, true);
-            Worker::new(&mut readers).serve(&mut theirs, Some(&cancels), INCARNATION, MAX_FRAME)
+            Worker::new(&mut readers).serve(
+                &mut theirs,
+                Some(&cancels),
+                &KEYS,
+                BUDGETS,
+                INCARNATION,
+                MAX_FRAME,
+            )
         }
     });
     let (client, driver) = Client::<Queries>::connect_cancellable(
@@ -572,12 +881,14 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
         .checked_sub(Duration::from_millis(1))
         .unwrap();
     assert!(matches!(
-        client.call_by(search(&["beta2"]), passed).await,
+        client
+            .call_by(Search::from(search(&["beta2"])), passed)
+            .await,
         Err(Error::Unanswered(Unanswered::Expired))
     ));
     let later = Instant::now() + Duration::from_secs(60);
     let page = client
-        .call_by(search(&["beta2"]), later)
+        .call_by(Search::from(search(&["beta2"])), later)
         .await
         .unwrap()
         .unwrap();
@@ -630,7 +941,7 @@ fn paging_through_a_long_entry_reads_it_whole() {
     let mut from = None;
     loop {
         let shown = worker
-            .show(Show {
+            .show(Showing {
                 from,
                 ..show(named, 1, 1)
             })
@@ -689,7 +1000,7 @@ fn show_refuses_a_place_outside_the_entrys_text() {
     let mut worker = Worker::new(&mut readers);
     let named = hit(&mut worker, "héllo");
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
-        let refused = worker.show(Show {
+        let refused = worker.show(Showing {
             from: Some(TextPosition { doc, offset }),
             ..show(named, 0, 0)
         });
@@ -699,7 +1010,7 @@ fn show_refuses_a_place_outside_the_entrys_text() {
         );
     }
     let shown = worker
-        .show(Show {
+        .show(Showing {
             from: Some(TextPosition { doc: 0, offset: 3 }),
             ..show(named, 0, 0)
         })
@@ -733,7 +1044,7 @@ impl Parser for Many {
 
 #[test]
 fn the_largest_show_fits_one_message() {
-    use taipe_wire::query::{Event, Limits, QueryClient, QueryServer, Request, ShowArgs};
+    use taipe_wire::query::{Event, Limits, Request};
 
     let mut log = MemoryLog::new(TOPIC);
     let path = "p".repeat(4096);
@@ -754,7 +1065,7 @@ fn the_largest_show_fits_one_message() {
     assert!(shown.entries.len() > 1);
 
     let limits = Limits { max_in_flight: 1 };
-    let mut client = QueryClient::new(limits);
+    let mut client = QueryClient::new(limits, root().request_key(CONNECTION));
     let mut server = QueryServer::new(limits);
     let mut bytes = Vec::new();
     client
@@ -792,7 +1103,7 @@ fn a_cursor_of_another_order_is_refused() {
     };
     let page = worker
         .search(
-            Search {
+            Searching {
                 topic: TOPIC,
                 query: newest.clone(),
             },
@@ -806,7 +1117,7 @@ fn a_cursor_of_another_order_is_refused() {
     };
     assert_eq!(
         worker.search(
-            Search {
+            Searching {
                 topic: TOPIC,
                 query: oldest,
             },

@@ -1,17 +1,37 @@
 #![no_main]
 
+use std::os::unix::ffi::OsStrExt;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{Appended, Head, Line};
+use taipe_core::log::{Appended, Head, IdentityId, Line, TopicId};
 use taipe_proto::ingest::v1::{IngestServerMessage, ingest_server_message};
-use taipe_wire::ingest::{AppendReply, Budget, HeadReply, IngestServer, Limits, Reason, Request};
+use taipe_wire::auth::{
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
+};
+use taipe_wire::ingest::{
+    AppendReply, Budget, HeadReply, IngestServer, Limits, Reason, Request, open_append, open_head,
+};
 use taipe_wire::message::MessageReader;
+use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits {
     line_ceiling: 4096,
     max_in_flight: 3,
 };
+
+const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([2; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([3; VoucherKey::LEN]))
+}
+
+static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
 
 enum Reply {
     Head(HeadReply),
@@ -43,10 +63,12 @@ impl Answering<'_> {
     fn step(&mut self, server: &mut IngestServer) {
         loop {
             match server.next_request(Instant::now()) {
-                Ok(Some(Request::Head { reply, .. })) => self.pending.push(Reply::Head(reply)),
-                Ok(Some(Request::Append { append, reply, .. })) => {
-                    check(&append.lines);
-                    self.pending.push(Reply::Append(reply));
+                Ok(Some(request)) => {
+                    check(&request);
+                    self.pending.push(match request {
+                        Request::Head { reply, .. } => Reply::Head(reply),
+                        Request::Append { reply, .. } => Reply::Append(reply),
+                    });
                 }
                 Ok(None) | Err(_) => break,
             }
@@ -80,9 +102,43 @@ impl Answering<'_> {
     }
 }
 
-/// Checks what the server lets through of an append: stubs shorter than their
+/// Checks that the worker reads a request the server hands out as the
+/// server read it, once its MAC is genuine and its voucher issued for it.
+fn check(request: &Request) {
+    let sent = request.sent();
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([4; 16]),
+        topic: TopicId([5; 16]),
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    let forwarded = Forwarded {
+        voucher,
+        bytes: sent.bytes.clone(),
+        mac: root()
+            .request_key(CONNECTION)
+            .mac(sent.method, sent.id, &sent.hash),
+    };
+    match request {
+        Request::Head { path, .. } => {
+            let read = open_head(&KEYS, &forwarded, 0).expect("the worker reads a head handed out");
+            assert_eq!(read.as_os_str().as_bytes(), path);
+        }
+        Request::Append { path, .. } => {
+            let (read, append) = open_append(&KEYS, &forwarded, 0, LIMITS.line_ceiling)
+                .expect("the worker reads an append handed out");
+            assert_eq!(read.as_os_str().as_bytes(), path);
+            check_lines(&append.lines);
+        }
+    }
+}
+
+/// Checks what the worker reads of an append: stubs shorter than their
 /// lines, and the kept bytes within the ceiling.
-fn check(lines: &[Line]) {
+fn check_lines(lines: &[Line]) {
     let kept: u64 = lines
         .iter()
         .map(|line| match line {

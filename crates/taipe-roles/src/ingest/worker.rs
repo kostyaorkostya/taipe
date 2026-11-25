@@ -4,17 +4,19 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{
-    self, Appended, End, LogWrite, Logs, StorageError, TopicId, Trained, section,
+    self, Appended, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trained, section,
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
-use taipe_ipc::{Handler, IncarnationId, Reply, Sent, serve_with};
+use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
+use taipe_wire::auth::{Method, WorkerKeys};
 use tracing::{debug, error, info, warn};
 
 use super::{
-    Append, AppendError, Head, Ingest, LogError, Request, Service, Stored, Train, TrainError,
-    dispatch,
+    Append, AppendError, Head, HeadError, Ingest, LogError, Request, Service, Stored, Train,
+    TrainError, dispatch,
 };
+use crate::Unchecked;
 use crate::handover::{Batch, Batches, Handed, Outcome};
 
 #[derive(Debug, Deserialize)]
@@ -226,9 +228,9 @@ impl<'a> Worker<'a> {
         self
     }
 
-    /// Answers the ingest front's requests on `stream` until it closes, and
-    /// ticks after each request and whenever
-    /// [`next_tick`](Self::next_tick) comes due.
+    /// Answers the ingest front's requests on `stream` until it closes, as
+    /// [`Self::serving`] with `keys` and `line_ceiling` does, and ticks after
+    /// each request and whenever [`next_tick`](Self::next_tick) comes due.
     ///
     /// # Errors
     ///
@@ -236,10 +238,30 @@ impl<'a> Worker<'a> {
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write + std::os::fd::AsFd),
+        keys: &WorkerKeys,
+        line_ceiling: u64,
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve_with(stream, None, incarnation, max_frame, self)
+        serve_with(
+            stream,
+            None,
+            incarnation,
+            max_frame,
+            &mut self.serving(keys, line_ceiling),
+        )
+    }
+
+    /// Returns the worker as it serves its front: it runs a request the
+    /// front forwards only once it checked it with `keys`, as a request its
+    /// client sent and its ACL server vouched for, and its lines against
+    /// `line_ceiling`.
+    pub fn serving<'w>(&'w mut self, keys: &'w WorkerKeys, line_ceiling: u64) -> Serving<'w, 'a> {
+        Serving {
+            worker: self,
+            keys,
+            line_ceiling,
+        }
     }
 
     /// Reads the registry again and, if it changed or the last sync failed,
@@ -869,7 +891,14 @@ impl Taken {
     }
 }
 
-impl Handler<Ingest> for Worker<'_> {
+/// A worker serving its front, as [`Worker::serving`] returns it.
+pub struct Serving<'w, 'a> {
+    worker: &'w mut Worker<'a>,
+    keys: &'w WorkerKeys,
+    line_ceiling: u64,
+}
+
+impl Handler<Ingest> for Serving<'_, '_> {
     fn handle<'a>(
         &mut self,
         request: Request,
@@ -879,21 +908,45 @@ impl Handler<Ingest> for Worker<'_> {
     }
 
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        self.tick_alone(now);
+        self.worker.tick_alone(now);
         Ok(())
     }
 
     fn next_tick(&self, now: Instant) -> Option<Duration> {
-        Some(Worker::next_tick(self, now))
+        Some(self.worker.next_tick(now))
     }
 }
 
-impl Service for Worker<'_> {
-    fn head(&mut self, Head { topic, stream }: Head) -> Result<Option<log::Head>, LogError> {
-        let head = self
-            .topics
-            .log(topic)
-            .and_then(|log| Ok(log.head(&stream)?));
+impl Service for Serving<'_, '_> {
+    fn head(&mut self, Head { forwarded }: Head) -> Result<Option<log::Head>, HeadError> {
+        let path = taipe_wire::ingest::open_head(self.keys, &forwarded, Monotonic::now().0)
+            .map_err(|error| Unchecked::of(&error, Method::Head))?;
+        let authorized = forwarded.voucher.authorized;
+        let stream = StreamId::new(authorized.identity, path);
+        Ok(self.worker.head(authorized.topic, &stream)?)
+    }
+
+    fn append(&mut self, Append { forwarded }: Append) -> Result<Stored, AppendError> {
+        let (path, append) = taipe_wire::ingest::open_append(
+            self.keys,
+            &forwarded,
+            Monotonic::now().0,
+            self.line_ceiling,
+        )
+        .map_err(|error| Unchecked::of(&error, Method::Append))?;
+        let authorized = forwarded.voucher.authorized;
+        let stream = StreamId::new(authorized.identity, path);
+        self.worker.append(authorized.topic, &stream, append)
+    }
+
+    fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
+        self.worker.train(request)
+    }
+}
+
+impl Worker<'_> {
+    fn head(&mut self, topic: TopicId, stream: &StreamId) -> Result<Option<log::Head>, LogError> {
+        let head = self.topics.log(topic).and_then(|log| Ok(log.head(stream)?));
         if let Err(error) = &head {
             report_refusal(topic, "head", error);
         }
@@ -902,18 +955,16 @@ impl Service for Worker<'_> {
 
     fn append(
         &mut self,
-        Append {
-            topic,
-            stream,
-            append,
-        }: Append,
+        topic: TopicId,
+        stream: &StreamId,
+        append: log::Append,
     ) -> Result<Stored, AppendError> {
         let stored = self
             .topics
             .log(topic)
             .map_err(AppendError::from)
             .and_then(|log| {
-                let appended = log.append(&stream, append, &self.rules)?;
+                let appended = log.append(stream, append, &self.rules)?;
                 let trainable = log
                     .trainable()
                     .inspect_err(

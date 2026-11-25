@@ -128,13 +128,14 @@ impl Dialer {
                 }
             }
         };
-        let (transport, announced) = timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
-            UploadError::Ended(
-                "the server did not answer the hello: is the credential's server key its key, \
+        let (transport, announced, key) =
+            timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
+                UploadError::Ended(
+                    "the server did not answer the hello: is the credential's server key its key, \
                  and the identity known?"
-                    .into(),
-            )
-        })??;
+                        .into(),
+                )
+            })??;
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
         let limits = Limits::new(announced.line_ceiling, in_flight).ok_or_else(|| {
             UploadError::Ended(format!(
@@ -144,7 +145,7 @@ impl Dialer {
         let live = Live {
             stream,
             transport,
-            client: IngestClient::new(announced),
+            client: IngestClient::new(announced, key),
             plain: Vec::new(),
         };
         Ok((live, limits))
@@ -326,6 +327,7 @@ mod tests {
 
     use compio::net::TcpListener;
     use taipe_core::log::{Corrupt, Digest, Head, Line};
+    use taipe_wire::auth::RequestKey;
     use taipe_wire::ingest::{Budget, IngestServer, Request};
     use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys};
 
@@ -369,7 +371,12 @@ mod tests {
             assert_ne!(read.unwrap(), 0, "the collector sent its hello");
             if let Some(reached) = reader.push(&chunk) {
                 let answered = ServerKeys::from(server_key())
-                    .answer(&reached.hello, &reached.candidates, limits)
+                    .answer(
+                        &reached.hello,
+                        &reached.candidates,
+                        limits,
+                        &RequestKey::new([3; RequestKey::LEN].into()),
+                    )
                     .unwrap()
                     .expect("the collector's hello decrypts");
                 return (stream, answered.answer);
@@ -477,7 +484,7 @@ mod tests {
                     Request::Head { reply, .. } => {
                         server.answer_head(reply, Err(Failure::Unavailable));
                     }
-                    Request::Append { path, reply, .. } if path == Path::new("/corrupt") => {
+                    Request::Append { path, reply, .. } if path == "/corrupt" => {
                         let digest = Digest::of(b"");
                         let corrupt = Corrupt {
                             claimed: digest,

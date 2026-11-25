@@ -100,6 +100,8 @@ its head, which the server commits in the same transaction as the entries
   file order.
 - Across streams the collector keeps as many requests in flight as the
   reply allows, and takes the limits of each new connection's reply.
+- It follows each request with a `Mac` under the request key of its
+  connection's reply ([wire.md](wire.md)).
 
 ## Fencing
 
@@ -107,9 +109,11 @@ A connection fences its identity's connections whose hello is older
 than its own: the server ends them with `FENCED`, and a fenced collector
 does not reconnect. A fenced collector gets no `FENCED`, and reconnects
 as after a connection cut short, only when the server is already
-finishing what it read on as many fenced connections as it may and the
-collector's socket cannot take the `End` at once ([wire.md](wire.md)). Conditional appends already make a stale process harmless;
-fencing makes two live collectors sharing one identity fail loudly.
+finishing what its ACL server answered before the fencing on as many
+fenced connections as it may and the collector's socket cannot take the
+`End` at once ([wire.md](wire.md)). Conditional appends already make a
+stale process harmless; fencing makes two live collectors sharing one
+identity fail loudly.
 
 ## Narrowing
 

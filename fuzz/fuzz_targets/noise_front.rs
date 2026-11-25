@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
+use taipe_wire::auth::RequestKey;
 use taipe_wire::ingest;
 use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, ServerKey, ServerKeys, Transport};
 use zeroize::Zeroizing;
@@ -149,11 +150,16 @@ fn session() -> (Transport, Transport) {
     .unwrap();
     let reached = HelloReader::new(&[SERVER.public]).push(&hello).unwrap();
     let answered = ServerKeys::from(ServerKey::new(Zeroizing::new(SERVER.private)))
-        .answer(&reached.hello, &reached.candidates, &LIMITS)
+        .answer(
+            &reached.hello,
+            &reached.candidates,
+            &LIMITS,
+            &RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
+        )
         .unwrap()
         .unwrap();
     let (server, reply) = answered.answer.into_parts();
     client.push(&reply);
-    let (client, _) = client.finish().unwrap().unwrap();
+    let (client, ..) = client.finish().unwrap().unwrap();
     (client, server)
 }

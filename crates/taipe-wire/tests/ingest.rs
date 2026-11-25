@@ -6,19 +6,102 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, Line};
+use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, IdentityId, Line, TopicId};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
+use taipe_wire::auth::{
+    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
+    RequestKey, Sent, VoucherKey, WorkerKeys,
+};
 use taipe_wire::ingest::{
-    AppendFailure, AppendReply, Budget, Error, Event, Failure, IngestClient, IngestServer,
-    LINE_COST, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError, ShapeError,
-    Violation,
+    self as wire, AppendFailure, AppendReply, Budget, Error, Event, Failure, IngestClient,
+    IngestServer, LINE_COST, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError,
+    ShapeError, Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
+use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 4,
 };
+const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
+}
+
+fn request_key() -> RequestKey {
+    root().request_key(CONNECTION)
+}
+
+/// Returns `sent` as its front forwards it, under a voucher for it as the
+/// ACL server issues one.
+fn forwarded(sent: &Sent) -> Forwarded {
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([5; 16]),
+        topic: TopicId([6; 16]),
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    Forwarded::new(voucher, sent.clone())
+}
+
+/// Returns the path and the append the append `request` carries, as its
+/// worker reads them.
+fn append_of(request: &Request) -> (PathBuf, log::Append) {
+    let keys = WorkerKeys::new(voucher_key(), root());
+    wire::open_append(&keys, &forwarded(request.sent()), 0, LIMITS.line_ceiling).unwrap()
+}
+
+/// Stands for the `Mac` of the request before it, in what [`signed`]
+/// writes.
+fn mac() -> IngestClientMessage {
+    IngestClientMessage {
+        body: Some(ingest_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::new(),
+        })),
+    }
+}
+
+/// Writes `messages` as a client does, each [`mac`] as the `Mac` of the
+/// messages since the request before it.
+fn signed(messages: &[IngestClientMessage]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut open = (0, 0, Method::Head);
+    for message in messages {
+        match &message.body {
+            Some(ingest_client_message::Body::Mac(v1::Mac { tag })) if tag.is_empty() => {
+                let (start, id, method) = open;
+                let hash = blake3::hash(&bytes[start..]);
+                let tag = request_key().mac(method, id, hash.as_bytes());
+                let mac = IngestClientMessage {
+                    body: Some(ingest_client_message::Body::Mac(v1::Mac {
+                        tag: Bytes::copy_from_slice(&tag),
+                    })),
+                };
+                write_message(&mut bytes, &mac).unwrap();
+                continue;
+            }
+            Some(ingest_client_message::Body::Request(request)) => {
+                let method = match request.body {
+                    Some(v1::ingest_request::Body::Append(_)) => Method::Append,
+                    _ => Method::Head,
+                };
+                open = (bytes.len(), request.id, method);
+            }
+            _ => {}
+        }
+        write_message(&mut bytes, message).unwrap();
+    }
+    bytes
+}
 
 fn unlimited() -> std::rc::Rc<Budget> {
     Budget::new(u64::MAX, Duration::from_secs(1))
@@ -75,19 +158,21 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
 
 fn connected() -> (IngestClient, IngestServer) {
     (
-        IngestClient::new(LIMITS),
+        IngestClient::new(LIMITS, request_key()),
         IngestServer::new(LIMITS, unlimited()),
     )
 }
 
-/// Returns the server after it read `messages`, with what it read.
+/// Returns the server after it read `messages`, as [`signed`] writes them,
+/// with what it read.
 fn server_after(messages: &[IngestClientMessage]) -> (IngestServer, Result<Vec<Request>, Error>) {
+    server_after_bytes(&signed(messages))
+}
+
+/// Returns the server after it read `bytes`, with what it read.
+fn server_after_bytes(bytes: &[u8]) -> (IngestServer, Result<Vec<Request>, Error>) {
     let mut server = IngestServer::new(LIMITS, unlimited());
-    let mut bytes = Vec::new();
-    for message in messages {
-        write_message(&mut bytes, message).unwrap();
-    }
-    server.push(&bytes);
+    server.push(bytes);
     let mut requests = Vec::new();
     loop {
         match server.next_request(Instant::now()) {
@@ -200,16 +285,15 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
 
     let (mut requests, events) = pump(&mut client, &mut server);
     assert_eq!(events, []);
-    let Some(Request::Append {
-        path: got,
-        append: received,
-        reply,
-    }) = requests.pop()
+    let request = requests.pop().unwrap();
+    assert_eq!(append_of(&request), (path.to_owned(), sent));
+    let Request::Append {
+        path: got, reply, ..
+    } = request
     else {
         panic!("no append");
     };
-    assert_eq!(got, path);
-    assert_eq!(received, sent);
+    assert_eq!(got, path.as_os_str().as_bytes());
 
     server.answer_append(reply, Ok(Appended::Committed(head(4))));
     let (_, events) = pump(&mut client, &mut server);
@@ -271,7 +355,7 @@ fn answers_leave_in_the_order_of_their_requests() {
 }
 
 #[test]
-fn an_append_spanning_messages_is_kept_in_one_buffer_of_its_size() {
+fn an_append_spanning_messages_is_read_back_into_one_buffer() {
     let (mut client, mut server) = connected();
     let sent = append(vec![
         whole(&vec![b'a'; MAX_DATA + 5]),
@@ -280,9 +364,7 @@ fn an_append_spanning_messages_is_kept_in_one_buffer_of_its_size() {
     ]);
     client.append(Path::new("/a"), &sent).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Append { append, .. }) = requests.pop() else {
-        panic!("no append");
-    };
+    let (_, append) = append_of(&requests.pop().unwrap());
     let slices: Vec<&Bytes> = append
         .lines
         .iter()
@@ -307,8 +389,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
         Err(SendError::NotReady)
     ));
 
-    let mut extra = Vec::new();
-    write_message(&mut extra, &head_request(100)).unwrap();
+    let extra = signed(&[head_request(100), mac()]);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     server.push(&bytes);
@@ -359,11 +440,12 @@ fn a_finished_client_gets_its_answers_then_the_end() {
 }
 
 #[test]
-fn closing_drops_an_append_still_arriving_and_answers_the_rest() {
+fn closing_drops_a_request_whose_mac_is_still_to_arrive_and_answers_the_rest() {
     let (mut server, requests) = server_after(&[
         head_request(0),
+        mac(),
         append_request(1, vec![line_header::Kind::Whole(10)]),
-        data(b"12345"),
+        data(b"0123456789"),
     ]);
     let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests.unwrap()).unwrap() else {
         panic!("not a head");
@@ -378,8 +460,14 @@ fn closing_drops_an_append_still_arriving_and_answers_the_rest() {
 }
 
 #[test]
-fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn() {
-    let (mut server, requests) = server_after(&[head_request(0), request(1, None)]);
+fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn_after_its_mac() {
+    let (mut server, requests) = server_after(&[
+        head_request(0),
+        mac(),
+        request(1, None),
+        mac(),
+        head_request(2),
+    ]);
     let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests.unwrap()).unwrap() else {
         panic!("not a head");
     };
@@ -399,7 +487,7 @@ fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn() {
 
 #[test]
 fn ids_must_increase() {
-    let (mut server, result) = server_after(&[head_request(5), head_request(5)]);
+    let (mut server, result) = server_after(&[head_request(5), mac(), head_request(5), mac()]);
     assert!(matches!(
         violation(result),
         Violation::IdNotIncreasing { id: 5, last: 5 }
@@ -454,16 +542,29 @@ fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
 }
 
 #[test]
-fn data_must_match_its_append() {
+fn data_and_macs_must_match_their_requests() {
     let one_line = || append_request(0, vec![line_header::Kind::Whole(3)]);
+    let short_mac = IngestClientMessage {
+        body: Some(ingest_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::from_static(&[0; 31]),
+        })),
+    };
     for (messages, expected) in [
         (vec![data(b"abc")], "UnexpectedData"),
         (vec![one_line(), data(b"abcd")], "DataOverrun"),
-        (
-            vec![one_line(), data(b"ab"), head_request(1)],
-            "DataExpected",
-        ),
+        (vec![one_line(), data(b"ab")], "DataSplit"),
+        (vec![one_line(), head_request(1)], "DataExpected"),
+        (vec![one_line(), mac()], "DataExpected"),
         (vec![one_line(), end()], "DataExpected"),
+        (
+            vec![one_line(), data(b"abc"), head_request(1)],
+            "MacExpected",
+        ),
+        (vec![one_line(), data(b"abc"), data(b"d")], "MacExpected"),
+        (vec![head_request(0), end()], "MacExpected"),
+        (vec![mac()], "UnexpectedMac"),
+        (vec![head_request(0), mac(), mac()], "UnexpectedMac"),
+        (vec![head_request(0), short_mac], "MacLength"),
     ] {
         let (mut server, result) = server_after(&messages);
         let violation = violation(result);
@@ -471,6 +572,69 @@ fn data_must_match_its_append() {
             format!("{violation:?}").starts_with(expected),
             "{violation:?}"
         );
+        ended_with_protocol(&mut server);
+    }
+}
+
+#[test]
+fn an_append_s_data_comes_in_messages_as_full_as_they_can_be() {
+    let total = 2 * MAX_DATA + 5;
+    let lines = vec![line_header::Kind::Whole(u64::try_from(total).unwrap())];
+    let full = data(&vec![b'x'; MAX_DATA]);
+    let (_, read) = server_after(&[
+        append_request(0, lines.clone()),
+        full.clone(),
+        full.clone(),
+        data(b"xxxxx"),
+        mac(),
+    ]);
+    assert_eq!(read.unwrap().len(), 1);
+    let (mut server, read) = server_after(&[
+        append_request(0, lines),
+        full,
+        data(b"xxxxx"),
+        data(&vec![b'x'; MAX_DATA]),
+    ]);
+    assert!(matches!(violation(read), Violation::DataSplit));
+    ended_with_protocol(&mut server);
+}
+
+/// Returns `message` as written, with an unknown field after what it holds.
+fn with_unknown_field(message: &IngestClientMessage) -> Vec<u8> {
+    let mut body = Vec::new();
+    prost::Message::encode(message, &mut body).unwrap();
+    body.extend_from_slice(&[0x78, 0x01]);
+    let mut bytes = Vec::new();
+    prost::encoding::encode_varint(body.len() as u64, &mut bytes);
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+/// Returns `message` as written, with its length prefix one byte longer
+/// than it needs.
+fn with_long_prefix(message: &IngestClientMessage) -> Vec<u8> {
+    let mut body = Vec::new();
+    prost::Message::encode(message, &mut body).unwrap();
+    let len = u8::try_from(body.len()).unwrap();
+    assert!(len < 0x80);
+    let mut bytes = vec![len | 0x80, 0x00];
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+#[test]
+fn a_request_or_data_longer_than_its_encoding_is_refused() {
+    let one_line = append_request(0, vec![line_header::Kind::Whole(3)]);
+    let mut data_with_more = signed(std::slice::from_ref(&one_line));
+    data_with_more.extend(with_unknown_field(&data(b"abc")));
+    for bytes in [
+        with_unknown_field(&head_request(0)),
+        with_long_prefix(&head_request(0)),
+        with_unknown_field(&one_line),
+        data_with_more,
+    ] {
+        let (mut server, read) = server_after_bytes(&bytes);
+        assert!(matches!(violation(read), Violation::Unminimal));
         ended_with_protocol(&mut server);
     }
 }
@@ -571,10 +735,13 @@ fn a_server_closed_before_any_request_sends_only_its_end() {
 
 #[test]
 fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
-    let mut client = IngestClient::new(Limits {
-        line_ceiling: LIMITS.line_ceiling,
-        max_in_flight: 1,
-    });
+    let mut client = IngestClient::new(
+        Limits {
+            line_ceiling: LIMITS.line_ceiling,
+            max_in_flight: 1,
+        },
+        request_key(),
+    );
     client.head(Path::new("/a")).unwrap();
     assert!(!client.can_send());
     assert!(matches!(
@@ -631,7 +798,7 @@ fn the_client_refuses_a_response_out_of_turn() {
 
 #[test]
 fn the_client_refuses_a_response_before_any_request() {
-    let mut client = IngestClient::new(LIMITS);
+    let mut client = IngestClient::new(LIMITS, request_key());
     let mut bytes = Vec::new();
     write_message(
         &mut bytes,
@@ -701,9 +868,11 @@ proptest! {
         for pair in cuts.windows(2) {
             server.push(&bytes[pair[0]..pair[1]]);
             while let Some(request) = server.next_request(Instant::now()).unwrap() {
-                let Request::Append { path, append, .. } = request else {
+                let (path, append) = append_of(&request);
+                let Request::Append { path: read, .. } = request else {
                     panic!("not an append");
                 };
+                prop_assert_eq!(&read, path.as_os_str().as_bytes());
                 received.push((path, append));
             }
         }
@@ -753,15 +922,12 @@ fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
 }
 
 fn one_line_append(id: u64, line: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
     let len = u64::try_from(line.len()).unwrap();
-    write_message(
-        &mut bytes,
-        &append_request(id, vec![line_header::Kind::Whole(len)]),
-    )
-    .unwrap();
-    write_message(&mut bytes, &data(line)).unwrap();
-    bytes
+    signed(&[
+        append_request(id, vec![line_header::Kind::Whole(len)]),
+        data(line),
+        mac(),
+    ])
 }
 
 fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
@@ -776,7 +942,8 @@ fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
 
 #[test]
 fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
-    let cost = 3 + 256;
+    let named = ("/a".len() + "claude-code".len()) as u64;
+    let cost = 3 + LINE_COST + named;
     let budget = budget(cost);
     let mut other = sharing(&budget);
     let mut server = sharing(&budget);
@@ -788,7 +955,7 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     assert_eq!(budget.used(), cost);
 
     let mut bytes = one_line_append(1, b"cd\n");
-    write_message(&mut bytes, &head_request(2)).unwrap();
+    bytes.extend(signed(&[head_request(2), mac()]));
     server.push(&bytes);
     assert!(server.next_request(start).unwrap().is_none());
     other.answer_append(reply, Ok(Appended::Committed(head(1))));
@@ -803,16 +970,12 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     assert!(waits.iter().all(|&wait| (500..1500).contains(&wait)));
     assert_eq!(waits[0], waits[1]);
 
-    let mut retry = Vec::new();
-    write_message(&mut retry, &head_request(3)).unwrap();
-    server.push(&retry);
+    server.push(&signed(&[head_request(3), mac()]));
     let within = start + Duration::from_millis(u64::from(waits[0]) - 1);
     assert!(server.next_request(within).unwrap().is_none());
     assert_eq!(sent(&mut server).iter().filter_map(busy_ms).count(), 1);
 
-    let mut later = Vec::new();
-    write_message(&mut later, &head_request(4)).unwrap();
-    server.push(&later);
+    server.push(&signed(&[head_request(4), mac()]));
     let after = start + Duration::from_millis(u64::from(waits[0]));
     assert!(matches!(
         server.next_request(after).unwrap(),
@@ -879,11 +1042,32 @@ fn a_connections_part_of_the_budget_shrinks_as_others_hold_some() {
 }
 
 #[test]
+fn a_connection_holding_some_is_read_only_while_two_of_the_largest_requests_fit() {
+    let used = LINE_COST + "/a".len() as u64;
+    let largest = CEILING + (MAX_PATH + MAX_HARNESS) as u64;
+    let budget = budget(used + 2 * largest - 1);
+    let mut server = budgeted(&budget);
+    let mut bytes = signed(&[head_request(0), mac()]);
+    bytes.extend(one_line_append(1, b"x\n"));
+    server.push(&bytes);
+    let Some(Request::Head { reply, .. }) = server.next_request(Instant::now()).unwrap() else {
+        panic!("a connection holding none is read");
+    };
+    assert_eq!(budget.used(), used);
+    assert!(server.next_request(Instant::now()).unwrap().is_none());
+    assert!(!server.wants_input());
+    server.answer_head(reply, Ok(None));
+    assert!(matches!(
+        server.next_request(Instant::now()).unwrap(),
+        Some(Request::Append { .. })
+    ));
+}
+
+#[test]
 fn an_empty_append_leaves_no_holder_behind() {
     let budget = budget(16 * CEILING);
     let mut server = budgeted(&budget);
-    let mut bytes = Vec::new();
-    write_message(&mut bytes, &append_request(0, Vec::new())).unwrap();
+    let mut bytes = signed(&[append_request(0, Vec::new()), mac()]);
     bytes.extend(full_appends(1..2));
     server.push(&bytes);
     let replies = read_all(&mut server);
@@ -955,5 +1139,363 @@ fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
                 retry_after_ms: 4321
             })
         ]
+    );
+}
+
+fn worker_keys() -> WorkerKeys {
+    WorkerKeys::new(voucher_key(), root())
+}
+
+/// Returns what a front reads of `messages`, as [`signed`] writes them,
+/// claimed by its client as a request of `method`.
+fn sent_as(messages: &[IngestClientMessage], method: Method) -> Sent {
+    let (_, read) = server_after(messages);
+    let sent = read.unwrap().pop().unwrap().sent().clone();
+    let id = sent.id;
+    Sent {
+        method,
+        mac: request_key().mac(method, id, &sent.hash),
+        ..sent
+    }
+}
+
+fn rejected(opened: Result<impl std::fmt::Debug, CheckError>) -> Rejection {
+    match opened {
+        Err(CheckError::Rejected(rejection)) => rejection,
+        opened => panic!("{opened:?}"),
+    }
+}
+
+#[test]
+fn the_worker_checks_an_append_s_lines_against_its_own_ceiling() {
+    let sent = sent_as(
+        &[
+            append_request(0, vec![line_header::Kind::Whole(100)]),
+            data(&[b'x'; 100]),
+            mac(),
+        ],
+        Method::Append,
+    );
+    let forwarded = forwarded(&sent);
+    assert!(wire::open_append(&worker_keys(), &forwarded, 0, 356).is_ok());
+    assert!(matches!(
+        rejected(wire::open_append(&worker_keys(), &forwarded, 0, 355)),
+        Rejection::IngestViolation(_)
+    ));
+}
+
+#[test]
+fn a_head_opened_as_an_append_or_an_append_as_a_head_is_rejected() {
+    let head = sent_as(&[head_request(0), mac()], Method::Append);
+    assert!(matches!(
+        rejected(wire::open_append(
+            &worker_keys(),
+            &forwarded(&head),
+            0,
+            LIMITS.line_ceiling
+        )),
+        Rejection::Request
+    ));
+    let append = sent_as(&[append_request(0, Vec::new()), mac()], Method::Head);
+    assert!(matches!(
+        rejected(wire::open_head(&worker_keys(), &forwarded(&append), 0)),
+        Rejection::Request
+    ));
+}
+
+/// Returns `messages` as a client on `CONNECTION` sends them as one request
+/// of `method` and `id`, as its front forwards them.
+fn forwarded_as(messages: &[IngestClientMessage], method: Method, id: u64) -> Forwarded {
+    let mut bytes = Vec::new();
+    for message in messages {
+        write_message(&mut bytes, message).unwrap();
+    }
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let sent = Sent {
+        method,
+        id,
+        hash,
+        mac: request_key().mac(method, id, &hash),
+        bytes: Bytes::from(bytes),
+    };
+    forwarded(&sent)
+}
+
+#[test]
+fn a_worker_rejects_a_request_whose_messages_do_not_make_it_whole() {
+    let one_line = || append_request(0, vec![line_header::Kind::Whole(3)]);
+    let ceiling = LIMITS.line_ceiling;
+    for (messages, expected) in [
+        (vec![one_line(), data(b"ab")], "short"),
+        (vec![one_line(), data(b"abcd")], "past"),
+        (vec![one_line(), head_request(1)], "other than data"),
+    ] {
+        let forwarded = forwarded_as(&messages, Method::Append, 0);
+        let Rejection::IngestViolation(violation) =
+            rejected(wire::open_append(&worker_keys(), &forwarded, 0, ceiling))
+        else {
+            panic!("not a violation");
+        };
+        assert!(violation.to_string().contains(expected), "{violation}");
+    }
+    let past_a_full_one = forwarded_as(
+        &[
+            append_request(0, vec![line_header::Kind::Whole(MAX_DATA as u64 + 1)]),
+            data(&vec![b'x'; MAX_DATA]),
+            data(b"yz"),
+        ],
+        Method::Append,
+        0,
+    );
+    assert!(matches!(
+        rejected(wire::open_append(
+            &worker_keys(),
+            &past_a_full_one,
+            0,
+            ceiling
+        )),
+        Rejection::IngestViolation(Violation::DataOverrun)
+    ));
+    let forwarded = forwarded_as(&[data(b"a")], Method::Head, 0);
+    assert!(matches!(
+        rejected(wire::open_head(&worker_keys(), &forwarded, 0)),
+        Rejection::Request
+    ));
+}
+
+#[test]
+fn a_worker_stops_at_a_message_its_request_cannot_hold_and_rejects_an_empty_message() {
+    let ceiling = LIMITS.line_ceiling;
+    let two_lines = || {
+        append_request(
+            0,
+            vec![
+                line_header::Kind::Whole(MAX_DATA as u64),
+                line_header::Kind::Whole(1),
+            ],
+        )
+    };
+    let full = data(&vec![b'x'; MAX_DATA]);
+    let forwarded = forwarded_as(&[two_lines(), full.clone(), data(b"y")], Method::Append, 0);
+    assert!(wire::open_append(&worker_keys(), &forwarded, 0, ceiling).is_ok());
+    let past_the_ceiling = append_request(0, vec![line_header::Kind::Whole(u64::MAX)]);
+    let most = 1 + usize::try_from(ceiling).unwrap().div_ceil(MAX_DATA);
+    let mut tiny = vec![past_the_ceiling];
+    tiny.extend((0..most).map(|_| data(b"y")));
+    for messages in [
+        vec![two_lines(), full.clone(), data(b""), data(b"y")],
+        vec![two_lines(), full, data(b"y"), data(b"")],
+        vec![two_lines(), IngestClientMessage::default()],
+        tiny,
+    ] {
+        let forwarded = forwarded_as(&messages, Method::Append, 0);
+        assert!(matches!(
+            rejected(wire::open_append(&worker_keys(), &forwarded, 0, ceiling)),
+            Rejection::Messages
+        ));
+    }
+    for messages in [
+        vec![head_request(0), data(b"a")],
+        vec![head_request(0), head_request(0)],
+        vec![IngestClientMessage::default()],
+    ] {
+        let forwarded = forwarded_as(&messages, Method::Head, 0);
+        assert!(matches!(
+            rejected(wire::open_head(&worker_keys(), &forwarded, 0)),
+            Rejection::Messages
+        ));
+    }
+}
+
+#[test]
+fn a_head_whose_id_or_method_is_not_the_one_mac_d_and_vouched_for_is_rejected() {
+    for (method, id) in [(Method::Head, 5), (Method::Append, 4)] {
+        let forwarded = forwarded_as(&[head_request(4)], method, id);
+        assert!(matches!(
+            rejected(wire::open_head(&worker_keys(), &forwarded, 0)),
+            Rejection::Request
+        ));
+    }
+    let forwarded = forwarded_as(&[head_request(4)], Method::Head, 4);
+    assert!(wire::open_head(&worker_keys(), &forwarded, 0).is_ok());
+}
+
+#[test]
+fn a_head_opens_to_the_path_its_client_named_and_is_handed_out_with_it() {
+    for named in [&b"/logs/\xff.jsonl"[..], b""] {
+        let (mut client, mut server) = connected();
+        let path = Path::new(OsStr::from_bytes(named));
+        client.head(path).unwrap();
+        let (requests, _) = pump(&mut client, &mut server);
+        let Request::Head { path: read, .. } = &requests[0] else {
+            panic!("no head");
+        };
+        assert_eq!(read, named);
+        let forwarded = forwarded(requests[0].sent());
+        assert_eq!(
+            wire::open_head(&worker_keys(), &forwarded, 0).unwrap(),
+            path
+        );
+    }
+}
+
+#[test]
+fn an_append_whose_before_or_after_is_not_a_digest_is_refused_from_its_header() {
+    for field in [0, 1] {
+        let mut message = append_request(0, vec![line_header::Kind::Whole(1)]);
+        if let Some(ingest_client_message::Body::Request(v1::IngestRequest {
+            body: Some(v1::ingest_request::Body::Append(append)),
+            ..
+        })) = &mut message.body
+        {
+            let short = Bytes::from_static(&[0; 31]);
+            if field == 0 {
+                append.before = short;
+            } else {
+                append.after = short;
+            }
+        }
+        let (mut server, result) = server_after(&[message]);
+        assert!(matches!(violation(result), Violation::DigestLength));
+        ended_with_protocol(&mut server);
+    }
+}
+
+/// Returns `message`, an append request, with `edit` applied to its
+/// `AppendRequest`.
+fn edited(
+    mut message: IngestClientMessage,
+    edit: impl FnOnce(&mut v1::AppendRequest),
+) -> IngestClientMessage {
+    if let Some(ingest_client_message::Body::Request(v1::IngestRequest {
+        body: Some(v1::ingest_request::Body::Append(append)),
+        ..
+    })) = &mut message.body
+    {
+        edit(append);
+    }
+    message
+}
+
+#[test]
+fn a_worker_rejects_an_append_whose_header_breaks_the_protocol() {
+    let one_line = || append_request(0, vec![line_header::Kind::Whole(1)]);
+    let cases: Vec<(IngestClientMessage, &str)> = vec![
+        (
+            edited(one_line(), |append| {
+                append.path = Bytes::from(vec![b'p'; MAX_PATH + 1]);
+            }),
+            "path",
+        ),
+        (
+            edited(one_line(), |append| {
+                append.harness = "h".repeat(MAX_HARNESS + 1);
+            }),
+            "harness",
+        ),
+        (
+            edited(one_line(), |append| {
+                append.lines.insert(0, v1::LineHeader { kind: None });
+            }),
+            "no kind",
+        ),
+        (
+            edited(one_line(), |append| {
+                append.before = Bytes::from_static(&[0; 31]);
+            }),
+            "digest",
+        ),
+        (
+            edited(one_line(), |append| {
+                append.after = Bytes::from_static(&[0; 31]);
+            }),
+            "digest",
+        ),
+    ];
+    for (message, expected) in cases {
+        let forwarded = forwarded_as(&[message, data(b"x")], Method::Append, 0);
+        let Rejection::IngestViolation(violation) = rejected(wire::open_append(
+            &worker_keys(),
+            &forwarded,
+            0,
+            LIMITS.line_ceiling,
+        )) else {
+            panic!("not a violation");
+        };
+        assert!(violation.to_string().contains(expected), "{violation}");
+    }
+}
+
+#[test]
+fn a_worker_rejects_a_head_whose_path_is_too_long_or_that_is_no_request_it_knows() {
+    let mut long = head_request(0);
+    if let Some(ingest_client_message::Body::Request(v1::IngestRequest {
+        body: Some(v1::ingest_request::Body::Head(head)),
+        ..
+    })) = &mut long.body
+    {
+        head.path = Bytes::from(vec![b'p'; MAX_PATH + 1]);
+    }
+    let forwarded = forwarded_as(&[long], Method::Head, 0);
+    assert!(matches!(
+        rejected(wire::open_head(&worker_keys(), &forwarded, 0)),
+        Rejection::IngestViolation(Violation::PathTooLong(_))
+    ));
+    for messages in [vec![], vec![request(0, None)]] {
+        let forwarded = forwarded_as(&messages, Method::Head, 0);
+        assert!(matches!(
+            rejected(wire::open_head(&worker_keys(), &forwarded, 0)),
+            Rejection::Request
+        ));
+    }
+}
+
+#[test]
+fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswered_with_those_after()
+{
+    let (mut client, mut server) = connected();
+    let first = client.head(Path::new("/a")).unwrap();
+    client
+        .append(Path::new("/b"), &append(vec![whole(b"x\n")]))
+        .unwrap();
+    client.head(Path::new("/c")).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    let [
+        Request::Head { reply: r1, .. },
+        Request::Append { reply: r2, .. },
+        Request::Head { reply: r3, .. },
+    ] = <[Request; 3]>::try_from(requests).unwrap()
+    else {
+        panic!("not head, append, head");
+    };
+    server.answer_head(r3, Ok(None));
+    server.abandon_append(r2);
+    assert_eq!(pump(&mut client, &mut server).1, []);
+    server.answer_head(r1, Ok(None));
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [
+            Event::Head {
+                id: first,
+                answer: Ok(None)
+            },
+            Event::End(Reason::Protocol)
+        ]
+    );
+}
+
+#[test]
+fn a_request_left_unanswered_keeps_the_reason_the_connection_was_closed_with() {
+    let (mut client, mut server) = connected();
+    client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let Some(Request::Head { reply, .. }) = requests.pop() else {
+        panic!("no head");
+    };
+    server.close(Reason::Fenced);
+    server.abandon_head(reply);
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [Event::End(Reason::Fenced)]
     );
 }

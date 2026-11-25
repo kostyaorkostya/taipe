@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use taipe::args::parse;
 use taipe::token::Ref;
 use taipe::{Dial, Invocation, execute};
-use taipe_client::testing::{self, Server};
+use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
@@ -22,7 +22,7 @@ use taipe_core::search::{
     After, Cursor, EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry, Snippet,
 };
 use taipe_wire::noise::{ServerKey, Transport};
-use taipe_wire::query::{Failure, Limits, QueryServer, Reason, Request, SearchArgs, ShowArgs};
+use taipe_wire::query::{Failure, Limits, QueryServer, Reason, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -156,6 +156,7 @@ fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Ve
         transport.open(&mut plain).unwrap();
         queries.push(&plain);
         while let Some(request) = queries.next_request().unwrap() {
+            let request = testing::open(request);
             let Request::Search { search, reply } = request else {
                 panic!("unscripted {request:?}");
             };

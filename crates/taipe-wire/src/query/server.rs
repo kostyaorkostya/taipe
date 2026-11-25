@@ -1,25 +1,34 @@
 use std::collections::VecDeque;
+use std::time::Duration;
+
+use bytes::Bytes;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
 };
 
-use super::convert::{Refusal, Wire};
-use super::{Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
-use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
+use super::convert::{Wire, budget};
+use super::{Error, Failure, Limits, Reason, Violation};
+use crate::auth::{MAC_LEN, Method, Sent};
+use crate::message::{self, Framed, MAX_MESSAGE, MessageReader, write_message};
 
 /// The server's end of one query connection.
 ///
-/// Every request read gets exactly one answer, and answers leave in the
-/// order of their requests whatever order they are given in. A request the
-/// server cannot run as asked, such as one naming an order it does not
-/// know, is answered so in its turn without being handed out.
+/// Every request read gets at most one answer, and answers leave in the
+/// order of their requests whatever order they are given in; one abandoned,
+/// and those read after it, get none. A request is
+/// handed out once its `Mac` has arrived, with its message as it arrived,
+/// for its worker to read again; the server reads of it only what it needs
+/// to schedule it. A request of a method the server does not know is
+/// answered so in its turn without being handed out.
 pub struct QueryServer {
     limits: Limits,
     reader: MessageReader,
     out: Vec<u8>,
     last_id: Option<u64>,
+    /// The request read whose `Mac` is still to arrive.
+    awaiting: Option<Awaiting>,
     pending: VecDeque<Slot>,
     closing: Option<Reason>,
     client_ended: bool,
@@ -31,16 +40,41 @@ struct Slot {
     answer: Option<query_response::Body>,
 }
 
+/// A request read whose `Mac` is still to arrive, with its message unless
+/// it is of a method the server does not know.
+struct Awaiting {
+    id: u64,
+    held: Option<(Kind, Bytes)>,
+}
+
+enum Kind {
+    Search { budget: Option<Duration> },
+    Show,
+}
+
 #[derive(Debug)]
 pub enum Request {
     Search {
-        search: Box<SearchArgs>,
+        /// The time the client allows the search, unset for the server's
+        /// default.
+        budget: Option<Duration>,
+        sent: Sent,
         reply: SearchReply,
     },
     Show {
-        show: ShowArgs,
+        sent: Sent,
         reply: ShowReply,
     },
+}
+
+impl Request {
+    /// Returns the request as its client sent it.
+    #[must_use]
+    pub fn sent(&self) -> &Sent {
+        match self {
+            Self::Search { sent, .. } | Self::Show { sent, .. } => sent,
+        }
+    }
 }
 
 #[must_use]
@@ -69,6 +103,7 @@ impl QueryServer {
             reader: MessageReader::new(),
             out: Vec::new(),
             last_id: None,
+            awaiting: None,
             pending: VecDeque::new(),
             closing: None,
             client_ended: false,
@@ -93,11 +128,14 @@ impl QueryServer {
 
     /// Returns whether bytes pushed now would be read: false at the cap on
     /// requests in flight, while more than a message of output waits to be
-    /// taken, and once either side ends. A client that does not read its
-    /// answers thus stops being read, rather than leaving them to pile up.
+    /// taken, and once either side ends, unless a request's `Mac` is still
+    /// to arrive. A client that does not read its answers thus stops being
+    /// read, rather than leaving them to pile up.
     #[must_use]
     pub fn wants_input(&self) -> bool {
-        !self.ended && !self.client_ended && self.has_room() && self.out.len() <= MAX_MESSAGE
+        !self.ended
+            && !self.client_ended
+            && (self.awaiting.is_some() || self.has_room() && self.out.len() <= MAX_MESSAGE)
     }
 
     /// Returns how many requests were read and not yet answered.
@@ -113,8 +151,8 @@ impl QueryServer {
         self.ended
     }
 
-    /// Returns the next request that has arrived, unless the cap on requests
-    /// in flight is reached.
+    /// Returns the next request whose `Mac` has arrived, unless the cap on
+    /// requests in flight is reached.
     ///
     /// # Errors
     ///
@@ -122,12 +160,12 @@ impl QueryServer {
     /// the protocol; the server has then queued its `End`.
     pub fn next_request(&mut self) -> Result<Option<Request>, Error> {
         while self.wants_input() {
-            let message = match self.reader.next_message::<QueryClientMessage>() {
-                Ok(Some(message)) => message,
+            let framed = match self.reader.next_framed::<QueryClientMessage>() {
+                Ok(Some(framed)) => framed,
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(self.violated(error.into())),
             };
-            match self.receive(message) {
+            match self.receive(framed) {
                 Ok(Some(request)) => return Ok(Some(request)),
                 Ok(None) => {}
                 Err(violation) => return Err(self.violated(violation.into())),
@@ -150,8 +188,10 @@ impl QueryServer {
     }
 
     /// Stops reading requests, and ends the connection with `reason` once
-    /// every request read is answered.
+    /// every request read is answered. A request whose `Mac` is still to
+    /// arrive is dropped unanswered.
     pub fn close(&mut self, reason: Reason) {
+        self.awaiting = None;
         self.closing.get_or_insert(reason);
         self.flush();
     }
@@ -180,64 +220,112 @@ impl QueryServer {
         self.answer(reply.id, body);
     }
 
+    /// Leaves the search `reply` answers, and every request read after it,
+    /// unanswered, and ends the connection with `PROTOCOL` once the requests
+    /// before it are answered, unless it was closed with another reason
+    /// before.
+    pub fn abandon_search(&mut self, SearchReply { id }: SearchReply) {
+        self.abandon(id);
+    }
+
+    /// Leaves the show `reply` answers unanswered, as
+    /// [`Self::abandon_search`] does.
+    pub fn abandon_show(&mut self, ShowReply { id }: ShowReply) {
+        self.abandon(id);
+    }
+
+    fn abandon(&mut self, id: u64) {
+        self.pending.retain(|slot| slot.id < id);
+        self.close(Reason::Protocol);
+    }
+
     fn has_room(&self) -> bool {
         self.closing.is_none() && self.pending.len() < self.limits.max_in_flight as usize
     }
 
-    fn receive(&mut self, message: QueryClientMessage) -> Result<Option<Request>, Violation> {
-        match message.body {
-            None => Err(Violation::UnknownBody),
-            Some(query_client_message::Body::End(_)) => {
+    fn receive(
+        &mut self,
+        framed: Framed<QueryClientMessage>,
+    ) -> Result<Option<Request>, Violation> {
+        let Framed { message, bytes } = framed;
+        let body = message.body.ok_or(Violation::UnknownBody)?;
+        match (body, self.awaiting.is_some()) {
+            (query_client_message::Body::Mac(mac), true) => self.mac(&mac),
+            (_, true) => Err(Violation::MacExpected),
+            (query_client_message::Body::Mac(_), false) => Err(Violation::UnexpectedMac),
+            (query_client_message::Body::End(_), false) => {
                 self.client_ended = true;
                 self.closing.get_or_insert(Reason::Done);
                 self.flush();
                 Ok(None)
             }
-            Some(query_client_message::Body::Request(request)) => self.request(request),
+            (query_client_message::Body::Request(request), false) => self.request(request, bytes),
         }
     }
 
-    fn request(&mut self, request: v1::QueryRequest) -> Result<Option<Request>, Violation> {
+    fn request(
+        &mut self,
+        request: v1::QueryRequest,
+        bytes: Bytes,
+    ) -> Result<Option<Request>, Violation> {
         let id = request.id;
         if let Some(last) = self.last_id.filter(|&last| id <= last) {
             return Err(Violation::IdNotIncreasing { id, last });
         }
         self.last_id = Some(id);
-        let decoded = match request.body {
-            None => Err(Failure::Unsupported),
-            Some(query_request::Body::Search(search)) => match SearchArgs::from_wire(search) {
-                Ok(search) => Ok(Request::Search {
-                    search: Box::new(search),
-                    reply: SearchReply { id },
-                }),
-                Err(refusal) => Err(Self::refused(refusal)?),
-            },
-            Some(query_request::Body::Show(show)) => Ok(Request::Show {
-                show: ShowArgs::from_wire(show)?,
-                reply: ShowReply { id },
+        let kind = match request.body {
+            None => None,
+            Some(query_request::Body::Search(search)) => Some(Kind::Search {
+                budget: budget(search.budget_ms),
             }),
+            Some(query_request::Body::Show(_)) => Some(Kind::Show),
         };
-        match decoded {
-            Ok(request) => {
-                self.pending.push_back(Slot { id, answer: None });
-                Ok(Some(request))
-            }
-            Err(failure) => {
-                self.pending.push_back(Slot {
-                    id,
-                    answer: Some(query_response::Body::Failure(failure.into())),
-                });
-                self.flush();
-                Ok(None)
-            }
-        }
+        self.awaiting = Some(Awaiting {
+            id,
+            held: kind.map(|kind| (kind, bytes)),
+        });
+        Ok(None)
     }
 
-    fn refused(refusal: Refusal) -> Result<Failure, Violation> {
-        match refusal {
-            Refusal::Violation(violation) => Err(violation),
-            Refusal::Invalid(detail) => Ok(Failure::Invalid(detail)),
-        }
+    /// Takes the `Mac` of the request read last, and returns the request
+    /// unless it is of a method the server does not know.
+    fn mac(&mut self, mac: &v1::Mac) -> Result<Option<Request>, Violation> {
+        let mac = <[u8; MAC_LEN]>::try_from(&mac.tag[..]).map_err(|_| Violation::MacLength)?;
+        let Awaiting { id, held } = self
+            .awaiting
+            .take()
+            .expect("a MAC is read only after its request");
+        let Some((kind, bytes)) = held else {
+            self.pending.push_back(Slot {
+                id,
+                answer: Some(query_response::Body::Failure(Failure::Unsupported.into())),
+            });
+            self.flush();
+            return Ok(None);
+        };
+        self.pending.push_back(Slot { id, answer: None });
+        let method = match kind {
+            Kind::Search { .. } => Method::Search,
+            Kind::Show => Method::Show,
+        };
+        let sent = Sent {
+            method,
+            id,
+            hash: *blake3::hash(&bytes).as_bytes(),
+            bytes,
+            mac,
+        };
+        Ok(Some(match kind {
+            Kind::Search { budget } => Request::Search {
+                budget,
+                sent,
+                reply: SearchReply { id },
+            },
+            Kind::Show => Request::Show {
+                sent,
+                reply: ShowReply { id },
+            },
+        }))
     }
 
     fn answer(&mut self, id: u64, body: query_response::Body) {
@@ -273,6 +361,7 @@ impl QueryServer {
     }
 
     fn violated(&mut self, error: Error) -> Error {
+        self.awaiting = None;
         self.pending.clear();
         self.end(Reason::Protocol);
         error

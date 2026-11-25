@@ -1,13 +1,78 @@
 #![no_main]
 
+use std::sync::LazyLock;
+
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{IdentityId, Lsn, StreamId};
+use taipe_core::log::{IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
+use taipe_wire::auth::{
+    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Rejection, VoucherKey,
+    WorkerKeys,
+};
 use taipe_wire::message::MessageReader;
-use taipe_wire::query::{Failure, Limits, QueryServer, Reason, Request, SearchReply, ShowReply};
+use taipe_wire::query::{
+    Failure, Limits, QueryServer, Reason, Request, SearchReply, ShowReply, open_search, open_show,
+};
+use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits { max_in_flight: 3 };
+
+const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([2; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([3; VoucherKey::LEN]))
+}
+
+static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
+
+/// Checks that the worker reads a request the server hands out, once its
+/// MAC is genuine and its voucher issued for it, as the request it is,
+/// refusing it, if at all, only as a request that breaks the protocol, and
+/// a search's time range only if it runs backwards.
+fn check(request: &Request) {
+    let sent = request.sent();
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([4; 16]),
+        topic: TopicId([5; 16]),
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    let forwarded = Forwarded {
+        voucher,
+        bytes: sent.bytes.clone(),
+        mac: root()
+            .request_key(CONNECTION)
+            .mac(sent.method, sent.id, &sent.hash),
+    };
+    let refused = match request {
+        Request::Search { .. } => match open_search(&KEYS, &forwarded, 0) {
+            Ok(Ok(search)) => {
+                if let Some(time) = &search.query.filter.time {
+                    assert!(time.start <= time.end, "an inverted time range is refused");
+                }
+                None
+            }
+            Ok(Err(_)) => None,
+            Err(error) => Some(error),
+        },
+        Request::Show { .. } => open_show(&KEYS, &forwarded, 0).err(),
+    };
+    assert!(
+        matches!(
+            refused,
+            None | Some(CheckError::Rejected(Rejection::QueryViolation(_)))
+        ),
+        "{refused:?}"
+    );
+}
 
 enum Reply {
     Search(SearchReply),
@@ -61,13 +126,13 @@ impl Answering<'_> {
     fn step(&mut self, server: &mut QueryServer) {
         loop {
             match server.next_request() {
-                Ok(Some(Request::Search { search, reply })) => {
-                    if let Some(time) = &search.query.filter.time {
-                        assert!(time.start <= time.end, "an inverted time range is refused");
-                    }
-                    self.pending.push(Reply::Search(reply));
+                Ok(Some(request)) => {
+                    check(&request);
+                    self.pending.push(match request {
+                        Request::Search { reply, .. } => Reply::Search(reply),
+                        Request::Show { reply, .. } => Reply::Show(reply),
+                    });
                 }
-                Ok(Some(Request::Show { reply, .. })) => self.pending.push(Reply::Show(reply)),
                 Ok(None) | Err(_) => break,
             }
             match self.choices.next().map(|choice| choice % 5) {

@@ -44,8 +44,10 @@ sandboxes is the operator's job ([operations.md](operations.md)).
 2. It opens a connection to the ingest listener and sends each stream's
    lines as appends, each conditional on the stream's head
    ([spec/wire.md](spec/wire.md), `proto/taipe/ingest/v1/ingest.proto`).
-3. The ingest front asks its ACL server to authorize each request, which
-   also gives the topic, and passes it to the ingest worker
+3. The ingest front asks its ACL server to authorize each request by its
+   connection, and passes it with the ACL server's voucher, which names the
+   identity and topic, to the ingest worker. The worker checks the voucher
+   and the collector's MAC of the request before it runs it
    ([spec/registry.md](spec/registry.md),
    [spec/processes.md](spec/processes.md)).
 4. The ingest worker decides the append, redacts, and commits the lines as
@@ -55,7 +57,9 @@ sandboxes is the operator's job ([operations.md](operations.md)).
 5. The indexer reads the log and applies each entry's docs to the topic's
    index, with a checkpoint ([spec/index.md](spec/index.md)).
 6. The query CLI sends a structured query to the query listener. The query
-   front authorizes it, and the query worker searches the index and
+   front asks its ACL server to authorize it by its connection, and passes
+   it with the ACL server's voucher to the query worker, which checks the
+   voucher and the CLI's MAC of the request, searches the index and
    returns a page of hits, each with an entry reference
    ([spec/search.md](spec/search.md),
    `proto/taipe/query/v1/query.proto`).
@@ -69,8 +73,9 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - The wire: Noise with pinned keys. The server is silent to anyone without
   a valid identity.
 - A front: parses what a client sends, holds only the server's public
-  keys and opens no database. Its worker trusts the identity and topic it
-  attaches.
+  keys and opens no database. Its worker runs only requests their client
+  MAC'd and the ACL server vouched for, and takes the identity and topic
+  from the voucher.
 - An ACL server: reads the control database and nothing else, and admits
   a hello only by the ticket its key holder minted.
 - A key holder: holds the server's private keys and decrypts hellos,
@@ -100,10 +105,12 @@ Topics and identities:
 - The registry never removes a row, and never gives an id or a key again
   ([spec/registry.md](spec/registry.md),
   [ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).
-- Every request on a network listener is authorized before a front passes
-  it to its worker, and a registry that cannot be read denies
+- Every request on a network listener is authorized, and a worker runs it
+  only under its ACL server's voucher and its client's MAC; a registry
+  that cannot be read denies
   ([spec/registry.md](spec/registry.md),
-  [ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
+  [ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md),
+  [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - No process removes a log for a topic the registry does not mark deleted,
   or archived at the end the log has
   ([spec/registry.md](spec/registry.md),

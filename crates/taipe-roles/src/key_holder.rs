@@ -1,12 +1,13 @@
 //! Key holder: the process beside a front that holds the server's private
-//! keys. It answers the hellos its front reads, and mints a ticket for each
-//! hello it answers, for the ACL server to admit.
+//! keys. It answers the hellos its front reads, with a reply carrying the
+//! connection's request key, and mints a ticket for each hello it answers,
+//! for the ACL server to admit.
 
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
 use taipe_ipc::{IncarnationId, Method, Monotonic, Protocol, serve};
-use taipe_wire::auth::{ConnectionId, Ticket, TicketKey};
+use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys};
 use tracing::error;
 
@@ -56,16 +57,24 @@ pub struct Handshaken {
 pub struct Server<L> {
     keys: ServerKeys,
     ticket_key: TicketKey,
+    root: ConnectionKeyRoot,
     limits: L,
 }
 
 impl<L: Limits> Server<L> {
-    /// Answers hellos to `keys` with replies announcing `limits`, and seals
-    /// their tickets under `ticket_key`.
-    pub fn new(keys: ServerKeys, ticket_key: TicketKey, limits: L) -> Self {
+    /// Answers hellos to `keys` with replies announcing `limits` and each
+    /// connection's request key, derived from `root`, and seals their
+    /// tickets under `ticket_key`.
+    pub fn new(
+        keys: ServerKeys,
+        ticket_key: TicketKey,
+        root: ConnectionKeyRoot,
+        limits: L,
+    ) -> Self {
         Self {
             keys,
             ticket_key,
+            root,
             limits,
         }
     }
@@ -97,16 +106,6 @@ impl<L: Limits> Server<L> {
 
     /// Answers `request` as [`Handshake`] asks, minting its ticket at `now`.
     pub fn handshake(&self, request: &Handshake, now: Monotonic) -> Option<Handshaken> {
-        let answered = match self
-            .keys
-            .answer(&request.hello, &request.candidates, &self.limits)
-        {
-            Ok(answered) => answered?,
-            Err(error) => {
-                error!(%error, "cannot answer a hello");
-                return None;
-            }
-        };
         let mut connection = [0; ConnectionId::LEN];
         let mut nonce = [0; Ticket::NONCE_LEN];
         if let Err(error) =
@@ -115,10 +114,24 @@ impl<L: Limits> Server<L> {
             error!(%error, "cannot draw a ticket's connection id and nonce");
             return None;
         }
+        let connection = ConnectionId(connection);
+        let request_key = self.root.request_key(connection);
+        let answered = match self.keys.answer(
+            &request.hello,
+            &request.candidates,
+            &self.limits,
+            &request_key,
+        ) {
+            Ok(answered) => answered?,
+            Err(error) => {
+                error!(%error, "cannot answer a hello");
+                return None;
+            }
+        };
         let ticket = Ticket::seal(
             &self.ticket_key,
             nonce,
-            ConnectionId(connection),
+            connection,
             L::LISTENER,
             now.0,
             &answered.hello,

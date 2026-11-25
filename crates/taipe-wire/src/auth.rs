@@ -1,12 +1,21 @@
-//! Tickets: what the key holder seals for the ACL server about a
-//! connection, carried by its front, which cannot open them.
+//! What a front carries between its clients, its key holder, its ACL
+//! server and its worker, and can neither read nor forge: tickets, which
+//! the key holder seals for the ACL server about a connection; the MAC a
+//! client sends after each request under its connection's request key;
+//! and vouchers, the ACL server's word to the worker that a request may
+//! run.
 
+use bytes::Bytes;
 use chacha20poly1305::aead::AeadInPlace;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-use taipe_core::registry::PublicKey;
+use prost::Message;
+use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::registry::{Access, PublicKey};
 use zeroize::Zeroizing;
 
+use crate::message::{self, MessageReader};
 use crate::noise::{HASH_LEN, Hello, KEY_LEN};
+use crate::{ingest, query};
 
 /// Names one connection, drawn at random by the key holder when it answers
 /// the connection's hello.
@@ -175,5 +184,336 @@ impl Ticket {
         listener[0] = self.listener as u8;
         minted.copy_from_slice(&self.minted.to_le_bytes());
         ad
+    }
+}
+
+/// What a request asks, which its client's MAC and its voucher name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Method {
+    Head = 1,
+    Append = 2,
+    Search = 3,
+    Show = 4,
+}
+
+impl Method {
+    /// Returns the listener whose clients ask it.
+    #[must_use]
+    pub fn listener(self) -> Listener {
+        match self {
+            Self::Head | Self::Append => Listener::Ingest,
+            Self::Search | Self::Show => Listener::Query,
+        }
+    }
+
+    /// Returns its name, as reports give it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Append => "append",
+            Self::Search => "search",
+            Self::Show => "show",
+        }
+    }
+
+    /// Returns the access whose capability it needs.
+    #[must_use]
+    pub fn access(self) -> Access {
+        match self {
+            Self::Head | Self::Append => Access::Write,
+            Self::Search => Access::Search,
+            Self::Show => Access::Read,
+        }
+    }
+}
+
+/// Length of a request's MAC and of a voucher's tag.
+pub const MAC_LEN: usize = 32;
+
+/// The key a connection's client MACs its requests under, which the key
+/// holder derives for the reply and the worker derives again.
+pub struct RequestKey(Zeroizing<[u8; Self::LEN]>);
+
+impl RequestKey {
+    pub const LEN: usize = 32;
+    const LABEL: &[u8] = b"taipe request v1";
+
+    #[must_use]
+    pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
+        Self(key)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    /// Returns the MAC its client sends after the request of `method` and
+    /// `id` whose messages, as sent, hash to `hash`.
+    #[must_use]
+    pub fn mac(&self, method: Method, id: u64, hash: &[u8; HASH_LEN]) -> [u8; MAC_LEN] {
+        *self.tag(method, id, hash).as_bytes()
+    }
+
+    fn tag(&self, method: Method, id: u64, hash: &[u8; HASH_LEN]) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::LABEL)
+            .update(&[method as u8])
+            .update(&id.to_le_bytes())
+            .update(hash)
+            .finalize()
+    }
+
+    /// Returns whether `mac` is the MAC of that request, comparing in
+    /// constant time.
+    fn verifies(
+        &self,
+        method: Method,
+        id: u64,
+        hash: &[u8; HASH_LEN],
+        mac: &[u8; MAC_LEN],
+    ) -> bool {
+        self.tag(method, id, hash) == blake3::Hash::from_bytes(*mac)
+    }
+}
+
+/// The root every request key of a group's start derives from, with the
+/// connection's id.
+pub struct ConnectionKeyRoot(Zeroizing<[u8; Self::LEN]>);
+
+impl ConnectionKeyRoot {
+    pub const LEN: usize = 32;
+    const CONTEXT: &str = "taipe request key v1";
+
+    #[must_use]
+    pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
+        Self(key)
+    }
+
+    /// Returns the request key of the connection `connection`.
+    #[must_use]
+    pub fn request_key(&self, connection: ConnectionId) -> RequestKey {
+        let mut key = Zeroizing::new([0; RequestKey::LEN]);
+        blake3::Hasher::new_derive_key(Self::CONTEXT)
+            .update(&*self.0)
+            .update(&connection.0)
+            .finalize_xof()
+            .fill(&mut *key);
+        RequestKey(key)
+    }
+}
+
+/// What a voucher says the ACL server authorized: the request of `method`
+/// and `id` on `connection`, whose messages hash to `hash`, to run as
+/// `identity` on `topic` until `expiry`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Authorized {
+    pub connection: ConnectionId,
+    pub identity: IdentityId,
+    pub topic: TopicId,
+    pub method: Method,
+    pub id: u64,
+    pub hash: [u8; HASH_LEN],
+    /// In nanoseconds of `CLOCK_MONOTONIC`; `u64::MAX` for never.
+    pub expiry: u64,
+}
+
+/// The ACL server's word to the worker that a request may run as
+/// [`Authorized`] says, carried by the front, which cannot forge it. It
+/// has no `PartialEq`: a tag is compared only as a [`blake3::Hash`], in
+/// constant time.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Voucher {
+    pub authorized: Authorized,
+    pub tag: [u8; MAC_LEN],
+}
+
+/// The key the ACL server tags vouchers under and the worker checks them
+/// with.
+pub struct VoucherKey(Zeroizing<[u8; Self::LEN]>);
+
+impl VoucherKey {
+    pub const LEN: usize = 32;
+    const LABEL: &[u8] = b"taipe voucher v1";
+
+    #[must_use]
+    pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
+        Self(key)
+    }
+
+    /// Returns the voucher for what the ACL server `authorized`.
+    #[must_use]
+    pub fn issue(&self, authorized: Authorized) -> Voucher {
+        Voucher {
+            authorized,
+            tag: *self.tag(&authorized).as_bytes(),
+        }
+    }
+
+    fn tag(&self, authorized: &Authorized) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::LABEL)
+            .update(&authorized.connection.0)
+            .update(&authorized.identity.0)
+            .update(&authorized.topic.0)
+            .update(&[authorized.method as u8])
+            .update(&authorized.id.to_le_bytes())
+            .update(&authorized.hash)
+            .update(&authorized.expiry.to_le_bytes())
+            .finalize()
+    }
+
+    /// Returns whether `voucher` is one this key issued, comparing in
+    /// constant time.
+    fn verifies(&self, voucher: &Voucher) -> bool {
+        self.tag(&voucher.authorized) == blake3::Hash::from_bytes(voucher.tag)
+    }
+}
+
+/// A request as its client sent it: what its MAC covers, its messages'
+/// bytes, prefixes included, and the MAC. It has no `PartialEq`, as
+/// [`Voucher`] has none.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub method: Method,
+    pub id: u64,
+    /// BLAKE3 over `bytes`.
+    pub hash: [u8; HASH_LEN],
+    pub bytes: Bytes,
+    pub mac: [u8; MAC_LEN],
+}
+
+/// A request as a front passes it to its worker: its client's bytes and
+/// MAC, and the voucher its ACL server gave for it. It has no `PartialEq`,
+/// as [`Voucher`] has none.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Forwarded {
+    pub voucher: Voucher,
+    pub bytes: Bytes,
+    pub mac: [u8; MAC_LEN],
+}
+
+impl Forwarded {
+    /// Returns `sent` as its front passes it on under `voucher`.
+    #[must_use]
+    pub fn new(voucher: Voucher, sent: Sent) -> Self {
+        Self {
+            voucher,
+            bytes: sent.bytes,
+            mac: sent.mac,
+        }
+    }
+}
+
+/// The keys a worker checks forwarded requests with: the voucher key, and
+/// the root it derives each connection's request key from.
+pub struct WorkerKeys {
+    voucher: VoucherKey,
+    root: ConnectionKeyRoot,
+}
+
+/// Why a worker does not run a forwarded request.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// The voucher is genuine but expired: the request may be sent again.
+    #[error("the voucher has expired")]
+    Expired,
+    #[error(transparent)]
+    Rejected(#[from] Rejection),
+}
+
+/// Which check a forwarded request failed, other than its voucher's
+/// expiry. An honest front forwards what its client sent with what its
+/// ACL server gave, so only [`Rejection::Mac`] is always its client's
+/// doing; a violation is its client's when its front does not check the
+/// rule, as a query front checks none of those of [`QueryViolation`].
+///
+/// [`QueryViolation`]: Rejection::QueryViolation
+#[derive(Debug, thiserror::Error)]
+pub enum Rejection {
+    #[error("the voucher's tag does not verify")]
+    Voucher,
+    #[error("the request's bytes are not messages: {0}")]
+    Message(message::Error),
+    #[error("the request's bytes hold an empty message, or more than its request")]
+    Messages,
+    #[error("the request's messages are not those the voucher names")]
+    Hash,
+    #[error("the client's MAC does not verify")]
+    Mac,
+    #[error("the request is not the one the voucher names")]
+    Request,
+    #[error("the request breaks the ingest protocol: {0}")]
+    IngestViolation(#[from] ingest::Violation),
+    #[error("the request breaks the query protocol: {0}")]
+    QueryViolation(#[from] query::Violation),
+}
+
+impl WorkerKeys {
+    #[must_use]
+    pub fn new(voucher: VoucherKey, root: ConnectionKeyRoot) -> Self {
+        Self { voucher, root }
+    }
+
+    /// Checks that its ACL server vouched for `forwarded` and its client
+    /// sent it, and returns its messages, decoded as `M`, for the caller to
+    /// check that they are the request the voucher names. In order: the
+    /// voucher's tag, its expiry against `now`, the hash of the messages,
+    /// taken as each is decoded, and the client's MAC under its
+    /// connection's request key. `most` says how many messages the request
+    /// that opens with a message holds at most: decoding stops at an empty
+    /// message, or at one past them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Expired`] past the voucher's expiry, and
+    /// [`CheckError::Rejected`] if any other check fails.
+    pub fn open<M: Message + Default>(
+        &self,
+        forwarded: &Forwarded,
+        now: u64,
+        most: &dyn Fn(&M) -> usize,
+    ) -> Result<Vec<M>, CheckError> {
+        let voucher = &forwarded.voucher;
+        if !self.voucher.verifies(voucher) {
+            return Err(Rejection::Voucher.into());
+        }
+        let authorized = &voucher.authorized;
+        if now >= authorized.expiry {
+            return Err(CheckError::Expired);
+        }
+        let mut reader = MessageReader::new();
+        reader.push(&forwarded.bytes);
+        let mut hasher = blake3::Hasher::new();
+        let mut messages = Vec::new();
+        let mut limit = 1;
+        while let Some(framed) = reader.next_framed::<M>().map_err(Rejection::Message)? {
+            if messages.is_empty() {
+                limit = most(&framed.message);
+            }
+            if messages.len() == limit || framed.message.encoded_len() == 0 {
+                return Err(Rejection::Messages.into());
+            }
+            hasher.update(&framed.bytes);
+            messages.push(framed.message);
+        }
+        reader.end().map_err(Rejection::Message)?;
+        if hasher.finalize() != blake3::Hash::from_bytes(authorized.hash) {
+            return Err(Rejection::Hash.into());
+        }
+        let key = self.root.request_key(authorized.connection);
+        if !key.verifies(
+            authorized.method,
+            authorized.id,
+            &authorized.hash,
+            &forwarded.mac,
+        ) {
+            return Err(Rejection::Mac.into());
+        }
+        Ok(messages)
     }
 }

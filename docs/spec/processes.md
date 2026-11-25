@@ -20,13 +20,13 @@ The server is a starter and the processes it runs. A service, `ingest` or
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
-| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only | the ingest front |
-| ingest ACL server | the control database read-only, the ingest ticket key | the ingest front |
-| ingest key holder | the server's private keys, the ingest ticket key | the ingest front |
+| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only, the ingest voucher key and connection-key root | the ingest front |
+| ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
+| ingest key holder | the server's private keys, the ingest ticket key and connection-key root | the ingest front |
 | query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
-| query worker | the logs and the indexes, read-only | the query front |
-| query ACL server | the control database read-only, the query ticket key | the query front |
-| query key holder | the server's private keys, the query ticket key | the query front |
+| query worker | the logs and the indexes, read-only, the query voucher key and connection-key root | the query front |
+| query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
+| query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
 | admin server | the admin socket, the control database read-write, the outcomes under `logs/` read-only | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
@@ -123,9 +123,11 @@ of a run is the starter's own build, with a fresh address space
   path; the fronts the public keys, primary first, in one sealed memfd;
   and every process the primary key's public key. Of the processes the
   starter runs, only the key holders hold a private key.
-- Each time a group starts, the starter draws a ticket key of 32 random
-  bytes and hands it, in a sealed memfd, to the group's key holder and ACL
-  server and to no other process it runs.
+- Each time a group starts, the starter draws three keys of 32 random
+  bytes each and hands each, in a sealed memfd, to two of the group's
+  processes and to no other process it runs: the ticket key to the key
+  holder and the ACL server, the voucher key to the ACL server and the
+  worker, and the connection-key root to the key holder and the worker.
 - Every process has a control channel to the starter. It carries the start
   signal and the request to stop, one byte each
   (`crates/taipe-server/src/control.rs`).
@@ -178,7 +180,9 @@ Each process narrows itself with Landlock and seccomp
 
 A channel is a `SOCK_STREAM` socketpair the starter made. Its messages are
 Rust enums encoded with postcard, each length-prefixed. Protobuf is only
-for clients. `crates/taipe-ipc` implements every channel; the protocols'
+for clients' messages: a front passes a request's messages to its worker
+as the client sent them, as bytes inside a channel message, and the worker
+decodes them. `crates/taipe-ipc` implements every channel; the protocols'
 message types are in `crates/taipe-roles`.
 
 - Each end of a channel first sends a channel hello: its incarnation id
@@ -271,8 +275,9 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   decrypts it. The front then reads on for the keys under which the hello
   is longer, and discards it once none is left.
 - When a key decrypts the hello, the key holder draws a connection id of
-  16 random bytes, writes the reply with its service's limits from the
-  configuration, and answers with the reply, the connection's transport
+  16 random bytes, derives the connection's request key, writes the reply
+  with the request key and its service's limits from the configuration,
+  and answers with the reply, the connection's transport
   keys, the handshake hash after the reply, the mask seed and a ticket.
 - A front that, before it sends the reply, reads a byte past the length
   at which the hello decrypted drops the answer: it sends no reply and
@@ -286,12 +291,12 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   not it then sends the reply, ignoring an id that names none of them; it sends the
   reply and runs the connection's transport from the keys it was handed,
   for the identity the ACL server names.
-- An ingest front lets a fenced connection finish what it read, then
-  sends `End` `FENCED`, while fewer than `ingest.front.max_connections`
-  fenced connections are finishing what they read. Past them it cuts the
-  fenced connection short: it drops what the connection had left to
-  send, writes `End` `FENCED` only if the socket takes it at once,
-  closes the connection, and logs the cut as a warning.
+- An ingest front lets a fenced connection finish what its ACL server
+  answered before the fencing, then sends `End` `FENCED`, while fewer than
+  `ingest.front.max_connections` fenced connections are finishing theirs.
+  Past them it cuts the fenced connection short: it drops what the
+  connection had left to send, writes `End` `FENCED` only if the socket
+  takes it at once, closes the connection, and logs the cut as a warning.
 - The front sends its ACL server `Closed` with the connection id of each
   connection the ACL server admitted, once the connection ends, and of no
   other. That includes one whose client left before `Admit` was answered.
@@ -319,6 +324,14 @@ The associated data, which the front reads in the clear, is:
 | 16 | The connection id |
 | 1 | The listener: 0 for ingest, 1 for query |
 | 8 | When the ticket was minted, `u64` nanoseconds of `CLOCK_MONOTONIC` |
+
+### Request keys
+
+A connection's request key is BLAKE3 in key derivation mode with the
+context `taipe request key v1`, over the group's connection-key root (32
+bytes) and then the connection id (16 bytes). The key holder derives it
+for the reply, and the worker derives it again for each request it checks.
+No other of the server's processes holds it.
 
 ### Admitting a ticket
 
@@ -363,16 +376,105 @@ all and for each identity, count the table's connections
 `max_connections_per_identity` set them
 ([operations.md](../operations.md)), and a front counts none of them.
 
+## Requests
+
+A front reads each request whole, with the client's `Mac`
+([wire.md](wire.md)), and checks its shape and not its `Mac`. A request
+whose method it does not know it answers `UNSUPPORTED` itself
+([wire.md](wire.md)). For any other request that it does not answer
+`BUSY`, it asks its ACL server with `Authorize`, naming the connection id, the
+method, the id and the request's hash, and nothing else.
+
+### Authorizing a request
+
+The ACL server checks, in this order:
+
+- It refuses, with one answer that names no reason, a request whose
+  connection is not in its connection table, or whose id is not greater
+  than the last id it recorded for the connection. Ids may skip.
+- It records the id of every other request as the connection's last,
+  whatever it then answers, so no id is vouched for twice.
+- It refuses, as above, a request whose method its listener does not
+  serve.
+- It reads the registry afresh, if the control database changed,
+  derives the access from the method and asks the registry about the
+  connection's identity ([registry.md](registry.md)). A registry denial is
+  answered as denied, and the front answers `DENIED`; a registry it cannot
+  read, and a write to a topic being archived, as unavailable, and the
+  front answers `UNAVAILABLE` ([wire.md](wire.md)).
+- Otherwise it answers with a voucher for the request, naming the
+  identity and its topic.
+
+### Vouchers
+
+A voucher's tag is BLAKE3 in keyed mode under the group's voucher key
+(`crates/taipe-wire/src/auth.rs`), over the following. Its integers are
+little-endian.
+
+| Bytes | Content |
+|---|---|
+| 16 | `taipe voucher v1` in ASCII |
+| 16 | The connection id |
+| 16 | The identity's id |
+| 16 | The topic's id |
+| 1 | The method, numbered as in a `Mac` ([wire.md](wire.md)) |
+| 8 | The request's id |
+| 32 | The request's hash |
+| 8 | When the voucher expires, `u64` nanoseconds of `CLOCK_MONOTONIC` |
+
+A search's voucher expires `query.front.max_search_budget` after the ACL
+server made it, and a show's `query.front.show_budget` after. A head's
+and an append's expire at 2⁶⁴ − 1 nanoseconds, which no clock reaches.
+
+### What a worker runs
+
+For a request its ACL server vouched for, a front sends its worker the
+request's messages as it read them, the client's `Mac`, the voucher and
+the voucher's fields. The worker runs the request only if, checked in this
+order:
+
+1. the voucher's tag verifies under the group's voucher key;
+2. the voucher has not expired when the worker reads the request;
+3. the bytes decode, one message at a time, as messages of its listener,
+   with no byte left over, none of them empty, and no more of them than
+   the request holds: one, or for an append its request and as many
+   `AppendData` as its lines need;
+4. the hash of the bytes as decoded is the voucher's, and the client's
+   `Mac` verifies under the connection's request key, over the voucher's
+   method and id and that hash;
+5. the decoded request's method and id are the voucher's;
+6. the request's messages decode as its listener's request, and an
+   append's lines fit the line ceiling.
+
+- It takes the identity and topic from the voucher, and trusts nothing
+  else its front sends.
+- A request whose voucher expired is answered `UNAVAILABLE`.
+- The worker rejects a request that fails any other check.
+- It reports at debug level an expired voucher, a client's `Mac` that
+  does not verify, and a query request that breaks a rule of its
+  listener, which a client can cause through an honest front; every other
+  failed check it reports as an error.
+- The query worker answers `INVALID` itself, and bounds a search's time
+  by its voucher ([search.md](search.md)).
+
+### Refused and rejected requests
+
+A request its ACL server refuses or its worker rejects gets no answer.
+The front answers none of the requests it read after it on the
+connection either, still answers those it read before, and ends the
+connection with `PROTOCOL`, unless it was already ending for another
+reason, such as `FENCED`.
+
 ## What a front keeps toward its worker
 
 A worker answers the requests of one channel one at a time, in the order
-they arrive, for every topic. It trusts the identity and topic its front
-attaches to each request.
+they arrive, for every topic.
 
 The ingest front:
 
-- asks its ACL server about each request and passes a request to the
-  worker only once that answer is in;
+- asks its ACL server about each request in the order it read them, and
+  passes a request to the worker only once that answer is in, and none
+  read after one its ACL server refused;
 - passes each stream's requests in the order it read them, so a
   collector's pipelined appends reach the log in the order sent
   ([wire.md](wire.md));
@@ -399,6 +501,9 @@ starts holds none.
 
 The query front:
 
+- asks its ACL server about each request in the order it reads them, as
+  it reads each, not from its lanes, and passes a request to a lane only
+  once that answer is in;
 - shares the worker's time between topics, and within a topic between
   identities;
 - keeps one call in flight on each lane's channel, so that it, not the
@@ -424,7 +529,8 @@ The starter runs the server in restore mode when told to
   ingest front, its ACL server and its key holder, so no collector writes
   while the logs are restored.
 - The ingest worker runs as a group of its own, with no channel but its
-  control channel, and ticks as it does outside restore mode while an
+  control channel and neither a voucher key nor a connection-key root, and
+  ticks as it does outside restore mode while an
   unarchiving is in progress ([backup.md](backup.md)). At each tick it
   reads the registry and `incoming/`, as it does between requests
   outside restore mode.

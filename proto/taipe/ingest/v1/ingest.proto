@@ -8,6 +8,9 @@ message IngestClientMessage {
     // Carries bytes of the lines of the `AppendRequest` before it.
     AppendData data = 2;
     End end = 3;
+    // Follows each request's last message: the request message itself,
+    // or its last `AppendData`.
+    Mac mac = 4;
   }
 }
 
@@ -18,6 +21,10 @@ message IngestServerMessage {
   }
 }
 
+// A head or an append is encoded no longer than protobuf encodes what it
+// holds, its message's length prefix included: one holding a field this
+// build does not know, a field twice, a field at its default value or a
+// longer varint than needed is refused.
 message IngestRequest {
   // Greater than the id of every earlier request on the connection.
   uint64 id = 1;
@@ -56,8 +63,9 @@ message StreamHead {
 }
 
 // Declares its lines' lengths; their bytes follow in `AppendData` messages,
-// concatenated in order and split anywhere, until exactly the declared total
-// has arrived. No other message may come in between.
+// concatenated in order, each carrying 65528 bytes but the last, which
+// carries the rest, until exactly the declared total has arrived. No other
+// message may come in between.
 message AppendRequest {
   // Path of the stream's source file, as raw bytes, at most 4096.
   bytes path = 1;
@@ -94,8 +102,17 @@ message StubHeader {
   bytes digest = 4;
 }
 
+// Encoded no longer than protobuf encodes what it holds, as a head or an
+// append is.
 message AppendData {
   bytes data = 1;
+}
+
+// Authenticates the request before it under the request key the reply
+// announced.
+message Mac {
+  // 32 bytes.
+  bytes tag = 1;
 }
 
 message AppendResponse {
@@ -125,7 +142,7 @@ message Failure {
     // Storage failed, or the topic is being archived; the request may
     // succeed if sent again.
     REASON_UNAVAILABLE = 2;
-    // The server does not know the request's kind.
+    // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;
     // The server holds all the requests it can: this one was dropped unread,
     // as is every later one on this connection until `retry_after_ms` has

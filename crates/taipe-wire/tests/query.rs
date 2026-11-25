@@ -5,20 +5,97 @@ use bytes::Bytes;
 use taipe_core::index::{
     Checkpoint, DocId, Kind, MAX_ID_BYTES, SessionId, Timestamp, VariantArray,
 };
-use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
+use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
     After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_EXCLUDED, MAX_LIMIT, MAX_LISTED,
     MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry,
     Snippet, TextPosition, TimeKey,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
+use taipe_wire::auth::{
+    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
+    RequestKey, Sent, VoucherKey, WorkerKeys,
+};
 use taipe_wire::message::{MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::query::{
-    CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer, Reason,
-    Request, SearchArgs, SendError, ShowArgs, Violation,
+    self as wire, CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer,
+    Reason, Request, SearchArgs, SendError, ShowArgs, Violation,
 };
+use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits { max_in_flight: 4 };
+const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+
+fn root() -> ConnectionKeyRoot {
+    ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
+}
+
+fn voucher_key() -> VoucherKey {
+    VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
+}
+
+fn request_key() -> RequestKey {
+    root().request_key(CONNECTION)
+}
+
+fn worker_keys() -> WorkerKeys {
+    WorkerKeys::new(voucher_key(), root())
+}
+
+/// Returns `sent` as its front forwards it, under a voucher for it as the
+/// ACL server issues one.
+fn forwarded(sent: &Sent) -> Forwarded {
+    let voucher = voucher_key().issue(Authorized {
+        connection: CONNECTION,
+        identity: IdentityId([5; 16]),
+        topic: TopicId([6; 16]),
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        expiry: u64::MAX,
+    });
+    Forwarded::new(voucher, sent.clone())
+}
+
+/// Returns what the search `request` asks, as its worker reads it.
+fn search_of(request: &Request) -> SearchArgs {
+    wire::open_search(&worker_keys(), &forwarded(request.sent()), 0)
+        .unwrap()
+        .unwrap()
+}
+
+/// Returns what the show `request` asks, as its worker reads it.
+fn show_of(request: &Request) -> ShowArgs {
+    wire::open_show(&worker_keys(), &forwarded(request.sent()), 0).unwrap()
+}
+
+/// Returns the `Mac` a client sends after `request`, framed as `framed`.
+fn mac_of(request: &v1::QueryRequest, framed: &[u8]) -> QueryClientMessage {
+    let method = match request.body {
+        Some(query_request::Body::Show(_)) => Method::Show,
+        _ => Method::Search,
+    };
+    let mac = request_key().mac(method, request.id, blake3::hash(framed).as_bytes());
+    QueryClientMessage {
+        body: Some(query_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(&mac),
+        })),
+    }
+}
+
+/// Writes `messages` as a client does, each request followed by its `Mac`.
+fn with_macs(messages: &[QueryClientMessage]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        let start = bytes.len();
+        write_message(&mut bytes, message).unwrap();
+        if let Some(query_client_message::Body::Request(request)) = &message.body {
+            let mac = mac_of(request, &bytes[start..]);
+            write_message(&mut bytes, &mac).unwrap();
+        }
+    }
+    bytes
+}
 
 /// Moves every byte either side has to send to the other, until neither has
 /// more, and returns what the server read and what the client received.
@@ -44,7 +121,10 @@ fn pump(client: &mut QueryClient, server: &mut QueryServer) -> (Vec<Request>, Ve
 }
 
 fn connected() -> (QueryClient, QueryServer) {
-    (QueryClient::new(LIMITS), QueryServer::new(LIMITS))
+    (
+        QueryClient::new(LIMITS, request_key()),
+        QueryServer::new(LIMITS),
+    )
 }
 
 fn entry(lsn: u64) -> EntryRef {
@@ -201,16 +281,23 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
         })
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { search, reply }) = requests.pop() else {
-        panic!("no search");
-    };
+    let request = requests.pop().unwrap();
     assert_eq!(
-        *search,
+        search_of(&request),
         SearchArgs {
             query: full_query(),
             budget
         }
     );
+    let Request::Search {
+        budget: read,
+        reply,
+        ..
+    } = request
+    else {
+        panic!("no search");
+    };
+    assert_eq!(read, budget);
 
     let answered = page(vec![hit(3, "s-1", "a connection refused", 2)], 1);
     server.answer_search(reply, Ok(answered.clone()));
@@ -252,10 +339,10 @@ fn a_cursor_passes_back_as_the_server_made_it() {
         })
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { search, .. }) = requests.pop() else {
-        panic!("no search");
-    };
-    assert_eq!(search.query.after, answered.next);
+    assert_eq!(
+        search_of(&requests.pop().unwrap()).query.after,
+        answered.next
+    );
 }
 
 #[test]
@@ -271,11 +358,11 @@ fn an_unset_budget_and_time_ends_read_as_unset() {
     };
     client.search(&unbudgeted(query.clone())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
-    let [Request::Search { search, .. }] = &requests[..] else {
+    let [request @ Request::Search { budget: None, .. }] = &requests[..] else {
         panic!("no search");
     };
     assert_eq!(
-        **search,
+        search_of(request),
         SearchArgs {
             query,
             budget: None
@@ -294,10 +381,11 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
     };
     let id = client.show(&args).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Show { show, reply }) = requests.pop() else {
+    let request = requests.pop().unwrap();
+    assert_eq!(show_of(&request), args);
+    let Request::Show { reply, .. } = request else {
         panic!("no show");
     };
-    assert_eq!(show, args);
 
     let sent = shown(vec![shown_doc(0, "ls -la"), shown_doc(1, "file")]);
     server.answer_show(reply, Ok(sent.clone()));
@@ -349,7 +437,7 @@ fn answers_leave_in_the_order_of_their_requests() {
 }
 
 fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClientMessage {
-    let mut client = QueryClient::new(LIMITS);
+    let mut client = QueryClient::new(LIMITS, request_key());
     let mut search = {
         client.search(&unbudgeted(full_query())).unwrap();
         let mut bytes = Vec::new();
@@ -375,14 +463,16 @@ fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClient
     }
 }
 
-/// Returns the server after it read `messages`, with what it read.
+/// Returns the server after it read `messages`, each request followed by
+/// its `Mac`, with what it read.
 fn server_after(messages: &[QueryClientMessage]) -> (QueryServer, Result<Vec<Request>, Error>) {
+    server_after_bytes(&with_macs(messages))
+}
+
+/// Returns the server after it read `bytes`, with what it read.
+fn server_after_bytes(bytes: &[u8]) -> (QueryServer, Result<Vec<Request>, Error>) {
     let mut server = QueryServer::new(LIMITS);
-    let mut bytes = Vec::new();
-    for message in messages {
-        write_message(&mut bytes, message).unwrap();
-    }
-    server.push(&bytes);
+    server.push(bytes);
     let mut requests = Vec::new();
     loop {
         match server.next_request() {
@@ -426,44 +516,67 @@ fn end_reason(message: &v1::QueryServerMessage) -> Option<v1::end::Reason> {
 type Edit = dyn FnOnce(&mut v1::SearchRequest);
 
 #[test]
-fn a_request_the_server_cannot_run_is_invalid_in_its_turn_and_the_next_runs() {
-    let cases: Vec<Box<Edit>> = vec![
-        Box::new(|search| search.order = v1::Order::Unspecified.into()),
-        Box::new(|search| search.order = 99),
-        Box::new(|search| search.collapse = 99),
-        Box::new(|search| search.kinds = vec![v1::Kind::Unspecified.into()]),
-        Box::new(|search| search.kinds = vec![99]),
-        Box::new(|search| search.after = Bytes::from_static(b"not a cursor")),
-        Box::new(|search| search.limit = u32::from(u16::MAX) + 1),
-        Box::new(|search| {
-            search.time = Some(v1::TimeRange {
-                from_ms: Some(2),
-                until_ms: Some(1),
-            });
-        }),
+fn the_front_hands_out_a_search_its_worker_reads_back_as_invalid_with_its_reason() {
+    let cases: Vec<(Box<Edit>, &str)> = vec![
+        (
+            Box::new(|search| search.order = v1::Order::Unspecified.into()),
+            "the order is unset",
+        ),
+        (
+            Box::new(|search| search.order = 99),
+            "order 99 is not one this server knows",
+        ),
+        (
+            Box::new(|search| search.collapse = 99),
+            "collapse 99 is not one this server knows",
+        ),
+        (
+            Box::new(|search| search.kinds = vec![v1::Kind::Unspecified.into()]),
+            "kind 0 is not one this server knows",
+        ),
+        (
+            Box::new(|search| search.kinds = vec![99]),
+            "kind 99 is not one this server knows",
+        ),
+        (
+            Box::new(|search| search.after = Bytes::from_static(b"not a cursor")),
+            "the cursor is not one this server made",
+        ),
+        (
+            Box::new(|search| search.limit = u32::from(u16::MAX) + 1),
+            "limit 65536 is not in 1..=40",
+        ),
+        (
+            Box::new(|search| {
+                search.time = Some(v1::TimeRange {
+                    from_ms: Some(2),
+                    until_ms: Some(1),
+                });
+            }),
+            "the time range starts after it ends",
+        ),
     ];
-    for edit in cases {
+    for (edit, detail) in cases {
         let (mut server, read) = server_after(&[raw_search(0, edit), raw_search(1, |_| {})]);
         let read = read.unwrap();
-        assert!(matches!(&read[..], [Request::Search { .. }]));
-        let messages = sent(&mut server);
-        assert_eq!(
-            messages.iter().filter_map(failure).collect::<Vec<_>>(),
-            [(0, v1::failure::Reason::Invalid)]
-        );
+        assert_eq!(read.len(), 2);
+        assert_eq!(sent(&mut server), []);
+        let invalid = wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0).unwrap();
+        assert_eq!(invalid, Err(detail.to_owned()));
+        assert_eq!(search_of(&read[1]).query, full_query());
     }
 }
 
 #[test]
-fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn() {
+fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn_after_its_mac() {
     let unknown = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
             body: None,
         })),
     };
-    let (mut server, read) = server_after(&[unknown]);
-    assert!(read.unwrap().is_empty());
+    let (mut server, read) = server_after(&[unknown, raw_search(1, |_| {})]);
+    assert!(matches!(&read.unwrap()[..], [Request::Search { .. }]));
     assert_eq!(
         sent(&mut server)
             .iter()
@@ -473,27 +586,85 @@ fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn() {
     );
 }
 
+/// Returns the violation a server reading `bytes` ends the connection
+/// with, checking that it ends it with `PROTOCOL`.
+fn ended_by(bytes: &[u8]) -> Violation {
+    let (mut server, read) = server_after_bytes(bytes);
+    assert_eq!(
+        sent(&mut server).last().and_then(end_reason),
+        Some(v1::end::Reason::Protocol)
+    );
+    assert!(server.is_finished());
+    match read {
+        Err(Error::Violation(violation)) => violation,
+        read => panic!("{read:?}"),
+    }
+}
+
 #[test]
-fn a_malformed_request_ends_the_connection() {
+fn a_repeated_id_ends_the_connection() {
+    let bytes = with_macs(&[raw_search(3, |_| {}), raw_search(3, |_| {})]);
+    assert!(matches!(
+        ended_by(&bytes),
+        Violation::IdNotIncreasing { id: 3, last: 3 }
+    ));
+}
+
+#[test]
+fn a_request_not_followed_by_its_mac_ends_the_connection() {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &raw_search(0, |_| {})).unwrap();
+    bytes.extend(with_macs(&[raw_search(1, |_| {})]));
+    assert!(matches!(ended_by(&bytes), Violation::MacExpected));
+}
+
+#[test]
+fn a_mac_after_no_request_ends_the_connection() {
+    let Some(query_client_message::Body::Request(request)) = raw_search(0, |_| {}).body else {
+        panic!("no request");
+    };
+    let mut bytes = with_macs(&[raw_search(0, |_| {})]);
+    write_message(&mut bytes, &mac_of(&request, &[])).unwrap();
+    assert!(matches!(ended_by(&bytes), Violation::UnexpectedMac));
+}
+
+#[test]
+fn a_mac_of_another_length_ends_the_connection() {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &raw_search(0, |_| {})).unwrap();
+    let short = QueryClientMessage {
+        body: Some(query_client_message::Body::Mac(v1::Mac {
+            tag: Bytes::from_static(&[0; 31]),
+        })),
+    };
+    write_message(&mut bytes, &short).unwrap();
+    assert!(matches!(ended_by(&bytes), Violation::MacLength));
+}
+
+#[test]
+fn a_malformed_request_is_handed_out_and_its_worker_rejects_it() {
     let short_digest = raw_search(0, |search| {
         search.exclude_texts = vec![Bytes::from_static(b"x")];
     });
+    let (_, read) = server_after(&[short_digest]);
+    let read = read.unwrap();
+    assert!(matches!(
+        wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0),
+        Err(CheckError::Rejected(Rejection::QueryViolation(_)))
+    ));
+
     let no_entry = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
             body: Some(query_request::Body::Show(v1::ShowRequest::default())),
         })),
     };
-    let repeated_id = vec![raw_search(3, |_| {}), raw_search(3, |_| {})];
-    for messages in [vec![short_digest], vec![no_entry], repeated_id] {
-        let (mut server, read) = server_after(&messages);
-        assert!(matches!(read, Err(Error::Violation(_))), "{read:?}");
-        assert_eq!(
-            sent(&mut server).last().and_then(end_reason),
-            Some(v1::end::Reason::Protocol)
-        );
-        assert!(server.is_finished());
-    }
+    let (_, read) = server_after(&[no_entry]);
+    let read = read.unwrap();
+    assert!(matches!(
+        wire::open_show(&worker_keys(), &forwarded(read[0].sent()), 0),
+        Err(CheckError::Rejected(Rejection::QueryViolation(_)))
+    ));
 }
 
 #[test]
@@ -549,7 +720,7 @@ fn the_server_sends_nothing_before_the_first_request() {
 
 #[test]
 fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
-    let mut client = QueryClient::new(Limits { max_in_flight: 2 });
+    let mut client = QueryClient::new(Limits { max_in_flight: 2 }, request_key());
     for _ in 0..2 {
         client.search(&unbudgeted(full_query())).unwrap();
     }
@@ -664,10 +835,11 @@ fn the_largest_query_and_page_each_fit_one_message() {
         })
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { search, reply }) = requests.pop() else {
+    let request = requests.pop().unwrap();
+    assert_eq!(search_of(&request).query, largest);
+    let Request::Search { reply, .. } = request else {
         panic!("no search");
     };
-    assert_eq!(search.query, largest);
 
     let snippet = "é".repeat(SNIPPET_BYTES / 2);
     let hits = Vec::from_fn(usize::from(MAX_LIMIT), |_| {
@@ -683,11 +855,7 @@ fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
     let messages: Vec<_> = (0..12).map(|id| raw_search(id, |_| {})).collect();
     let mut server = QueryServer::new(LIMITS);
     let mut out = Vec::new();
-    let mut bytes = Vec::new();
-    for message in &messages {
-        write_message(&mut bytes, message).unwrap();
-    }
-    server.push(&bytes);
+    server.push(&with_macs(&messages));
     let big = "x".repeat(MAX_MESSAGE / 2);
     let mut read = 0;
     while let Some(Request::Search { reply, .. }) = server.next_request().unwrap() {
@@ -700,4 +868,118 @@ fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
     server.drain_output(&mut out);
     assert!(server.wants_input());
     assert!(server.next_request().unwrap().is_some());
+}
+
+#[test]
+fn a_message_without_a_body_ends_the_connection() {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &QueryClientMessage { body: None }).unwrap();
+    assert!(matches!(ended_by(&bytes), Violation::UnknownBody));
+}
+
+/// Returns `messages`, written as they are, as a client on `CONNECTION`
+/// sends them as request 0 of `method`, as its front forwards them.
+fn forwarded_as(messages: &[QueryClientMessage], method: Method) -> Forwarded {
+    let mut bytes = Vec::new();
+    for message in messages {
+        write_message(&mut bytes, message).unwrap();
+    }
+    let hash = *blake3::hash(&bytes).as_bytes();
+    forwarded(&Sent {
+        method,
+        id: 0,
+        hash,
+        mac: request_key().mac(method, 0, &hash),
+        bytes: Bytes::from(bytes),
+    })
+}
+
+fn show_message() -> QueryClientMessage {
+    QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id: 0,
+            body: Some(query_request::Body::Show(v1::ShowRequest::default())),
+        })),
+    }
+}
+
+#[test]
+fn a_worker_rejects_bytes_that_are_not_one_request_it_knows() {
+    let no_body = QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id: 0,
+            body: None,
+        })),
+    };
+    let end = QueryClientMessage {
+        body: Some(query_client_message::Body::End(v1::End::default())),
+    };
+    for (messages, messages_rule) in [
+        (vec![no_body], false),
+        (vec![end], false),
+        (vec![], false),
+        (vec![QueryClientMessage::default()], true),
+        (vec![show_message(), show_message()], true),
+    ] {
+        let forwarded = forwarded_as(&messages, Method::Show);
+        let rejected = wire::open_show(&worker_keys(), &forwarded, 0);
+        match rejected {
+            Err(CheckError::Rejected(Rejection::Messages)) => assert!(messages_rule),
+            Err(CheckError::Rejected(Rejection::Request)) => assert!(!messages_rule),
+            rejected => panic!("{rejected:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswered_with_those_after()
+{
+    let (mut client, mut server) = connected();
+    let first = client.search(&unbudgeted(full_query())).unwrap();
+    client.show(&show_args_of(1)).unwrap();
+    client.search(&unbudgeted(full_query())).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    let [
+        Request::Search { reply: r1, .. },
+        Request::Show { reply: r2, .. },
+        Request::Search { reply: r3, .. },
+    ] = <[Request; 3]>::try_from(requests).unwrap()
+    else {
+        panic!("not search, show, search");
+    };
+    server.answer_search(r3, Err(Failure::Stale));
+    server.abandon_show(r2);
+    assert_eq!(pump(&mut client, &mut server).1, []);
+    server.answer_search(r1, Err(Failure::Stale));
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [
+            Event::Search {
+                id: first,
+                answer: Err(Failure::Stale)
+            },
+            Event::End(Reason::Protocol)
+        ]
+    );
+    let (mut client, mut server) = connected();
+    client.search(&unbudgeted(full_query())).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let Some(Request::Search { reply, .. }) = requests.pop() else {
+        panic!("no search");
+    };
+    server.close(Reason::Shutdown);
+    server.abandon_search(reply);
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [Event::End(Reason::Shutdown)]
+    );
+}
+
+fn show_args_of(lsn: u64) -> ShowArgs {
+    ShowArgs {
+        entry: entry(lsn),
+        before: 0,
+        after: 0,
+        from: None,
+    }
 }

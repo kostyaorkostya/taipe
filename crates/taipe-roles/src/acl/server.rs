@@ -4,14 +4,16 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::IdentityId;
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, Monotonic, serve};
-use taipe_wire::auth::{ConnectionId, Listener, Ticket, TicketKey, Unopened};
+use taipe_wire::auth::{
+    Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
+};
 use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
 use tracing::{debug, error, info};
 
-use super::{Acl, AclError, Admit, Admitted, Authorize, Closed, Refused, Service, dispatch};
+use super::{Acl, Admit, Admitted, Authorize, Closed, Refused, Service, Unauthorized, dispatch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +72,19 @@ pub struct Tickets {
     pub primary: [u8; KEY_LEN],
 }
 
+/// What an ACL server issues vouchers with: its group's voucher key and the
+/// lifetimes of query vouchers.
+pub struct Vouchers {
+    /// The voucher key of its group's start, which its worker checks
+    /// vouchers with.
+    pub key: VoucherKey,
+    /// How long a search's voucher holds once issued: the longest search
+    /// budget.
+    pub search: Duration,
+    /// How long a show's voucher holds once issued: the show budget.
+    pub show: Duration,
+}
+
 /// The caps on the connections an ACL server records, taken from its
 /// front's section of the configuration.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +105,7 @@ pub struct Server<'a> {
     freshness: Duration,
     recorded: usize,
     tickets: Tickets,
+    vouchers: Vouchers,
     started: jiff::Timestamp,
     accepted: HashMap<IdentityId, Accepted>,
     /// Identities reported as reaching the server through a previous key.
@@ -120,6 +136,34 @@ enum Refusal {
     Replayed,
     #[error("cannot read the registry: {0}")]
     Storage(String),
+}
+
+/// Why a request gets no voucher, which only the ACL server's log tells in
+/// full.
+#[derive(Debug, thiserror::Error)]
+enum Unvouched {
+    #[error("the connection is not recorded")]
+    Unrecorded,
+    #[error("request {id} does not follow request {last}")]
+    Stale { id: u64, last: u64 },
+    #[error("the method is another listener's")]
+    OtherListener,
+    #[error(transparent)]
+    Denied(Denied),
+    #[error("cannot read the registry: {0}")]
+    Storage(String),
+}
+
+impl From<&Unvouched> for Unauthorized {
+    fn from(unvouched: &Unvouched) -> Self {
+        match unvouched {
+            Unvouched::Unrecorded | Unvouched::Stale { .. } | Unvouched::OtherListener => {
+                Self::Refused
+            }
+            Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => Self::Unavailable,
+            Unvouched::Denied(_) => Self::Denied,
+        }
+    }
 }
 
 /// The hellos of one identity it recorded: those still in the freshness
@@ -153,17 +197,23 @@ impl Accepted {
     }
 }
 
-/// The connection table: the connections recorded, each with its identity
-/// and its hello's timestamp, within the caps.
+/// The connection table: the connections recorded, each with its identity,
+/// its hello's timestamp and its last id, within the caps.
 struct Table {
     caps: Caps,
     /// Whether a hello fences its identity's connections whose hellos are
     /// older, as on the ingest listener.
     fencing: bool,
-    /// The identity of each connection recorded.
-    connections: HashMap<ConnectionId, IdentityId>,
+    connections: HashMap<ConnectionId, Entry>,
     /// Each identity's connections recorded, with their hellos' timestamps.
     by_identity: HashMap<IdentityId, Vec<(ConnectionId, jiff::Timestamp)>>,
+}
+
+/// A connection recorded: its identity, and the id of its last request
+/// that got past the connection's and the id's checks.
+struct Entry {
+    identity: IdentityId,
+    last_id: Option<u64>,
 }
 
 impl Table {
@@ -209,7 +259,13 @@ impl Table {
         for &fenced in &fenced {
             self.forget(fenced);
         }
-        self.connections.insert(connection, identity);
+        self.connections.insert(
+            connection,
+            Entry {
+                identity,
+                last_id: None,
+            },
+        );
         self.by_identity
             .entry(identity)
             .or_default()
@@ -219,7 +275,7 @@ impl Table {
 
     /// Deletes `connection` from the connections recorded, if it is there.
     fn forget(&mut self, connection: ConnectionId) {
-        let Some(identity) = self.connections.remove(&connection) else {
+        let Some(Entry { identity, .. }) = self.connections.remove(&connection) else {
             return;
         };
         let of_identity = self
@@ -235,11 +291,13 @@ impl Table {
 
 impl<'a> Server<'a> {
     /// Starts a server that admits only tickets that open with `tickets` and
-    /// hellos newer than `started`, recording connections up to `caps`.
+    /// hellos newer than `started`, recording connections up to `caps`, and
+    /// issues vouchers with `vouchers`.
     pub fn new(
         registry: &'a mut dyn RegistryRead,
         config: Config,
         tickets: Tickets,
+        vouchers: Vouchers,
         caps: Caps,
         started: jiff::Timestamp,
     ) -> Self {
@@ -251,6 +309,7 @@ impl<'a> Server<'a> {
             recorded: config.recorded,
             table: Table::new(caps, tickets.listener == Listener::Ingest),
             tickets,
+            vouchers,
             started,
             accepted: HashMap::new(),
             on_previous: HashSet::new(),
@@ -292,6 +351,74 @@ impl<'a> Server<'a> {
                 Err(Refused)
             }
         }
+    }
+
+    /// Answers `request` as [`Service::authorize`] does, with `now` as the
+    /// time on the clock vouchers expire by.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unauthorized`] if the request gets no voucher.
+    pub fn authorize_at(
+        &mut self,
+        request: &Authorize,
+        now: Monotonic,
+    ) -> Result<Voucher, Unauthorized> {
+        self.voucher(request, now).map_err(|unvouched| {
+            Self::report_refusal(
+                "authorize",
+                &unvouched,
+                matches!(unvouched, Unvouched::Storage(_)),
+            );
+            Unauthorized::from(&unvouched)
+        })
+    }
+
+    /// Checks the connection and the id of `request`, recording the id, and
+    /// then the method and the registry, and returns its voucher.
+    fn voucher(&mut self, request: &Authorize, now: Monotonic) -> Result<Voucher, Unvouched> {
+        let Authorize {
+            connection,
+            method,
+            id,
+            hash,
+        } = *request;
+        let entry = self
+            .table
+            .connections
+            .get_mut(&connection)
+            .ok_or(Unvouched::Unrecorded)?;
+        if let Some(last) = entry.last_id.filter(|&last| id <= last) {
+            return Err(Unvouched::Stale { id, last });
+        }
+        entry.last_id = Some(id);
+        let identity = entry.identity;
+        if method.listener() != self.tickets.listener {
+            return Err(Unvouched::OtherListener);
+        }
+        self.refresh().map_err(Unvouched::Storage)?;
+        let topic = self
+            .seen
+            .authorize(identity, method.access())
+            .map_err(Unvouched::Denied)?;
+        let lifetime = match method {
+            Method::Head | Method::Append => None,
+            Method::Search => Some(self.vouchers.search),
+            Method::Show => Some(self.vouchers.show),
+        };
+        let expiry = lifetime.map_or(u64::MAX, |lifetime| {
+            let lifetime = u64::try_from(lifetime.as_nanos()).unwrap_or(u64::MAX);
+            now.0.saturating_add(lifetime)
+        });
+        Ok(self.vouchers.key.issue(Authorized {
+            connection,
+            identity,
+            topic,
+            method,
+            id,
+            hash,
+            expiry,
+        }))
     }
 
     fn check_ticket(
@@ -397,24 +524,7 @@ impl Service for Server<'_> {
         self.table.forget(connection);
     }
 
-    fn authorize(
-        &mut self,
-        Authorize { identity, access }: Authorize,
-    ) -> Result<TopicId, AclError> {
-        let authorized = self.refresh().map_err(AclError::Storage).and_then(|()| {
-            if self.accesses.contains(&access) {
-                Ok(self.seen.authorize(identity, access)?)
-            } else {
-                Err(Denied::Lacks(access).into())
-            }
-        });
-        if let Err(refused) = &authorized {
-            Self::report_refusal(
-                "authorize",
-                refused,
-                matches!(refused, AclError::Storage(_)),
-            );
-        }
-        authorized
+    fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized> {
+        self.authorize_at(&request, Monotonic::now())
     }
 }

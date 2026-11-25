@@ -1,15 +1,15 @@
-//! ACL: a front asks its ACL server which identity a ticket admits and which
-//! topic each request may reach, and tells it which connections closed.
+//! ACL: a front asks its ACL server which identity a ticket admits and for
+//! a voucher for each request, and tells it which connections closed.
 
 mod server;
 
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Access, Denied};
-use taipe_ipc::{Method, Protocol, Reply, Sent};
-use taipe_wire::auth::{ConnectionId, Ticket};
+use taipe_core::log::IdentityId;
+use taipe_ipc::{Method as Call, Protocol, Reply, Sent};
+use taipe_wire::auth::{ConnectionId, Method, Ticket, Voucher};
+use taipe_wire::noise::HASH_LEN;
 
-pub use server::{Caps, Config, Server, Tickets};
+pub use server::{Caps, Config, Server, Tickets, Vouchers};
 
 /// The channel between a front and its ACL server.
 pub struct Acl;
@@ -34,11 +34,15 @@ pub struct Admit {
     pub ticket: Ticket,
 }
 
-/// Asks for the topic `identity` may reach with `access`.
+/// Asks for a voucher for the request of `method` and `id` on the
+/// connection `connection`, whose messages, as its client sent them, hash
+/// to `hash`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Authorize {
-    pub identity: IdentityId,
-    pub access: Access,
+    pub connection: ConnectionId,
+    pub method: Method,
+    pub id: u64,
+    pub hash: [u8; HASH_LEN],
 }
 
 /// Tells the ACL server that the connection it recorded as `connection` is
@@ -66,22 +70,22 @@ impl From<Closed> for Request {
     }
 }
 
-impl Method<Acl> for Admit {
+impl Call<Acl> for Admit {
     type Response = Result<Admitted, Refused>;
 }
 
-impl Method<Acl> for Authorize {
-    type Response = Result<TopicId, AclError>;
+impl Call<Acl> for Authorize {
+    type Response = Result<Voucher, Unauthorized>;
 }
 
-impl Method<Acl> for Closed {
+impl Call<Acl> for Closed {
     type Response = ();
 }
 
 /// What answers the ACL protocol's methods.
 pub trait Service {
     fn admit(&mut self, request: Admit) -> Result<Admitted, Refused>;
-    fn authorize(&mut self, request: Authorize) -> Result<TopicId, AclError>;
+    fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized>;
     fn closed(&mut self, request: Closed);
 }
 
@@ -102,12 +106,22 @@ pub fn dispatch<'a>(
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum AclError {
-    #[error(transparent)]
-    Denied(#[from] Denied),
-    #[error("cannot read the registry: {0}")]
-    Storage(String),
+/// Why the ACL server gives no voucher for a request. Why in more detail
+/// stays in its log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum Unauthorized {
+    /// The registry denies the identity the request.
+    #[error("the registry denies the request")]
+    Denied,
+    /// The request may be allowed if sent again: the topic is being
+    /// archived, or the registry could not be read.
+    #[error("the request cannot be authorized now")]
+    Unavailable,
+    /// The request is not one the client may make on its connection: the
+    /// connection is not recorded, its id does not follow the last, or its
+    /// method is another listener's.
+    #[error("the request is refused")]
+    Refused,
 }
 
 /// What the ACL server answers a ticket it does not refuse.

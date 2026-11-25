@@ -8,13 +8,12 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::thread;
 
-use taipe_client::testing;
+use taipe_client::testing::{self, Request};
 use taipe_core::index::{DocId, Kind, SessionId, Timestamp};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{EntryRef, Hit, Page, Snippet};
 use taipe_wire::noise::ServerKey;
-use taipe_wire::query::Request;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe");
 const PROFILE_VAR: &str = "LLVM_PROFILE_FILE";

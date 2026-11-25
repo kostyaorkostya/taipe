@@ -55,3 +55,15 @@ ACL server, which opens it and checks it against the registry
 ([ADR 0034](0034-a-key-holder-per-group.md)). Without the ticket key a
 front cannot make up what the ACL server checks. While the control
 database cannot be read, every ticket is refused.
+
+## Update, 2026-11-25
+
+An ACL server authorizes a request by its connection, not by an identity
+its front names: the front names the connection id, the method, the id
+and the request's hash, and the ACL server takes the identity from its
+connection table and the access from the method. It answers a request it
+allows with a voucher, which the worker checks with the client's MAC
+before it runs the request
+([ADR 0034](0034-a-key-holder-per-group.md)), so a front can no longer
+name an identity, a topic or an access. A revocation no longer stops a
+request already vouched for, until its voucher expires.

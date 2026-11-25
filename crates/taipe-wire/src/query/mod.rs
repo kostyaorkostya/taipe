@@ -4,6 +4,7 @@
 mod client;
 mod convert;
 mod cursor;
+mod forwarded;
 mod server;
 
 use std::time::Duration;
@@ -11,11 +12,12 @@ use std::time::Duration;
 use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
-use crate::auth::Listener;
+use crate::auth::{Listener, MAC_LEN};
 use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
 pub use cursor::{CursorBytes, MAX_CURSOR};
+pub use forwarded::{open_search, open_show};
 pub use server::{QueryServer, Request, SearchReply, ShowReply};
 
 /// What the reply announces of a query connection.
@@ -123,8 +125,14 @@ pub enum Violation {
     Cursor,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
-    #[error("response {id} does not fit its request's kind")]
+    #[error("response {id} does not fit its request's method")]
     WrongKind { id: u64 },
+    #[error("a message other than its `Mac` follows a request")]
+    MacExpected,
+    #[error("a `Mac` follows no request")]
+    UnexpectedMac,
+    #[error("a MAC is not {MAC_LEN} bytes")]
+    MacLength,
 }
 
 impl From<Failure> for v1::Failure {

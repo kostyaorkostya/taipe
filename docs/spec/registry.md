@@ -160,26 +160,30 @@ or denies:
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
 
-- Every request is authorized before a front passes it to a worker, so
-  nothing touches a log or an index unchecked, and a revocation cuts off
-  open connections on their next request.
+- Every request is authorized by its connection: a worker runs a request
+  only under a voucher of its ACL server
+  ([processes.md](processes.md)), so nothing touches a log or an index
+  unchecked, and a revocation cuts off open connections on their next
+  request authorized.
 - A client never names a topic or an identity. The topic of a request is
-  the one `authorize` returns for the identity the handshake
-  authenticated.
-- An append needs `write`, a `search` needs `search` and a `show` needs
-  `read`.
+  the one `authorize` returns for the identity the ACL server admitted the
+  request's connection as.
+- The access is derived from the request's method: a head and an append
+  need `write`, a `search` needs `search` and a `show` needs `read`.
 - The ingest listener serves `write`; the query listener serves `read`
-  and `search`. Each listener's ACL server denies any other access, and
-  refuses the ticket of a hello from an identity that holds none of the
-  accesses its listener serves. The accesses a listener serves are not
-  configurable.
+  and `search`. Each listener's ACL server refuses a request whose method
+  its listener does not serve, and refuses the ticket of a hello from an
+  identity that holds none of the accesses its listener serves. The
+  accesses a listener serves are not configurable.
 - The ticket is also refused for a key no identity has and for a revoked
   identity. [processes.md](processes.md) states the rest of what admitting
   a ticket checks, and [wire.md](wire.md) that a refused hello gets no
   reply.
 - An ACL server reads the registry afresh before each answer when the
   control database changed. A change is in effect for the next request
-  after its commit.
+  authorized after its commit. A request authorized before it still runs
+  under its voucher until the voucher expires
+  ([processes.md](processes.md)).
 - A registry that cannot be read fails the request as unavailable. It is
   never answered from a registry read earlier.
 - A control database that does not exist reads as an empty registry,

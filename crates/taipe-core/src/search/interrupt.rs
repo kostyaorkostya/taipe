@@ -28,6 +28,15 @@ impl Interrupt {
         }
     }
 
+    /// Also stops a search once `deadline` passes.
+    #[must_use]
+    pub fn or_by(self, deadline: Instant) -> Self {
+        Self {
+            deadline: Some(self.deadline.map_or(deadline, |own| own.min(deadline))),
+            cancelled: self.cancelled,
+        }
+    }
+
     /// Also stops a search once `cancelled` returns `true`. It is asked from
     /// the searching thread, often: once per doc a search considers.
     #[must_use]
@@ -94,6 +103,20 @@ mod tests {
             Interrupt::new(Some(Instant::now())).check(),
             Err(SearchError::Interrupted)
         ));
+    }
+
+    #[test]
+    fn the_earlier_of_two_deadlines_interrupts_and_a_cancellation_is_kept() {
+        let (now, later) = (Instant::now(), Instant::now() + Duration::from_secs(3600));
+        for interrupt in [
+            Interrupt::new(Some(now)).or_by(later),
+            Interrupt::new(Some(later)).or_by(now),
+            Interrupt::NEVER.or_by(now),
+        ] {
+            assert!(interrupt.interrupted(), "{interrupt:?}");
+        }
+        assert!(!Interrupt::new(Some(later)).or_by(later).interrupted());
+        assert!(Interrupt::NEVER.or_when(|| true).or_by(later).interrupted());
     }
 
     #[test]

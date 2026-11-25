@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use taipe_core::log::{self, Appended, Digest};
 use taipe_proto::ingest::v1::{
     self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
@@ -11,22 +11,29 @@ use taipe_proto::ingest::v1::{
 };
 
 use super::budget::{Lease, Share};
+use super::client::IngestClient;
 use super::{
-    AppendFailure, Budget, Error, Failure, LINE_COST, Limits, MAX_PATH, Reason, Shape, ShapeError,
-    Violation, Wire, harness, path,
+    AppendFailure, Budget, Error, Failure, LINE_COST, Limits, MAX_DATA, Reason, Shape, ShapeError,
+    Violation, Wire, check_path, harness,
 };
-use crate::message::{MessageReader, write_message};
+use crate::auth::{MAC_LEN, Method, Sent};
+use crate::message::{Framed, MessageReader, write_message};
 
 /// The server's end of one ingest connection.
 ///
-/// Every request read gets exactly one answer, and answers leave in the
-/// order of their requests whatever order they are given in.
+/// Every request read gets at most one answer, and answers leave in the
+/// order of their requests whatever order they are given in; one abandoned,
+/// and those read after it, get none. A request is handed out once its
+/// `Mac` has arrived, with its messages as they arrived, for its worker to
+/// read again; the server checks their shape, and not their `Mac`.
 ///
-/// Each request takes what it costs from a [`Budget`] when its header is read,
-/// and gives it back when it is answered. A connection holding its fair part
-/// of the budget, or as much as would leave too little room for the largest
-/// request, is not read until it holds less, so that collectors sending much
-/// leave room for those sending little. One that does not fit is answered
+/// Each request takes what it costs from a [`Budget`] when its header is
+/// read: a head 256 bytes and its path, an append what its lines cost
+/// against the ceiling, its path and its harness name; and gives it back
+/// when it is answered. A connection holding its fair part of the budget,
+/// or as much as would leave too little room for the largest request, is
+/// not read until it holds less, so that collectors sending much leave room
+/// for those sending little. One that does not fit is answered
 /// [`Failure::Busy`], its data read and dropped, and so is every later one
 /// until the wait it suggests has passed: the requests the collector sent
 /// before it saw the refusal arrive within a round trip, and its retry after
@@ -54,31 +61,64 @@ struct Slot {
     answer: Option<ingest_response::Body>,
 }
 
-/// An append whose data is still arriving.
+/// A request whose messages, or whose `Mac`, are still arriving.
 struct Receiving {
     id: u64,
-    path: PathBuf,
-    append: log::Append,
-    shapes: Vec<Shape>,
-    total: usize,
-    received: usize,
-    /// What the append holds of the budget; without one it was refused, and
-    /// its data is dropped as it arrives.
-    lease: Option<Lease>,
-    data: BytesMut,
+    /// Bytes of data still to arrive: zero once only the `Mac` is.
+    left: usize,
+    /// The request as it is held to be handed out; `None` for one already
+    /// answered, whose messages are read and dropped.
+    held: Option<Held>,
 }
 
+/// A request being read whole, to be handed out.
+struct Held {
+    kind: Kind,
+    /// Where the path it names lies in `bytes`.
+    path: Range<usize>,
+    lease: Lease,
+    bytes: BytesMut,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Head,
+    Append,
+}
+
+impl Kind {
+    fn method(self) -> Method {
+        match self {
+            Self::Head => Method::Head,
+            Self::Append => Method::Append,
+        }
+    }
+}
+
+/// A request read whole, with the path it names, as raw bytes: a slice of
+/// its messages as sent.
 #[derive(Debug)]
 pub enum Request {
     Head {
-        path: PathBuf,
+        path: Bytes,
+        sent: Sent,
         reply: HeadReply,
     },
     Append {
-        path: PathBuf,
-        append: log::Append,
+        path: Bytes,
+        sent: Sent,
         reply: AppendReply,
     },
+}
+
+impl Request {
+    /// Returns the request as its client sent it.
+    #[must_use]
+    pub fn sent(&self) -> &Sent {
+        match self {
+            Self::Head { sent, .. } | Self::Append { sent, .. } => sent,
+        }
+    }
 }
 
 #[must_use]
@@ -164,9 +204,9 @@ impl IngestServer {
         self.ended
     }
 
-    /// Returns the next request whose bytes have all arrived, unless the cap on
-    /// requests in flight is reached. `now` is when its bytes arrived, which
-    /// decides whether a refusal to take more is over.
+    /// Returns the next request whose messages and `Mac` have all arrived,
+    /// unless the cap on requests in flight is reached. `now` is when its
+    /// bytes arrived, which decides whether a refusal to take more is over.
     ///
     /// # Errors
     ///
@@ -175,12 +215,12 @@ impl IngestServer {
     pub fn next_request(&mut self, now: Instant) -> Result<Option<Request>, Error> {
         self.now = now;
         while !self.ended && !self.client_ended && (self.receiving.is_some() || self.has_room()) {
-            let message = match self.reader.next_message::<IngestClientMessage>() {
-                Ok(Some(message)) => message,
+            let framed = match self.reader.next_framed::<IngestClientMessage>() {
+                Ok(Some(framed)) => framed,
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(self.violated(error.into())),
             };
-            match self.receive(message) {
+            match self.receive(framed) {
                 Ok(Some(request)) => return Ok(Some(request)),
                 Ok(None) => {}
                 Err(violation) => return Err(self.violated(violation.into())),
@@ -204,8 +244,8 @@ impl IngestServer {
     }
 
     /// Stops reading requests, and ends the connection with `reason` once
-    /// every request read is answered. An append whose data is still arriving
-    /// is dropped unanswered.
+    /// every request read is answered. A request whose messages or `Mac` are
+    /// still arriving is dropped unanswered.
     pub fn close(&mut self, reason: Reason) {
         if let Some(receiving) = self.receiving.take() {
             self.pending.retain(|slot| slot.id != receiving.id);
@@ -253,33 +293,86 @@ impl IngestServer {
         );
     }
 
+    /// Leaves the head request `reply` answers, and every request read after
+    /// it, unanswered, and ends the connection with `PROTOCOL` once the
+    /// requests before it are answered, unless it was closed with another
+    /// reason before.
+    pub fn abandon_head(&mut self, HeadReply { id, lease }: HeadReply) {
+        self.abandon(id, lease);
+    }
+
+    /// Leaves the append `reply` answers unanswered, as
+    /// [`Self::abandon_head`] does.
+    pub fn abandon_append(&mut self, AppendReply { id, lease }: AppendReply) {
+        self.abandon(id, lease);
+    }
+
+    /// Gives back what request `id` holds of the budget, and abandons it as
+    /// [`Self::abandon_head`] says.
+    fn abandon(&mut self, id: u64, lease: Lease) {
+        drop(lease);
+        self.pending.retain(|slot| slot.id < id);
+        self.close(Reason::Protocol);
+    }
+
     fn has_room(&self) -> bool {
         self.closing.is_none()
             && self.pending.len() < self.limits.max_in_flight as usize
-            && self.share.may_read(self.largest_request())
+            && self.share.may_read(self.limits.largest_request())
     }
 
-    fn largest_request(&self) -> u64 {
-        let head = LINE_COST + MAX_PATH as u64;
-        self.limits.line_ceiling.max(head)
+    /// Returns where `field`, decoded from `message` without a copy, lies in
+    /// it; an empty field, which need not point into `message`, at `0..0`.
+    fn range_of(message: &Bytes, field: &Bytes) -> Range<usize> {
+        if field.is_empty() {
+            return 0..0;
+        }
+        let start = field
+            .as_ptr()
+            .addr()
+            .checked_sub(message.as_ptr().addr())
+            .filter(|start| start + field.len() <= message.len())
+            .expect("prost decodes a `bytes` field as a slice of its message");
+        start..start + field.len()
     }
 
-    fn receive(&mut self, message: IngestClientMessage) -> Result<Option<Request>, Violation> {
-        match message.body {
-            None => Err(Violation::UnknownBody),
-            Some(ingest_client_message::Body::Data(data)) => self.data(&data.data),
-            Some(_) if self.receiving.is_some() => Err(Violation::DataExpected),
-            Some(ingest_client_message::Body::End(_)) => {
+    fn receive(
+        &mut self,
+        framed: Framed<IngestClientMessage>,
+    ) -> Result<Option<Request>, Violation> {
+        let minimal = framed.is_minimal();
+        let Framed { message, bytes } = framed;
+        let body = message.body.ok_or(Violation::UnknownBody)?;
+        match (
+            body,
+            self.receiving.as_ref().map(|receiving| receiving.left),
+        ) {
+            (ingest_client_message::Body::Data(data), Some(left)) if left > 0 => {
+                self.data(&data.data, &bytes, minimal)
+            }
+            (ingest_client_message::Body::Mac(mac), Some(0)) => self.mac(&mac),
+            (_, Some(0)) => Err(Violation::MacExpected),
+            (_, Some(_)) => Err(Violation::DataExpected),
+            (ingest_client_message::Body::Data(_), None) => Err(Violation::UnexpectedData),
+            (ingest_client_message::Body::Mac(_), None) => Err(Violation::UnexpectedMac),
+            (ingest_client_message::Body::End(_), None) => {
                 self.client_ended = true;
                 self.closing.get_or_insert(Reason::Done);
                 self.flush();
                 Ok(None)
             }
-            Some(ingest_client_message::Body::Request(request)) => self.request(request),
+            (ingest_client_message::Body::Request(request), None) => {
+                self.request(request, &bytes, minimal)
+            }
         }
     }
 
-    fn request(&mut self, request: v1::IngestRequest) -> Result<Option<Request>, Violation> {
+    fn request(
+        &mut self,
+        request: v1::IngestRequest,
+        bytes: &Bytes,
+        minimal: bool,
+    ) -> Result<Option<Request>, Violation> {
         let id = request.id;
         if let Some(last) = self.last_id.filter(|&last| id <= last) {
             return Err(Violation::IdNotIncreasing { id, last });
@@ -288,103 +381,137 @@ impl IngestServer {
         if self.busy.is_some_and(|(_, until)| self.now >= until) {
             self.busy = None;
         }
-        match request.body {
+        let (kind, path, cost, total) = match request.body {
             None => {
                 self.pending.push_back(Slot {
                     id,
                     answer: Some(ingest_response::Body::Failure(Failure::Unsupported.into())),
                 });
+                self.receiving = Some(Receiving {
+                    id,
+                    left: 0,
+                    held: None,
+                });
                 self.flush();
-                Ok(None)
+                return Ok(None);
             }
             Some(ingest_request::Body::Head(head)) => {
-                let path = path(&head.path)?;
+                check_path(&head.path)?;
                 let cost = LINE_COST.saturating_add(head.path.len() as u64);
-                let Some(lease) = self.admit(id, cost) else {
-                    self.flush();
-                    return Ok(None);
-                };
-                self.pending.push_back(Slot { id, answer: None });
-                Ok(Some(Request::Head {
-                    path,
-                    reply: HeadReply { id, lease },
-                }))
+                (Kind::Head, Self::range_of(bytes, &head.path), cost, 0)
             }
             Some(ingest_request::Body::Append(append)) => {
-                let path = path(&append.path)?;
-                let harness = harness(append.harness)?;
+                check_path(&append.path)?;
+                let named = (append.path.len() + append.harness.len()) as u64;
+                harness(append.harness)?;
                 let shapes = append
                     .lines
                     .iter()
                     .map(Shape::from_wire)
                     .collect::<Result<Vec<_>, _>>()?;
                 let total = Shape::check_all(&shapes, self.limits.line_ceiling)?;
-                let lease = self.admit(id, Shape::cost(&shapes, total));
+                Digest::from_wire(&append.before)?;
+                Digest::from_wire(&append.after)?;
+                let cost = Shape::cost(&shapes, total).saturating_add(named);
                 let total = usize::try_from(total).map_err(|_| ShapeError::AppendTooLarge)?;
-                if lease.is_some() {
-                    self.pending.push_back(Slot { id, answer: None });
-                }
-                let capacity = if lease.is_some() { total } else { 0 };
-                self.receiving = Some(Receiving {
-                    id,
-                    path,
-                    append: log::Append {
-                        harness,
-                        generation: append.generation,
-                        start: append.start,
-                        before: Digest::from_wire(&append.before)?,
-                        after: Digest::from_wire(&append.after)?,
-                        lines: Vec::with_capacity(shapes.len()),
-                    },
-                    shapes,
+                (
+                    Kind::Append,
+                    Self::range_of(bytes, &append.path),
+                    cost,
                     total,
-                    received: 0,
-                    lease,
-                    data: BytesMut::with_capacity(capacity),
-                });
-                self.flush();
-                Ok(self.complete())
+                )
             }
+        };
+        if !minimal {
+            return Err(Violation::Unminimal);
         }
+        let held = self.admit(id, cost).map(|lease| {
+            self.pending.push_back(Slot { id, answer: None });
+            let mut held =
+                BytesMut::with_capacity(bytes.len() + IngestClient::data_messages_len(total));
+            held.extend_from_slice(bytes);
+            Held {
+                kind,
+                path,
+                lease,
+                bytes: held,
+            }
+        });
+        self.receiving = Some(Receiving {
+            id,
+            left: total,
+            held,
+        });
+        self.flush();
+        Ok(None)
     }
 
-    fn data(&mut self, data: &[u8]) -> Result<Option<Request>, Violation> {
-        let receiving = self.receiving.as_mut().ok_or(Violation::UnexpectedData)?;
-        if data.len() > receiving.total - receiving.received {
+    fn data(
+        &mut self,
+        data: &[u8],
+        bytes: &Bytes,
+        minimal: bool,
+    ) -> Result<Option<Request>, Violation> {
+        let receiving = self
+            .receiving
+            .as_mut()
+            .expect("data is read only while an append's data arrives");
+        if data.len() > receiving.left {
             return Err(Violation::DataOverrun);
         }
-        receiving.received += data.len();
-        if receiving.lease.is_some() {
-            receiving.data.extend_from_slice(data);
+        if data.len() != receiving.left.min(MAX_DATA) {
+            return Err(Violation::DataSplit);
         }
-        Ok(self.complete())
+        if !minimal {
+            return Err(Violation::Unminimal);
+        }
+        receiving.left -= data.len();
+        if let Some(held) = &mut receiving.held {
+            held.bytes.extend_from_slice(bytes);
+        }
+        Ok(None)
     }
 
-    /// Returns the append being received once all of its data has arrived,
-    /// unless it was refused.
-    fn complete(&mut self) -> Option<Request> {
-        if self
+    /// Takes the `Mac` of the request being received, and returns the
+    /// request unless it was answered already.
+    fn mac(&mut self, mac: &v1::Mac) -> Result<Option<Request>, Violation> {
+        let mac = <[u8; MAC_LEN]>::try_from(&mac.tag[..]).map_err(|_| Violation::MacLength)?;
+        let receiving = self
             .receiving
-            .as_ref()
-            .is_none_or(|receiving| receiving.received < receiving.total)
-        {
-            return None;
-        }
-        let mut receiving = self.receiving.take()?;
-        let lease = receiving.lease.take()?;
+            .take()
+            .expect("a MAC is read only after its request");
         self.flush();
-        let mut data = receiving.data.freeze();
-        for shape in receiving.shapes {
-            receiving.append.lines.push(shape.take_line(&mut data));
-        }
-        Some(Request::Append {
-            path: receiving.path,
-            append: receiving.append,
-            reply: AppendReply {
-                id: receiving.id,
-                lease,
+        let Some(Held {
+            kind,
+            path,
+            lease,
+            bytes,
+        }) = receiving.held
+        else {
+            return Ok(None);
+        };
+        let bytes = bytes.freeze();
+        let path = bytes.slice(path);
+        let (id, method) = (receiving.id, kind.method());
+        let sent = Sent {
+            method,
+            id,
+            hash: *blake3::hash(&bytes).as_bytes(),
+            bytes,
+            mac,
+        };
+        Ok(Some(match kind {
+            Kind::Head => Request::Head {
+                path,
+                sent,
+                reply: HeadReply { id, lease },
             },
-        })
+            Kind::Append => Request::Append {
+                path,
+                sent,
+                reply: AppendReply { id, lease },
+            },
+        }))
     }
 
     /// Takes `cost` from the budget for request `id`, or, while refusing or

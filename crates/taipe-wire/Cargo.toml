@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-serde = ["dep:serde", "zeroize/serde"]
+serde = ["dep:serde", "bytes/serde", "taipe-core/serde", "zeroize/serde"]
 
 [dependencies]
 blake3.workspace = true

@@ -110,27 +110,59 @@ fn partial_seals() -> Vec<SealFlags> {
     partial
 }
 
+/// Returns the descriptors that `role` takes before its group key `name`,
+/// each as the starter makes it.
+fn before_group_key(role: &str, name: &str) -> Vec<(&'static str, OwnedFd)> {
+    let sealed = || memfd(&[5; 32], ALL_SEALS);
+    match (role, name) {
+        ("ingest-acl", "voucher-key") => vec![("ticket-key", sealed())],
+        ("ingest-key-holder", "ticket-key") => vec![("key", memfd(&[7; 32], SealFlags::empty()))],
+        ("ingest-key-holder", "connection-key-root") => vec![
+            ("key", memfd(&[7; 32], SealFlags::empty())),
+            ("ticket-key", sealed()),
+        ],
+        ("ingest-worker" | "query-worker", "connection-key-root") => {
+            vec![("voucher-key", sealed())]
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[test]
-fn an_acl_server_handed_a_ticket_key_not_as_the_starter_makes_it_stops() {
-    let size = "`ticket-key` is not of a size the starter makes it";
-    let seals = "`ticket-key` is not sealed as the starter seals it";
-    let mut cases = vec![(&[5; 31][..], ALL_SEALS, size), (&[5; 33], ALL_SEALS, size)];
-    cases.extend(
-        partial_seals()
-            .into_iter()
-            .map(|partial| (&[5; 32][..], partial, seals)),
-    );
-    for (key, sealed, error) in cases {
-        let (_front, theirs) = UnixStream::pair().unwrap();
-        let reported = run_child(
-            "ingest-acl",
-            vec![
-                ("front", OwnedFd::from(theirs)),
-                ("ticket-key", memfd(key, sealed)),
-            ],
-            true,
+fn each_process_handed_a_group_key_not_as_the_starter_makes_it_stops() {
+    let keys = [
+        ("ingest-acl", "ticket-key"),
+        ("ingest-acl", "voucher-key"),
+        ("ingest-key-holder", "ticket-key"),
+        ("ingest-key-holder", "connection-key-root"),
+        ("ingest-worker", "voucher-key"),
+        ("ingest-worker", "connection-key-root"),
+        ("query-worker", "voucher-key"),
+        ("query-worker", "connection-key-root"),
+    ];
+    for (role, name) in keys {
+        let size = format!("`{name}` is not of a size the starter makes it");
+        let seals = format!("`{name}` is not sealed as the starter seals it");
+        let mut cases = vec![
+            (&[5; 31][..], ALL_SEALS, &size),
+            (&[5; 33], ALL_SEALS, &size),
+        ];
+        cases.extend(
+            partial_seals()
+                .into_iter()
+                .map(|partial| (&[5; 32][..], partial, &seals)),
         );
-        assert!(reported.contains(error), "{sealed:?}: {reported}");
+        for (key, sealed, error) in cases {
+            let (_front, theirs) = UnixStream::pair().unwrap();
+            let mut named = before_group_key(role, name);
+            named.push(("front", OwnedFd::from(theirs)));
+            named.push((name, memfd(key, sealed)));
+            let reported = run_child(role, named, true);
+            assert!(
+                reported.contains(error.as_str()),
+                "{role} {name} {sealed:?}: {reported}"
+            );
+        }
     }
 }
 
@@ -174,6 +206,7 @@ fn an_acl_server_without_the_servers_public_key_stops() {
         vec![
             ("front", OwnedFd::from(theirs)),
             ("ticket-key", memfd(&[5; 32], ALL_SEALS)),
+            ("voucher-key", memfd(&[6; 32], ALL_SEALS)),
         ],
         false,
     );

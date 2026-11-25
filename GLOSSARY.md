@@ -233,6 +233,12 @@ _Avoid_: user, client, account, key, credential
 One of `write`, `read` and `search`. None implies another.
 _Avoid_: permission, role, scope
 
+**Method**:
+What a request asks: one of the requests its protocol defines. On the
+ingest and query listeners it is a head, an append, a search or a show,
+each needing one capability.
+_Avoid_: request kind, operation, verb
+
 **Credential**:
 What a client holds to act as an identity: the identity's private key and
 the server's public key.
@@ -357,6 +363,19 @@ server to admit: the client's key and the hello's timestamp and hash,
 sealed so that the front can neither read nor forge them.
 _Avoid_: token
 
+**Request key**:
+The secret key, one per connection, under which a client MACs each of its
+requests. The server makes it and sends it in the reply; no front holds
+it.
+_Avoid_: session key
+
+**Voucher**:
+What an ACL server hands its front for a request it allows, for the
+worker to check: the request's connection, method, id and hash, with the
+identity and topic it runs as, MAC'd so that the front can neither forge
+nor alter it.
+_Avoid_: token, ticket
+
 **Freshness window**:
 How far a hello's timestamp may be from the server's clock for the hello
 to be accepted.
@@ -453,7 +472,8 @@ _Avoid_: worker thread, channel
 
 **ACL server**:
 The process beside a front that decides, by the registry, which tickets
-to admit and whether each request is allowed.
+to admit and which requests to allow, and vouches for each request it
+allows.
 _Avoid_: auth server, authorizer
 
 **Key holder**:

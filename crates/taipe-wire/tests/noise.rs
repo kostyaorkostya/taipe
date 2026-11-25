@@ -2,6 +2,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
 use taipe_core::registry::PublicKey;
+use taipe_wire::auth::{Method, RequestKey};
 use taipe_wire::noise::{
     Answered, ClientHandshake, HandshakeError, HelloReader, KEY_LEN, Limits, Reached, ServerKey,
     ServerKeys, Transport, TransportError,
@@ -32,6 +33,11 @@ fn keys() -> Keys {
     }
 }
 
+/// The request key every reply announces.
+fn request_key() -> RequestKey {
+    RequestKey::new(Zeroizing::new([3; RequestKey::LEN]))
+}
+
 fn serving(keys: &Keys) -> ServerKeys {
     ServerKey::new(Zeroizing::new(keys.private)).into()
 }
@@ -60,7 +66,7 @@ fn reached(server: &Keys, hello: &[u8]) -> Reached {
 fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered> {
     let reached = reached(server, hello);
     serving(server)
-        .answer(&reached.hello, &reached.candidates, limits)
+        .answer(&reached.hello, &reached.candidates, limits, &request_key())
         .unwrap()
 }
 
@@ -82,8 +88,12 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (mut server, mut reply) = answered.answer.into_parts();
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let (mut client, limits) = client.finish().unwrap().expect("the reply arrived whole");
+    let (mut client, limits, key) = client.finish().unwrap().expect("the reply arrived whole");
     assert_eq!(limits, LIMITS);
+    assert_eq!(
+        key.mac(Method::Head, 1, &[2; 32]),
+        request_key().mac(Method::Head, 1, &[2; 32])
+    );
     let mut data = Vec::new();
     client.open(&mut data).unwrap();
     (client, server, data)
@@ -134,7 +144,7 @@ fn a_hello_to_another_servers_key_is_never_answered() {
         if let Some(reached) = reached.take() {
             assert!(
                 serving(&server_keys)
-                    .answer(&reached.hello, &reached.candidates, &LIMITS)
+                    .answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
                     .unwrap()
                     .is_none()
             );
@@ -445,13 +455,13 @@ fn replies_vary_in_length_between_their_services_shortest_and_longest() {
     let ingest = reply_rests(&LIMITS);
     assert!(ingest.len() > 1, "{ingest:?}");
     assert!(
-        ingest.iter().all(|rest| (1164..=2187).contains(rest)),
+        ingest.iter().all(|rest| (1196..=2219).contains(rest)),
         "{ingest:?}"
     );
     let query = reply_rests(&QUERY_LIMITS);
     assert!(query.len() > 1, "{query:?}");
     assert!(
-        query.iter().all(|rest| (1156..=2179).contains(rest)),
+        query.iter().all(|rest| (1188..=2211).contains(rest)),
         "{query:?}"
     );
 }
@@ -467,12 +477,12 @@ fn reply_header_to<L: Limits>(rest: u16) -> Result<(), HandshakeError> {
 
 #[test]
 fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
-    for (rest, waits) in [(1163, false), (1164, true), (2187, true), (2188, false)] {
+    for (rest, waits) in [(1195, false), (1196, true), (2219, true), (2220, false)] {
         let read = reply_header_to::<ingest::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "an ingest reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
     }
-    for (rest, waits) in [(1155, false), (1156, true), (2179, true), (2180, false)] {
+    for (rest, waits) in [(1187, false), (1188, true), (2211, true), (2212, false)] {
         let read = reply_header_to::<query::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "a query reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
@@ -556,7 +566,7 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
             .unwrap();
         assert!(reached.candidates.contains(&u32::try_from(index).unwrap()));
         let answered = both
-            .answer(&reached.hello, &reached.candidates, &LIMITS)
+            .answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
             .unwrap()
             .unwrap();
         assert_eq!(answered.hello.key, PublicKey(client_keys.public));
@@ -564,7 +574,7 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
         let (mut server, mut reply) = answered.answer.into_parts();
         server.seal(b"first", &mut reply).unwrap();
         client.push(&reply);
-        let (mut client, _) = client.finish().unwrap().expect("the reply arrived whole");
+        let (mut client, ..) = client.finish().unwrap().expect("the reply arrived whole");
         let mut data = Vec::new();
         client.open(&mut data).unwrap();
         assert_eq!(data, b"first");
@@ -578,15 +588,21 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &previous.public);
     let reached = reached(&previous, &hello);
     for candidates in [[0, 1], [1, 0]] {
-        let answered = both.answer(&reached.hello, &candidates, &LIMITS).unwrap();
+        let answered = both
+            .answer(&reached.hello, &candidates, &LIMITS, &request_key())
+            .unwrap();
         assert_eq!(answered.unwrap().hello.server, previous.public);
     }
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS)
+        both.answer(&reached.hello, &[0], &LIMITS, &request_key())
             .unwrap()
             .is_none()
     );
-    assert!(both.answer(&reached.hello, &[], &LIMITS).unwrap().is_none());
+    assert!(
+        both.answer(&reached.hello, &[], &LIMITS, &request_key())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -596,13 +612,13 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &primary.public);
     let reached = reached(&primary, &hello);
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS)
+        both.answer(&reached.hello, &[0], &LIMITS, &request_key())
             .unwrap()
             .is_some()
     );
     for candidates in [&[0, 2][..], &[2, 0], &[u32::MAX, 0], &[0, 0], &[1, 0, 1]] {
         assert!(
-            both.answer(&reached.hello, candidates, &LIMITS)
+            both.answer(&reached.hello, candidates, &LIMITS, &request_key())
                 .unwrap()
                 .is_none(),
             "{candidates:?}"
@@ -618,13 +634,13 @@ fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
     reached.hello.resize(KEY_LEN + 2295, 0);
     let keys = serving(&server_keys);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS)
+        keys.answer(&reached.hello, &[0], &LIMITS, &request_key())
             .unwrap()
             .is_none()
     );
     reached.hello.push(0);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS)
+        keys.answer(&reached.hello, &[0], &LIMITS, &request_key())
             .unwrap()
             .is_none()
     );
@@ -645,7 +661,7 @@ fn a_hello_to_neither_key_is_discarded() {
     for _ in hello.len()..longest {
         if let Some(reached) = reached.take() {
             assert!(
-                both.answer(&reached.hello, &reached.candidates, &LIMITS)
+                both.answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
                     .unwrap()
                     .is_none()
             );
@@ -703,7 +719,7 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
     let both = serving_both(&primary, &previous);
     let hash = |server: &Keys, hello: &[u8]| {
         let reached = reached(server, hello);
-        both.answer(&reached.hello, &[0, 1], &LIMITS)
+        both.answer(&reached.hello, &[0, 1], &LIMITS, &request_key())
             .unwrap()
             .unwrap()
             .hello

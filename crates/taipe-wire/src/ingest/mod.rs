@@ -3,6 +3,7 @@
 
 mod budget;
 mod client;
+mod forwarded;
 mod server;
 
 use std::ffi::OsString;
@@ -13,12 +14,13 @@ use bytes::Bytes;
 use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
-use crate::auth::Listener;
+use crate::auth::{Listener, MAC_LEN};
 use crate::message::{self, MAX_MESSAGE};
 use crate::noise;
 
 pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
+pub use forwarded::{open_append, open_head};
 pub use server::{AppendReply, HeadReply, IngestServer, Request};
 
 /// Most bytes of lines one `AppendData` message carries.
@@ -58,6 +60,18 @@ impl noise::Limits for Limits {
             max_in_flight: u32::from_be_bytes(cap.try_into().expect("a cap is a u32")),
         };
         (limits.line_ceiling > 0 && limits.max_in_flight > 0).then_some(limits)
+    }
+}
+
+impl Limits {
+    /// Returns the most one request costs from the memory budget: an append
+    /// as long as the ceiling naming the longest path and harness name, or a
+    /// head naming the longest path, whichever costs more.
+    #[must_use]
+    pub fn largest_request(&self) -> u64 {
+        let head = LINE_COST + MAX_PATH as u64;
+        let named = (MAX_PATH + MAX_HARNESS) as u64;
+        self.line_ceiling.saturating_add(named).max(head)
     }
 }
 
@@ -136,9 +150,23 @@ pub enum Violation {
     UnexpectedData,
     #[error("data runs past what its append declared")]
     DataOverrun,
+    #[error("an append's data falls short of what it declared")]
+    DataShort,
+    #[error(
+        "an `AppendData` carries neither as many bytes as one can nor the rest of its append's"
+    )]
+    DataSplit,
+    #[error("a request or its data is longer than protobuf's encoding of what it holds")]
+    Unminimal,
+    #[error("a message other than its `Mac` follows a request")]
+    MacExpected,
+    #[error("a `Mac` follows no request")]
+    UnexpectedMac,
+    #[error("a MAC is not {MAC_LEN} bytes")]
+    MacLength,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
-    #[error("response {id} does not fit its request's kind")]
+    #[error("response {id} does not fit its request's method")]
     WrongKind { id: u64 },
 }
 
@@ -409,10 +437,15 @@ impl From<v1::End> for Reason {
 }
 
 fn path(bytes: &Bytes) -> Result<PathBuf, Violation> {
+    check_path(bytes)?;
+    Ok(OsString::from_vec(bytes.to_vec()).into())
+}
+
+fn check_path(bytes: &Bytes) -> Result<(), Violation> {
     if bytes.len() > MAX_PATH {
         return Err(Violation::PathTooLong(bytes.len()));
     }
-    Ok(OsString::from_vec(bytes.to_vec()).into())
+    Ok(())
 }
 
 fn harness(name: String) -> Result<Harness, Violation> {
