@@ -574,6 +574,18 @@ fn wire_len_to(server: &[u8; KEY_LEN], hello: &[u8]) -> usize {
     KEY_LEN + 2 + usize::from(len)
 }
 
+/// Returns a hello from `client` to `pinned` whose wire length leaves room
+/// for a [`decoy`] two bytes shorter and one two bytes longer.
+fn hello_between_decoys(client: &Keys, pinned: &Keys) -> Vec<u8> {
+    let room = KEY_LEN + 2 + 1274..=KEY_LEN + 2 + 2293;
+    loop {
+        let (_, hello) = hello_to::<ingest::Limits>(client, &pinned.public);
+        if room.contains(&hello.len()) {
+            return hello;
+        }
+    }
+}
+
 /// Returns a server key other than `pinned` under which `hello` has a wire
 /// length a hello can have, and one that `fits` accepts given the hello's
 /// true length.
@@ -680,8 +692,13 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
 #[test]
 fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-    let mut reached = reached(&server_keys, &hello);
+    let mut reached = loop {
+        let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+        let reached = reached(&server_keys, &hello);
+        if reached.hello.len() < KEY_LEN + 2295 {
+            break reached;
+        }
+    };
     reached.hello.resize(KEY_LEN + 2295, 0);
     let keys = serving(&server_keys);
     assert!(
@@ -731,7 +748,7 @@ fn a_hello_to_neither_key_is_discarded() {
 #[test]
 fn a_hello_is_passed_on_whatever_length_it_has_under_the_other_key() {
     let (client_keys, pinned) = (keys(), keys());
-    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &pinned.public);
+    let hello = hello_between_decoys(&client_keys, &pinned);
     let shorter = decoy(&pinned, &hello, |decoy, real| decoy + 1 < real);
     let longer = decoy(&pinned, &hello, |decoy, real| decoy > real + 1);
     for decoy in [&shorter, &longer] {
@@ -756,7 +773,7 @@ fn a_hello_is_passed_on_whatever_length_it_has_under_the_other_key() {
 #[test]
 fn bytes_after_a_hello_rule_out_its_key_while_another_waits() {
     let (client_keys, pinned) = (keys(), keys());
-    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &pinned.public);
+    let hello = hello_between_decoys(&client_keys, &pinned);
     let longer = decoy(&pinned, &hello, |decoy, real| decoy > real + 1);
     let mut reader = HelloReader::new(&[pinned.public, longer.public]);
     let mut sent = hello.clone();
