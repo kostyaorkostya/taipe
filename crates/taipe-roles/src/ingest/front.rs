@@ -621,7 +621,8 @@ impl shared::Front for Front {
         };
         warn!(
             ?identity,
-            "a fenced connection past those still finishing what they read is cut short"
+            draining = self.draining.get(),
+            "fenced connection cut short"
         );
         let mut ended = IngestServer::new(self.limits, Rc::clone(&self.budget));
         ended.fence();

@@ -2720,7 +2720,7 @@ async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_it
     let last = connect(&arrivals, WRITER).await;
     assert_eq!(cut.event().await, Some(Event::Fenced { hello: last.hello }));
     let logged = log.take();
-    assert!(logged.contains("is cut short"), "{logged}");
+    assert!(logged.contains("fenced connection cut short"), "{logged}");
     assert_eq!(cut.event().await, None);
 
     for id in 0..FILLING {

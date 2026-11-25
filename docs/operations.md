@@ -408,6 +408,10 @@ Events an operator acts on:
   denial voucher whose tag does not verify, bytes that are not the
   voucher's request, or an ingest request that breaks a rule of its
   listener, which no honest front forwards;
+- from the ingest front, `fenced connection cut short`, when as many
+  fenced connections as `ingest.front.max_connections` are still
+  finishing what their ACL server answered before the fencing, with how
+  many are;
 - from the ingest worker, `a fence voucher failed a check` for a fence
   voucher whose tag does not verify, which only a faulty front or ACL
   server causes;
