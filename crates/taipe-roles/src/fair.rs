@@ -369,9 +369,9 @@ impl<K: Copy + Eq + Hash + Ord, C> Fair<K, C> {
         }
     }
 
-    /// Drops the flow of `key`, and gives back the room of the flows dropped
-    /// once it is under a quarter full, so that a fair holds memory in
-    /// proportion to the flows it keeps, whatever it held before.
+    /// Drops the flow of `key`, and shrinks the map of flows once it is
+    /// under a quarter full, so that a fair's memory follows the flows it
+    /// keeps, not the most it ever held.
     fn drop_flow(&mut self, key: K) {
         self.flows.remove(&key);
         if self.flows.capacity() / 4 > self.flows.len() {

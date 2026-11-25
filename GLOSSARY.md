@@ -125,7 +125,8 @@ _Avoid_: truncated line, truncated entry
 
 **Chaining values**:
 Values from BLAKE3's tree that stand for the bytes a stub leaves out,
-which the collector sends with the stub and the log keeps with it.
+which the collector sends with the stub and the log keeps with it unless
+the stub is redacted.
 _Avoid_: proof alone, outboard
 
 **Redaction**:
@@ -377,7 +378,7 @@ _Avoid_: session key
 
 **Response key**:
 The secret key, one per connection, under which the server MACs each
-answer to the client but those the wire protocol sends without one.
+message to the client but those the wire protocol sends without a MAC.
 The server makes it and sends it in the reply; no front holds it.
 _Avoid_: session key
 
@@ -488,7 +489,8 @@ _Avoid_: worker thread, channel
 **ACL server**:
 The process beside a front that decides, by the registry, which tickets
 to admit and which requests to allow, and hands its front a voucher for
-each request it allows or denies and each connection it fences.
+each request it allows, a denial voucher for each it denies and a fence
+voucher for each connection it fences.
 _Avoid_: auth server, authorizer
 
 **Key holder**:

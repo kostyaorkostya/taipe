@@ -300,10 +300,11 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - A process's limit is never below its floor: 32 MiB plus what its
   configuration lets it hold. That is, for the ingest front, the memory
   budget and two messages for each of `max_connections` connections served
-  and as many fenced ones finishing what their ACL server answered before the
-  fencing; its connections' buffers for the query
-  front; a batch and a line for the indexer and the verifier; and 8 MiB a
-  lane for the query worker.
+  and as many fenced ones finishing what their ACL server answered before
+  the fencing, but not the fenced ones it cuts short, which it holds for
+  at most 200 ms each; its connections' buffers for the query front; a
+  batch and a line for the indexer and the verifier; and 8 MiB a lane for
+  the query worker.
 - A limit set below a floor, or floors past the server's limit, stop the
   starter. Floors past the host's memory are reported.
 - The ingest worker's floor is also protected from reclaim

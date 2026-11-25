@@ -279,7 +279,7 @@ Stubs, whose prefix and suffix are cut out of a longer line:
   still alive at the cut is redacted up to the cut. A cut through the
   literal leaves none of the secret behind.
 - The suffix cannot show where a secret began, so a run of 8 or more token
-  bytes (`[A-Za-z0-9+/=_.\-]`) that opens it is redacted.
+  bytes (`[A-Za-z0-9+/=_.\\-]`) that opens it is redacted.
 - Checking a stub costs a bounded number of steps. Past the bound the
   candidate counts as a match, so adversarial input is redacted too much
   and does not stall the writer.

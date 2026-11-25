@@ -313,8 +313,8 @@ message End {
     REASON_SHUTDOWN = 2;
     // The client broke the protocol.
     REASON_PROTOCOL = 3;
-    // The server has as many connections as it serves, in all, for the
-    // identity's topic or for the identity.
+    // The server has as many connections as it serves, in all or for the
+    // identity.
     REASON_BUSY = 4;
     // The connection had no request in flight for the server's idle
     // timeout.

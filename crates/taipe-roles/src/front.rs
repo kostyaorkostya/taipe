@@ -1317,7 +1317,7 @@ impl<S: Session> Connection<S> {
     }
 
     /// Cuts the connection short, once its tasks are dropped, with `ended`,
-    /// a server holding only its last message: whatever the connection still
+    /// a server holding only its last message: whatever `self.server` still
     /// had to send is dropped. Writes that message and shuts `writer`,
     /// unless a frame was being written when the tasks were dropped. Fails
     /// if the socket does not take the message within [`Self::CUT_WRITE`].

@@ -48,15 +48,17 @@ pub struct Config {
     /// together; a request that would take more is refused as busy.
     #[serde(default = "Config::default_memory_budget")]
     pub memory_budget: u64,
-    /// Connections served at once, not counting those a new connection
-    /// fences; a collector past them is told to come back once its handshake
-    /// is done. As many fenced connections may still be finishing what they
-    /// read; one fenced past them is cut short, its `End` written only if
-    /// the worker gives it in time and the socket takes it at once.
+    /// Connections served at once, not counting those a newer hello fences;
+    /// a collector past them is told to come back once its handshake is
+    /// done. As many fenced connections may still be finishing what their
+    /// ACL server answered before the fencing; one fenced past them is cut
+    /// short, its `End` written only if the worker gives it in time, no
+    /// frame was being written and the socket takes it within
+    /// `Connection::CUT_WRITE`.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: NonZeroUsize,
     /// Connections served at once for one identity, not counting those a
-    /// new connection fences.
+    /// newer hello fences.
     #[serde(default = "Config::default_max_connections_per_identity")]
     pub max_connections_per_identity: NonZeroUsize,
     /// About how long a collector refused as busy waits before trying again,
@@ -351,8 +353,8 @@ impl Front {
         let stopped = Rc::new(Cell::new(false));
         while let Some(Authorizing { acl, request }) = authorized.next().await {
             let voucher = acl.await;
-            // Read after the wait: the worker's own `DENIED` can stop the
-            // connection while the ACL server's answer is awaited.
+            // Read after the wait: the worker's own `DENIED` can set `stopped`
+            // while the ACL server's answer is awaited.
             let voucher = if stopped.get() {
                 Err(Unvouched::Failed {
                     given: None,

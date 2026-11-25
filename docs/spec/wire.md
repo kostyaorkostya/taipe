@@ -379,16 +379,16 @@ An `End` with `FENCED` answers no request, and its tag is over:
   completes its handshake and gets `End` with `BUSY` and a wait. That
   connection fences nothing.
 - A connection admitted for an identity ends with `FENCED` each of the
-  identity's connections whose hello's timestamp is older than its
-  own. Equal timestamps fence nothing. A fenced connection is answered
-  what its ACL server answered before the fencing, and no request after.
-  A server already finishing that on as many fenced connections as its
-  cap on connections in all cuts a newly fenced one short instead: it
-  drops what that connection had left to send, and sends the `End` and
-  its `Mac` only if the server's worker gives them and the socket takes
-  them at once. Nor does a fenced connection get an `End`
-  when the server's worker gives none for the fencing
-  ([processes.md](processes.md)).
+  identity's connections whose hello's timestamp is older than its own.
+  Equal timestamps fence nothing. A fenced connection is answered what its
+  ACL server answered before the fencing, and no request after. A server
+  already finishing that on as many fenced connections as its cap on
+  connections in all cuts a newly fenced one short instead: it drops the
+  answers that connection had left to send, and sends the `End` and its
+  `Mac` only if the server's worker gives them in time, no frame was being
+  written to the connection and the socket takes them within a short
+  bound. Nor does a fenced connection get an `End` when the server's
+  worker gives none for the fencing ([processes.md](processes.md)).
 - After `DENIED` the server reads no more requests, since every later
   request would be refused alike, and ends the connection with `DONE`
   once it has answered those read before the denied one; those read
@@ -430,7 +430,7 @@ An `End` with `FENCED` answers no request, and its tag is over:
   The server reads it as any other input.
 - A `Failure` leaves the connection open, since `search` and `read` are
   separate capabilities.
-- A search budget counts from when the server reads the request.
+- [search](search.md) states when a search budget starts counting.
 - Query connections are not fenced: several query CLIs share an identity.
 - A CLI past the cap on connections, in all or for its identity,
   completes its handshake and gets `End` with `BUSY` and a wait. There is

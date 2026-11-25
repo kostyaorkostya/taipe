@@ -74,4 +74,5 @@ process of a group that holds the server's private keys
 and passes it on, sends the reply the key holder wrote, and runs the
 connection's transport from the keys the key holder hands it. The server
 still sends nothing to a hello it does not accept: the front sends the
-reply only once the ACL server admits the hello's ticket.
+reply only once the ACL server admits the hello's ticket or tells it
+busy.

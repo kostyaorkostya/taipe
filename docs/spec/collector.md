@@ -135,15 +135,14 @@ reconnects: it neither gives up nor leaves a stream on one.
 
 ## Fencing
 
-A connection fences its identity's connections whose hello is older
-than its own: the server ends them with `FENCED`, and a fenced collector
-reports the timestamp of the hello that fenced it, which the `End`
-carries (see Giving up). A fenced collector gets no `FENCED`, and
-reconnects as after a connection cut short, only when the server cuts
-its connection short or gives no `End` for the fencing
-([wire.md](wire.md)).
-Conditional appends already make a stale process harmless; fencing
-makes two live collectors sharing one identity fail loudly.
+A connection fences its identity's connections whose hello is older than
+its own: the server ends them with `FENCED`, but may send none on one it
+cuts short or makes no `End` for ([wire.md](wire.md)). A fenced collector
+reports the timestamp of the hello that fenced it, which the `End` carries
+(see Giving up), and one that gets no `FENCED` reconnects as after a
+connection cut short. Conditional appends already make a stale process
+harmless; fencing makes two live collectors sharing one identity fail
+loudly.
 
 ## Narrowing
 

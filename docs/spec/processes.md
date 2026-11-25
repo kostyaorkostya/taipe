@@ -295,15 +295,17 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   them; it sends the reply and runs the connection's transport from the
   keys it was handed, for the identity the ACL server names.
 - An ingest front lets a fenced connection finish what its ACL server
-  answered before the fencing, then sends the `End` `FENCED` and its
-  `Mac` its worker made (see Fence vouchers), while fewer than
+  answered before the fencing, then sends the `End` `FENCED` and its `Mac`
+  its worker made (see Fence vouchers), while fewer than
   `ingest.front.max_connections` fenced connections are finishing theirs.
-  Past them it cuts the fenced connection short: it drops what the
+  Past them it cuts the fenced connection short: it drops the answers the
   connection had left to send, gives its worker as long as a write cut
-  short takes (`CUT_WRITE`, `crates/taipe-roles/src/front.rs`) to give the
-  `End`, writes the `End` and its `Mac` only if the worker gave them in
-  time and the socket takes them at once, closes the connection, and logs
-  the cut as a warning.
+  short may take (`Connection::CUT_WRITE`,
+  `crates/taipe-roles/src/front.rs`) to give the `End`, writes the `End`
+  and its `Mac` only if the worker gave them in time, no frame was being
+  written to the connection and the socket takes them within
+  `Connection::CUT_WRITE`, closes the connection, and logs the cut as a
+  warning.
 - The front sends its ACL server `Closed` with the connection id of each
   connection the ACL server admitted, once the connection ends, and of no
   other. That includes one whose client left before `Admit` was answered.
@@ -524,13 +526,11 @@ voucher in place of the voucher. The ingest front sends it outside its
 share of the worker (see What a front keeps toward its worker); the
 query front queues it like any request, under the request's deadline,
 charged to the identity in a share of the worker all denials take
-together: they count as one topic's requests against
-`query.front.max_queued_per_topic`, and an identity's denials count
-apart from its other requests against `max_queued_per_identity`. The
-worker answers `DENIED`, with its `Mac`, only if the request passes
-every check above but the expiry; it runs no request under a denial
-voucher, rejects the request otherwise, and reports the failed check as
-it does a vouched request's.
+together ([operations.md](../operations.md)). The worker answers
+`DENIED`, with its `Mac`, only if the request passes every check above
+but the expiry; it runs no request under a denial voucher, rejects the
+request otherwise, and reports the failed check as it does a vouched
+request's.
 
 ### Refused and rejected requests
 
