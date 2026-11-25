@@ -426,6 +426,10 @@ pub struct Head {
 }
 
 impl Head {
+    /// The furthest a generation ends, in bytes: the most a log that keeps
+    /// offsets as signed 64-bit integers holds.
+    pub const MAX_END: u64 = i64::MAX as u64;
+
     #[must_use]
     pub fn empty(generation: u32) -> Self {
         Self {
@@ -436,8 +440,18 @@ impl Head {
         }
     }
 
+    /// Moves the head past a line of `len` bytes whose digest is `digest`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the generation would end past `u64::MAX` bytes, which no
+    /// append or restore a log accepts reaches: they end within
+    /// [`Self::MAX_END`].
     pub fn push(&mut self, len: u64, digest: Digest) {
-        self.end += len;
+        self.end = self
+            .end
+            .checked_add(len)
+            .expect("a generation ends within u64::MAX bytes");
         self.seq += 1;
         self.chain = self.chain.link_line(digest);
     }

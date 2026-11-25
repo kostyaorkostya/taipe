@@ -78,6 +78,11 @@ pub enum RestoreError {
     Unproven { stream: StreamId, error: ProofError },
     #[error("a redacted stub of {stream:?} keeps chaining values")]
     RedactedChainingValues { stream: StreamId },
+    #[error(
+        "an entry of {stream:?} ends its generation past {} bytes",
+        Head::MAX_END
+    )]
+    TooLong { stream: StreamId },
     #[error("the entries continue LSN {}, but the log ends at LSN {}", .after.lsn.0, .end.lsn.0)]
     Moved { after: End, end: End },
     #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
@@ -116,8 +121,8 @@ impl Fold {
     /// # Errors
     ///
     /// Returns [`RestoreError::Generation`], [`RestoreError::Altered`],
-    /// [`RestoreError::Unproven`] or [`RestoreError::RedactedChainingValues`]
-    /// if no log would store it.
+    /// [`RestoreError::Unproven`], [`RestoreError::RedactedChainingValues`]
+    /// or [`RestoreError::TooLong`] if no log would store it.
     pub fn check(&mut self, entry: &Entry) -> Result<(), RestoreError> {
         self.push(entry, |_| Ok(None))?;
         self.commit.forget();
@@ -146,6 +151,17 @@ impl Fold {
             return Err(RestoreError::Generation {
                 stream: entry.stream.clone(),
                 generation: entry.generation,
+            });
+        }
+        let start = at
+            .filter(|at| at.generation == entry.generation)
+            .map_or(0, |at| at.end);
+        if start
+            .checked_add(entry.len)
+            .is_none_or(|end| end > Head::MAX_END)
+        {
+            return Err(RestoreError::TooLong {
+                stream: entry.stream.clone(),
             });
         }
         if entry.redacted {
@@ -190,7 +206,7 @@ mod tests {
     use super::{Fold, RestoreError};
     use crate::log::Kept;
     use crate::log::conformance::{section_of, source};
-    use crate::log::{End, LogRead, LogWrite, Lsn};
+    use crate::log::{End, Head, LogRead, LogWrite, Lsn};
 
     fn start(source: &crate::log::MemoryLog) -> End {
         End {
@@ -236,6 +252,20 @@ mod tests {
         assert!(matches!(
             fold.check(&section.remove(0)),
             Err(RestoreError::Altered { .. })
+        ));
+    }
+
+    #[test]
+    fn a_section_whose_stream_would_end_a_generation_past_its_most_bytes_does_not_check() {
+        let source = source();
+        let mut section = section_of(&source);
+        section[0].len = Head::MAX_END;
+        section[0].redacted = true;
+        let mut fold = Fold::new(start(&source));
+        fold.check(&section[0]).unwrap();
+        assert!(matches!(
+            fold.check(&section[1]),
+            Err(RestoreError::TooLong { .. })
         ));
     }
 

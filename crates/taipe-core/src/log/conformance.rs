@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 use super::backend::{Commit, Verified};
 use super::section;
-use super::stub::{ProofError, Stub};
+use super::stub::{Cuts, ProofError, Stub};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
     IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
@@ -44,6 +44,7 @@ macro_rules! log_conformance {
             earlier_generation_conflicts,
             unknown_stream_conflicts_as_empty_generation_zero,
             corrupt_append_stores_nothing,
+            lines_that_would_end_their_generation_past_its_most_bytes_conflict,
             entries_carry_their_appends_harness,
             resend_in_another_harness_is_duplicate,
             lsns_follow_commit_order_across_streams,
@@ -478,6 +479,24 @@ pub fn corrupt_append_stores_nothing(log: &mut dyn Log) {
         ),
         other => panic!("expected Corrupt, got {other:?}"),
     }
+    assert_eq!(head_of(log, &s), Some(head));
+    assert_eq!(all(log).len(), A.len());
+}
+
+pub fn lines_that_would_end_their_generation_past_its_most_bytes_conflict(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = seed(log, &s, A);
+    let cuts = Cuts::new(Head::MAX_END + 1, 1024, 1024).expect("cut on chunks");
+    let values = vec![7; cuts.chaining_value_count() * 32];
+    let longest = Stub::new(
+        cuts,
+        Bytes::from(vec![b'a'; 1024]),
+        Bytes::from(vec![b'b'; 1024]),
+        values.into(),
+    )
+    .expect("as long as the cuts say");
+    let past = append_lines(head, vec![Line::Stub(longest)]);
+    assert_eq!(apply(log, &s, past), Appended::Conflict(head));
     assert_eq!(head_of(log, &s), Some(head));
     assert_eq!(all(log).len(), A.len());
 }

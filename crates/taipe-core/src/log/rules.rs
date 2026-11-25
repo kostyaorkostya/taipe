@@ -121,7 +121,8 @@ impl Verified {
     /// does.
     ///
     /// A stream that does not exist yet behaves as an empty generation 0, and
-    /// a conflict on it reports that head.
+    /// a conflict on it reports that head. Lines that would end the
+    /// generation past [`Head::MAX_END`] bytes are a conflict.
     ///
     /// # Errors
     ///
@@ -132,6 +133,9 @@ impl Verified {
         stored: impl FnOnce(u64, usize) -> Result<Option<Vec<Digest>>, StorageError>,
     ) -> Result<Verdict, StorageError> {
         let current = head.unwrap_or(Head::empty(0));
+        if !self.ends_within_max() {
+            return Ok(Verdict::Conflict(current));
+        }
         let starts_generation = self.start == 0 && self.before == Digest::EMPTY_CHAIN;
 
         if self.generation == current.generation {
@@ -154,6 +158,13 @@ impl Verified {
             });
         }
         Ok(Verdict::Conflict(current))
+    }
+
+    fn ends_within_max(&self) -> bool {
+        self.lines
+            .iter()
+            .try_fold(self.start, |end, line| end.checked_add(line.len))
+            .is_some_and(|end| end <= Head::MAX_END)
     }
 
     /// Returns the head the lines leave behind when they continue `base`.

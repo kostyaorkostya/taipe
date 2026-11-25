@@ -155,6 +155,8 @@ An append is decided atomically with storing its lines:
   stored, so a stream and its heads exist only with entries.
 - A stream that does not exist yet behaves as an empty generation 0, so a
   conflict on it reports that head.
+- Lines that would end their generation past 2⁶³ − 1 bytes continue no
+  head: such an append is a `Conflict`.
 - Before committing, the server recomputes the generation chain from
   `before` over the lines as sent, with each stub's `digest` computed as
   [Stubs](#stubs) states, before redacting them. If the result differs
@@ -192,8 +194,9 @@ bytes and compresses the lines, in one transaction.
   stream's current one or the next, as an append's must; a stub that is
   not redacted must be cut as [Stubs](#stubs) states and carry the
   chaining values that give its `digest`, and a redacted one must carry
-  none; a line kept whole and not redacted must have its `digest`; and
-  its `stored_digest` is computed from the bytes it keeps.
+  none; a line kept whole and not redacted must have its `digest`; it
+  must end its generation within 2⁶³ − 1 bytes; and its `stored_digest` is
+  computed from the bytes it keeps.
 - After a restore's last entry the log must end at the end the section
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken
