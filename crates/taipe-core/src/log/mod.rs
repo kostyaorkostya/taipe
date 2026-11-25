@@ -6,6 +6,7 @@ mod redact;
 mod rules;
 mod scrub;
 pub mod section;
+pub mod stub;
 mod topic;
 mod training;
 
@@ -81,8 +82,7 @@ pub trait LogWrite {
     ///
     /// Returns [`AppendError::Corrupt`] if the chain over `append.lines`
     /// starting from `append.before` is not `append.after`,
-    /// [`AppendError::InvalidStub`] if a stub keeps no fewer bytes than its
-    /// line, [`AppendError::Stopped`] if the log is stopped, and
+    /// [`AppendError::Stopped`] if the log is stopped, and
     /// [`AppendError::Storage`] if the store fails or the log moved between
     /// the reads the append is decided on and its store, which another
     /// writer alone could do. In every case nothing is stored.
@@ -457,7 +457,6 @@ impl From<&str> for Harness {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Append {
     pub harness: Harness,
     pub generation: u32,
@@ -484,18 +483,11 @@ impl Append {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Line {
     Whole(Bytes),
-    /// First and last bytes of a line too long to store, with the whole
-    /// line's length and digest, so offsets and the chain still cover all of
-    /// it.
-    Stub {
-        prefix: Bytes,
-        suffix: Bytes,
-        len: u64,
-        digest: Digest,
-    },
+    /// A line too long to store, which still counts whole in offsets and
+    /// the chain.
+    Stub(stub::Stub),
 }
 
 /// What the log keeps of a line: all of it, or a stub's first and last bytes.
@@ -563,7 +555,7 @@ impl Line {
     pub fn len(&self) -> u64 {
         match self {
             Self::Whole(bytes) => bytes.len() as u64,
-            Self::Stub { len, .. } => *len,
+            Self::Stub(stub) => stub.cuts().line_len(),
         }
     }
 
@@ -573,12 +565,12 @@ impl Line {
     }
 
     /// Returns the digest the generation chain links: the hash of a whole
-    /// line, or the digest a stub claims for the line it stands for.
+    /// line, or the one a stub's kept bytes and chaining values give.
     #[must_use]
     pub fn digest(&self) -> Digest {
         match self {
             Self::Whole(bytes) => Digest::of(bytes),
-            Self::Stub { digest, .. } => *digest,
+            Self::Stub(stub) => stub.digest(),
         }
     }
 
@@ -587,7 +579,7 @@ impl Line {
     pub fn into_kept(self) -> Kept {
         match self {
             Self::Whole(bytes) => Kept::Whole(bytes),
-            Self::Stub { prefix, suffix, .. } => Kept::Stub { prefix, suffix },
+            Self::Stub(stub) => stub.into_kept(),
         }
     }
 }
@@ -610,8 +602,9 @@ pub struct Entry {
     pub seq: u64,
     pub offset: u64,
     pub len: u64,
-    /// Digest of the whole line, which the chain links. For a stub it is the
-    /// collector's claim.
+    /// Digest of the whole line, which the chain links. For a stub sent in
+    /// an append the server computed it from the bytes kept and the
+    /// chaining values its collector sent.
     pub digest: Digest,
     pub kept: Kept,
     /// Whether secrets were replaced in `kept`. `digest` and `len` stay those
@@ -693,8 +686,6 @@ impl StorageError {
 pub enum AppendError {
     #[error(transparent)]
     Corrupt(#[from] Corrupt),
-    #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
-    InvalidStub { kept: u64, len: u64 },
     #[error("the log is stopped at LSN {}", .0.end.lsn.0)]
     Stopped(Stopped),
     #[error(transparent)]

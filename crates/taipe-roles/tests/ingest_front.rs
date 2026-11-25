@@ -1166,7 +1166,8 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
 
 #[test]
 fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
-    for line_ceiling in [CONFIG.line_ceiling, NonZeroU64::MIN] {
+    let floor = NonZeroU64::new(wire::MIN_LINE_CEILING).unwrap();
+    for line_ceiling in [CONFIG.line_ceiling, floor] {
         let config = Config {
             line_ceiling,
             ..CONFIG

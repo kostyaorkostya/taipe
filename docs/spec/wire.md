@@ -162,7 +162,8 @@ ignores its content.
   counted.
 - The client checks the reply's length against its service's shortest and
   longest rest, and fails the connection on any other length, or on a
-  reply whose line ceiling or `max_in_flight` is zero.
+  reply whose line ceiling is below 4352 bytes or whose `max_in_flight`
+  is zero.
 - A client that gets no reply must not try an older major version.
 - Each of the server's public keys is derived from its private key, never
   configured beside it.
@@ -355,15 +356,16 @@ An `End` with `FENCED` answers no request, and its tag is over:
   exceeds it only stalls.
 - Push-back is the memory budget. A request takes its charge when its
   header is read and gives it back when it is answered: an append the
-  bytes of its lines, 256 for each line and the lengths of its path and
-  harness name, a head request 256 and its path's length. The 256 is about
-  what the server holds for a line, and keeps a header that declares
-  thousands of tiny lines from being cheap. One that does not fit is
-  answered `BUSY` with `retry_after_ms`, and its data is read and dropped.
-  Every later request on the connection gets the same answer until that
-  wait has passed by the server's clock, counted from the first refusal,
-  so that no append is admitted after a refused one. The collector waits,
-  then sends again from the first request refused.
+  bytes of its lines' data, a stub's chaining values included, 256 for
+  each line and the lengths of its path and harness name, a head request
+  256 and its path's length. The 256 is about what the server holds for a
+  line, and keeps a header that declares thousands of tiny lines from
+  being cheap. One that does not fit is answered `BUSY` with
+  `retry_after_ms`, and its data is read and dropped. Every later request
+  on the connection gets the same answer until that wait has passed by the
+  server's clock, counted from the first refusal, so that no append is
+  admitted after a refused one. The collector waits, then sends again from
+  the first request refused.
 - A connection holding none of the memory budget is always read. One
   holding some is read only below its part, the memory budget split
   evenly between the connections holding some and one more, and only
@@ -399,13 +401,15 @@ An `End` with `FENCED` answers no request, and its tag is over:
   closes.
 - `PROTOCOL` covers: a message over the limit or without a known body, an
   id that does not increase, a digest that is not 32 bytes, a path or
-  harness name past its cap, an append of the wrong shape, `AppendData`
-  outside an append or past its total, any other message inside one, a
-  head, append or `AppendData` message longer than protobuf's encoding of
-  what it holds (a field the server does not know, a field repeated, a
-  field at its default value, a varint or length prefix longer than it
-  needs), an `AppendData` holding other than 65528 bytes or, if fewer are
-  left, the rest, and a `Mac` that breaks a rule of Request MACs.
+  harness name past its cap, an append of the wrong shape, a stub that
+  fits whole or breaks a cut or size rule of [log.md](log.md#stubs),
+  `AppendData` outside an append or past its total, any other message
+  inside one, a head, append or `AppendData` message longer than
+  protobuf's encoding of what it holds (a field the server does not know,
+  a field repeated, a field at its default value, a varint or length
+  prefix longer than it needs), an `AppendData` holding other than 65528
+  bytes or, if fewer are left, the rest, and a `Mac` that breaks a rule of
+  Request MACs.
 - After a connection ends with requests unanswered, the collector reads
   each stream's head again; conditional appends make the resend safe
   ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).

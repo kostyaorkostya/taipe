@@ -195,7 +195,7 @@ fn most(first: &IngestClientMessage, ceiling: u64) -> usize {
         .lines
         .iter()
         .filter_map(|header| Shape::from_wire(header).ok())
-        .map(Shape::kept)
+        .map(Shape::data_len)
         .fold(0, u64::saturating_add)
         .min(ceiling);
     let total = usize::try_from(total).unwrap_or(usize::MAX);

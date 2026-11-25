@@ -122,6 +122,11 @@ What is kept of a line too long to store whole: its first and last
 bytes, with the whole line's length and digest.
 _Avoid_: truncated line, truncated entry
 
+**Chaining values**:
+Values from BLAKE3's tree that stand for the bytes a stub leaves out,
+which the collector sends with the stub.
+_Avoid_: proof alone, outboard
+
 **Redaction**:
 Replacing each match of a rule in a line with a placeholder before the
 line is stored. The entry is marked redacted.

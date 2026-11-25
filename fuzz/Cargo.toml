@@ -101,3 +101,10 @@ path = "fuzz_targets/wire_backup_server.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "stub_proof"
+path = "fuzz_targets/stub_proof.rs"
+test = false
+doc = false
+bench = false

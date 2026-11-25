@@ -64,8 +64,11 @@ has the reasoning.
 All digests are BLAKE3 with 32 bytes of output. Integers are little-endian.
 
 - `digest` is BLAKE3 of the line's bytes as the collector read them. For a
-  stub it is the collector's claim: the server never sees the bytes it
-  covers and takes it as sent.
+  stub sent in an append the server computes it from what the stub keeps
+  and the chaining values the collector sent with it (see
+  [Stubs](#stubs)). It is consistent with the kept bytes and `len`, not
+  with the file: the bytes left out enter it only through those chaining
+  values.
 - `stored_digest` is the server's own digest of what it kept:
   - a whole line: BLAKE3 of the kept bytes, which equals `digest` unless
     the entry is redacted;
@@ -153,11 +156,9 @@ An append is decided atomically with storing its lines:
 - A stream that does not exist yet behaves as an empty generation 0, so a
   conflict on it reports that head.
 - Before committing, the server recomputes the generation chain from
-  `before` over the lines as sent, before redacting them. If the result
-  differs from `after`, the append fails as `Corrupt` and nothing is
-  stored.
-- A stub that keeps no fewer bytes than its line's `len` fails the append
-  as `InvalidStub`, and nothing is stored.
+  `before` over the lines as sent, with each stub's `digest` computed as
+  [Stubs](#stubs) states, before redacting them. If the result differs
+  from `after`, the append fails as `Corrupt` and nothing is stored.
 - A storage failure fails the request, and nothing is stored. The
   collector's resend is the only retry above the store, and conditional
   appends make it safe: a stale collector process gets `Duplicate` or
@@ -205,16 +206,35 @@ bytes and compresses the lines, in one transaction.
 
 - A stub stands for a line longer than the line ceiling less 256 bytes,
   the most a line may keep ([wire.md](wire.md) has the charge): its first
-  and last bytes, together within that, with the whole line's length and
-  digest.
+  and last bytes, with the whole line's length and digest. A stub sent in
+  an append carries the chaining values of the bytes between its first
+  and last ones, and what it keeps and its chaining values together are
+  within the line ceiling less 256 bytes.
+- A stub sent in an append cuts its line on BLAKE3's 1024-byte chunks.
+  With p the prefix's length and q the line's `len` less the suffix's
+  length: p is greater than 0, p and q are multiples of 1024, and p < q <
+  `len`.
+- Its chaining values are those of the subtrees of the line's BLAKE3 tree
+  that lie within [p, q) and whose parent does not, 32 bytes each, in
+  the order of their offsets. These subtrees cover [p, q) exactly once,
+  so their number follows from `len`, p and q.
+- The server computes the `digest` of a stub sent in an append as BLAKE3
+  of a line `len` bytes long whose first p bytes are the prefix and whose
+  bytes from q on are the suffix, taking the chaining value of each
+  subtree above from the stub instead of hashing its bytes
+  (`crates/taipe-core/src/log/stub.rs`).
+- A stub sent in an append whose `len` is at most the line ceiling less
+  256 bytes, or whose cuts, or whose kept bytes and chaining values
+  together, break a rule above, ends the connection with `PROTOCOL`
+  ([wire.md](wire.md)).
 - Offsets and the generation chain cover the whole line, so a stub drops
   bytes without breaking resume or duplicate detection.
-- The server cannot check a stub's `digest`, only that what the stub keeps
-  is shorter than its line.
 - Whether an entry is a stub is stored, not inferred from lengths, since
   redaction changes them.
 
-[collector.md](collector.md) says when a collector sends one.
+[collector.md](collector.md) says when a collector sends one, and
+[ADR 0005](../decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)
+has the reasoning.
 
 ## Redaction
 

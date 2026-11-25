@@ -11,14 +11,15 @@ use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, VoucherKey, WorkerKeys,
 };
 use taipe_wire::ingest::{
-    Answer, Budget, IngestServer, Limits, Reason, Request, fenced, open_append, open_head,
+    Answer, Budget, IngestServer, LINE_COST, Limits, MIN_LINE_CEILING, Reason, Request, fenced,
+    open_append, open_head,
 };
 use taipe_wire::message::MessageReader;
 use taipe_wire::noise::HASH_LEN;
 use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits {
-    line_ceiling: 4096,
+    line_ceiling: MIN_LINE_CEILING,
     max_in_flight: 3,
 };
 
@@ -165,29 +166,37 @@ fn check(request: &Request) {
     }
 }
 
-/// Checks what the worker reads of an append: stubs shorter than their
-/// lines, and the kept bytes within the ceiling.
+/// Checks what the worker reads of an append: stubs of lines too long to
+/// carry whole, cut on chunk boundaries, carrying as many chaining values
+/// as their cuts count and less data than their lines, and the data within
+/// the ceiling.
 fn check_lines(lines: &[Line]) {
-    let kept: u64 = lines
+    let data: u64 = lines
         .iter()
         .map(|line| match line {
             Line::Whole(bytes) => {
                 assert!(!bytes.is_empty());
                 bytes.len() as u64
             }
-            Line::Stub {
-                prefix,
-                suffix,
-                len,
-                ..
-            } => {
-                let kept = (prefix.len() + suffix.len()) as u64;
-                assert!(kept < *len);
-                kept
+            Line::Stub(stub) => {
+                let cuts = stub.cuts();
+                let len = cuts.line_len();
+                assert!(len + LINE_COST > LIMITS.line_ceiling);
+                assert_eq!(stub.prefix().len() as u64, cuts.prefix());
+                assert_eq!(stub.suffix().len() as u64, cuts.suffix());
+                assert!(cuts.prefix() > 0 && cuts.prefix() % 1024 == 0);
+                assert!(cuts.suffix() > 0 && (len - cuts.suffix()) % 1024 == 0);
+                assert!(cuts.prefix() < len - cuts.suffix());
+                assert_eq!(
+                    stub.chaining_values().len(),
+                    32 * cuts.chaining_value_count()
+                );
+                assert!(cuts.data_len() < len);
+                cuts.data_len()
             }
         })
         .sum();
-    assert!(kept <= LIMITS.line_ceiling);
+    assert!(data <= LIMITS.line_ceiling);
 }
 
 /// Checks the server's output: responses with increasing ids, a `Mac` only

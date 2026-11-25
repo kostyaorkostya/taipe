@@ -777,8 +777,8 @@ fn an_ingest_cap_per_identity_whose_fences_cannot_fit_a_channel_frame_is_refused
     ] {
         assert!(error.contains(named), "{error}");
     }
-    let ceiling = 1025;
-    let small = fitting(2 * 1025 + (64 << 10));
+    let ceiling = wire::MIN_LINE_CEILING;
+    let small = fitting(2 * 4352 + (64 << 10));
     assert!(validated(ceiling, small, many).is_ok());
     assert!(validated(ceiling, small + 1, many).is_err());
     assert!(validated(ceiling, many, small).is_ok());
@@ -893,6 +893,24 @@ fn each_key_holder_draws_from_its_services_ttl_and_head_vouchers_hold_the_drain_
     );
     let drain = server_config(&text).unwrap().into_ingest_acl().drain;
     assert_eq!(drain, Duration::from_secs(7));
+}
+
+#[test]
+fn a_line_ceiling_below_the_floor_is_refused() {
+    let config = |ceiling: u64| {
+        server_config(&format!(
+            "{LEAST}[ingest.front]\nline_ceiling = {ceiling}\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    assert!(matches!(
+        config(4351),
+        Err(ConfigError::IngestFront(
+            front::ConfigError::CeilingTooSmall
+        ))
+    ));
+    assert!(config(4352).is_ok());
 }
 
 #[test]

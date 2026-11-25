@@ -11,6 +11,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use taipe_core::log::stub::{Cuts, ProofError, Stub};
 use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
 use taipe_proto::ingest::v1::{self, end, failure, line_header};
 
@@ -35,6 +36,9 @@ pub const MAX_HARNESS: usize = 64;
 /// declares. A constant of the protocol, the same on every platform, so a
 /// whole line is at most the ceiling less this.
 pub const LINE_COST: u64 = 256;
+/// Least line ceiling a reply announces: room for a stub of any line up to
+/// 8 TiB, beside what an append counts for it.
+pub const MIN_LINE_CEILING: u64 = 4096 + LINE_COST;
 
 /// What the reply announces of an ingest connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,19 +63,18 @@ impl noise::Limits for Limits {
             line_ceiling: u64::from_be_bytes(ceiling.try_into().expect("a ceiling is a u64")),
             max_in_flight: u32::from_be_bytes(cap.try_into().expect("a cap is a u32")),
         };
-        (limits.line_ceiling > 0 && limits.max_in_flight > 0).then_some(limits)
+        (limits.line_ceiling >= MIN_LINE_CEILING && limits.max_in_flight > 0).then_some(limits)
     }
 }
 
 impl Limits {
     /// Returns the most one request costs from the memory budget: an append
-    /// as long as the ceiling naming the longest path and harness name, or a
-    /// head naming the longest path, whichever costs more.
+    /// as long as the ceiling naming the longest path and harness name, which
+    /// at a ceiling of at least [`MIN_LINE_CEILING`] costs more than a head.
     #[must_use]
     pub fn largest_request(&self) -> u64 {
-        let head = LINE_COST + MAX_PATH as u64;
         let named = (MAX_PATH + MAX_HARNESS) as u64;
-        self.line_ceiling.saturating_add(named).max(head)
+        self.line_ceiling.saturating_add(named)
     }
 }
 
@@ -182,8 +185,12 @@ pub enum ShapeError {
     EmptyLine,
     #[error("a whole line of {len} bytes is longer than the ceiling")]
     LineTooLong { len: u64 },
-    #[error("a stub keeps {kept} bytes of a line of {len}, past the ceiling or not fewer")]
-    StubTooLarge { kept: u64, len: u64 },
+    #[error(transparent)]
+    Stub(#[from] ProofError),
+    #[error("a stub stands for a line of {len} bytes, which an append carries whole")]
+    StubFitsWhole { len: u64 },
+    #[error("a stub takes {data} bytes of data, more than the ceiling")]
+    StubTooLarge { data: u64 },
     #[error("the append's lines, and what each costs to hold, total more than the ceiling")]
     AppendTooLarge,
 }
@@ -192,73 +199,48 @@ pub enum ShapeError {
 #[derive(Clone, Copy)]
 enum Shape {
     Whole(u64),
-    Stub {
-        prefix: u64,
-        suffix: u64,
-        len: u64,
-        digest: Digest,
-    },
+    Stub(Cuts),
 }
 
 impl Shape {
     fn of(line: &Line) -> Self {
         match line {
             Line::Whole(bytes) => Self::Whole(bytes.len() as u64),
-            Line::Stub {
-                prefix,
-                suffix,
-                len,
-                digest,
-            } => Self::Stub {
-                prefix: prefix.len() as u64,
-                suffix: suffix.len() as u64,
-                len: *len,
-                digest: *digest,
-            },
+            Line::Stub(stub) => Self::Stub(stub.cuts()),
         }
     }
 
-    fn from_wire(header: &v1::LineHeader) -> Result<Self, Violation> {
+    fn from_wire(header: &v1::LineHeader) -> Result<Self, ShapeError> {
         match &header.kind {
-            None => Err(ShapeError::NoKind.into()),
+            None => Err(ShapeError::NoKind),
             Some(line_header::Kind::Whole(len)) => Ok(Self::Whole(*len)),
-            Some(line_header::Kind::Stub(stub)) => Ok(Self::Stub {
-                prefix: stub.prefix,
-                suffix: stub.suffix,
-                len: stub.len,
-                digest: Digest::from_wire(&stub.digest)?,
-            }),
+            Some(line_header::Kind::Stub(stub)) => {
+                Ok(Self::Stub(Cuts::new(stub.len, stub.prefix, stub.suffix)?))
+            }
         }
     }
 
     fn to_wire(self) -> v1::LineHeader {
         let kind = match self {
             Self::Whole(len) => line_header::Kind::Whole(len),
-            Self::Stub {
-                prefix,
-                suffix,
-                len,
-                digest,
-            } => line_header::Kind::Stub(v1::StubHeader {
-                prefix,
-                suffix,
-                len,
-                digest: digest.to_wire(),
+            Self::Stub(cuts) => line_header::Kind::Stub(v1::StubHeader {
+                prefix: cuts.prefix(),
+                suffix: cuts.suffix(),
+                len: cuts.line_len(),
             }),
         };
         v1::LineHeader { kind: Some(kind) }
     }
 
-    /// Returns the bytes of data the line takes.
-    fn kept(self) -> u64 {
+    /// Returns the bytes of data the line takes: a stub's chaining values
+    /// with what it keeps.
+    fn data_len(self) -> u64 {
         match self {
             Self::Whole(len) => len,
-            Self::Stub { prefix, suffix, .. } => prefix.saturating_add(suffix),
+            Self::Stub(cuts) => cuts.data_len(),
         }
     }
 
-    /// Checks `shapes` against `ceiling` and returns the bytes of data they
-    /// take.
     /// Returns what an append of `shapes`, taking `total` bytes of data,
     /// counts against the ceiling and against a [`Budget`].
     fn cost(shapes: &[Self], total: u64) -> u64 {
@@ -266,21 +248,27 @@ impl Shape {
         total.saturating_add(lines.saturating_mul(LINE_COST))
     }
 
+    /// Checks `shapes` against `ceiling` and returns the bytes of data they
+    /// take.
     fn check_all(shapes: &[Self], ceiling: u64) -> Result<u64, ShapeError> {
         let mut total: u64 = 0;
         for &shape in shapes {
             match shape {
                 Self::Whole(0) => return Err(ShapeError::EmptyLine),
                 Self::Whole(len) if len > ceiling => return Err(ShapeError::LineTooLong { len }),
-                Self::Stub { len, .. } if shape.kept() > ceiling || shape.kept() >= len => {
+                Self::Stub(cuts) if cuts.line_len().saturating_add(LINE_COST) <= ceiling => {
+                    return Err(ShapeError::StubFitsWhole {
+                        len: cuts.line_len(),
+                    });
+                }
+                Self::Stub(cuts) if cuts.data_len() > ceiling => {
                     return Err(ShapeError::StubTooLarge {
-                        kept: shape.kept(),
-                        len,
+                        data: cuts.data_len(),
                     });
                 }
                 _ => {}
             }
-            total = total.saturating_add(shape.kept());
+            total = total.saturating_add(shape.data_len());
         }
         if Self::cost(shapes, total) > ceiling {
             return Err(ShapeError::AppendTooLarge);
@@ -289,24 +277,21 @@ impl Shape {
     }
 
     /// Takes the line from the front of `data`, which holds at least the bytes
-    /// it keeps.
+    /// it takes, computing a stub's digest.
     fn take_line(self, data: &mut Bytes) -> Line {
         let mut take = |len: u64| {
             data.split_to(usize::try_from(len).expect("no longer than the append's data"))
         };
         match self {
             Self::Whole(len) => Line::Whole(take(len)),
-            Self::Stub {
-                prefix,
-                suffix,
-                len,
-                digest,
-            } => Line::Stub {
-                prefix: take(prefix),
-                suffix: take(suffix),
-                len,
-                digest,
-            },
+            Self::Stub(cuts) => {
+                let prefix = take(cuts.prefix());
+                let suffix = take(cuts.suffix());
+                let chaining_values = take(cuts.data_len() - cuts.prefix() - cuts.suffix());
+                let stub = Stub::new(cuts, prefix, suffix, chaining_values)
+                    .expect("the bytes taken are as long as the cuts say");
+                Line::Stub(stub)
+            }
         }
     }
 }

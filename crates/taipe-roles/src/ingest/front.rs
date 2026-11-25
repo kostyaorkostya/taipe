@@ -123,13 +123,17 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
-    /// refused, and [`ConfigError::BudgetTooSmall`] if the memory budget
-    /// cannot hold two connections' windows of the largest requests: alone,
-    /// a connection's fair part is half the budget, so a lone collector could
-    /// not fill its window, and one request past the budget is refused as
-    /// busy every time it is sent.
+    /// refused, [`ConfigError::CeilingTooSmall`] if the line ceiling is
+    /// below [`ingest::MIN_LINE_CEILING`], and [`ConfigError::BudgetTooSmall`]
+    /// if the memory budget cannot hold two connections' windows of the
+    /// largest requests: alone, a connection's fair part is half the budget,
+    /// so a lone collector could not fill its window, and one request past
+    /// the budget is refused as busy every time it is sent.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
+        if self.line_ceiling.get() < ingest::MIN_LINE_CEILING {
+            return Err(ConfigError::CeilingTooSmall);
+        }
         if self.memory_budget
             < self
                 .limits()
@@ -147,6 +151,11 @@ impl Config {
 pub enum ConfigError {
     #[error("ingest.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
+    #[error(
+        "ingest.front.line_ceiling must be at least {}",
+        ingest::MIN_LINE_CEILING
+    )]
+    CeilingTooSmall,
     #[error(
         "ingest.front.memory_budget must hold at least two whole windows of the largest requests"
     )]

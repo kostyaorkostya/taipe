@@ -496,8 +496,9 @@ order:
    `Mac` verifies under the connection's request key, over the voucher's
    method and id and that hash;
 5. the decoded request's method and id are the voucher's;
-6. the request's messages decode as its listener's request, and an
-   append's lines fit the line ceiling.
+6. the request's messages decode as its listener's request, an append's
+   lines fit the line ceiling, and no stub fits whole or breaks a cut or
+   size rule of [log.md](log.md#stubs).
 
 - It takes the identity and topic from the voucher, and trusts nothing
   else its front sends.

@@ -13,8 +13,8 @@ use taipe_proto::ingest::v1::{
 use super::budget::{Lease, Share};
 use super::client::IngestClient;
 use super::{
-    Budget, Error, Failure, LINE_COST, Limits, MAX_DATA, Reason, Shape, ShapeError, Violation,
-    Wire, check_path, harness,
+    Budget, Error, Failure, LINE_COST, Limits, MAX_DATA, MIN_LINE_CEILING, Reason, Shape,
+    ShapeError, Violation, Wire, check_path, harness,
 };
 use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
 use crate::message::{Framed, MessageReader, write_encoded, write_message};
@@ -160,10 +160,11 @@ impl IngestServer {
     ///
     /// # Panics
     ///
-    /// Panics if `limits` has a zero ceiling or cap.
+    /// Panics if `limits` has a ceiling below [`MIN_LINE_CEILING`] or a zero
+    /// cap.
     #[must_use]
     pub fn new(limits: Limits, budget: Rc<Budget>) -> Self {
-        assert!(limits.line_ceiling > 0 && limits.max_in_flight > 0);
+        assert!(limits.line_ceiling >= MIN_LINE_CEILING && limits.max_in_flight > 0);
         Self {
             limits,
             share: Share::new(budget),

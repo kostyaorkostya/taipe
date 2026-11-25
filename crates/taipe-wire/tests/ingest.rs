@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use taipe_core::log::stub::{Cuts, ProofError, Prover, Stub};
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, IdentityId, Line, TopicId};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::auth::{
@@ -156,13 +157,19 @@ fn whole(bytes: &[u8]) -> Line {
     Line::Whole(Bytes::copy_from_slice(bytes))
 }
 
-fn stub(prefix: &[u8], suffix: &[u8], len: u64) -> Line {
-    Line::Stub {
-        prefix: Bytes::copy_from_slice(prefix),
-        suffix: Bytes::copy_from_slice(suffix),
-        len,
-        digest: Digest::of(&len.to_le_bytes()),
-    }
+/// Returns a line of `len` bytes, no two chunks of it alike.
+fn long_line(len: u64, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|at| (at.wrapping_mul(0x9e37_79b9) >> 13).to_le_bytes()[0] ^ seed)
+        .collect()
+}
+
+/// Returns the stub of a line of `len` bytes, keeping the first `prefix`
+/// chunks and from `back` chunks before the last one's start on.
+fn stub(len: u64, prefix: u64, back: u64) -> Line {
+    let line = long_line(len, 0);
+    let at = ((len - 1) / 1024 - back) * 1024;
+    Line::Stub(Stub::of(&line, prefix * 1024, len - at).unwrap())
 }
 
 fn append(lines: Vec<Line>) -> log::Append {
@@ -315,7 +322,7 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
     let path = Path::new(OsStr::from_bytes(b"/logs/\xff.jsonl"));
     let sent = append(vec![
         whole(b"{}\n"),
-        stub(b"{\"a\":", b"}\n", 5_000_000),
+        stub(2 << 20, 3, 2),
         whole(&vec![b'x'; 3 * MAX_DATA + 17]),
     ]);
     let id = client.append(path, &sent).unwrap();
@@ -393,7 +400,7 @@ fn an_append_spanning_messages_is_read_back_into_one_buffer() {
     let (mut client, mut server) = connected();
     let sent = append(vec![
         whole(&vec![b'a'; MAX_DATA + 5]),
-        stub(b"pre", b"suf", 5_000_000),
+        stub(2 << 20, 1, 0),
         whole(&vec![b'b'; MAX_DATA]),
     ]);
     client.append(Path::new("/a"), &sent).unwrap();
@@ -404,7 +411,7 @@ fn an_append_spanning_messages_is_read_back_into_one_buffer() {
         .iter()
         .flat_map(|line| match line {
             Line::Whole(bytes) => vec![bytes],
-            Line::Stub { prefix, suffix, .. } => vec![prefix, suffix],
+            Line::Stub(stub) => vec![stub.prefix(), stub.suffix(), stub.chaining_values()],
         })
         .collect();
     for pair in slices.windows(2) {
@@ -532,28 +539,61 @@ fn ids_must_increase() {
 #[test]
 fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
     let ceiling = LIMITS.line_ceiling;
-    let stub = |prefix, suffix, len| {
+    let stub = |len, prefix, suffix| {
         line_header::Kind::Stub(v1::StubHeader {
             prefix,
             suffix,
             len,
-            digest: Bytes::copy_from_slice(&[0; 32]),
         })
     };
+    let fits_whole = ceiling - LINE_COST;
+    let too_much = Cuts::new(u64::MAX, ceiling, 1023).unwrap();
+    let at_the_ceiling =
+        Cuts::new((1 << 30) + (512 << 10) - 352, 512 << 10, (512 << 10) - 352).unwrap();
+    assert_eq!(at_the_ceiling.data_len(), ceiling);
     for (lines, expected) in [
         (
             vec![line_header::Kind::Whole(ceiling + 1)],
             ShapeError::LineTooLong { len: ceiling + 1 },
         ),
         (
-            vec![stub(5, 5, 10)],
-            ShapeError::StubTooLarge { kept: 10, len: 10 },
+            vec![stub(u64::MAX, 0, 1023)],
+            ShapeError::Stub(ProofError::NoPrefix),
         ),
         (
-            vec![stub(ceiling, 1, u64::MAX)],
+            vec![stub(u64::MAX - 1023, 1024, 0)],
+            ShapeError::Stub(ProofError::NoSuffix),
+        ),
+        (
+            vec![stub(u64::MAX, 1000, 1023)],
+            ShapeError::Stub(ProofError::Unaligned {
+                prefix: 1000,
+                at: u64::MAX - 1023,
+            }),
+        ),
+        (
+            vec![stub(u64::MAX, 1024, 1024)],
+            ShapeError::Stub(ProofError::Unaligned {
+                prefix: 1024,
+                at: u64::MAX - 1024,
+            }),
+        ),
+        (
+            vec![stub(10, 5, 5)],
+            ShapeError::Stub(ProofError::NoMiddle {
+                prefix: 5,
+                suffix: 5,
+                len: 10,
+            }),
+        ),
+        (
+            vec![stub(fits_whole, 1024, fits_whole % 1024)],
+            ShapeError::StubFitsWhole { len: fits_whole },
+        ),
+        (
+            vec![stub(u64::MAX, ceiling, 1023)],
             ShapeError::StubTooLarge {
-                kept: ceiling + 1,
-                len: u64::MAX,
+                data: too_much.data_len(),
             },
         ),
         (
@@ -561,6 +601,14 @@ fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
                 line_header::Kind::Whole(ceiling),
                 line_header::Kind::Whole(1),
             ],
+            ShapeError::AppendTooLarge,
+        ),
+        (
+            vec![stub(
+                at_the_ceiling.line_len(),
+                512 << 10,
+                at_the_ceiling.suffix(),
+            )],
             ShapeError::AppendTooLarge,
         ),
         (vec![line_header::Kind::Whole(0)], ShapeError::EmptyLine),
@@ -573,6 +621,32 @@ fn an_append_of_the_wrong_shape_is_refused_from_its_header() {
         assert!(matches!(violation(result), Violation::Shape(shape) if shape == expected));
         ended_with_protocol(&mut server);
     }
+}
+
+#[test]
+fn a_stub_of_a_line_one_byte_too_long_to_carry_whole_is_read() {
+    let len = LIMITS.line_ceiling - LINE_COST + 1;
+    let line = long_line(len, 4);
+    let cuts = Cuts::new(len, 1024, len % 1024).unwrap();
+    let header = line_header::Kind::Stub(v1::StubHeader {
+        prefix: cuts.prefix(),
+        suffix: cuts.suffix(),
+        len,
+    });
+    let stub = Stub::of(&line, cuts.prefix(), cuts.suffix()).unwrap();
+    let bytes = [
+        stub.prefix().as_ref(),
+        stub.suffix(),
+        stub.chaining_values(),
+    ]
+    .concat();
+    let (mut server, result) =
+        server_after(&[append_request(0, vec![header]), data(&bytes), mac()]);
+    let request = result.unwrap().pop().unwrap();
+    let (_, append) = append_of(&request);
+    assert_eq!(append.lines, [Line::Stub(stub)]);
+    assert!(!server.is_finished());
+    assert_eq!(sent(&mut server), []);
 }
 
 #[test]
@@ -1301,23 +1375,17 @@ fn an_answer_is_sent_as_its_worker_made_it_then_its_mac() {
     assert_eq!(out, expected);
 }
 
+/// Returns lines as a collector sends them: whole, or a stub of a line too
+/// long to carry whole, as its prover makes it at the floor's ceiling.
 fn line() -> impl Strategy<Value = Line> {
+    let data = LIMITS.line_ceiling - LINE_COST;
     prop_oneof![
         vec(any::<u8>(), 0..3 * MAX_DATA).prop_map(|bytes| Line::Whole(bytes.into())),
-        (
-            vec(any::<u8>(), 0..2000),
-            vec(any::<u8>(), 0..2000),
-            any::<u32>()
-        )
-            .prop_map(|(prefix, suffix, extra)| {
-                let len = (prefix.len() + suffix.len()) as u64 + 1 + u64::from(extra);
-                Line::Stub {
-                    prefix: prefix.into(),
-                    suffix: suffix.into(),
-                    len,
-                    digest: Digest::of(&len.to_le_bytes()),
-                }
-            }),
+        (data + 1..data + 300_000, any::<u8>()).prop_map(move |(len, byte)| {
+            let mut prover = Prover::new(wire::MIN_LINE_CEILING - LINE_COST);
+            prover.update(&vec![byte; usize::try_from(len).unwrap()]);
+            Line::Stub(prover.finish().unwrap())
+        }),
     ]
 }
 

@@ -1113,9 +1113,6 @@ impl From<log::AppendError> for AppendError {
     fn from(error: log::AppendError) -> Self {
         match error {
             log::AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
-            log::AppendError::InvalidStub { .. } => {
-                unreachable!("`open_append` refuses a stub that keeps no fewer bytes than its line")
-            }
             log::AppendError::Storage(error) => Self::Log(error.into()),
             log::AppendError::Stopped(_) => Self::Log(LogError::Stopped),
         }

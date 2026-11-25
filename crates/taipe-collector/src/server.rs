@@ -160,11 +160,8 @@ impl Dialer {
             })??;
         let last_start = lifetime.last_start(Instant::now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
-        let limits = Limits::new(announced.line_ceiling, in_flight).ok_or_else(|| {
-            UploadError::Ended(format!(
-                "the server's reply leaves no room for a line or a request: {announced:?}"
-            ))
-        })?;
+        let limits = Limits::new(announced.line_ceiling, in_flight)
+            .expect("a reply is read only with a ceiling of at least the floor and a cap");
         let live = Live {
             stream,
             transport,
@@ -860,13 +857,21 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_reply_announcing_no_room_for_a_line_fails_the_connection() {
-        let no_room = ingest::Limits {
-            line_ceiling: ingest::LINE_COST,
+    async fn a_reply_announcing_a_ceiling_below_the_floor_fails_the_connection() {
+        let below = ingest::Limits {
+            line_ceiling: ingest::MIN_LINE_CEILING - 1,
             ..LIMITS
         };
-        let error = dial_announcing(no_room).await.err().unwrap();
-        assert!(error.to_string().contains("leaves no room"), "{error}");
+        let error = dial_announcing(below).await.err().unwrap();
+        assert!(error.to_string().contains("malformed"), "{error}");
+        let floor = ingest::Limits {
+            line_ceiling: ingest::MIN_LINE_CEILING,
+            ..LIMITS
+        };
+        assert_eq!(
+            dial_announcing(floor).await.unwrap(),
+            Limits::new(ingest::MIN_LINE_CEILING, 4).unwrap()
+        );
     }
 
     #[compio::test]

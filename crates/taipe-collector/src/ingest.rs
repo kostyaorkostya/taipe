@@ -589,6 +589,7 @@ mod tests {
     use std::path::Path;
 
     use taipe_core::log::{Kept, LogRead, Lsn, ReadLimit};
+    use taipe_wire::ingest::MIN_LINE_CEILING;
 
     use super::*;
     use crate::Harness;
@@ -858,13 +859,13 @@ mod tests {
         for fault in [Fault::Pass, Fault::Pass, Fault::Drop] {
             upload.fault(fault);
         }
-        upload.reconnect_with(Limits::new(256 + 8, 4).unwrap());
+        upload.reconnect_with(Limits::new(MIN_LINE_CEILING, 4).unwrap());
         let mut ingestion = Ingestion::new(&mut upload);
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         ingestion.offer(lines(dir.path(), "t.jsonl"));
         ingestion.settle().await.unwrap();
-        append(&path, &format!("{}\n", "x".repeat(64)));
+        append(&path, &format!("{}\n", "x".repeat(5000)));
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         drop(ingestion);
@@ -946,7 +947,7 @@ mod tests {
             fs::write(dir.path().join(&relative), "x\n".repeat(50)).unwrap();
             changes.push(changed(dir.path(), &relative, FileKind::Lines));
         }
-        let mut upload = MemoryUpload::new(Limits::new(256 + 64, 1).unwrap());
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 1).unwrap());
         ingest(&mut upload, changes).await;
         assert_eq!(stored(&upload).len(), 250);
     }

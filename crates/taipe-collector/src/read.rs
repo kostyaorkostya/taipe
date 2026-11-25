@@ -3,8 +3,9 @@ use std::io;
 use std::os::unix::fs::FileExt;
 
 use bytes::Bytes;
-use taipe_core::log::{Digest, Line};
-use taipe_wire::ingest::LINE_COST;
+use taipe_core::log::Line;
+use taipe_core::log::stub::Prover;
+use taipe_wire::ingest::{LINE_COST, MIN_LINE_CEILING};
 
 /// The longest line an append carries whole, and how a longer one is cut,
 /// from the line ceiling the server announces.
@@ -14,26 +15,26 @@ pub struct LineLimit {
 }
 
 impl LineLimit {
-    /// Returns the limit under `ceiling`, or `None` for one too small to
-    /// carry a byte of a line beside what an append counts per line.
+    /// Returns the limit under `ceiling`, or `None` below
+    /// [`MIN_LINE_CEILING`].
     #[must_use]
     pub fn new(ceiling: u64) -> Option<Self> {
-        (ceiling > LINE_COST).then_some(Self { ceiling })
+        (ceiling >= MIN_LINE_CEILING).then_some(Self { ceiling })
     }
 
-    /// Bytes a line keeps at most: all of a line this long, and of a longer
-    /// one, its first and last bytes.
-    fn kept(self) -> u64 {
+    /// Bytes of data a line takes at most: all of a line this long, and for
+    /// a longer one, its stub's.
+    fn data(self) -> u64 {
         self.ceiling - LINE_COST
     }
 
     /// Returns what an append counts for `line` against the ceiling.
     fn cost(line: &Line) -> u64 {
-        let kept = match line {
+        let data = match line {
             Line::Whole(bytes) => bytes.len() as u64,
-            Line::Stub { prefix, suffix, .. } => (prefix.len() + suffix.len()) as u64,
+            Line::Stub(stub) => stub.cuts().data_len(),
         };
-        kept + LINE_COST
+        data + LINE_COST
     }
 }
 
@@ -90,7 +91,9 @@ impl LineReader {
     ///
     /// # Errors
     ///
-    /// Returns the error of reading `file`.
+    /// Returns the error of reading `file`, and
+    /// [`io::ErrorKind::FileTooLarge`] for a line whose stub does not fit
+    /// the ceiling.
     pub fn next_batch(&mut self, file: &File, nul: bool) -> io::Result<Batch> {
         let mut lines = Vec::new();
         let mut cost = 0;
@@ -143,8 +146,10 @@ impl LineReader {
             at += taken.len() as u64;
             if complete {
                 let len = line.len;
-                let line = (nul || !line.nul).then(|| line.finish());
-                return Ok(Some((line, len)));
+                if line.nul && !nul {
+                    return Ok(Some((None, len)));
+                }
+                return Ok(Some((Some(line.finish()?), len)));
             }
         }
     }
@@ -155,7 +160,8 @@ impl LineReader {
 ///
 /// # Errors
 ///
-/// Returns the error of reading `file`.
+/// Returns the error of reading `file`, and [`io::ErrorKind::FileTooLarge`]
+/// for a file whose stub does not fit the ceiling.
 pub fn read_whole(file: &File, limit: LineLimit) -> io::Result<Option<Line>> {
     let mut line = Accumulator::new(limit);
     let mut ahead = ReadAhead::new(file);
@@ -166,7 +172,7 @@ pub fn read_whole(file: &File, limit: LineLimit) -> io::Result<Option<Line>> {
         }
         line.push(chunk);
     }
-    Ok((line.len > 0).then(|| line.finish()))
+    (line.len > 0).then(|| line.finish()).transpose()
 }
 
 struct ReadAhead<'a> {
@@ -206,21 +212,13 @@ impl<'a> ReadAhead<'a> {
 }
 
 /// One line as it streams past: all of it while it is short enough to
-/// keep whole, then its first bytes, a window of its last ones and the hash
-/// of all of it.
+/// send whole, then what its stub needs.
 struct Accumulator {
     limit: LineLimit,
     len: u64,
     nul: bool,
     whole: Vec<u8>,
-    stub: Option<Stub>,
-}
-
-struct Stub {
-    prefix: Vec<u8>,
-    /// The last bytes seen, as a window of at most the suffix's length.
-    suffix: Vec<u8>,
-    hasher: blake3::Hasher,
+    prover: Option<Prover>,
 }
 
 impl Accumulator {
@@ -230,75 +228,48 @@ impl Accumulator {
             len: 0,
             nul: false,
             whole: Vec::new(),
-            stub: None,
+            prover: None,
         }
-    }
-
-    /// Lengths of a stub's prefix and suffix, which together keep what the
-    /// limit allows.
-    fn split(&self) -> (usize, usize) {
-        let kept = usize::try_from(self.limit.kept()).unwrap_or(usize::MAX);
-        let prefix = kept / 2;
-        (prefix, kept - prefix)
     }
 
     fn push(&mut self, bytes: &[u8]) {
         self.len += bytes.len() as u64;
         self.nul |= bytes.contains(&0);
-        if self.stub.is_none() {
-            self.whole.extend_from_slice(bytes);
-            if self.whole.len() as u64 <= self.limit.kept() {
-                return;
-            }
-            let whole = std::mem::take(&mut self.whole);
-            let (prefix, _) = self.split();
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&whole);
-            let mut stub = Stub {
-                prefix: whole[..prefix].to_vec(),
-                suffix: Vec::new(),
-                hasher,
-            };
-            Self::slide(&mut stub.suffix, &whole[prefix..], self.split().1);
-            self.stub = Some(stub);
+        if let Some(prover) = &mut self.prover {
+            prover.update(bytes);
             return;
         }
-        let (_, suffix) = self.split();
-        let stub = self.stub.as_mut().expect("a stub once past the limit");
-        stub.hasher.update(bytes);
-        Self::slide(&mut stub.suffix, bytes, suffix);
+        self.whole.extend_from_slice(bytes);
+        if self.whole.len() as u64 > self.limit.data() {
+            let mut prover = Prover::new(self.limit.data());
+            prover.update(&std::mem::take(&mut self.whole));
+            self.prover = Some(prover);
+        }
     }
 
-    /// Appends `bytes` to `window`, keeping its last `len` bytes.
-    fn slide(window: &mut Vec<u8>, bytes: &[u8], len: usize) {
-        if bytes.len() >= len {
-            window.clear();
-            window.extend_from_slice(&bytes[bytes.len() - len..]);
-            return;
-        }
-        let keep = len - bytes.len();
-        if window.len() > keep {
-            window.drain(..window.len() - keep);
-        }
-        window.extend_from_slice(bytes);
-    }
-
-    fn finish(self) -> Line {
-        match self.stub {
-            None => Line::Whole(Bytes::from(self.whole)),
-            Some(stub) => Line::Stub {
-                prefix: Bytes::from(stub.prefix),
-                suffix: Bytes::from(stub.suffix),
-                len: self.len,
-                digest: Digest::from(stub.hasher.finalize()),
-            },
-        }
+    fn finish(self) -> io::Result<Line> {
+        let Some(prover) = self.prover else {
+            return Ok(Line::Whole(Bytes::from(self.whole)));
+        };
+        let stub = prover.finish().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "a line of {} bytes has no stub that fits the line ceiling",
+                    self.len
+                ),
+            )
+        })?;
+        Ok(Line::Stub(stub))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    use taipe_core::log::Digest;
+    use taipe_core::log::stub::Stub;
 
     use super::*;
 
@@ -328,38 +299,45 @@ mod tests {
         assert_eq!(again.end, 5);
     }
 
+    /// Returns the stub of `line` under `limit`, as its prover makes it.
+    fn proven(line: &str, limit: LineLimit) -> Stub {
+        let mut prover = Prover::new(limit.data());
+        prover.update(line.as_bytes());
+        prover.finish().unwrap()
+    }
+
     #[test]
     fn a_batch_stops_at_the_ceiling_and_the_next_takes_the_rest() {
-        let file = file(b"aaaa\nbbbb\ncccc\n");
-        let mut reader = LineReader::new(limit(LINE_COST * 2 + 10), 0);
+        let [a, b, c] = ['a', 'b', 'c'].map(|byte| format!("{}\n", byte.to_string().repeat(1799)));
+        let file = file(format!("{a}{b}{c}").as_bytes());
+        let mut reader = LineReader::new(limit(MIN_LINE_CEILING), 0);
         let first = reader.next_batch(&file, false).unwrap();
-        assert_eq!(first.lines, [whole("aaaa\n"), whole("bbbb\n")]);
-        assert_eq!((first.end, first.stop), (10, Stop::Full));
+        assert_eq!(first.lines, [whole(&a), whole(&b)]);
+        assert_eq!((first.end, first.stop), (3600, Stop::Full));
         let second = reader.next_batch(&file, false).unwrap();
-        assert_eq!(second.lines, [whole("cccc\n")]);
-        assert_eq!((second.end, second.stop), (15, Stop::End));
+        assert_eq!(second.lines, [whole(&c)]);
+        assert_eq!((second.end, second.stop), (5400, Stop::End));
     }
 
     #[test]
     fn a_line_past_the_limit_is_a_stub_of_its_ends_and_whole_digest() {
-        let kept = 10;
-        let limit = limit(LINE_COST + kept);
-        let at_limit = format!("{}\n", "x".repeat(9));
+        let limit = limit(MIN_LINE_CEILING);
+        let at_limit = format!("{}\n", "x".repeat(4095));
         let long = format!("head{}tail\n", "-".repeat(100_000));
         let file = file(format!("{at_limit}{long}").as_bytes());
         let mut reader = LineReader::new(limit, 0);
         let first = reader.next_batch(&file, false).unwrap();
         assert_eq!(first.lines, [whole(&at_limit)]);
         let second = reader.next_batch(&file, false).unwrap();
-        assert_eq!(
-            second.lines,
-            [Line::Stub {
-                prefix: Bytes::from_static(b"head-"),
-                suffix: Bytes::from_static(b"tail\n"),
-                len: long.len() as u64,
-                digest: Digest::of(long.as_bytes()),
-            }]
-        );
+        let [Line::Stub(stub)] = second.lines.as_slice() else {
+            panic!("expected one stub, got {:?}", second.lines);
+        };
+        assert_eq!(stub.digest(), Digest::of(long.as_bytes()));
+        assert_eq!(stub.cuts().line_len(), long.len() as u64);
+        assert!(stub.prefix().starts_with(b"head-"));
+        assert!(stub.suffix().ends_with(b"-tail\n"));
+        assert!(LineLimit::cost(&second.lines[0]) <= MIN_LINE_CEILING);
+        assert_eq!(*stub, proven(&long, limit));
         assert_eq!(second.end, (at_limit.len() + long.len()) as u64);
     }
 
@@ -376,27 +354,39 @@ mod tests {
 
     #[test]
     fn a_write_once_file_is_one_line_however_it_ends() {
-        let limit = limit(LINE_COST + 8);
+        let limit = limit(MIN_LINE_CEILING);
         assert_eq!(read_whole(&file(b""), limit).unwrap(), None);
         assert_eq!(
             read_whole(&file(b"out"), limit).unwrap(),
             Some(whole("out"))
         );
-        let long = "0123456789abcdef";
-        assert_eq!(
-            read_whole(&file(long.as_bytes()), limit).unwrap(),
-            Some(Line::Stub {
-                prefix: Bytes::from_static(b"0123"),
-                suffix: Bytes::from_static(b"cdef"),
-                len: 16,
-                digest: Digest::of(long.as_bytes()),
-            })
-        );
+        let long = "0123456789abcdef".repeat(1000);
+        let Some(Line::Stub(stub)) = read_whole(&file(long.as_bytes()), limit).unwrap() else {
+            panic!("expected a stub");
+        };
+        assert_eq!(stub.digest(), Digest::of(long.as_bytes()));
+        assert_eq!(stub, proven(&long, limit));
     }
 
     #[test]
-    fn a_ceiling_must_leave_room_for_a_byte() {
-        assert_eq!(LineLimit::new(LINE_COST), None);
-        assert!(LineLimit::new(LINE_COST + 1).is_some());
+    fn a_line_with_no_stub_that_fits_the_ceiling_cannot_be_read() {
+        let below_the_floor = LineLimit {
+            ceiling: LINE_COST + 1100,
+        };
+        let line = format!("{}\n", "x".repeat(2999));
+        let mut reader = LineReader::new(below_the_floor, 0);
+        let error = reader
+            .next_batch(&file(line.as_bytes()), false)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(reader.offset(), 0);
+        let error = read_whole(&file(line.as_bytes()), below_the_floor).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn a_ceiling_below_the_floor_is_refused() {
+        assert_eq!(LineLimit::new(MIN_LINE_CEILING - 1), None);
+        assert!(LineLimit::new(MIN_LINE_CEILING).is_some());
     }
 }

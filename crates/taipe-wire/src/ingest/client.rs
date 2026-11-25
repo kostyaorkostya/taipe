@@ -434,8 +434,12 @@ impl IngestClient {
     fn send_data(&mut self, lines: &[Line]) {
         let slices = || {
             lines.iter().flat_map(|line| match line {
-                Line::Whole(bytes) => [bytes.as_ref(), &[]],
-                Line::Stub { prefix, suffix, .. } => [prefix.as_ref(), suffix.as_ref()],
+                Line::Whole(bytes) => [bytes.as_ref(), &[], &[]],
+                Line::Stub(stub) => [
+                    stub.prefix().as_ref(),
+                    stub.suffix(),
+                    stub.chaining_values(),
+                ],
             })
         };
         let mut left: usize = slices().map(<[u8]>::len).sum();

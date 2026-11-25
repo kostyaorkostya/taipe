@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 argh.workspace = true
-blake3.workspace = true
 bytes.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 futures-util.workspace = true

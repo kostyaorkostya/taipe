@@ -39,3 +39,29 @@ told, and a scrub can check every stored byte.
 [spec/collector.md](../spec/collector.md) when the collector sends a stub,
 and [ADR 0006](0006-redaction-at-ingest-is-final.md) covers what redaction
 replaces.
+
+## Update, 2026-11-25
+
+The server computes the `digest` of a stub sent in an append instead of
+taking it as sent: it now binds the kept bytes and `len`, and only the
+bytes left out remain the collector's claim
+([spec/log.md](../spec/log.md#digests)). For a stub sent in an append,
+this supersedes the consequence that the server cannot check a stub's
+digest. The collector cuts a stub on BLAKE3's chunks and sends the
+chaining values of the bytes between its ends
+([spec/log.md](../spec/log.md#stubs)). It still hashes the whole line as
+it streams past, but through BLAKE3's tree: it keeps the two ends and the
+chaining values of the bytes between, and takes the line's digest from
+them, so line length still never bounds its memory. The suffix holds the
+line's last chunk, whose chunk counter and length, which the server hashes
+itself, bind `len`; an empty suffix would leave `len` unbound.
+
+A stub of a line that would fit whole under the line ceiling is refused,
+so that a collector cannot stub a short line to hide its middle. The line
+ceiling has a floor of 4 KiB plus 256 bytes; at the floor, a stub that
+keeps one chunk at each end has room for the chaining values of any line
+shorter than 8 TiB.
+
+The Bao crates, which verify slices of a BLAKE3 input against its root,
+were not used, for the memory of the tree they keep beside the input or
+the larger slices they send.

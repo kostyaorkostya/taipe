@@ -52,12 +52,17 @@ that runs a collector are in [operations.md](../operations.md).
   so its `len` and `digest`, include the newline.
 - A line is committed whole or not at all, however it was read from the
   file.
-- The server announces its line ceiling in the reply. An append
-  counts each line 256 bytes beyond its own, so a line longer than the
-  line ceiling less 256 is sent as a stub that keeps that many bytes: the
-  line's first bytes and its last ones. The collector hashes the whole
-  line as it reads past, so the stub's `len` and `digest` are the whole
-  line's and line length never bounds the collector's memory.
+- The server announces its line ceiling in the reply. An append counts
+  each line 256 bytes beyond its own, so a line longer than the line
+  ceiling less 256 is sent as a stub: the line's first bytes, its last
+  ones and the chaining values of the bytes between, together within the
+  ceiling less 256. The stub's header names the whole line's `len` and no
+  digest; the server computes the digest ([log.md](log.md#stubs)). The
+  collector computes the chaining values as it reads past, so line length
+  never bounds its memory. A line whose stub would not fit within the
+  ceiling less 256 is one the collector cannot read: it sends nothing more
+  of that stream, and warns `cannot read`, naming the stream, each time it
+  reads it.
 - A line containing NUL bytes is read again later, and sent as read if the
   NULs persist. JSON never contains raw NULs, but a filesystem can expose
   zero-filled regions after a crash or over NFS. Such a line does not

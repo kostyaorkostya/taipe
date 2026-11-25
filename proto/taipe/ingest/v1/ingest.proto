@@ -82,8 +82,9 @@ message AppendRequest {
   bytes before = 5;
   // 32 bytes.
   bytes after = 6;
-  // The bytes their data takes, and 256 more for each line, total at most
-  // the line ceiling the handshake's reply announced.
+  // The bytes their data takes, a stub's chaining values included, and 256
+  // more for each line, total at most the line ceiling the handshake's
+  // reply announced.
   repeated LineHeader lines = 7;
 }
 
@@ -95,16 +96,13 @@ message LineHeader {
   }
 }
 
-// Stands for a line longer than the ceiling; its data is the prefix, then
-// the suffix, which together are shorter than the line and at most the line
-// ceiling the handshake's reply announced.
+// Keeps the rules of docs/spec/log.md "Stubs". Its data is the prefix, then
+// the suffix, then its chaining values, 32 bytes each.
 message StubHeader {
   uint64 prefix = 1;
   uint64 suffix = 2;
   // Length in bytes of the whole line, newline included.
   uint64 len = 3;
-  // Digest of the whole line, 32 bytes.
-  bytes digest = 4;
 }
 
 // Encoded no longer than protobuf encodes what it holds, as a head or an

@@ -8,9 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
-use taipe_core::log::{
-    Append, Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Line, Lsn, StreamId,
-};
+use taipe_core::log::{Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Lsn, StreamId};
 use taipe_core::search::{
     After, Collapse, Cursor, EntryRef, Filter, Hit, Order, Page, Query, Snippet, TimeKey,
 };
@@ -21,24 +19,6 @@ fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
 
 fn digest() -> impl Strategy<Value = Digest> {
     any::<[u8; 32]>().prop_map(Digest::from_bytes)
-}
-
-fn line() -> impl Strategy<Value = Line> {
-    prop_oneof![
-        vec(any::<u8>(), 0..64).prop_map(|bytes| Line::Whole(Bytes::from(bytes))),
-        (
-            vec(any::<u8>(), 0..16),
-            vec(any::<u8>(), 0..16),
-            any::<u64>(),
-            digest()
-        )
-            .prop_map(|(prefix, suffix, len, digest)| Line::Stub {
-                prefix: Bytes::from(prefix),
-                suffix: Bytes::from(suffix),
-                len,
-                digest,
-            }),
-    ]
 }
 
 fn head() -> impl Strategy<Value = Head> {
@@ -57,26 +37,6 @@ proptest! {
     fn streams_keep_paths_that_are_not_utf8(identity: [u8; 16], path in vec(any::<u8>(), 0..64)) {
         let stream = StreamId::new(IdentityId(identity), OsString::from_vec(path));
         prop_assert_eq!(round_trip(&stream), stream);
-    }
-
-    #[test]
-    fn appends_survive_a_round_trip(
-        harness in ".*",
-        generation: u32,
-        start: u64,
-        before in digest(),
-        after in digest(),
-        lines in vec(line(), 0..8),
-    ) {
-        let append = Append {
-            harness: Harness(harness),
-            generation,
-            start,
-            before,
-            after,
-            lines,
-        };
-        prop_assert_eq!(round_trip(&append), append);
     }
 
     #[test]

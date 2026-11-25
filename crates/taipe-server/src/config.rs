@@ -455,11 +455,13 @@ mod tests {
     use std::time::Instant;
 
     use bytes::Bytes;
-    use taipe_core::log::{self, Digest, Harness, IdentityId, Line, TopicId};
+    use taipe_core::log::stub::Stub;
+    use taipe_core::log::{self, Harness, IdentityId, Line, TopicId};
     use taipe_roles::ingest::{Append, Request};
     use taipe_wire::auth::{Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey};
     use taipe_wire::ingest::{
         Budget, IngestClient, IngestServer, LINE_COST, Limits, MAX_HARNESS, MAX_PATH,
+        MIN_LINE_CEILING,
     };
     use taipe_wire::message::MAX_MESSAGE;
     use zeroize::Zeroizing;
@@ -512,29 +514,23 @@ mod tests {
     }
 
     /// Returns the appends that take most of a frame under `ceiling`: one
-    /// whole line as long as the ceiling allows, and as many stubs keeping
-    /// nothing of the longest lines as one message holds.
+    /// whole line as long as the ceiling allows, and as many stubs of a line
+    /// one byte past the chunk boundary above the longest whole line,
+    /// keeping a chunk and a byte, as the ceiling and one message hold.
     fn largest_appends(ceiling: u64) -> [Vec<Line>; 2] {
-        let whole = ceiling
-            .checked_sub(LINE_COST)
-            .filter(|&len| len > 0)
-            .map(|len| Line::Whole(Bytes::from(vec![b'x'; usize::try_from(len).unwrap()])));
-        let stub = Line::Stub {
-            prefix: Bytes::new(),
-            suffix: Bytes::new(),
-            len: u64::MAX,
-            digest: Digest::of(b"line"),
-        };
-        let stubs = usize::try_from(ceiling / LINE_COST)
+        let len = usize::try_from(ceiling - LINE_COST).unwrap();
+        let whole = Line::Whole(Bytes::from(vec![b'x'; len]));
+        let stub = Stub::of(&vec![b'x'; len + 1024 - len % 1024 + 1], 1024, 1).unwrap();
+        let stubs = usize::try_from(ceiling / (stub.cuts().data_len() + LINE_COST))
             .unwrap()
             .min((MAX_MESSAGE - (8 << 10)) / 80);
-        [whole.into_iter().collect(), vec![stub; stubs]]
+        [vec![whole], vec![Line::Stub(stub); stubs]]
     }
 
     #[test]
     fn the_largest_append_a_front_forwards_fits_the_ingest_workers_frame() {
         let largest = taipe_backup::Writer::MAX_RECORD - crate::backup::max_record(0);
-        for ceiling in [1, 4096 + LINE_COST, 1 << 20, largest] {
+        for ceiling in [MIN_LINE_CEILING, 1 << 20, largest] {
             let mut config = ServerConfig::for_test("");
             config.ingest.front.line_ceiling = std::num::NonZeroU64::new(ceiling).unwrap();
             let frame = config.ingest_frame();

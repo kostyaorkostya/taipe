@@ -18,6 +18,7 @@ use std::hint::black_box;
 use bytes::Bytes;
 use serde::Deserialize;
 use taipe_bench::Corpus;
+use taipe_core::log::stub::Prover;
 use taipe_core::log::{
     Append, Digest, Harness, IdentityId, Line, LogWrite, Redact, StreamId, TopicId, Unredacted,
 };
@@ -43,13 +44,9 @@ fn line(bytes: &[u8]) -> Line {
     if bytes.len() <= CEILING {
         return Line::Whole(Bytes::copy_from_slice(bytes));
     }
-    let half = CEILING / 2;
-    Line::Stub {
-        prefix: Bytes::copy_from_slice(&bytes[..half]),
-        suffix: Bytes::copy_from_slice(&bytes[bytes.len() - half..]),
-        len: bytes.len() as u64,
-        digest: Digest::of(bytes),
-    }
+    let mut prover = Prover::new(CEILING as u64);
+    prover.update(bytes);
+    Line::Stub(prover.finish().unwrap())
 }
 
 /// Returns each stream and the appends that send it.

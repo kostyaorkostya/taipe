@@ -48,14 +48,12 @@ impl VerifiedLine {
 
 impl Append {
     /// Recomputes the chain over the lines as sent, then redacts what each
-    /// keeps. A stub's digest is taken as sent, since the bytes it covers
-    /// never reach the server.
+    /// keeps.
     ///
     /// # Errors
     ///
-    /// Returns [`AppendError::InvalidStub`] if a stub keeps no fewer bytes
-    /// than its line, and [`AppendError::Corrupt`] if the lines do not chain
-    /// from `before` to `after`.
+    /// Returns [`AppendError::Corrupt`] if the lines do not chain from
+    /// `before` to `after`.
     pub fn verify(self, redact: &dyn Redact) -> Result<Verified, AppendError> {
         let Append {
             harness,
@@ -65,26 +63,15 @@ impl Append {
             after,
             lines,
         } = self;
-        let lines = lines
+        let mut lines: Vec<VerifiedLine> = lines
             .into_iter()
-            .map(|line| {
-                let len = line.len();
-                let digest = line.digest();
-                let kept = line.into_kept();
-                if kept.is_stub() && kept.len() >= len {
-                    return Err(AppendError::InvalidStub {
-                        kept: kept.len(),
-                        len,
-                    });
-                }
-                Ok(VerifiedLine {
-                    len,
-                    digest,
-                    kept,
-                    redacted: false,
-                })
+            .map(|line| VerifiedLine {
+                len: line.len(),
+                digest: line.digest(),
+                kept: line.into_kept(),
+                redacted: false,
             })
-            .collect::<Result<Vec<_>, AppendError>>()?;
+            .collect();
         let computed = before.link_lines(lines.iter().map(|line| line.digest));
         if computed != after {
             return Err(Corrupt {
@@ -93,7 +80,6 @@ impl Append {
             }
             .into());
         }
-        let mut lines = lines;
         for line in &mut lines {
             if let Some(kept) = redact.redact(&line.kept) {
                 line.kept = kept;

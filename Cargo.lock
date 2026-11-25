@@ -2308,7 +2308,6 @@ name = "taipe-collector"
 version = "0.1.0"
 dependencies = [
  "argh",
- "blake3",
  "bytes",
  "compio",
  "futures-util",

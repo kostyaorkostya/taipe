@@ -1,6 +1,8 @@
 //! Runs generated operations against the in-memory references and the SQLite
 //! implementations side by side, and requires the same answers from both.
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use proptest::prelude::*;
 use taipe_core::index::{
@@ -8,6 +10,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::RedactSecret;
 use taipe_core::log::section::{self, RestoreError};
+use taipe_core::log::stub::Stub;
 use taipe_core::log::{
     Append, AppendError, Digest, End, Entry, Harness, Head, IdentityId, Kept, Line, LogRead,
     LogWrite, Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
@@ -35,13 +38,13 @@ enum LogOp {
         count: u64,
         shift: u64,
     },
-    /// Continues the current generation with a stub of `line`, keeping up
-    /// to `prefix` bytes from its start and `suffix` from its end.
+    /// Continues the current generation with a stub of `line`, of more than
+    /// two chunks, whose cuts `prefix` and `at` pick.
     Stub {
         stream: usize,
         line: Vec<u8>,
-        prefix: usize,
-        suffix: usize,
+        prefix: u64,
+        at: u64,
     },
     /// Continues the current generation but claims the wrong chain.
     Corrupt { stream: usize, lines: Vec<Vec<u8>> },
@@ -96,6 +99,17 @@ fn line() -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
+/// Returns lines of three to five chunks, long enough to stub.
+fn long_line() -> impl Strategy<Value = Vec<u8>> {
+    (2048..5 * 1024usize, any::<u8>()).prop_map(|(len, seed)| {
+        let mut line: Vec<u8> = (0..len)
+            .map(|at| b"abc"[(at + usize::from(seed)) % 3])
+            .collect();
+        line.push(b'\n');
+        line
+    })
+}
+
 fn lines() -> impl Strategy<Value = Vec<Vec<u8>>> {
     prop::collection::vec(line(), 0..4)
 }
@@ -113,9 +127,8 @@ fn log_op() -> impl Strategy<Value = LogOp> {
                 count,
                 shift,
             }),
-        1 => (stream.clone(), line(), 0..6usize, 0..6usize).prop_map(|(stream, line, prefix, suffix)| {
-            LogOp::Stub { stream, line, prefix, suffix }
-        }),
+        1 => (stream.clone(), long_line(), any::<u64>(), any::<u64>())
+            .prop_map(|(stream, line, prefix, at)| LogOp::Stub { stream, line, prefix, at }),
         1 => (stream.clone(), lines()).prop_map(|(stream, lines)| LogOp::Corrupt { stream, lines }),
         1 => (stream, 0..3u32, 0..20u64, lines()).prop_map(|(stream, generation, start, lines)| {
             LogOp::Arbitrary { stream, generation, start, lines }
@@ -137,14 +150,12 @@ fn whole(lines: &[Vec<u8>]) -> Vec<Line> {
         .collect()
 }
 
-fn stored_line(entry: &Entry) -> Line {
+/// Returns the line `entry` stores, as it was sent: a stub's from
+/// `originals`, by its digest, since the log keeps none of its chaining
+/// values.
+fn stored_line(entry: &Entry, originals: &HashMap<Digest, Line>) -> Line {
     match &entry.kept {
-        Kept::Stub { prefix, suffix } => Line::Stub {
-            prefix: prefix.clone(),
-            suffix: suffix.clone(),
-            len: entry.len,
-            digest: entry.digest,
-        },
+        Kept::Stub { .. } => originals[&entry.digest].clone(),
         Kept::Whole(bytes) => Line::Whole(bytes.clone()),
     }
 }
@@ -189,8 +200,9 @@ fn restored(result: Result<End, RestoreError>) -> String {
     }
 }
 
-/// Turns `op` into an append, reading what it refers to from `log`.
-fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
+/// Turns `op` into an append, reading what it refers to from `log`, and
+/// the lines its stubs stand for from `originals`.
+fn resolve(log: &MemoryLog, op: &LogOp, originals: &HashMap<Digest, Line>) -> (StreamId, Append) {
     let harness = |index: usize| Harness::from(HARNESSES[index]);
     let current = |stream: &StreamId| log.head(stream).unwrap().unwrap_or(Head::empty(0));
     match op {
@@ -227,7 +239,10 @@ fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
                 .unwrap();
             let lines = resent
                 .iter()
-                .map(|meta| stored_line(&log.read(meta.lsn, ReadLimit::entries(1)).unwrap()[0]))
+                .map(|meta| {
+                    let entry = &log.read(meta.lsn, ReadLimit::entries(1)).unwrap()[0];
+                    stored_line(entry, originals)
+                })
                 .collect();
             let mut append = Append::continuing(base, harness(1), lines);
             append.start = append.start.saturating_sub(*shift);
@@ -237,18 +252,15 @@ fn resolve(log: &MemoryLog, op: &LogOp) -> (StreamId, Append) {
             stream: s,
             line,
             prefix,
-            suffix,
+            at,
         } => {
             let s = stream(*s);
-            let prefix = (*prefix).min(line.len());
-            let suffix = (*suffix).min(line.len() - prefix);
-            let stub = Line::Stub {
-                prefix: Bytes::copy_from_slice(&line[..prefix]),
-                suffix: Bytes::copy_from_slice(&line[line.len() - suffix..]),
-                len: line.len() as u64,
-                digest: Digest::of(line),
-            };
-            let append = Append::continuing(current(&s), harness(0), vec![stub]);
+            let len = line.len() as u64;
+            let last = (len - 1) / 1024;
+            let prefix = 1 + prefix % (last - 1);
+            let at = prefix + 1 + at % (last - prefix);
+            let stub = Stub::of(line, prefix * 1024, len - at * 1024).unwrap();
+            let append = Append::continuing(current(&s), harness(0), vec![Line::Stub(stub)]);
             (s, append)
         }
         LogOp::Corrupt { stream: s, lines } => {
@@ -438,8 +450,13 @@ proptest! {
     fn sqlite_log_matches_memory_log(ops in prop::collection::vec(log_op(), 0..40)) {
         let mut memory = MemoryLog::new(TopicId([9; 16]));
         let mut sqlite = SqliteLog::create_in_memory(TopicId([9; 16])).unwrap();
+        let mut originals = HashMap::new();
         for op in &ops {
             if let LogOp::Restore { entries, stale } = op {
+                for spec in entries.iter().filter(|spec| spec.stub.is_some()) {
+                    let line = Line::Whole(Bytes::copy_from_slice(&spec.line));
+                    originals.insert(Digest::of(&spec.line), line);
+                }
                 let entries = section_entries(&memory, entries);
                 let after = if *stale {
                     End { lsn: Lsn(0), topic_chain: TopicId([9; 16]).seed() }
@@ -450,7 +467,12 @@ proptest! {
                 prop_assert_eq!(expected, restored(sqlite.restore(after, entries)), "{:?}", op);
                 continue;
             }
-            let (stream, append) = resolve(&memory, op);
+            let (stream, append) = resolve(&memory, op, &originals);
+            for line in &append.lines {
+                if let Line::Stub(_) = line {
+                    originals.insert(line.digest(), line.clone());
+                }
+            }
             let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret));
             prop_assert_eq!(
                 expected,

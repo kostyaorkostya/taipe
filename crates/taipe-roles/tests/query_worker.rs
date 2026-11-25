@@ -14,6 +14,7 @@ use taipe_core::index::{
     MemoryIndex, Parser, Parsers, Step, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
+use taipe_core::log::stub::Stub;
 use taipe_core::log::{
     self, Digest, Entry, EntryMeta, Harness, IdentityId, Kept, Line, LogRead, LogWrite, Lsn,
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
@@ -653,23 +654,25 @@ fn show_context_stays_within_its_generation() {
 }
 
 #[test]
-fn show_marks_a_stub() {
+fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     let mut log = MemoryLog::new(TOPIC);
-    let line = b"{\"long\":\"................\"}\n";
-    let stub = Line::Stub {
-        prefix: Bytes::from_static(b"{\"long\""),
-        suffix: Bytes::from_static(b"\"}\n"),
-        len: line.len() as u64,
-        digest: Digest::of(line),
-    };
-    let append = log::Append::continuing(log::Head::empty(0), Harness::from("lines"), vec![stub]);
+    let line = format!("{{\"long\":\"{}\"}}\n", ".".repeat(3000));
+    let at = 2048;
+    let stub = Stub::of(line.as_bytes(), 1024, (line.len() - at) as u64).unwrap();
+    assert!(!stub.chaining_values().is_empty());
+    let append = log::Append::continuing(
+        log::Head::empty(0),
+        Harness::from("lines"),
+        vec![Line::Stub(stub)],
+    );
     log.append(&stream(1, "a"), append, &Unredacted).unwrap();
     let entry = reference(&log, 1);
 
     let mut readers = indexed(log);
     let shown = Worker::new(&mut readers).show(show(entry, 0, 0)).unwrap();
     assert!(shown.entries[0].stub);
-    assert_eq!(texts(&shown), ["{\"long\"\"}"]);
+    let kept = format!("{}{}", &line[..1024], &line[at..line.len() - 1]);
+    assert_eq!(texts(&shown), [kept]);
 }
 
 #[test]
