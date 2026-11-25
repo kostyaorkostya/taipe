@@ -381,8 +381,21 @@ The ingest front:
 - shares the worker between topics, within a topic between identities, and
   within an identity between streams, by the bytes each request is
   charged. A live line goes ahead of a backfill queued before it;
-- decides when a topic's log trains a dictionary, so the worker trains
-  only when asked, one topic at a time ([log.md](log.md)).
+- asks the worker to train a topic's log once the topic is due, one topic
+  at a time.
+
+The ingest worker trains a topic's log only when its front asks. It
+refuses, as not due, a training the topic is not due for; one the topic is
+due for but asked at a trained total other than the log's does nothing
+([log.md](log.md)). Whether a topic is due is `Trainable::is_due` in
+`crates/taipe-core/src/log/training.rs`, over the log's trainable bytes,
+the bytes it last trained at ([log.md](log.md)) and the trainable bytes at
+the topic's last failed training. A training fails when the log's `train`
+returns an error: a sample too small, a trainer failure or a storage
+error. A refusal as not due, a training asked at a trained total other
+than the log's and one of a log that records where its writer stopped
+record nothing. The worker keeps the record in memory; a worker that
+starts holds none.
 
 The query front:
 

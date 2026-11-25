@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
 use super::train::Training;
-use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train, TrainError};
+use super::{Append, AppendError, Head, Ingest, LogError, Stored, Train};
 use crate::acl::{AclError, Authorize};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
@@ -418,10 +418,7 @@ impl Work {
 
     fn trained(&self, topic: TopicId, answer: &Answered<Train>) {
         let next = match answer {
-            Ok(Ok(_) | Err(TrainError::Log(LogError::UnknownTopic))) => {
-                self.training.borrow_mut().trained(topic)
-            }
-            Ok(Err(_)) => self.training.borrow_mut().failed(topic),
+            Ok(answer) => self.training.borrow_mut().answered(topic, answer),
             Err(error) => {
                 warn!(?topic, %error, "the ingest worker did not answer a training");
                 self.training.borrow_mut().trained(topic)

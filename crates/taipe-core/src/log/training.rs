@@ -12,9 +12,30 @@ pub struct Trainable {
 }
 
 impl Trainable {
+    const FIRST: u64 = 256 << 10;
+    const GAP: u64 = 32 << 20;
+    const GROWTH: u64 = 3;
+
     #[must_use]
     pub fn since_trained(self) -> u64 {
         self.bytes.saturating_sub(self.trained)
+    }
+
+    /// Whether the log is due to train, given the trainable bytes its last
+    /// training failed at, if it failed: a log that trained, or failed to,
+    /// at some size is due again at four times it, at least 256 KiB and at
+    /// most 32 MiB later.
+    #[must_use]
+    pub fn is_due(self, failed_at: Option<u64>) -> bool {
+        self.since_trained() >= Self::threshold(self.trained)
+            && failed_at
+                .is_none_or(|failed| self.bytes.saturating_sub(failed) >= Self::threshold(failed))
+    }
+
+    /// A mature topic gains little from retraining.
+    fn threshold(at: u64) -> u64 {
+        at.saturating_mul(Self::GROWTH)
+            .clamp(Self::FIRST, Self::GAP)
     }
 
     /// Whether a training asked on the log last trained at `trained` goes
@@ -109,4 +130,49 @@ pub enum TrainError {
     Failed(#[source] Box<dyn Error + Send + Sync>),
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn trainable(bytes: u64, trained: u64) -> Trainable {
+        Trainable { bytes, trained }
+    }
+
+    #[test]
+    fn a_log_is_first_due_at_256_kib() {
+        assert!(!trainable(256 * KIB - 1, 0).is_due(None));
+        assert!(trainable(256 * KIB, 0).is_due(None));
+    }
+
+    #[test]
+    fn a_log_is_due_again_at_four_times_its_last_training_then_every_32_mib() {
+        for (trained, gap) in [(MIB, 3 * MIB), (16 * MIB, 32 * MIB), (GIB, 32 * MIB)] {
+            assert!(!trainable(trained + gap - 1, trained).is_due(None));
+            assert!(trainable(trained + gap, trained).is_due(None));
+        }
+    }
+
+    #[test]
+    fn a_log_whose_training_failed_is_due_once_it_grew_as_much_again() {
+        for (failed, gap) in [(300 * KIB, 900 * KIB), (MIB, 3 * MIB), (GIB, 32 * MIB)] {
+            assert!(!trainable(failed + gap - 1, 0).is_due(Some(failed)));
+            assert!(trainable(failed + gap, 0).is_due(Some(failed)));
+        }
+    }
+
+    #[test]
+    fn a_failure_does_not_make_a_log_due_before_its_growth_since_training() {
+        assert!(!trainable(3 * MIB, MIB).is_due(Some(0)));
+    }
+
+    #[test]
+    fn a_log_holding_fewer_bytes_than_its_failed_training_is_not_due() {
+        assert!(!trainable(MIB, 0).is_due(Some(2 * MIB)));
+    }
 }

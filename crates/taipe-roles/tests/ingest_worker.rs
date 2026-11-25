@@ -289,35 +289,114 @@ fn appends_report_the_topics_trainable_bytes() {
     );
 }
 
+fn train(
+    worker: &mut Worker<'_>,
+    trained: u64,
+    sample: u64,
+) -> Result<Option<Trained>, TrainError> {
+    worker.train(Train {
+        topic: TOPIC,
+        trained,
+        sample,
+    })
+}
+
+/// Appends records numbered from `*next` to `TOPIC`, `step` at a time, until
+/// its trainable bytes reach `until`, checking `before` ahead of each step,
+/// and returns the topic's last trainable numbers.
+fn grow_to(
+    worker: &mut Worker<'_>,
+    next: &mut usize,
+    step: usize,
+    until: u64,
+    before: &dyn Fn(&mut Worker<'_>),
+) -> Trainable {
+    loop {
+        before(worker);
+        let trainable = append_records(worker, TOPIC, &records(*next, step))
+            .trainable
+            .unwrap();
+        *next += step;
+        if trainable.bytes >= until {
+            return trainable;
+        }
+    }
+}
+
 #[test]
 fn a_topic_trains_when_asked_and_reports_it_in_later_appends() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
-    let trainable = append_records(&mut worker, TOPIC, &records(0, 400))
+    let trainable = append_records(&mut worker, TOPIC, &records(0, 800))
         .trainable
         .unwrap();
 
-    let trained = worker
-        .train(Train {
-            topic: TOPIC,
-            trained: trainable.trained,
-            sample: 2 * MIB,
-        })
+    let trained = train(&mut worker, trainable.trained, 2 * MIB)
         .unwrap()
         .expect("trained");
     assert_eq!(trained.trained, trainable.bytes);
-    assert_eq!(
-        worker.train(Train {
-            topic: TOPIC,
-            trained: trainable.trained,
-            sample: 2 * MIB
-        }),
-        Ok(None)
-    );
-    let later = append_records(&mut worker, TOPIC, &records(400, 1)).trainable;
+    let later = append_records(&mut worker, TOPIC, &records(800, 1)).trainable;
     assert_eq!(later.map(|later| later.trained), Some(trainable.bytes));
+}
+
+#[test]
+fn a_training_asked_before_the_log_is_due_is_refused_and_trains_nothing() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let mut next = 0;
+    let premature = |worker: &mut Worker<'_>| {
+        assert_eq!(train(worker, 0, 2 * MIB), Err(TrainError::NotDue));
+    };
+    let first = grow_to(&mut worker, &mut next, 1, 256 << 10, &premature);
+
+    let trained = train(&mut worker, 0, 2 * MIB).unwrap().expect("trained");
+    assert_eq!(trained.trained, first.bytes);
+    grow_to(&mut worker, &mut next, 8, 4 * first.bytes, &premature);
+    assert!(train(&mut worker, first.bytes, 2 * MIB).unwrap().is_some());
+}
+
+#[test]
+fn a_training_on_stale_numbers_trains_nothing() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let mut next = 0;
+    let first = grow_to(&mut worker, &mut next, 64, 256 << 10, &|_| {});
+    train(&mut worker, 0, 2 * MIB).unwrap().expect("trained");
+    grow_to(&mut worker, &mut next, 64, 4 * first.bytes, &|_| {});
+
+    assert_eq!(train(&mut worker, 0, 2 * MIB), Ok(None));
+    assert!(train(&mut worker, first.bytes, 2 * MIB).unwrap().is_some());
+}
+
+#[test]
+fn a_failed_training_is_not_retried_before_the_log_grows_as_much_again() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let mut next = 0;
+    let failed = grow_to(&mut worker, &mut next, 64, 256 << 10, &|_| {});
+    assert!(matches!(
+        train(&mut worker, 0, 1),
+        Err(TrainError::Refused(_))
+    ));
+
+    let premature = |worker: &mut Worker<'_>| {
+        assert_eq!(train(worker, 0, 2 * MIB), Err(TrainError::NotDue));
+    };
+    let again = grow_to(&mut worker, &mut next, 8, 4 * failed.bytes, &premature);
+    assert!(matches!(
+        train(&mut worker, 0, 1),
+        Err(TrainError::Refused(_))
+    ));
+    grow_to(&mut worker, &mut next, 8, 4 * again.bytes, &premature);
+    assert!(train(&mut worker, 0, 2 * MIB).unwrap().is_some());
 }
 
 #[test]
@@ -326,14 +405,10 @@ fn training_refusals_reach_the_front() {
     let mut registry = MemoryRegistry::new().reader();
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
-    append_records(&mut worker, TOPIC, &records(0, 5));
+    append_records(&mut worker, TOPIC, &records(0, 800));
 
     assert!(matches!(
-        worker.train(Train {
-            topic: TOPIC,
-            trained: 0,
-            sample: 2 * MIB
-        }),
+        train(&mut worker, 0, 1),
         Err(TrainError::Refused(_))
     ));
     assert_eq!(
@@ -343,6 +418,18 @@ fn training_refusals_reach_the_front() {
             sample: 2 * MIB
         }),
         Err(TrainError::Log(LogError::UnknownTopic))
+    );
+}
+
+#[test]
+fn a_training_fails_when_the_logs_trainable_bytes_cannot_be_read() {
+    let mut logs = OneTopic(TOPIC, UnreadableLog(MemoryLog::new(TOPIC)));
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    assert_eq!(
+        train(&mut worker, 0, 2 * MIB),
+        Err(TrainError::Log(LogError::Storage("unreadable".into())))
     );
 }
 

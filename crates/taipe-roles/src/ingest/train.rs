@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use taipe_core::log::{TopicId, Trainable};
+use taipe_core::log::{TopicId, Trainable, Trained};
 
-use super::Train;
+use super::{LogError, Train, TrainError};
 
 #[derive(Default)]
 pub struct Training {
@@ -13,24 +13,10 @@ pub struct Training {
 }
 
 impl Training {
-    const FIRST: u64 = 256 << 10;
-    const GAP: u64 = 32 << 20;
     const SAMPLE: u64 = 2 << 20;
-    const GROWTH: u64 = 3;
-
-    /// A log that trained, or failed to, at `at` trains again at four times
-    /// it, up to [`Self::GAP`] later: a mature topic gains little from
-    /// retraining.
-    fn threshold(at: u64) -> u64 {
-        at.saturating_mul(Self::GROWTH)
-            .clamp(Self::FIRST, Self::GAP)
-    }
 
     pub fn observe(&mut self, topic: TopicId, trainable: Trainable) -> Option<Train> {
-        let due = trainable.since_trained() >= Self::threshold(trainable.trained)
-            && self.failed.get(&topic).is_none_or(|&failed| {
-                trainable.bytes.saturating_sub(failed) >= Self::threshold(failed)
-            });
+        let due = trainable.is_due(self.failed.get(&topic).copied());
         if let Some(waiting) = self.trainable.get_mut(&topic) {
             *waiting = trainable;
         } else if due {
@@ -38,6 +24,21 @@ impl Training {
             self.waiting.push_back(topic);
         }
         self.next()
+    }
+
+    /// Ends `topic`'s training with the worker's `answer`: as failed on any
+    /// error but the topic gone or its log not due.
+    pub fn answered(
+        &mut self,
+        topic: TopicId,
+        answer: &Result<Option<Trained>, TrainError>,
+    ) -> Option<Train> {
+        match answer {
+            Ok(_) | Err(TrainError::NotDue | TrainError::Log(LogError::UnknownTopic)) => {
+                self.trained(topic)
+            }
+            Err(_) => self.failed(topic),
+        }
     }
 
     pub fn trained(&mut self, topic: TopicId) -> Option<Train> {
@@ -50,7 +51,7 @@ impl Training {
 
     /// Ends `topic`'s training as failed: it retries after as much growth as
     /// a success would have needed, so repeated failures back off.
-    pub fn failed(&mut self, topic: TopicId) -> Option<Train> {
+    fn failed(&mut self, topic: TopicId) -> Option<Train> {
         if self.running.take_if(|running| *running == topic).is_some()
             && let Some(trainable) = self.trainable.remove(&topic)
         {
@@ -94,7 +95,6 @@ mod tests {
     const A: TopicId = TopicId([1; 16]);
     const B: TopicId = TopicId([2; 16]);
     const KIB: u64 = 1 << 10;
-    const GIB: u64 = 1 << 30;
 
     fn trainable(bytes: u64, trained: u64) -> Trainable {
         Trainable { bytes, trained }
@@ -112,23 +112,6 @@ mod tests {
                 sample: 2 * MIB
             })
         );
-    }
-
-    #[test]
-    fn retraining_waits_for_four_times_the_last_then_every_32_mib() {
-        let thresholds = [(MIB, 3 * MIB), (16 * MIB, 32 * MIB), (GIB, 32 * MIB)];
-        for (trained, gap) in thresholds {
-            let mut training = Training::default();
-            assert_eq!(
-                training.observe(A, trainable(trained + gap - 1, trained)),
-                None
-            );
-            assert!(
-                training
-                    .observe(A, trainable(trained + gap, trained))
-                    .is_some()
-            );
-        }
     }
 
     #[test]
@@ -170,6 +153,48 @@ mod tests {
         assert!(training.observe(A, trainable(4800 * KIB, 0)).is_some());
         training.trained(A);
         assert!(training.observe(A, trainable(5 * MIB, 0)).is_some());
+    }
+
+    fn refused() -> Result<Option<Trained>, TrainError> {
+        Err(TrainError::Refused("too alike".into()))
+    }
+
+    /// Returns training whose topic `A` failed at 300 KiB, and is due again
+    /// at 1200 KiB.
+    fn failed_once() -> Training {
+        let mut training = Training::default();
+        training.observe(A, trainable(300 * KIB, 0));
+        assert_eq!(training.answered(A, &refused()), None);
+        training
+    }
+
+    #[test]
+    fn a_refused_or_failed_training_backs_off() {
+        let storage = Err(TrainError::Log(LogError::Storage("disk".into())));
+        for answer in [refused(), storage] {
+            let mut training = failed_once();
+            assert!(training.observe(A, trainable(1200 * KIB, 0)).is_some());
+            assert_eq!(training.answered(A, &answer), None);
+            assert_eq!(training.observe(A, trainable(4799 * KIB, 0)), None);
+        }
+    }
+
+    #[test]
+    fn a_training_the_worker_finds_not_due_or_gone_ends_as_a_success_does() {
+        let answers = [
+            Err(TrainError::NotDue),
+            Err(TrainError::Log(LogError::UnknownTopic)),
+            Ok(None),
+        ];
+        for answer in answers {
+            let mut training = failed_once();
+            assert!(training.observe(A, trainable(1200 * KIB, 0)).is_some());
+            assert_eq!(training.answered(A, &answer), None);
+            assert!(
+                training.observe(A, trainable(1199 * KIB, 0)).is_some(),
+                "{answer:?} backed off"
+            );
+        }
     }
 
     #[test]

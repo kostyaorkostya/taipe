@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,9 @@ pub struct Worker<'a> {
     batches: &'a mut dyn Batches,
     outcomes: Outcomes,
     rules: RedactionRules,
+    /// The trainable bytes at each topic's latest failed training, so that
+    /// no front has it retried before it is due.
+    failed_trainings: HashMap<TopicId, u64>,
     every: Duration,
     synced: Option<Instant>,
     /// Whether the last tick stored or found a batch, so that more may wait.
@@ -166,6 +170,7 @@ impl<'a> Worker<'a> {
             batches,
             outcomes: Outcomes::Unknown,
             rules: RedactionRules::new(config.rules)?,
+            failed_trainings: HashMap::new(),
             every: config.sync,
             synced: None,
             busy: false,
@@ -940,13 +945,21 @@ impl Service for Worker<'_> {
             sample,
         }: Train,
     ) -> Result<Option<Trained>, TrainError> {
-        let log = match self.topics.log(topic) {
-            Ok(log) => log,
+        let found = self
+            .topics
+            .log(topic)
+            .and_then(|log| Ok((log.trainable()?, log)));
+        let (trainable, log) = match found {
+            Ok(found) => found,
             Err(error) => {
                 report_refusal(topic, "train", &error);
                 return Err(error.into());
             }
         };
+        if !trainable.is_due(self.failed_trainings.get(&topic).copied()) {
+            debug!(?topic, ?trainable, "training asked before the log is due");
+            return Err(TrainError::NotDue);
+        }
         let started = Instant::now();
         let outcome = log.train(trained, sample.min(Self::MAX_SAMPLE));
         match &outcome {
@@ -960,7 +973,10 @@ impl Service for Worker<'_> {
                 "trained a dictionary"
             ),
             Ok(None) => debug!(?topic, trained, "training asked on stale numbers"),
-            Err(error) => warn!(?topic, %error, "training a dictionary failed"),
+            Err(error) => {
+                warn!(?topic, %error, "training a dictionary failed");
+                self.failed_trainings.insert(topic, trainable.bytes);
+            }
         }
         outcome.map_err(Into::into)
     }

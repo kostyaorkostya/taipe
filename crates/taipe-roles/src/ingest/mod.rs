@@ -42,7 +42,8 @@ pub struct Append {
 }
 
 /// Asks the topic's log to train, as [`LogWrite::train`](log::LogWrite::train)
-/// does.
+/// does, if it is due as [`Trainable::is_due`] says on the worker's own
+/// numbers.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Train {
     pub topic: TopicId,
@@ -139,4 +140,6 @@ pub enum TrainError {
     /// The topic's entries made no dictionary, too few of them or too alike.
     #[error("{0}")]
     Refused(String),
+    #[error("the topic's log is not due to train")]
+    NotDue,
 }

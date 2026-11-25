@@ -162,6 +162,16 @@ hands on, it learns whether each decrypted under one of the server's keys
 and whether the ACL server admitted it or told it busy, and it can spot
 a replay of one it saw; it never learns why a hello was refused.
 
+A front asks for trainings, and the ingest worker refuses one the topic
+is not due for, by the log's numbers and the worker's own record of the
+topic's failed trainings. A compromised front makes a topic's log train
+only as often as appends, its own included, make it due, each on a sample
+of bounded size, and repeats a failing training no sooner than the worker
+would, except that a front that exits restarts its worker, which forgets
+the failures: once per restart of its group it can repeat the failing
+training of each topic that the log's numbers alone make due
+([spec/processes.md](spec/processes.md)).
+
 ### Compromised backup server
 
 Reads every log and the control database, and writes only `incoming/`.
