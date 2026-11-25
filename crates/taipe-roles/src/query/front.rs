@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -265,6 +265,10 @@ enum Job {
     Show(Show, oneshot::Sender<Result<Shown, Failure>>),
 }
 
+/// The ACL server's answer about one request: the topic it may reach, or
+/// the failure that answers it and whether the connection ends after it.
+type Authorizing = Pin<Box<dyn Future<Output = Result<TopicId, (Failure, Option<Reason>)>>>>;
+
 impl Front {
     /// Serves hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, which `key_holder` answers, asking `acl` about
@@ -348,7 +352,9 @@ impl Front {
                     match server.next_request() {
                         Ok(Some(request)) => {
                             active.set(Instant::now());
-                            let _ = requests.unbounded_send((request, Instant::now()));
+                            let access = Self::access(&request);
+                            let acl = Self::authorize(self.gate.acl(), identity, access);
+                            let _ = requests.unbounded_send((request, Instant::now(), acl));
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -360,8 +366,8 @@ impl Front {
             });
             let handle = async {
                 received
-                    .for_each_concurrent(None, |(request, read)| async move {
-                        self.answer(identity, connection, request, read).await;
+                    .for_each_concurrent(None, |(request, read, acl)| async move {
+                        self.answer(identity, connection, request, read, acl).await;
                         active.set(Instant::now());
                     })
                     .await;
@@ -381,15 +387,23 @@ impl Front {
         }
     }
 
-    /// Answers one request: asks the ACL server about it, queues it for the
-    /// worker, and gives the server its answer, which the server sends in
-    /// its turn.
+    fn access(request: &Request) -> Access {
+        match request {
+            Request::Search { .. } => Access::Search,
+            Request::Show { .. } => Access::Read,
+        }
+    }
+
+    /// Answers one request once `acl` gives the ACL server's answer about
+    /// it: queues it for the worker, and gives the server its answer, which
+    /// the server sends in its turn.
     async fn answer(
         &self,
         identity: IdentityId,
         connection: &Connection<QueryServer>,
         request: Request,
         read: Instant,
+        acl: Authorizing,
     ) {
         match request {
             Request::Search { search, reply } => {
@@ -405,7 +419,7 @@ impl Front {
                     Job::Search(Box::new(search), sender)
                 };
                 let answer = self
-                    .ask(identity, connection, Access::Search, read + budget, job)
+                    .ask(identity, connection, acl, read + budget, job)
                     .await;
                 connection.server.borrow_mut().answer_search(reply, answer);
             }
@@ -421,26 +435,24 @@ impl Front {
                     Job::Show(show, sender)
                 };
                 let deadline = read + self.config.show_budget;
-                let answer = self
-                    .ask(identity, connection, Access::Read, deadline, job)
-                    .await;
+                let answer = self.ask(identity, connection, acl, deadline, job).await;
                 connection.server.borrow_mut().answer_show(reply, answer);
             }
         }
         connection.wake();
     }
 
-    /// Queues the job `job` makes of the topic `identity` may reach with
-    /// `access`, and returns the worker's answer.
+    /// Queues the job `job` makes of the topic `acl` resolves to, and
+    /// returns the worker's answer.
     async fn ask<T>(
         &self,
         identity: IdentityId,
         connection: &Connection<QueryServer>,
-        access: Access,
+        acl: Authorizing,
         deadline: Instant,
         job: impl FnOnce(TopicId, oneshot::Sender<Result<T, Failure>>) -> Job,
     ) -> Result<T, Failure> {
-        match self.authorize(identity, access).await {
+        match acl.await {
             Ok(topic) => {
                 let (sender, receiver) = oneshot::channel();
                 self.queue(topic, identity, deadline, job(topic, sender));
@@ -455,25 +467,24 @@ impl Front {
         }
     }
 
-    /// Returns the topic `identity` may reach with `access`, or the failure
-    /// that answers the request and whether the connection ends after it.
-    async fn authorize(
-        &self,
-        identity: IdentityId,
-        access: Access,
-    ) -> Result<TopicId, (Failure, Option<Reason>)> {
-        match self.gate.acl().call(Authorize { identity, access }).await {
-            Ok(Ok(topic)) => Ok(topic),
-            Ok(Err(AclError::Denied(denied))) => {
-                debug!(?identity, %denied, "request refused");
-                Err((Failure::Denied, None))
+    /// Asks `acl` for the topic `identity` may reach with `access` before
+    /// returning, so that it is asked in the order of these calls.
+    fn authorize(acl: &Client<Acl>, identity: IdentityId, access: Access) -> Authorizing {
+        let call = acl.call(Authorize { identity, access });
+        Box::pin(async move {
+            match call.await {
+                Ok(Ok(topic)) => Ok(topic),
+                Ok(Err(AclError::Denied(denied))) => {
+                    debug!(?identity, %denied, "request refused");
+                    Err((Failure::Denied, None))
+                }
+                Ok(Err(AclError::Storage(_))) => Err((Failure::Unavailable, None)),
+                Err(error) => {
+                    warn!(%error, "the ACL server did not answer");
+                    Err((Failure::Unavailable, Some(Reason::Shutdown)))
+                }
             }
-            Ok(Err(AclError::Storage(_))) => Err((Failure::Unavailable, None)),
-            Err(error) => {
-                warn!(%error, "the ACL server did not answer");
-                Err((Failure::Unavailable, Some(Reason::Shutdown)))
-            }
-        }
+        })
     }
 
     /// Queues `job` for the worker, or answers it as busy if its identity or
@@ -727,5 +738,48 @@ impl Session for QueryServer {
 
     fn eof(&mut self) -> Result<(), String> {
         QueryServer::eof(self).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use taipe_ipc::IncarnationId;
+
+    use super::*;
+    use crate::acl::Request as AclRequest;
+
+    const INCARNATION: IncarnationId = IncarnationId([3; 32]);
+    const MAX_FRAME: usize = 1 << 16;
+
+    #[compio::test]
+    async fn authorize_asks_the_acl_server_before_its_answer_is_awaited() {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let (asked_tx, asked) = mpsc::channel();
+        let serving = thread::spawn(move || {
+            taipe_ipc::serve::<Acl>(&mut theirs, None, INCARNATION, MAX_FRAME, |request, _| {
+                asked_tx.send(request).unwrap();
+                Err(taipe_ipc::Error::Closed)
+            })
+        });
+        let stream = compio::net::UnixStream::from_std(ours).unwrap();
+        let (acl, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+        let identity = IdentityId([7; 16]);
+        drop(Front::authorize(&acl, identity, Access::Search));
+        drop(acl);
+        let _ = driver.await;
+        let _ = serving.join().unwrap();
+        assert_eq!(
+            asked.try_recv(),
+            Ok(AclRequest::Authorize(Authorize {
+                identity,
+                access: Access::Search
+            }))
+        );
     }
 }

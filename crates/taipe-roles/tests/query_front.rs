@@ -1,6 +1,7 @@
+use std::num::NonZeroU32;
 use std::os::unix::net;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
+use futures_util::future::join;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
     Checkpoint, Doc, DocId, Header, IndexRead, Indexer, MemoryIndex, Parsers, Step, Timestamp,
@@ -24,7 +26,7 @@ use taipe_core::search::{
     GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
-use taipe_roles::acl::{self, Acl};
+use taipe_roles::acl::{self, Acl, AclError};
 use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
@@ -36,7 +38,7 @@ use taipe_wire::query::{
 
 mod support;
 
-use support::Arrivals;
+use support::{Arrivals, received};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const READER: IdentityId = IdentityId([7; 16]);
@@ -102,6 +104,25 @@ async fn key_holder(limits: Limits) -> Client<KeyHolder> {
 /// Starts a query ACL server on a thread of its own, reading `registry`,
 /// with the caps of `config`.
 async fn acl_server(registry: &MemoryRegistry, config: &Config) -> Client<Acl> {
+    acl_server_asking(registry, config, Box::new(|_| Asked::Answer)).await
+}
+
+/// What a test's ACL server does with a request.
+enum Asked {
+    Answer,
+    /// Answers an `Authorize` with this error, and hangs up on any other
+    /// request.
+    Refuse(AclError),
+    HangUp,
+}
+
+/// Starts a query ACL server as [`acl_server`] does, which calls `asked` with
+/// each request and does what it returns.
+async fn acl_server_asking(
+    registry: &MemoryRegistry,
+    config: &Config,
+    mut asked: Box<dyn FnMut(&acl::Request) -> Asked + Send>,
+) -> Client<Acl> {
     let caps = acl::Caps {
         connections: config.max_connections,
         per_identity: config.max_connections_per_identity,
@@ -116,9 +137,20 @@ async fn acl_server(registry: &MemoryRegistry, config: &Config) -> Client<Acl> {
             recorded: 256,
         };
         let tickets = support::tickets(auth::Listener::Query, public(SERVER));
-        acl::Server::new(&mut reader, config, tickets, caps, started)
-            .serve(&mut theirs, INCARNATION, MAX_FRAME)
-            .unwrap();
+        let mut server = acl::Server::new(&mut reader, config, tickets, caps, started);
+        let _ = taipe_ipc::serve::<Acl>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| match (asked(&request), request) {
+                (Asked::Answer, request) => acl::dispatch(&mut server, request, reply),
+                (Asked::Refuse(error), acl::Request::Authorize(authorize)) => {
+                    reply.answer(authorize, |_| Err(error))
+                }
+                (Asked::Refuse(_) | Asked::HangUp, _) => Err(taipe_ipc::Error::Closed),
+            },
+        );
     });
     let stream = UnixStream::from_std(ours).unwrap();
     let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
@@ -126,6 +158,38 @@ async fn acl_server(registry: &MemoryRegistry, config: &Config) -> Client<Acl> {
         .unwrap();
     compio::runtime::spawn(driver).detach();
     client
+}
+
+/// A query ACL server reading `registry()` that tells the test of each
+/// request it is asked, and answers it once the test says so.
+struct HeldAcl {
+    client: Client<Acl>,
+    asked: mpsc::Receiver<acl::Request>,
+    go: mpsc::Sender<()>,
+}
+
+impl HeldAcl {
+    /// Starts one with the caps of `config`.
+    async fn start(config: &Config) -> Self {
+        let (asking, asked) = mpsc::channel();
+        let (go, going) = mpsc::channel();
+        let held = move |request: &acl::Request| {
+            if asking.send(request.clone()).is_ok() && going.recv().is_ok() {
+                Asked::Answer
+            } else {
+                Asked::HangUp
+            }
+        };
+        let client = acl_server_asking(&registry(), config, Box::new(held)).await;
+        Self { client, asked, go }
+    }
+
+    /// Waits until it is asked, lets it answer, and returns the request.
+    async fn answered(&self) -> acl::Request {
+        let asked = received(&self.asked).await;
+        self.go.send(()).unwrap();
+        asked
+    }
 }
 
 /// An index that searches as [`GrepSearch`] does, except that a search for
@@ -262,8 +326,12 @@ struct Listening {
 }
 
 async fn front_with(config: Config, lanes: usize) -> Listening {
-    let registry = registry();
-    let acl = acl_server(&registry, &config).await;
+    let acl = acl_server(&registry(), &config).await;
+    front_on(config, lanes, acl).await
+}
+
+/// A front asking `acl` about each ticket and request.
+async fn front_on(config: Config, lanes: usize, acl: Client<Acl>) -> Listening {
     let key_holder = key_holder(config.limits()).await;
     let searched = Arc::default();
     let workers = workers(lanes, &searched).await;
@@ -591,6 +659,95 @@ async fn a_request_of_a_connection_ended_while_queued_is_not_run_and_charges_not
         front.searched.lock().unwrap().started,
         ["slow", "beta", "gamma"]
     );
+}
+
+#[compio::test]
+async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
+    let config = Config {
+        max_in_flight: NonZeroU32::new(8).unwrap(),
+        ..config()
+    };
+    let held = HeldAcl::start(&config).await;
+    let front = front_on(config, 1, held.client.clone()).await;
+    let (mut cli, _) = join(connect(&front, READER), held.answered()).await;
+    cli.search("beta", None).await;
+    held.answered().await;
+    let Some(Event::Search {
+        answer: Ok(page), ..
+    }) = cli.event().await
+    else {
+        panic!("not found");
+    };
+    cli.search("slow", Some(Duration::from_secs(5))).await;
+    held.answered().await;
+    front.started("slow").await;
+
+    let show = ShowArgs {
+        entry: page.hits[0].entry,
+        before: 0,
+        after: 0,
+        from: None,
+    };
+    let search = SearchArgs {
+        query: Query {
+            terms: vec!["alpha".to_owned()],
+            ..Query::default()
+        },
+        budget: None,
+    };
+    cli.client.show(&show).unwrap();
+    cli.client.search(&search).unwrap();
+    cli.client.show(&show).unwrap();
+    cli.client.show(&show).unwrap();
+    cli.client.search(&search).unwrap();
+    cli.flush().await;
+    let mut accesses = Vec::new();
+    for _ in 0..5 {
+        let acl::Request::Authorize(authorize) = held.answered().await else {
+            panic!("not an authorize");
+        };
+        accesses.push(authorize.access);
+    }
+    front.searched.lock().unwrap().stopped = true;
+    assert_eq!(
+        accesses,
+        [
+            Access::Read,
+            Access::Search,
+            Access::Read,
+            Access::Read,
+            Access::Search
+        ]
+    );
+}
+
+/// A front whose ACL server does to each `Authorize` what `authorize` returns,
+/// and answers every other request.
+async fn front_asking(authorize: fn() -> Asked) -> Listening {
+    let asked = move |request: &acl::Request| match request {
+        acl::Request::Authorize(_) => authorize(),
+        _ => Asked::Answer,
+    };
+    let acl = acl_server_asking(&registry(), &config(), Box::new(asked)).await;
+    front_on(config(), 1, acl).await
+}
+
+#[compio::test]
+async fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_the_connection_stays_open() {
+    let front = front_asking(|| Asked::Refuse(AclError::Storage("broken".into()))).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+}
+
+#[compio::test]
+async fn a_request_the_acl_server_leaves_unanswered_is_unavailable_and_ends_the_connection() {
+    let front = front_asking(|| Asked::HangUp).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Shutdown)));
 }
 
 #[compio::test]

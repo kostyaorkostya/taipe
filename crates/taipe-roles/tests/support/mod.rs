@@ -5,6 +5,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::net;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Duration;
@@ -97,4 +98,20 @@ impl Listener for Arrivals {
             }
         })
     }
+}
+
+/// Waits until `seen` receives, failing the test if it takes longer than
+/// any answer should.
+pub async fn received<T>(seen: &mpsc::Receiver<T>) -> T {
+    let receiving = async {
+        loop {
+            if let Ok(received) = seen.try_recv() {
+                return received;
+            }
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), receiving)
+        .await
+        .expect("the server answers or ends the connection")
 }

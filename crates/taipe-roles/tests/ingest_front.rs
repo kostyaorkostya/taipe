@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 mod support;
 
-use support::Arrivals;
+use support::{Arrivals, received};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
@@ -1483,20 +1483,6 @@ fn admitting(request: &acl::Request) -> auth::ConnectionId {
 
 fn closed(connection: auth::ConnectionId) -> acl::Request {
     acl::Request::Closed(acl::Closed { connection })
-}
-
-/// Waits until `seen` receives, failing the test if it takes longer than
-/// any answer should.
-async fn received<T>(seen: &std::sync::mpsc::Receiver<T>) -> T {
-    within_limit(async {
-        loop {
-            if let Ok(received) = seen.try_recv() {
-                return received;
-            }
-            compio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
 }
 
 async fn write(stream: &mut UnixStream, bytes: &[u8]) {
