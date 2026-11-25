@@ -21,7 +21,7 @@ impl Protocol for Acl {
     type Request = Request;
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Admit(Admit),
     Authorize(Authorize),
@@ -31,7 +31,7 @@ pub enum Request {
 /// Asks whether the connection that `ticket` names may be served, and as
 /// which identity. A connection accepted stays recorded until a [`Closed`]
 /// names it, a newer hello fences it or the end of its lifetime passes.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Admit {
     pub ticket: Ticket,
 }

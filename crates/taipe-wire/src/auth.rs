@@ -67,7 +67,7 @@ impl TicketKey {
 /// carried by the front: sealed under the ticket key, with the connection
 /// it names, the connection's lifetime, its listener and its mint time in
 /// the clear, bound to the sealed part as associated data.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ticket {
     pub connection: ConnectionId,

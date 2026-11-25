@@ -1687,8 +1687,11 @@ fn admitting(request: &acl::Request) -> auth::ConnectionId {
     admit.ticket.connection
 }
 
-fn closed(connection: auth::ConnectionId) -> acl::Request {
-    acl::Request::Closed(acl::Closed { connection })
+fn closed(request: &acl::Request) -> auth::ConnectionId {
+    let acl::Request::Closed(closed) = request else {
+        panic!("{request:?} is not a closed");
+    };
+    closed.connection
 }
 
 async fn write(stream: &mut UnixStream, bytes: &[u8]) {
@@ -1999,7 +2002,7 @@ async fn the_acl_server_is_told_of_each_connection_that_closes_but_not_of_a_busy
     first.client.finish();
     first.flush().await;
     assert_eq!(first.event().await, Some(Event::End(Reason::Done)));
-    assert_eq!(held.answered().await, closed(admitting(&admitted)));
+    assert_eq!(closed(&held.answered().await), admitting(&admitted));
 }
 
 #[compio::test]
@@ -2020,13 +2023,13 @@ async fn a_hello_whose_client_left_while_its_ticket_was_admitted_fences_and_is_c
     held.go.send(()).unwrap();
     assert_eq!(older.event().await, Some(Event::Fenced { hello: at }));
     assert_eq!(older.event().await, None);
-    let mut reported = vec![held.answered().await, held.answered().await];
-    reported.sort_by_key(|request| format!("{request:?}"));
-    let mut wanted = vec![
-        closed(admitting(&older_admitted)),
-        closed(admitting(&left_admitted)),
+    let mut reported = vec![
+        closed(&held.answered().await),
+        closed(&held.answered().await),
     ];
-    wanted.sort_by_key(|request| format!("{request:?}"));
+    reported.sort();
+    let mut wanted = vec![admitting(&older_admitted), admitting(&left_admitted)];
+    wanted.sort();
     assert_eq!(reported, wanted);
 
     let earlier = at - jiff::SignedDuration::from_nanos(1);
@@ -2060,13 +2063,13 @@ async fn a_hello_left_unanswered_for_a_byte_after_it_still_fences() {
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
     assert!(matches!(older.event().await, Some(Event::Fenced { .. })));
-    let mut reported = vec![held.answered().await, held.answered().await];
-    reported.sort_by_key(|request| format!("{request:?}"));
-    let mut wanted = vec![
-        closed(admitting(&older_admitted)),
-        closed(admitting(&newer_admitted)),
+    let mut reported = vec![
+        closed(&held.answered().await),
+        closed(&held.answered().await),
     ];
-    wanted.sort_by_key(|request| format!("{request:?}"));
+    reported.sort();
+    let mut wanted = vec![admitting(&older_admitted), admitting(&newer_admitted)];
+    wanted.sort();
     assert_eq!(reported, wanted);
     assert_eq!(read_to_end(&mut newer).await, b"");
 }
