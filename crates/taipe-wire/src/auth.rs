@@ -1,9 +1,10 @@
 //! What a front carries between its clients, its key holder, its ACL
 //! server and its worker, and can neither read nor forge: tickets, which
 //! the key holder seals for the ACL server about a connection; the MAC a
-//! client sends after each request under its connection's request key;
-//! and vouchers, the ACL server's word to the worker that a request may
-//! run.
+//! client sends after each request under its connection's request key, and
+//! the one its worker sends after a response under its response key; and
+//! vouchers, the ACL server's word to the worker that a request may run or
+//! was denied, or that a connection was fenced.
 
 use bytes::Bytes;
 use chacha20poly1305::aead::AeadInPlace;
@@ -229,7 +230,7 @@ impl Method {
     }
 }
 
-/// Length of a request's MAC and of a voucher's tag.
+/// Length of a request's or a response's MAC and of a voucher's tag.
 pub const MAC_LEN: usize = 32;
 
 /// The key a connection's client MACs its requests under, which the key
@@ -278,29 +279,147 @@ impl RequestKey {
     }
 }
 
-/// The root every request key of a group's start derives from, with the
-/// connection's id.
-pub struct ConnectionKeyRoot(Zeroizing<[u8; Self::LEN]>);
+/// The key a connection's worker MACs its responses under, which the key
+/// holder derives for the reply and the worker derives again.
+pub struct ResponseKey(Zeroizing<[u8; Self::LEN]>);
 
-impl ConnectionKeyRoot {
+impl ResponseKey {
     pub const LEN: usize = 32;
-    const CONTEXT: &str = "taipe request key v1";
+    const RESPONSE: &[u8] = b"taipe response v1";
+    const END: &[u8] = b"taipe end v1";
 
     #[must_use]
     pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
         Self(key)
     }
 
+    pub(crate) fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    /// Returns `message`, the bytes of a response to the request of `id`
+    /// whose messages, as sent, hash to `hash`, with its MAC.
+    #[must_use]
+    pub fn response(&self, id: u64, hash: &[u8; HASH_LEN], message: Vec<u8>) -> Authenticated {
+        let tag = *self.response_tag(id, hash, &message).as_bytes();
+        Authenticated { message, tag }
+    }
+
+    /// Returns `message`, the bytes of an `End`, with its MAC.
+    #[must_use]
+    pub fn end(&self, message: Vec<u8>) -> Authenticated {
+        let tag = *self.end_tag(&message).as_bytes();
+        Authenticated { message, tag }
+    }
+
+    /// Returns whether `tag` is the MAC of `message` as a response to the
+    /// request of `id` whose messages hash to `hash`, comparing in constant
+    /// time.
+    pub(crate) fn verifies_response(
+        &self,
+        id: u64,
+        hash: &[u8; HASH_LEN],
+        message: &[u8],
+        tag: &[u8; MAC_LEN],
+    ) -> bool {
+        self.response_tag(id, hash, message) == blake3::Hash::from_bytes(*tag)
+    }
+
+    /// Returns whether `tag` is the MAC of `message` as an `End`, comparing
+    /// in constant time.
+    pub(crate) fn verifies_end(&self, message: &[u8], tag: &[u8; MAC_LEN]) -> bool {
+        self.end_tag(message) == blake3::Hash::from_bytes(*tag)
+    }
+
+    fn response_tag(&self, id: u64, hash: &[u8; HASH_LEN], message: &[u8]) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::RESPONSE)
+            .update(&id.to_le_bytes())
+            .update(hash)
+            .update(message)
+            .finalize()
+    }
+
+    fn end_tag(&self, message: &[u8]) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::END)
+            .update(message)
+            .finalize()
+    }
+}
+
+/// A message its worker MACs for a connection's client under the
+/// connection's response key: its bytes, length prefix excluded, which the
+/// front sends as they are, and the MAC it sends after them. It has no
+/// `PartialEq`, as [`Voucher`] has none.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Authenticated {
+    message: Vec<u8>,
+    tag: [u8; MAC_LEN],
+}
+
+impl Authenticated {
+    #[must_use]
+    pub fn message(&self) -> &[u8] {
+        &self.message
+    }
+
+    #[must_use]
+    pub fn tag(&self) -> &[u8; MAC_LEN] {
+        &self.tag
+    }
+}
+
+/// The keys of one connection, which its reply announces.
+pub struct ConnectionKeys {
+    pub request: RequestKey,
+    pub response: ResponseKey,
+}
+
+/// The root every request and response key of a group's start derives
+/// from, with the connection's id.
+pub struct ConnectionKeyRoot(Zeroizing<[u8; Self::LEN]>);
+
+impl ConnectionKeyRoot {
+    pub const LEN: usize = 32;
+    const REQUEST: &str = "taipe request key v1";
+    const RESPONSE: &str = "taipe response key v1";
+
+    #[must_use]
+    pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
+        Self(key)
+    }
+
+    /// Returns the keys of the connection `connection`.
+    #[must_use]
+    pub fn keys(&self, connection: ConnectionId) -> ConnectionKeys {
+        ConnectionKeys {
+            request: self.request_key(connection),
+            response: self.response_key(connection),
+        }
+    }
+
     /// Returns the request key of the connection `connection`.
     #[must_use]
     pub fn request_key(&self, connection: ConnectionId) -> RequestKey {
-        let mut key = Zeroizing::new([0; RequestKey::LEN]);
-        blake3::Hasher::new_derive_key(Self::CONTEXT)
+        RequestKey(self.derive(Self::REQUEST, connection))
+    }
+
+    /// Returns the response key of the connection `connection`.
+    #[must_use]
+    pub fn response_key(&self, connection: ConnectionId) -> ResponseKey {
+        ResponseKey(self.derive(Self::RESPONSE, connection))
+    }
+
+    fn derive(&self, context: &str, connection: ConnectionId) -> Zeroizing<[u8; Self::LEN]> {
+        let mut key = Zeroizing::new([0; Self::LEN]);
+        blake3::Hasher::new_derive_key(context)
             .update(&*self.0)
             .update(&connection.0)
             .finalize_xof()
             .fill(&mut *key);
-        RequestKey(key)
+        key
     }
 }
 
@@ -331,13 +450,41 @@ pub struct Voucher {
     pub tag: [u8; MAC_LEN],
 }
 
-/// The key the ACL server tags vouchers under and the worker checks them
-/// with.
+/// The ACL server's word to the worker that the registry denies the
+/// request of `method` and `id` on `connection`, whose messages hash to
+/// `hash`, carried by the front, which cannot forge it. It has no
+/// `PartialEq`, as [`Voucher`] has none.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DenialVoucher {
+    pub connection: ConnectionId,
+    pub method: Method,
+    pub id: u64,
+    pub hash: [u8; HASH_LEN],
+    pub tag: [u8; MAC_LEN],
+}
+
+/// The ACL server's word to the worker that the connection `connection`
+/// was fenced by a hello sent at `hello`, in nanoseconds since the Unix
+/// epoch, carried by the front, which cannot forge it. It has no
+/// `PartialEq`, as [`Voucher`] has none.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FenceVoucher {
+    pub connection: ConnectionId,
+    pub hello: u64,
+    pub tag: [u8; MAC_LEN],
+}
+
+/// The key the ACL server tags vouchers, denial vouchers and fence
+/// vouchers under and the worker checks them with.
 pub struct VoucherKey(Zeroizing<[u8; Self::LEN]>);
 
 impl VoucherKey {
     pub const LEN: usize = 32;
-    const LABEL: &[u8] = b"taipe voucher v1";
+    const VOUCHER: &[u8] = b"taipe voucher v1";
+    const DENIAL: &[u8] = b"taipe denial v1";
+    const FENCE: &[u8] = b"taipe fence v1";
 
     #[must_use]
     pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
@@ -353,9 +500,39 @@ impl VoucherKey {
         }
     }
 
+    /// Returns the denial voucher for the request of `method` and `id` on
+    /// `connection` whose messages hash to `hash`.
+    #[must_use]
+    pub fn deny(
+        &self,
+        connection: ConnectionId,
+        method: Method,
+        id: u64,
+        hash: [u8; HASH_LEN],
+    ) -> DenialVoucher {
+        DenialVoucher {
+            connection,
+            method,
+            id,
+            hash,
+            tag: *self.denial_tag(connection, method, id, &hash).as_bytes(),
+        }
+    }
+
+    /// Returns the fence voucher for the connection `connection`, fenced by
+    /// a hello sent at `hello`, in nanoseconds since the Unix epoch.
+    #[must_use]
+    pub fn fence(&self, connection: ConnectionId, hello: u64) -> FenceVoucher {
+        FenceVoucher {
+            connection,
+            hello,
+            tag: *self.fence_tag(connection, hello).as_bytes(),
+        }
+    }
+
     fn tag(&self, authorized: &Authorized) -> blake3::Hash {
         blake3::Hasher::new_keyed(&self.0)
-            .update(Self::LABEL)
+            .update(Self::VOUCHER)
             .update(&authorized.connection.0)
             .update(&authorized.identity.0)
             .update(&authorized.topic.0)
@@ -366,10 +543,51 @@ impl VoucherKey {
             .finalize()
     }
 
+    fn denial_tag(
+        &self,
+        connection: ConnectionId,
+        method: Method,
+        id: u64,
+        hash: &[u8; HASH_LEN],
+    ) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::DENIAL)
+            .update(&connection.0)
+            .update(&[method as u8])
+            .update(&id.to_le_bytes())
+            .update(hash)
+            .finalize()
+    }
+
+    fn fence_tag(&self, connection: ConnectionId, hello: u64) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.0)
+            .update(Self::FENCE)
+            .update(&connection.0)
+            .update(&hello.to_le_bytes())
+            .finalize()
+    }
+
     /// Returns whether `voucher` is one this key issued, comparing in
     /// constant time.
     fn verifies(&self, voucher: &Voucher) -> bool {
         self.tag(&voucher.authorized) == blake3::Hash::from_bytes(voucher.tag)
+    }
+
+    /// Returns whether `voucher` is one this key issued, comparing in
+    /// constant time.
+    fn verifies_denial(&self, voucher: &DenialVoucher) -> bool {
+        self.denial_tag(
+            voucher.connection,
+            voucher.method,
+            voucher.id,
+            &voucher.hash,
+        ) == blake3::Hash::from_bytes(voucher.tag)
+    }
+
+    /// Returns whether `voucher` is one this key issued, comparing in
+    /// constant time.
+    fn verifies_fence(&self, voucher: &FenceVoucher) -> bool {
+        self.fence_tag(voucher.connection, voucher.hello) == blake3::Hash::from_bytes(voucher.tag)
     }
 }
 
@@ -387,20 +605,20 @@ pub struct Sent {
 }
 
 /// A request as a front passes it to its worker: its client's bytes and
-/// MAC, and the voucher its ACL server gave for it. It has no `PartialEq`,
-/// as [`Voucher`] has none.
+/// MAC, and what its ACL server gave for it, a [`Voucher`] or a
+/// [`DenialVoucher`]. It has no `PartialEq`, as [`Voucher`] has none.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Forwarded {
-    pub voucher: Voucher,
+pub struct Forwarded<V = Voucher> {
+    pub voucher: V,
     pub bytes: Bytes,
     pub mac: [u8; MAC_LEN],
 }
 
-impl Forwarded {
+impl<V> Forwarded<V> {
     /// Returns `sent` as its front passes it on under `voucher`.
     #[must_use]
-    pub fn new(voucher: Voucher, sent: Sent) -> Self {
+    pub fn new(voucher: V, sent: Sent) -> Self {
         Self {
             voucher,
             bytes: sent.bytes,
@@ -409,8 +627,9 @@ impl Forwarded {
     }
 }
 
-/// The keys a worker checks forwarded requests with: the voucher key, and
-/// the root it derives each connection's request key from.
+/// The keys a worker checks forwarded requests and answers them with: the
+/// voucher key, and the root it derives each connection's request and
+/// response keys from.
 pub struct WorkerKeys {
     voucher: VoucherKey,
     root: ConnectionKeyRoot,
@@ -426,11 +645,12 @@ pub enum CheckError {
     Rejected(#[from] Rejection),
 }
 
-/// Which check a forwarded request failed, other than its voucher's
-/// expiry. An honest front forwards what its client sent with what its
-/// ACL server gave, so only [`Rejection::Mac`] is always its client's
-/// doing; a violation is its client's when its front does not check the
-/// rule, as a query front checks none of those of [`QueryViolation`].
+/// Which check a forwarded request, or a fence voucher, failed, other than
+/// a voucher's expiry. An honest front forwards what its client sent with
+/// what its ACL server gave, so only [`Rejection::Mac`] is always its
+/// client's doing; a violation is its client's when its front does not
+/// check the rule, as a query front checks none of those of
+/// [`QueryViolation`].
 ///
 /// [`QueryViolation`]: Rejection::QueryViolation
 #[derive(Debug, thiserror::Error)]
@@ -486,8 +706,72 @@ impl WorkerKeys {
         if now >= authorized.expiry {
             return Err(CheckError::Expired);
         }
+        let named = Named {
+            connection: authorized.connection,
+            method: authorized.method,
+            id: authorized.id,
+            hash: &authorized.hash,
+        };
+        Ok(self.read(named, &forwarded.bytes, &forwarded.mac, most)?)
+    }
+
+    /// Checks that its ACL server denied `denied` and its client sent it,
+    /// and returns its messages, as [`Self::open`] does for a voucher: in
+    /// order, the denial voucher's tag, the hash of the messages and the
+    /// client's MAC.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Rejection`] of the first check that fails.
+    pub fn open_denied<M: Message + Default>(
+        &self,
+        denied: &Forwarded<DenialVoucher>,
+        most: &dyn Fn(&M) -> usize,
+    ) -> Result<Vec<M>, Rejection> {
+        let voucher = &denied.voucher;
+        if !self.voucher.verifies_denial(voucher) {
+            return Err(Rejection::Voucher);
+        }
+        let named = Named {
+            connection: voucher.connection,
+            method: voucher.method,
+            id: voucher.id,
+            hash: &voucher.hash,
+        };
+        self.read(named, &denied.bytes, &denied.mac, most)
+    }
+
+    /// Returns the response key of the connection `voucher` names, once
+    /// its tag verifies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Rejection::Voucher`] if the tag does not verify.
+    pub fn open_fence(&self, voucher: &FenceVoucher) -> Result<ResponseKey, Rejection> {
+        if !self.voucher.verifies_fence(voucher) {
+            return Err(Rejection::Voucher);
+        }
+        Ok(self.response_key(voucher.connection))
+    }
+
+    /// Returns the response key of the connection `connection`, which the
+    /// worker MACs its answers to that connection's requests under.
+    #[must_use]
+    pub fn response_key(&self, connection: ConnectionId) -> ResponseKey {
+        self.root.response_key(connection)
+    }
+
+    /// Decodes `bytes` as the messages of the request `named`, hashing each
+    /// as it is decoded, and checks their hash and the client's `mac`.
+    fn read<M: Message + Default>(
+        &self,
+        named: Named<'_>,
+        bytes: &Bytes,
+        mac: &[u8; MAC_LEN],
+        most: &dyn Fn(&M) -> usize,
+    ) -> Result<Vec<M>, Rejection> {
         let mut reader = MessageReader::new();
-        reader.push(&forwarded.bytes);
+        reader.push(bytes);
         let mut hasher = blake3::Hasher::new();
         let mut messages = Vec::new();
         let mut limit = 1;
@@ -496,24 +780,28 @@ impl WorkerKeys {
                 limit = most(&framed.message);
             }
             if messages.len() == limit || framed.message.encoded_len() == 0 {
-                return Err(Rejection::Messages.into());
+                return Err(Rejection::Messages);
             }
             hasher.update(&framed.bytes);
             messages.push(framed.message);
         }
         reader.end().map_err(Rejection::Message)?;
-        if hasher.finalize() != blake3::Hash::from_bytes(authorized.hash) {
-            return Err(Rejection::Hash.into());
+        if hasher.finalize() != blake3::Hash::from_bytes(*named.hash) {
+            return Err(Rejection::Hash);
         }
-        let key = self.root.request_key(authorized.connection);
-        if !key.verifies(
-            authorized.method,
-            authorized.id,
-            &authorized.hash,
-            &forwarded.mac,
-        ) {
-            return Err(Rejection::Mac.into());
+        let key = self.root.request_key(named.connection);
+        if !key.verifies(named.method, named.id, named.hash, mac) {
+            return Err(Rejection::Mac);
         }
         Ok(messages)
     }
+}
+
+/// The request a voucher or a denial voucher names.
+#[derive(Clone, Copy)]
+struct Named<'a> {
+    connection: ConnectionId,
+    method: Method,
+    id: u64,
+    hash: &'a [u8; HASH_LEN],
 }

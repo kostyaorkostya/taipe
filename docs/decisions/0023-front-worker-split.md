@@ -83,3 +83,13 @@ traffic and makes every answer ([the threat model](../threat-model.md)).
 Protobuf now crosses one channel
 ([ADR 0021](0021-protobuf-over-noise-without-grpc-or-http.md)), and the
 invariants above cover the worker's decoder of it too.
+
+## Update, 2026-11-25
+
+A front no longer makes the answers its clients act on, but for those
+[spec/wire.md](../spec/wire.md) sends without a MAC, which leave a
+request's outcome unknown, such as busy. The worker MACs each other
+answer under the connection's response key, which no front holds, and
+the front passes it on unchanged; a denial and a fencing reach the
+client through the worker too. A compromised front still reads every
+answer ([ADR 0034](0034-a-key-holder-per-group.md)).

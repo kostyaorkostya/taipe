@@ -20,8 +20,8 @@ use crate::noise;
 
 pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
-pub use forwarded::{open_append, open_head};
-pub use server::{AppendReply, HeadReply, IngestServer, Request};
+pub use forwarded::{Answer, fenced, open_append, open_denied, open_head};
+pub use server::{IngestServer, Reply, Request};
 
 /// Most bytes of lines one `AppendData` message carries.
 pub const MAX_DATA: usize = MAX_MESSAGE - 8;
@@ -102,14 +102,14 @@ impl From<Failure> for AppendFailure {
     }
 }
 
-/// Why a side ended the connection.
+/// Why a side ended the connection, as an `End` sent without a `Mac` says.
+/// A server that fenced the connection says so only with a `Mac`: see
+/// [`fenced`] and [`Event::Fenced`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
     /// Reason of a newer peer that this build does not know.
     Unspecified,
     Done,
-    Fenced,
-    Denied,
     Shutdown,
     Protocol,
     /// The server has as many connections as it serves, and asks the
@@ -157,12 +157,14 @@ pub enum Violation {
     DataSplit,
     #[error("a request or its data is longer than protobuf's encoding of what it holds")]
     Unminimal,
-    #[error("a message other than its `Mac` follows a request")]
+    #[error("a message other than its `Mac` follows one that needs a `Mac`")]
     MacExpected,
-    #[error("a `Mac` follows no request")]
+    #[error("a `Mac` follows no message that needs one")]
     UnexpectedMac,
     #[error("a MAC is not {MAC_LEN} bytes")]
     MacLength,
+    #[error("a MAC does not verify")]
+    Mac,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's method")]
@@ -406,8 +408,6 @@ impl From<Reason> for v1::End {
         let (reason, retry_after_ms) = match reason {
             Reason::Unspecified => (end::Reason::Unspecified, 0),
             Reason::Done => (end::Reason::Done, 0),
-            Reason::Fenced => (end::Reason::Fenced, 0),
-            Reason::Denied => (end::Reason::Denied, 0),
             Reason::Shutdown => (end::Reason::Shutdown, 0),
             Reason::Protocol => (end::Reason::Protocol, 0),
             Reason::Busy { retry_after_ms } => (end::Reason::Busy, retry_after_ms),
@@ -415,22 +415,7 @@ impl From<Reason> for v1::End {
         Self {
             reason: reason.into(),
             retry_after_ms,
-        }
-    }
-}
-
-impl From<v1::End> for Reason {
-    fn from(end: v1::End) -> Self {
-        match end::Reason::try_from(end.reason) {
-            Ok(end::Reason::Done) => Self::Done,
-            Ok(end::Reason::Fenced) => Self::Fenced,
-            Ok(end::Reason::Denied) => Self::Denied,
-            Ok(end::Reason::Shutdown) => Self::Shutdown,
-            Ok(end::Reason::Protocol) => Self::Protocol,
-            Ok(end::Reason::Busy) => Self::Busy {
-                retry_after_ms: end.retry_after_ms,
-            },
-            Ok(end::Reason::Unspecified) | Err(_) => Self::Unspecified,
+            fencing_hello_ns: 0,
         }
     }
 }

@@ -1,8 +1,6 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::io;
 use std::num::NonZeroUsize;
-use std::sync::Once;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -20,10 +18,15 @@ use taipe_roles::acl::{
     Tickets, Unauthorized, Vouchers,
 };
 use taipe_wire::auth::{
-    Authorized, ConnectionId, Listener, MAC_LEN, Method, Ticket, TicketKey, Voucher, VoucherKey,
+    Authorized, ConnectionId, ConnectionKeyRoot, Listener, MAC_LEN, Method, Ticket, TicketKey,
+    Voucher, VoucherKey, WorkerKeys,
 };
 use taipe_wire::noise::Hello;
 use zeroize::Zeroizing;
+
+mod reported;
+
+use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
@@ -217,25 +220,58 @@ fn sealed(hello: &Hello, listener: Listener, key: &TicketKey, connection: Connec
     }
 }
 
+/// What an answer to a ticket says: the connections it fences, each by
+/// the fence voucher that names it.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Accepted {
+        identity: IdentityId,
+        fenced: Vec<ConnectionId>,
+    },
+    Busy,
+}
+
+/// Returns what `admitted` says, once each fence voucher it carries
+/// verifies under the voucher key, all for one fencing hello.
+fn seen(admitted: Result<Admitted, Refused>) -> Result<Answer, Refused> {
+    let keys = WorkerKeys::new(
+        voucher_key(),
+        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
+    );
+    Ok(match admitted? {
+        Admitted::Accepted { identity, fences } => {
+            for fence in &fences {
+                assert!(keys.open_fence(fence).is_ok(), "{fence:?}");
+                assert_eq!(fence.hello, fences[0].hello);
+            }
+            Answer::Accepted {
+                identity,
+                fenced: fences.iter().map(|fence| fence.connection).collect(),
+            }
+        }
+        Admitted::Busy => Answer::Busy,
+    })
+}
+
 /// Admits `admit` at `now`, a second after the tickets are minted.
-fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<Admitted, Refused> {
-    server.admit_at(admit, now, Monotonic(MINTED + 1_000_000_000))
+fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<Answer, Refused> {
+    seen(server.admit_at(admit, now, Monotonic(MINTED + 1_000_000_000)))
 }
 
 /// Admits `admit` as [`admit`] does, and returns the identity it is accepted
 /// as, failing the test if it is busy.
 fn accepted(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<IdentityId, Refused> {
     match self::admit(server, admit, now) {
-        Ok(Admitted::Accepted { identity, .. }) => Ok(identity),
-        Ok(Admitted::Busy) => panic!("the connection is busy"),
+        Ok(Answer::Accepted { identity, .. }) => Ok(identity),
+        Ok(Answer::Busy) => panic!("the connection is busy"),
         Err(refused) => Err(refused),
     }
 }
 
 /// Returns the answer to a ticket accepted as `identity`'s, fencing
 /// `fenced`.
-fn fencing(identity: IdentityId, fenced: &[&Admit]) -> Admitted {
-    Admitted::Accepted {
+fn fencing(identity: IdentityId, fenced: &[&Admit]) -> Answer {
+    Answer::Accepted {
         identity,
         fenced: fenced.iter().map(|admit| admit.ticket.connection).collect(),
     }
@@ -247,46 +283,12 @@ fn close(server: &mut Server<'_>, admit: &Admit) {
     });
 }
 
-thread_local! {
-    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Writes what is logged on a thread to that thread's [`LOGGED`], so that
-/// each test reads only its own log under one subscriber for all.
-struct ThreadLog;
-
-impl io::Write for ThreadLog {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(bytes));
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Runs `run`, and returns what it logged.
-fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
-    static SUBSCRIBED: Once = Once::new();
-    SUBSCRIBED.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| ThreadLog)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-    });
-    LOGGED.with_borrow_mut(Vec::clear);
-    let ran = run();
-    let logged = LOGGED.with_borrow_mut(std::mem::take);
-    (ran, String::from_utf8(logged).unwrap())
-}
-
 /// Admits `ticket` at `now` as [`admit`] does, and returns the reason the ACL
 /// server logs for refusing it, failing the test if it admits it.
 fn refusal(server: &mut Server<'_>, ticket: &Admit, now: Timestamp) -> String {
-    let (admitted, logged) = reported(|| accepted(server, ticket, now));
+    let log = Log::start();
+    let admitted = accepted(server, ticket, now);
+    let logged = log.take();
     assert_eq!(admitted, Err(Refused), "{logged}");
     logged
 }
@@ -356,16 +358,16 @@ fn a_ticket_minted_longer_ago_than_a_handshake_may_take_is_refused() {
     let mut server = server(&mut reader, ingest());
     let now = after_start(10);
     let last = MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap();
-    let (late, logged) = reported(|| {
-        server.admit_at(
-            &ticket(&other_hello(WRITER_KEY, now, 1)),
-            now,
-            Monotonic(last + 1),
-        )
-    });
+    let log = Log::start();
+    let late = seen(server.admit_at(
+        &ticket(&other_hello(WRITER_KEY, now, 1)),
+        now,
+        Monotonic(last + 1),
+    ));
+    let logged = log.take();
     assert_eq!(late, Err(Refused));
     assert!(logged.contains("minted longer ago"), "{logged}");
-    let on_time = server.admit_at(&ticket(&hello(WRITER_KEY, now)), now, Monotonic(last));
+    let on_time = seen(server.admit_at(&ticket(&hello(WRITER_KEY, now)), now, Monotonic(last)));
     assert_eq!(on_time, Ok(fencing(WRITER, &[])));
 }
 
@@ -389,10 +391,14 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
     let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
     let stale = hello(PublicKey([9; 32]), after_start(0));
     let other_key_late = minted(&stale, Listener::Query, &ticket_key(6));
-    let (_, logged) = reported(|| server.admit_at(&other_key_late, now, late));
+    let log = Log::start();
+    let _ = server.admit_at(&other_key_late, now, late);
+    let logged = log.take();
     assert!(logged.contains("does not open"), "{logged}");
     let query_late = minted(&stale, Listener::Query, &ticket_key(5));
-    let (_, logged) = reported(|| server.admit_at(&query_late, now, late));
+    let log = Log::start();
+    let _ = server.admit_at(&query_late, now, late);
+    let logged = log.take();
     assert!(logged.contains("minted longer ago"), "{logged}");
     let live = ticket(&hello(WRITER_KEY, now));
     assert_eq!(accepted(&mut server, &live, now), Ok(WRITER));
@@ -402,7 +408,9 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
         &ticket_key(5),
         live.ticket.connection,
     );
-    let (_, logged) = reported(|| server.admit_at(&query_recorded, now, late));
+    let log = Log::start();
+    let _ = server.admit_at(&query_recorded, now, late);
+    let logged = log.take();
     assert!(logged.contains("minted longer ago"), "{logged}");
     let logged = refusal(&mut server, &query_recorded, now);
     assert!(logged.contains("recorded already"), "{logged}");
@@ -589,21 +597,21 @@ fn an_identity_admitted_through_a_previous_key_is_reported_once() {
         server,
         ..other_hello(key, now, n)
     };
-    let ((), logged) = reported(|| {
-        for (n, (key, to_server)) in [
-            (WRITER_KEY, PRIMARY),
-            (WRITER_KEY, PREVIOUS),
-            (WRITER_KEY, PREVIOUS),
-            (READER_KEY, PRIMARY),
-            (READER_KEY, PREVIOUS),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let n = u8::try_from(n).unwrap() + 1;
-            assert!(admit(&mut server, &ticket(&to(key, n, to_server)), now).is_ok());
-        }
-    });
+    let log = Log::start();
+    for (n, (key, to_server)) in [
+        (WRITER_KEY, PRIMARY),
+        (WRITER_KEY, PREVIOUS),
+        (WRITER_KEY, PREVIOUS),
+        (READER_KEY, PRIMARY),
+        (READER_KEY, PREVIOUS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = u8::try_from(n).unwrap() + 1;
+        assert!(admit(&mut server, &ticket(&to(key, n, to_server)), now).is_ok());
+    }
+    let logged = log.take();
     let reports: Vec<_> = logged
         .lines()
         .filter(|line| line.contains("an identity pins a previous key"))
@@ -624,7 +632,7 @@ fn connected(server: &mut Server<'_>, key: PublicKey, listener: Listener) -> Con
     let admit = minted(&hello, listener, &ticket_key(5));
     assert!(matches!(
         self::admit(server, &admit, after_start(60)),
-        Ok(Admitted::Accepted { .. })
+        Ok(Answer::Accepted { .. })
     ));
     admit.ticket.connection
 }
@@ -640,10 +648,42 @@ fn request(connection: ConnectionId, method: Method, id: u8) -> Authorize {
     }
 }
 
-fn authorize(server: &mut Server<'_>, request: &Authorize) -> Result<Vouched, Unauthorized> {
-    server
-        .authorize_at(request, Monotonic(AUTHORIZED))
-        .map(vouched)
+/// Why the ACL server gives no voucher, a denial voucher once it names the
+/// request and its tag is the one the voucher key gives.
+#[derive(Debug, PartialEq)]
+enum Unvouched {
+    Denied,
+    Unavailable,
+    Refused,
+}
+
+fn authorize(server: &mut Server<'_>, request: &Authorize) -> Result<Vouched, Unvouched> {
+    match server.authorize_at(request, Monotonic(AUTHORIZED)) {
+        Ok(voucher) => Ok(vouched(voucher)),
+        Err(Unauthorized::Denied(denial)) => {
+            let expected =
+                voucher_key().deny(request.connection, request.method, request.id, request.hash);
+            assert_eq!(
+                (
+                    denial.connection,
+                    denial.method,
+                    denial.id,
+                    denial.hash,
+                    denial.tag
+                ),
+                (
+                    expected.connection,
+                    expected.method,
+                    expected.id,
+                    expected.hash,
+                    expected.tag
+                )
+            );
+            Err(Unvouched::Denied)
+        }
+        Err(Unauthorized::Unavailable) => Err(Unvouched::Unavailable),
+        Err(Unauthorized::Refused) => Err(Unvouched::Refused),
+    }
 }
 
 /// A voucher as its fields, to compare whole.
@@ -722,14 +762,15 @@ fn a_method_of_another_listener_is_refused_and_its_id_consumed() {
     let mut server = server(&mut reader, ingest());
     let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
     for (method, id) in [(Method::Search, 1), (Method::Show, 2)] {
-        let (refused, logged) =
-            reported(|| authorize(&mut server, &request(connection, method, id)));
-        assert_eq!(refused, Err(Unauthorized::Refused));
+        let log = Log::start();
+        let refused = authorize(&mut server, &request(connection, method, id));
+        let logged = log.take();
+        assert_eq!(refused, Err(Unvouched::Refused));
         assert!(logged.contains("another listener's"), "{logged}");
     }
     assert_eq!(
         authorize(&mut server, &request(connection, Method::Append, 2)),
-        Err(Unauthorized::Refused)
+        Err(Unvouched::Refused)
     );
 
     let mut reader = registry.reader();
@@ -738,7 +779,7 @@ fn a_method_of_another_listener_is_refused_and_its_id_consumed() {
     for (method, id) in [(Method::Head, 1), (Method::Append, 2)] {
         assert_eq!(
             authorize(&mut server, &request(connection, method, id)),
-            Err(Unauthorized::Refused)
+            Err(Unvouched::Refused)
         );
     }
 }
@@ -761,9 +802,10 @@ fn a_capability_the_identity_lacks_is_denied() {
     let mut server = query_server(&mut reader);
     let connection = connected(&mut server, searcher, Listener::Query);
     assert!(authorize(&mut server, &request(connection, Method::Search, 1)).is_ok());
-    let (denied, logged) =
-        reported(|| authorize(&mut server, &request(connection, Method::Show, 2)));
-    assert_eq!(denied, Err(Unauthorized::Denied));
+    let log = Log::start();
+    let denied = authorize(&mut server, &request(connection, Method::Show, 2));
+    let logged = log.take();
+    assert_eq!(denied, Err(Unvouched::Denied));
     assert!(logged.contains("lacks"), "{logged}");
 }
 
@@ -777,7 +819,7 @@ fn a_change_to_the_registry_applies_to_the_next_request() {
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     assert_eq!(
         authorize(&mut server, &request(connection, Method::Append, 2)),
-        Err(Unauthorized::Denied)
+        Err(Unvouched::Denied)
     );
 }
 
@@ -795,12 +837,12 @@ fn writes_are_unavailable_while_the_topic_is_being_archived_and_their_ids_consum
         .unwrap();
     assert_eq!(
         authorize(&mut server, &request(connection, Method::Append, 1)),
-        Err(Unauthorized::Unavailable)
+        Err(Unvouched::Unavailable)
     );
     registry.end_operation().unwrap();
     assert_eq!(
         authorize(&mut server, &request(connection, Method::Append, 1)),
-        Err(Unauthorized::Refused)
+        Err(Unvouched::Refused)
     );
     assert!(authorize(&mut server, &request(connection, Method::Append, 2)).is_ok());
 }
@@ -832,14 +874,15 @@ fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_reported_as_an_e
     let mut server = server(&mut failing_reader, ingest());
     let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
     failing.set(true);
-    let (unavailable, logged) =
-        reported(|| authorize(&mut server, &request(connection, Method::Append, 1)));
-    assert_eq!(unavailable, Err(Unauthorized::Unavailable));
+    let log = Log::start();
+    let unavailable = authorize(&mut server, &request(connection, Method::Append, 1));
+    let logged = log.take();
+    assert_eq!(unavailable, Err(Unvouched::Unavailable));
     assert!(logged.contains("ERROR"), "{logged}");
     failing.set(false);
     assert_eq!(
         authorize(&mut server, &request(connection, Method::Append, 1)),
-        Err(Unauthorized::Refused)
+        Err(Unvouched::Refused)
     );
 }
 
@@ -863,9 +906,10 @@ fn ids_must_increase_on_a_connection_with_gaps_allowed() {
     let other = connected(&mut server, OTHER_WRITER_KEY, Listener::Ingest);
     assert!(authorize(&mut server, &request(connection, Method::Head, 5)).is_ok());
     for id in [5, 3] {
-        let (refused, logged) =
-            reported(|| authorize(&mut server, &request(connection, Method::Append, id)));
-        assert_eq!(refused, Err(Unauthorized::Refused));
+        let log = Log::start();
+        let refused = authorize(&mut server, &request(connection, Method::Append, id));
+        let logged = log.take();
+        assert_eq!(refused, Err(Unvouched::Refused));
         assert!(logged.contains("does not follow request 5"), "{logged}");
     }
     assert!(authorize(&mut server, &request(other, Method::Head, 3)).is_ok());
@@ -877,20 +921,20 @@ fn a_connection_not_recorded_closed_or_fenced_gets_no_voucher() {
     let registry = registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
-    let (refused, logged) = reported(|| {
-        authorize(
-            &mut server,
-            &request(ConnectionId([9; 16]), Method::Head, 1),
-        )
-    });
-    assert_eq!(refused, Err(Unauthorized::Refused));
+    let log = Log::start();
+    let refused = authorize(
+        &mut server,
+        &request(ConnectionId([9; 16]), Method::Head, 1),
+    );
+    let logged = log.take();
+    assert_eq!(refused, Err(Unvouched::Refused));
     assert!(logged.contains("not recorded"), "{logged}");
 
     let closed = connected(&mut server, WRITER_KEY, Listener::Ingest);
     server.closed(Closed { connection: closed });
     assert_eq!(
         authorize(&mut server, &request(closed, Method::Head, 1)),
-        Err(Unauthorized::Refused)
+        Err(Unvouched::Refused)
     );
 
     let older = ticket(&other_hello(OTHER_WRITER_KEY, after_start(10), 1));
@@ -908,7 +952,7 @@ fn a_connection_not_recorded_closed_or_fenced_gets_no_voucher() {
             &mut server,
             &request(older.ticket.connection, Method::Head, 1)
         ),
-        Err(Unauthorized::Refused)
+        Err(Unvouched::Refused)
     );
     assert!(
         authorize(
@@ -957,7 +1001,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             &hello(WRITER_KEY, now),
         ),
     };
-    assert_eq!(server.admit(minted.clone()), Ok(fencing(WRITER, &[])));
+    assert_eq!(seen(server.admit(minted.clone())), Ok(fencing(WRITER, &[])));
     let old = Admit {
         ticket: Ticket::seal(
             &ticket_key(5),
@@ -968,7 +1012,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             &other_hello(WRITER_KEY, now, 2),
         ),
     };
-    assert_eq!(server.admit(old), Err(Refused));
+    assert_eq!(seen(server.admit(old)), Err(Refused));
 }
 
 #[test]
@@ -997,7 +1041,7 @@ fn a_busy_hello_is_recorded_but_its_connection_is_not() {
     let first = ticket(&hello(WRITER_KEY, now));
     assert_eq!(accepted(&mut server, &first, now), Ok(WRITER));
     let busy = hello(OTHER_WRITER_KEY, now);
-    assert_eq!(admit(&mut server, &ticket(&busy), now), Ok(Admitted::Busy));
+    assert_eq!(admit(&mut server, &ticket(&busy), now), Ok(Answer::Busy));
     let again = ticket_for(&busy, ConnectionId([1; 16]));
     let logged = refusal(&mut server, &again, now);
     assert!(logged.contains("recorded before"), "{logged}");
@@ -1034,7 +1078,7 @@ fn the_cap_in_all_counts_neither_closed_nor_fenced_connections_nor_those_a_hello
         Ok(fencing(OTHER_WRITER, &[&other]))
     );
     let third = ticket(&hello(THIRD_WRITER_KEY, after_start(10)));
-    assert_eq!(admit(&mut server, &third, now), Ok(Admitted::Busy));
+    assert_eq!(admit(&mut server, &third, now), Ok(Answer::Busy));
     close(&mut server, &newer);
     let third_again = ticket(&hello(THIRD_WRITER_KEY, after_start(11)));
     assert_eq!(
@@ -1067,7 +1111,7 @@ fn an_older_hello_after_a_newer_connection_is_busy_and_fences_nothing() {
     let newer = ticket(&hello(WRITER_KEY, after_start(20)));
     assert_eq!(admit(&mut server, &newer, now), Ok(fencing(WRITER, &[])));
     let withheld = ticket(&hello(WRITER_KEY, after_start(10)));
-    assert_eq!(admit(&mut server, &withheld, now), Ok(Admitted::Busy));
+    assert_eq!(admit(&mut server, &withheld, now), Ok(Answer::Busy));
     let newest = ticket(&hello(WRITER_KEY, after_start(30)));
     assert_eq!(
         admit(&mut server, &newest, now),
@@ -1092,7 +1136,7 @@ fn the_cap_for_an_identity_counts_its_connections_alone() {
         Ok(fencing(OTHER_WRITER, &[]))
     );
     let third = ticket(&other_hello(WRITER_KEY, at, 3));
-    assert_eq!(admit(&mut server, &third, now), Ok(Admitted::Busy));
+    assert_eq!(admit(&mut server, &third, now), Ok(Answer::Busy));
     close(&mut server, &first);
     let fourth = ticket(&other_hello(WRITER_KEY, at, 4));
     assert_eq!(admit(&mut server, &fourth, now), Ok(fencing(WRITER, &[])));
@@ -1150,7 +1194,7 @@ fn closing_a_connection_not_recorded_changes_nothing() {
         connection: ConnectionId([1; 16]),
     });
     let other = ticket(&hello(OTHER_WRITER_KEY, after_start(10)));
-    assert_eq!(admit(&mut server, &other, now), Ok(Admitted::Busy));
+    assert_eq!(admit(&mut server, &other, now), Ok(Answer::Busy));
 }
 
 #[test]
@@ -1165,8 +1209,10 @@ fn a_busy_hello_is_not_reported_as_pinning_a_previous_key() {
         server: PREVIOUS,
         ..hello(OTHER_WRITER_KEY, after_start(10))
     };
-    let (busy, logged) = reported(|| admit(&mut server, &ticket(&to_previous), now));
-    assert_eq!(busy, Ok(Admitted::Busy));
+    let log = Log::start();
+    let busy = admit(&mut server, &ticket(&to_previous), now);
+    let logged = log.take();
+    assert_eq!(busy, Ok(Answer::Busy));
     assert!(!logged.contains("previous key"), "{logged}");
 }
 
@@ -1239,11 +1285,11 @@ proptest! {
                     let busy = recorded.len() - older.len() >= connections
                         || of_identity - older.len() >= per_identity;
                     match admit(&mut server, &ticket, now) {
-                        Ok(Admitted::Busy) => {
+                        Ok(Answer::Busy) => {
                             prop_assert!(busy);
                             prop_assert!(older.is_empty());
                         }
-                        Ok(Admitted::Accepted { identity: of, mut fenced }) => {
+                        Ok(Answer::Accepted { identity: of, mut fenced }) => {
                             prop_assert!(!busy);
                             prop_assert_eq!(of, identity);
                             fenced.sort_unstable_by_key(|connection| connection.0);
@@ -1277,14 +1323,18 @@ proptest! {
 fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
     for frame in [80, 4_800, 67_586] {
         let fenced = Admitted::most_fenced(frame);
+        let fenced: Vec<ConnectionId> = (0..fenced)
+            .map(|n| {
+                let mut id = [0xff; ConnectionId::LEN];
+                id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
+                ConnectionId(id)
+            })
+            .collect();
         let answer = Admitted::Accepted {
             identity: WRITER,
-            fenced: (0..fenced)
-                .map(|n| {
-                    let mut id = [0xff; ConnectionId::LEN];
-                    id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
-                    ConnectionId(id)
-                })
+            fences: fenced
+                .iter()
+                .map(|&connection| voucher_key().fence(connection, u64::MAX))
                 .collect(),
         };
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1307,10 +1357,92 @@ fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
                 .await
                 .unwrap();
             let driver = compio::runtime::spawn(driver);
-            assert_eq!(client.call(Admit { ticket }).await.unwrap(), Ok(answer));
+            assert_eq!(
+                seen(client.call(Admit { ticket }).await.unwrap()),
+                Ok(Answer::Accepted {
+                    identity: WRITER,
+                    fenced
+                })
+            );
             drop(client);
             driver.await.unwrap().unwrap();
         });
         server.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_client_sent() {
+    use taipe_wire::auth::Forwarded;
+    use taipe_wire::ingest::{self as wire, Budget, IngestClient, IngestServer};
+
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    let root = ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]));
+    let limits = wire::Limits {
+        line_ceiling: 1 << 20,
+        max_in_flight: 1,
+    };
+    let mut client = IngestClient::new(limits, root.keys(connection));
+    client.head(std::path::Path::new("a.jsonl")).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let mut front = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+    front.push(&bytes);
+    let request = front
+        .next_request(std::time::Instant::now())
+        .unwrap()
+        .unwrap();
+    let sent = request.sent().clone();
+    let authorize = Authorize {
+        connection,
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+    };
+    let Err(Unauthorized::Denied(denial)) = server.authorize_at(&authorize, Monotonic(AUTHORIZED))
+    else {
+        panic!("the request is not denied");
+    };
+    assert_eq!(
+        (denial.connection, denial.method, denial.id, denial.hash),
+        (connection, Method::Head, sent.id, sent.hash)
+    );
+    let keys = WorkerKeys::new(voucher_key(), root);
+    let denied = Forwarded::new(denial, sent);
+    assert!(wire::open_denied(&keys, &denied, limits.line_ceiling).is_ok());
+}
+
+#[test]
+fn a_hello_that_fences_gives_a_fence_voucher_per_fenced_connection_with_its_timestamp() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(60);
+    let older = ticket(&hello(WRITER_KEY, after_start(10)));
+    assert!(accepted(&mut server, &older, now).is_ok());
+    let newer_hello = hello(WRITER_KEY, after_start(20));
+    let newer = ticket(&newer_hello);
+    let Ok(Admitted::Accepted { identity, fences }) =
+        server.admit_at(&newer, now, Monotonic(MINTED + 1_000_000_000))
+    else {
+        panic!("the newer hello is not accepted");
+    };
+    assert_eq!(identity, WRITER);
+    let [fence] = fences[..] else {
+        panic!("not one fence voucher: {fences:?}");
+    };
+    assert_eq!(fence.connection, older.ticket.connection);
+    assert_eq!(
+        i128::from(fence.hello),
+        newer_hello.timestamp.as_nanosecond()
+    );
+    let keys = WorkerKeys::new(
+        voucher_key(),
+        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
+    );
+    assert!(keys.open_fence(&fence).is_ok());
 }

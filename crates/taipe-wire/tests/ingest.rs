@@ -9,15 +9,16 @@ use proptest::prelude::*;
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, IdentityId, Line, TopicId};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::auth::{
-    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
-    RequestKey, Sent, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys,
+    Forwarded, Method, Rejection, RequestKey, ResponseKey, Sent, VoucherKey, WorkerKeys,
 };
 use taipe_wire::ingest::{
-    self as wire, AppendFailure, AppendReply, Budget, Error, Event, Failure, IngestClient,
-    IngestServer, LINE_COST, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Request, SendError,
+    self as wire, Answer, AppendFailure, Budget, Error, Event, Failure, IngestClient, IngestServer,
+    LINE_COST, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Reply, Request, SendError,
     ShapeError, Violation,
 };
 use taipe_wire::message::{MessageReader, write_message};
+use taipe_wire::noise::HASH_LEN;
 use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits {
@@ -36,6 +37,41 @@ fn voucher_key() -> VoucherKey {
 
 fn request_key() -> RequestKey {
     root().request_key(CONNECTION)
+}
+
+fn response_key() -> ResponseKey {
+    root().response_key(CONNECTION)
+}
+
+fn connection_keys() -> ConnectionKeys {
+    root().keys(CONNECTION)
+}
+
+/// What answers one request as its worker does: its reply, and the id and
+/// hash its answer's MAC covers.
+struct Answering {
+    reply: Reply,
+    id: u64,
+    hash: [u8; HASH_LEN],
+}
+
+fn answering(request: Request) -> Answering {
+    let (id, hash) = (request.sent().id, request.sent().hash);
+    let (Request::Head { reply, .. } | Request::Append { reply, .. }) = request;
+    Answering { reply, id, hash }
+}
+
+impl Answering {
+    /// Returns `answer` as the worker MACs it for this request.
+    fn authenticated(&self, answer: Answer) -> Authenticated {
+        answer.authenticate(&response_key(), self.id, &self.hash)
+    }
+
+    /// Answers the request on `server` with `answer`, as the worker MACs it.
+    fn give(self, server: &mut IngestServer, answer: Answer) {
+        let answer = self.authenticated(answer);
+        server.answer(self.reply, answer);
+    }
 }
 
 /// Returns `sent` as its front forwards it, under a voucher for it as the
@@ -158,7 +194,7 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
 
 fn connected() -> (IngestClient, IngestServer) {
     (
-        IngestClient::new(LIMITS, request_key()),
+        IngestClient::new(LIMITS, connection_keys()),
         IngestServer::new(LIMITS, unlimited()),
     )
 }
@@ -252,6 +288,7 @@ fn end() -> IngestClientMessage {
         body: Some(ingest_client_message::Body::End(v1::End {
             reason: v1::end::Reason::Done.into(),
             retry_after_ms: 0,
+            fencing_hello_ns: 0,
         })),
     }
 }
@@ -287,15 +324,12 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
     assert_eq!(events, []);
     let request = requests.pop().unwrap();
     assert_eq!(append_of(&request), (path.to_owned(), sent));
-    let Request::Append {
-        path: got, reply, ..
-    } = request
-    else {
+    let Request::Append { path: got, .. } = &request else {
         panic!("no append");
     };
     assert_eq!(got, path.as_os_str().as_bytes());
 
-    server.answer_append(reply, Ok(Appended::Committed(head(4))));
+    answering(request).give(&mut server, Answer::Appended(Appended::Committed(head(4))));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -316,9 +350,9 @@ fn answers_leave_in_the_order_of_their_requests() {
     let third = client.head(Path::new("/c")).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
-        Request::Head { reply: r1, .. },
-        Request::Append { reply: r2, .. },
-        Request::Head { reply: r3, .. },
+        r1 @ Request::Head { .. },
+        r2 @ Request::Append { .. },
+        r3 @ Request::Head { .. },
     ] = <[Request; 3]>::try_from(requests).unwrap()
     else {
         panic!("not head, append, head");
@@ -328,12 +362,12 @@ fn answers_leave_in_the_order_of_their_requests() {
         claimed: Digest::of(b"claimed"),
         computed: Digest::of(b"computed"),
     };
-    server.answer_head(r3, Err(Failure::Unavailable));
-    server.answer_append(r2, Err(AppendFailure::Corrupt(corrupt)));
+    server.unavailable(answering(r3).reply);
+    answering(r2).give(&mut server, Answer::Corrupt(corrupt));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(events, []);
 
-    server.answer_head(r1, Ok(None));
+    answering(r1).give(&mut server, Answer::Head(None));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -401,7 +435,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     assert_eq!(replies.len(), LIMITS.max_in_flight as usize);
     assert!(!server.wants_input());
 
-    server.answer_head(replies.remove(0), Ok(None));
+    server.unavailable(replies.remove(0));
     assert!(server.wants_input());
     assert!(matches!(
         server.next_request(Instant::now()).unwrap(),
@@ -419,10 +453,10 @@ fn a_finished_client_gets_its_answers_then_the_end() {
     assert!(!server.is_finished());
     assert!(!client.can_send());
 
-    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests).unwrap() else {
+    let [request @ Request::Head { .. }] = <[Request; 1]>::try_from(requests).unwrap() else {
         panic!("not a head");
     };
-    server.answer_head(reply, Ok(Some(head(1))));
+    answering(request).give(&mut server, Answer::Head(Some(head(1))));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -450,12 +484,12 @@ fn closing_drops_a_request_whose_mac_is_still_to_arrive_and_answers_the_rest() {
     let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests.unwrap()).unwrap() else {
         panic!("not a head");
     };
-    server.close(Reason::Fenced);
+    server.close(Reason::Shutdown);
     assert!(!server.is_finished());
-    server.answer_head(reply, Ok(None));
+    server.unavailable(reply);
     let messages = sent(&mut server);
     assert_eq!(messages.len(), 2);
-    assert_eq!(end_reason(&messages[1]), Some(v1::end::Reason::Fenced));
+    assert_eq!(end_reason(&messages[1]), Some(v1::end::Reason::Shutdown));
     assert!(server.is_finished());
 }
 
@@ -472,7 +506,7 @@ fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn_after_its_mac() {
         panic!("not a head");
     };
     assert_eq!(sent(&mut server), []);
-    server.answer_head(reply, Ok(None));
+    server.unavailable(reply);
     let messages = sent(&mut server);
     let Some(v1::ingest_server_message::Body::Response(response)) = &messages[1].body else {
         panic!("not a response");
@@ -740,7 +774,7 @@ fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
             line_ceiling: LIMITS.line_ceiling,
             max_in_flight: 1,
         },
-        request_key(),
+        connection_keys(),
     );
     client.head(Path::new("/a")).unwrap();
     assert!(!client.can_send());
@@ -768,57 +802,503 @@ fn the_client_refuses_an_append_over_the_ceiling() {
     assert_eq!(out, []);
 }
 
-#[test]
-fn the_client_refuses_a_response_out_of_turn() {
+/// Returns a client with the requests `make` sends in flight, and those
+/// requests as its front read them.
+fn in_flight(make: impl FnOnce(&mut IngestClient)) -> (IngestClient, Vec<Sent>) {
     let (mut client, mut server) = connected();
+    make(&mut client);
+    let (requests, _) = pump(&mut client, &mut server);
+    let sent = requests
+        .iter()
+        .map(|request| request.sent().clone())
+        .collect();
+    (client, sent)
+}
+
+fn two_heads(client: &mut IngestClient) {
     client.head(Path::new("/a")).unwrap();
     client.head(Path::new("/b")).unwrap();
-    pump(&mut client, &mut server);
-    let mut back = Vec::new();
-    write_message(
-        &mut back,
-        &v1::IngestServerMessage {
-            body: Some(v1::ingest_server_message::Body::Response(
-                v1::IngestResponse {
-                    id: 1,
-                    body: Some(v1::ingest_response::Body::Head(v1::HeadResponse {
-                        head: None,
-                    })),
-                },
-            )),
-        },
+}
+
+fn an_append(client: &mut IngestClient) {
+    client
+        .append(Path::new("/a"), &append(vec![whole(b"x\n")]))
+        .unwrap();
+}
+
+fn response(id: u64, body: v1::ingest_response::Body) -> v1::IngestServerMessage {
+    v1::IngestServerMessage {
+        body: Some(v1::ingest_server_message::Body::Response(
+            v1::IngestResponse {
+                id,
+                body: Some(body),
+            },
+        )),
+    }
+}
+
+fn head_response(id: u64) -> v1::IngestServerMessage {
+    response(
+        id,
+        v1::ingest_response::Body::Head(v1::HeadResponse { head: None }),
     )
-    .unwrap();
-    client.push(&back);
-    assert!(matches!(
-        client.next_event(),
-        Err(Error::Violation(Violation::Unsolicited { id: 1 }))
-    ));
+}
+
+fn failure_response(id: u64, reason: v1::failure::Reason) -> v1::IngestServerMessage {
+    response(
+        id,
+        v1::ingest_response::Body::Failure(v1::Failure {
+            reason: reason.into(),
+            retry_after_ms: 7,
+        }),
+    )
+}
+
+fn end_message(reason: v1::end::Reason, fencing_hello_ns: u64) -> v1::IngestServerMessage {
+    v1::IngestServerMessage {
+        body: Some(v1::ingest_server_message::Body::End(v1::End {
+            reason: reason.into(),
+            retry_after_ms: 0,
+            fencing_hello_ns,
+        })),
+    }
+}
+
+fn mac_message(tag: &[u8]) -> v1::IngestServerMessage {
+    v1::IngestServerMessage {
+        body: Some(v1::ingest_server_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(tag),
+        })),
+    }
+}
+
+/// Returns `message` framed, then a `Mac` of `tag`.
+fn with_tag(message: &v1::IngestServerMessage, tag: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, message).unwrap();
+    write_message(&mut bytes, &mac_message(tag)).unwrap();
+    bytes
+}
+
+/// Returns `message` framed, then its `Mac` under `key` as the response to
+/// the request `of`.
+fn macd_for(message: &v1::IngestServerMessage, key: &ResponseKey, of: &Sent) -> Vec<u8> {
+    let tag = *key
+        .response(of.id, &of.hash, prost::Message::encode_to_vec(message))
+        .tag();
+    with_tag(message, &tag)
+}
+
+fn framed(message: &v1::IngestServerMessage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, message).unwrap();
+    bytes
+}
+
+/// Pushes `bytes` into `client` and returns its events until it has none
+/// or fails.
+fn events_of(client: &mut IngestClient, bytes: &[u8]) -> (Vec<Event>, Option<Error>) {
+    client.push(bytes);
+    let mut events = Vec::new();
+    loop {
+        match client.next_event() {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => return (events, None),
+            Err(error) => return (events, Some(error)),
+        }
+    }
+}
+
+fn violated(error: Option<Error>) -> Violation {
+    match error {
+        Some(Error::Violation(violation)) => violation,
+        other => panic!("not a violation: {other:?}"),
+    }
+}
+
+#[test]
+fn the_client_refuses_a_response_out_of_turn() {
+    let (mut client, sent) = in_flight(two_heads);
+    let (events, error) = events_of(
+        &mut client,
+        &macd_for(&head_response(1), &response_key(), &sent[0]),
+    );
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Unsolicited { id: 1 }));
 }
 
 #[test]
 fn the_client_refuses_a_response_before_any_request() {
-    let mut client = IngestClient::new(LIMITS, request_key());
+    let mut client = IngestClient::new(LIMITS, connection_keys());
+    let (events, error) = events_of(&mut client, &with_tag(&head_response(0), &[0; 32]));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Unsolicited { id: 0 }));
+}
+
+#[test]
+fn a_forged_answer_without_its_mac_is_never_acted_on() {
+    let corrupt = v1::Corrupt {
+        claimed: Bytes::copy_from_slice(Digest::of(b"a").as_bytes()),
+        computed: Bytes::copy_from_slice(Digest::of(b"b").as_bytes()),
+    };
+    let appended = |outcome| {
+        response(
+            0,
+            v1::ingest_response::Body::Append(v1::AppendResponse {
+                outcome: Some(outcome),
+            }),
+        )
+    };
+    let chain = Bytes::copy_from_slice(Digest::EMPTY_CHAIN.as_bytes());
+    let committed = v1::StreamHead {
+        generation: 1,
+        end: 1,
+        seq: 1,
+        chain,
+    };
+    for (forged, append) in [
+        (head_response(0), false),
+        (failure_response(0, v1::failure::Reason::Denied), false),
+        (failure_response(0, v1::failure::Reason::Unspecified), false),
+        (end_message(v1::end::Reason::Fenced, 9), false),
+        (
+            appended(v1::append_response::Outcome::Committed(committed)),
+            true,
+        ),
+        (
+            appended(v1::append_response::Outcome::Corrupt(corrupt.clone())),
+            true,
+        ),
+    ] {
+        let (mut client, _) = if append {
+            in_flight(an_append)
+        } else {
+            in_flight(two_heads)
+        };
+        let (events, error) = events_of(&mut client, &framed(&forged));
+        assert_eq!((events, error.is_none()), (vec![], true), "{forged:?}");
+        let (events, error) =
+            events_of(&mut client, &framed(&end_message(v1::end::Reason::Done, 0)));
+        assert_eq!(events, [], "{forged:?}");
+        assert!(
+            matches!(violated(error), Violation::MacExpected),
+            "{forged:?}"
+        );
+
+        let (mut client, _) = in_flight(two_heads);
+        events_of(&mut client, &framed(&forged));
+        assert!(matches!(client.eof(), Err(Error::Truncated)), "{forged:?}");
+    }
+}
+
+#[test]
+fn an_answer_sent_without_a_mac_is_acted_on_and_a_mac_after_it_fails_the_connection() {
+    for (reason, failure) in [
+        (
+            v1::failure::Reason::Busy,
+            Failure::Busy { retry_after_ms: 7 },
+        ),
+        (v1::failure::Reason::Unavailable, Failure::Unavailable),
+        (v1::failure::Reason::Unsupported, Failure::Unsupported),
+    ] {
+        let (mut client, sent) = in_flight(two_heads);
+        let bytes = macd_for(&failure_response(0, reason), &response_key(), &sent[0]);
+        let (events, error) = events_of(&mut client, &bytes);
+        assert_eq!(
+            events,
+            [Event::Head {
+                id: 0,
+                answer: Err(failure)
+            }]
+        );
+        assert!(matches!(violated(error), Violation::UnexpectedMac));
+    }
+    for (reason, ended) in [
+        (v1::end::Reason::Done, Reason::Done),
+        (v1::end::Reason::Shutdown, Reason::Shutdown),
+        (v1::end::Reason::Protocol, Reason::Protocol),
+        (v1::end::Reason::Unspecified, Reason::Unspecified),
+    ] {
+        let (mut client, _) = in_flight(two_heads);
+        let (events, error) = events_of(&mut client, &framed(&end_message(reason, 0)));
+        assert_eq!(events, [Event::End(ended)]);
+        assert!(error.is_none());
+    }
+}
+
+#[test]
+fn a_server_message_without_a_body_this_build_knows_fails_the_connection() {
+    let (mut client, _) = in_flight(two_heads);
+    let (events, error) = events_of(
+        &mut client,
+        &framed(&v1::IngestServerMessage { body: None }),
+    );
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::UnknownBody));
+}
+
+#[test]
+fn a_mac_at_the_start_fails_the_connection() {
+    let (mut client, _) = in_flight(two_heads);
+    let (events, error) = events_of(&mut client, &framed(&mac_message(&[0; 32])));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::UnexpectedMac));
+}
+
+#[test]
+fn an_answer_followed_by_another_message_than_its_mac_fails_the_connection() {
+    let (mut client, _) = in_flight(two_heads);
+    let mut bytes = framed(&head_response(0));
+    bytes.extend(framed(&head_response(1)));
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::MacExpected));
+}
+
+#[test]
+fn a_mac_under_another_connections_response_key_fails_the_connection() {
+    let (mut client, sent) = in_flight(two_heads);
+    let other = root().response_key(ConnectionId([2; ConnectionId::LEN]));
+    let (events, error) = events_of(&mut client, &macd_for(&head_response(0), &other, &sent[0]));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+
+    let (mut client, _) = in_flight(two_heads);
+    let end = end_message(v1::end::Reason::Fenced, 9);
+    let tag = *other.end(prost::Message::encode_to_vec(&end)).tag();
+    let (events, error) = events_of(&mut client, &with_tag(&end, &tag));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_binds_an_answer_to_the_oldest_request_in_flight_not_to_the_id_it_names() {
+    let (mut client, sent) = in_flight(two_heads);
+    let (events, error) = events_of(
+        &mut client,
+        &macd_for(&head_response(1), &response_key(), &sent[1]),
+    );
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_covers_a_message_as_sent_and_not_as_reencoded() {
+    let (mut client, sent) = in_flight(two_heads);
+    let mut as_sent = prost::Message::encode_to_vec(&head_response(0));
+    as_sent.extend_from_slice(&[0x78, 0x01]);
+    let tag = *response_key()
+        .response(sent[0].id, &sent[0].hash, as_sent.clone())
+        .tag();
+    let mut bytes = vec![u8::try_from(as_sent.len()).unwrap() | 0x80, 0x00];
+    bytes.extend_from_slice(&as_sent);
+    write_message(&mut bytes, &mac_message(&tag)).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(
+        events,
+        [Event::Head {
+            id: 0,
+            answer: Ok(None)
+        }]
+    );
+    assert!(error.is_none());
+
+    let (mut client, _) = in_flight(two_heads);
+    let decoded: v1::IngestServerMessage = prost::Message::decode(&as_sent[..]).unwrap();
+    let reencoded = prost::Message::encode_to_vec(&decoded);
+    assert_ne!(reencoded, as_sent);
     let mut bytes = Vec::new();
-    write_message(
-        &mut bytes,
-        &v1::IngestServerMessage {
-            body: Some(v1::ingest_server_message::Body::Response(
-                v1::IngestResponse {
-                    id: 0,
-                    body: Some(v1::ingest_response::Body::Head(v1::HeadResponse {
-                        head: None,
-                    })),
-                },
-            )),
-        },
+    taipe_wire::message::write_encoded(&mut bytes, &reencoded).unwrap();
+    write_message(&mut bytes, &mac_message(&tag)).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_whose_tag_is_not_32_bytes_fails_the_connection() {
+    let (mut client, _) = in_flight(two_heads);
+    let (events, error) = events_of(&mut client, &with_tag(&head_response(0), &[0; 31]));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::MacLength));
+}
+
+#[test]
+fn a_verified_fenced_end_gives_the_time_of_the_hello_that_fenced_the_connection() {
+    let (mut client, _) = in_flight(two_heads);
+    let hello = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    let nanos = u64::try_from(hello.as_nanosecond()).unwrap();
+    let end = wire::fenced(&response_key(), nanos);
+    let mut bytes = Vec::new();
+    taipe_wire::message::write_encoded(&mut bytes, end.message()).unwrap();
+    write_message(&mut bytes, &mac_message(end.tag())).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, [Event::Fenced { hello }]);
+    assert!(error.is_none());
+    assert!(client.is_ended());
+}
+
+#[test]
+fn a_verified_denial_reaches_the_collector() {
+    let (mut client, mut server) = connected();
+    let id = client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    answering(requests.pop().unwrap()).give(&mut server, Answer::Denied);
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [Event::Head {
+            id,
+            answer: Err(Failure::Denied)
+        }]
+    );
+}
+
+#[test]
+fn a_denial_answers_its_request_drops_those_read_after_it_and_ends_done() {
+    let (mut client, mut server) = connected();
+    let first = client.head(Path::new("/a")).unwrap();
+    let second = client.head(Path::new("/b")).unwrap();
+    client.head(Path::new("/c")).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    let [r1, r2, r3] = <[Request; 3]>::try_from(requests).unwrap().map(answering);
+    let denied = r2.authenticated(Answer::Denied);
+    server.deny(r2.reply, denied);
+    r3.give(&mut server, Answer::Head(None));
+    assert_eq!(pump(&mut client, &mut server).1, []);
+    r1.give(&mut server, Answer::Head(None));
+    assert_eq!(
+        pump(&mut client, &mut server).1,
+        [
+            Event::Head {
+                id: first,
+                answer: Ok(None)
+            },
+            Event::Head {
+                id: second,
+                answer: Err(Failure::Denied)
+            },
+            Event::End(Reason::Done),
+        ]
+    );
+    assert!(server.is_finished());
+}
+
+/// Returns the `End` with `FENCED` the worker makes for `CONNECTION`.
+fn fenced_end(hello: jiff::Timestamp) -> Authenticated {
+    wire::fenced(
+        &response_key(),
+        u64::try_from(hello.as_nanosecond()).unwrap(),
     )
-    .unwrap();
-    client.push(&bytes);
-    assert!(matches!(
-        client.next_event(),
-        Err(Error::Violation(Violation::Unsolicited { id: 0 }))
-    ));
+}
+
+#[test]
+fn a_fenced_connection_sends_its_answers_then_its_end_and_its_mac_once_both_are_given() {
+    let hello = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    for end_first in [true, false] {
+        let (mut client, mut server) = connected();
+        let id = client.head(Path::new("/a")).unwrap();
+        let (mut requests, _) = pump(&mut client, &mut server);
+        server.fence();
+        assert!(!server.wants_input());
+        if end_first {
+            server.fenced(Some(fenced_end(hello)));
+        }
+        assert_eq!(pump(&mut client, &mut server).1, []);
+        assert!(!server.is_finished());
+        answering(requests.pop().unwrap()).give(&mut server, Answer::Head(None));
+        if end_first {
+            assert_eq!(
+                pump(&mut client, &mut server).1,
+                [
+                    Event::Head {
+                        id,
+                        answer: Ok(None)
+                    },
+                    Event::Fenced { hello }
+                ]
+            );
+        } else {
+            assert_eq!(
+                pump(&mut client, &mut server).1,
+                [Event::Head {
+                    id,
+                    answer: Ok(None)
+                }]
+            );
+            assert!(!server.is_finished());
+            server.fenced(Some(fenced_end(hello)));
+            assert_eq!(pump(&mut client, &mut server).1, [Event::Fenced { hello }]);
+        }
+        assert!(server.is_finished());
+    }
+}
+
+#[test]
+fn a_fenced_connection_without_its_end_ends_at_once_without_one() {
+    let (mut client, mut server) = connected();
+    client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    server.fence();
+    server.fenced(None);
+    assert!(server.is_finished());
+    answering(requests.pop().unwrap()).give(&mut server, Answer::Head(None));
+    assert_eq!(sent(&mut server), []);
+    assert!(matches!(client.eof(), Err(Error::Truncated)));
+}
+
+#[test]
+fn a_connection_closed_before_it_is_fenced_ends_with_the_first_reason() {
+    let (mut client, mut server) = connected();
+    client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    server.close(Reason::Shutdown);
+    server.fence();
+    server.fenced(Some(fenced_end(jiff::Timestamp::UNIX_EPOCH)));
+    server.unavailable(answering(requests.pop().unwrap()).reply);
+    let messages = sent(&mut server);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(end_reason(&messages[1]), Some(v1::end::Reason::Shutdown));
+    assert!(server.is_finished());
+}
+
+#[test]
+fn unavailable_is_sent_without_a_mac() {
+    let (mut client, mut server) = connected();
+    let id = client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    server.unavailable(answering(requests.pop().unwrap()).reply);
+    let messages = sent(&mut server);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0],
+        failure_response_of(id, v1::failure::Reason::Unavailable)
+    );
+}
+
+fn failure_response_of(id: u64, reason: v1::failure::Reason) -> v1::IngestServerMessage {
+    response(
+        id,
+        v1::ingest_response::Body::Failure(v1::Failure {
+            reason: reason.into(),
+            retry_after_ms: 0,
+        }),
+    )
+}
+
+#[test]
+fn an_answer_is_sent_as_its_worker_made_it_then_its_mac() {
+    let (mut client, mut server) = connected();
+    client.head(Path::new("/a")).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let answering = answering(requests.pop().unwrap());
+    let answer = answering.authenticated(Answer::Head(Some(head(2))));
+    let mut expected = Vec::new();
+    taipe_wire::message::write_encoded(&mut expected, answer.message()).unwrap();
+    write_message(&mut expected, &mac_message(answer.tag())).unwrap();
+    server.answer(answering.reply, answer);
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    assert_eq!(out, expected);
 }
 
 fn line() -> impl Strategy<Value = Line> {
@@ -905,6 +1385,7 @@ fn the_client_is_done_after_a_message_it_cannot_decode() {
             body: Some(v1::ingest_server_message::Body::End(v1::End {
                 reason: v1::end::Reason::Done.into(),
                 retry_after_ms: 0,
+                fencing_hello_ns: 0,
             })),
         },
     )
@@ -958,7 +1439,7 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     bytes.extend(signed(&[head_request(2), mac()]));
     server.push(&bytes);
     assert!(server.next_request(start).unwrap().is_none());
-    other.answer_append(reply, Ok(Appended::Committed(head(1))));
+    other.unavailable(reply);
     assert_eq!(budget.used(), 0);
     let answers = sent(&mut server);
     let waits: Vec<u32> = answers.iter().filter_map(busy_ms).collect();
@@ -999,7 +1480,7 @@ fn full_appends(ids: std::ops::Range<u64>) -> Vec<u8> {
     ids.flat_map(|id| one_line_append(id, &line)).collect()
 }
 
-fn read_all(server: &mut IngestServer) -> Vec<AppendReply> {
+fn read_all(server: &mut IngestServer) -> Vec<Reply> {
     let mut replies = Vec::new();
     while let Some(request) = server.next_request(Instant::now()).unwrap() {
         let Request::Append { reply, .. } = request else {
@@ -1030,13 +1511,13 @@ fn a_connections_part_of_the_budget_shrinks_as_others_hold_some() {
     assert_eq!(budget.holders(), 2);
 
     for reply in held.drain(..2) {
-        first.answer_append(reply, Ok(Appended::Committed(head(1))));
+        first.unavailable(reply);
     }
     assert!(
         read_all(&mut first).is_empty(),
         "beside another, its part is a third"
     );
-    first.answer_append(held.remove(0), Ok(Appended::Committed(head(1))));
+    first.unavailable(held.remove(0));
     assert_eq!(read_all(&mut first).len(), 1);
     assert_eq!(refused(&mut first) + refused(&mut second), 0);
 }
@@ -1056,7 +1537,7 @@ fn a_connection_holding_some_is_read_only_while_two_of_the_largest_requests_fit(
     assert_eq!(budget.used(), used);
     assert!(server.next_request(Instant::now()).unwrap().is_none());
     assert!(!server.wants_input());
-    server.answer_head(reply, Ok(None));
+    server.unavailable(reply);
     assert!(matches!(
         server.next_request(Instant::now()).unwrap(),
         Some(Request::Append { .. })
@@ -1073,7 +1554,7 @@ fn an_empty_append_leaves_no_holder_behind() {
     let replies = read_all(&mut server);
     assert_eq!(replies.len(), 2);
     for reply in replies {
-        server.answer_append(reply, Ok(Appended::Committed(head(1))));
+        server.unavailable(reply);
     }
     assert_eq!((budget.used(), budget.holders()), (0, 0));
 }
@@ -1088,7 +1569,7 @@ fn a_live_line_finds_room_however_many_connections_backfill() {
     });
     let mut held = Vec::new();
     loop {
-        let read: Vec<AppendReply> = backfills
+        let read: Vec<Reply> = backfills
             .iter_mut()
             .filter_map(
                 |server| match server.next_request(Instant::now()).unwrap() {
@@ -1114,31 +1595,36 @@ fn a_live_line_finds_room_however_many_connections_backfill() {
 
 #[test]
 fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
-    let (mut client, mut server) = connected();
+    let budget = budget(LINE_COST + "/a".len() as u64);
+    let mut other = sharing(&budget);
+    other.push(&signed(&[head_request(0), mac()]));
+    let held = other.next_request(Instant::now()).unwrap();
+    assert!(held.is_some());
+    let mut client = IngestClient::new(LIMITS, connection_keys());
+    let mut server = sharing(&budget);
     let id = client.head(Path::new("/a")).unwrap();
-    let (requests, _) = pump(&mut client, &mut server);
-    let [Request::Head { reply, .. }] = <[Request; 1]>::try_from(requests).unwrap() else {
-        panic!("not a head");
-    };
-    let busy = Failure::Busy {
-        retry_after_ms: 1234,
-    };
-    server.answer_head(reply, Err(busy));
+    let (_, mut events) = pump(&mut client, &mut server);
     server.close(Reason::Busy {
         retry_after_ms: 4321,
     });
-    let (_, events) = pump(&mut client, &mut server);
+    events.extend(pump(&mut client, &mut server).1);
+    let [
+        Event::Head {
+            id: answered,
+            answer: Err(Failure::Busy { retry_after_ms }),
+        },
+        end,
+    ] = <[Event; 2]>::try_from(events).unwrap()
+    else {
+        panic!("not a busy head and an end");
+    };
+    assert_eq!(answered, id);
+    assert!((500..1500).contains(&retry_after_ms), "{retry_after_ms}");
     assert_eq!(
-        events,
-        [
-            Event::Head {
-                id,
-                answer: Err(busy)
-            },
-            Event::End(Reason::Busy {
-                retry_after_ms: 4321
-            })
-        ]
+        end,
+        Event::End(Reason::Busy {
+            retry_after_ms: 4321
+        })
     );
 }
 
@@ -1461,17 +1947,17 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
     client.head(Path::new("/c")).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
-        Request::Head { reply: r1, .. },
-        Request::Append { reply: r2, .. },
-        Request::Head { reply: r3, .. },
+        r1 @ Request::Head { .. },
+        r2 @ Request::Append { .. },
+        r3 @ Request::Head { .. },
     ] = <[Request; 3]>::try_from(requests).unwrap()
     else {
         panic!("not head, append, head");
     };
-    server.answer_head(r3, Ok(None));
-    server.abandon_append(r2);
+    answering(r3).give(&mut server, Answer::Head(None));
+    server.abandon(answering(r2).reply);
     assert_eq!(pump(&mut client, &mut server).1, []);
-    server.answer_head(r1, Ok(None));
+    answering(r1).give(&mut server, Answer::Head(None));
     assert_eq!(
         pump(&mut client, &mut server).1,
         [
@@ -1492,10 +1978,10 @@ fn a_request_left_unanswered_keeps_the_reason_the_connection_was_closed_with() {
     let Some(Request::Head { reply, .. }) = requests.pop() else {
         panic!("no head");
     };
-    server.close(Reason::Fenced);
-    server.abandon_head(reply);
+    server.close(Reason::Shutdown);
+    server.abandon(reply);
     assert_eq!(
         pump(&mut client, &mut server).1,
-        [Event::End(Reason::Fenced)]
+        [Event::End(Reason::Shutdown)]
     );
 }

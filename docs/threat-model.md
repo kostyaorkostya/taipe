@@ -148,18 +148,26 @@ opens no database ([ADR 0023](decisions/0023-front-worker-split.md)). Its
 worker runs a request only if the client MAC'd it under the connection's
 request key, which no front holds, and the ACL server vouched for it by
 the connection, and takes the identity and topic from the voucher
-([ADR 0034](decisions/0034-a-key-holder-per-group.md)). A compromised
-front therefore cannot make up a request or alter one, act as an identity
-that has not connected, or reach a topic or capability the identity
-lacks. It still reads every connection's traffic and makes every answer
-its clients read. It can drop, delay and withhold requests, and pass a
-withheld one on at any later time while its group runs. It can have the
-worker run a request the ACL server vouched for again: an append then
-comes back `Duplicate` or `Conflict`, and a query runs again until its
-voucher expires. It cannot reach the database files, the host's network beyond
-its listener or the other service's worker, and it cannot decrypt frames
-recorded before the compromise, since both ends replace their keys after
-every frame.
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). The worker MACs
+under the connection's response key, which no front holds either, every
+answer a client acts on that does not leave a request's outcome unknown,
+and a client acts on no answer without its MAC but a few that leave the
+outcome unknown, such as busy ([spec/wire.md](spec/wire.md)). A
+compromised front therefore cannot make up a request or alter one, act
+as an identity that has not connected, or reach a topic or capability
+the identity lacks. It cannot forge or alter an acknowledgement, a head,
+`Corrupt`, a denial, a fencing, a hit, a doc or the limits a client
+keeps, nor make a collector exit or stop sending a stream. It still
+reads every connection's traffic, and with an answer of those few can
+make a client send again or reconnect, or make the query CLI give up a
+request, as cutting the connection can. It can drop, delay and withhold
+requests, and pass a withheld one on at any later time while its group
+runs. It can have the worker run a request the ACL server vouched for
+again: an append then comes back `Duplicate` or `Conflict`, and a query
+runs again until its voucher expires. It cannot reach the database
+files, the host's network beyond its listener or the other service's
+worker, and it cannot decrypt frames recorded before the compromise,
+since both ends replace their keys after every frame.
 
 A front holds the server's public keys and neither a private key, the
 ticket key, the voucher key nor the connection-key root, so it cannot
@@ -196,28 +204,32 @@ does not reach it
 Reads the control database and nothing else. It holds its group's ticket
 key and no server key, so it reads the client key, timestamp and hash of
 each hello its front asks it to admit, and cannot take the server's keys.
-It can answer its own front wrongly, and on the ingest listener end any
-collector connection of its front with `FENCED`, making the collector
-exit; it cannot issue an identity, grant a capability or
-answer the other front. It holds its group's voucher key, so it can
-vouch for a request its client sent as another identity or on another
-topic than the connection's, and vouch for one id twice. It holds no
-request key, so it cannot make up a request. Only the admin server,
+It can answer its own front wrongly; it cannot issue an identity, grant
+a capability or answer the other front. It holds its group's voucher
+key, so it can vouch for a request its client sent as another identity
+or on another topic than the connection's, and vouch for one id twice.
+With a denial or a fence voucher it can have the worker deny any request
+of its front's clients and, on the ingest listener, end any collector
+connection of its front with `FENCED`, either of which makes the
+collector exit. It holds no request or response key, so it cannot make
+up a request or forge any other answer. Only the admin server,
 behind the admin socket, changes the registry.
 
 ### Compromised key holder
 
 Holds the server's private keys, its group's ticket key and its group's
-connection-key root, from which every connection's request key derives,
-so a compromised one gives what a leaked server key gives (see Later leak
-of a static key), and more. It can mint a ticket for any client key it knows,
-which any hello from that identity reveals, act as that identity, and on
-the ingest listener fence the identity's live collector. It writes every
-reply, derives every connection's transport keys and draws its mask
-seed, so it can disclose any connection's traffic to whoever records the
-wire. It opens no file and no database, has no network, and the only
-process it serves is its front. Besides what the starter hands it, it
-decodes only what its front sends
+connection-key root, from which every connection's request and response
+keys derive, so a compromised one gives what a leaked server key gives
+(see Later leak of a static key), and more. It can mint a ticket for any
+client key it knows, which any hello from that identity reveals, act as
+that identity, and on the ingest listener fence the identity's live
+collector. It writes every reply, derives every connection's transport
+keys and draws its mask seed, so it can disclose any connection's
+traffic to whoever records the wire, and with its front or whoever is on
+the path forge any answer on any connection, a denial or a fencing that
+makes a collector exit included. It opens no file and no database, has
+no network, and the only process it serves is its front. Besides what
+the starter hands it, it decodes only what its front sends
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Compromised worker, indexer or verifier
@@ -230,7 +242,7 @@ the process that parses hostile input; it writes indexes, which can be
 rebuilt, and reads logs, which it cannot change. The verifier parses the
 same input again and writes nothing. A worker holds its group's voucher
 key and connection-key root, which give it no request it does not
-already run.
+already run and no answer it does not already make.
 
 ### Hostile content in session logs
 
@@ -288,7 +300,7 @@ collide with one whose streams the logs still hold
 
 - Timing and volume patterns, and the TCP and IP layers.
 - The traffic through a compromised front, of whatever topic: it reads
-  every connection's requests and answers, and makes the answers.
+  every connection's requests and answers.
 - A backup altered before a restore: a full restore checks it against
   itself, not against anything the server kept.
 - Tampering by someone who can write the databases: the chains detect

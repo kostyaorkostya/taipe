@@ -146,7 +146,7 @@ impl<S: Stream> Connection<S> {
         )?;
         write_by(&mut stream, &hello, deadline)?;
         let mut chunk = vec![0; READ_CHUNK];
-        let (transport, limits, key) = loop {
+        let (transport, limits, keys) = loop {
             let read = read_by(&mut stream, &mut chunk, deadline)?;
             if read == 0 {
                 return Err(ConnectError::Closed);
@@ -159,7 +159,7 @@ impl<S: Stream> Connection<S> {
         Ok(Self {
             stream,
             transport,
-            client: QueryClient::new(limits, key),
+            client: QueryClient::new(limits, keys),
             plain: Vec::new(),
             chunk,
         })

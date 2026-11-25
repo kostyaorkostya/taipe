@@ -21,8 +21,13 @@ use taipe_core::registry::PublicKey;
 use taipe_core::search::{
     After, Cursor, EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry, Snippet,
 };
+use taipe_proto::query::v1::{
+    self, QueryServerMessage, failure, query_response, query_server_message,
+};
+use taipe_wire::auth::ResponseKey;
+use taipe_wire::message::{write_encoded, write_message};
 use taipe_wire::noise::{ServerKey, Transport};
-use taipe_wire::query::{Failure, Limits, QueryServer, Reason, SearchArgs, ShowArgs};
+use taipe_wire::query::{self as wire, Failure, Limits, QueryServer, Reason, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -40,6 +45,9 @@ enum Script {
     Search(Result<Page, Failure>),
     /// Answers a show.
     Show(Result<Shown, Failure>),
+    /// Reads the request, then sends these bytes as the server's messages,
+    /// and closes the connection.
+    Raw(Vec<u8>),
 }
 
 /// What the server read.
@@ -115,6 +123,9 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
     if let Script::Watch(answer) = script {
         return watch(stream, answer, read);
     }
+    if let Script::Raw(messages) = script {
+        return raw(stream, messages);
+    }
     if let Script::Cut = script {
         if let Some(handshake) = testing::hello(&mut stream, &key) {
             Server::accept(stream, handshake).request();
@@ -124,14 +135,56 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
     testing::serve(stream, &key, |request, queries| match (request, script) {
         (Request::Search { search, reply }, Script::Search(answer)) => {
             read.lock().unwrap().push(Seen::Search(search));
-            queries.answer_search(reply, answer.clone());
+            reply.search(queries, answer.clone());
         }
         (Request::Show { show, reply }, Script::Show(answer)) => {
             read.lock().unwrap().push(Seen::Show(show));
-            queries.answer_show(reply, answer.clone());
+            reply.show(queries, answer.clone());
         }
         (request, _) => panic!("unscripted {request:?}"),
     });
+}
+
+/// Serves one connection on `stream` as [`Script::Raw`] says.
+fn raw(mut stream: UnixStream, messages: &[u8]) {
+    let Some(answered) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
+        return;
+    };
+    let (mut transport, reply) = answered.into_parts();
+    stream.write_all(&reply).unwrap();
+    let mut queries = QueryServer::new(testing::LIMITS);
+    let mut chunk = vec![0; 1 << 16];
+    while queries.next_request().unwrap().is_none() {
+        let len = stream.read(&mut chunk).unwrap();
+        transport.push(&chunk[..len]);
+        let mut plain = Vec::new();
+        transport.open(&mut plain).unwrap();
+        queries.push(&plain);
+    }
+    let mut sealed = Vec::new();
+    transport.seal(messages, &mut sealed).unwrap();
+    stream.write_all(&sealed).unwrap();
+}
+
+/// Returns the server's messages that fail the first request with
+/// `reason`, then end the connection, none with a `Mac`.
+fn failed(reason: failure::Reason) -> Vec<u8> {
+    let mut messages = Vec::new();
+    let failure = v1::Failure {
+        reason: reason.into(),
+        ..v1::Failure::default()
+    };
+    let response = v1::QueryResponse {
+        id: 0,
+        body: Some(query_response::Body::Failure(failure)),
+    };
+    for body in [
+        query_server_message::Body::Response(response),
+        query_server_message::Body::End(Reason::Done.into()),
+    ] {
+        write_message(&mut messages, &QueryServerMessage { body: Some(body) }).unwrap();
+    }
+    messages
 }
 
 /// Serves one connection on `stream` as [`Script::Watch`] says.
@@ -161,7 +214,7 @@ fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Ve
                 panic!("unscripted {request:?}");
             };
             read.lock().unwrap().push(Seen::Search(search));
-            queries.answer_search(reply, answer.clone());
+            reply.search(&mut queries, answer.clone());
             send(&mut queries, &mut transport, &mut stream).unwrap();
         }
     }
@@ -527,4 +580,44 @@ fn a_server_busy_without_a_wait_is_asked_a_bounded_number_of_times() {
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert!(ran.err.contains("busy"), "{}", ran.err);
     assert!(fake.waited.len() <= 120, "{} attempts", fake.waited.len());
+}
+
+#[test]
+fn a_deadline_sent_without_a_mac_prints_the_clis_hint_and_is_not_sent_again() {
+    let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Deadline))]);
+    let ran = run(&mut fake, &["search", "slow"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(ran.err.contains("narrow it"), "{}", ran.err);
+    assert_eq!(fake.waited, Vec::<Duration>::new());
+    assert_eq!(fake.scripts.len(), 0);
+}
+
+#[test]
+fn an_unsupported_request_sent_without_a_mac_prints_the_clis_text() {
+    let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Unsupported))]);
+    let ran = run(&mut fake, &["search", "newer"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err.contains("does not know this request"),
+        "{}",
+        ran.err
+    );
+}
+
+#[test]
+fn a_denial_sent_without_a_mac_fails_the_connection_rather_than_saying_denied() {
+    let denied = wire::Answer::Denied
+        .authenticate(&ResponseKey::new([0; ResponseKey::LEN].into()), 0, &[0; 32])
+        .unwrap();
+    let mut messages = Vec::new();
+    write_encoded(&mut messages, denied.message()).unwrap();
+    let mut fake = Fake::new([Script::Raw(messages)]);
+    let ran = run(&mut fake, &["search", "forged"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err.contains("the connection to archive:4434 failed"),
+        "{}",
+        ran.err
+    );
+    assert!(!ran.err.contains("denied"), "{}", ran.err);
 }

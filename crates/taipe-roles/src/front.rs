@@ -26,7 +26,7 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_ipc::{Client, Unanswered};
-use taipe_wire::auth::{ConnectionId, Ticket, Voucher};
+use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
 use tracing::{debug, warn};
@@ -607,11 +607,11 @@ enum Admission {
 }
 
 /// Each connection whose ticket is with the ACL server or was accepted, with
-/// the token that fencing it cancels, and the channel to the ACL server,
-/// with the `Admit`s on it whose answers are not taken yet.
+/// what fencing it sets, and the channel to the ACL server, with the
+/// `Admit`s on it whose answers are not taken yet.
 struct Fences {
     acl: Client<Acl>,
-    connections: RefCell<HashMap<ConnectionId, CancelToken>>,
+    connections: RefCell<HashMap<ConnectionId, Rc<Fence>>>,
     /// How many `Admit`s and `Authorize`s were asked: each call's number,
     /// in the order the calls are made, which is the order of their answers.
     calls: Cell<u64>,
@@ -658,28 +658,34 @@ impl Fences {
 
     /// Lists `connection` before its ticket is passed on, so that an answer
     /// fencing it finds it whichever of the two answers is taken first.
-    fn listed(&self, connection: ConnectionId) -> CancelToken {
-        let fence = CancelToken::new();
+    fn listed(&self, connection: ConnectionId) -> Rc<Fence> {
+        let fence = Rc::new(Fence {
+            token: CancelToken::new(),
+            voucher: Cell::new(None),
+        });
         self.connections
             .borrow_mut()
-            .insert(connection, fence.clone());
+            .insert(connection, Rc::clone(&fence));
         fence
     }
 
     /// Takes the ACL server's `answer` to the ticket of `connection`, listed
-    /// with `fence`: cancels the fence of each connection an acceptance
-    /// fences, and keeps `connection` listed only if it is accepted.
+    /// with `fence`: fences each connection an acceptance gives a fence
+    /// voucher for, and keeps `connection` listed only if it is accepted.
     fn admitted(
         self: &Rc<Self>,
         connection: ConnectionId,
-        fence: CancelToken,
+        fence: Rc<Fence>,
         answer: Result<Result<Admitted, Refused>, taipe_ipc::Error>,
     ) -> Result<Result<Admission, Refused>, taipe_ipc::Error> {
         let admission = match answer {
-            Ok(Ok(Admitted::Accepted { identity, fenced })) => {
+            Ok(Ok(Admitted::Accepted { identity, fences })) => {
                 let connections = self.connections.borrow();
-                for fence in fenced.iter().filter_map(|fenced| connections.get(fenced)) {
-                    fence.clone().cancel();
+                for voucher in fences {
+                    if let Some(fence) = connections.get(&voucher.connection) {
+                        fence.voucher.set(Some(voucher));
+                        fence.token.clone().cancel();
+                    }
                 }
                 return Ok(Ok(Admission::Accepted {
                     identity,
@@ -699,12 +705,18 @@ impl Fences {
     }
 }
 
+/// What fencing a connection sets: its fence voucher, then its token.
+struct Fence {
+    token: CancelToken,
+    voucher: Cell<Option<FenceVoucher>>,
+}
+
 /// A connection the ACL server recorded, until it is dropped, which tells
 /// the ACL server that it closed.
 pub(crate) struct Recorded {
     fences: Rc<Fences>,
     connection: ConnectionId,
-    fence: CancelToken,
+    fence: Rc<Fence>,
 }
 
 impl Recorded {
@@ -713,9 +725,14 @@ impl Recorded {
         self.connection
     }
 
-    /// Returns once the ACL server has fenced the connection.
-    pub async fn fenced(&self) {
-        self.fence.clone().wait().await;
+    /// Returns the fence voucher the ACL server gave for the connection,
+    /// once it has fenced it.
+    pub async fn fenced(&self) -> FenceVoucher {
+        self.fence.token.clone().wait().await;
+        self.fence
+            .voucher
+            .get()
+            .expect("a fence's token is cancelled only once its voucher is set")
     }
 }
 
@@ -1203,7 +1220,7 @@ pub(crate) struct Connection<S> {
 impl<S: Session> Connection<S> {
     /// How long the last message of a connection cut short may take to
     /// write: about what a socket with room takes at once.
-    const CUT_WRITE: Duration = Duration::from_millis(100);
+    pub(crate) const CUT_WRITE: Duration = Duration::from_millis(100);
 
     pub fn new(server: S, transport: Transport, reply: Vec<u8>) -> Self {
         Self {
@@ -1352,7 +1369,7 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::TestCaseError;
     use taipe_ipc::{IncarnationId, Monotonic};
-    use taipe_wire::auth::{ConnectionKeyRoot, RequestKey, TicketKey};
+    use taipe_wire::auth::{ConnectionKeyRoot, ConnectionKeys, TicketKey, VoucherKey};
     use taipe_wire::ingest::{self, Budget, IngestServer, Reason};
     use taipe_wire::noise::{self, ClientHandshake, ServerKey};
     use taipe_wire::query;
@@ -1437,10 +1454,17 @@ mod tests {
             .expect("the ACL server is told within the limit")
     }
 
+    /// The timestamp of the fencing hello in the answers of [`accepted`].
+    const HELLO: u64 = 1_700_000_000_000_000_000;
+
     fn accepted(fenced: Vec<ConnectionId>) -> Admitted {
+        let key = VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]));
         Admitted::Accepted {
             identity: IdentityId([7; 16]),
-            fenced,
+            fences: fenced
+                .into_iter()
+                .map(|connection| key.fence(connection, HELLO))
+                .collect(),
         }
     }
 
@@ -1458,8 +1482,16 @@ mod tests {
         let newer = fences.listed(NEWER);
         let newer = recorded(fences.admitted(NEWER, newer, Ok(Ok(accepted(vec![OLDER])))));
         let older = recorded(fences.admitted(OLDER, older, Ok(Ok(accepted(Vec::new())))));
-        assert!(older.fence.is_cancelled());
-        assert!(!newer.fence.is_cancelled());
+        assert!(older.fence.token.is_cancelled());
+        assert_eq!(
+            older
+                .fence
+                .voucher
+                .get()
+                .map(|voucher| (voucher.connection, voucher.hello)),
+            Some((OLDER, HELLO))
+        );
+        assert!(!newer.fence.token.is_cancelled());
         drop(older);
         drop(newer);
         assert!(fences.connections.borrow().is_empty());
@@ -1484,7 +1516,7 @@ mod tests {
                 newer,
                 Ok(Ok(accepted(vec![OLDER]))),
             )));
-            assert!(!fence.is_cancelled());
+            assert!(!fence.token.is_cancelled());
         }
         assert_eq!(told_closed(&closed, 3).await, [NEWER; 3]);
     }
@@ -1563,7 +1595,10 @@ mod tests {
         );
         fences.admitting.borrow_mut().remove(&admit);
         fences.taken.notify_all();
-        assert_eq!(refused.await.unwrap().unwrap_err(), Unauthorized::Refused);
+        assert!(matches!(
+            refused.await.unwrap().unwrap_err(),
+            Unauthorized::Refused
+        ));
     }
 
     #[compio::test]
@@ -1574,20 +1609,25 @@ mod tests {
         let admit = fences.number();
         fences.admitting.borrow_mut().insert(admit);
         let answer = compio::time::timeout(Duration::from_secs(10), refused).await;
-        assert_eq!(answer.unwrap().unwrap().unwrap_err(), Unauthorized::Refused);
+        assert!(matches!(
+            answer.unwrap().unwrap().unwrap_err(),
+            Unauthorized::Refused
+        ));
     }
 
     #[compio::test]
     async fn an_answer_other_than_a_refusal_waits_for_no_admit() {
-        let (fences, _asked, driver) = authorizing(Err(Unauthorized::Denied)).await;
+        let key = VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]));
+        let denial = key.deny(OLDER, taipe_wire::auth::Method::Append, 1, [7; 32]);
+        let (fences, _asked, driver) = authorizing(Err(Unauthorized::Denied(denial))).await;
         driver.detach();
         let admit = fences.number();
         fences.admitting.borrow_mut().insert(admit);
         let answer = compio::time::timeout(Duration::from_secs(10), fences.authorize(authorize(1)));
-        assert_eq!(
+        assert!(matches!(
             answer.await.unwrap().unwrap().unwrap_err(),
-            Unauthorized::Denied
-        );
+            Unauthorized::Denied(_)
+        ));
     }
 
     const LIMITS: ingest::Limits = ingest::Limits {
@@ -1649,7 +1689,7 @@ mod tests {
     async fn established_while_stopping<L: noise::Limits>(
         front: &impl Front,
         (mut client, transport, reply): (ClientHandshake<L>, Transport, Vec<u8>),
-    ) -> (L, RequestKey, Vec<u8>) {
+    ) -> (L, ConnectionKeys, Vec<u8>) {
         let (fences, _closed) = fences().await;
         let listed = fences.listed(OLDER);
         let recorded = recorded(fences.admitted(OLDER, listed, Ok(Ok(accepted(Vec::new())))));
@@ -1724,7 +1764,8 @@ mod tests {
 
     fn fenced() -> IngestServer {
         let mut fenced = session();
-        fenced.close(Reason::Fenced);
+        fenced.fence();
+        fenced.fenced(Some(ingest::fenced(&root().response_key(OLDER), HELLO)));
         fenced
     }
 

@@ -143,7 +143,7 @@ impl Dialer {
                 }
             }
         };
-        let (transport, announced, key) =
+        let (transport, announced, keys) =
             timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
                 UploadError::Ended(
                     "the server did not answer the hello: is the credential's server key its key, \
@@ -160,7 +160,7 @@ impl Dialer {
         let live = Live {
             stream,
             transport,
-            client: IngestClient::new(announced, key),
+            client: IngestClient::new(announced, keys),
             plain: Vec::new(),
         };
         Ok((live, limits))
@@ -257,6 +257,7 @@ impl Upload for Server {
                     Err(AppendFailure::Failure(failure)) => failure.try_into(),
                 },
                 Event::End(reason) => Err(self.ended(reason)),
+                Event::Fenced { hello } => Err(UploadError::Fenced { hello }),
             }
         })
     }
@@ -280,11 +281,11 @@ impl Upload for Server {
                 let event = timeout(self.answer_wait, live.next_event())
                     .await
                     .map_err(|_| UploadError::Ended("no end in time".into()))??;
-                if let Event::End(reason) = event {
-                    return match reason {
-                        Reason::Done => Ok(()),
-                        other => Err(self.ended(other)),
-                    };
+                match event {
+                    Event::End(Reason::Done) => return Ok(()),
+                    Event::End(other) => return Err(self.ended(other)),
+                    Event::Fenced { hello } => return Err(UploadError::Fenced { hello }),
+                    Event::Head { .. } | Event::Append { .. } => {}
                 }
             }
         })
@@ -314,8 +315,6 @@ impl TryFrom<Failure> for Answer {
 impl From<Reason> for UploadError {
     fn from(reason: Reason) -> Self {
         match reason {
-            Reason::Fenced => Self::Fenced,
-            Reason::Denied => Self::Denied,
             Reason::Busy { retry_after_ms } => Self::Busy(Dialer::named_wait(retry_after_ms)),
             other => Self::Ended(format!("the server ended the connection: {other:?}")),
         }
@@ -353,11 +352,17 @@ mod tests {
 
     use compio::net::TcpListener;
     use taipe_core::log::{Corrupt, Digest, Head, Line};
-    use taipe_wire::auth::RequestKey;
-    use taipe_wire::ingest::{Budget, IngestServer, Request};
+    use taipe_proto::ingest::v1::{
+        self, IngestServerMessage, ingest_response, ingest_server_message,
+    };
+    use taipe_wire::auth::Sent;
+    use taipe_wire::auth::{Authenticated, ConnectionKeys, RequestKey, ResponseKey};
+    use taipe_wire::ingest::{Budget, IngestServer, Reply, Request};
+    use taipe_wire::message::{write_encoded, write_message};
     use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys};
 
     use super::*;
+    use crate::service::{Exit, RunError};
 
     const SERVER: [u8; 32] = [42; 32];
     const LIMITS: ingest::Limits = ingest::Limits {
@@ -402,7 +407,10 @@ mod tests {
                         &reached.hello,
                         &reached.candidates,
                         limits,
-                        &RequestKey::new([3; RequestKey::LEN].into()),
+                        &ConnectionKeys {
+                            request: RequestKey::new([3; RequestKey::LEN].into()),
+                            response: response_key(),
+                        },
                     )
                     .unwrap()
                     .expect("the collector's hello decrypts");
@@ -411,20 +419,41 @@ mod tests {
         }
     }
 
+    /// The response key every connection's reply announces.
+    fn response_key() -> ResponseKey {
+        ResponseKey::new([4; ResponseKey::LEN].into())
+    }
+
+    /// Writes `message`, which the server sends with a `Mac`, without it.
+    fn without_mac(out: &mut Vec<u8>, message: &Authenticated) {
+        write_encoded(out, message.message()).unwrap();
+    }
+
+    /// Writes the response that fails request `id` with `failure`.
+    fn failed(out: &mut Vec<u8>, id: u64, failure: Failure) {
+        let response = v1::IngestResponse {
+            id,
+            body: Some(ingest_response::Body::Failure(failure.into())),
+        };
+        let body = Some(ingest_server_message::Body::Response(response));
+        write_message(out, &IngestServerMessage { body }).unwrap();
+    }
+
     /// Serves one connection from `listener` with a reply announcing
     /// `limits`, then as an ingest server that `step` drives before each
-    /// read, until the collector leaves.
+    /// read, until the collector leaves. What `step` writes to its second
+    /// argument is sent before the server's own output.
     async fn serve(
         listener: TcpListener,
         limits: ingest::Limits,
-        mut step: impl FnMut(&mut IngestServer),
+        mut step: impl FnMut(&mut IngestServer, &mut Vec<u8>),
     ) {
         let (mut stream, answered) = hello(&listener, &limits).await;
         let (mut transport, mut out) = answered.into_parts();
         let mut server = IngestServer::new(limits, Budget::new(1 << 30, Duration::from_secs(1)));
         loop {
-            step(&mut server);
             let mut plain = Vec::new();
+            step(&mut server, &mut plain);
             server.drain_output(&mut plain);
             transport.seal(&plain, &mut out).unwrap();
             let BufResult(written, _) = stream.write_all(out).await;
@@ -460,7 +489,7 @@ mod tests {
         let serving = compio::runtime::spawn(async move {
             let (first, _) = listener.accept().await.unwrap();
             drop(first);
-            serve(listener, LIMITS, |_| {}).await;
+            serve(listener, LIMITS, |_, _| {}).await;
         });
         let mut dialer = dialer(address);
         dialer.backoff = Duration::from_millis(600);
@@ -541,13 +570,13 @@ mod tests {
     async fn a_busy_failure_naming_no_wait_or_a_huge_one_is_held_to_the_backoffs_bounds() {
         let (listener, address) = listener().await;
         let mut named = [0, u32::MAX].into_iter();
-        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server| {
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server, out| {
             while let Some(request) = server.next_request(Instant::now()).unwrap() {
-                let Request::Head { reply, .. } = request else {
+                let Request::Head { sent, .. } = request else {
                     panic!("the collector sent only heads");
                 };
                 let retry_after_ms = named.next().expect("the collector sent two heads");
-                server.answer_head(reply, Err(Failure::Busy { retry_after_ms }));
+                failed(out, sent.id, Failure::Busy { retry_after_ms });
             }
         }));
         let mut server = connect(address).await;
@@ -574,7 +603,7 @@ mod tests {
     /// dial.
     async fn ended_busy(retry_after_ms: u32) -> (UploadError, Duration) {
         let (listener, address) = listener().await;
-        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server| {
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server, _| {
             server.close(Reason::Busy { retry_after_ms });
         }));
         let mut server = connect(address).await;
@@ -609,7 +638,7 @@ mod tests {
     #[compio::test]
     async fn a_busy_end_while_finishing_keeps_the_held_wait_for_the_next_dial() {
         let (listener, address) = listener().await;
-        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server| {
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
             server.close(Reason::Busy {
                 retry_after_ms: u32::MAX,
             });
@@ -645,7 +674,7 @@ mod tests {
     #[compio::test]
     async fn a_server_that_goes_silent_leaves_the_answer_lost() {
         let (listener, address) = listener().await;
-        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_| {}));
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
         let mut server = connect(address).await;
         server.answer_wait = Duration::from_millis(100);
         server.head(Path::new("/head")).unwrap();
@@ -658,22 +687,25 @@ mod tests {
     #[compio::test]
     async fn answers_reach_the_collector_as_the_server_gave_them() {
         let (listener, address) = listener().await;
-        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server| {
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
             while let Some(request) = server.next_request(Instant::now()).unwrap() {
                 match request {
-                    Request::Head { reply, .. } => {
-                        server.answer_head(reply, Err(Failure::Unavailable));
+                    Request::Head { reply, .. } => server.unavailable(reply),
+                    Request::Append {
+                        path, sent, reply, ..
+                    } if path == "/corrupt" => {
+                        let answer = ingest::Answer::Corrupt(corrupt());
+                        server.answer(
+                            reply,
+                            answer.authenticate(&response_key(), sent.id, &sent.hash),
+                        );
                     }
-                    Request::Append { path, reply, .. } if path == "/corrupt" => {
-                        let digest = Digest::of(b"");
-                        let corrupt = Corrupt {
-                            claimed: digest,
-                            computed: digest,
-                        };
-                        server.answer_append(reply, Err(AppendFailure::Corrupt(corrupt)));
-                    }
-                    Request::Append { reply, .. } => {
-                        server.answer_append(reply, Err(Failure::Denied.into()));
+                    Request::Append { sent, reply, .. } => {
+                        let denied = ingest::Answer::Denied;
+                        server.deny(
+                            reply,
+                            denied.authenticate(&response_key(), sent.id, &sent.hash),
+                        );
                     }
                 }
             }
@@ -758,5 +790,168 @@ mod tests {
             "{error}"
         );
         drop(silent.await.unwrap());
+    }
+
+    fn corrupt() -> Corrupt {
+        let digest = Digest::of(b"");
+        Corrupt {
+            claimed: digest,
+            computed: digest,
+        }
+    }
+
+    /// Returns what a collector takes as the answer to one head from a
+    /// server on which `answer` answers it, writing what is sent before the
+    /// server's own output.
+    async fn answered(
+        answer: impl Fn(&mut IngestServer, Sent, Reply, &mut Vec<u8>) + 'static,
+    ) -> Result<Answer, UploadError> {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server, out| {
+            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+                let Request::Head { sent, reply, .. } = request else {
+                    panic!("the collector sent only a head");
+                };
+                answer(server, sent, reply, out);
+            }
+        }));
+        let mut server = connect(address).await;
+        server.head(Path::new("/head")).unwrap();
+        let answered = server.answer().await;
+        drop(server);
+        serving.await.unwrap();
+        answered
+    }
+
+    /// Asserts that `answered` lost the connection, for the collector to
+    /// connect again, rather than end it for good.
+    fn assert_lost(answered: Result<Answer, UploadError>) {
+        let error = answered.unwrap_err();
+        assert!(
+            matches!(error, UploadError::Ended(_)) && !error.is_final(),
+            "{error}"
+        );
+    }
+
+    #[compio::test]
+    async fn a_denial_sent_without_a_mac_loses_the_connection_rather_than_ending_the_collector() {
+        assert_lost(
+            answered(|server, sent, reply, out| {
+                let denied =
+                    ingest::Answer::Denied.authenticate(&response_key(), sent.id, &sent.hash);
+                without_mac(out, &denied);
+                server.abandon(reply);
+            })
+            .await,
+        );
+    }
+
+    #[compio::test]
+    async fn a_fence_sent_without_a_mac_loses_the_connection_rather_than_ending_the_collector() {
+        assert_lost(
+            answered(|server, _, reply, out| {
+                without_mac(out, &ingest::fenced(&response_key(), 1));
+                server.abandon(reply);
+            })
+            .await,
+        );
+    }
+
+    #[compio::test]
+    async fn a_corrupt_answer_sent_without_a_mac_loses_the_connection_and_leaves_no_stream() {
+        assert_lost(
+            answered(|server, sent, reply, out| {
+                let corrupt = ingest::Answer::Corrupt(corrupt());
+                without_mac(
+                    out,
+                    &corrupt.authenticate(&response_key(), sent.id, &sent.hash),
+                );
+                server.abandon(reply);
+            })
+            .await,
+        );
+    }
+
+    #[compio::test]
+    async fn a_denial_under_another_connections_response_key_loses_the_connection() {
+        assert_lost(
+            answered(|server, sent, reply, _| {
+                let other = ResponseKey::new([5; ResponseKey::LEN].into());
+                server.deny(
+                    reply,
+                    ingest::Answer::Denied.authenticate(&other, sent.id, &sent.hash),
+                );
+            })
+            .await,
+        );
+    }
+
+    #[compio::test]
+    async fn an_unsupported_request_loses_the_connection_rather_than_ending_the_collector() {
+        let answered = answered(|_, sent, reply, out| {
+            drop(reply);
+            failed(out, sent.id, Failure::Unsupported);
+        })
+        .await;
+        let error = answered.unwrap_err();
+        assert!(error.to_string().contains("does not support"), "{error}");
+        assert!(!error.is_final());
+    }
+
+    #[compio::test]
+    async fn a_denial_with_its_mac_ends_the_collector_as_denied() {
+        let error = answered(|server, sent, reply, _| {
+            let denied = ingest::Answer::Denied.authenticate(&response_key(), sent.id, &sent.hash);
+            server.deny(reply, denied);
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, UploadError::Denied), "{error}");
+        assert_eq!(RunError::Upload(error).exit(), Exit::Denied);
+    }
+
+    const FENCING_HELLO_NS: u64 = 1_700_000_000_123_456_789;
+
+    /// Serves one connection from `listener` that the server fences at once,
+    /// with an `End` its worker MAC'd.
+    async fn fencing(listener: TcpListener) {
+        serve(listener, LIMITS, |server, _| {
+            server.fence();
+            server.fenced(Some(ingest::fenced(&response_key(), FENCING_HELLO_NS)));
+        })
+        .await;
+    }
+
+    /// Asserts that `error` ends the collector as fenced by the hello sent at
+    /// [`FENCING_HELLO_NS`], and says when that hello was sent.
+    fn assert_fenced(error: UploadError) {
+        let hello = jiff::Timestamp::from_nanosecond(FENCING_HELLO_NS.into()).unwrap();
+        assert!(
+            matches!(error, UploadError::Fenced { hello: at } if at == hello),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&hello.to_string()), "{error}");
+        assert_eq!(RunError::Upload(error).exit(), Exit::Fenced);
+    }
+
+    #[compio::test]
+    async fn a_fence_with_its_mac_ends_the_collector_naming_the_fencing_hello() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(fencing(listener));
+        let mut server = connect(address).await;
+        server.head(Path::new("/head")).unwrap();
+        assert_fenced(server.answer().await.unwrap_err());
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_fence_with_its_mac_while_finishing_ends_the_collector_as_fenced() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(fencing(listener));
+        let mut server = connect(address).await;
+        assert_fenced(server.finish().await.unwrap_err());
+        drop(server);
+        serving.await.unwrap();
     }
 }

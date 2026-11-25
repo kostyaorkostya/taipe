@@ -5,27 +5,56 @@ use bytes::Bytes;
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 use taipe_core::log::{self, Appended, Corrupt, Line};
 use taipe_proto::ingest::v1::{
-    self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
-    ingest_request, ingest_response, ingest_server_message,
+    self, IngestClientMessage, IngestServerMessage, append_response, end, failure,
+    ingest_client_message, ingest_request, ingest_response, ingest_server_message,
 };
 
 use super::{
     AppendFailure, Error, Failure, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
     ShapeError, Violation, Wire, path_bytes,
 };
-use crate::auth::{Method, RequestKey};
-use crate::message::{self, MAX_MESSAGE, MessageReader, write_message};
+use crate::auth::{ConnectionKeys, MAC_LEN, Method};
+use crate::message::{self, Framed, MAX_MESSAGE, MessageReader, write_message};
+use crate::noise::HASH_LEN;
 
 /// The collector's end of one ingest connection.
+///
+/// It acts on a message the server sends with a `Mac` only once the `Mac`
+/// verifies under the connection's response key, and fails the connection
+/// on one that does not, or that is missing or out of place. The few that
+/// leave a request's outcome unknown arrive without a `Mac`
+/// (docs/spec/wire.md "Response MACs"): the front could have made them.
 pub struct IngestClient {
     reader: MessageReader,
     out: Vec<u8>,
     limits: Limits,
-    key: RequestKey,
+    keys: ConnectionKeys,
     next_id: u64,
-    pending: VecDeque<(u64, Kind)>,
+    pending: VecDeque<Pending>,
+    /// The message read whose `Mac` is still to arrive.
+    held: Option<Held>,
     finished: bool,
     ended: bool,
+}
+
+/// A request in flight: its id and method, and the hash of its messages
+/// as sent, which the `Mac` of its answer covers.
+struct Pending {
+    id: u64,
+    kind: Kind,
+    hash: [u8; HASH_LEN],
+}
+
+/// A message read that needs a `Mac`, with its bytes, prefix excluded.
+enum Held {
+    Response {
+        response: v1::IngestResponse,
+        bytes: Bytes,
+    },
+    End {
+        end: v1::End,
+        bytes: Bytes,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,9 +73,13 @@ pub enum Event {
         id: u64,
         answer: Result<Appended, AppendFailure>,
     },
-    /// The server's last message; requests still unanswered have an unknown
-    /// outcome.
+    /// The server's last message, sent without a `Mac`; requests still
+    /// unanswered have an unknown outcome.
     End(Reason),
+    /// The server's last message, with a `Mac`: a connection of the same
+    /// identity whose hello was sent at `hello`, by its client's clock, was
+    /// admitted.
+    Fenced { hello: jiff::Timestamp },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,17 +102,18 @@ impl IngestClient {
     const DATA_FIELD: u32 = 2;
     const DATA_BYTES_FIELD: u32 = 1;
 
-    /// Opens a connection whose reply announced `limits` and `key`, the key
-    /// its requests are MAC'd under.
+    /// Opens a connection whose reply announced `limits` and `keys`, the
+    /// keys its requests and its server's answers are MAC'd under.
     #[must_use]
-    pub fn new(limits: Limits, key: RequestKey) -> Self {
+    pub fn new(limits: Limits, keys: ConnectionKeys) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
             limits,
-            key,
+            keys,
             next_id: 0,
             pending: VecDeque::new(),
+            held: None,
             finished: false,
             ended: false,
         }
@@ -193,15 +227,7 @@ impl IngestClient {
         if self.ended {
             return Ok(None);
         }
-        let event = self
-            .reader
-            .next_message::<IngestServerMessage>()
-            .map_err(Error::from)
-            .and_then(|message| {
-                message
-                    .map(|message| self.receive(message).map_err(Error::from))
-                    .transpose()
-            });
+        let event = self.read_event();
         if event.is_err() {
             self.ended = true;
         }
@@ -222,19 +248,112 @@ impl IngestClient {
         }
     }
 
-    fn receive(&mut self, message: IngestServerMessage) -> Result<Event, Violation> {
-        match message.body.ok_or(Violation::UnknownBody)? {
-            ingest_server_message::Body::Response(response) => self.response(response),
+    fn read_event(&mut self) -> Result<Option<Event>, Error> {
+        while let Some(framed) = self.reader.next_framed::<IngestServerMessage>()? {
+            if let Some(event) = self.receive(framed)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the message `framed`: acts on one sent without a `Mac`, holds
+    /// any other until its `Mac`, and acts on the message held once its
+    /// `Mac` verifies.
+    fn receive(&mut self, framed: Framed<IngestServerMessage>) -> Result<Option<Event>, Violation> {
+        let bytes = framed.body();
+        let body = framed.message.body.ok_or(Violation::UnknownBody)?;
+        if let Some(held) = self.held.take() {
+            let ingest_server_message::Body::Mac(mac) = body else {
+                return Err(Violation::MacExpected);
+            };
+            let tag = <[u8; MAC_LEN]>::try_from(&mac.tag[..]).map_err(|_| Violation::MacLength)?;
+            return match held {
+                Held::Response { response, bytes } => {
+                    let pending = self
+                        .pending
+                        .front()
+                        .ok_or(Violation::Unsolicited { id: response.id })?;
+                    if !self.keys.response.verifies_response(
+                        pending.id,
+                        &pending.hash,
+                        &bytes,
+                        &tag,
+                    ) {
+                        return Err(Violation::Mac);
+                    }
+                    self.response(response).map(Some)
+                }
+                Held::End { end, bytes } => {
+                    if !self.keys.response.verifies_end(&bytes, &tag) {
+                        return Err(Violation::Mac);
+                    }
+                    Ok(Some(self.end(&end)))
+                }
+            };
+        }
+        let unauthenticated = Self::is_unauthenticated(&body);
+        match body {
+            ingest_server_message::Body::Mac(_) => Err(Violation::UnexpectedMac),
+            ingest_server_message::Body::Response(response) if unauthenticated => {
+                self.response(response).map(Some)
+            }
+            ingest_server_message::Body::End(end) if unauthenticated => Ok(Some(self.end(&end))),
+            ingest_server_message::Body::Response(response) => {
+                self.held = Some(Held::Response { response, bytes });
+                Ok(None)
+            }
             ingest_server_message::Body::End(end) => {
-                self.ended = true;
-                Ok(Event::End(end.into()))
+                self.held = Some(Held::End { end, bytes });
+                Ok(None)
             }
         }
     }
 
+    /// Returns whether the server sends `body` without a `Mac`.
+    fn is_unauthenticated(body: &ingest_server_message::Body) -> bool {
+        match body {
+            ingest_server_message::Body::Response(v1::IngestResponse {
+                body: Some(ingest_response::Body::Failure(failure)),
+                ..
+            }) => matches!(
+                failure::Reason::try_from(failure.reason),
+                Ok(failure::Reason::Busy
+                    | failure::Reason::Unavailable
+                    | failure::Reason::Unsupported)
+            ),
+            ingest_server_message::Body::End(end) => end.reason != end::Reason::Fenced as i32,
+            ingest_server_message::Body::Response(_) | ingest_server_message::Body::Mac(_) => false,
+        }
+    }
+
+    fn end(&mut self, end: &v1::End) -> Event {
+        self.ended = true;
+        let reason = match end::Reason::try_from(end.reason) {
+            Ok(end::Reason::Fenced) => {
+                let nanos = i128::from(end.fencing_hello_ns);
+                return Event::Fenced {
+                    hello: jiff::Timestamp::from_nanosecond(nanos)
+                        .expect("a u64 of nanoseconds since the epoch is a timestamp"),
+                };
+            }
+            Ok(end::Reason::Done) => Reason::Done,
+            Ok(end::Reason::Shutdown) => Reason::Shutdown,
+            Ok(end::Reason::Protocol) => Reason::Protocol,
+            Ok(end::Reason::Busy) => Reason::Busy {
+                retry_after_ms: end.retry_after_ms,
+            },
+            Ok(end::Reason::Unspecified) | Err(_) => Reason::Unspecified,
+        };
+        Event::End(reason)
+    }
+
     fn response(&mut self, response: v1::IngestResponse) -> Result<Event, Violation> {
         let id = response.id;
-        let Some(&(expected, kind)) = self.pending.front() else {
+        let Some(&Pending {
+            id: expected, kind, ..
+        }) = self.pending.front()
+        else {
             return Err(Violation::Unsolicited { id });
         };
         if id != expected {
@@ -290,12 +409,12 @@ impl IngestClient {
             Kind::Head => Method::Head,
             Kind::Append => Method::Append,
         };
-        let hash = blake3::hash(&self.out[start..]);
-        let mac = self.key.mac(method, id, hash.as_bytes());
+        let hash = *blake3::hash(&self.out[start..]).as_bytes();
+        let mac = self.keys.request.mac(method, id, &hash);
         self.send(ingest_client_message::Body::Mac(v1::Mac {
             tag: Bytes::copy_from_slice(&mac),
         }));
-        self.pending.push_back((id, kind));
+        self.pending.push_back(Pending { id, kind, hash });
         self.next_id += 1;
     }
 

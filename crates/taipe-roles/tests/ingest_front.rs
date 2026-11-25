@@ -2,7 +2,7 @@ use std::future::poll_fn;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::task::Poll;
 use std::thread;
@@ -34,8 +34,10 @@ use taipe_wire::ingest::{self as wire, AppendFailure, Event, Failure, IngestClie
 use taipe_wire::noise::{ClientHandshake, HelloReader, ServerKey, ServerKeys, Transport};
 use zeroize::Zeroizing;
 
+mod reported;
 mod support;
 
+use reported::Log;
 use support::{Arrivals, received};
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -303,9 +305,20 @@ async fn shake<S: AsyncRead + AsyncWrite>(stream: S, identity: IdentityId) -> Co
 /// Completes a handshake as `identity` on `stream` with a hello sent at
 /// `timestamp`.
 async fn shake_at<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    identity: IdentityId,
+    timestamp: jiff::Timestamp,
+) -> Collector<S> {
+    shake_sending(stream, identity, timestamp, None).await
+}
+
+/// Completes a handshake as [`shake_at`] does, with a client that sends up
+/// to `in_flight` requests at once, or as many as the reply announced.
+async fn shake_sending<S: AsyncRead + AsyncWrite>(
     mut stream: S,
     identity: IdentityId,
     timestamp: jiff::Timestamp,
+    in_flight: Option<u32>,
 ) -> Collector<S> {
     let (mut handshake, hello) = ClientHandshake::<wire::Limits>::start(
         &[private_of(identity); 32],
@@ -323,8 +336,13 @@ async fn shake_at<S: AsyncRead + AsyncWrite>(
             break finished;
         }
     };
+    let sending = in_flight.map_or(limits, |max_in_flight| wire::Limits {
+        max_in_flight,
+        ..limits
+    });
     Collector {
-        client: IngestClient::new(limits, key),
+        client: IngestClient::new(sending, key),
+        hello: timestamp,
         limits,
         transport,
         stream,
@@ -334,6 +352,8 @@ async fn shake_at<S: AsyncRead + AsyncWrite>(
 
 struct Collector<S> {
     client: IngestClient,
+    /// When its hello was sent.
+    hello: jiff::Timestamp,
     /// What the reply announced.
     limits: wire::Limits,
     transport: Transport,
@@ -929,7 +949,7 @@ async fn a_revocation_reaches_an_open_connection() {
             answer: Err(Failure::Denied)
         })
     );
-    assert_eq!(collector.event().await, Some(Event::End(Reason::Denied)));
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
 }
 
 #[compio::test]
@@ -972,7 +992,10 @@ async fn a_newer_connection_fences_the_older() {
     let arrivals = listen(&front);
     let mut older = connect(&arrivals, WRITER).await;
     let mut newer = connect(&arrivals, WRITER).await;
-    assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
+    assert_eq!(
+        older.event().await,
+        Some(Event::Fenced { hello: newer.hello })
+    );
     assert_eq!(older.event().await, None);
     serving(&front, 1).await;
 
@@ -1857,7 +1880,7 @@ async fn a_hello_whose_client_left_while_its_ticket_was_admitted_fences_and_is_c
     drop(left);
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
-    assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
+    assert_eq!(older.event().await, Some(Event::Fenced { hello: at }));
     assert_eq!(older.event().await, None);
     let mut reported = vec![held.answered().await, held.answered().await];
     reported.sort_by_key(|request| format!("{request:?}"));
@@ -1898,7 +1921,7 @@ async fn a_hello_left_unanswered_for_a_byte_after_it_still_fences() {
     write(&mut newer, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
-    assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
+    assert!(matches!(older.event().await, Some(Event::Fenced { .. })));
     let mut reported = vec![held.answered().await, held.answered().await];
     reported.sort_by_key(|request| format!("{request:?}"));
     let mut wanted = vec![
@@ -1956,9 +1979,14 @@ async fn past_as_many_fenced_connections_draining_as_it_serves_a_fenced_one_is_c
     cut.client.head(Path::new("/b")).unwrap();
     cut.flush().await;
     compio::time::sleep(Duration::from_millis(100)).await;
+    let fencing = Instant::now();
     let mut last = connect(&arrivals, WRITER).await;
-    assert_eq!(cut.event().await, Some(Event::End(Reason::Fenced)));
     assert_eq!(cut.event().await, None);
+    assert!(
+        fencing.elapsed() < Duration::from_secs(2),
+        "closed after {:?}",
+        fencing.elapsed()
+    );
 
     release.send(()).unwrap();
     assert_eq!(
@@ -1968,11 +1996,17 @@ async fn past_as_many_fenced_connections_draining_as_it_serves_a_fenced_one_is_c
             answer: Ok(None)
         })
     );
-    assert_eq!(draining.event().await, Some(Event::End(Reason::Fenced)));
+    assert_eq!(
+        draining.event().await,
+        Some(Event::Fenced { hello: cut.hello })
+    );
     assert_eq!(draining.event().await, None);
     serving(&front, 1).await;
-    let _next = connect(&arrivals, WRITER).await;
-    assert_eq!(last.event().await, Some(Event::End(Reason::Fenced)));
+    let next = connect(&arrivals, WRITER).await;
+    assert_eq!(
+        last.event().await,
+        Some(Event::Fenced { hello: next.hello })
+    );
     assert_eq!(last.event().await, None);
     serving(&front, 1).await;
 }
@@ -1984,12 +2018,10 @@ async fn a_request_read_after_the_admit_fencing_its_connection_goes_unanswered_a
     let (front, _running) = front_on(&held).await;
     let arrivals = listen(&front);
     let (mut older, _) = join(connect(&arrivals, WRITER), held.answered()).await;
-    let (_, hello) = ClientHandshake::<wire::Limits>::start(
-        &[private_of(WRITER); 32],
-        &public(SERVER),
-        jiff::Timestamp::now(),
-    )
-    .unwrap();
+    let at = jiff::Timestamp::now();
+    let (_, hello) =
+        ClientHandshake::<wire::Limits>::start(&[private_of(WRITER); 32], &public(SERVER), at)
+            .unwrap();
     let mut newer = arrivals.arrive(1);
     write(&mut newer, &hello).await;
     assert!(matches!(held.asked().await, acl::Request::Admit(_)));
@@ -2002,7 +2034,7 @@ async fn a_request_read_after_the_admit_fencing_its_connection_goes_unanswered_a
         acl::Request::Authorize(acl::Authorize { id: 0, .. })
     ));
     assert_eq!(id, 0);
-    assert_eq!(older.event().await, Some(Event::End(Reason::Fenced)));
+    assert_eq!(older.event().await, Some(Event::Fenced { hello: at }));
 }
 
 #[compio::test]
@@ -2012,7 +2044,10 @@ async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
     let mut collector = connect(&arrivals, WRITER).await;
     collector.client = IngestClient::new(
         collector.limits,
-        auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+        auth::ConnectionKeys {
+            request: auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+            response: auth::ResponseKey::new(Zeroizing::new([0; auth::ResponseKey::LEN])),
+        },
     );
     collector.client.head(Path::new("/a")).unwrap();
     collector.flush().await;
@@ -2053,7 +2088,7 @@ async fn a_head_of_a_topic_the_worker_has_no_log_of_is_denied_and_ends_the_conne
             answer: Err(Failure::Denied)
         })
     );
-    assert_eq!(collector.event().await, Some(Event::End(Reason::Denied)));
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
 }
 
 #[compio::test]
@@ -2063,7 +2098,10 @@ async fn an_append_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
     let mut collector = connect(&arrivals, WRITER).await;
     collector.client = IngestClient::new(
         collector.limits,
-        auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+        auth::ConnectionKeys {
+            request: auth::RequestKey::new(Zeroizing::new([0; auth::RequestKey::LEN])),
+            response: auth::ResponseKey::new(Zeroizing::new([0; auth::ResponseKey::LEN])),
+        },
     );
     collector
         .client
@@ -2226,10 +2264,19 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_ends_the_conn
     }
 }
 
-/// Starts a worker that answers each head `Ok(None)` and the appends with
-/// `appends` in turn, and sends the test each request it is asked.
+/// Returns `answer` as a worker gives it to the request `forwarded`
+/// carries, MAC'd for its client.
+fn given(answer: wire::Answer, forwarded: &auth::Forwarded) -> ingest::Answered {
+    let authorized = forwarded.voucher.authorized;
+    let key = support::connection_key_root().response_key(authorized.connection);
+    ingest::Answered::Authenticated(answer.authenticate(&key, authorized.id, &authorized.hash))
+}
+
+/// Starts a worker that answers each head with no head and the appends with
+/// `appends` in turn, `None` for `UNAVAILABLE`, and sends the test each
+/// request it is asked.
 fn scripted_worker(
-    mut appends: Vec<Result<ingest::Stored, ingest::AppendError>>,
+    mut appends: Vec<Option<Appended>>,
 ) -> (
     UnixStream,
     Served,
@@ -2247,10 +2294,26 @@ fn scripted_worker(
             |request, reply| {
                 let _ = asked.send(request.clone());
                 match request {
-                    ingest::Request::Head(head) => reply.answer(head, |_| Ok(None)),
+                    ingest::Request::Head(head) => reply.answer(head, |head| {
+                        Ok(given(wire::Answer::Head(None), &head.forwarded))
+                    }),
                     ingest::Request::Append(append) => {
                         let answer = appends.pop().expect("an answer for each append");
-                        reply.answer(append, |_| answer)
+                        reply.answer(append, |append| {
+                            let answered = match answer {
+                                Some(appended) => {
+                                    given(wire::Answer::Appended(appended), &append.forwarded)
+                                }
+                                None => ingest::Answered::Unavailable,
+                            };
+                            Ok(ingest::Stored {
+                                answered,
+                                trainable: None,
+                            })
+                        })
+                    }
+                    request @ (ingest::Request::Deny(_) | ingest::Request::Fence(_)) => {
+                        panic!("{request:?} is not asked")
                     }
                     ingest::Request::Train(train) => {
                         reply.answer(train, |_| Err(ingest::TrainError::NotDue))
@@ -2265,10 +2328,7 @@ fn scripted_worker(
 
 #[compio::test]
 async fn an_append_its_worker_cannot_store_is_unavailable_and_the_connection_stays_open() {
-    let (stream, served, _asks) = scripted_worker(vec![
-        Err(ingest::AppendError::InvalidStub { kept: 2, len: 1 }),
-        Err(ingest::LogError::Storage("gone".to_owned()).into()),
-    ]);
+    let (stream, served, _asks) = scripted_worker(vec![None, None]);
     let (front, _running) = front_over(stream, served).await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
@@ -2337,11 +2397,8 @@ async fn refusing_acl() -> Client<Acl> {
 
 #[compio::test]
 async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_worker() {
-    let committed = ingest::Stored {
-        appended: Appended::Committed(log::Head::empty(0)),
-        trainable: None,
-    };
-    let (stream, served, asks) = scripted_worker(vec![Ok(committed)]);
+    let committed = Appended::Committed(log::Head::empty(0));
+    let (stream, served, asks) = scripted_worker(vec![Some(committed)]);
     let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
         .await
         .unwrap();
@@ -2372,4 +2429,350 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
         matches!(asked[..], [ingest::Request::Append(_)]),
         "{asked:?}"
     );
+}
+
+#[compio::test]
+async fn requests_read_after_one_its_acl_server_denies_go_unanswered_and_the_connection_ends_done()
+{
+    let (front, mut registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    let denied = collector.client.head(Path::new("/a")).unwrap();
+    collector.client.head(Path::new("/b")).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id: denied,
+            answer: Err(Failure::Denied)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+}
+
+#[compio::test]
+async fn requests_read_after_one_its_worker_denies_go_unanswered_and_the_connection_ends_done() {
+    let (front, _registry, _running) = front().await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, OTHER_TOPIC_WRITER).await;
+    let denied = collector.client.head(Path::new("/a")).unwrap();
+    collector.client.head(Path::new("/b")).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id: denied,
+            answer: Err(Failure::Denied)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+}
+
+/// What a test's worker does with a `Deny` or a `Fence`.
+#[derive(Clone, Copy)]
+enum Unhelpful {
+    /// Answers `None`, as for a voucher that does not verify.
+    Rejects,
+    /// Hangs up, so that the front's channel to it fails.
+    HangsUp,
+}
+
+/// Starts a worker that answers each head with no head and does `unhelpful`
+/// with each `Deny` and `Fence`.
+fn unhelpful_worker(unhelpful: Unhelpful) -> (UnixStream, Served) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let served = thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Ingest>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| match (request, unhelpful) {
+                (ingest::Request::Head(head), _) => reply.answer(head, |head| {
+                    Ok(given(wire::Answer::Head(None), &head.forwarded))
+                }),
+                (ingest::Request::Deny(deny), Unhelpful::Rejects) => reply.answer(deny, |_| None),
+                (ingest::Request::Fence(fence), Unhelpful::Rejects) => {
+                    reply.answer(fence, |_| None)
+                }
+                (ingest::Request::Deny(_) | ingest::Request::Fence(_), Unhelpful::HangsUp) => {
+                    Err(taipe_ipc::Error::Closed)
+                }
+                (request, _) => panic!("{request:?} is not asked"),
+            },
+        );
+        MemoryLogs::default()
+    });
+    (UnixStream::from_std(ours).unwrap(), served)
+}
+
+/// Returns a front on a worker that does `unhelpful` with each `Deny` and
+/// `Fence`, and on an ACL server reading `registry`.
+async fn unhelpful_front(unhelpful: Unhelpful, registry: &MemoryRegistry) -> (Rc<Front>, Running) {
+    let (stream, served) = unhelpful_worker(unhelpful);
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    let running = Running {
+        served,
+        driver: compio::runtime::spawn(driver),
+    };
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let acl = acl_server_with(registry, caps(&CONFIG)).await;
+    let front = Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap();
+    (Rc::new(front), running)
+}
+
+#[compio::test]
+async fn a_fenced_connection_its_worker_gives_no_end_for_is_cut_short_without_one() {
+    for unhelpful in [Unhelpful::Rejects, Unhelpful::HangsUp] {
+        let (front, _running) = unhelpful_front(unhelpful, &registry()).await;
+        let arrivals = listen(&front);
+        let mut older = connect(&arrivals, WRITER).await;
+        let log = Log::start();
+        let _newer = connect(&arrivals, WRITER).await;
+        assert_eq!(older.event().await, None);
+        let logged = log.take();
+        if let Unhelpful::HangsUp = unhelpful {
+            assert!(
+                logged.contains("WARN")
+                    && logged.contains("the ingest worker did not answer a fence"),
+                "{logged}"
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn a_denied_request_its_worker_rejects_goes_unanswered_and_ends_the_connection_as_broken() {
+    let mut registry = registry();
+    let (front, _running) = unhelpful_front(Unhelpful::Rejects, &registry).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+#[compio::test]
+async fn a_denied_request_its_worker_does_not_answer_is_unavailable_and_the_front_shuts_down() {
+    let mut registry = registry();
+    let (front, _running) = unhelpful_front(Unhelpful::HangsUp, &registry).await;
+    let arrivals = listen(&front);
+    let mut collector = connect(&arrivals, WRITER).await;
+    apply(&mut registry, Change::RevokeIdentity { id: WRITER });
+    let id = collector.client.head(Path::new("/a")).unwrap();
+    collector.flush().await;
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id,
+            answer: Err(Failure::Unavailable)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
+}
+
+#[compio::test]
+async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_its_end_fenced() {
+    const FILLING: u64 = 400;
+    let config = Config {
+        max_connections: NonZeroUsize::MIN,
+        ..CONFIG
+    };
+    let (stream, served) = worker();
+    let (front, _running) = front_of(config, stream, served).await;
+    let arrivals = listen(&front);
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();
+    arrivals.arrive_on(theirs, 1);
+    let mut draining = shake_sending(
+        UnixStream::from_std(ours).unwrap(),
+        WRITER,
+        jiff::Timestamp::now(),
+        Some(u32::MAX),
+    )
+    .await;
+    for n in 0..FILLING {
+        draining.client.head(Path::new(&format!("/{n}"))).unwrap();
+    }
+    draining.flush().await;
+    compio::time::sleep(Duration::from_millis(300)).await;
+    let mut cut = connect(&arrivals, WRITER).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    let log = Log::start();
+    let last = connect(&arrivals, WRITER).await;
+    assert_eq!(cut.event().await, Some(Event::Fenced { hello: last.hello }));
+    let logged = log.take();
+    assert!(logged.contains("is cut short"), "{logged}");
+    assert_eq!(cut.event().await, None);
+
+    for id in 0..FILLING {
+        assert_eq!(
+            draining.event().await,
+            Some(Event::Head {
+                id,
+                answer: Ok(None)
+            })
+        );
+    }
+    assert_eq!(
+        draining.event().await,
+        Some(Event::Fenced { hello: cut.hello })
+    );
+}
+
+/// Starts a worker that answers a head of `/denied` `DENIED`, as for a
+/// topic it has no log of, and every other head with no head, and sends the
+/// test the path of each head it is asked.
+fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<PathBuf>) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (asked, asks) = std::sync::mpsc::channel();
+    let served = thread::spawn(move || {
+        let keys = support::worker_keys();
+        let _ = taipe_ipc::serve::<Ingest>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| {
+                let ingest::Request::Head(head) = request else {
+                    panic!("{request:?} is not asked");
+                };
+                let path = wire::open_head(&keys, &head.forwarded, 0).unwrap();
+                let denied = path == Path::new("/denied");
+                let _ = asked.send(path);
+                reply.answer(head, |head| {
+                    if !denied {
+                        return Ok(given(wire::Answer::Head(None), &head.forwarded));
+                    }
+                    let authorized = head.forwarded.voucher.authorized;
+                    let key = support::connection_key_root().response_key(authorized.connection);
+                    let denied =
+                        wire::Answer::Denied.authenticate(&key, authorized.id, &authorized.hash);
+                    Ok(ingest::Answered::Denied(denied))
+                })
+            },
+        );
+        MemoryLogs::default()
+    });
+    (UnixStream::from_std(ours).unwrap(), served, asks)
+}
+
+/// Starts an ingest ACL server reading `registry()` that holds its answer
+/// to the `Authorize` of request `held` until the test sends on the
+/// returned sender, and tells the test when it is asked it.
+async fn holding_acl(
+    held: u64,
+) -> (
+    Client<Acl>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let registry = registry();
+    let started = jiff::Timestamp::now();
+    thread::spawn(move || {
+        let mut reader = registry.reader();
+        let config = acl::Config {
+            accesses: vec![Access::Write],
+            ..acl::Config::default()
+        };
+        let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
+        let mut server = acl::Server::new(
+            &mut reader,
+            config,
+            tickets,
+            support::vouchers(),
+            caps(&CONFIG),
+            started,
+        );
+        let _ = taipe_ipc::serve::<Acl>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| {
+                if let acl::Request::Authorize(acl::Authorize { id, .. }) = &request
+                    && *id == held
+                    && (asked_tx.send(()).is_err() || go_rx.recv().is_err())
+                {
+                    return Err(taipe_ipc::Error::Closed);
+                }
+                acl::dispatch(&mut server, request, reply)
+            },
+        );
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Acl>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    compio::runtime::spawn(driver).detach();
+    (client, asked, go)
+}
+
+#[compio::test]
+async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_unanswered() {
+    const FILLING: u64 = 400;
+    let (acl, held, release) = holding_acl(FILLING + 1).await;
+    let (stream, served, asks) = denying_worker();
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    let _running = Running {
+        served,
+        driver: compio::runtime::spawn(driver),
+    };
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let front = Rc::new(Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap());
+    let arrivals = listen(&front);
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();
+    arrivals.arrive_on(theirs, 1);
+    let mut collector = shake_sending(
+        UnixStream::from_std(ours).unwrap(),
+        WRITER,
+        jiff::Timestamp::now(),
+        Some(u32::MAX),
+    )
+    .await;
+    for n in 0..FILLING {
+        collector.client.head(Path::new(&format!("/{n}"))).unwrap();
+    }
+    collector.client.head(Path::new("/denied")).unwrap();
+    collector.client.head(Path::new("/later")).unwrap();
+    collector.flush().await;
+
+    received(&held).await;
+    while received(&asks).await != Path::new("/denied") {}
+    compio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    compio::time::sleep(Duration::from_millis(200)).await;
+    let later: Vec<PathBuf> = asks.try_iter().collect();
+    assert_eq!(later, Vec::<PathBuf>::new());
+
+    for id in 0..FILLING {
+        assert_eq!(
+            collector.event().await,
+            Some(Event::Head {
+                id,
+                answer: Ok(None)
+            })
+        );
+    }
+    assert_eq!(
+        collector.event().await,
+        Some(Event::Head {
+            id: FILLING,
+            answer: Err(Failure::Denied)
+        })
+    );
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
 }

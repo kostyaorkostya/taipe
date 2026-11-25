@@ -36,8 +36,10 @@ use taipe_wire::query::{
     CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
 };
 
+mod reported;
 mod support;
 
+use reported::Log;
 use support::{Arrivals, received};
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -119,6 +121,9 @@ enum Asked {
     /// Answers an `Authorize` with this error, and hangs up on any other
     /// request.
     Refuse(Unauthorized),
+    /// Answers an `Authorize` with its denial voucher, and hangs up on any
+    /// other request.
+    Deny,
     HangUp,
 }
 
@@ -155,7 +160,19 @@ async fn acl_server_asking(
                 (Asked::Refuse(error), acl::Request::Authorize(authorize)) => {
                     reply.answer(authorize, |_| Err(error))
                 }
-                (Asked::Refuse(_) | Asked::HangUp, _) => Err(taipe_ipc::Error::Closed),
+                (Asked::Deny, acl::Request::Authorize(authorize)) => {
+                    reply.answer(authorize, |authorize| {
+                        Err(Unauthorized::Denied(support::voucher_key().deny(
+                            authorize.connection,
+                            authorize.method,
+                            authorize.id,
+                            authorize.hash,
+                        )))
+                    })
+                }
+                (Asked::Refuse(_) | Asked::Deny | Asked::HangUp, _) => {
+                    Err(taipe_ipc::Error::Closed)
+                }
             },
         );
     });
@@ -841,9 +858,10 @@ async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connectio
 
 #[compio::test]
 async fn a_request_the_registry_denies_is_denied_and_the_connection_stays_open() {
-    let front = front_asking(|| Asked::Refuse(Unauthorized::Denied)).await;
+    let front = front_asking(|| Asked::Deny).await;
     let mut cli = connect(&front, READER).await;
     assert_eq!(cli.page("alpha").await, Err(Failure::Denied));
+    assert_eq!(cli.page("beta").await, Err(Failure::Denied));
     cli.client.finish();
     cli.flush().await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
@@ -907,7 +925,10 @@ async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
     let mut cli = connect(&front, READER).await;
     cli.client = QueryClient::new(
         cli.limits,
-        auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+        auth::ConnectionKeys {
+            request: auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+            response: auth::ResponseKey::new(zeroize::Zeroizing::new([0; auth::ResponseKey::LEN])),
+        },
     );
     cli.search("alpha", None).await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
@@ -919,7 +940,10 @@ async fn a_show_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broke
     let mut cli = connect(&front, READER).await;
     cli.client = QueryClient::new(
         cli.limits,
-        auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+        auth::ConnectionKeys {
+            request: auth::RequestKey::new(zeroize::Zeroizing::new([0; auth::RequestKey::LEN])),
+            response: auth::ResponseKey::new(zeroize::Zeroizing::new([0; auth::ResponseKey::LEN])),
+        },
     );
     cli.client
         .show(&ShowArgs {
@@ -1165,4 +1189,253 @@ async fn a_stream_cut_inside_a_frame_ends_the_connection() {
     written.unwrap();
     cli.stream.shutdown().await.unwrap();
     read_until_closed(&mut cli.stream).await;
+}
+
+/// Starts a query worker, on one channel, that answers each `Deny` with
+/// `None` if `rejects`, as for a request that fails its checks, or else
+/// hangs up on it, and is asked nothing else.
+async fn unhelpful_worker(rejects: bool) -> Client<Queries> {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let _ = taipe_ipc::serve::<Queries>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| match request {
+                taipe_roles::query::Request::Deny(deny) if rejects => reply.answer(deny, |_| None),
+                taipe_roles::query::Request::Deny(_) => Err(taipe_ipc::Error::Closed),
+                request => panic!("{request:?} is not asked"),
+            },
+        );
+    });
+    let (worker, driver) =
+        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+    compio::runtime::spawn(driver).detach();
+    worker
+}
+
+/// A front on `worker` whose ACL server denies every request.
+async fn front_denying_on(worker: Client<Queries>) -> Listening {
+    let asked = |request: &acl::Request| match request {
+        acl::Request::Authorize(_) => Asked::Deny,
+        _ => Asked::Answer,
+    };
+    let acl = acl_server_asking(&registry(), &config(), support::vouchers(), Box::new(asked)).await;
+    front_over(config(), acl, vec![worker], Arc::default()).await
+}
+
+#[compio::test]
+async fn a_denied_request_the_worker_does_not_answer_is_unavailable_and_reported_as_an_error() {
+    let front = front_denying_on(unhelpful_worker(false).await).await;
+    let mut cli = connect(&front, READER).await;
+    let log = Log::start();
+    assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    let logged = log.take();
+    assert!(
+        logged.contains("ERROR") && logged.contains("the query worker did not answer a denial"),
+        "{logged}"
+    );
+}
+
+#[compio::test]
+async fn a_denied_request_the_worker_rejects_goes_unanswered_and_ends_the_connection_as_broken() {
+    let front = front_denying_on(unhelpful_worker(true).await).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("alpha", None).await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
+}
+
+/// What a recording worker was asked, in order.
+type Asks = Arc<Mutex<Vec<&'static str>>>;
+
+/// Starts a query worker on one channel that records in `asks` the method
+/// of each request it is asked, holds the first denial until the test
+/// sends on the returned sender, and answers each as a worker does.
+async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>, mpsc::Sender<()>) {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let (asks, searched) = (Arc::clone(asks), Arc::clone(searched));
+    thread::spawn(move || {
+        let mut readers = readers(searched);
+        let mut worker = Worker::new(&mut readers);
+        let keys = support::worker_keys();
+        let mut serving = worker.serving(&keys, config().search_budgets());
+        let mut held = Some(held);
+        let _ = taipe_ipc::serve::<Queries>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX_FRAME,
+            |request, reply| {
+                let asked = match &request {
+                    taipe_roles::query::Request::Search(_) => "search",
+                    taipe_roles::query::Request::Show(_) => "show",
+                    taipe_roles::query::Request::Deny(_) => {
+                        if let Some(held) = held.take() {
+                            let _ = held.recv();
+                        }
+                        "deny"
+                    }
+                };
+                asks.lock().unwrap().push(asked);
+                taipe_roles::query::dispatch(&mut serving, request, reply)
+            },
+        );
+    });
+    let (worker, driver) =
+        Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+            .await
+            .unwrap();
+    compio::runtime::spawn(driver).detach();
+    (worker, release)
+}
+
+/// Returns the show of the entry `cli`'s search for `beta` finds, which
+/// `SEARCHER` is denied.
+async fn beta(cli: &mut Cli<UnixStream>) -> ShowArgs {
+    let page = cli.page("beta").await.unwrap();
+    ShowArgs {
+        entry: page.hits[0].entry,
+        before: 0,
+        after: 0,
+        from: None,
+    }
+}
+
+#[compio::test]
+async fn one_identitys_denials_wait_their_turn_and_do_not_hold_back_anothers_search() {
+    let config = Config {
+        max_in_flight: NonZeroU32::new(16).unwrap(),
+        ..config()
+    };
+    let asks = Asks::default();
+    let searched = Searched::default();
+    let (worker, release) = recording_worker(&asks, &searched).await;
+    let acl = acl_server(&registry(), &config).await;
+    let front = front_over(config, acl, vec![worker], searched).await;
+    let mut denied = connect(&front, SEARCHER).await;
+    let show = beta(&mut denied).await;
+    for _ in 0..8 {
+        denied.client.show(&show).unwrap();
+    }
+    denied.flush().await;
+    front.settle().await;
+    let mut other = connect(&front, OTHER).await;
+    other.search("alpha", None).await;
+    front.settle().await;
+    release.send(()).unwrap();
+
+    assert!(matches!(
+        other.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+    for _ in 0..8 {
+        assert!(matches!(
+            denied.event().await,
+            Some(Event::Show {
+                answer: Err(Failure::Denied),
+                ..
+            })
+        ));
+    }
+    let asks = asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 10, "{asks:?}");
+    assert_eq!(asks[..3], ["search", "deny", "search"], "{asks:?}");
+}
+
+#[compio::test]
+async fn a_denial_waits_for_a_lane_like_a_search_and_is_busy_once_its_turn_comes_too_late() {
+    let front = front_with(config(), 1).await;
+    let mut denied = connect(&front, SEARCHER).await;
+    let show = beta(&mut denied).await;
+    let mut slow = connect(&front, READER).await;
+    slow.search("slow", Some(Duration::from_secs(5))).await;
+    front.started("slow").await;
+    denied.client.show(&show).unwrap();
+    denied.flush().await;
+    front.settle().await;
+    compio::time::sleep(config().show_budget + Duration::from_millis(200)).await;
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(
+        denied.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+    denied.client.show(&show).unwrap();
+    denied.flush().await;
+    assert!(matches!(
+        denied.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+}
+
+#[compio::test]
+async fn a_denial_queued_counts_against_its_identitys_queue() {
+    let config = Config {
+        max_in_flight: NonZeroU32::new(8).unwrap(),
+        max_queued_per_identity: NonZeroUsize::new(1).unwrap(),
+        ..config()
+    };
+    let front = front_with(config, 1).await;
+    let mut denied = connect(&front, SEARCHER).await;
+    let show = beta(&mut denied).await;
+    let mut slow = connect(&front, READER).await;
+    slow.search("slow", Some(Duration::from_secs(5))).await;
+    front.started("slow").await;
+    denied.client.show(&show).unwrap();
+    denied.flush().await;
+    front.settle().await;
+    denied.client.show(&show).unwrap();
+    denied.flush().await;
+    front.settle().await;
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(
+        denied.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+    assert!(matches!(
+        denied.event().await,
+        Some(Event::Show {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+}
+
+#[compio::test]
+async fn a_denial_its_worker_holds_past_its_deadline_is_answered_deadline_and_the_connection_stays_open()
+ {
+    let asks = Asks::default();
+    let searched = Searched::default();
+    let (worker, release) = recording_worker(&asks, &searched).await;
+    let asked = |request: &acl::Request| match request {
+        acl::Request::Authorize(_) => Asked::Deny,
+        _ => Asked::Answer,
+    };
+    let acl = acl_server_asking(&registry(), &config(), support::vouchers(), Box::new(asked)).await;
+    let front = front_over(config(), acl, vec![worker], searched).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("alpha", Some(Duration::from_millis(150))).await;
+    compio::time::sleep(Duration::from_millis(500)).await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Deadline),
+            ..
+        })
+    ));
+    assert_eq!(cli.page("beta").await, Err(Failure::Denied));
+    assert_eq!(*asks.lock().unwrap(), ["deny", "deny"]);
 }

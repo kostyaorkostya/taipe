@@ -45,9 +45,29 @@ checks the voucher and the client's MAC over the bytes it decodes itself,
 and trusts nothing else its front sends. Neither the front nor the ACL
 server can make up a request alone.
 
+Answers are checked by the client, so that a front can forge none but
+those that leave a request's outcome unknown. The key holder derives
+each connection's response key from the connection-key root too, and
+sends it in the reply beside the request key. The worker MACs under
+that key each answer but those [spec/wire.md](../spec/wire.md) sends
+without a MAC, over the id and hash of the request it answers, and the
+front passes both on unchanged. A denial and a fencing reach the client
+through the worker as well. The ACL server answers a request the
+registry denies with a denial voucher, a MAC under the voucher key over
+the request's connection, method, id and hash, and names each connection
+a hello fences with a fence voucher, a MAC over that connection's id and
+the fencing hello's timestamp. The worker answers `DENIED` only once the
+denial voucher, the request and its client's MAC pass the checks a
+vouched request passes but its expiry, and makes a fenced connection's
+`End` with `FENCED`, under that connection's response key, only for a
+fence voucher that verifies. A client acts on a message only once its
+MAC verifies, but for a fixed few that a front may send alone and that
+leave a request's outcome unknown.
+
 [spec/processes.md](../spec/processes.md) states what the key holder holds,
-how it starts and stops, the calls of the handshake and what a worker
-checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
+how it starts and stops, the calls of the handshake, what a worker
+checks of a request and the vouchers, [spec/wire.md](../spec/wire.md)
+the client's and the worker's MACs and what a client acts on, and
 [the threat model](../threat-model.md) what a compromised process gives.
 
 ## Considered options
@@ -73,6 +93,9 @@ checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
   key, would then need the server's public keys handed to it as well.
 - The ACL server checking the client's MAC under a per-connection key. It
   could then make up requests with a front.
+- No connection-key root, the worker taking each connection's keys from
+  the ACL server. The ACL server could then make up requests with a front,
+  and forge answers too.
 - The worker calling the ACL server itself. It would put a call to the
   ACL server in the ingest worker's serial path, and the query worker's
   lanes would ask about a connection's ids out of order.
@@ -94,6 +117,10 @@ checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
   private key could MAC requests as any client.
 - A signing key for each identity. It would change every credential, and
   this design changes none.
+- A signing key of the worker's, which clients pin. It would change every
+  credential, and this design changes none.
+- A MAC on `DEADLINE`. A front can make a search run past its budget by
+  delaying it, so the MAC would tell the client nothing.
 
 ## Consequences
 
@@ -145,12 +172,20 @@ checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
   withhold a request and pass it on later, and have the worker run a
   request vouched for again, which an append answers with `Duplicate` or
   `Conflict` and a query only until its voucher expires.
+- A front can forge no answer and alter none but those that leave a
+  request's outcome unknown. With those it can make a client send again
+  or reconnect, or make the query CLI give up a request, as cutting the
+  connection can, but never make a collector exit or stop sending a
+  stream.
 - The ACL server, alone, can vouch for a client's request as another
   identity or on another topic, and vouch for one id twice; it cannot
-  make up a request.
+  make up a request. It can deny any request of its front's clients and
+  fence any connection of its ingest front, and so make a collector exit,
+  but forge no other answer.
 - The key holder and the worker each hold the connection-key root, so
-  each can derive every connection's request key. The worker already
-  runs every request.
+  each can derive every connection's request and response keys. The
+  worker already runs every request and makes every answer a client
+  acts on that does not leave a request's outcome unknown.
 - A voucher outlives a revocation until it expires: a search's or a
   show's within the search or show cap, a head's or an append's for as
   long as its group runs.
@@ -159,29 +194,43 @@ checks of a request, [spec/wire.md](../spec/wire.md) the client's MAC, and
 - The ACL server records an id before the worker checks the request, so a
   request whose MAC fails at the worker has used up its id.
 - The starter draws the voucher key and the connection-key root each
-  time a group starts, so a voucher and a request key hold only in the run
-  of the group that made them.
+  time a group starts, so a voucher and a connection's keys hold only in
+  the run of the group that made them.
 
 ## Invariants
 
 - The key holder has no channel but its control channel and the one to
   its front, and on that one it answers and never calls.
 - No front holds a server private key, the ticket key, the voucher key,
-  the connection-key root or a request key.
-- No ACL server holds the connection-key root or a request key.
+  the connection-key root, a request key or a response key.
+- No ACL server holds the connection-key root, a request key or a
+  response key.
 - A front has at most one call to its key holder in flight.
 - An ACL server admits a hello only through a ticket that opens under its
   group's ticket key.
 - A worker runs a request its front passes only under a voucher that
   verifies under its group's voucher key and a client's MAC that verifies
   over the bytes it decodes.
-- No id of a connection gets two vouchers.
+- A worker MACs an answer only to a request that passes its checks under
+  a voucher, or, with `DENIED` only, under a denial voucher, and an `End`
+  with `FENCED` only under a fence voucher that verifies under its
+  group's voucher key.
+- No id of a connection gets more than one voucher or denial voucher.
 
 ## References
 
 - K. Bhargavan, I. Boureanu, P.-A. Fouque, C. Onete, B. Richard, "Content
   delivery over TLS: a cryptographic analysis of Keyless SSL", IEEE
   EuroS&P 2017: https://doi.org/10.1109/EuroSP.2017.52
+- D. Naylor et al., "Multi-Context TLS (mcTLS): Enabling Secure
+  In-Network Functionality in TLS", ACM SIGCOMM 2015, which gives
+  middleboxes keys to read or write parts of a TLS session:
+  https://doi.org/10.1145/2785956.2787482
+- K. Bhargavan, I. Boureanu, A. Delignat-Lavaud, P.-A. Fouque, C. Onete,
+  "A Formal Treatment of Accountable Proxying over TLS", IEEE S&P 2018,
+  which shows mcTLS open to middlebox confusion: what an intermediary
+  passes on of a connection must come from a party that saw its
+  transcript: https://doi.org/10.1109/SP.2018.00021
 - s2n-tls, connection serialization, which hands an established TLS
   connection to another process:
   https://github.com/aws/s2n-tls/blob/main/docs/usage-guide/topics/ch14-connection-serialization.md

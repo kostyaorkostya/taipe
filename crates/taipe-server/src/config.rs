@@ -417,7 +417,7 @@ mod tests {
         };
         let connection = ConnectionId([1; ConnectionId::LEN]);
         let root = ConnectionKeyRoot::new(Zeroizing::new([2; ConnectionKeyRoot::LEN]));
-        let mut client = IngestClient::new(limits, root.request_key(connection));
+        let mut client = IngestClient::new(limits, root.keys(connection));
         let append = log::Append::continuing(
             log::Head::empty(u32::MAX),
             Harness("h".repeat(MAX_HARNESS)),

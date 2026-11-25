@@ -53,8 +53,10 @@ pub enum Answer {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
-    #[error("another connection of this identity took over")]
-    Fenced,
+    /// A connection of this identity whose hello was sent at `hello`, by its
+    /// collector's clock, took over, as the server's worker says.
+    #[error("another connection of this identity, whose hello was sent at {hello}, took over")]
+    Fenced { hello: jiff::Timestamp },
     #[error("the identity may not write")]
     Denied,
     #[error("the destination cannot store anything now")]
@@ -70,6 +72,6 @@ pub enum UploadError {
 impl UploadError {
     #[must_use]
     pub fn is_final(&self) -> bool {
-        matches!(self, Self::Fenced | Self::Denied)
+        matches!(self, Self::Fenced { .. } | Self::Denied)
     }
 }

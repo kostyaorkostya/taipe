@@ -7,9 +7,9 @@ mod train;
 mod worker;
 
 use serde::{Deserialize, Serialize};
-use taipe_core::log::{self, Appended, Corrupt, TopicId, Trainable, Trained};
+use taipe_core::log::{TopicId, Trainable, Trained};
 use taipe_ipc::{Method, Protocol, Reply, Sent};
-use taipe_wire::auth::Forwarded;
+use taipe_wire::auth::{Authenticated, DenialVoucher, FenceVoucher, Forwarded};
 
 use crate::Unchecked;
 
@@ -28,6 +28,8 @@ pub enum Request {
     Head(Head),
     Append(Append),
     Train(Train),
+    Deny(Deny),
+    Fence(Fence),
 }
 
 /// Asks for the head of a stream's current generation, as the client's
@@ -46,7 +48,7 @@ pub struct Append {
     pub forwarded: Forwarded,
 }
 
-/// Asks the topic's log to train, as [`LogWrite::train`](log::LogWrite::train)
+/// Asks the topic's log to train, as [`LogWrite::train`](taipe_core::log::LogWrite::train)
 /// does, if it is due as [`Trainable::is_due`] says on the worker's own
 /// numbers.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -56,11 +58,39 @@ pub struct Train {
     pub sample: u64,
 }
 
-/// An append's outcome, with the topic's trainable bytes after it, or `None`
-/// if they could not be read.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// Asks for the answer `DENIED` to the client's request in `denied`, which
+/// its ACL server denied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Deny {
+    pub denied: Forwarded<DenialVoucher>,
+}
+
+/// Asks for the `End` with `FENCED` of the connection that `voucher`
+/// names.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Fence {
+    pub voucher: FenceVoucher,
+}
+
+/// How the worker answers a head or an append it ran.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Answered {
+    /// With a response MAC'd for the client.
+    Authenticated(Authenticated),
+    /// With `DENIED` MAC'd for the client, as the topic is gone; the front
+    /// ends the connection after it.
+    Denied(Authenticated),
+    /// With `UNAVAILABLE`, which the front sends without a `Mac`: storage
+    /// failed, or the topic's log is stopped for an archiving.
+    Unavailable,
+}
+
+/// How the worker answers an append, with the topic's trainable bytes
+/// after it, or `None` if the append stored nothing or they could not be
+/// read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stored {
-    pub appended: Appended,
+    pub answered: Answered,
     pub trainable: Option<Trainable>,
 }
 
@@ -82,23 +112,49 @@ impl From<Train> for Request {
     }
 }
 
+impl From<Deny> for Request {
+    fn from(deny: Deny) -> Self {
+        Self::Deny(deny)
+    }
+}
+
+impl From<Fence> for Request {
+    fn from(fence: Fence) -> Self {
+        Self::Fence(fence)
+    }
+}
+
 impl Method<Ingest> for Head {
-    type Response = Result<Option<log::Head>, HeadError>;
+    type Response = Result<Answered, Unchecked>;
 }
 
 impl Method<Ingest> for Append {
-    type Response = Result<Stored, AppendError>;
+    type Response = Result<Stored, Unchecked>;
 }
 
 impl Method<Ingest> for Train {
     type Response = Result<Option<Trained>, TrainError>;
 }
 
+impl Method<Ingest> for Deny {
+    /// `DENIED`, MAC'd for the client, after which the front ends the
+    /// connection; `None` if the request failed a check.
+    type Response = Option<Authenticated>;
+}
+
+impl Method<Ingest> for Fence {
+    /// The `End` with `FENCED`, MAC'd for the fenced connection's client;
+    /// `None` if the voucher's tag does not verify.
+    type Response = Option<Authenticated>;
+}
+
 /// What answers the ingest protocol's methods.
 pub trait Service {
-    fn head(&mut self, request: Head) -> Result<Option<log::Head>, HeadError>;
-    fn append(&mut self, request: Append) -> Result<Stored, AppendError>;
+    fn head(&mut self, request: Head) -> Result<Answered, Unchecked>;
+    fn append(&mut self, request: Append) -> Result<Stored, Unchecked>;
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError>;
+    fn deny(&mut self, request: Deny) -> Option<Authenticated>;
+    fn fence(&mut self, request: Fence) -> Option<Authenticated>;
 }
 
 /// Answers `request` with the `service` method it names.
@@ -115,6 +171,8 @@ pub fn dispatch<'a>(
         Request::Head(request) => reply.answer(request, |request| service.head(request)),
         Request::Append(request) => reply.answer(request, |request| service.append(request)),
         Request::Train(request) => reply.answer(request, |request| service.train(request)),
+        Request::Deny(request) => reply.answer(request, |request| service.deny(request)),
+        Request::Fence(request) => reply.answer(request, |request| service.fence(request)),
     }
 }
 
@@ -126,26 +184,6 @@ pub enum LogError {
     Stopped,
     #[error("storage failed: {0}")]
     Storage(String),
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum HeadError {
-    #[error(transparent)]
-    Log(#[from] LogError),
-    #[error(transparent)]
-    Unchecked(#[from] Unchecked),
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum AppendError {
-    #[error(transparent)]
-    Log(#[from] LogError),
-    #[error(transparent)]
-    Unchecked(#[from] Unchecked),
-    #[error(transparent)]
-    Corrupt(Corrupt),
-    #[error("stub keeps {kept} bytes, not fewer than its line of {len}")]
-    InvalidStub { kept: u64, len: u64 },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]

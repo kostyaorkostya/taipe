@@ -218,5 +218,8 @@ async fn a_second_connection_of_an_identity_fences_the_first() {
     let mut first = connect(&server, credential).await;
     let _second = connect(&server, again).await;
     first.head(Path::new("claude/p/s.jsonl")).unwrap();
-    assert!(matches!(first.answer().await, Err(UploadError::Fenced)));
+    assert!(matches!(
+        first.answer().await,
+        Err(UploadError::Fenced { .. })
+    ));
 }

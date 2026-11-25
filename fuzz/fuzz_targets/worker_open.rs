@@ -11,8 +11,8 @@ use libfuzzer_sys::fuzz_target;
 use taipe_core::log::{self, Harness, IdentityId, Line, Lsn, TopicId};
 use taipe_core::search::{EntryRef, Query};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, MAC_LEN, Method, Sent, Voucher,
-    VoucherKey, WorkerKeys,
+    Authorized, ConnectionId, ConnectionKeyRoot, DenialVoucher, Forwarded, MAC_LEN, Method, Sent,
+    Voucher, VoucherKey, WorkerKeys,
 };
 use taipe_wire::ingest::{self, IngestClient, IngestServer};
 use taipe_wire::query::{self, QueryClient, QueryServer, SearchArgs, ShowArgs};
@@ -41,10 +41,30 @@ fn opens(method: Method, forwarded: &Forwarded) -> bool {
     }
 }
 
+/// Returns whether the worker takes `denied` as the request its denial
+/// voucher names.
+fn denies(denied: &Forwarded<DenialVoucher>) -> bool {
+    match denied.voucher.method {
+        Method::Head | Method::Append => ingest::open_denied(&KEYS, denied, CEILING).is_ok(),
+        Method::Search | Method::Show => query::open_denied(&KEYS, denied).is_ok(),
+    }
+}
+
+/// Returns `forwarded`'s bytes and MAC under a genuine denial voucher for
+/// the request `voucher` names.
+fn denied(voucher: &Voucher, forwarded: &Forwarded) -> Forwarded<DenialVoucher> {
+    let named = &voucher.authorized;
+    Forwarded {
+        voucher: voucher_key().deny(named.connection, named.method, named.id, named.hash),
+        bytes: forwarded.bytes.clone(),
+        mac: forwarded.mac,
+    }
+}
+
 /// Returns the request a client of `method` sends of `input`, as its front
 /// reads it.
 fn sent(method: Method, input: &[u8]) -> Sent {
-    let key = || root().request_key(CONNECTION);
+    let keys = || root().keys(CONNECTION);
     let text = String::from_utf8_lossy(input).into_owned();
     match method {
         Method::Head | Method::Append => {
@@ -52,7 +72,7 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                 line_ceiling: CEILING,
                 max_in_flight: 1,
             };
-            let mut client = IngestClient::new(limits, key());
+            let mut client = IngestClient::new(limits, keys());
             let path = Path::new(OsStr::from_bytes(
                 &input[..input.len().min(ingest::MAX_PATH)],
             ));
@@ -84,7 +104,7 @@ fn sent(method: Method, input: &[u8]) -> Sent {
         }
         Method::Search | Method::Show => {
             let limits = query::Limits { max_in_flight: 1 };
-            let mut client = QueryClient::new(limits, key());
+            let mut client = QueryClient::new(limits, keys());
             if method == Method::Search {
                 let search = SearchArgs {
                     query: Query {
@@ -214,6 +234,19 @@ fuzz_target!(|data: &[u8]| {
     if control & 4 != 0 {
         let forwarded = forwarded_of(rest, method);
         assert!(!opens(method, &forwarded), "no forged request opens");
+        let authorized = &forwarded.voucher.authorized;
+        let forged = Forwarded {
+            voucher: DenialVoucher {
+                connection: authorized.connection,
+                method: authorized.method,
+                id: authorized.id,
+                hash: authorized.hash,
+                tag: forwarded.voucher.tag,
+            },
+            bytes: forwarded.bytes.clone(),
+            mac: forwarded.mac,
+        };
+        assert!(!denies(&forged), "no forged denial opens");
         return;
     }
     let [a, b, flip, input @ ..] = rest else {
@@ -221,11 +254,20 @@ fuzz_target!(|data: &[u8]| {
     };
     let forwarded = genuine(sent(method, input));
     assert!(opens(method, &forwarded), "a genuine request opens");
+    assert!(
+        denies(&denied(&forwarded.voucher, &forwarded)),
+        "a genuine denied request opens"
+    );
     let at = usize::from(u16::from_le_bytes([*a, *b]));
     let altered = altered(&forwarded, at, *flip);
     assert_eq!(
         opens(method, &altered),
         flat(&altered) == flat(&forwarded),
         "a request altered anywhere does not open"
+    );
+    assert_eq!(
+        denies(&denied(&forwarded.voucher, &altered)),
+        altered.bytes == forwarded.bytes && altered.mac == forwarded.mac,
+        "a denied request whose bytes or MAC are altered does not open"
     );
 });

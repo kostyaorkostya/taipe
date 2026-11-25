@@ -13,13 +13,15 @@ use taipe_core::search::{
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
-    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
-    RequestKey, Sent, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys,
+    Forwarded, Method, Rejection, RequestKey, ResponseKey, Sent, VoucherKey, WorkerKeys,
 };
-use taipe_wire::message::{MAX_MESSAGE, MessageReader, write_message};
+use taipe_wire::message::{self, MAX_MESSAGE, MessageReader, write_message};
+use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{
-    self as wire, CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer,
-    Reason, Request, SearchArgs, SendError, ShowArgs, Violation,
+    self as wire, Answer, CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient,
+    QueryServer, Reason, Reply, Request, SearchArgs, SendError, ShowArgs, Unauthenticated,
+    Violation,
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +38,41 @@ fn voucher_key() -> VoucherKey {
 
 fn request_key() -> RequestKey {
     root().request_key(CONNECTION)
+}
+
+fn response_key() -> ResponseKey {
+    root().response_key(CONNECTION)
+}
+
+fn connection_keys() -> ConnectionKeys {
+    root().keys(CONNECTION)
+}
+
+/// What answers one request as its worker does: its reply, and the id and
+/// hash its answer's MAC covers.
+struct Answering {
+    reply: Reply,
+    id: u64,
+    hash: [u8; HASH_LEN],
+}
+
+fn answering(request: Request) -> Answering {
+    let (id, hash) = (request.sent().id, request.sent().hash);
+    let (Request::Search { reply, .. } | Request::Show { reply, .. }) = request;
+    Answering { reply, id, hash }
+}
+
+impl Answering {
+    /// Returns `answer` as the worker MACs it for this request.
+    fn authenticated(&self, answer: Answer) -> Result<Authenticated, message::Error> {
+        answer.authenticate(&response_key(), self.id, &self.hash)
+    }
+
+    /// Answers the request on `server` with `answer`, as the worker MACs it.
+    fn give(self, server: &mut QueryServer, answer: Answer) {
+        let answer = self.authenticated(answer).unwrap();
+        server.answer(self.reply, answer);
+    }
 }
 
 fn worker_keys() -> WorkerKeys {
@@ -122,7 +159,7 @@ fn pump(client: &mut QueryClient, server: &mut QueryServer) -> (Vec<Request>, Ve
 
 fn connected() -> (QueryClient, QueryServer) {
     (
-        QueryClient::new(LIMITS, request_key()),
+        QueryClient::new(LIMITS, connection_keys()),
         QueryServer::new(LIMITS),
     )
 }
@@ -289,18 +326,13 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
             budget
         }
     );
-    let Request::Search {
-        budget: read,
-        reply,
-        ..
-    } = request
-    else {
+    let Request::Search { budget: read, .. } = &request else {
         panic!("no search");
     };
-    assert_eq!(read, budget);
+    assert_eq!(*read, budget);
 
     let answered = page(vec![hit(3, "s-1", "a connection refused", 2)], 1);
-    server.answer_search(reply, Ok(answered.clone()));
+    answering(request).give(&mut server, Answer::Search(answered.clone()));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -316,11 +348,9 @@ fn a_cursor_passes_back_as_the_server_made_it() {
     let (mut client, mut server) = connected();
     client.search(&unbudgeted(Query::default())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { reply, .. }) = requests.pop() else {
-        panic!("no search");
-    };
+    let request = requests.pop().unwrap();
     let answered = page(Vec::new(), 0);
-    server.answer_search(reply, Ok(answered.clone()));
+    answering(request).give(&mut server, Answer::Search(answered.clone()));
     let Some(Event::Search {
         answer: Ok(Page { next, .. }),
         ..
@@ -383,12 +413,9 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(show_of(&request), args);
-    let Request::Show { reply, .. } = request else {
-        panic!("no show");
-    };
 
     let sent = shown(vec![shown_doc(0, "ls -la"), shown_doc(1, "file")]);
-    server.answer_show(reply, Ok(sent.clone()));
+    answering(request).give(&mut server, Answer::Show(sent.clone()));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -412,15 +439,15 @@ fn answers_leave_in_the_order_of_their_requests() {
         })
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Show { reply: show, .. }) = requests.pop() else {
+    let Some(show @ Request::Show { .. }) = requests.pop() else {
         panic!("no show");
     };
     let Some(Request::Search { reply: search, .. }) = requests.pop() else {
         panic!("no search");
     };
-    server.answer_show(show, Err(Failure::Stale));
+    answering(show).give(&mut server, Answer::Stale);
     assert_eq!(pump(&mut client, &mut server).1, []);
-    server.answer_search(search, Err(Failure::Busy { retry_after_ms: 9 }));
+    server.fail(search, Unauthenticated::Busy { retry_after_ms: 9 });
     assert_eq!(
         pump(&mut client, &mut server).1,
         [
@@ -437,7 +464,7 @@ fn answers_leave_in_the_order_of_their_requests() {
 }
 
 fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClientMessage {
-    let mut client = QueryClient::new(LIMITS, request_key());
+    let mut client = QueryClient::new(LIMITS, connection_keys());
     let mut search = {
         client.search(&unbudgeted(full_query())).unwrap();
         let mut bytes = Vec::new();
@@ -677,7 +704,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     let Request::Search { reply, .. } = read.remove(0) else {
         panic!("no search");
     };
-    server.answer_search(reply, Err(Failure::Deadline));
+    server.fail(reply, Unauthenticated::Deadline);
     assert!(server.wants_input());
     assert!(matches!(
         server.next_request().unwrap(),
@@ -691,10 +718,8 @@ fn a_finished_client_gets_its_answers_then_the_end() {
     let id = client.search(&unbudgeted(full_query())).unwrap();
     client.finish();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { reply, .. }) = requests.pop() else {
-        panic!("no search");
-    };
-    server.answer_search(reply, Err(Failure::NotIndexed));
+    let request = requests.pop().unwrap();
+    answering(request).give(&mut server, Answer::NotIndexed);
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
         events,
@@ -720,7 +745,7 @@ fn the_server_sends_nothing_before_the_first_request() {
 
 #[test]
 fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
-    let mut client = QueryClient::new(Limits { max_in_flight: 2 }, request_key());
+    let mut client = QueryClient::new(Limits { max_in_flight: 2 }, connection_keys());
     for _ in 0..2 {
         client.search(&unbudgeted(full_query())).unwrap();
     }
@@ -732,49 +757,45 @@ fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
 }
 
 #[test]
-fn an_answer_past_the_message_cap_is_sent_as_unavailable() {
+fn an_answer_past_the_message_cap_is_not_authenticated() {
     let (mut client, mut server) = connected();
-    let id = client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&unbudgeted(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
-    let Some(Request::Search { reply, .. }) = requests.pop() else {
-        panic!("no search");
-    };
     let huge = "x".repeat(MAX_MESSAGE);
-    server.answer_search(reply, Ok(page(vec![hit(1, &huge, "s", 0)], 0)));
-    assert_eq!(
-        pump(&mut client, &mut server).1,
-        [Event::Search {
-            id,
-            answer: Err(Failure::Unavailable)
-        }]
-    );
+    let answer = Answer::Search(page(vec![hit(1, &huge, "s", 0)], 0));
+    assert!(matches!(
+        answering(requests.pop().unwrap()).authenticated(answer),
+        Err(message::Error::TooLarge)
+    ));
 }
 
-fn page_with_next(next: &'static [u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_message(
-        &mut out,
-        &v1::QueryServerMessage {
-            body: Some(v1::query_server_message::Body::Response(
-                v1::QueryResponse {
-                    id: 0,
-                    body: Some(v1::query_response::Body::Search(v1::SearchResponse {
-                        next: Bytes::from_static(next),
-                        ..v1::SearchResponse::default()
-                    })),
-                },
-            )),
-        },
-    )
-    .unwrap();
-    out
+/// Returns a page whose cursor is `next`, with its `Mac` as the answer to
+/// the one search `client` sent.
+fn page_with_next(client: &mut QueryClient, next: &'static [u8]) -> Vec<u8> {
+    let mut server = QueryServer::new(LIMITS);
+    let (mut requests, _) = pump(client, &mut server);
+    let of = answering(requests.pop().unwrap());
+    let message = v1::QueryServerMessage {
+        body: Some(v1::query_server_message::Body::Response(
+            v1::QueryResponse {
+                id: 0,
+                body: Some(v1::query_response::Body::Search(v1::SearchResponse {
+                    next: Bytes::from_static(next),
+                    ..v1::SearchResponse::default()
+                })),
+            },
+        )),
+    };
+    let answer = response_key().response(of.id, &of.hash, prost::Message::encode_to_vec(&message));
+    written(&answer, true)
 }
 
 #[test]
 fn the_client_keeps_a_cursor_it_cannot_read() {
     let (mut client, _) = connected();
     client.search(&unbudgeted(full_query())).unwrap();
-    client.push(&page_with_next(b"junk"));
+    let page = page_with_next(&mut client, b"junk");
+    client.push(&page);
     let Some(Event::Search {
         answer: Ok(page), ..
     }) = client.next_event().unwrap()
@@ -788,25 +809,12 @@ fn the_client_keeps_a_cursor_it_cannot_read() {
 fn the_client_refuses_a_cursor_past_its_cap() {
     let (mut client, _) = connected();
     client.search(&unbudgeted(full_query())).unwrap();
-    client.push(&page_with_next(&[0; MAX_CURSOR + 1]));
+    let page = page_with_next(&mut client, &[0; MAX_CURSOR + 1]);
+    client.push(&page);
     assert!(matches!(
         client.next_event(),
         Err(Error::Violation(Violation::Cursor))
     ));
-}
-
-/// Returns the length of the one message `server` has to send.
-fn sent_len(server: &mut QueryServer) -> usize {
-    let mut bytes = Vec::new();
-    server.drain_output(&mut bytes);
-    let mut reader = MessageReader::new();
-    reader.push(&bytes);
-    let message: v1::QueryServerMessage = reader.next_message().unwrap().unwrap();
-    assert!(
-        failure(&message).is_none(),
-        "the answer was replaced by a failure"
-    );
-    bytes.len()
 }
 
 #[test]
@@ -837,16 +845,15 @@ fn the_largest_query_and_page_each_fit_one_message() {
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(search_of(&request).query, largest);
-    let Request::Search { reply, .. } = request else {
-        panic!("no search");
-    };
 
     let snippet = "é".repeat(SNIPPET_BYTES / 2);
     let hits = Vec::from_fn(usize::from(MAX_LIMIT), |_| {
         hit(u64::MAX, &id, &snippet, SNIPPET_BYTES / 2)
     });
-    server.answer_search(reply, Ok(page(hits, MAX_EXCLUDED)));
-    let len = sent_len(&mut server);
+    let answer = answering(request)
+        .authenticated(Answer::Search(page(hits, MAX_EXCLUDED)))
+        .unwrap();
+    let len = answer.message().len();
     assert!(len <= MAX_MESSAGE, "{len}");
 }
 
@@ -858,9 +865,12 @@ fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
     server.push(&with_macs(&messages));
     let big = "x".repeat(MAX_MESSAGE / 2);
     let mut read = 0;
-    while let Some(Request::Search { reply, .. }) = server.next_request().unwrap() {
+    while let Some(request) = server.next_request().unwrap() {
         read += 1;
-        server.answer_search(reply, Ok(page(vec![hit(1, "s", &big, 0)], 0)));
+        answering(request).give(
+            &mut server,
+            Answer::Search(page(vec![hit(1, "s", &big, 0)], 0)),
+        );
     }
     assert!(read < messages.len(), "read all {read} with nothing sent");
     assert!(!server.wants_input());
@@ -940,17 +950,17 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
     client.search(&unbudgeted(full_query())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
-        Request::Search { reply: r1, .. },
+        r1 @ Request::Search { .. },
         Request::Show { reply: r2, .. },
-        Request::Search { reply: r3, .. },
+        r3 @ Request::Search { .. },
     ] = <[Request; 3]>::try_from(requests).unwrap()
     else {
         panic!("not search, show, search");
     };
-    server.answer_search(r3, Err(Failure::Stale));
-    server.abandon_show(r2);
+    answering(r3).give(&mut server, Answer::Stale);
+    server.abandon(r2);
     assert_eq!(pump(&mut client, &mut server).1, []);
-    server.answer_search(r1, Err(Failure::Stale));
+    answering(r1).give(&mut server, Answer::Stale);
     assert_eq!(
         pump(&mut client, &mut server).1,
         [
@@ -968,7 +978,7 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
         panic!("no search");
     };
     server.close(Reason::Shutdown);
-    server.abandon_search(reply);
+    server.abandon(reply);
     assert_eq!(
         pump(&mut client, &mut server).1,
         [Event::End(Reason::Shutdown)]
@@ -982,4 +992,295 @@ fn show_args_of(lsn: u64) -> ShowArgs {
         after: 0,
         from: None,
     }
+}
+
+/// Returns a client with a search and a show in flight, and what its front
+/// reads of each, the search first.
+fn search_and_show_in_flight() -> (QueryClient, Vec<Answering>) {
+    let (mut client, mut server) = connected();
+    client.search(&unbudgeted(full_query())).unwrap();
+    client.show(&show_args_of(1)).unwrap();
+    let (requests, _) = pump(&mut client, &mut server);
+    (client, requests.into_iter().map(answering).collect())
+}
+
+fn mac_message(tag: &[u8]) -> v1::QueryServerMessage {
+    v1::QueryServerMessage {
+        body: Some(v1::query_server_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(tag),
+        })),
+    }
+}
+
+/// Returns the bytes `answer` is sent as, followed by its `Mac` if `macd`.
+fn written(answer: &Authenticated, macd: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    message::write_encoded(&mut bytes, answer.message()).unwrap();
+    if macd {
+        write_message(&mut bytes, &mac_message(answer.tag())).unwrap();
+    }
+    bytes
+}
+
+/// Pushes `bytes` into `client` and returns its events until it has none
+/// or fails.
+fn events_of(client: &mut QueryClient, bytes: &[u8]) -> (Vec<Event>, Option<Error>) {
+    client.push(bytes);
+    let mut events = Vec::new();
+    loop {
+        match client.next_event() {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => return (events, None),
+            Err(error) => return (events, Some(error)),
+        }
+    }
+}
+
+fn violated(error: Option<Error>) -> Violation {
+    match error {
+        Some(Error::Violation(violation)) => violation,
+        other => panic!("not a violation: {other:?}"),
+    }
+}
+
+fn plain_failure(id: u64, reason: v1::failure::Reason) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_message(
+        &mut bytes,
+        &v1::QueryServerMessage {
+            body: Some(v1::query_server_message::Body::Response(
+                v1::QueryResponse {
+                    id,
+                    body: Some(v1::query_response::Body::Failure(v1::Failure {
+                        reason: reason.into(),
+                        detail: String::new(),
+                        retry_after_ms: 7,
+                    })),
+                },
+            )),
+        },
+    )
+    .unwrap();
+    bytes
+}
+
+#[test]
+fn a_forged_answer_without_its_mac_is_never_acted_on() {
+    for forged in [
+        Answer::Search(page(vec![hit(3, "s-1", "a connection refused", 2)], 1)),
+        Answer::Denied,
+        Answer::Invalid("forged".to_owned()),
+        Answer::NotIndexed,
+        Answer::Stale,
+    ] {
+        let (mut client, requests) = search_and_show_in_flight();
+        let answer = requests[0].authenticated(forged.clone()).unwrap();
+        let (events, error) = events_of(&mut client, &written(&answer, false));
+        assert_eq!((events, error.is_none()), (vec![], true), "{forged:?}");
+        let (events, error) = events_of(&mut client, &written(&answer, false));
+        assert_eq!(events, [], "{forged:?}");
+        assert!(
+            matches!(violated(error), Violation::MacExpected),
+            "{forged:?}"
+        );
+
+        let (mut client, requests) = search_and_show_in_flight();
+        let answer = requests[0].authenticated(forged.clone()).unwrap();
+        events_of(&mut client, &written(&answer, false));
+        assert!(matches!(client.eof(), Err(Error::Truncated)), "{forged:?}");
+    }
+    let (mut client, requests) = search_and_show_in_flight();
+    let shown = shown(vec![shown_doc(0, "ls")]);
+    let first = requests[0].authenticated(Answer::Stale).unwrap();
+    let show = requests[1].authenticated(Answer::Show(shown)).unwrap();
+    let (events, _) = events_of(&mut client, &written(&first, true));
+    assert_eq!(events.len(), 1);
+    let (events, error) = events_of(&mut client, &written(&show, false));
+    assert_eq!((events, error.is_none()), (vec![], true));
+    assert!(matches!(client.eof(), Err(Error::Truncated)));
+}
+
+#[test]
+fn an_answer_sent_without_a_mac_is_acted_on_and_a_mac_after_it_fails_the_connection() {
+    for (reason, failure) in [
+        (
+            v1::failure::Reason::Busy,
+            Failure::Busy { retry_after_ms: 7 },
+        ),
+        (v1::failure::Reason::Unavailable, Failure::Unavailable),
+        (v1::failure::Reason::Deadline, Failure::Deadline),
+        (v1::failure::Reason::Unsupported, Failure::Unsupported),
+    ] {
+        let (mut client, _) = search_and_show_in_flight();
+        let mut bytes = plain_failure(0, reason);
+        write_message(&mut bytes, &mac_message(&[0; 32])).unwrap();
+        let (events, error) = events_of(&mut client, &bytes);
+        assert_eq!(
+            events,
+            [Event::Search {
+                id: 0,
+                answer: Err(failure)
+            }]
+        );
+        assert!(matches!(violated(error), Violation::UnexpectedMac));
+    }
+}
+
+#[test]
+fn a_server_message_without_a_body_this_build_knows_fails_the_connection() {
+    let (mut client, _) = search_and_show_in_flight();
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &v1::QueryServerMessage { body: None }).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::UnknownBody));
+}
+
+#[test]
+fn a_server_message_the_client_cannot_decode_fails_the_connection() {
+    for bytes in [vec![0x02, 0xff, 0xff], vec![0xff, 0xff, 0xff]] {
+        let (mut client, _) = search_and_show_in_flight();
+        let (events, error) = events_of(&mut client, &bytes);
+        assert_eq!(events, []);
+        assert!(matches!(error, Some(Error::Message(_))), "{bytes:?}");
+        assert!(client.is_ended());
+    }
+}
+
+#[test]
+fn a_macd_response_with_no_request_in_flight_fails_the_connection() {
+    let mut client = QueryClient::new(LIMITS, connection_keys());
+    let answer = Answer::Stale
+        .authenticate(&response_key(), 0, &[0; 32])
+        .unwrap();
+    let (events, error) = events_of(&mut client, &written(&answer, true));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Unsolicited { id: 0 }));
+}
+
+#[test]
+fn a_mac_at_the_start_fails_the_connection() {
+    let (mut client, _) = search_and_show_in_flight();
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &mac_message(&[0; 32])).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::UnexpectedMac));
+}
+
+#[test]
+fn a_mac_under_another_connections_response_key_fails_the_connection() {
+    let (mut client, requests) = search_and_show_in_flight();
+    let other = root().response_key(ConnectionId([2; ConnectionId::LEN]));
+    let answer = Answer::Stale
+        .authenticate(&other, requests[0].id, &requests[0].hash)
+        .unwrap();
+    let (events, error) = events_of(&mut client, &written(&answer, true));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_binds_an_answer_to_the_oldest_request_in_flight_not_to_the_id_it_names() {
+    let (mut client, requests) = search_and_show_in_flight();
+    let answer = requests[1].authenticated(Answer::Stale).unwrap();
+    let (events, error) = events_of(&mut client, &written(&answer, true));
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+
+    let (mut client, requests) = search_and_show_in_flight();
+    let answer = Answer::Stale
+        .authenticate(&response_key(), requests[0].id, &requests[1].hash)
+        .unwrap();
+    let (_, error) = events_of(&mut client, &written(&answer, true));
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_covers_a_message_as_sent_and_not_as_reencoded() {
+    let (mut client, requests) = search_and_show_in_flight();
+    let stale = requests[0].authenticated(Answer::Stale).unwrap();
+    let mut as_sent = stale.message().to_vec();
+    as_sent.extend_from_slice(&[0x78, 0x01]);
+    let tag = *response_key()
+        .response(requests[0].id, &requests[0].hash, as_sent.clone())
+        .tag();
+    let mut bytes = vec![u8::try_from(as_sent.len()).unwrap() | 0x80, 0x00];
+    bytes.extend_from_slice(&as_sent);
+    write_message(&mut bytes, &mac_message(&tag)).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(
+        events,
+        [Event::Search {
+            id: 0,
+            answer: Err(Failure::Stale)
+        }]
+    );
+    assert!(error.is_none());
+
+    let (mut client, _) = search_and_show_in_flight();
+    let decoded: v1::QueryServerMessage = prost::Message::decode(&as_sent[..]).unwrap();
+    let reencoded = prost::Message::encode_to_vec(&decoded);
+    assert_ne!(reencoded, as_sent);
+    let mut bytes = Vec::new();
+    message::write_encoded(&mut bytes, &reencoded).unwrap();
+    write_message(&mut bytes, &mac_message(&tag)).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::Mac));
+}
+
+#[test]
+fn a_mac_whose_tag_is_not_32_bytes_fails_the_connection() {
+    let (mut client, requests) = search_and_show_in_flight();
+    let answer = requests[0].authenticated(Answer::Stale).unwrap();
+    let mut bytes = written(&answer, false);
+    write_message(&mut bytes, &mac_message(&answer.tag()[..31])).unwrap();
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(events, []);
+    assert!(matches!(violated(error), Violation::MacLength));
+}
+
+#[test]
+fn a_verified_denial_and_invalid_reach_the_client_with_its_text() {
+    let (mut client, requests) = search_and_show_in_flight();
+    let denied = requests[0].authenticated(Answer::Denied).unwrap();
+    let invalid = requests[1]
+        .authenticated(Answer::Invalid("why".to_owned()))
+        .unwrap();
+    let mut bytes = written(&denied, true);
+    bytes.extend(written(&invalid, true));
+    let (events, error) = events_of(&mut client, &bytes);
+    assert_eq!(
+        events,
+        [
+            Event::Search {
+                id: 0,
+                answer: Err(Failure::Denied)
+            },
+            Event::Show {
+                id: 1,
+                answer: Err(Failure::Invalid("why".to_owned()))
+            },
+        ]
+    );
+    assert!(error.is_none());
+}
+
+#[test]
+fn a_failure_sent_without_a_mac_carries_none() {
+    let messages: Vec<_> = (0..2).map(|id| raw_search(id, |_| {})).collect();
+    let (mut server, read) = server_after(&messages);
+    let mut read = read.unwrap().into_iter().map(answering);
+    let (first, second) = (read.next().unwrap(), read.next().unwrap());
+    server.fail(first.reply, Unauthenticated::Deadline);
+    server.fail(second.reply, Unauthenticated::Unavailable);
+    let reasons: Vec<_> = sent(&mut server).iter().map(failure).collect();
+    assert_eq!(
+        reasons,
+        [
+            Some((0, v1::failure::Reason::Deadline)),
+            Some((1, v1::failure::Reason::Unavailable))
+        ]
+    );
 }

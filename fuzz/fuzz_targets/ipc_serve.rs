@@ -6,14 +6,17 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{self, IdentityId, TopicId};
-use taipe_core::search::{Interrupt, Page};
+use taipe_core::search::Interrupt;
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{IncarnationId, Method, Protocol, serve};
+use taipe_roles::Unchecked;
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries};
-use taipe_wire::auth::{Authorized, ConnectionKeyRoot, TicketKey, Voucher, VoucherKey, WorkerKeys};
+use taipe_wire::auth::{
+    Authenticated, Authorized, ConnectionKeyRoot, TicketKey, Voucher, VoucherKey, WorkerKeys,
+};
 use taipe_wire::ingest as wire;
 use taipe_wire::noise::ServerKey;
 use taipe_wire::query as query_wire;
@@ -72,46 +75,74 @@ enum Request {
 struct Refuse;
 
 impl ingest::Service for Refuse {
-    fn head(&mut self, head: ingest::Head) -> Result<Option<log::Head>, ingest::HeadError> {
+    fn head(&mut self, head: ingest::Head) -> Result<ingest::Answered, Unchecked> {
         let opened = wire::open_head(&WORKER_KEYS, &head.forwarded, 0);
         assert!(
             opened.is_err(),
             "no request a fuzzer makes passes the checks"
         );
-        Err(ingest::LogError::UnknownTopic.into())
+        Err(Unchecked::Rejected)
     }
 
-    fn append(&mut self, append: ingest::Append) -> Result<ingest::Stored, ingest::AppendError> {
+    fn append(&mut self, append: ingest::Append) -> Result<ingest::Stored, Unchecked> {
         let opened = wire::open_append(&WORKER_KEYS, &append.forwarded, 0, u64::MAX);
         assert!(
             opened.is_err(),
             "no request a fuzzer makes passes the checks"
         );
-        Err(ingest::LogError::UnknownTopic.into())
+        Err(Unchecked::Rejected)
     }
 
     fn train(&mut self, _: ingest::Train) -> Result<Option<log::Trained>, ingest::TrainError> {
         Err(ingest::LogError::UnknownTopic.into())
     }
+
+    fn deny(&mut self, deny: ingest::Deny) -> Option<Authenticated> {
+        let opened = wire::open_denied(&WORKER_KEYS, &deny.denied, u64::MAX);
+        assert!(
+            opened.is_err(),
+            "no denied request a fuzzer makes passes the checks"
+        );
+        None
+    }
+
+    fn fence(&mut self, fence: ingest::Fence) -> Option<Authenticated> {
+        let opened = WORKER_KEYS.open_fence(&fence.voucher);
+        assert!(opened.is_err(), "no fence voucher a fuzzer makes verifies");
+        None
+    }
 }
 
 impl query::Service for Refuse {
-    fn search(&mut self, search: query::Search, _: &Interrupt) -> Result<Page, query::SearchError> {
+    fn search(
+        &mut self,
+        search: query::Search,
+        _: &Interrupt,
+    ) -> Result<query::Answered, Unchecked> {
         let opened = query_wire::open_search(&WORKER_KEYS, &search.forwarded, 0);
         assert!(
             opened.is_err(),
             "no request a fuzzer makes passes the checks"
         );
-        Err(query::SearchError::NotIndexed)
+        Err(Unchecked::Rejected)
     }
 
-    fn show(&mut self, show: query::Show) -> Result<taipe_core::search::Shown, query::ShowError> {
+    fn show(&mut self, show: query::Show) -> Result<query::Answered, Unchecked> {
         let opened = query_wire::open_show(&WORKER_KEYS, &show.forwarded, 0);
         assert!(
             opened.is_err(),
             "no request a fuzzer makes passes the checks"
         );
-        Err(query::ShowError::Stale)
+        Err(Unchecked::Rejected)
+    }
+
+    fn deny(&mut self, deny: query::Deny) -> Option<Authenticated> {
+        let opened = query_wire::open_denied(&WORKER_KEYS, &deny.denied);
+        assert!(
+            opened.is_err(),
+            "no denied request a fuzzer makes passes the checks"
+        );
+        None
     }
 }
 
@@ -135,7 +166,12 @@ impl acl::Service for Refuse {
                 hash: authorize.hash,
                 expiry: u64::MAX,
             })),
-            1 => Err(acl::Unauthorized::Denied),
+            1 => Err(acl::Unauthorized::Denied(voucher_key().deny(
+                authorize.connection,
+                authorize.method,
+                authorize.id,
+                authorize.hash,
+            ))),
             2 => Err(acl::Unauthorized::Unavailable),
             _ => Err(acl::Unauthorized::Refused),
         }

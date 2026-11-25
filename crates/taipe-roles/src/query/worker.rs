@@ -4,13 +4,14 @@ use taipe_core::index::Checkpoint;
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
 use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
 use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
-use taipe_wire::auth::{Method, WorkerKeys};
-use taipe_wire::query::{self as wire, ShowArgs};
+use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
+use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
 
 use super::show::{self, Around};
 use super::{
-    Queries, ReadError, Search, SearchBudgets, SearchError, Service, Show, ShowError, dispatch,
+    Answered, Deny, Queries, ReadError, Search, SearchBudgets, SearchError, Service, Show,
+    ShowError, dispatch,
 };
 use crate::Unchecked;
 
@@ -71,40 +72,80 @@ pub struct Serving<'w, 'a> {
     budgets: SearchBudgets,
 }
 
+/// An answer the worker gives without a `Mac`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plain {
+    Unavailable,
+    Deadline,
+}
+
+impl From<Plain> for Answered {
+    fn from(plain: Plain) -> Self {
+        match plain {
+            Plain::Unavailable => Self::Unavailable,
+            Plain::Deadline => Self::Deadline,
+        }
+    }
+}
+
+impl Serving<'_, '_> {
+    /// Returns how the worker answers the request `authorized` names with
+    /// `answer`, MAC'd unless it is one sent without a `Mac`.
+    fn answered(&self, authorized: &Authorized, answer: Result<Answer, Plain>) -> Answered {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(plain) => return plain.into(),
+        };
+        let key = self.keys.response_key(authorized.connection);
+        match answer.authenticate(&key, authorized.id, &authorized.hash) {
+            Ok(answer) => Answered::Authenticated(answer),
+            Err(error) => {
+                error!(topic = ?authorized.topic, %error, "an answer does not fit a message");
+                Answered::Unavailable
+            }
+        }
+    }
+}
+
 impl Service for Serving<'_, '_> {
     fn search(
         &mut self,
         Search { forwarded }: Search,
         interrupt: &Interrupt,
-    ) -> Result<Page, SearchError> {
+    ) -> Result<Answered, Unchecked> {
         let search = wire::open_search(self.keys, &forwarded, Monotonic::now().0)
             .map_err(|error| Unchecked::of(&error, Method::Search))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;
-        let search = match search {
-            Ok(search) => search,
+        let page = match search {
+            Ok(search) => {
+                let until = self.budgets.until(authorized.expiry, search.budget);
+                let interrupt = interrupt.clone().or_by(until);
+                self.worker.search_topic(topic, &search.query, &interrupt)
+            }
             Err(detail) => {
                 debug!(?topic, detail, "search refused as invalid");
-                return Err(SearchError::Invalid(detail));
+                Err(SearchError::Invalid(detail))
             }
         };
-        let until = self.budgets.until(authorized.expiry, search.budget);
-        let interrupt = interrupt.clone().or_by(until);
-        let page = self.worker.search_topic(topic, &search.query, &interrupt);
         match &page {
             Err(error @ SearchError::Read(ReadError::Storage(_))) => {
                 error!(?topic, %error, "search failed");
             }
+            Err(SearchError::Invalid(_)) | Ok(_) => {}
             Err(error) => debug!(?topic, %error, "search refused"),
-            Ok(_) => {}
         }
-        page
+        Ok(self.answered(
+            &authorized,
+            page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
+        ))
     }
 
-    fn show(&mut self, Show { forwarded }: Show) -> Result<Shown, ShowError> {
+    fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
         let show = wire::open_show(self.keys, &forwarded, Monotonic::now().0)
             .map_err(|error| Unchecked::of(&error, Method::Show))?;
-        let topic = forwarded.voucher.authorized.topic;
+        let authorized = forwarded.voucher.authorized;
+        let topic = authorized.topic;
         let shown = self.worker.show_entry(topic, &show);
         match &shown {
             Err(error @ ShowError::Read(ReadError::Storage(_))) => {
@@ -113,7 +154,48 @@ impl Service for Serving<'_, '_> {
             Err(error) => debug!(?topic, %error, "show refused"),
             Ok(_) => {}
         }
-        shown
+        Ok(self.answered(
+            &authorized,
+            shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
+        ))
+    }
+
+    fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
+        let voucher = denied.voucher;
+        if let Err(rejection) = wire::open_denied(self.keys, &denied) {
+            Unchecked::report(&rejection.into(), voucher.method);
+            return None;
+        }
+        let key = self.keys.response_key(voucher.connection);
+        let denied = Answer::Denied
+            .authenticate(&key, voucher.id, &voucher.hash)
+            .expect("a denial fits a message");
+        Some(denied)
+    }
+}
+
+impl SearchError {
+    /// Returns the answer it stands for, or the one sent without a `Mac`.
+    fn answer(self) -> Result<Answer, Plain> {
+        match self {
+            Self::Read(ReadError::UnknownTopic) | Self::NotIndexed => Ok(Answer::NotIndexed),
+            Self::Read(ReadError::Storage(_)) => Err(Plain::Unavailable),
+            Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale),
+            Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
+            Self::Interrupted => Err(Plain::Deadline),
+        }
+    }
+}
+
+impl ShowError {
+    /// Returns the answer it stands for, or the one sent without a `Mac`.
+    fn answer(self) -> Result<Answer, Plain> {
+        match self {
+            Self::Read(ReadError::UnknownTopic) | Self::Stale => Ok(Answer::Stale),
+            Self::Read(ReadError::Storage(_)) => Err(Plain::Unavailable),
+            Self::NotIndexed => Ok(Answer::NotIndexed),
+            Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
+        }
     }
 }
 
@@ -202,6 +284,54 @@ impl From<search::SearchError> for SearchError {
             search::SearchError::Interrupted => Self::Interrupted,
             search::SearchError::Storage(error) => Self::Read(error.into()),
             invalid => Self::Invalid(invalid.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use taipe_core::log::Lsn;
+
+    use super::*;
+
+    #[test]
+    fn a_search_error_answers_with_its_failure_macd_or_plain() {
+        let storage = || ReadError::Storage("gone".to_owned());
+        for (error, answer) in [
+            (
+                SearchError::Read(ReadError::UnknownTopic),
+                Ok(Answer::NotIndexed),
+            ),
+            (SearchError::NotIndexed, Ok(Answer::NotIndexed)),
+            (SearchError::Read(storage()), Err(Plain::Unavailable)),
+            (SearchError::StaleCursor(Lsn(1)), Ok(Answer::Stale)),
+            (SearchError::CursorOrder, Ok(Answer::Stale)),
+            (
+                SearchError::Invalid("why".to_owned()),
+                Ok(Answer::Invalid("why".to_owned())),
+            ),
+            (SearchError::Interrupted, Err(Plain::Deadline)),
+        ] {
+            assert_eq!(error.answer(), answer);
+        }
+    }
+
+    #[test]
+    fn a_show_error_answers_with_its_failure_macd_or_plain() {
+        for (error, answer) in [
+            (ShowError::Read(ReadError::UnknownTopic), Ok(Answer::Stale)),
+            (ShowError::Stale, Ok(Answer::Stale)),
+            (
+                ShowError::Read(ReadError::Storage("gone".to_owned())),
+                Err(Plain::Unavailable),
+            ),
+            (ShowError::NotIndexed, Ok(Answer::NotIndexed)),
+            (
+                ShowError::Invalid("why".to_owned()),
+                Ok(Answer::Invalid("why".to_owned())),
+            ),
+        ] {
+            assert_eq!(error.answer(), answer);
         }
     }
 }

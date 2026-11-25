@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
 use taipe_core::log::{Appended, Head, IdentityId, Line, TopicId};
-use taipe_proto::ingest::v1::{IngestServerMessage, ingest_server_message};
+use taipe_proto::ingest::v1::{IngestServerMessage, end, ingest_server_message};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, VoucherKey, WorkerKeys,
 };
 use taipe_wire::ingest::{
-    AppendReply, Budget, HeadReply, IngestServer, Limits, Reason, Request, open_append, open_head,
+    Answer, Budget, IngestServer, Limits, Reason, Request, fenced, open_append, open_head,
 };
 use taipe_wire::message::MessageReader;
+use taipe_wire::noise::HASH_LEN;
 use zeroize::Zeroizing;
 
 const LIMITS: Limits = Limits {
@@ -33,19 +34,31 @@ fn voucher_key() -> VoucherKey {
 
 static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
 
-enum Reply {
-    Head(HeadReply),
-    Append(AppendReply),
+/// A request read and not yet answered: what answers it, and what its
+/// answer's MAC covers.
+struct Reply {
+    reply: taipe_wire::ingest::Reply,
+    method: Method,
+    id: u64,
+    hash: [u8; HASH_LEN],
 }
 
 impl Reply {
     fn answer(self, server: &mut IngestServer) {
-        match self {
-            Self::Head(reply) => server.answer_head(reply, Ok(None)),
-            Self::Append(reply) => {
-                server.answer_append(reply, Ok(Appended::Committed(Head::empty(0))));
-            }
-        }
+        let answer = match self.method {
+            Method::Head => Answer::Head(None),
+            _ => Answer::Appended(Appended::Committed(Head::empty(0))),
+        };
+        let key = root().response_key(CONNECTION);
+        server.answer(self.reply, answer.authenticate(&key, self.id, &self.hash));
+    }
+
+    fn deny(self, server: &mut IngestServer) {
+        let key = root().response_key(CONNECTION);
+        server.deny(
+            self.reply,
+            Answer::Denied.authenticate(&key, self.id, &self.hash),
+        );
     }
 }
 
@@ -65,14 +78,18 @@ impl Answering<'_> {
             match server.next_request(Instant::now()) {
                 Ok(Some(request)) => {
                     check(&request);
-                    self.pending.push(match request {
-                        Request::Head { reply, .. } => Reply::Head(reply),
-                        Request::Append { reply, .. } => Reply::Append(reply),
+                    let (Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. }) =
+                        request;
+                    self.pending.push(Reply {
+                        reply,
+                        method: sent.method,
+                        id: sent.id,
+                        hash: sent.hash,
                     });
                 }
                 Ok(None) | Err(_) => break,
             }
-            match self.choices.next().map(|choice| choice % 4) {
+            match self.choices.next().map(|choice| choice % 7) {
                 Some(0) => {}
                 Some(2) if !self.pending.is_empty() => {
                     self.pending.pop().unwrap().answer(server);
@@ -80,6 +97,18 @@ impl Answering<'_> {
                 Some(3) if !self.closed => {
                     self.closed = true;
                     server.close(Reason::Shutdown);
+                }
+                Some(4) if !self.pending.is_empty() => {
+                    self.closed = true;
+                    self.pending.pop().unwrap().deny(server);
+                }
+                Some(5) if !self.pending.is_empty() => {
+                    server.unavailable(self.pending.remove(0).reply);
+                }
+                Some(6) if !self.closed => {
+                    self.closed = true;
+                    server.fence();
+                    server.fenced(Some(fenced(&root().response_key(CONNECTION), 7)));
                 }
                 _ if !self.pending.is_empty() => self.pending.remove(0).answer(server),
                 _ => {}
@@ -161,8 +190,9 @@ fn check_lines(lines: &[Line]) {
     assert!(kept <= LIMITS.line_ceiling);
 }
 
-/// Checks the server's output: responses with increasing ids, and nothing
-/// after an `End`.
+/// Checks the server's output: responses with increasing ids, a `Mac` only
+/// after another message, and nothing after an `End` but the `Mac` of one
+/// with `FENCED`.
 fn check_output(out: &[u8]) {
     let mut reader = MessageReader::new();
     reader.push(out);
@@ -181,8 +211,20 @@ fn check_output(out: &[u8]) {
                 assert!(last_id.is_none_or(|last| response.id > last));
                 last_id = Some(response.id);
             }
-            ingest_server_message::Body::End(_) => {
-                assert_eq!(i, messages.len() - 1, "nothing follows an end");
+            ingest_server_message::Body::End(ended) => {
+                let after = &messages[i + 1..];
+                let fenced = ended.reason == end::Reason::Fenced as i32;
+                assert!(
+                    after.is_empty()
+                        || fenced && matches!(after, [ingest_server_message::Body::Mac(_)]),
+                    "nothing but its MAC follows an end"
+                );
+            }
+            ingest_server_message::Body::Mac(_) => {
+                assert!(
+                    i > 0 && !matches!(messages[i - 1], ingest_server_message::Body::Mac(_)),
+                    "a MAC follows a message"
+                );
             }
         }
     }

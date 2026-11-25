@@ -1,7 +1,7 @@
 //! Key holder: the process beside a front that holds the server's private
 //! keys. It answers the hellos its front reads, with a reply carrying the
-//! connection's request key, and mints a ticket for each hello it answers,
-//! for the ACL server to admit.
+//! connection's request and response keys, and mints a ticket for each
+//! hello it answers, for the ACL server to admit.
 
 use std::io::{Read, Write};
 
@@ -63,8 +63,8 @@ pub struct Server<L> {
 
 impl<L: Limits> Server<L> {
     /// Answers hellos to `keys` with replies announcing `limits` and each
-    /// connection's request key, derived from `root`, and seals their
-    /// tickets under `ticket_key`.
+    /// connection's request and response keys, derived from `root`, and
+    /// seals their tickets under `ticket_key`.
     pub fn new(
         keys: ServerKeys,
         ticket_key: TicketKey,
@@ -115,12 +115,12 @@ impl<L: Limits> Server<L> {
             return None;
         }
         let connection = ConnectionId(connection);
-        let request_key = self.root.request_key(connection);
+        let connection_keys = self.root.keys(connection);
         let answered = match self.keys.answer(
             &request.hello,
             &request.candidates,
             &self.limits,
-            &request_key,
+            &connection_keys,
         ) {
             Ok(answered) => answered?,
             Err(error) => {

@@ -1,12 +1,72 @@
-//! The query worker's reading of the requests its front forwards: it
-//! decodes the client's message itself, trusting the front for nothing but
-//! the bytes the voucher and the client's MAC cover.
+//! The query worker's side of the requests its front forwards: it decodes
+//! the client's message itself, trusting the front for nothing but the
+//! bytes the voucher and the client's MAC cover, and MACs its answers for
+//! the client.
 
-use taipe_proto::query::v1::{QueryClientMessage, query_client_message, query_request};
+use prost::Message;
+use taipe_core::search::{Page, Shown};
+use taipe_proto::query::v1::{
+    self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
+    query_response, query_server_message,
+};
 
 use super::convert::{Refusal, Wire};
-use super::{SearchArgs, ShowArgs};
-use crate::auth::{Authorized, CheckError, Forwarded, Method, Rejection, WorkerKeys};
+use super::{Failure, SearchArgs, ShowArgs};
+use crate::auth::{
+    Authenticated, CheckError, DenialVoucher, Forwarded, Method, Rejection, ResponseKey, WorkerKeys,
+};
+use crate::message::{self, MAX_MESSAGE};
+use crate::noise::HASH_LEN;
+
+/// An answer the worker MACs for the client: every answer to a request but
+/// a [`Failure`] that is sent without a `Mac`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Answer {
+    Search(Page),
+    Show(Shown),
+    Denied,
+    /// The request breaks the rule the text states.
+    Invalid(String),
+    NotIndexed,
+    Stale,
+}
+
+impl Answer {
+    /// Returns the response that gives it to the request of `id` whose
+    /// message, as sent, hashes to `hash`, MAC'd under the connection's
+    /// response key `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`message::Error::TooLarge`] if the response does not fit one
+    /// message.
+    pub fn authenticate(
+        self,
+        key: &ResponseKey,
+        id: u64,
+        hash: &[u8; HASH_LEN],
+    ) -> Result<Authenticated, message::Error> {
+        let failure = |failure: Failure| query_response::Body::Failure(failure.into());
+        let body = match self {
+            Self::Search(page) => query_response::Body::Search(page.into_wire()),
+            Self::Show(shown) => query_response::Body::Show(shown.into_wire()),
+            Self::Denied => failure(Failure::Denied),
+            Self::Invalid(detail) => failure(Failure::Invalid(detail)),
+            Self::NotIndexed => failure(Failure::NotIndexed),
+            Self::Stale => failure(Failure::Stale),
+        };
+        let message = QueryServerMessage {
+            body: Some(query_server_message::Body::Response(v1::QueryResponse {
+                id,
+                body: Some(body),
+            })),
+        };
+        if message.encoded_len() > MAX_MESSAGE {
+            return Err(message::Error::TooLarge);
+        }
+        Ok(key.response(id, hash, message.encode_to_vec()))
+    }
+}
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
 /// the search its voucher names, and returns what it asks, or why it
@@ -24,15 +84,7 @@ pub fn open_search(
 ) -> Result<Result<SearchArgs, String>, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
-    let Some(query_request::Body::Search(search)) = request(messages, authorized, Method::Search)
-    else {
-        return Err(Rejection::Request.into());
-    };
-    match SearchArgs::from_wire(search) {
-        Ok(search) => Ok(Ok(search)),
-        Err(Refusal::Invalid(detail)) => Ok(Err(detail)),
-        Err(Refusal::Violation(violation)) => Err(Rejection::from(violation).into()),
-    }
+    Ok(search(messages, authorized.method, authorized.id)?)
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
@@ -50,18 +102,62 @@ pub fn open_show(
 ) -> Result<ShowArgs, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
-    let Some(query_request::Body::Show(show)) = request(messages, authorized, Method::Show) else {
-        return Err(Rejection::Request.into());
+    Ok(show(messages, authorized.method, authorized.id)?)
+}
+
+/// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
+/// search or the show its denial voucher names. A search that breaks a
+/// rule its client is told about as invalid passes.
+///
+/// # Errors
+///
+/// Returns the [`Rejection`] of the first check that fails, or of the
+/// protocol the request breaks.
+pub fn open_denied(keys: &WorkerKeys, denied: &Forwarded<DenialVoucher>) -> Result<(), Rejection> {
+    let DenialVoucher { method, id, .. } = denied.voucher;
+    let messages = keys.open_denied(denied, &|_| 1)?;
+    match method {
+        Method::Search => search(messages, method, id).map(drop),
+        Method::Show => show(messages, method, id).map(drop),
+        Method::Head | Method::Append => Err(Rejection::Request),
+    }
+}
+
+/// Returns what the search `messages` hold asks, or why it cannot run as
+/// asked, if it is the search of `method` and `id`.
+fn search(
+    messages: Vec<QueryClientMessage>,
+    method: Method,
+    id: u64,
+) -> Result<Result<SearchArgs, String>, Rejection> {
+    let Some(query_request::Body::Search(search)) = request(messages, Method::Search, method, id)
+    else {
+        return Err(Rejection::Request);
     };
-    Ok(ShowArgs::from_wire(show).map_err(Rejection::from)?)
+    match SearchArgs::from_wire(search) {
+        Ok(search) => Ok(Ok(search)),
+        Err(Refusal::Invalid(detail)) => Ok(Err(detail)),
+        Err(Refusal::Violation(violation)) => Err(violation.into()),
+    }
+}
+
+/// Returns what the show `messages` hold asks, if it is the show of
+/// `method` and `id`.
+fn show(messages: Vec<QueryClientMessage>, method: Method, id: u64) -> Result<ShowArgs, Rejection> {
+    let Some(query_request::Body::Show(show)) = request(messages, Method::Show, method, id) else {
+        return Err(Rejection::Request);
+    };
+    Ok(ShowArgs::from_wire(show)?)
 }
 
 /// Returns the body of the request in `messages`, which hold at most one
-/// message, if it is the request of `method` that `authorized` names.
+/// message, if it is a request of `asked` and the one of `method` and `id`
+/// that its voucher names.
 fn request(
     messages: Vec<QueryClientMessage>,
-    authorized: &Authorized,
+    asked: Method,
     method: Method,
+    id: u64,
 ) -> Option<query_request::Body> {
     let Some(query_client_message::Body::Request(request)) =
         messages.into_iter().next().and_then(|first| first.body)
@@ -69,9 +165,9 @@ fn request(
         return None;
     };
     let body = request.body?;
-    let asked = match body {
+    let sent = match body {
         query_request::Body::Search(_) => Method::Search,
         query_request::Body::Show(_) => Method::Show,
     };
-    (asked == method && authorized.method == method && request.id == authorized.id).then_some(body)
+    (sent == asked && method == asked && request.id == id).then_some(body)
 }

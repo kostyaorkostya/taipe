@@ -27,9 +27,9 @@ use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::front::{self, Listener, Source};
-use taipe_roles::ingest::{Append, Head, HeadError, Ingest, LogError};
+use taipe_roles::ingest::{Append, Head, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
-use taipe_roles::query::{self, Queries, ReadError, Search, SearchError, Show};
+use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontError, IndexerConfig, IngestConfig,
     IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig,
@@ -50,6 +50,7 @@ use taipe_wire::query::{
     Event as QueryEvent, Limits as QueryLimits, QueryClient, QueryServer, Reason as QueryReason,
     SearchArgs, ShowArgs,
 };
+use taipe_wire::query::{Failure as QueryFailure, Unauthenticated};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -131,45 +132,111 @@ fn vouched(sent: &Sent, identity: IdentityId, topic: TopicId) -> Forwarded {
     Forwarded::new(voucher, sent.clone())
 }
 
+/// A request a collector sent on [`CONNECTION`], with both ends of its
+/// connection, to read the worker's answer as the collector does.
+struct IngestAsked {
+    client: IngestClient,
+    server: IngestServer,
+    reply: wire::Reply,
+}
+
+impl IngestAsked {
+    /// Returns the event the collector takes from what the worker
+    /// `answered`.
+    fn event(mut self, answered: taipe_roles::ingest::Answered) -> Event {
+        match answered {
+            taipe_roles::ingest::Answered::Authenticated(answer) => {
+                self.server.answer(self.reply, answer);
+            }
+            taipe_roles::ingest::Answered::Denied(denied) => self.server.deny(self.reply, denied),
+            taipe_roles::ingest::Answered::Unavailable => self.server.unavailable(self.reply),
+        }
+        let mut bytes = Vec::new();
+        self.server.drain_output(&mut bytes);
+        self.client.push(&bytes);
+        self.client.next_event().unwrap().unwrap()
+    }
+}
+
 /// Returns the one request `send` has a collector send on [`CONNECTION`],
 /// as its front forwards it as `identity`'s on `topic`.
 fn ingest_request(
     identity: IdentityId,
     topic: TopicId,
     send: impl FnOnce(&mut IngestClient),
-) -> Forwarded {
+) -> (Forwarded, IngestAsked) {
     let limits = front::Config::default().limits();
-    let mut client = IngestClient::new(limits, root().request_key(CONNECTION));
+    let mut client = IngestClient::new(limits, root().keys(CONNECTION));
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let mut server = IngestServer::new(limits, wire::Budget::new(u64::MAX, Duration::from_secs(1)));
     server.push(&bytes);
     let request = server.next_request(Instant::now()).unwrap().unwrap();
-    vouched(request.sent(), identity, topic)
+    let forwarded = vouched(request.sent(), identity, topic);
+    let (wire::Request::Head { reply, .. } | wire::Request::Append { reply, .. }) = request;
+    let asked = IngestAsked {
+        client,
+        server,
+        reply,
+    };
+    (forwarded, asked)
 }
 
 /// Returns the head request of the stream `stream(1, "a.jsonl")` names, as
 /// its front forwards it for `topic`.
-fn head_of(topic: TopicId) -> Head {
-    let forwarded = ingest_request(IdentityId([1; 16]), topic, |client| {
+fn head_of(topic: TopicId) -> (Head, IngestAsked) {
+    let (forwarded, asked) = ingest_request(IdentityId([1; 16]), topic, |client| {
         client.head(Path::new("a.jsonl")).unwrap();
     });
-    Head { forwarded }
+    (Head { forwarded }, asked)
+}
+
+/// A request a query CLI sent on [`CONNECTION`], with both ends of its
+/// connection, to read the worker's answer as the CLI does.
+struct QueryAsked {
+    client: QueryClient,
+    server: QueryServer,
+    reply: taipe_wire::query::Reply,
+}
+
+impl QueryAsked {
+    /// Returns the event the CLI takes from what the worker `answered`.
+    fn event(mut self, answered: query::Answered) -> QueryEvent {
+        match answered {
+            query::Answered::Authenticated(answer) => self.server.answer(self.reply, answer),
+            query::Answered::Unavailable => {
+                self.server.fail(self.reply, Unauthenticated::Unavailable);
+            }
+            query::Answered::Deadline => self.server.fail(self.reply, Unauthenticated::Deadline),
+        }
+        let mut bytes = Vec::new();
+        self.server.drain_output(&mut bytes);
+        self.client.push(&bytes);
+        self.client.next_event().unwrap().unwrap()
+    }
 }
 
 /// Returns the one request `send` has a query CLI send on [`CONNECTION`],
 /// as its front forwards it on `topic`.
-fn query_request(topic: TopicId, send: impl FnOnce(&mut QueryClient)) -> Forwarded {
+fn query_request(topic: TopicId, send: impl FnOnce(&mut QueryClient)) -> (Forwarded, QueryAsked) {
     let limits = query::front::Config::default().limits();
-    let mut client = QueryClient::new(limits, root().request_key(CONNECTION));
+    let mut client = QueryClient::new(limits, root().keys(CONNECTION));
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let mut server = QueryServer::new(limits);
     server.push(&bytes);
     let request = server.next_request().unwrap().unwrap();
-    vouched(request.sent(), IdentityId([9; 16]), topic)
+    let forwarded = vouched(request.sent(), IdentityId([9; 16]), topic);
+    let (taipe_wire::query::Request::Search { reply, .. }
+    | taipe_wire::query::Request::Show { reply, .. }) = request;
+    let asked = QueryAsked {
+        client,
+        server,
+        reply,
+    };
+    (forwarded, asked)
 }
 
 fn wal_len(database: &Path) -> u64 {
@@ -205,13 +272,16 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         Harness::from("claude-code"),
         vec![log::Line::Whole("one\n".into())],
     );
-    let forwarded = ingest_request(IdentityId([1; 16]), TOPIC, |client| {
+    let (forwarded, asked) = ingest_request(IdentityId([1; 16]), TOPIC, |client| {
         client.append(Path::new("a.jsonl"), &append).unwrap();
     });
-    let appended = client.call(Append { forwarded }).await.unwrap();
+    let stored = client.call(Append { forwarded }).await.unwrap().unwrap();
     assert!(matches!(
-        appended.map(|stored| stored.appended),
-        Ok(Appended::Committed(_))
+        asked.event(stored.answered),
+        Event::Append {
+            answer: Ok(Appended::Committed(_)),
+            ..
+        }
     ));
     let path = log_path(data.path(), TOPIC);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -251,8 +321,15 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
     let path = log_path(data.path(), TOPIC);
     assert!(eventually(|| path.is_file()).await);
 
-    let unknown = client.call(head_of(OTHER)).await.unwrap();
-    assert_eq!(unknown, Err(HeadError::Log(LogError::UnknownTopic)));
+    let (head, asked) = head_of(OTHER);
+    let unknown = client.call(head).await.unwrap().unwrap();
+    assert!(matches!(
+        asked.event(unknown),
+        Event::Head {
+            answer: Err(wire::Failure::Denied),
+            ..
+        }
+    ));
     registry
         .apply(
             Change::CreateTopic {
@@ -262,15 +339,29 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
             Timestamp(1),
         )
         .unwrap();
-    let found = client.call(head_of(OTHER)).await.unwrap();
-    assert_eq!(found, Ok(None));
+    let (head, asked) = head_of(OTHER);
+    let found = client.call(head).await.unwrap().unwrap();
+    assert!(matches!(
+        asked.event(found),
+        Event::Head {
+            answer: Ok(None),
+            ..
+        }
+    ));
 
     registry
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(2))
         .unwrap();
     assert!(eventually(|| !path.exists()).await);
-    let refused = client.call(head_of(TOPIC)).await.unwrap();
-    assert_eq!(refused, Err(HeadError::Log(LogError::UnknownTopic)));
+    let (head, asked) = head_of(TOPIC);
+    let refused = client.call(head).await.unwrap().unwrap();
+    assert!(matches!(
+        asked.event(refused),
+        Event::Head {
+            answer: Err(wire::Failure::Denied),
+            ..
+        }
+    ));
     assert!(log_path(data.path(), OTHER).is_file());
 
     drop(client);
@@ -316,7 +407,7 @@ async fn query_searches_and_shows_from_sqlite() {
     };
 
     let search = |topic| {
-        let forwarded = query_request(topic, |client| {
+        let (forwarded, asked) = query_request(topic, |client| {
             let search = SearchArgs {
                 query: Query {
                     terms: vec!["alpha7".to_owned()],
@@ -326,10 +417,17 @@ async fn query_searches_and_shows_from_sqlite() {
             };
             client.search(&search).unwrap();
         });
-        Search { forwarded }
+        (Search { forwarded }, asked)
     };
-    let page = other_lane.call(search(TOPIC)).await.unwrap().unwrap();
-    let forwarded = query_request(TOPIC, |client| {
+    let (request, asked) = search(TOPIC);
+    let answered = other_lane.call(request).await.unwrap().unwrap();
+    let QueryEvent::Search {
+        answer: Ok(page), ..
+    } = asked.event(answered)
+    else {
+        panic!("a page");
+    };
+    let (forwarded, asked) = query_request(TOPIC, |client| {
         let show = ShowArgs {
             entry: page.hits[0].entry,
             before: 1,
@@ -338,12 +436,23 @@ async fn query_searches_and_shows_from_sqlite() {
         };
         client.show(&show).unwrap();
     });
-    let shown = client.call(Show { forwarded }).await.unwrap().unwrap();
+    let answered = client.call(Show { forwarded }).await.unwrap().unwrap();
+    let QueryEvent::Show {
+        answer: Ok(shown), ..
+    } = asked.event(answered)
+    else {
+        panic!("the entries shown");
+    };
     assert_eq!(shown.entries.len(), 3);
-    assert_eq!(
-        client.call(search(OTHER)).await.unwrap(),
-        Err(SearchError::Read(ReadError::UnknownTopic))
-    );
+    let (request, asked) = search(OTHER);
+    let answered = client.call(request).await.unwrap().unwrap();
+    assert!(matches!(
+        asked.event(answered),
+        QueryEvent::Search {
+            answer: Err(QueryFailure::NotIndexed),
+            ..
+        }
+    ));
 
     drop(clients);
     for driver in drivers {
@@ -654,7 +763,7 @@ fn an_ingest_cap_per_identity_whose_fences_cannot_fit_a_channel_frame_is_refused
         .unwrap()
         .validate()
     };
-    let fitting = |frame: usize| (frame - 39) / 16;
+    let fitting = |frame: usize| (frame - 39) / 58;
     let many = 1 << 20;
     let channel = fitting(1 << 20);
     assert!(validated(1 << 20, channel, many).is_ok());
@@ -869,19 +978,22 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             &hello,
         ),
     };
-    assert_eq!(
+    assert!(matches!(
         client.call(admit.clone()).await.unwrap(),
-        Ok(acl::Admitted::Accepted {
-            identity: writer,
-            fenced: Vec::new()
-        })
-    );
-    assert_eq!(client.call(admit.clone()).await.unwrap(), Err(acl::Refused));
+        Ok(acl::Admitted::Accepted { identity, fences }) if identity == writer && fences.is_empty()
+    ));
+    assert!(matches!(
+        client.call(admit.clone()).await.unwrap(),
+        Err(acl::Refused)
+    ));
     let closed = acl::Closed {
         connection: admit.ticket.connection,
     };
     client.call(closed).await.unwrap();
-    assert_eq!(client.call(admit).await.unwrap(), Err(acl::Refused));
+    assert!(matches!(
+        client.call(admit).await.unwrap(),
+        Err(acl::Refused)
+    ));
     let hello = Hello {
         hash: [2; 32],
         ..hello
@@ -915,10 +1027,10 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     registry
         .apply(Change::RevokeIdentity { id: writer }, Timestamp(1))
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         client.call(write(1)).await.unwrap().unwrap_err(),
-        Unauthorized::Denied
-    );
+        Unauthorized::Denied(denied) if denied.id == 1
+    ));
 
     drop(client);
     driver.await.unwrap().unwrap();

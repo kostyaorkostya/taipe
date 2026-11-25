@@ -110,17 +110,26 @@ After a `Failure` with `BUSY` the collector sends no request, and after an
 `retry_after_ms` has passed, held to at least 1 s and at most 60 s, without
 jitter ([wire.md](wire.md)).
 
+## Giving up
+
+Of what the server sends, only a `Failure` with `DENIED` or an `End`
+with `FENCED` whose `Mac` verified ([wire.md](wire.md)) makes the
+collector give up, with the exit status
+[operations.md](../operations.md) gives each. On a message the server
+sends without a `Mac`, and on a connection that fails, it sends again or
+reconnects: it neither gives up nor leaves a stream on one.
+
 ## Fencing
 
 A connection fences its identity's connections whose hello is older
 than its own: the server ends them with `FENCED`, and a fenced collector
-does not reconnect. A fenced collector gets no `FENCED`, and reconnects
-as after a connection cut short, only when the server is already
-finishing what its ACL server answered before the fencing on as many
-fenced connections as it may and the collector's socket cannot take the
-`End` at once ([wire.md](wire.md)). Conditional appends already make a
-stale process harmless; fencing makes two live collectors sharing one
-identity fail loudly.
+reports the timestamp of the hello that fenced it, which the `End`
+carries (see Giving up). A fenced collector gets no `FENCED`, and
+reconnects as after a connection cut short, only when the server cuts
+its connection short or gives no `End` for the fencing
+([wire.md](wire.md)).
+Conditional appends already make a stale process harmless; fencing
+makes two live collectors sharing one identity fail loudly.
 
 ## Narrowing
 

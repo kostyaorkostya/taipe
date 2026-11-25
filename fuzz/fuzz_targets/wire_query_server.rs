@@ -7,12 +7,13 @@ use taipe_core::log::{IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
-    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Rejection, VoucherKey,
-    WorkerKeys,
+    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
+    VoucherKey, WorkerKeys,
 };
 use taipe_wire::message::MessageReader;
+use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{
-    Failure, Limits, QueryServer, Reason, Request, SearchReply, ShowReply, open_search, open_show,
+    Answer, Limits, QueryServer, Reason, Request, Unauthenticated, open_search, open_show,
 };
 use zeroize::Zeroizing;
 
@@ -74,41 +75,48 @@ fn check(request: &Request) {
     );
 }
 
-enum Reply {
-    Search(SearchReply),
-    Show(ShowReply),
+/// A request read and not yet answered: what answers it, and what its
+/// answer's MAC covers.
+struct Reply {
+    reply: taipe_wire::query::Reply,
+    method: Method,
+    id: u64,
+    hash: [u8; HASH_LEN],
 }
 
 impl Reply {
     fn answer(self, server: &mut QueryServer) {
-        match self {
-            Self::Search(reply) => server.answer_search(
-                reply,
-                Ok(Page {
-                    hits: Vec::new(),
-                    at: Lsn(1),
-                    next: None,
-                    ignored: Vec::new(),
-                }),
-            ),
-            Self::Show(reply) => server.answer_show(
-                reply,
-                Ok(Shown {
-                    stream: StreamId::new(IdentityId([1; 16]), "/a"),
-                    generation: 0,
-                    entries: Vec::new(),
-                    more_before: false,
-                    more_after: false,
-                }),
-            ),
-        }
+        let answer = match self.method {
+            Method::Search => Answer::Search(Page {
+                hits: Vec::new(),
+                at: Lsn(1),
+                next: None,
+                ignored: Vec::new(),
+            }),
+            _ => Answer::Show(Shown {
+                stream: StreamId::new(IdentityId([1; 16]), "/a"),
+                generation: 0,
+                entries: Vec::new(),
+                more_before: false,
+                more_after: false,
+            }),
+        };
+        self.authenticated(server, answer);
     }
 
     fn fail(self, server: &mut QueryServer) {
-        match self {
-            Self::Search(reply) => server.answer_search(reply, Err(Failure::Deadline)),
-            Self::Show(reply) => server.answer_show(reply, Err(Failure::Stale)),
+        match self.method {
+            Method::Search => server.fail(self.reply, Unauthenticated::Deadline),
+            _ => self.authenticated(server, Answer::Stale),
         }
+    }
+
+    fn authenticated(self, server: &mut QueryServer, answer: Answer) {
+        let key = root().response_key(CONNECTION);
+        let answer = answer
+            .authenticate(&key, self.id, &self.hash)
+            .expect("an empty answer fits a message");
+        server.answer(self.reply, answer);
     }
 }
 
@@ -128,9 +136,13 @@ impl Answering<'_> {
             match server.next_request() {
                 Ok(Some(request)) => {
                     check(&request);
-                    self.pending.push(match request {
-                        Request::Search { reply, .. } => Reply::Search(reply),
-                        Request::Show { reply, .. } => Reply::Show(reply),
+                    let (Request::Search { sent, reply, .. } | Request::Show { sent, reply }) =
+                        request;
+                    self.pending.push(Reply {
+                        reply,
+                        method: sent.method,
+                        id: sent.id,
+                        hash: sent.hash,
                     });
                 }
                 Ok(None) | Err(_) => break,
@@ -166,8 +178,8 @@ impl Answering<'_> {
     }
 }
 
-/// Checks the server's output: responses with increasing ids, and nothing
-/// after an `End`.
+/// Checks the server's output: responses with increasing ids, a `Mac` only
+/// after a response, and nothing after an `End`.
 fn check_output(out: &[u8]) {
     let mut reader = MessageReader::new();
     reader.push(out);
@@ -188,6 +200,12 @@ fn check_output(out: &[u8]) {
             }
             query_server_message::Body::End(_) => {
                 assert_eq!(i, messages.len() - 1, "nothing follows an end");
+            }
+            query_server_message::Body::Mac(_) => {
+                assert!(
+                    i > 0 && matches!(messages[i - 1], query_server_message::Body::Response(_)),
+                    "a MAC follows a response"
+                );
             }
         }
     }

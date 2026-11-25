@@ -15,16 +15,15 @@ use futures_util::future::{Either, select, try_join};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::search::{Page, Shown};
 use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::RetryAfter;
-use taipe_wire::auth::{ConnectionId, Forwarded, Sent, Voucher};
+use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
-use taipe_wire::query::{self as wire, Failure, QueryServer, Reason, Request};
+use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
 use tracing::{debug, error, warn};
 
 use super::schedule::{self, Next, Scheduler};
-use super::{Queries, ReadError, Search, SearchBudgets, SearchError, Show, ShowError};
+use super::{Answered, Deny, Queries, Search, SearchBudgets, Show};
 use crate::Unchecked;
 use crate::acl::{Acl, Authorize, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
@@ -269,22 +268,46 @@ struct Work {
 }
 
 /// A request waiting for the worker, with its deadline and where its answer
-/// goes.
+/// goes: what answers it, `None` for nothing, and the connection then ends
+/// `PROTOCOL`.
 enum Job {
-    Search(Search, oneshot::Sender<Result<Page, Failed>>),
-    Show(Show, oneshot::Sender<Result<Shown, Failed>>),
+    Search(Search, oneshot::Sender<Option<Given>>),
+    Show(Show, oneshot::Sender<Option<Given>>),
+    Deny(Deny, oneshot::Sender<Option<Given>>),
 }
 
-/// The failure that answers a request (`None`: no answer, and the
-/// connection ends `PROTOCOL`), and the reason the connection ends after it,
-/// if any.
-type Failed = (Option<Failure>, Option<Reason>);
+/// What answers a request.
+enum Given {
+    /// A response its worker MAC'd.
+    Authenticated(Authenticated),
+    /// A failure sent without a `Mac`.
+    Unauthenticated(Unauthenticated),
+}
+
+/// Why a request got no voucher.
+enum Unvouched {
+    /// The registry denies it: the worker answers it under the denial
+    /// voucher.
+    Denied(DenialVoucher),
+    /// What answers it, `None` for one the ACL server refused, which gets
+    /// no answer, and the reason the connection ends after it, if it does.
+    Failed {
+        given: Option<Given>,
+        close: Option<Reason>,
+    },
+}
 
 /// The ACL server's answer about one request: its voucher, or why it has
 /// none.
-type Authorizing = Pin<Box<dyn Future<Output = Result<Voucher, Failed>>>>;
+type Authorizing = Pin<Box<dyn Future<Output = Result<Voucher, Unvouched>>>>;
 
 impl Front {
+    /// The topic the scheduler queues every denial under, beside the real
+    /// topics, as a denial voucher names none: denials share one topic's
+    /// part of the worker, and within it each identity its own. Topics are
+    /// drawn at random, so a real one is all zeros only by a 2⁻¹²⁸ chance.
+    const DENIALS: TopicId = TopicId([0; 16]);
+
     /// Serves hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, which `key_holder` answers, asking `acl` about
     /// each ticket and request, and running requests on `workers`, one at a
@@ -413,74 +436,72 @@ impl Front {
         read: Instant,
         acl: Authorizing,
     ) {
-        match request {
+        let (sent, reply, deadline, job): (_, _, _, fn(Forwarded, _) -> Job) = match request {
             Request::Search {
                 budget,
                 sent,
                 reply,
             } => {
                 let budget = self.config.search_budgets().clamp(budget);
-                let job = |voucher, sender| {
-                    let forwarded = Forwarded::new(voucher, sent);
+                (sent, reply, read + budget, |forwarded, sender| {
                     Job::Search(Search { forwarded }, sender)
-                };
-                let answer = self
-                    .ask(identity, connection, acl, read + budget, job)
-                    .await;
-                let mut server = connection.server.borrow_mut();
-                match answer {
-                    Some(answer) => server.answer_search(reply, answer),
-                    None => server.abandon_search(reply),
-                }
+                })
             }
-            Request::Show { sent, reply } => {
-                let job = |voucher, sender| {
-                    let forwarded = Forwarded::new(voucher, sent);
-                    Job::Show(Show { forwarded }, sender)
-                };
-                let deadline = read + self.config.show_budget;
-                let answer = self.ask(identity, connection, acl, deadline, job).await;
-                let mut server = connection.server.borrow_mut();
-                match answer {
-                    Some(answer) => server.answer_show(reply, answer),
-                    None => server.abandon_show(reply),
-                }
-            }
+            Request::Show { sent, reply } => (
+                sent,
+                reply,
+                read + self.config.show_budget,
+                |forwarded, sender| Job::Show(Show { forwarded }, sender),
+            ),
+        };
+        let given = self
+            .ask(identity, connection, acl, sent, deadline, job)
+            .await;
+        let mut server = connection.server.borrow_mut();
+        match given {
+            Some(Given::Authenticated(answer)) => server.answer(reply, answer),
+            Some(Given::Unauthenticated(failure)) => server.fail(reply, failure),
+            None => server.abandon(reply),
         }
+        drop(server);
         connection.wake();
     }
 
-    /// Queues the job `job` makes of the voucher `acl` resolves to, of its
-    /// topic, and returns the worker's answer, `None` for no answer, closing
-    /// the connection if the failure that answers it says to.
-    async fn ask<T>(
+    /// Queues the job `job` makes of `sent` under the voucher `acl`
+    /// resolves to, of its topic, or a denial of `sent` under the denial
+    /// voucher it resolves to, and returns what answers it, `None` for
+    /// nothing, closing the connection if the ACL server's failure says to.
+    async fn ask(
         &self,
         identity: IdentityId,
         connection: &Connection<QueryServer>,
         acl: Authorizing,
+        sent: Sent,
         deadline: Instant,
-        job: impl FnOnce(Voucher, oneshot::Sender<Result<T, Failed>>) -> Job,
-    ) -> Option<Result<T, Failure>> {
-        let answer = match acl.await {
+        job: fn(Forwarded, oneshot::Sender<Option<Given>>) -> Job,
+    ) -> Option<Given> {
+        let (sender, receiver) = oneshot::channel();
+        match acl.await {
             Ok(voucher) => {
                 let topic = voucher.authorized.topic;
-                let (sender, receiver) = oneshot::channel();
-                self.queue(topic, identity, deadline, job(voucher, sender));
-                receiver
-                    .await
-                    .unwrap_or(Err((Some(Failure::Unavailable), None)))
+                let forwarded = Forwarded::new(voucher, sent);
+                self.queue(topic, identity, deadline, job(forwarded, sender));
             }
-            Err(failed) => Err(failed),
-        };
-        match answer {
-            Ok(answer) => Some(Ok(answer)),
-            Err((failure, close_with)) => {
-                if let Some(reason) = close_with {
+            Err(Unvouched::Denied(voucher)) => {
+                let denied = Forwarded::new(voucher, sent);
+                let job = Job::Deny(Deny { denied }, sender);
+                self.queue(Self::DENIALS, identity, deadline, job);
+            }
+            Err(Unvouched::Failed { given, close }) => {
+                if let Some(reason) = close {
                     connection.close(reason);
                 }
-                failure.map(Err)
+                return given;
             }
         }
+        receiver
+            .await
+            .unwrap_or(Some(Given::Unauthenticated(Unauthenticated::Unavailable)))
     }
 
     /// Asks the ACL server of `gate` for a voucher for the request `sent` of
@@ -499,22 +520,24 @@ impl Front {
             hash: sent.hash,
         });
         Box::pin(async move {
-            match call.await {
-                Ok(Ok(voucher)) => Ok(voucher),
-                Ok(Err(Unauthorized::Denied)) => {
+            let unavailable = Some(Given::Unauthenticated(Unauthenticated::Unavailable));
+            let (given, close) = match call.await {
+                Ok(Ok(voucher)) => return Ok(voucher),
+                Ok(Err(Unauthorized::Denied(voucher))) => {
                     debug!(?identity, "request denied");
-                    Err((Some(Failure::Denied), None))
+                    return Err(Unvouched::Denied(voucher));
                 }
-                Ok(Err(Unauthorized::Unavailable)) => Err((Some(Failure::Unavailable), None)),
+                Ok(Err(Unauthorized::Unavailable)) => (unavailable, None),
                 Ok(Err(Unauthorized::Refused)) => {
                     debug!(?identity, "request refused by the ACL server");
-                    Err((None, None))
+                    (None, None)
                 }
                 Err(error) => {
                     warn!(%error, "the ACL server did not answer");
-                    Err((Some(Failure::Unavailable), Some(Reason::Shutdown)))
+                    (unavailable, Some(Reason::Shutdown))
                 }
-            }
+            };
+            Err(Unvouched::Failed { given, close })
         })
     }
 
@@ -530,7 +553,7 @@ impl Front {
             Ok(_) => self.work.changed.notify_all(),
             Err(job) => {
                 debug!(?topic, ?identity, "request refused as busy");
-                job.fail(Failure::Busy {
+                job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.work.retry_after.draw_ms(),
                 });
             }
@@ -634,7 +657,7 @@ impl Work {
                     })
                     .detach();
                 }
-                Next::Late(job) => job.fail(Failure::Busy {
+                Next::Late(job) => job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.retry_after.draw_ms(),
                 }),
                 Next::Wait { until: None } => changed.await,
@@ -650,18 +673,16 @@ impl Job {
     /// Returns whether no one waits for the answer any more.
     fn is_abandoned(&self) -> bool {
         match self {
-            Self::Search(_, answer) => answer.is_canceled(),
-            Self::Show(_, answer) => answer.is_canceled(),
+            Self::Search(_, answer) | Self::Show(_, answer) | Self::Deny(_, answer) => {
+                answer.is_canceled()
+            }
         }
     }
 
-    fn fail(self, failure: Failure) {
+    fn fail(self, failure: Unauthenticated) {
         match self {
-            Self::Search(_, answer) => {
-                let _ = answer.send(Err((Some(failure), None)));
-            }
-            Self::Show(_, answer) => {
-                let _ = answer.send(Err((Some(failure), None)));
+            Self::Search(_, answer) | Self::Show(_, answer) | Self::Deny(_, answer) => {
+                let _ = answer.send(Some(Given::Unauthenticated(failure)));
             }
         }
     }
@@ -671,28 +692,30 @@ impl Job {
         match self {
             Self::Search(search, answer) => {
                 let topic = search.forwarded.voucher.authorized.topic;
-                Self::submit(worker, topic, search, deadline, answer).await;
+                let given = |answered| Self::given(topic, answered);
+                Self::submit(worker, search, deadline, answer, given).await;
             }
             Self::Show(show, answer) => {
                 let topic = show.forwarded.voucher.authorized.topic;
-                Self::submit(worker, topic, show, deadline, answer).await;
+                let given = |answered| Self::given(topic, answered);
+                Self::submit(worker, show, deadline, answer, given).await;
+            }
+            Self::Deny(deny, answer) => {
+                Self::submit(worker, deny, deadline, answer, Self::denied).await;
             }
         }
     }
 
-    /// Submits `request` of `topic` to `worker` and sends its answer,
-    /// cancelling it if the client waiting on `answer` goes away first.
-    /// Returns once the worker let go of it.
-    async fn submit<M, T, E>(
+    /// Submits `request` to `worker` and sends the answer `given` makes of
+    /// what the worker answered, cancelling the call if the client waiting
+    /// on `answer` goes away first. Returns once the worker let go of it.
+    async fn submit<M: Method<Queries>>(
         worker: &Client<Queries>,
-        topic: TopicId,
         request: M,
         deadline: Instant,
-        mut answer: oneshot::Sender<Result<T, Failed>>,
-    ) where
-        M: Method<Queries, Response = Result<T, E>>,
-        E: Failing,
-    {
+        mut answer: oneshot::Sender<Option<Given>>,
+        given: impl FnOnce(Result<M::Response, taipe_ipc::Error>) -> Option<Given>,
+    ) {
         let mut call = pin!(worker.submit(request, Some(deadline)));
         let answered = match select(call.as_mut(), answer.cancellation()).await {
             Either::Left((answered, _)) => answered,
@@ -701,69 +724,48 @@ impl Job {
                 call.await
             }
         };
-        let _ = answer.send(Self::failed(topic, answered));
+        let _ = answer.send(given(answered));
     }
 
-    /// Returns what answers the client from what the worker said about a
-    /// request of `topic`.
-    fn failed<T, E: Failing>(
-        topic: TopicId,
-        answered: Result<Result<T, E>, taipe_ipc::Error>,
-    ) -> Result<T, Failed> {
-        match answered {
-            Ok(answer) => answer.map_err(Failing::failed),
-            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => {
-                Err((Some(Failure::Deadline), None))
-            }
+    /// Returns what answers the client from what the worker `answered` to
+    /// a denial: `DENIED`, or nothing for a request that failed its checks.
+    fn denied(answered: Result<Option<Authenticated>, taipe_ipc::Error>) -> Option<Given> {
+        let failure = match answered {
+            Ok(denied) => return denied.map(Given::Authenticated),
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => Unauthenticated::Deadline,
             Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => {
-                Err((Some(Failure::Unavailable), None))
+                Unauthenticated::Unavailable
+            }
+            Err(error) => {
+                error!(%error, "the query worker did not answer a denial");
+                Unauthenticated::Unavailable
+            }
+        };
+        Some(Given::Unauthenticated(failure))
+    }
+
+    /// Returns what answers the client from what the worker `answered`
+    /// about a request of `topic`.
+    fn given(
+        topic: TopicId,
+        answered: Result<Result<Answered, Unchecked>, taipe_ipc::Error>,
+    ) -> Option<Given> {
+        let failure = match answered {
+            Ok(Ok(Answered::Authenticated(answer))) => return Some(Given::Authenticated(answer)),
+            Ok(Err(Unchecked::Rejected)) => return None,
+            Ok(Ok(Answered::Deadline)) | Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => {
+                Unauthenticated::Deadline
+            }
+            Ok(Ok(Answered::Unavailable) | Err(Unchecked::Expired))
+            | Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => {
+                Unauthenticated::Unavailable
             }
             Err(error) => {
                 error!(?topic, %error, "the query worker did not answer");
-                Err((Some(Failure::Unavailable), None))
+                Unauthenticated::Unavailable
             }
-        }
-    }
-}
-
-/// A worker's error, as what answers its request.
-trait Failing {
-    fn failed(self) -> Failed;
-}
-
-impl Failing for Unchecked {
-    fn failed(self) -> Failed {
-        match self {
-            Self::Rejected => (None, None),
-            Self::Expired => (Some(Failure::Unavailable), None),
-        }
-    }
-}
-
-impl Failing for SearchError {
-    fn failed(self) -> Failed {
-        let failure = match self {
-            Self::Read(ReadError::UnknownTopic) | Self::NotIndexed => Failure::NotIndexed,
-            Self::Read(ReadError::Storage(_)) => Failure::Unavailable,
-            Self::StaleCursor(_) | Self::CursorOrder => Failure::Stale,
-            Self::Invalid(detail) => Failure::Invalid(detail),
-            Self::Interrupted => Failure::Deadline,
-            Self::Unchecked(unchecked) => return unchecked.failed(),
         };
-        (Some(failure), None)
-    }
-}
-
-impl Failing for ShowError {
-    fn failed(self) -> Failed {
-        let failure = match self {
-            Self::Read(ReadError::UnknownTopic) | Self::Stale => Failure::Stale,
-            Self::Read(ReadError::Storage(_)) => Failure::Unavailable,
-            Self::NotIndexed => Failure::NotIndexed,
-            Self::Invalid(detail) => Failure::Invalid(detail),
-            Self::Unchecked(unchecked) => return unchecked.failed(),
-        };
-        (Some(failure), None)
+        Some(Given::Unauthenticated(failure))
     }
 }
 
@@ -792,72 +794,5 @@ impl Session for QueryServer {
 
     fn eof(&mut self) -> Result<(), String> {
         QueryServer::eof(self).map_err(|error| error.to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use taipe_core::log::Lsn;
-
-    use super::*;
-
-    #[test]
-    fn a_search_error_answers_with_its_failure_and_a_rejection_goes_unanswered() {
-        let storage = || ReadError::Storage("gone".to_owned());
-        for (error, failed) in [
-            (
-                SearchError::Read(ReadError::UnknownTopic),
-                (Some(Failure::NotIndexed), None),
-            ),
-            (SearchError::NotIndexed, (Some(Failure::NotIndexed), None)),
-            (
-                SearchError::Read(storage()),
-                (Some(Failure::Unavailable), None),
-            ),
-            (
-                SearchError::StaleCursor(Lsn(1)),
-                (Some(Failure::Stale), None),
-            ),
-            (SearchError::CursorOrder, (Some(Failure::Stale), None)),
-            (
-                SearchError::Invalid("why".to_owned()),
-                (Some(Failure::Invalid("why".to_owned())), None),
-            ),
-            (SearchError::Interrupted, (Some(Failure::Deadline), None)),
-            (SearchError::Unchecked(Unchecked::Rejected), (None, None)),
-            (
-                SearchError::Unchecked(Unchecked::Expired),
-                (Some(Failure::Unavailable), None),
-            ),
-        ] {
-            assert_eq!(error.failed(), failed);
-        }
-    }
-
-    #[test]
-    fn a_show_error_answers_with_its_failure_and_a_rejection_goes_unanswered() {
-        for (error, failed) in [
-            (
-                ShowError::Read(ReadError::UnknownTopic),
-                (Some(Failure::Stale), None),
-            ),
-            (ShowError::Stale, (Some(Failure::Stale), None)),
-            (
-                ShowError::Read(ReadError::Storage("gone".to_owned())),
-                (Some(Failure::Unavailable), None),
-            ),
-            (ShowError::NotIndexed, (Some(Failure::NotIndexed), None)),
-            (
-                ShowError::Invalid("why".to_owned()),
-                (Some(Failure::Invalid("why".to_owned())), None),
-            ),
-            (ShowError::Unchecked(Unchecked::Rejected), (None, None)),
-            (
-                ShowError::Unchecked(Unchecked::Expired),
-                (Some(Failure::Unavailable), None),
-            ),
-        ] {
-            assert_eq!(error.failed(), failed);
-        }
     }
 }

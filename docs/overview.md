@@ -74,8 +74,9 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   a valid identity.
 - A front: parses what a client sends, holds only the server's public
   keys and opens no database. Its worker runs only requests their client
-  MAC'd and the ACL server vouched for, and takes the identity and topic
-  from the voucher.
+  MAC'd and the ACL server vouched for, takes the identity and topic
+  from the voucher, and MACs each answer but those that leave a
+  request's outcome unknown.
 - An ACL server: reads the control database and nothing else, and admits
   a hello only by the ticket its key holder minted.
 - A key holder: holds the server's private keys and decrypts hellos,
@@ -197,6 +198,10 @@ Wire:
   [ADR 0020](decisions/0020-unobservable-wire.md)).
 - A hello is answered at most once ([spec/wire.md](spec/wire.md),
   [ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
+- A client of a network listener acts on a message from the server only
+  once the worker's MAC of it verifies, but for a fixed few that leave a
+  request's outcome unknown ([spec/wire.md](spec/wire.md),
+  [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - No protocol code touches a socket, a clock or a thread
   ([spec/wire.md](spec/wire.md),
   [ADR 0021](decisions/0021-protobuf-over-noise-without-grpc-or-http.md)).

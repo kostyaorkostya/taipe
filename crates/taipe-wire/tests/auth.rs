@@ -2,14 +2,16 @@ use bytes::Bytes;
 use chacha20poly1305::aead::AeadInPlace;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use proptest::prelude::*;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::{Head, IdentityId, TopicId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{EntryRef, Query};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
-    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Listener, Method,
-    Rejection, RequestKey, Sent, Ticket, TicketKey, Unopened, Voucher, VoucherKey, WorkerKeys,
+    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys, DenialVoucher,
+    FenceVoucher, Forwarded, Listener, Method, Rejection, RequestKey, ResponseKey, Sent, Ticket,
+    TicketKey, Unopened, Voucher, VoucherKey, WorkerKeys,
 };
+use taipe_wire::ingest::{self, IngestClient, IngestServer};
 use taipe_wire::message::write_message;
 use taipe_wire::noise::Hello;
 use taipe_wire::query::{
@@ -280,7 +282,7 @@ fn read(bytes: &[u8]) -> Request {
 
 /// Returns the search a client on `CONNECTION` sends, as its front reads it.
 fn sent_search() -> Sent {
-    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().request_key(CONNECTION));
+    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
     client.search(&search_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
@@ -393,7 +395,10 @@ fn altered_bytes_vouched_for_by_the_acl_server_fail_the_clients_mac() {
     altered.query.terms = vec!["other".to_owned()];
     let mut client = QueryClient::new(
         Limits { max_in_flight: 1 },
-        RequestKey::new(Zeroizing::new([0; RequestKey::LEN])),
+        ConnectionKeys {
+            request: RequestKey::new(Zeroizing::new([0; RequestKey::LEN])),
+            response: root().response_key(CONNECTION),
+        },
     );
     client.search(&altered).unwrap();
     let mut bytes = Vec::new();
@@ -517,7 +522,7 @@ fn the_hash_covers_a_longer_prefix_than_needed_as_sent() {
 
 #[test]
 fn a_show_opens_to_what_its_client_asked() {
-    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().request_key(CONNECTION));
+    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
     client.show(&show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
@@ -562,4 +567,343 @@ fn bytes_whose_message_does_not_decode_are_rejected() {
     };
     let forwarded = Forwarded::new(voucher_for(&sent), sent);
     assert!(matches!(rejected(&forwarded), Rejection::Message(_)));
+}
+
+#[test]
+fn a_response_mac_is_keyed_blake3_over_its_label_id_hash_and_message() {
+    let key = ResponseKey::new(Zeroizing::new([3; ResponseKey::LEN]));
+    let id = 0x0102_0304_0506_0708_u64;
+    let message = b"the response's bytes".to_vec();
+    let mut input = b"taipe response v1".to_vec();
+    input.extend_from_slice(&id.to_le_bytes());
+    input.extend_from_slice(&[7; 32]);
+    input.extend_from_slice(&message);
+    let response = key.response(id, &[7; 32], message.clone());
+    assert_eq!(response.message(), message);
+    assert_eq!(
+        *response.tag(),
+        *blake3::keyed_hash(&[3; 32], &input).as_bytes()
+    );
+}
+
+#[test]
+fn an_end_mac_is_keyed_blake3_over_its_label_and_message() {
+    let key = ResponseKey::new(Zeroizing::new([3; ResponseKey::LEN]));
+    let message = b"the end's bytes".to_vec();
+    let mut input = b"taipe end v1".to_vec();
+    input.extend_from_slice(&message);
+    let end = key.end(message.clone());
+    assert_eq!(end.message(), message);
+    assert_eq!(*end.tag(), *blake3::keyed_hash(&[3; 32], &input).as_bytes());
+}
+
+#[test]
+fn a_response_key_is_derived_from_the_root_and_the_connection_id_apart_from_its_request_key() {
+    let mut material = [9; 32].to_vec();
+    material.extend_from_slice(&CONNECTION.0);
+    let expected = blake3::derive_key("taipe response key v1", &material);
+    let tag = |key: &ResponseKey| *key.end(b"end".to_vec()).tag();
+    let derived = root().response_key(CONNECTION);
+    assert_eq!(
+        tag(&derived),
+        tag(&ResponseKey::new(Zeroizing::new(expected)))
+    );
+    assert_ne!(tag(&derived), tag(&root().response_key(OTHER_CONNECTION)));
+    assert_ne!(
+        expected,
+        blake3::derive_key("taipe request key v1", &material)
+    );
+    let keys = root().keys(CONNECTION);
+    assert_eq!(tag(&keys.response), tag(&derived));
+    assert_eq!(
+        keys.request.mac(Method::Head, 1, &[7; 32]),
+        root()
+            .request_key(CONNECTION)
+            .mac(Method::Head, 1, &[7; 32])
+    );
+}
+
+#[test]
+fn a_denial_voucher_is_keyed_blake3_over_its_fields_at_fixed_widths() {
+    let id = 0x1112_1314_1516_1718_u64;
+    let mut input = b"taipe denial v1".to_vec();
+    input.extend_from_slice(&[1; 16]);
+    input.push(3);
+    input.extend_from_slice(&id.to_le_bytes());
+    input.extend_from_slice(&[7; 32]);
+    let voucher = voucher_key(8).deny(CONNECTION, Method::Search, id, [7; 32]);
+    assert_eq!(
+        (voucher.connection, voucher.method, voucher.id, voucher.hash),
+        (CONNECTION, Method::Search, id, [7; 32])
+    );
+    assert_eq!(
+        voucher.tag,
+        *blake3::keyed_hash(&[8; 32], &input).as_bytes()
+    );
+}
+
+#[test]
+fn a_fence_voucher_is_keyed_blake3_over_the_connection_and_the_hellos_timestamp() {
+    let hello = 0x2122_2324_2526_2728_u64;
+    let mut input = b"taipe fence v1".to_vec();
+    input.extend_from_slice(&[1; 16]);
+    input.extend_from_slice(&hello.to_le_bytes());
+    let voucher = voucher_key(8).fence(CONNECTION, hello);
+    assert_eq!((voucher.connection, voucher.hello), (CONNECTION, hello));
+    assert_eq!(
+        voucher.tag,
+        *blake3::keyed_hash(&[8; 32], &input).as_bytes()
+    );
+}
+
+/// Returns the denial voucher the ACL server issues for `sent` on
+/// `CONNECTION`.
+fn denial_for(sent: &Sent) -> DenialVoucher {
+    voucher_key(8).deny(CONNECTION, sent.method, sent.id, sent.hash)
+}
+
+fn genuine_denied() -> Forwarded<DenialVoucher> {
+    let sent = sent_search();
+    Forwarded::new(denial_for(&sent), sent)
+}
+
+fn denial_rejected(denied: &Forwarded<DenialVoucher>) -> Rejection {
+    query::open_denied(&worker_keys(), denied).unwrap_err()
+}
+
+#[test]
+fn a_genuine_denied_request_opens() {
+    query::open_denied(&worker_keys(), &genuine_denied()).unwrap();
+}
+
+#[test]
+fn a_denial_voucher_with_any_field_altered_or_issued_under_another_key_is_rejected() {
+    let alterations: Vec<fn(&mut DenialVoucher)> = vec![
+        |voucher| voucher.connection = OTHER_CONNECTION,
+        |voucher| voucher.method = Method::Show,
+        |voucher| voucher.id += 1,
+        |voucher| voucher.hash[31] ^= 1,
+        |voucher| voucher.tag[0] ^= 1,
+    ];
+    for alter in alterations {
+        let mut denied = genuine_denied();
+        alter(&mut denied.voucher);
+        assert!(matches!(denial_rejected(&denied), Rejection::Voucher));
+    }
+    let mut denied = genuine_denied();
+    let DenialVoucher {
+        connection,
+        method,
+        id,
+        hash,
+        ..
+    } = denied.voucher;
+    denied.voucher = voucher_key(7).deny(connection, method, id, hash);
+    assert!(matches!(denial_rejected(&denied), Rejection::Voucher));
+}
+
+#[test]
+fn a_denial_voucher_for_altered_bytes_another_connection_or_another_id_is_rejected() {
+    let denied = genuine_denied();
+    let DenialVoucher {
+        connection,
+        method,
+        id,
+        hash,
+        ..
+    } = denied.voucher;
+    let reissued = |connection, method, id, hash: [u8; 32]| Forwarded {
+        voucher: voucher_key(8).deny(connection, method, id, hash),
+        ..denied.clone()
+    };
+    let mut altered_hash = hash;
+    altered_hash[0] ^= 1;
+    assert!(matches!(
+        denial_rejected(&reissued(connection, method, id, altered_hash)),
+        Rejection::Hash
+    ));
+    assert!(matches!(
+        denial_rejected(&reissued(OTHER_CONNECTION, method, id, hash)),
+        Rejection::Mac
+    ));
+    assert!(matches!(
+        denial_rejected(&reissued(connection, method, id + 1, hash)),
+        Rejection::Mac
+    ));
+    let mut altered_bytes = denied.clone();
+    let mut bytes = altered_bytes.bytes.to_vec();
+    let term = bytes
+        .windows(b"needle".len())
+        .position(|window| window == b"needle")
+        .unwrap();
+    bytes[term] = b'p';
+    altered_bytes.bytes = Bytes::from(bytes);
+    assert!(matches!(denial_rejected(&altered_bytes), Rejection::Hash));
+}
+
+#[test]
+fn a_denied_request_other_than_the_one_its_denial_voucher_names_is_rejected() {
+    let as_show = Sent {
+        method: Method::Show,
+        ..read(&claimed(&search_message(0), Method::Show, 0))
+            .sent()
+            .clone()
+    };
+    let denied = Forwarded::new(denial_for(&as_show), as_show);
+    assert!(matches!(denial_rejected(&denied), Rejection::Request));
+
+    let as_five = Sent {
+        id: 5,
+        ..read(&claimed(&search_message(4), Method::Search, 5))
+            .sent()
+            .clone()
+    };
+    let denied = Forwarded::new(denial_for(&as_five), as_five);
+    assert!(matches!(denial_rejected(&denied), Rejection::Request));
+}
+
+#[test]
+fn a_denied_show_and_a_denied_search_its_worker_would_refuse_as_invalid_open() {
+    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
+    client.show(&show_args()).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let sent = read(&bytes).sent().clone();
+    query::open_denied(&worker_keys(), &Forwarded::new(denial_for(&sent), sent)).unwrap();
+
+    let unordered = QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id: 0,
+            body: Some(query_request::Body::Search(v1::SearchRequest::default())),
+        })),
+    };
+    let sent = read(&claimed(&unordered, Method::Search, 0)).sent().clone();
+    let forwarded = Forwarded::new(voucher_for(&sent), sent.clone());
+    assert!(matches!(
+        query::open_search(&worker_keys(), &forwarded, 0),
+        Ok(Err(_))
+    ));
+    query::open_denied(&worker_keys(), &Forwarded::new(denial_for(&sent), sent)).unwrap();
+}
+
+/// Returns the head and the append a collector on `CONNECTION` sends, as
+/// its front reads them.
+fn sent_head_and_append() -> (Sent, Sent) {
+    let ingest_limits = ingest::Limits {
+        line_ceiling: 1 << 20,
+        max_in_flight: 2,
+    };
+    let mut client = IngestClient::new(ingest_limits, root().keys(CONNECTION));
+    client.head(std::path::Path::new("/a")).unwrap();
+    let append = taipe_core::log::Append::continuing(
+        Head::empty(0),
+        "claude-code".into(),
+        vec![taipe_core::log::Line::Whole(Bytes::from_static(b"{}\n"))],
+    );
+    client.append(std::path::Path::new("/a"), &append).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let budget = ingest::Budget::new(u64::MAX, std::time::Duration::from_secs(1));
+    let mut server = IngestServer::new(ingest_limits, budget);
+    server.push(&bytes);
+    let now = std::time::Instant::now();
+    let head = server.next_request(now).unwrap().unwrap().sent().clone();
+    let append = server.next_request(now).unwrap().unwrap().sent().clone();
+    (head, append)
+}
+
+#[test]
+fn a_denied_head_and_append_open_and_one_denied_as_the_other_is_rejected() {
+    let (head, append) = sent_head_and_append();
+    for sent in [&head, &append] {
+        let denied = Forwarded::new(denial_for(sent), sent.clone());
+        ingest::open_denied(&worker_keys(), &denied, 1 << 20).unwrap();
+    }
+    let head_as_append = Sent {
+        method: Method::Append,
+        mac: root()
+            .request_key(CONNECTION)
+            .mac(Method::Append, head.id, &head.hash),
+        ..head
+    };
+    let denied = Forwarded::new(denial_for(&head_as_append), head_as_append);
+    assert!(matches!(
+        ingest::open_denied(&worker_keys(), &denied, 1 << 20),
+        Err(Rejection::Request)
+    ));
+    let search_on_ingest = Forwarded::new(denial_for(&sent_search()), sent_search());
+    assert!(matches!(
+        ingest::open_denied(&worker_keys(), &search_on_ingest, 1 << 20),
+        Err(Rejection::Request)
+    ));
+}
+
+#[test]
+fn a_denied_append_whose_bytes_or_mac_were_altered_is_rejected() {
+    let (_, append) = sent_head_and_append();
+    let denied = Forwarded::new(denial_for(&append), append);
+    let mut altered_bytes = denied.clone();
+    let mut bytes = altered_bytes.bytes.to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    altered_bytes.bytes = Bytes::from(bytes);
+    assert!(matches!(
+        ingest::open_denied(&worker_keys(), &altered_bytes, 1 << 20),
+        Err(Rejection::Hash)
+    ));
+    let mut altered_mac = denied;
+    altered_mac.mac[0] ^= 1;
+    assert!(matches!(
+        ingest::open_denied(&worker_keys(), &altered_mac, 1 << 20),
+        Err(Rejection::Mac)
+    ));
+}
+
+#[test]
+fn a_denial_voucher_naming_a_head_or_an_append_is_rejected_by_the_query_worker() {
+    let search = sent_search();
+    for method in [Method::Head, Method::Append] {
+        let claimed = Sent {
+            method,
+            mac: root()
+                .request_key(CONNECTION)
+                .mac(method, search.id, &search.hash),
+            ..search.clone()
+        };
+        let denied = Forwarded::new(denial_for(&claimed), claimed);
+        assert!(
+            matches!(denial_rejected(&denied), Rejection::Request),
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
+fn a_genuine_fence_voucher_opens_to_the_fenced_connections_response_key() {
+    let voucher = voucher_key(8).fence(CONNECTION, 42);
+    let key = worker_keys().open_fence(&voucher).unwrap();
+    assert_eq!(
+        key.end(b"end".to_vec()).tag(),
+        root().response_key(CONNECTION).end(b"end".to_vec()).tag()
+    );
+}
+
+#[test]
+fn a_fence_voucher_with_any_field_altered_or_issued_under_another_key_is_rejected() {
+    let alterations: Vec<fn(&mut FenceVoucher)> = vec![
+        |voucher| voucher.connection = OTHER_CONNECTION,
+        |voucher| voucher.hello += 1,
+        |voucher| voucher.tag[0] ^= 1,
+    ];
+    for alter in alterations {
+        let mut voucher = voucher_key(8).fence(CONNECTION, 42);
+        alter(&mut voucher);
+        assert!(matches!(
+            worker_keys().open_fence(&voucher),
+            Err(Rejection::Voucher)
+        ));
+    }
+    assert!(matches!(
+        worker_keys().open_fence(&voucher_key(7).fence(CONNECTION, 42)),
+        Err(Rejection::Voucher)
+    ));
 }

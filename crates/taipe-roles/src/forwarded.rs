@@ -18,11 +18,21 @@ pub enum Unchecked {
 }
 
 impl Unchecked {
-    /// Reports `error`, which a request of `method` failed, and returns what
-    /// answers the request. An expired voucher, a failed MAC and a query
+    /// Reports `error`, which a request of `method` failed, as
+    /// [`Self::report`] does, and returns what answers the request.
+    pub(crate) fn of(error: &CheckError, method: Method) -> Self {
+        Self::report(error, method);
+        match error {
+            CheckError::Expired => Self::Expired,
+            CheckError::Rejected(_) => Self::Rejected,
+        }
+    }
+
+    /// Reports `error`, which a request of `method` failed, under a voucher
+    /// or a denial voucher. An expired voucher, a failed MAC and a query
     /// request that breaks its protocol, which a client can cause through
     /// an honest front, are reported at debug; any other failure at error.
-    pub(crate) fn of(error: &CheckError, method: Method) -> Self {
+    pub(crate) fn report(error: &CheckError, method: Method) {
         let method = method.name();
         match error {
             CheckError::Expired
@@ -32,10 +42,6 @@ impl Unchecked {
             CheckError::Rejected(_) => {
                 error!(method, %error, "a forwarded request failed a check");
             }
-        }
-        match error {
-            CheckError::Expired => Self::Expired,
-            CheckError::Rejected(_) => Self::Rejected,
         }
     }
 }

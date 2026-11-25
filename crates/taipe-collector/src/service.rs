@@ -75,7 +75,7 @@ impl RunError {
                 Exit::Refused
             }
             Self::Upload(UploadError::Denied) => Exit::Denied,
-            Self::Upload(UploadError::Fenced) => Exit::Fenced,
+            Self::Upload(UploadError::Fenced { .. }) => Exit::Fenced,
             Self::Log(_)
             | Self::Resolve(..)
             | Self::Sandbox(_)

@@ -99,6 +99,13 @@ impl Arrivals {
     /// IPv4 /24.
     pub fn arrive(&self, host: u8) -> UnixStream {
         let (ours, theirs) = net::UnixStream::pair().unwrap();
+        self.arrive_on(theirs, host);
+        UnixStream::from_std(ours).unwrap()
+    }
+
+    /// Has the front's end of a connection, `theirs`, arrive from `host` of
+    /// one IPv4 /24.
+    pub fn arrive_on(&self, theirs: net::UnixStream, host: u8) {
         let source = Source::V4(Ipv4Addr::new(192, 0, 2, host));
         self.queue
             .borrow_mut()
@@ -106,7 +113,6 @@ impl Arrivals {
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
-        UnixStream::from_std(ours).unwrap()
     }
 }
 

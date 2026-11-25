@@ -4,20 +4,20 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use taipe_core::log::{self, Appended, Digest};
+use taipe_core::log::Digest;
 use taipe_proto::ingest::v1::{
-    self, IngestClientMessage, IngestServerMessage, append_response, ingest_client_message,
-    ingest_request, ingest_response, ingest_server_message,
+    self, IngestClientMessage, IngestServerMessage, ingest_client_message, ingest_request,
+    ingest_response, ingest_server_message,
 };
 
 use super::budget::{Lease, Share};
 use super::client::IngestClient;
 use super::{
-    AppendFailure, Budget, Error, Failure, LINE_COST, Limits, MAX_DATA, Reason, Shape, ShapeError,
-    Violation, Wire, check_path, harness,
+    Budget, Error, Failure, LINE_COST, Limits, MAX_DATA, Reason, Shape, ShapeError, Violation,
+    Wire, check_path, harness,
 };
-use crate::auth::{MAC_LEN, Method, Sent};
-use crate::message::{Framed, MessageReader, write_message};
+use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
+use crate::message::{Framed, MessageReader, write_encoded, write_message};
 
 /// The server's end of one ingest connection.
 ///
@@ -25,7 +25,9 @@ use crate::message::{Framed, MessageReader, write_message};
 /// order of their requests whatever order they are given in; one abandoned,
 /// and those read after it, get none. A request is handed out once its
 /// `Mac` has arrived, with its messages as they arrived, for its worker to
-/// read again; the server checks their shape, and not their `Mac`.
+/// read again; the server checks their shape, and not their `Mac`. It sends
+/// the answers its worker MACs as they are, each followed by its `Mac`, and
+/// makes only those sent without one.
 ///
 /// Each request takes what it costs from a [`Budget`] when its header is
 /// read: a head 256 bytes and its path, an append what its lines cost
@@ -51,14 +53,30 @@ pub struct IngestServer {
     last_id: Option<u64>,
     receiving: Option<Receiving>,
     pending: VecDeque<Slot>,
-    closing: Option<Reason>,
+    closing: Option<Closing>,
     client_ended: bool,
     ended: bool,
 }
 
 struct Slot {
     id: u64,
-    answer: Option<ingest_response::Body>,
+    answer: Option<Out>,
+}
+
+/// An answer as it is sent.
+enum Out {
+    /// One the server makes, sent without a `Mac`.
+    Plain(ingest_response::Body),
+    /// One its worker made and MAC'd.
+    Authenticated(Authenticated),
+}
+
+/// How the connection ends once every request read is answered.
+enum Closing {
+    /// With an `End` the server makes, sent without a `Mac`.
+    Plain(Reason),
+    /// With the `End` with `FENCED` its worker made and MAC'd, once given.
+    Fenced(Option<Authenticated>),
 }
 
 /// A request whose messages, or whose `Mac`, are still arriving.
@@ -102,12 +120,12 @@ pub enum Request {
     Head {
         path: Bytes,
         sent: Sent,
-        reply: HeadReply,
+        reply: Reply,
     },
     Append {
         path: Bytes,
         sent: Sent,
-        reply: AppendReply,
+        reply: Reply,
     },
 }
 
@@ -121,28 +139,15 @@ impl Request {
     }
 }
 
+/// What answers one request, once.
 #[must_use]
 #[derive(Debug)]
-pub struct HeadReply {
+pub struct Reply {
     id: u64,
     lease: Lease,
 }
 
-#[must_use]
-#[derive(Debug)]
-pub struct AppendReply {
-    id: u64,
-    lease: Lease,
-}
-
-impl HeadReply {
-    #[must_use]
-    pub fn cost(&self) -> u64 {
-        self.lease.cost()
-    }
-}
-
-impl AppendReply {
+impl Reply {
     #[must_use]
     pub fn cost(&self) -> u64 {
         self.lease.cost()
@@ -247,72 +252,80 @@ impl IngestServer {
     /// every request read is answered. A request whose messages or `Mac` are
     /// still arriving is dropped unanswered.
     pub fn close(&mut self, reason: Reason) {
-        if let Some(receiving) = self.receiving.take() {
-            self.pending.retain(|slot| slot.id != receiving.id);
+        self.stop(Closing::Plain(reason));
+    }
+
+    /// Stops reading requests as [`Self::close`] does, and ends the
+    /// connection, once every request read is answered, with the `End`
+    /// with `FENCED` that [`Self::fenced`] gives, unless it was closed with
+    /// another reason before.
+    pub fn fence(&mut self) {
+        self.stop(Closing::Fenced(None));
+    }
+
+    /// Gives the `End` with `FENCED` its worker MAC'd for the connection,
+    /// which ends it as [`Self::fence`] says; `None` if the worker gave
+    /// none, when the connection ends at once without an `End`, as one cut
+    /// short.
+    pub fn fenced(&mut self, end: Option<Authenticated>) {
+        if let Some(Closing::Fenced(waiting @ None)) = &mut self.closing {
+            match end {
+                Some(end) => {
+                    *waiting = Some(end);
+                    self.flush();
+                }
+                None => self.ended = true,
+            }
         }
-        self.closing.get_or_insert(reason);
-        self.flush();
     }
 
+    /// Answers the request `reply` answers with `answer`, a response its
+    /// worker MAC'd for it.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the reply lets each request be answered once"
     )]
-    pub fn answer_head(&mut self, reply: HeadReply, answer: Result<Option<log::Head>, Failure>) {
-        let body = match answer {
-            Ok(head) => ingest_response::Body::Head(v1::HeadResponse {
-                head: head.as_ref().map(Wire::to_wire),
-            }),
-            Err(failure) => ingest_response::Body::Failure(failure.into()),
-        };
-        self.answer(reply.id, body);
+    pub fn answer(&mut self, reply: Reply, answer: Authenticated) {
+        self.give(reply.id, Out::Authenticated(answer));
     }
 
+    /// Answers the request `reply` answers with `UNAVAILABLE`, sent without
+    /// a `Mac`.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the reply lets each request be answered once"
     )]
-    pub fn answer_append(&mut self, reply: AppendReply, answer: Result<Appended, AppendFailure>) {
-        let outcome = match answer {
-            Ok(Appended::Committed(head)) => append_response::Outcome::Committed(head.to_wire()),
-            Ok(Appended::Duplicate(head)) => append_response::Outcome::Duplicate(head.to_wire()),
-            Ok(Appended::Conflict(head)) => append_response::Outcome::Conflict(head.to_wire()),
-            Err(AppendFailure::Corrupt(corrupt)) => {
-                append_response::Outcome::Corrupt(corrupt.to_wire())
-            }
-            Err(AppendFailure::Failure(failure)) => {
-                self.answer(reply.id, ingest_response::Body::Failure(failure.into()));
-                return;
-            }
-        };
-        self.answer(
-            reply.id,
-            ingest_response::Body::Append(v1::AppendResponse {
-                outcome: Some(outcome),
-            }),
-        );
+    pub fn unavailable(&mut self, reply: Reply) {
+        let failure = ingest_response::Body::Failure(Failure::Unavailable.into());
+        self.give(reply.id, Out::Plain(failure));
     }
 
-    /// Leaves the head request `reply` answers, and every request read after
-    /// it, unanswered, and ends the connection with `PROTOCOL` once the
-    /// requests before it are answered, unless it was closed with another
-    /// reason before.
-    pub fn abandon_head(&mut self, HeadReply { id, lease }: HeadReply) {
-        self.abandon(id, lease);
+    /// Answers the request `reply` answers with `denied`, the `DENIED` its
+    /// worker MAC'd for it, leaves every request read after it unanswered,
+    /// and ends the connection with `DONE` once it is answered, unless it
+    /// was closed with another reason before.
+    pub fn deny(&mut self, reply: Reply, denied: Authenticated) {
+        self.pending.retain(|slot| slot.id <= reply.id);
+        self.answer(reply, denied);
+        self.close(Reason::Done);
     }
 
-    /// Leaves the append `reply` answers unanswered, as
-    /// [`Self::abandon_head`] does.
-    pub fn abandon_append(&mut self, AppendReply { id, lease }: AppendReply) {
-        self.abandon(id, lease);
-    }
-
-    /// Gives back what request `id` holds of the budget, and abandons it as
-    /// [`Self::abandon_head`] says.
-    fn abandon(&mut self, id: u64, lease: Lease) {
+    /// Leaves the request `reply` answers, and every request read after it,
+    /// unanswered, gives back what it holds of the budget, and ends the
+    /// connection with `PROTOCOL` once the requests before it are answered,
+    /// unless it was closed with another reason before.
+    pub fn abandon(&mut self, Reply { id, lease }: Reply) {
         drop(lease);
         self.pending.retain(|slot| slot.id < id);
         self.close(Reason::Protocol);
+    }
+
+    fn stop(&mut self, closing: Closing) {
+        if let Some(receiving) = self.receiving.take() {
+            self.pending.retain(|slot| slot.id != receiving.id);
+        }
+        self.closing.get_or_insert(closing);
+        self.flush();
     }
 
     fn has_room(&self) -> bool {
@@ -341,7 +354,7 @@ impl IngestServer {
         framed: Framed<IngestClientMessage>,
     ) -> Result<Option<Request>, Violation> {
         let minimal = framed.is_minimal();
-        let Framed { message, bytes } = framed;
+        let Framed { message, bytes, .. } = framed;
         let body = message.body.ok_or(Violation::UnknownBody)?;
         match (
             body,
@@ -357,7 +370,7 @@ impl IngestServer {
             (ingest_client_message::Body::Mac(_), None) => Err(Violation::UnexpectedMac),
             (ingest_client_message::Body::End(_), None) => {
                 self.client_ended = true;
-                self.closing.get_or_insert(Reason::Done);
+                self.closing.get_or_insert(Closing::Plain(Reason::Done));
                 self.flush();
                 Ok(None)
             }
@@ -385,7 +398,9 @@ impl IngestServer {
             None => {
                 self.pending.push_back(Slot {
                     id,
-                    answer: Some(ingest_response::Body::Failure(Failure::Unsupported.into())),
+                    answer: Some(Out::Plain(ingest_response::Body::Failure(
+                        Failure::Unsupported.into(),
+                    ))),
                 });
                 self.receiving = Some(Receiving {
                     id,
@@ -500,17 +515,10 @@ impl IngestServer {
             bytes,
             mac,
         };
+        let reply = Reply { id, lease };
         Ok(Some(match kind {
-            Kind::Head => Request::Head {
-                path,
-                sent,
-                reply: HeadReply { id, lease },
-            },
-            Kind::Append => Request::Append {
-                path,
-                sent,
-                reply: AppendReply { id, lease },
-            },
+            Kind::Head => Request::Head { path, sent, reply },
+            Kind::Append => Request::Append { path, sent, reply },
         }))
     }
 
@@ -532,36 +540,52 @@ impl IngestServer {
             });
             self.pending.push_back(Slot {
                 id,
-                answer: Some(ingest_response::Body::Failure(
+                answer: Some(Out::Plain(ingest_response::Body::Failure(
                     Failure::Busy { retry_after_ms }.into(),
-                )),
+                ))),
             });
         }
         lease
     }
 
-    fn answer(&mut self, id: u64, body: ingest_response::Body) {
+    fn give(&mut self, id: u64, answer: Out) {
         if let Some(slot) = self.pending.iter_mut().find(|slot| slot.id == id) {
-            slot.answer.get_or_insert(body);
+            slot.answer.get_or_insert(answer);
             self.flush();
         }
     }
 
     /// Sends the answers that have their turn, then the `End` once the
-    /// connection is closing and nothing is left to answer.
+    /// connection is closing, nothing is left to answer and the `End` is
+    /// known.
     fn flush(&mut self) {
-        while let Some(body) = self.pending.front_mut().and_then(|slot| slot.answer.take()) {
+        while let Some(answer) = self.pending.front_mut().and_then(|slot| slot.answer.take()) {
             let id = self.pending.pop_front().map_or(0, |slot| slot.id);
-            self.send(ingest_server_message::Body::Response(v1::IngestResponse {
-                id,
-                body: Some(body),
-            }));
+            match answer {
+                Out::Plain(body) => {
+                    self.send(ingest_server_message::Body::Response(v1::IngestResponse {
+                        id,
+                        body: Some(body),
+                    }));
+                }
+                Out::Authenticated(answer) => self.send_authenticated(&answer),
+            }
         }
-        if let Some(reason) = self.closing
-            && self.pending.is_empty()
-            && self.receiving.is_none()
-        {
-            self.end(reason);
+        if !self.pending.is_empty() || self.receiving.is_some() {
+            return;
+        }
+        match &mut self.closing {
+            Some(Closing::Plain(reason)) => {
+                let reason = *reason;
+                self.end(reason);
+            }
+            Some(Closing::Fenced(end)) => {
+                if let Some(end) = end.take() {
+                    self.send_authenticated(&end);
+                    self.ended = true;
+                }
+            }
+            None => {}
         }
     }
 
@@ -583,6 +607,17 @@ impl IngestServer {
         if !self.ended {
             write_message(&mut self.out, &IngestServerMessage { body: Some(body) })
                 .expect("server messages are smaller than the cap");
+        }
+    }
+
+    /// Sends `message`, which its worker MAC'd, as it is, then its `Mac`.
+    fn send_authenticated(&mut self, message: &Authenticated) {
+        if !self.ended {
+            write_encoded(&mut self.out, message.message())
+                .expect("a worker's answers are smaller than the cap");
+            self.send(ingest_server_message::Body::Mac(v1::Mac {
+                tag: Bytes::copy_from_slice(message.tag()),
+            }));
         }
     }
 }

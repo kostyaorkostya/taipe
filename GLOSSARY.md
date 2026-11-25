@@ -369,11 +369,20 @@ requests. The server makes it and sends it in the reply; no front holds
 it.
 _Avoid_: session key
 
+**Response key**:
+The secret key, one per connection, under which the server MACs each
+answer to the client but those the wire protocol sends without one.
+The server makes it and sends it in the reply; no front holds it.
+_Avoid_: session key
+
 **Voucher**:
-What an ACL server hands its front for a request it allows, for the
-worker to check: the request's connection, method, id and hash, with the
-identity and topic it runs as, MAC'd so that the front can neither forge
-nor alter it.
+What an ACL server hands its front for the worker to check, MAC'd so
+that the front can neither forge nor alter it: for a request it allows,
+the request's connection, method, id and hash, with the identity and
+topic it runs as; for a request the registry denies, the same without
+the identity and topic; for a connection a hello fences, that
+connection and the hello's timestamp. Unqualified, a voucher is the
+first kind; the others are a denial voucher and a fence voucher.
 _Avoid_: token, ticket
 
 **Freshness window**:
@@ -472,8 +481,8 @@ _Avoid_: worker thread, channel
 
 **ACL server**:
 The process beside a front that decides, by the registry, which tickets
-to admit and which requests to allow, and vouches for each request it
-allows.
+to admit and which requests to allow, and hands its front a voucher for
+each request it allows or denies and each connection it fences.
 _Avoid_: auth server, authorizer
 
 **Key holder**:

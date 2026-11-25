@@ -79,6 +79,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "wire_client"
+path = "fuzz_targets/wire_client.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 [[bin]]

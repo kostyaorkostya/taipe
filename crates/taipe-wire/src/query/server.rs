@@ -2,16 +2,15 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
 };
 
-use super::convert::{Wire, budget};
-use super::{Error, Failure, Limits, Reason, Violation};
-use crate::auth::{MAC_LEN, Method, Sent};
-use crate::message::{self, Framed, MAX_MESSAGE, MessageReader, write_message};
+use super::convert::budget;
+use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation};
+use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
+use crate::message::{Framed, MAX_MESSAGE, MessageReader, write_encoded, write_message};
 
 /// The server's end of one query connection.
 ///
@@ -21,7 +20,9 @@ use crate::message::{self, Framed, MAX_MESSAGE, MessageReader, write_message};
 /// handed out once its `Mac` has arrived, with its message as it arrived,
 /// for its worker to read again; the server reads of it only what it needs
 /// to schedule it. A request of a method the server does not know is
-/// answered so in its turn without being handed out.
+/// answered so in its turn without being handed out. It sends the answers
+/// its worker MACs as they are, each followed by its `Mac`, and makes only
+/// those sent without one.
 pub struct QueryServer {
     limits: Limits,
     reader: MessageReader,
@@ -37,7 +38,15 @@ pub struct QueryServer {
 
 struct Slot {
     id: u64,
-    answer: Option<query_response::Body>,
+    answer: Option<Out>,
+}
+
+/// An answer as it is sent.
+enum Out {
+    /// One the server makes, sent without a `Mac`.
+    Plain(Failure),
+    /// One its worker made and MAC'd.
+    Authenticated(Authenticated),
 }
 
 /// A request read whose `Mac` is still to arrive, with its message unless
@@ -59,11 +68,11 @@ pub enum Request {
         /// default.
         budget: Option<Duration>,
         sent: Sent,
-        reply: SearchReply,
+        reply: Reply,
     },
     Show {
         sent: Sent,
-        reply: ShowReply,
+        reply: Reply,
     },
 }
 
@@ -77,15 +86,10 @@ impl Request {
     }
 }
 
+/// What answers one request, once.
 #[must_use]
 #[derive(Debug)]
-pub struct SearchReply {
-    id: u64,
-}
-
-#[must_use]
-#[derive(Debug)]
-pub struct ShowReply {
+pub struct Reply {
     id: u64,
 }
 
@@ -196,45 +200,31 @@ impl QueryServer {
         self.flush();
     }
 
+    /// Answers the request `reply` answers with `answer`, a response its
+    /// worker MAC'd for it.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the reply lets each request be answered once"
     )]
-    pub fn answer_search(&mut self, reply: SearchReply, answer: Result<Page, Failure>) {
-        let body = match answer {
-            Ok(page) => query_response::Body::Search(page.into_wire()),
-            Err(failure) => query_response::Body::Failure(failure.into()),
-        };
-        self.answer(reply.id, body);
+    pub fn answer(&mut self, reply: Reply, answer: Authenticated) {
+        self.give(reply.id, Out::Authenticated(answer));
     }
 
+    /// Answers the request `reply` answers with `failure`, sent without a
+    /// `Mac`.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the reply lets each request be answered once"
     )]
-    pub fn answer_show(&mut self, reply: ShowReply, answer: Result<Shown, Failure>) {
-        let body = match answer {
-            Ok(shown) => query_response::Body::Show(shown.into_wire()),
-            Err(failure) => query_response::Body::Failure(failure.into()),
-        };
-        self.answer(reply.id, body);
+    pub fn fail(&mut self, reply: Reply, failure: Unauthenticated) {
+        self.give(reply.id, Out::Plain(failure.into()));
     }
 
-    /// Leaves the search `reply` answers, and every request read after it,
+    /// Leaves the request `reply` answers, and every request read after it,
     /// unanswered, and ends the connection with `PROTOCOL` once the requests
     /// before it are answered, unless it was closed with another reason
     /// before.
-    pub fn abandon_search(&mut self, SearchReply { id }: SearchReply) {
-        self.abandon(id);
-    }
-
-    /// Leaves the show `reply` answers unanswered, as
-    /// [`Self::abandon_search`] does.
-    pub fn abandon_show(&mut self, ShowReply { id }: ShowReply) {
-        self.abandon(id);
-    }
-
-    fn abandon(&mut self, id: u64) {
+    pub fn abandon(&mut self, Reply { id }: Reply) {
         self.pending.retain(|slot| slot.id < id);
         self.close(Reason::Protocol);
     }
@@ -247,7 +237,7 @@ impl QueryServer {
         &mut self,
         framed: Framed<QueryClientMessage>,
     ) -> Result<Option<Request>, Violation> {
-        let Framed { message, bytes } = framed;
+        let Framed { message, bytes, .. } = framed;
         let body = message.body.ok_or(Violation::UnknownBody)?;
         match (body, self.awaiting.is_some()) {
             (query_client_message::Body::Mac(mac), true) => self.mac(&mac),
@@ -298,7 +288,7 @@ impl QueryServer {
         let Some((kind, bytes)) = held else {
             self.pending.push_back(Slot {
                 id,
-                answer: Some(query_response::Body::Failure(Failure::Unsupported.into())),
+                answer: Some(Out::Plain(Failure::Unsupported)),
             });
             self.flush();
             return Ok(None);
@@ -315,22 +305,20 @@ impl QueryServer {
             bytes,
             mac,
         };
+        let reply = Reply { id };
         Ok(Some(match kind {
             Kind::Search { budget } => Request::Search {
                 budget,
                 sent,
-                reply: SearchReply { id },
+                reply,
             },
-            Kind::Show => Request::Show {
-                sent,
-                reply: ShowReply { id },
-            },
+            Kind::Show => Request::Show { sent, reply },
         }))
     }
 
-    fn answer(&mut self, id: u64, body: query_response::Body) {
+    fn give(&mut self, id: u64, answer: Out) {
         if let Some(slot) = self.pending.iter_mut().find(|slot| slot.id == id) {
-            slot.answer.get_or_insert(body);
+            slot.answer.get_or_insert(answer);
             self.flush();
         }
     }
@@ -338,19 +326,16 @@ impl QueryServer {
     /// Sends the answers that have their turn, then the `End` once the
     /// connection is closing and nothing is left to answer.
     fn flush(&mut self) {
-        while let Some(body) = self.pending.front_mut().and_then(|slot| slot.answer.take()) {
+        while let Some(answer) = self.pending.front_mut().and_then(|slot| slot.answer.take()) {
             let id = self.pending.pop_front().map_or(0, |slot| slot.id);
-            let response = |body| {
-                query_server_message::Body::Response(v1::QueryResponse {
-                    id,
-                    body: Some(body),
-                })
-            };
-            if self.try_send(response(body)).is_err() {
-                // The core's caps keep every answer within a message; one
-                // that is not is a bug, and the client is told it failed.
-                let failed = query_response::Body::Failure(Failure::Unavailable.into());
-                self.send(response(failed));
+            match answer {
+                Out::Plain(failure) => {
+                    self.send(query_server_message::Body::Response(v1::QueryResponse {
+                        id,
+                        body: Some(query_response::Body::Failure(failure.into())),
+                    }));
+                }
+                Out::Authenticated(answer) => self.send_authenticated(&answer),
             }
         }
         if let Some(reason) = self.closing
@@ -375,14 +360,20 @@ impl QueryServer {
     }
 
     fn send(&mut self, body: query_server_message::Body) {
-        self.try_send(body)
-            .expect("ends and failures are smaller than the cap");
+        if !self.ended {
+            write_message(&mut self.out, &QueryServerMessage { body: Some(body) })
+                .expect("ends, failures and MACs are smaller than the cap");
+        }
     }
 
-    fn try_send(&mut self, body: query_server_message::Body) -> Result<(), message::Error> {
-        if self.ended {
-            return Ok(());
+    /// Sends `answer`, which its worker MAC'd, as it is, then its `Mac`.
+    fn send_authenticated(&mut self, answer: &Authenticated) {
+        if !self.ended {
+            write_encoded(&mut self.out, answer.message())
+                .expect("a worker's answers are smaller than the cap");
+            self.send(query_server_message::Body::Mac(v1::Mac {
+                tag: Bytes::copy_from_slice(answer.tag()),
+            }));
         }
-        write_message(&mut self.out, &QueryServerMessage { body: Some(body) })
     }
 }

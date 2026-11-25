@@ -6,7 +6,9 @@ mod server;
 use serde::{Deserialize, Serialize};
 use taipe_core::log::IdentityId;
 use taipe_ipc::{Method as Call, Protocol, Reply, Sent};
-use taipe_wire::auth::{ConnectionId, Method, Ticket, Voucher};
+use taipe_wire::auth::{
+    ConnectionId, DenialVoucher, FenceVoucher, MAC_LEN, Method, Ticket, Voucher,
+};
 use taipe_wire::noise::HASH_LEN;
 
 pub use server::{Caps, Config, Server, Tickets, Vouchers};
@@ -108,11 +110,12 @@ pub fn dispatch<'a>(
 
 /// Why the ACL server gives no voucher for a request. Why in more detail
 /// stays in its log.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Unauthorized {
-    /// The registry denies the identity the request.
+    /// The registry denies the identity the request: the denial voucher
+    /// lets the worker answer it so.
     #[error("the registry denies the request")]
-    Denied,
+    Denied(DenialVoucher),
     /// The request may be allowed if sent again: the topic is being
     /// archived, or the registry could not be read.
     #[error("the request cannot be authorized now")]
@@ -125,13 +128,13 @@ pub enum Unauthorized {
 }
 
 /// What the ACL server answers a ticket it does not refuse.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Admitted {
     /// The connection is recorded as `identity`'s, and the identity's
-    /// connections in `fenced` are not: their hellos are older.
+    /// connections that `fences` name are not: their hellos are older.
     Accepted {
         identity: IdentityId,
-        fenced: Vec<ConnectionId>,
+        fences: Vec<FenceVoucher>,
     },
     /// The connection is over a cap on connections, so it is not recorded,
     /// though its hello is.
@@ -140,16 +143,19 @@ pub enum Admitted {
 
 impl Admitted {
     /// Bytes an answer to [`Admit`] takes in a channel frame besides the
-    /// connection ids it fences: the channel's framing of a response, the
+    /// fence vouchers it carries: the channel's framing of a response, the
     /// `Result` and `Admitted` tags, the identity, and the list's length as
     /// a varint of at most 10 bytes.
     const FRAMING: usize = taipe_ipc::ANSWER_FRAMING + 1 + 1 + size_of::<IdentityId>() + 10;
+    /// Bytes a fence voucher takes at most: the connection id, the hello's
+    /// timestamp as a varint of at most 10 bytes, and the tag.
+    const FENCE: usize = ConnectionId::LEN + 10 + MAC_LEN;
 
     /// Returns the most connections an answer to [`Admit`] can fence and
     /// still fit a channel frame of `frame` bytes.
     #[must_use]
     pub fn most_fenced(frame: usize) -> usize {
-        frame.saturating_sub(Self::FRAMING) / ConnectionId::LEN
+        frame.saturating_sub(Self::FRAMING) / Self::FENCE
     }
 }
 

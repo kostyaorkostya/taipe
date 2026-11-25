@@ -1,9 +1,9 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net;
-use std::sync::{LazyLock, Once};
+use std::sync::LazyLock;
 use std::thread;
 
 use bytes::Bytes;
@@ -23,14 +23,22 @@ use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{
-    Append, AppendError, Config, Head, HeadError, Ingest, LogError, Service, Serving, Stored,
-    Train, TrainError, Worker,
+    Answered, Append, Config, Deny, Fence, Head, Ingest, LogError, Service, Serving, Stored, Train,
+    TrainError, Worker,
 };
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Sent, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Sent, VoucherKey,
+    WorkerKeys,
 };
-use taipe_wire::ingest::{self as wire, Budget, IngestClient, IngestServer};
+use taipe_wire::ingest::{
+    self as wire, AppendFailure, Budget, Event, Failure, IngestClient, IngestServer, Reason, Reply,
+    Request,
+};
 use zeroize::Zeroizing;
+
+mod reported;
+
+use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -109,20 +117,156 @@ impl<'a> Checked<'a> for Worker<'a> {
     }
 }
 
-/// Returns the request `send` makes a collector send, as its front reads it.
+/// What a collector reads of a worker's answer once its front passed it on
+/// and its `Mac` verified, or why the worker gave none.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Head(Option<log::Head>),
+    Appended(Appended),
+    Corrupt(Corrupt),
+    /// `DENIED`, after which the connection ends.
+    Denied,
+    Unavailable,
+    Unchecked(Unchecked),
+}
+
+/// What a collector reads of the worker's answer to an append, with the
+/// topic's trainable bytes the worker reported to its front.
+#[derive(Debug)]
+struct Told {
+    said: Said,
+    trainable: Option<Trainable>,
+}
+
+/// The ingest protocol's methods as the tests ask them of a worker serving
+/// its front, each answer read by the collector that sent the request.
+trait Asked {
+    fn head(self, head: Head) -> Said;
+    fn append(self, append: Append) -> Told;
+    fn train(self, train: Train) -> Result<Option<Trained>, TrainError>;
+    fn deny(self, deny: Deny) -> Option<Authenticated>;
+    fn fence(self, fence: Fence) -> Option<Authenticated>;
+}
+
+impl Asked for Serving<'_, '_> {
+    fn head(mut self, head: Head) -> Said {
+        let hash = head.forwarded.voucher.authorized.hash;
+        said(Service::head(&mut self, head), hash)
+    }
+
+    fn append(mut self, append: Append) -> Told {
+        let hash = append.forwarded.voucher.authorized.hash;
+        told(Service::append(&mut self, append), hash)
+    }
+
+    fn train(mut self, train: Train) -> Result<Option<Trained>, TrainError> {
+        Service::train(&mut self, train)
+    }
+
+    fn deny(mut self, deny: Deny) -> Option<Authenticated> {
+        Service::deny(&mut self, deny)
+    }
+
+    fn fence(mut self, fence: Fence) -> Option<Authenticated> {
+        Service::fence(&mut self, fence)
+    }
+}
+
+/// A request a collector sent through its front, which holds it until the
+/// worker answers.
+struct Pipe {
+    client: IngestClient,
+    server: IngestServer,
+    reply: Reply,
+}
+
+thread_local! {
+    /// The pipes of the requests [`sent`] made and no answer took yet, by
+    /// the hash of their messages.
+    static PIPES: RefCell<HashMap<[u8; 32], VecDeque<Pipe>>> = RefCell::default();
+}
+
+/// Returns what the collector that sent the request whose messages hash to
+/// `hash` reads of `answered`, the worker's answer, once the front passes
+/// it on.
+fn said(answered: Result<Answered, Unchecked>, hash: [u8; 32]) -> Said {
+    let pipe = PIPES.with_borrow_mut(|pipes| pipes.get_mut(&hash).and_then(VecDeque::pop_front));
+    let Pipe {
+        mut client,
+        mut server,
+        reply,
+    } = pipe.expect("a request the tests sent");
+    let denied = matches!(answered, Ok(Answered::Denied(_)));
+    match answered {
+        Ok(Answered::Authenticated(answer)) => server.answer(reply, answer),
+        Ok(Answered::Denied(denied)) => server.deny(reply, denied),
+        Ok(Answered::Unavailable) => server.unavailable(reply),
+        Err(unchecked) => return Said::Unchecked(unchecked),
+    }
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    client.push(&out);
+    let said = match client.next_event().unwrap().expect("an answer") {
+        Event::Head {
+            answer: Ok(head), ..
+        } => Said::Head(head),
+        Event::Append {
+            answer: Ok(appended),
+            ..
+        } => Said::Appended(appended),
+        Event::Append {
+            answer: Err(AppendFailure::Corrupt(corrupt)),
+            ..
+        } => Said::Corrupt(corrupt),
+        Event::Head {
+            answer: Err(Failure::Denied),
+            ..
+        }
+        | Event::Append {
+            answer: Err(AppendFailure::Failure(Failure::Denied)),
+            ..
+        } => Said::Denied,
+        Event::Head {
+            answer: Err(Failure::Unavailable),
+            ..
+        }
+        | Event::Append {
+            answer: Err(AppendFailure::Failure(Failure::Unavailable)),
+            ..
+        } => Said::Unavailable,
+        other => panic!("no worker answers {other:?}"),
+    };
+    assert_eq!(said == Said::Denied, denied, "{said:?}");
+    if denied {
+        assert_eq!(client.next_event().unwrap(), Some(Event::End(Reason::Done)));
+    }
+    said
+}
+
+/// Returns the request `send` makes a collector send, as its front reads it,
+/// and keeps the collector and the front's end for [`said`].
 fn sent(send: impl FnOnce(&mut IngestClient)) -> Sent {
     let limits = wire::Limits {
         line_ceiling: CEILING,
         max_in_flight: 1,
     };
-    let mut client = IngestClient::new(limits, root().request_key(CONNECTION));
+    let mut client = IngestClient::new(limits, root().keys(CONNECTION));
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
     server.push(&bytes);
-    let request = server.next_request(Instant::now()).unwrap().unwrap();
-    request.sent().clone()
+    let (request, reply) = match server.next_request(Instant::now()).unwrap().unwrap() {
+        Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. } => (sent, reply),
+    };
+    PIPES.with_borrow_mut(|pipes| {
+        pipes.entry(request.hash).or_default().push_back(Pipe {
+            client,
+            server,
+            reply,
+        });
+    });
+    request
 }
 
 /// Returns `sent` as its front forwards it, under a voucher for it as
@@ -162,15 +306,33 @@ fn head(topic: TopicId, stream: &StreamId) -> Head {
     }
 }
 
-fn committed(stored: Result<Stored, AppendError>) -> log::Head {
-    match appended(stored) {
-        Ok(Appended::Committed(head)) => head,
+/// Returns what the collector that sent the append whose messages hash to
+/// `hash` reads of `stored`, the worker's answer, as [`said`] does.
+fn told(stored: Result<Stored, Unchecked>, hash: [u8; 32]) -> Told {
+    match stored {
+        Ok(Stored {
+            answered,
+            trainable,
+        }) => Told {
+            said: said(Ok(answered), hash),
+            trainable,
+        },
+        Err(unchecked) => Told {
+            said: said(Err(unchecked), hash),
+            trainable: None,
+        },
+    }
+}
+
+fn committed(told: Told) -> log::Head {
+    match told.said {
+        Said::Appended(Appended::Committed(head)) => head,
         other => panic!("not committed: {other:?}"),
     }
 }
 
-fn appended(stored: Result<Stored, AppendError>) -> Result<Appended, AppendError> {
-    stored.map(|stored| stored.appended)
+fn appended(told: Told) -> Said {
+    told.said
 }
 
 fn entries(logs: &MemoryLogs, topic: TopicId) -> Vec<Entry> {
@@ -188,13 +350,19 @@ fn appends_continue_the_head_they_report() {
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
-    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Ok(None));
+    assert_eq!(
+        worker.checked().head(head(TOPIC, &stream)),
+        Said::Head(None)
+    );
     let first = committed(worker.checked().append(append(
         TOPIC,
         &stream,
         &after(log::Head::empty(0), &["one\n", "two\n"]),
     )));
-    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Ok(Some(first)));
+    assert_eq!(
+        worker.checked().head(head(TOPIC, &stream)),
+        Said::Head(Some(first))
+    );
     let second = committed(worker.checked().append(append(
         TOPIC,
         &stream,
@@ -219,13 +387,13 @@ fn a_resend_is_a_duplicate_and_a_stale_append_a_conflict() {
 
     assert_eq!(
         appended(worker.checked().append(append(TOPIC, &stream, &sent))),
-        Ok(Appended::Duplicate(head))
+        Said::Appended(Appended::Duplicate(head))
     );
     let mut stale = after(head, &["two\n"]);
     stale.start += 1;
     assert_eq!(
         appended(worker.checked().append(append(TOPIC, &stream, &stale))),
-        Ok(Appended::Conflict(head))
+        Said::Appended(Appended::Conflict(head))
     );
 }
 
@@ -242,11 +410,12 @@ fn a_corrupt_append_is_refused() {
     assert_eq!(
         worker
             .checked()
-            .append(append(TOPIC, &stream("a.jsonl"), &corrupt.clone())),
-        Err(AppendError::Corrupt(Corrupt {
+            .append(append(TOPIC, &stream("a.jsonl"), &corrupt.clone()))
+            .said,
+        Said::Corrupt(Corrupt {
             claimed: corrupt.after,
             computed,
-        }))
+        })
     );
     drop(worker);
     assert_eq!(entries(&logs, TOPIC), []);
@@ -260,17 +429,14 @@ fn a_topic_without_a_log_is_refused() {
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
+    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Said::Denied);
     assert_eq!(
-        worker.checked().head(head(TOPIC, &stream)),
-        Err(HeadError::Log(LogError::UnknownTopic))
-    );
-    assert_eq!(
-        worker.checked().append(append(
+        appended(worker.checked().append(append(
             TOPIC,
             &stream,
             &after(log::Head::empty(0), &["one\n"])
-        )),
-        Err(AppendError::Log(LogError::UnknownTopic))
+        ))),
+        Said::Denied
     );
     drop(worker);
     assert!(logs.get(TOPIC).is_none());
@@ -321,40 +487,33 @@ fn storage_failures_reach_the_caller() {
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut broken, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
-    let failed = LogError::Storage("the disk is gone".to_owned());
 
     assert_eq!(
         worker.checked().head(head(TOPIC, &stream)),
-        Err(HeadError::Log(failed.clone()))
+        Said::Unavailable
     );
     assert_eq!(
-        worker.checked().append(append(
+        appended(worker.checked().append(append(
             TOPIC,
             &stream,
             &after(log::Head::empty(0), &["one\n"])
-        )),
-        Err(AppendError::Log(failed))
+        ))),
+        Said::Unavailable
     );
 }
 
-fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) -> Stored {
+fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) -> Told {
     let stream = stream("a.jsonl");
-    let mut head = worker
-        .checked()
-        .head(head(topic, &stream))
-        .unwrap()
-        .unwrap_or(log::Head::empty(0));
+    let Said::Head(head) = worker.checked().head(head(topic, &stream)) else {
+        panic!("no head");
+    };
+    let mut head = head.unwrap_or(log::Head::empty(0));
     let mut last = None;
     for record in records {
         let line = Line::Whole(Bytes::copy_from_slice(record));
         let sent = log::Append::continuing(head, Harness::from("claude-code"), vec![line]);
         head = head.extended(&sent.lines);
-        last = Some(
-            worker
-                .checked()
-                .append(append(topic, &stream, &sent))
-                .unwrap(),
-        );
+        last = Some(worker.checked().append(append(topic, &stream, &sent)));
     }
     last.expect("records to append")
 }
@@ -365,14 +524,11 @@ fn appends_report_the_topics_trainable_bytes() {
     let mut registry = MemoryRegistry::new().reader();
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
-    let stored = worker
-        .checked()
-        .append(append(
-            TOPIC,
-            &stream("a.jsonl"),
-            &after(log::Head::empty(0), &["one\n", "two\n"]),
-        ))
-        .unwrap();
+    let stored = worker.checked().append(append(
+        TOPIC,
+        &stream("a.jsonl"),
+        &after(log::Head::empty(0), &["one\n", "two\n"]),
+    ));
     assert_eq!(
         stored.trainable,
         Some(Trainable {
@@ -554,15 +710,15 @@ fn an_append_stands_when_its_trainable_bytes_cannot_be_read() {
     let mut registry = MemoryRegistry::new().reader();
     let mut handover = MemoryHandover::default();
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
-    let stored = worker
-        .checked()
-        .append(append(
-            TOPIC,
-            &stream("a.jsonl"),
-            &after(log::Head::empty(0), &["one\n"]),
-        ))
-        .unwrap();
-    assert!(matches!(stored.appended, Appended::Committed(_)));
+    let stored = worker.checked().append(append(
+        TOPIC,
+        &stream("a.jsonl"),
+        &after(log::Head::empty(0), &["one\n"]),
+    ));
+    assert!(matches!(
+        stored.said,
+        Said::Appended(Appended::Committed(_))
+    ));
     assert_eq!(stored.trainable, None);
 }
 
@@ -729,10 +885,12 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
             chain: next.after,
             ..head
         };
-        replies.push(client.call(append(TOPIC, &stream, &next)));
+        let append = append(TOPIC, &stream, &next);
+        let hash = append.forwarded.voucher.authorized.hash;
+        replies.push((client.call(append), hash));
     }
-    for reply in replies {
-        committed(reply.await.unwrap());
+    for (reply, hash) in replies {
+        committed(told(reply.await.unwrap(), hash));
     }
 
     drop(client);
@@ -759,20 +917,24 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
 
     let path = OsString::from_vec(b"session-\xff.jsonl".to_vec());
     let stream = StreamId::new(IdentityId([1; 16]), path);
-    let unknown = client.call(head(OTHER, &stream));
-    let appended = client.call(append(
-        TOPIC,
-        &stream,
-        &after(log::Head::empty(0), &["one\n"]),
-    ));
-    let stored = client.call(head(TOPIC, &stream));
-
-    assert_eq!(
-        unknown.await.unwrap(),
-        Err(HeadError::Log(LogError::UnknownTopic))
+    let hash = |head: &Head| head.forwarded.voucher.authorized.hash;
+    let (unknown, stored) = (head(OTHER, &stream), head(TOPIC, &stream));
+    let first = append(TOPIC, &stream, &after(log::Head::empty(0), &["one\n"]));
+    let hashes = (
+        hash(&unknown),
+        first.forwarded.voucher.authorized.hash,
+        hash(&stored),
     );
-    let first = committed(appended.await.unwrap());
-    assert_eq!(stored.await.unwrap(), Ok(Some(first)));
+    let unknown = client.call(unknown);
+    let appended = client.call(first);
+    let stored = client.call(stored);
+
+    assert_eq!(said(unknown.await.unwrap(), hashes.0), Said::Denied);
+    let first = committed(told(appended.await.unwrap(), hashes.1));
+    assert_eq!(
+        said(stored.await.unwrap(), hashes.2),
+        Said::Head(Some(first))
+    );
 
     drop(client);
     driver.await.unwrap().unwrap();
@@ -789,16 +951,16 @@ fn a_registered_topic_gets_its_log_on_its_first_request() {
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
-    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Ok(None));
+    assert_eq!(
+        worker.checked().head(head(TOPIC, &stream)),
+        Said::Head(None)
+    );
     committed(worker.checked().append(append(
         TOPIC,
         &stream,
         &after(log::Head::empty(0), &["one\n"]),
     )));
-    assert_eq!(
-        worker.checked().head(head(OTHER, &stream)),
-        Err(HeadError::Log(LogError::UnknownTopic))
-    );
+    assert_eq!(worker.checked().head(head(OTHER, &stream)), Said::Denied);
     drop(worker);
     assert_eq!(entries(&logs, TOPIC).len(), 1);
     assert!(logs.get(OTHER).is_none());
@@ -813,12 +975,12 @@ fn a_topic_refused_before_it_was_registered_is_found_after() {
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     let stream = stream("a.jsonl");
 
+    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Said::Denied);
+    writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
     assert_eq!(
         worker.checked().head(head(TOPIC, &stream)),
-        Err(HeadError::Log(LogError::UnknownTopic))
+        Said::Head(None)
     );
-    writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
-    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Ok(None));
 }
 
 /// Logs whose removal fails, so a deleted topic's log stays.
@@ -882,10 +1044,7 @@ fn a_deleted_topic_is_refused_while_its_log_remains() {
     let synced = worker.sync();
     assert_eq!(synced.removed, []);
     assert_eq!(synced.failed.len(), 1);
-    assert_eq!(
-        worker.checked().head(head(TOPIC, &stream)),
-        Err(HeadError::Log(LogError::UnknownTopic))
-    );
+    assert_eq!(worker.checked().head(head(TOPIC, &stream)), Said::Denied);
     drop(worker);
     assert!(logs.0.get(TOPIC).is_some());
 }
@@ -1079,9 +1238,12 @@ fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
     let authorized_before = append(TOPIC, &s, &after(first, &["two\n"]));
     assert_eq!(
         appended(worker.checked().append(authorized_before)),
-        Err(AppendError::Log(LogError::Stopped))
+        Said::Unavailable
     );
-    assert_eq!(worker.checked().head(head(TOPIC, &s)), Ok(Some(first)));
+    assert_eq!(
+        worker.checked().head(head(TOPIC, &s)),
+        Said::Head(Some(first))
+    );
 
     writer.end_operation().unwrap();
     assert_eq!(worker.sync().resumed, [TOPIC]);
@@ -1128,7 +1290,7 @@ fn a_stopped_log_is_removed_once_its_topic_is_archived_at_its_end() {
     assert_eq!(worker.sync().removed_archived, [TOPIC]);
     assert_eq!(
         worker.checked().head(head(TOPIC, &stream("a.jsonl"))),
-        Err(HeadError::Log(LogError::UnknownTopic))
+        Said::Denied
     );
     drop(worker);
     assert!(logs.get(TOPIC).is_none());
@@ -1480,41 +1642,6 @@ fn a_sync_that_fails_to_stop_or_resume_a_log_tries_again() {
     assert_eq!(sync(&mut worker, false).0.resumed, []);
 }
 
-thread_local! {
-    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Writes what is logged on a thread to that thread's [`LOGGED`].
-struct ThreadLog;
-
-impl io::Write for ThreadLog {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(bytes));
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Runs `run`, and returns what it logged.
-fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
-    static SUBSCRIBED: Once = Once::new();
-    SUBSCRIBED.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| ThreadLog)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-    });
-    LOGGED.with_borrow_mut(Vec::clear);
-    let ran = run();
-    let logged = LOGGED.with_borrow_mut(std::mem::take);
-    (ran, String::from_utf8(logged).unwrap())
-}
-
 #[test]
 fn a_request_runs_as_its_vouchers_identity_on_its_vouchers_topic() {
     let mut logs = memory(&[TOPIC, OTHER]);
@@ -1562,8 +1689,10 @@ fn a_forwarded_request_that_fails_a_check_runs_nothing_and_is_reported_by_whose_
         (bad_mac, Unchecked::Rejected, "DEBUG"),
         (expired, Unchecked::Expired, "DEBUG"),
     ] {
-        let (appended, logged) = reported(|| worker.checked().append(request));
-        assert_eq!(appended, Err(AppendError::Unchecked(answer)));
+        let log = Log::start();
+        let appended = worker.checked().append(request);
+        let logged = log.take();
+        assert_eq!(appended.said, Said::Unchecked(answer));
         assert!(
             logged.contains("a forwarded request failed a check"),
             "{logged}"
@@ -1574,7 +1703,7 @@ fn a_forwarded_request_that_fails_a_check_runs_nothing_and_is_reported_by_whose_
     head.forwarded.bytes = Bytes::new();
     assert_eq!(
         worker.checked().head(head),
-        Err(HeadError::Unchecked(Unchecked::Rejected))
+        Said::Unchecked(Unchecked::Rejected)
     );
     committed(
         worker
@@ -1596,8 +1725,10 @@ fn the_worker_refuses_an_append_past_its_own_line_ceiling() {
         &stream("a.jsonl"),
         &after(log::Head::empty(0), &["one\n"]),
     );
-    let (appended, logged) = reported(|| worker.serving(&KEYS, 259).append(request));
-    assert_eq!(appended, Err(AppendError::Unchecked(Unchecked::Rejected)));
+    let log = Log::start();
+    let appended = worker.serving(&KEYS, 259).append(request);
+    let logged = log.take();
+    assert_eq!(appended.said, Said::Unchecked(Unchecked::Rejected));
     assert!(logged.contains("ERROR"), "{logged}");
     drop(worker);
     assert_eq!(entries(&logs, TOPIC), []);
@@ -1611,6 +1742,205 @@ fn a_head_that_cannot_be_read_fails_the_request() {
     let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
     assert_eq!(
         worker.checked().head(head(TOPIC, &stream("a.jsonl"))),
-        Err(HeadError::Log(LogError::Storage("unreadable".to_owned())))
+        Said::Unavailable
     );
+}
+
+/// Returns the head request `stream`'s collector sends, as its front
+/// forwards it once its ACL server denied it.
+fn denied_head(stream: &StreamId) -> Deny {
+    let sent = sent(|client| {
+        client.head(&stream.path).unwrap();
+    });
+    let voucher = voucher_key().deny(CONNECTION, sent.method, sent.id, sent.hash);
+    Deny {
+        denied: Forwarded::new(voucher, sent),
+    }
+}
+
+#[test]
+fn a_request_its_acl_server_denied_is_answered_denied_under_its_connections_response_key() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let append = append(
+        TOPIC,
+        &stream("a.jsonl"),
+        &after(log::Head::empty(0), &["one\n"]),
+    );
+    let sent = Sent {
+        method: append.forwarded.voucher.authorized.method,
+        id: append.forwarded.voucher.authorized.id,
+        hash: append.forwarded.voucher.authorized.hash,
+        bytes: append.forwarded.bytes,
+        mac: append.forwarded.mac,
+    };
+    let voucher = voucher_key().deny(CONNECTION, sent.method, sent.id, sent.hash);
+    let hash = sent.hash;
+    let denied = worker
+        .checked()
+        .deny(Deny {
+            denied: Forwarded::new(voucher, sent),
+        })
+        .expect("a genuine denial is answered");
+    assert_eq!(said(Ok(Answered::Denied(denied)), hash), Said::Denied);
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC), []);
+}
+
+#[test]
+fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let stream = stream("a.jsonl");
+    let mut altered_bytes = denied_head(&stream);
+    let mut bytes = altered_bytes.denied.bytes.to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    altered_bytes.denied.bytes = Bytes::from(bytes);
+    let mut altered_hash = denied_head(&stream);
+    altered_hash.denied.voucher.hash[0] ^= 1;
+    let mut altered_mac = denied_head(&stream);
+    altered_mac.denied.mac[0] ^= 1;
+    let mut other_connection = denied_head(&stream);
+    let voucher = other_connection.denied.voucher;
+    other_connection.denied.voucher = voucher_key().deny(
+        ConnectionId([9; ConnectionId::LEN]),
+        voucher.method,
+        voucher.id,
+        voucher.hash,
+    );
+    for deny in [altered_bytes, altered_hash, altered_mac, other_connection] {
+        let log = Log::start();
+        let answer = worker.checked().deny(deny);
+        let logged = log.take();
+        assert!(answer.is_none());
+        assert!(
+            logged.contains("a forwarded request failed a check"),
+            "{logged}"
+        );
+    }
+}
+
+#[test]
+fn a_fence_voucher_gets_its_connections_end_fenced_carrying_the_fencing_hello() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let hello: jiff::Timestamp = "2026-11-25T12:00:00.123456789Z".parse().unwrap();
+    let nanos = u64::try_from(hello.as_nanosecond()).unwrap();
+    let end = worker
+        .checked()
+        .fence(Fence {
+            voucher: voucher_key().fence(CONNECTION, nanos),
+        })
+        .expect("a genuine fence voucher is answered");
+
+    let limits = wire::Limits {
+        line_ceiling: CEILING,
+        max_in_flight: 1,
+    };
+    let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+    server.fence();
+    server.fenced(Some(end.clone()));
+    let mut out = Vec::new();
+    server.drain_output(&mut out);
+    let mut client = IngestClient::new(limits, root().keys(CONNECTION));
+    client.push(&out);
+    assert_eq!(client.next_event().unwrap(), Some(Event::Fenced { hello }));
+
+    let mut other = IngestClient::new(limits, root().keys(ConnectionId([9; ConnectionId::LEN])));
+    other.push(&out);
+    assert!(other.next_event().is_err());
+}
+
+#[test]
+fn a_forged_fence_voucher_gets_no_end_and_is_reported_as_an_error() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let mut voucher = voucher_key().fence(CONNECTION, 1);
+    voucher.hello += 1;
+    let log = Log::start();
+    let end = worker.checked().fence(Fence { voucher });
+    let logged = log.take();
+    assert!(end.is_none());
+    assert!(
+        logged.contains("a fence voucher failed a check"),
+        "{logged}"
+    );
+    assert!(logged.contains("ERROR"), "{logged}");
+}
+
+/// A log that cannot store anything.
+struct UnstorableLog(MemoryLog);
+
+impl LogWrite for UnstorableLog {
+    fn head(&self, stream: &StreamId) -> Result<Option<log::Head>, StorageError> {
+        self.0.head(stream)
+    }
+
+    fn end(&self) -> Result<log::End, StorageError> {
+        LogWrite::end(&self.0)
+    }
+
+    fn digests(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<Vec<log::Digest>>, StorageError> {
+        self.0.digests(stream, generation, offset, count)
+    }
+
+    fn store(&mut self, _: &log::backend::Commit) -> Result<log::Stored, StorageError> {
+        Err(StorageError::new("the disk is full"))
+    }
+
+    fn stop(
+        &mut self,
+        operation: taipe_core::registry::OperationId,
+    ) -> Result<log::Stopped, StorageError> {
+        self.0.stop(operation)
+    }
+
+    fn resume(&mut self) -> Result<(), StorageError> {
+        self.0.resume()
+    }
+
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        LogWrite::stopped(&self.0)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        self.0.trainable()
+    }
+
+    fn train(&mut self, trained: u64, sample: u64) -> Result<Option<Trained>, log::TrainError> {
+        self.0.train(trained, sample)
+    }
+}
+
+#[test]
+fn an_append_the_log_cannot_store_is_unavailable_and_reported_as_an_error() {
+    let mut logs = OneTopic(TOPIC, UnstorableLog(MemoryLog::new(TOPIC)));
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let request = append(
+        TOPIC,
+        &stream("a.jsonl"),
+        &after(log::Head::empty(0), &["one\n"]),
+    );
+    let log = Log::start();
+    let told = worker.checked().append(request);
+    let logged = log.take();
+    assert_eq!(told.said, Said::Unavailable);
+    assert!(logged.contains("the disk is full"), "{logged}");
+    assert!(logged.contains("ERROR"), "{logged}");
 }

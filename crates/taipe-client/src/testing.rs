@@ -4,11 +4,12 @@
 use std::io::{self, Read, Write};
 
 use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::search::{Page, Shown};
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
 };
-use taipe_wire::noise::{Answer, HelloReader, ServerKey, ServerKeys, Transport};
-use taipe_wire::query::{self, QueryServer, SearchArgs, SearchReply, ShowArgs, ShowReply};
+use taipe_wire::noise::{Answer, HASH_LEN, HelloReader, ServerKey, ServerKeys, Transport};
+use taipe_wire::query::{self, Failure, QueryServer, SearchArgs, ShowArgs, Unauthenticated};
 use zeroize::Zeroizing;
 
 /// The limits [`hello`]'s reply announces: 4 requests in flight.
@@ -30,12 +31,65 @@ fn voucher_key() -> VoucherKey {
 pub enum Request {
     Search {
         search: Box<SearchArgs>,
-        reply: SearchReply,
+        reply: Reply,
     },
     Show {
         show: ShowArgs,
-        reply: ShowReply,
+        reply: Reply,
     },
+}
+
+/// What answers one request as its worker and its front do.
+#[must_use]
+#[derive(Debug)]
+pub struct Reply {
+    wire: query::Reply,
+    id: u64,
+    hash: [u8; HASH_LEN],
+}
+
+impl Reply {
+    /// Answers the search on `server` with `answer`.
+    pub fn search(self, server: &mut QueryServer, answer: Result<Page, Failure>) {
+        self.answer(server, answer.map(query::Answer::Search));
+    }
+
+    /// Answers the show on `server` with `answer`.
+    pub fn show(self, server: &mut QueryServer, answer: Result<Shown, Failure>) {
+        self.answer(server, answer.map(query::Answer::Show));
+    }
+
+    /// Answers on `server` with `answer`, MAC'd under the connection's
+    /// response key unless it is a failure sent without a `Mac`.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`Failure::Unsupported`] and [`Failure::Unspecified`],
+    /// which no worker answers with.
+    fn answer(self, server: &mut QueryServer, answer: Result<query::Answer, Failure>) {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(Failure::Denied) => query::Answer::Denied,
+            Err(Failure::Invalid(detail)) => query::Answer::Invalid(detail),
+            Err(Failure::NotIndexed) => query::Answer::NotIndexed,
+            Err(Failure::Stale) => query::Answer::Stale,
+            Err(Failure::Unavailable) => {
+                return server.fail(self.wire, Unauthenticated::Unavailable);
+            }
+            Err(Failure::Deadline) => return server.fail(self.wire, Unauthenticated::Deadline),
+            Err(Failure::Busy { retry_after_ms }) => {
+                return server.fail(self.wire, Unauthenticated::Busy { retry_after_ms });
+            }
+            Err(failure @ (Failure::Unsupported | Failure::Unspecified)) => {
+                panic!("no worker answers {failure:?}")
+            }
+        };
+        let key = root().response_key(CONNECTION);
+        let answer = answer
+            .authenticate(&key, self.id, &self.hash)
+            .expect("an answer that fits a message");
+        server.answer(self.wire, answer);
+    }
 }
 
 /// Reads `request`, as a query front hands it out, as the query worker
@@ -58,6 +112,7 @@ pub fn open(request: query::Request) -> Request {
         expiry: u64::MAX,
     });
     let keys = WorkerKeys::new(voucher_key(), root());
+    let (id, hash) = (sent.id, sent.hash);
     match request {
         query::Request::Search { sent, reply, .. } => {
             let search = query::open_search(&keys, &Forwarded::new(voucher, sent), 0)
@@ -65,13 +120,24 @@ pub fn open(request: query::Request) -> Request {
                 .expect("a search the worker can run");
             Request::Search {
                 search: Box::new(search),
-                reply,
+                reply: Reply {
+                    wire: reply,
+                    id,
+                    hash,
+                },
             }
         }
         query::Request::Show { sent, reply } => {
             let show = query::open_show(&keys, &Forwarded::new(voucher, sent), 0)
                 .expect("a request its client sent");
-            Request::Show { show, reply }
+            Request::Show {
+                show,
+                reply: Reply {
+                    wire: reply,
+                    id,
+                    hash,
+                },
+            }
         }
     }
 }
@@ -106,12 +172,17 @@ pub fn hello_announcing(
     limits: &query::Limits,
 ) -> Option<Answer> {
     let keys = ServerKeys::from(key.clone());
-    let request_key = root().request_key(CONNECTION);
+    let connection_keys = root().keys(CONNECTION);
     let mut reader = HelloReader::new(&[*key.public()]);
     loop {
         if let Some(reached) = reader.push(&read(stream)?) {
             let answered = keys
-                .answer(&reached.hello, &reached.candidates, limits, &request_key)
+                .answer(
+                    &reached.hello,
+                    &reached.candidates,
+                    limits,
+                    &connection_keys,
+                )
                 .expect("a reply");
             if let Some(answered) = answered {
                 return Some(answered.answer);

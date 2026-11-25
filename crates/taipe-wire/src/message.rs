@@ -20,6 +20,15 @@ pub enum Error {
 pub struct Framed<M> {
     pub message: M,
     pub bytes: Bytes,
+    prefix: usize,
+}
+
+impl<M> Framed<M> {
+    /// Returns its bytes as they arrived, prefix excluded.
+    #[must_use]
+    pub fn body(&self) -> Bytes {
+        self.bytes.slice(self.prefix..)
+    }
 }
 
 impl<M: Message> Framed<M> {
@@ -84,7 +93,11 @@ impl MessageReader {
         }
         let bytes = self.buf.split_to(prefix + len).freeze();
         let message = M::decode(bytes.slice(prefix..))?;
-        Ok(Some(Framed { message, bytes }))
+        Ok(Some(Framed {
+            message,
+            bytes,
+            prefix,
+        }))
     }
 
     /// Checks that the stream ended between messages.
@@ -136,6 +149,21 @@ pub fn write_message(out: &mut Vec<u8>, message: &impl Message) -> Result<(), Er
     }
     prost::encoding::encode_varint(len as u64, out);
     message.encode_raw(out);
+    Ok(())
+}
+
+/// Appends `encoded`, a message's bytes, with its prefix to `out`; on error
+/// `out` is left as it was.
+///
+/// # Errors
+///
+/// Returns [`Error::TooLarge`] if `encoded` exceeds [`MAX_MESSAGE`].
+pub fn write_encoded(out: &mut Vec<u8>, encoded: &[u8]) -> Result<(), Error> {
+    if encoded.len() > MAX_MESSAGE {
+        return Err(Error::TooLarge);
+    }
+    prost::encoding::encode_varint(encoded.len() as u64, out);
+    out.extend_from_slice(encoded);
     Ok(())
 }
 
@@ -281,5 +309,24 @@ mod tests {
             panic!("not data");
         };
         assert!(buffered.contains(&data.as_ptr()));
+    }
+
+    #[test]
+    fn encoded_bytes_are_written_after_their_prefix() {
+        let mut out = vec![9];
+        write_encoded(&mut out, &[1, 2, 3]).unwrap();
+        assert_eq!(out, [9, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn encoded_bytes_past_the_cap_are_refused_and_nothing_is_written() {
+        let mut out = vec![9];
+        assert!(matches!(
+            write_encoded(&mut out, &vec![0; MAX_MESSAGE + 1]),
+            Err(Error::TooLarge)
+        ));
+        assert_eq!(out, [9]);
+        write_encoded(&mut out, &vec![0; MAX_MESSAGE]).unwrap();
+        assert_eq!(out.len(), 1 + 3 + MAX_MESSAGE);
     }
 }

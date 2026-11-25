@@ -236,7 +236,9 @@ What it promises beyond the help text:
   server named, for up to 30 seconds in all; one refused as unavailable
   once, after a second. Every other failure is a line on standard error
   saying what to do, such as narrowing a search that ran past its search
-  budget.
+  budget, which it does not send again. The line is the CLI's own for the
+  failure's reason, with text from the server only from a failure whose
+  `Mac` verified ([wire.md](wire.md)).
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken

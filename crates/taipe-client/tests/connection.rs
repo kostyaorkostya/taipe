@@ -13,6 +13,8 @@ use taipe_client::{ConnectError, Connection, Credential, Error};
 use taipe_core::log::Lsn;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
+use taipe_wire::auth::ResponseKey;
+use taipe_wire::message::write_encoded;
 use taipe_wire::noise::{HandshakeError, ServerKey};
 use taipe_wire::query::{
     self, CursorBytes, Event, Failure, QueryServer, Reason, SearchArgs, SendError,
@@ -53,7 +55,7 @@ fn answer(request: Request, queries: &mut QueryServer) {
     } else {
         Err(Failure::Invalid(search.query.terms.join(" ")))
     };
-    queries.answer_search(reply, answer);
+    reply.search(queries, answer);
 }
 
 /// Returns the client's end of a stream that `serve` serves on a thread of
@@ -316,4 +318,39 @@ fn an_end_sent_before_the_request_explains_the_close_over_tcp() {
     )
     .unwrap();
     refused(connection, &go, &closed);
+}
+
+#[test]
+fn a_response_without_its_mac_fails_the_connection() {
+    let mut connection = connected(|mut stream| {
+        let Some(handshake) = testing::hello(&mut stream, &key()) else {
+            return;
+        };
+        let (mut transport, reply) = handshake.into_parts();
+        stream.write_all(&reply).unwrap();
+        let stale = query::Answer::Stale
+            .authenticate(&ResponseKey::new([0; ResponseKey::LEN].into()), 0, &[0; 32])
+            .unwrap();
+        let mut plain = Vec::new();
+        write_encoded(&mut plain, stale.message()).unwrap();
+        let mut queries = QueryServer::new(testing::LIMITS);
+        queries.close(Reason::Done);
+        queries.drain_output(&mut plain);
+        let mut sealed = Vec::new();
+        transport.seal(&plain, &mut sealed).unwrap();
+        stream.write_all(&sealed).unwrap();
+        let mut chunk = [0; 1024];
+        while stream.read(&mut chunk).is_ok_and(|read| read > 0) {}
+    });
+    connection.client().search(&search("page")).unwrap();
+    let error = connection
+        .next_event(Instant::now() + ANSWERED)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Query(query::Error::Violation(query::Violation::MacExpected))
+        ),
+        "{error}"
+    );
 }

@@ -154,18 +154,6 @@ enum Unvouched {
     Storage(String),
 }
 
-impl From<&Unvouched> for Unauthorized {
-    fn from(unvouched: &Unvouched) -> Self {
-        match unvouched {
-            Unvouched::Unrecorded | Unvouched::Stale { .. } | Unvouched::OtherListener => {
-                Self::Refused
-            }
-            Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => Self::Unavailable,
-            Unvouched::Denied(_) => Self::Denied,
-        }
-    }
-}
-
 /// The hellos of one identity it recorded: those still in the freshness
 /// window, and a horizon at or below which every other one lies.
 struct Accepted {
@@ -231,14 +219,15 @@ impl Table {
     }
 
     /// Records `connection` as `identity`'s, its hello sent at `hello`,
-    /// fencing the identity's connections whose hellos are older, unless
-    /// that leaves more connections recorded than a cap allows.
+    /// fencing the identity's connections whose hellos are older, and
+    /// returns those it fenced, unless that leaves more connections
+    /// recorded than a cap allows: then `None`.
     fn record(
         &mut self,
         connection: ConnectionId,
         identity: IdentityId,
         hello: jiff::Timestamp,
-    ) -> Admitted {
+    ) -> Option<Vec<ConnectionId>> {
         let live = self
             .by_identity
             .get(&identity)
@@ -254,7 +243,7 @@ impl Table {
         if self.connections.len() - fenced.len() >= self.caps.connections.get()
             || live.len() - fenced.len() >= self.caps.per_identity.get()
         {
-            return Admitted::Busy;
+            return None;
         }
         for &fenced in &fenced {
             self.forget(fenced);
@@ -270,7 +259,7 @@ impl Table {
             .entry(identity)
             .or_default()
             .push((connection, hello));
-        Admitted::Accepted { identity, fenced }
+        Some(fenced)
     }
 
     /// Deletes `connection` from the connections recorded, if it is there.
@@ -370,7 +359,20 @@ impl<'a> Server<'a> {
                 &unvouched,
                 matches!(unvouched, Unvouched::Storage(_)),
             );
-            Unauthorized::from(&unvouched)
+            match unvouched {
+                Unvouched::Unrecorded | Unvouched::Stale { .. } | Unvouched::OtherListener => {
+                    Unauthorized::Refused
+                }
+                Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => {
+                    Unauthorized::Unavailable
+                }
+                Unvouched::Denied(_) => Unauthorized::Denied(self.vouchers.key.deny(
+                    request.connection,
+                    request.method,
+                    request.id,
+                    request.hash,
+                )),
+            }
         })
     }
 
@@ -471,19 +473,26 @@ impl<'a> Server<'a> {
         Ok((id, hello))
     }
 
-    /// Records `connection` in the connection table, and reports a previous
-    /// key if the table accepts it.
+    /// Records `connection` in the connection table, and, if the table
+    /// accepts it, reports a previous key and gives a fence voucher for each
+    /// connection `hello` fenced.
     fn record(
         &mut self,
         connection: ConnectionId,
         identity: IdentityId,
         hello: &Hello,
     ) -> Admitted {
-        let admitted = self.table.record(connection, identity, hello.timestamp);
-        if let Admitted::Accepted { .. } = admitted {
-            self.report_previous(identity, &hello.server);
-        }
-        admitted
+        let Some(connections) = self.table.record(connection, identity, hello.timestamp) else {
+            return Admitted::Busy;
+        };
+        self.report_previous(identity, &hello.server);
+        let at = u64::try_from(hello.timestamp.as_nanosecond())
+            .expect("an opened ticket's timestamp is a u64 of nanoseconds since the epoch");
+        let fences = connections
+            .into_iter()
+            .map(|fenced| self.vouchers.key.fence(fenced, at))
+            .collect();
+        Admitted::Accepted { identity, fences }
     }
 
     /// Reports `identity` the first time it is admitted through a previous

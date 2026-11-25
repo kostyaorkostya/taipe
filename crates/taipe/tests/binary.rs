@@ -32,7 +32,7 @@ fn listen(text: &'static str) -> SocketAddr {
                 let Request::Search { reply, .. } = request else {
                     panic!("only searches are sent");
                 };
-                queries.answer_search(reply, Ok(page(text)));
+                reply.search(queries, Ok(page(text)));
             },
         );
     });

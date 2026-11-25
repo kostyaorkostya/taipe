@@ -11,22 +11,22 @@ use std::time::{Duration, Instant};
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::runtime::JoinHandle;
 use futures_channel::{mpsc, oneshot};
-use futures_util::future::{Either, join3, select};
+use futures_util::future::{Either, join, join3, select};
 use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
-use taipe_core::log::{self, Appended, IdentityId, TopicId, Trainable};
+use taipe_core::log::{IdentityId, TopicId, Trainable};
 use taipe_ipc::{Client, Method};
-use taipe_wire::auth::{ConnectionId, Forwarded, Voucher};
-use taipe_wire::ingest::{
-    self, AppendFailure, AppendReply, Budget, Failure, HeadReply, IngestServer, Reason, Request,
+use taipe_wire::auth::{
+    Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
 };
+use taipe_wire::ingest::{self, Budget, IngestServer, Reason, Reply, Request};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use tracing::{debug, warn};
 
 use super::schedule::Scheduler;
 use super::train::Training;
-use super::{Append, AppendError, Head, HeadError, Ingest, LogError, Stored, Train};
+use super::{Answered, Append, Deny, Fence, Head, Ingest, Stored, Train};
 use crate::Unchecked;
 use crate::acl::{Authorize, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
@@ -51,7 +51,8 @@ pub struct Config {
     /// Connections served at once, not counting those a new connection
     /// fences; a collector past them is told to come back once its handshake
     /// is done. As many fenced connections may still be finishing what they
-    /// read; one fenced past them is closed at once.
+    /// read; one fenced past them is cut short, its `End` written only if
+    /// the worker gives it in time and the socket takes it at once.
     #[serde(default = "Config::default_max_connections")]
     pub max_connections: NonZeroUsize,
     /// Connections served at once for one identity, not counting those a
@@ -177,12 +178,12 @@ struct Work {
 }
 
 enum Job {
-    Head(Head, oneshot::Sender<Answered<Head>>),
-    Append(Append, oneshot::Sender<Answered<Append>>),
+    Head(Head, oneshot::Sender<Called<Head>>),
+    Append(Append, oneshot::Sender<Called<Append>>),
     Train(Train),
 }
 
-type Answered<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
+type Called<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
 
 impl Front {
     /// Starts the task that sends requests to `worker`, so it must be called
@@ -305,11 +306,7 @@ impl Front {
                         id: sent.id,
                         hash: sent.hash,
                     });
-                    let acl = Box::pin(async move {
-                        call.await
-                            .map_err(Unvouched::Unanswered)?
-                            .map_err(Unvouched::Unauthorized)
-                    });
+                    let acl = Box::pin(async move { Unvouched::of(call.await, identity) });
                     let _ = authorizing.unbounded_send(Authorizing { acl, request });
                 }
                 Ok(None) => break,
@@ -323,31 +320,35 @@ impl Front {
 
     /// Queues each request, once its voucher is given, for the worker in the
     /// order it was read, so that pipelined appends reach the log in the
-    /// order sent. Once its ACL server refused one, it queues none of those
-    /// read after it, which go unanswered with it.
+    /// order sent; has the worker answer one its ACL server denied at once.
+    /// Once its ACL server refused or denied one, or its worker denied one,
+    /// it queues none it has not queued yet, which go unanswered.
     async fn call_worker(
         &self,
         identity: IdentityId,
         mut authorized: mpsc::UnboundedReceiver<Authorizing>,
         answering: mpsc::UnboundedSender<Pending>,
     ) {
-        let mut refused = false;
+        let stopped = Rc::new(Cell::new(false));
         while let Some(Authorizing { acl, request }) = authorized.next().await {
-            let outcome = if refused {
-                Err((None, None))
+            let voucher = acl.await;
+            // Read after the wait: the worker's own `DENIED` can stop the
+            // connection while the ACL server's answer is awaited.
+            let voucher = if stopped.get() {
+                Err(Unvouched::Failed {
+                    given: None,
+                    close: None,
+                })
             } else {
-                acl.await.map_err(|error| error.failure(identity))
+                voucher
             };
-            refused = matches!(outcome, Err((None, _)));
-            let pending: Pending = match (outcome, request) {
-                (Err((failure, close)), Request::Head { reply, .. }) => {
-                    let answer = Answer::Head(reply, failure.map(Err));
-                    Box::pin(async move { (answer, close) })
-                }
-                (Err((failure, close)), Request::Append { reply, .. }) => {
-                    let answer = Answer::Append(reply, failure.map(|failure| Err(failure.into())));
-                    Box::pin(async move { (answer, close) })
-                }
+            if matches!(
+                voucher,
+                Err(Unvouched::Denied(_) | Unvouched::Failed { given: None, .. })
+            ) {
+                stopped.set(true);
+            }
+            let pending: Pending = match (voucher, request) {
                 (Ok(voucher), Request::Head { path, sent, reply }) => {
                     let topic = voucher.authorized.topic;
                     let flow = (topic, identity, Work::key(&path));
@@ -355,7 +356,8 @@ impl Front {
                         forwarded: Forwarded::new(voucher, sent),
                     };
                     let call = self.work.call(flow, reply.cost(), head, Job::Head);
-                    Box::pin(async move { Answer::head(reply, topic, call.await) })
+                    let stopped = Rc::clone(&stopped);
+                    Box::pin(async move { Answer::of(reply, call.await, &stopped) })
                 }
                 (Ok(voucher), Request::Append { path, sent, reply }) => {
                     let topic = voucher.authorized.topic;
@@ -364,13 +366,31 @@ impl Front {
                         forwarded: Forwarded::new(voucher, sent),
                     };
                     let call = self.work.call(flow, reply.cost(), append, Job::Append);
+                    let stopped = Rc::clone(&stopped);
                     Box::pin(async move {
-                        let answer = call
+                        let answered = call
                             .await
-                            .map(|stored| stored.map(|stored| stored.appended));
-                        Answer::append(reply, topic, answer)
+                            .map(|stored| stored.map(|stored| stored.answered));
+                        Answer::of(reply, answered, &stopped)
                     })
                 }
+                (
+                    Err(Unvouched::Denied(voucher)),
+                    Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. },
+                ) => {
+                    let call = self.work.deny(voucher, sent);
+                    Box::pin(async move { Answer::denied(reply, call.await) })
+                }
+                (
+                    Err(Unvouched::Failed { given, close }),
+                    Request::Head { reply, .. } | Request::Append { reply, .. },
+                ) => Box::pin(async move {
+                    Answer {
+                        reply,
+                        given,
+                        close,
+                    }
+                }),
             };
             let _ = answering.unbounded_send(pending);
         }
@@ -397,14 +417,46 @@ impl Work {
         (topic, identity, key): (TopicId, IdentityId, u64),
         cost: u64,
         request: M,
-        job: fn(M, oneshot::Sender<Answered<M>>) -> Job,
-    ) -> impl Future<Output = Answered<M>> + 'static {
+        job: fn(M, oneshot::Sender<Called<M>>) -> Job,
+    ) -> impl Future<Output = Called<M>> + 'static {
         let (answer, answered) = oneshot::channel();
         self.scheduler
             .borrow_mut()
             .push(topic, identity, key, cost, job(request, answer));
         self.changed.notify_all();
         async move { answered.await.unwrap_or(Err(taipe_ipc::Error::Closed)) }
+    }
+
+    /// Has the worker answer `sent`, which its ACL server denied with
+    /// `voucher`, outside the scheduler: a denial has no topic to queue it
+    /// under, and costs the worker only its checks.
+    fn deny(
+        &self,
+        voucher: DenialVoucher,
+        sent: Sent,
+    ) -> impl Future<Output = Called<Deny>> + 'static + use<> {
+        self.worker.call(Deny {
+            denied: Forwarded::new(voucher, sent),
+        })
+    }
+
+    /// Asks the worker for the `End` with `FENCED` of the connection that
+    /// `voucher` names, outside the scheduler, by `deadline` if there is
+    /// one; `None` if it gives none.
+    async fn fence(
+        &self,
+        voucher: FenceVoucher,
+        deadline: Option<Instant>,
+    ) -> Option<Authenticated> {
+        let fence = Fence { voucher };
+        let answered = match deadline {
+            Some(deadline) => self.worker.call_by(fence, deadline).await,
+            None => self.worker.call(fence).await,
+        };
+        answered.unwrap_or_else(|error| {
+            warn!(%error, "the ingest worker did not answer a fence");
+            None
+        })
     }
 
     fn train(&self, train: Train) {
@@ -422,7 +474,7 @@ impl Work {
         }
     }
 
-    fn trained(&self, topic: TopicId, answer: &Answered<Train>) {
+    fn trained(&self, topic: TopicId, answer: &Called<Train>) {
         let next = match answer {
             Ok(answer) => self.training.borrow_mut().answered(topic, answer),
             Err(error) => {
@@ -530,29 +582,31 @@ impl shared::Front for Front {
                 .await;
         }
         let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
-        let driven = {
+        let cut = {
             let id = recorded.connection();
             let driven = pin!(self.drive(identity, id, &connection, reader, &mut writer));
             match select(pin!(recorded.fenced()), driven).await {
-                Either::Left(((), _)) if self.draining.get() >= self.max_connections => None,
-                Either::Left(((), driven)) => {
+                Either::Left((voucher, _)) if self.draining.get() >= self.max_connections => {
+                    voucher
+                }
+                Either::Left((voucher, driven)) => {
                     let _draining = Draining::new(&self.draining);
                     debug!(?identity, "connection fenced");
-                    connection.close(Reason::Fenced);
-                    Some(driven.await)
+                    connection.fence();
+                    let fenced = async { connection.fenced(self.work.fence(voucher, None).await) };
+                    return join(driven, fenced).await.0;
                 }
-                Either::Right((driven, _)) => Some(driven),
+                Either::Right((driven, _)) => return driven,
             }
         };
-        if let Some(driven) = driven {
-            return driven;
-        }
         warn!(
             ?identity,
             "a fenced connection past those still finishing what they read is cut short"
         );
         let mut ended = IngestServer::new(self.limits, Rc::clone(&self.budget));
-        ended.close(Reason::Fenced);
+        ended.fence();
+        let by = Instant::now() + IngestConnection::CUT_WRITE;
+        ended.fenced(self.work.fence(cut, Some(by)).await);
         connection.cut(ended, writer).await
     }
 
@@ -626,14 +680,18 @@ impl IngestConnection {
     /// Gives the server each answer in the order of the requests.
     async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
         while let Some(pending) = answers.next().await {
-            let (answer, close) = pending.await;
+            let Answer {
+                reply,
+                given,
+                close,
+            } = pending.await;
             {
                 let mut server = self.server.borrow_mut();
-                match answer {
-                    Answer::Head(reply, Some(answer)) => server.answer_head(reply, answer),
-                    Answer::Head(reply, None) => server.abandon_head(reply),
-                    Answer::Append(reply, Some(answer)) => server.answer_append(reply, answer),
-                    Answer::Append(reply, None) => server.abandon_append(reply),
+                match given {
+                    Some(Answered::Authenticated(answer)) => server.answer(reply, answer),
+                    Some(Answered::Denied(denied)) => server.deny(reply, denied),
+                    Some(Answered::Unavailable) => server.unavailable(reply),
+                    None => server.abandon(reply),
                 }
                 if let Some(reason) = close {
                     server.close(reason);
@@ -642,6 +700,21 @@ impl IngestConnection {
             self.wake();
         }
     }
+
+    /// Stops reading the connection, which ends with the `End` with
+    /// `FENCED` that [`Self::fenced`] gives once it has answered what it
+    /// read.
+    fn fence(&self) {
+        self.server.borrow_mut().fence();
+        self.wake();
+    }
+
+    /// Gives the connection its `End` with `FENCED`, as
+    /// [`IngestServer::fenced`] takes it.
+    fn fenced(&self, end: Option<Authenticated>) {
+        self.server.borrow_mut().fenced(end);
+        self.wake();
+    }
 }
 
 struct Authorizing {
@@ -649,133 +722,107 @@ struct Authorizing {
     request: Request,
 }
 
-/// The answer to one request, once the worker gives it, and whether the
-/// connection ends after it.
-type Pending = Pin<Box<dyn Future<Output = (Answer, Option<Reason>)>>>;
+/// The answer to one request, once the worker gives it.
+type Pending = Pin<Box<dyn Future<Output = Answer>>>;
 
-/// The answer to one request; `None` for none, and the connection then ends
-/// as broken unless it was closed before.
-enum Answer {
-    Head(HeadReply, Option<Result<Option<log::Head>, Failure>>),
-    Append(AppendReply, Option<Result<Appended, AppendFailure>>),
+/// The answer to one request: what answers it, `None` for nothing, and the
+/// connection then ends as broken unless it was closed before; and the
+/// reason the connection ends after it, if it does.
+struct Answer {
+    reply: Reply,
+    given: Option<Answered>,
+    close: Option<Reason>,
 }
 
 impl Answer {
-    /// Returns the answer to a head request from what the worker said about
-    /// `topic`, and whether the connection ends after it.
-    fn head(
-        reply: HeadReply,
-        topic: TopicId,
-        answer: Result<Result<Option<log::Head>, HeadError>, taipe_ipc::Error>,
-    ) -> (Self, Option<Reason>) {
-        let (answer, close) = match answer {
-            Ok(Ok(head)) => (Some(Ok(head)), None),
-            Ok(Err(HeadError::Log(error))) => error.failure(topic),
-            Ok(Err(HeadError::Unchecked(unchecked))) => unchecked.failure(),
+    /// Returns the answer to a head or an append from what the worker
+    /// `answered`, and sets `stopped` if it is the worker's own `DENIED`.
+    fn of(
+        reply: Reply,
+        answered: Result<Result<Answered, Unchecked>, taipe_ipc::Error>,
+        stopped: &Cell<bool>,
+    ) -> Self {
+        let (given, close) = match answered {
+            Ok(Ok(answered)) => {
+                if let Answered::Denied(_) = answered {
+                    stopped.set(true);
+                }
+                (Some(answered), None)
+            }
+            Ok(Err(Unchecked::Expired)) => (Some(Answered::Unavailable), None),
+            Ok(Err(Unchecked::Rejected)) => (None, None),
             Err(error) => Self::worker_failed(&error),
         };
-        (Self::Head(reply, answer), close)
-    }
-
-    /// Returns the answer to an append from what the worker said about
-    /// `topic`, and whether the connection ends after it.
-    fn append(
-        reply: AppendReply,
-        topic: TopicId,
-        answer: Result<Result<Appended, AppendError>, taipe_ipc::Error>,
-    ) -> (Self, Option<Reason>) {
-        let (answer, close) = match answer {
-            Ok(Ok(appended)) => (Some(Ok(appended)), None),
-            Ok(Err(AppendError::Corrupt(corrupt))) => {
-                (Some(Err(AppendFailure::Corrupt(corrupt))), None)
-            }
-            Ok(Err(AppendError::Log(error))) => Self::of_append(error.failure(topic)),
-            Ok(Err(AppendError::Unchecked(unchecked))) => Self::of_append(unchecked.failure()),
-            Ok(Err(error @ AppendError::InvalidStub { .. })) => {
-                warn!(?topic, %error, "the worker refused a stub the front let through");
-                (Some(Err(Failure::Unavailable.into())), None)
-            }
-            Err(error) => Self::of_append(Self::worker_failed(&error)),
-        };
-        (Self::Append(reply, answer), close)
-    }
-
-    /// Returns the answer and close reason of a request as an append's.
-    fn of_append(
-        (answer, close): (Option<Result<Appended, Failure>>, Option<Reason>),
-    ) -> (Option<Result<Appended, AppendFailure>>, Option<Reason>) {
-        (
-            answer.map(|answer| answer.map_err(AppendFailure::from)),
+        Self {
+            reply,
+            given,
             close,
-        )
+        }
     }
 
-    fn worker_failed<T>(error: &taipe_ipc::Error) -> (Option<Result<T, Failure>>, Option<Reason>) {
+    /// Returns the answer to a request its ACL server denied from what the
+    /// worker `answered`: `DENIED`, or none for one the worker rejected.
+    fn denied(reply: Reply, answered: Called<Deny>) -> Self {
+        let (given, close) = match answered {
+            Ok(Some(denied)) => (Some(Answered::Denied(denied)), None),
+            Ok(None) => (None, None),
+            Err(error) => Self::worker_failed(&error),
+        };
+        Self {
+            reply,
+            given,
+            close,
+        }
+    }
+
+    fn worker_failed(error: &taipe_ipc::Error) -> (Option<Answered>, Option<Reason>) {
         warn!(%error, "the ingest worker did not answer");
-        (Some(Err(Failure::Unavailable)), Some(Reason::Shutdown))
-    }
-}
-
-impl LogError {
-    /// Returns the failure that answers a request about `topic`, and whether
-    /// the connection ends after it.
-    fn failure<T>(&self, topic: TopicId) -> (Option<Result<T, Failure>>, Option<Reason>) {
-        match self {
-            Self::UnknownTopic => {
-                debug!(?topic, error = %self, "request refused");
-                (Some(Err(Failure::Denied)), Some(Reason::Denied))
-            }
-            Self::Stopped => {
-                debug!(?topic, error = %self, "request refused for now");
-                (Some(Err(Failure::Unavailable)), None)
-            }
-            Self::Storage(_) => (Some(Err(Failure::Unavailable)), None),
-        }
-    }
-}
-
-impl Unchecked {
-    /// Returns the answer to a request the worker did not run, and whether
-    /// the connection ends after it: one it rejected gets none.
-    fn failure<T>(self) -> (Option<Result<T, Failure>>, Option<Reason>) {
-        match self {
-            Self::Rejected => (None, None),
-            Self::Expired => (Some(Err(Failure::Unavailable)), None),
-        }
+        (Some(Answered::Unavailable), Some(Reason::Shutdown))
     }
 }
 
 /// Why a request got no voucher.
 enum Unvouched {
-    Unauthorized(Unauthorized),
-    Unanswered(taipe_ipc::Error),
+    /// The registry denies it: the worker answers it under the denial
+    /// voucher.
+    Denied(DenialVoucher),
+    /// What answers it, `None` for one the ACL server refused, which gets
+    /// no answer, and the reason the connection ends after it, if it does.
+    Failed {
+        given: Option<Answered>,
+        close: Option<Reason>,
+    },
 }
 
 impl Unvouched {
-    /// Returns the failure that answers a request of `identity`, `None` for
-    /// one the ACL server refused, which gets no answer, and whether the
-    /// connection ends after it.
-    fn failure(self, identity: IdentityId) -> (Option<Failure>, Option<Reason>) {
-        match self {
-            Self::Unauthorized(Unauthorized::Denied) => {
+    /// Returns the voucher in what the ACL server `answered` about a request
+    /// of `identity`, or why there is none.
+    fn of(
+        answered: Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>,
+        identity: IdentityId,
+    ) -> Result<Voucher, Self> {
+        let (given, close) = match answered {
+            Ok(Ok(voucher)) => return Ok(voucher),
+            Ok(Err(Unauthorized::Denied(voucher))) => {
                 debug!(?identity, "request denied");
-                (Some(Failure::Denied), Some(Reason::Denied))
+                return Err(Self::Denied(voucher));
             }
-            Self::Unauthorized(Unauthorized::Unavailable) => (Some(Failure::Unavailable), None),
+            Ok(Err(Unauthorized::Unavailable)) => (Some(Answered::Unavailable), None),
             // A connection fenced by an `Admit` answered before this refusal
             // is closed as fenced first, and an abandoned request ends a
             // connection as broken only if it was not closed before:
             // `Gate::authorize` returns a refusal only once those answers
             // are taken, and `established` polls the fence before the
             // connection's requests.
-            Self::Unauthorized(Unauthorized::Refused) => {
+            Ok(Err(Unauthorized::Refused)) => {
                 debug!(?identity, "request refused by the ACL server");
                 (None, None)
             }
-            Self::Unanswered(error) => {
+            Err(error) => {
                 warn!(%error, "the ACL server did not answer");
-                (Some(Failure::Unavailable), Some(Reason::Shutdown))
+                (Some(Answered::Unavailable), Some(Reason::Shutdown))
             }
-        }
+        };
+        Err(Self::Failed { given, close })
     }
 }

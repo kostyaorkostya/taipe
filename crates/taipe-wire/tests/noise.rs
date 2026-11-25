@@ -1,8 +1,14 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
+use std::path::Path;
 use taipe_core::registry::PublicKey;
-use taipe_wire::auth::{Method, RequestKey};
+
+use bytes::Bytes;
+use taipe_proto::ingest::v1;
+use taipe_wire::auth::{ConnectionKeys, Method, RequestKey, ResponseKey};
+use taipe_wire::ingest::{Answer, Event, IngestClient};
+use taipe_wire::message::{Framed, MessageReader, write_encoded, write_message};
 use taipe_wire::noise::{
     Answered, ClientHandshake, HandshakeError, HelloReader, KEY_LEN, Limits, Reached, ServerKey,
     ServerKeys, Transport, TransportError,
@@ -38,6 +44,19 @@ fn request_key() -> RequestKey {
     RequestKey::new(Zeroizing::new([3; RequestKey::LEN]))
 }
 
+/// The response key every reply announces.
+fn response_key() -> ResponseKey {
+    ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN]))
+}
+
+/// The keys every reply announces.
+fn connection_keys() -> ConnectionKeys {
+    ConnectionKeys {
+        request: request_key(),
+        response: response_key(),
+    }
+}
+
 fn serving(keys: &Keys) -> ServerKeys {
     ServerKey::new(Zeroizing::new(keys.private)).into()
 }
@@ -66,7 +85,12 @@ fn reached(server: &Keys, hello: &[u8]) -> Reached {
 fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered> {
     let reached = reached(server, hello);
     serving(server)
-        .answer(&reached.hello, &reached.candidates, limits, &request_key())
+        .answer(
+            &reached.hello,
+            &reached.candidates,
+            limits,
+            &connection_keys(),
+        )
         .unwrap()
 }
 
@@ -88,10 +112,10 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (mut server, mut reply) = answered.answer.into_parts();
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let (mut client, limits, key) = client.finish().unwrap().expect("the reply arrived whole");
+    let (mut client, limits, keys) = client.finish().unwrap().expect("the reply arrived whole");
     assert_eq!(limits, LIMITS);
     assert_eq!(
-        key.mac(Method::Head, 1, &[2; 32]),
+        keys.request.mac(Method::Head, 1, &[2; 32]),
         request_key().mac(Method::Head, 1, &[2; 32])
     );
     let mut data = Vec::new();
@@ -144,7 +168,12 @@ fn a_hello_to_another_servers_key_is_never_answered() {
         if let Some(reached) = reached.take() {
             assert!(
                 serving(&server_keys)
-                    .answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
+                    .answer(
+                        &reached.hello,
+                        &reached.candidates,
+                        &LIMITS,
+                        &connection_keys()
+                    )
                     .unwrap()
                     .is_none()
             );
@@ -455,13 +484,13 @@ fn replies_vary_in_length_between_their_services_shortest_and_longest() {
     let ingest = reply_rests(&LIMITS);
     assert!(ingest.len() > 1, "{ingest:?}");
     assert!(
-        ingest.iter().all(|rest| (1196..=2219).contains(rest)),
+        ingest.iter().all(|rest| (1228..=2251).contains(rest)),
         "{ingest:?}"
     );
     let query = reply_rests(&QUERY_LIMITS);
     assert!(query.len() > 1, "{query:?}");
     assert!(
-        query.iter().all(|rest| (1188..=2211).contains(rest)),
+        query.iter().all(|rest| (1220..=2243).contains(rest)),
         "{query:?}"
     );
 }
@@ -477,12 +506,12 @@ fn reply_header_to<L: Limits>(rest: u16) -> Result<(), HandshakeError> {
 
 #[test]
 fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
-    for (rest, waits) in [(1195, false), (1196, true), (2219, true), (2220, false)] {
+    for (rest, waits) in [(1227, false), (1228, true), (2251, true), (2252, false)] {
         let read = reply_header_to::<ingest::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "an ingest reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
     }
-    for (rest, waits) in [(1187, false), (1188, true), (2211, true), (2212, false)] {
+    for (rest, waits) in [(1219, false), (1220, true), (2243, true), (2244, false)] {
         let read = reply_header_to::<query::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "a query reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
@@ -566,7 +595,12 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
             .unwrap();
         assert!(reached.candidates.contains(&u32::try_from(index).unwrap()));
         let answered = both
-            .answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
+            .answer(
+                &reached.hello,
+                &reached.candidates,
+                &LIMITS,
+                &connection_keys(),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(answered.hello.key, PublicKey(client_keys.public));
@@ -589,17 +623,17 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
     let reached = reached(&previous, &hello);
     for candidates in [[0, 1], [1, 0]] {
         let answered = both
-            .answer(&reached.hello, &candidates, &LIMITS, &request_key())
+            .answer(&reached.hello, &candidates, &LIMITS, &connection_keys())
             .unwrap();
         assert_eq!(answered.unwrap().hello.server, previous.public);
     }
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS, &request_key())
+        both.answer(&reached.hello, &[0], &LIMITS, &connection_keys())
             .unwrap()
             .is_none()
     );
     assert!(
-        both.answer(&reached.hello, &[], &LIMITS, &request_key())
+        both.answer(&reached.hello, &[], &LIMITS, &connection_keys())
             .unwrap()
             .is_none()
     );
@@ -612,13 +646,13 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &primary.public);
     let reached = reached(&primary, &hello);
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS, &request_key())
+        both.answer(&reached.hello, &[0], &LIMITS, &connection_keys())
             .unwrap()
             .is_some()
     );
     for candidates in [&[0, 2][..], &[2, 0], &[u32::MAX, 0], &[0, 0], &[1, 0, 1]] {
         assert!(
-            both.answer(&reached.hello, candidates, &LIMITS, &request_key())
+            both.answer(&reached.hello, candidates, &LIMITS, &connection_keys())
                 .unwrap()
                 .is_none(),
             "{candidates:?}"
@@ -634,13 +668,13 @@ fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
     reached.hello.resize(KEY_LEN + 2295, 0);
     let keys = serving(&server_keys);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS, &request_key())
+        keys.answer(&reached.hello, &[0], &LIMITS, &connection_keys())
             .unwrap()
             .is_none()
     );
     reached.hello.push(0);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS, &request_key())
+        keys.answer(&reached.hello, &[0], &LIMITS, &connection_keys())
             .unwrap()
             .is_none()
     );
@@ -661,9 +695,14 @@ fn a_hello_to_neither_key_is_discarded() {
     for _ in hello.len()..longest {
         if let Some(reached) = reached.take() {
             assert!(
-                both.answer(&reached.hello, &reached.candidates, &LIMITS, &request_key())
-                    .unwrap()
-                    .is_none()
+                both.answer(
+                    &reached.hello,
+                    &reached.candidates,
+                    &LIMITS,
+                    &connection_keys()
+                )
+                .unwrap()
+                .is_none()
             );
         }
         reached = reader.push(&[0]);
@@ -719,7 +758,7 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
     let both = serving_both(&primary, &previous);
     let hash = |server: &Keys, hello: &[u8]| {
         let reached = reached(server, hello);
-        both.answer(&reached.hello, &[0, 1], &LIMITS, &request_key())
+        both.answer(&reached.hello, &[0, 1], &LIMITS, &connection_keys())
             .unwrap()
             .unwrap()
             .hello
@@ -729,4 +768,39 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
     let (to_previous, to_primary) = (to(&previous), to(&primary));
     assert_eq!(hash(&previous, &to_previous), hash(&previous, &to_previous));
     assert_ne!(hash(&previous, &to_previous), hash(&primary, &to_primary));
+}
+
+#[test]
+fn a_finished_client_verifies_what_is_macd_under_the_key_holders_response_key() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut handshake, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let reply = answer(&server_keys, &hello, &LIMITS).unwrap().answer.reply;
+    handshake.push(&reply);
+    let (_, limits, keys) = handshake.finish().unwrap().unwrap();
+    let mut client = IngestClient::new(limits, keys);
+    let id = client.head(Path::new("/a")).unwrap();
+    let mut sent = Vec::new();
+    client.drain_output(&mut sent);
+    let mut reader = MessageReader::new();
+    reader.push(&sent);
+    let request: Framed<v1::IngestClientMessage> = reader.next_framed().unwrap().unwrap();
+    let hash = *blake3::hash(&request.bytes).as_bytes();
+
+    let answer = Answer::Head(None).authenticate(&response_key(), id, &hash);
+    let mut back = Vec::new();
+    write_encoded(&mut back, answer.message()).unwrap();
+    let mac = v1::IngestServerMessage {
+        body: Some(v1::ingest_server_message::Body::Mac(v1::Mac {
+            tag: Bytes::copy_from_slice(answer.tag()),
+        })),
+    };
+    write_message(&mut back, &mac).unwrap();
+    client.push(&back);
+    assert_eq!(
+        client.next_event().unwrap(),
+        Some(Event::Head {
+            id,
+            answer: Ok(None)
+        })
+    );
 }

@@ -4,16 +4,18 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::{
-    self, Appended, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trained, section,
+    self, Appended, Corrupt, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trainable,
+    Trained, section,
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, serve_with};
 use taipe_redact::{RedactionRules, Rule, RuleError};
-use taipe_wire::auth::{Method, WorkerKeys};
+use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
+use taipe_wire::ingest::{self as wire, Answer};
 use tracing::{debug, error, info, warn};
 
 use super::{
-    Append, AppendError, Head, HeadError, Ingest, LogError, Request, Service, Stored, Train,
+    Answered, Append, Deny, Fence, Head, Ingest, LogError, Request, Service, Stored, Train,
     TrainError, dispatch,
 };
 use crate::Unchecked;
@@ -917,31 +919,80 @@ impl Handler<Ingest> for Serving<'_, '_> {
     }
 }
 
+impl Serving<'_, '_> {
+    /// Returns how the worker answers the request `authorized` names with
+    /// `answer`, or with what the log's `error` stands for.
+    fn answered(&self, authorized: &Authorized, answer: &Result<Answer, LogError>) -> Answered {
+        let key = self.keys.response_key(authorized.connection);
+        let authenticate =
+            |answer: Answer| answer.authenticate(&key, authorized.id, &authorized.hash);
+        match answer {
+            Ok(answer) => Answered::Authenticated(authenticate(*answer)),
+            Err(LogError::UnknownTopic) => Answered::Denied(authenticate(Answer::Denied)),
+            Err(LogError::Stopped | LogError::Storage(_)) => Answered::Unavailable,
+        }
+    }
+}
+
 impl Service for Serving<'_, '_> {
-    fn head(&mut self, Head { forwarded }: Head) -> Result<Option<log::Head>, HeadError> {
-        let path = taipe_wire::ingest::open_head(self.keys, &forwarded, Monotonic::now().0)
+    fn head(&mut self, Head { forwarded }: Head) -> Result<Answered, Unchecked> {
+        let path = wire::open_head(self.keys, &forwarded, Monotonic::now().0)
             .map_err(|error| Unchecked::of(&error, Method::Head))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
-        Ok(self.worker.head(authorized.topic, &stream)?)
+        let head = self.worker.head(authorized.topic, &stream);
+        Ok(self.answered(&authorized, &head.map(Answer::Head)))
     }
 
-    fn append(&mut self, Append { forwarded }: Append) -> Result<Stored, AppendError> {
-        let (path, append) = taipe_wire::ingest::open_append(
-            self.keys,
-            &forwarded,
-            Monotonic::now().0,
-            self.line_ceiling,
-        )
-        .map_err(|error| Unchecked::of(&error, Method::Append))?;
+    fn append(&mut self, Append { forwarded }: Append) -> Result<Stored, Unchecked> {
+        let (path, append) =
+            wire::open_append(self.keys, &forwarded, Monotonic::now().0, self.line_ceiling)
+                .map_err(|error| Unchecked::of(&error, Method::Append))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
-        self.worker.append(authorized.topic, &stream, append)
+        let (answer, trainable) = match self.worker.append(authorized.topic, &stream, append) {
+            Ok((appended, trainable)) => (Ok(Answer::Appended(appended)), trainable),
+            Err(AppendError::Corrupt(corrupt)) => (Ok(Answer::Corrupt(corrupt)), None),
+            Err(AppendError::Log(error)) => (Err(error), None),
+        };
+        Ok(Stored {
+            answered: self.answered(&authorized, &answer),
+            trainable,
+        })
     }
 
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
         self.worker.train(request)
     }
+
+    fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
+        let voucher = denied.voucher;
+        if let Err(rejection) = wire::open_denied(self.keys, &denied, self.line_ceiling) {
+            Unchecked::report(&rejection.into(), voucher.method);
+            return None;
+        }
+        let key = self.keys.response_key(voucher.connection);
+        Some(Answer::Denied.authenticate(&key, voucher.id, &voucher.hash))
+    }
+
+    fn fence(&mut self, Fence { voucher }: Fence) -> Option<Authenticated> {
+        match self.keys.open_fence(&voucher) {
+            Ok(key) => Some(wire::fenced(&key, voucher.hello)),
+            Err(error) => {
+                error!(%error, "a fence voucher failed a check");
+                None
+            }
+        }
+    }
+}
+
+/// Why the log stored nothing of an append.
+#[derive(Debug, thiserror::Error)]
+enum AppendError {
+    #[error(transparent)]
+    Log(LogError),
+    #[error(transparent)]
+    Corrupt(Corrupt),
 }
 
 impl Worker<'_> {
@@ -953,16 +1004,19 @@ impl Worker<'_> {
         head
     }
 
+    /// Appends `append` to `stream` in the log of `topic`, and returns its
+    /// outcome with the log's trainable bytes after it, `None` if they
+    /// cannot be read.
     fn append(
         &mut self,
         topic: TopicId,
         stream: &StreamId,
         append: log::Append,
-    ) -> Result<Stored, AppendError> {
+    ) -> Result<(Appended, Option<Trainable>), AppendError> {
         let stored = self
             .topics
             .log(topic)
-            .map_err(AppendError::from)
+            .map_err(AppendError::Log)
             .and_then(|log| {
                 let appended = log.append(stream, append, &self.rules)?;
                 let trainable = log
@@ -971,16 +1025,12 @@ impl Worker<'_> {
                         |error| warn!(?topic, %error, "reading the trainable bytes failed"),
                     )
                     .ok();
-                Ok(Stored {
-                    appended,
-                    trainable,
-                })
+                Ok((appended, trainable))
             });
         match &stored {
-            Ok(Stored {
-                appended: Appended::Conflict(head),
-                ..
-            }) => debug!(?topic, ?head, "append conflicts with the head"),
+            Ok((Appended::Conflict(head), _)) => {
+                debug!(?topic, ?head, "append conflicts with the head");
+            }
             Ok(_) => {}
             Err(AppendError::Log(error)) => report_refusal(topic, "append", error),
             Err(error) => debug!(?topic, %error, "append refused"),
@@ -1059,18 +1109,14 @@ impl From<StorageError> for LogError {
     }
 }
 
-impl From<StorageError> for AppendError {
-    fn from(error: StorageError) -> Self {
-        Self::Log(error.into())
-    }
-}
-
 impl From<log::AppendError> for AppendError {
     fn from(error: log::AppendError) -> Self {
         match error {
             log::AppendError::Corrupt(corrupt) => Self::Corrupt(corrupt),
-            log::AppendError::InvalidStub { kept, len } => Self::InvalidStub { kept, len },
-            log::AppendError::Storage(error) => error.into(),
+            log::AppendError::InvalidStub { .. } => {
+                unreachable!("`open_append` refuses a stub that keeps no fewer bytes than its line")
+            }
+            log::AppendError::Storage(error) => Self::Log(error.into()),
             log::AppendError::Stopped(_) => Self::Log(LogError::Stopped),
         }
     }

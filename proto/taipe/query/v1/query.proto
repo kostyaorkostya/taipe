@@ -11,10 +11,15 @@ message QueryClientMessage {
   }
 }
 
+// Most messages are followed by a `Mac`; docs/spec/wire.md "Response MACs"
+// lists those that are not.
 message QueryServerMessage {
   oneof body {
     QueryResponse response = 1;
     End end = 2;
+    // Follows each response that needs one, under the response key the
+    // reply announced.
+    Mac mac = 3;
   }
 }
 
@@ -29,8 +34,8 @@ message QueryRequest {
   }
 }
 
-// Authenticates the request before it under the request key the reply
-// announced.
+// Authenticates the request, or the server's message, before it under the
+// request or the response key the reply announced.
 message Mac {
   // 32 bytes.
   bytes tag = 1;

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
-use taipe_core::search::{Interrupt, Page, Shown};
+use taipe_core::search::Interrupt;
 use taipe_ipc::{Method, Monotonic, Protocol, Reply, Sent, Stop};
-use taipe_wire::auth::Forwarded;
+use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
 
@@ -30,6 +30,7 @@ impl Protocol for Queries {
 pub enum Request {
     Search(Search),
     Show(Show),
+    Deny(Deny),
 }
 
 /// Asks for a page of what the client's search in `forwarded` names, of
@@ -46,6 +47,26 @@ pub struct Show {
     pub forwarded: Forwarded,
 }
 
+/// Asks for the answer `DENIED` to the client's request in `denied`, which
+/// its ACL server denied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Deny {
+    pub denied: Forwarded<DenialVoucher>,
+}
+
+/// How the worker answers a search or a show it ran.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Answered {
+    /// With a response MAC'd for the client.
+    Authenticated(Authenticated),
+    /// With `UNAVAILABLE`, which the front sends without a `Mac`: storage
+    /// failed, or the answer did not fit a message.
+    Unavailable,
+    /// With `DEADLINE`, which the front sends without a `Mac`: the search
+    /// ran past its budget.
+    Deadline,
+}
+
 impl From<Search> for Request {
     fn from(search: Search) -> Self {
         Self::Search(search)
@@ -58,20 +79,33 @@ impl From<Show> for Request {
     }
 }
 
+impl From<Deny> for Request {
+    fn from(deny: Deny) -> Self {
+        Self::Deny(deny)
+    }
+}
+
 impl Method<Queries> for Search {
-    type Response = Result<Page, SearchError>;
+    type Response = Result<Answered, Unchecked>;
 }
 
 impl Method<Queries> for Show {
-    type Response = Result<Shown, ShowError>;
+    type Response = Result<Answered, Unchecked>;
+}
+
+impl Method<Queries> for Deny {
+    /// `DENIED`, MAC'd for the client; `None` if the request failed a
+    /// check.
+    type Response = Option<Authenticated>;
 }
 
 /// What answers the query protocol's methods.
 pub trait Service {
-    /// Searches as `request` asks, giving up with
-    /// [`SearchError::Interrupted`] once `interrupt` says to.
-    fn search(&mut self, request: Search, interrupt: &Interrupt) -> Result<Page, SearchError>;
-    fn show(&mut self, request: Show) -> Result<Shown, ShowError>;
+    /// Searches as `request` asks, giving up with `DEADLINE` once
+    /// `interrupt` says to.
+    fn search(&mut self, request: Search, interrupt: &Interrupt) -> Result<Answered, Unchecked>;
+    fn show(&mut self, request: Show) -> Result<Answered, Unchecked>;
+    fn deny(&mut self, request: Deny) -> Option<Authenticated>;
 }
 
 /// Answers `request` with the `service` method it names. A search stops
@@ -91,6 +125,7 @@ pub fn dispatch<'a>(
             reply.answer(request, |request| service.search(request, &interrupt))
         }
         Request::Show(request) => reply.answer(request, |request| service.show(request)),
+        Request::Deny(request) => reply.answer(request, |request| service.deny(request)),
     }
 }
 
@@ -99,16 +134,16 @@ fn interrupt(stop: &Stop) -> Interrupt {
     Interrupt::new(stop.deadline()).or_when(move || stop.cancelled())
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum ReadError {
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub(crate) enum ReadError {
     #[error("the topic has no log")]
     UnknownTopic,
     #[error("storage failed: {0}")]
     Storage(String),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum SearchError {
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub(crate) enum SearchError {
     #[error(transparent)]
     Read(#[from] ReadError),
     #[error("the topic is not indexed yet")]
@@ -121,12 +156,10 @@ pub enum SearchError {
     Invalid(String),
     #[error("the search was stopped")]
     Interrupted,
-    #[error(transparent)]
-    Unchecked(#[from] Unchecked),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum ShowError {
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub(crate) enum ShowError {
     #[error(transparent)]
     Read(#[from] ReadError),
     #[error("the topic is not indexed yet")]
@@ -135,8 +168,6 @@ pub enum ShowError {
     Stale,
     #[error("invalid request: {0}")]
     Invalid(String),
-    #[error(transparent)]
-    Unchecked(#[from] Unchecked),
 }
 
 /// The search budgets a query front gives its clients, which its worker

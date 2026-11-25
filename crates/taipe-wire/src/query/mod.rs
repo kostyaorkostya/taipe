@@ -17,8 +17,8 @@ use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
 pub use cursor::{CursorBytes, MAX_CURSOR};
-pub use forwarded::{open_search, open_show};
-pub use server::{QueryServer, Request, SearchReply, ShowReply};
+pub use forwarded::{Answer, open_denied, open_search, open_show};
+pub use server::{QueryServer, Reply, Request};
 
 /// What the reply announces of a query connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,6 +79,25 @@ pub enum Failure {
     },
 }
 
+/// A failure the front makes and sends without a `Mac`, which tells the
+/// client only that the request's outcome is unknown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unauthenticated {
+    Unavailable,
+    Deadline,
+    Busy { retry_after_ms: u32 },
+}
+
+impl From<Unauthenticated> for Failure {
+    fn from(failure: Unauthenticated) -> Self {
+        match failure {
+            Unauthenticated::Unavailable => Self::Unavailable,
+            Unauthenticated::Deadline => Self::Deadline,
+            Unauthenticated::Busy { retry_after_ms } => Self::Busy { retry_after_ms },
+        }
+    }
+}
+
 /// Why a side ended the connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
@@ -127,12 +146,14 @@ pub enum Violation {
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's method")]
     WrongKind { id: u64 },
-    #[error("a message other than its `Mac` follows a request")]
+    #[error("a message other than its `Mac` follows one that needs a `Mac`")]
     MacExpected,
-    #[error("a `Mac` follows no request")]
+    #[error("a `Mac` follows no message that needs one")]
     UnexpectedMac,
     #[error("a MAC is not {MAC_LEN} bytes")]
     MacLength,
+    #[error("a MAC does not verify")]
+    Mac,
 }
 
 impl From<Failure> for v1::Failure {

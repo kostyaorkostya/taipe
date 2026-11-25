@@ -14,10 +14,15 @@ message IngestClientMessage {
   }
 }
 
+// Most messages are followed by a `Mac`; docs/spec/wire.md "Response MACs"
+// lists those that are not.
 message IngestServerMessage {
   oneof body {
     IngestResponse response = 1;
     End end = 2;
+    // Follows each message that needs one, under the response key the
+    // reply announced.
+    Mac mac = 3;
   }
 }
 
@@ -108,8 +113,8 @@ message AppendData {
   bytes data = 1;
 }
 
-// Authenticates the request before it under the request key the reply
-// announced.
+// Authenticates the request, or the server's message, before it under the
+// request or the response key the reply announced.
 message Mac {
   // 32 bytes.
   bytes tag = 1;
@@ -137,7 +142,8 @@ message Failure {
   enum Reason {
     REASON_UNSPECIFIED = 0;
     // The identity may not write its topic, or the topic is gone; the server
-    // ends the connection after it.
+    // answers what it read before, then ends the connection with
+    // `REASON_DONE`.
     REASON_DENIED = 1;
     // Storage failed, or the topic is being archived; the request may
     // succeed if sent again.
@@ -155,27 +161,29 @@ message Failure {
   uint32 retry_after_ms = 2;
 }
 
-// Last message from either side; a connection that stops without one was
-// cut short.
+// Last message from either side but, with `REASON_FENCED`, the `Mac` after
+// it; a connection that stops without them was cut short.
 message End {
   enum Reason {
     REASON_UNSPECIFIED = 0;
     // Sent by the collector after its last request, and by the server after
-    // answering every request it read.
+    // answering every request it read or, after a `Failure` with
+    // `REASON_DENIED`, after answering those read before it.
     REASON_DONE = 1;
     // A connection of the same identity whose hello is newer was admitted.
     REASON_FENCED = 2;
-    // Follows a `Failure` with `REASON_DENIED`.
-    REASON_DENIED = 3;
-    REASON_SHUTDOWN = 4;
+    REASON_SHUTDOWN = 3;
     // The collector broke the protocol.
-    REASON_PROTOCOL = 5;
+    REASON_PROTOCOL = 4;
     // The server has as many connections as it serves, in all or for the
     // identity.
-    REASON_BUSY = 6;
+    REASON_BUSY = 5;
   }
   Reason reason = 1;
   // With `REASON_BUSY`, how long the server asks the collector to wait before
   // connecting again, in milliseconds.
   uint32 retry_after_ms = 2;
+  // With `REASON_FENCED`, the timestamp of the hello that fenced this
+  // connection, in nanoseconds since the Unix epoch.
+  uint64 fencing_hello_ns = 3;
 }

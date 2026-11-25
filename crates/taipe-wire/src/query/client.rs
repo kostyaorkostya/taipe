@@ -3,25 +3,43 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
-    self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
+    self, QueryClientMessage, QueryServerMessage, failure, query_client_message, query_request,
     query_response, query_server_message,
 };
 
 use super::convert::Wire;
 use super::{CursorBytes, Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
-use crate::auth::{Method, RequestKey};
-use crate::message::{MessageReader, write_message};
+use crate::auth::{ConnectionKeys, MAC_LEN, Method};
+use crate::message::{Framed, MessageReader, write_message};
+use crate::noise::HASH_LEN;
 
 /// The query CLI's end of one query connection.
+///
+/// It acts on a response the server sends with a `Mac` only once the `Mac`
+/// verifies under the connection's response key, and fails the connection
+/// on one that does not, or that is missing or out of place. The few that
+/// leave a request's outcome unknown arrive without a `Mac`
+/// (docs/spec/wire.md "Response MACs"): the front could have made them.
 pub struct QueryClient {
     reader: MessageReader,
     out: Vec<u8>,
     limits: Limits,
-    key: RequestKey,
+    keys: ConnectionKeys,
     next_id: u64,
-    pending: VecDeque<(u64, Kind)>,
+    pending: VecDeque<Pending>,
+    /// The response read whose `Mac` is still to arrive, with its bytes,
+    /// prefix excluded.
+    held: Option<(v1::QueryResponse, Bytes)>,
     finished: bool,
     ended: bool,
+}
+
+/// A request in flight: its id and method, and the hash of its message as
+/// sent, which the `Mac` of its answer covers.
+struct Pending {
+    id: u64,
+    kind: Kind,
+    hash: [u8; HASH_LEN],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,17 +71,18 @@ pub enum SendError {
 }
 
 impl QueryClient {
-    /// Opens a connection whose reply announced `limits` and `key`, the key
-    /// its requests are MAC'd under.
+    /// Opens a connection whose reply announced `limits` and `keys`, the
+    /// keys its requests and its server's answers are MAC'd under.
     #[must_use]
-    pub fn new(limits: Limits, key: RequestKey) -> Self {
+    pub fn new(limits: Limits, keys: ConnectionKeys) -> Self {
         Self {
             reader: MessageReader::new(),
             out: Vec::new(),
             limits,
-            key,
+            keys,
             next_id: 0,
             pending: VecDeque::new(),
+            held: None,
             finished: false,
             ended: false,
         }
@@ -138,15 +157,7 @@ impl QueryClient {
         if self.ended {
             return Ok(None);
         }
-        let event = self
-            .reader
-            .next_message::<QueryServerMessage>()
-            .map_err(Error::from)
-            .and_then(|message| {
-                message
-                    .map(|message| self.receive(message).map_err(Error::from))
-                    .transpose()
-            });
+        let event = self.read_event();
         if event.is_err() {
             self.ended = true;
         }
@@ -184,29 +195,90 @@ impl QueryClient {
             Kind::Search => Method::Search,
             Kind::Show => Method::Show,
         };
-        let hash = blake3::hash(&self.out[start..]);
-        let mac = self.key.mac(method, id, hash.as_bytes());
+        let hash = *blake3::hash(&self.out[start..]).as_bytes();
+        let mac = self.keys.request.mac(method, id, &hash);
         self.send(query_client_message::Body::Mac(v1::Mac {
             tag: Bytes::copy_from_slice(&mac),
         }));
         self.next_id += 1;
-        self.pending.push_back((id, kind));
+        self.pending.push_back(Pending { id, kind, hash });
         Ok(id)
     }
 
-    fn receive(&mut self, message: QueryServerMessage) -> Result<Event, Violation> {
-        match message.body.ok_or(Violation::UnknownBody)? {
-            query_server_message::Body::Response(response) => self.response(response),
+    fn read_event(&mut self) -> Result<Option<Event>, Error> {
+        while let Some(framed) = self.reader.next_framed::<QueryServerMessage>()? {
+            if let Some(event) = self.receive(framed)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the message `framed`: acts on one sent without a `Mac`, holds
+    /// any other until its `Mac`, and acts on the response held once its
+    /// `Mac` verifies.
+    fn receive(&mut self, framed: Framed<QueryServerMessage>) -> Result<Option<Event>, Violation> {
+        let bytes = framed.body();
+        let body = framed.message.body.ok_or(Violation::UnknownBody)?;
+        if let Some((response, held)) = self.held.take() {
+            let query_server_message::Body::Mac(mac) = body else {
+                return Err(Violation::MacExpected);
+            };
+            let tag = <[u8; MAC_LEN]>::try_from(&mac.tag[..]).map_err(|_| Violation::MacLength)?;
+            let pending = self
+                .pending
+                .front()
+                .ok_or(Violation::Unsolicited { id: response.id })?;
+            if !self
+                .keys
+                .response
+                .verifies_response(pending.id, &pending.hash, &held, &tag)
+            {
+                return Err(Violation::Mac);
+            }
+            return self.response(response).map(Some);
+        }
+        let unauthenticated = Self::is_unauthenticated(&body);
+        match body {
+            query_server_message::Body::Mac(_) => Err(Violation::UnexpectedMac),
             query_server_message::Body::End(end) => {
                 self.ended = true;
-                Ok(Event::End(end.into()))
+                Ok(Some(Event::End(end.into())))
             }
+            query_server_message::Body::Response(response) if unauthenticated => {
+                self.response(response).map(Some)
+            }
+            query_server_message::Body::Response(response) => {
+                self.held = Some((response, bytes));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns whether the server sends `body` without a `Mac`.
+    fn is_unauthenticated(body: &query_server_message::Body) -> bool {
+        match body {
+            query_server_message::Body::Response(v1::QueryResponse {
+                body: Some(query_response::Body::Failure(failure)),
+                ..
+            }) => matches!(
+                failure::Reason::try_from(failure.reason),
+                Ok(failure::Reason::Busy
+                    | failure::Reason::Unavailable
+                    | failure::Reason::Deadline
+                    | failure::Reason::Unsupported)
+            ),
+            query_server_message::Body::End(_) => true,
+            query_server_message::Body::Response(_) | query_server_message::Body::Mac(_) => false,
         }
     }
 
     fn response(&mut self, response: v1::QueryResponse) -> Result<Event, Violation> {
         let id = response.id;
-        let Some(&(expected, kind)) = self.pending.front() else {
+        let Some(&Pending {
+            id: expected, kind, ..
+        }) = self.pending.front()
+        else {
             return Err(Violation::Unsolicited { id });
         };
         if id != expected {

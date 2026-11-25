@@ -24,6 +24,7 @@ toml.workspace = true
 
 [dev-dependencies]
 taipe-client = { workspace = true, features = ["testing"] }
+taipe-proto.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true

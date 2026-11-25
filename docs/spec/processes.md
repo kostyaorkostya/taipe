@@ -275,9 +275,9 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   decrypts it. The front then reads on for the keys under which the hello
   is longer, and discards it once none is left.
 - When a key decrypts the hello, the key holder draws a connection id of
-  16 random bytes, derives the connection's request key, writes the reply
-  with the request key and its service's limits from the configuration,
-  and answers with the reply, the connection's transport
+  16 random bytes, derives the connection's request key and response key,
+  writes the reply with both keys and its service's limits from the
+  configuration, and answers with the reply, the connection's transport
   keys, the handshake hash after the reply, the mask seed and a ticket.
 - A front that, before it sends the reply, reads a byte past the length
   at which the hello decrypted drops the answer: it sends no reply and
@@ -288,15 +288,19 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   busy it sends the reply, then `End` with `BUSY` and a wait it draws
   itself ([wire.md](wire.md)). On an admission it ends each of its
   connections the ACL server fenced, as the next item states, whether or
-  not it then sends the reply, ignoring an id that names none of them; it sends the
-  reply and runs the connection's transport from the keys it was handed,
-  for the identity the ACL server names.
+  not it then sends the reply, ignoring a fence voucher that names none of
+  them; it sends the reply and runs the connection's transport from the
+  keys it was handed, for the identity the ACL server names.
 - An ingest front lets a fenced connection finish what its ACL server
-  answered before the fencing, then sends `End` `FENCED`, while fewer than
+  answered before the fencing, then sends the `End` `FENCED` and its
+  `Mac` its worker made (see Fence vouchers), while fewer than
   `ingest.front.max_connections` fenced connections are finishing theirs.
   Past them it cuts the fenced connection short: it drops what the
-  connection had left to send, writes `End` `FENCED` only if the socket
-  takes it at once, closes the connection, and logs the cut as a warning.
+  connection had left to send, gives its worker as long as a write cut
+  short takes (`CUT_WRITE`, `crates/taipe-roles/src/front.rs`) to give the
+  `End`, writes the `End` and its `Mac` only if the worker gave them in
+  time and the socket takes them at once, closes the connection, and logs
+  the cut as a warning.
 - The front sends its ACL server `Closed` with the connection id of each
   connection the ACL server admitted, once the connection ends, and of no
   other. That includes one whose client left before `Admit` was answered.
@@ -325,13 +329,15 @@ The associated data, which the front reads in the clear, is:
 | 1 | The listener: 0 for ingest, 1 for query |
 | 8 | When the ticket was minted, `u64` nanoseconds of `CLOCK_MONOTONIC` |
 
-### Request keys
+### Request and response keys
 
 A connection's request key is BLAKE3 in key derivation mode with the
-context `taipe request key v1`, over the group's connection-key root (32
-bytes) and then the connection id (16 bytes). The key holder derives it
-for the reply, and the worker derives it again for each request it checks.
-No other of the server's processes holds it.
+context `taipe request key v1`, and its response key with the context
+`taipe response key v1`, each over the group's connection-key root (32
+bytes) and then the connection id (16 bytes). The key holder derives both
+for the reply. The worker derives the request key again for each request
+it checks, and the response key for each answer it MACs. No other of the
+server's processes holds either.
 
 ### Admitting a ticket
 
@@ -363,7 +369,28 @@ the ticket. It then refuses a ticket, checking in this order:
   connections whose hello is older ([wire.md](wire.md)), reports an
   identity the first time it connects through a previous key after the
   ACL server starts ([operations.md](../operations.md)), and answers with
-  the identity and the connection ids it fenced.
+  the identity and a fence voucher for each connection it fenced.
+
+### Fence vouchers
+
+A fence voucher's tag is BLAKE3 in keyed mode under the group's voucher
+key (`crates/taipe-wire/src/auth.rs`), over the following. Its integers
+are little-endian.
+
+| Bytes | Content |
+|---|---|
+| 14 | `taipe fence v1` in ASCII |
+| 16 | The fenced connection's id |
+| 8 | The fencing hello's timestamp, `u64` nanoseconds since the Unix epoch |
+
+For each fence voucher naming one of its connections, an ingest front
+asks its worker for that connection's `End`. The worker answers it only
+if the voucher's tag verifies under the group's voucher key, with an
+`End` `FENCED` carrying the fencing hello's timestamp and its `Mac` under
+the fenced connection's response key ([wire.md](wire.md)), and reports a
+tag that does not verify as an error. The worker gives no `End` when it
+rejects the fence voucher or the call to it fails, and the front then
+closes the fenced connection without one.
 
 ### The connection table
 
@@ -399,9 +426,10 @@ The ACL server checks, in this order:
 - It reads the registry afresh, if the control database changed,
   derives the access from the method and asks the registry about the
   connection's identity ([registry.md](registry.md)). A registry denial is
-  answered as denied, and the front answers `DENIED`; a registry it cannot
-  read, and a write to a topic being archived, as unavailable, and the
-  front answers `UNAVAILABLE` ([wire.md](wire.md)).
+  answered with a denial voucher, and the front has its worker answer
+  `DENIED` (see Denials); a registry it cannot read, and a write to a
+  topic being archived, as unavailable, and the front answers
+  `UNAVAILABLE` ([wire.md](wire.md)).
 - Otherwise it answers with a voucher for the request, naming the
   identity and its topic.
 
@@ -426,6 +454,17 @@ A search's voucher expires `query.front.max_search_budget` after the ACL
 server made it, and a show's `query.front.show_budget` after. A head's
 and an append's expire at 2⁶⁴ − 1 nanoseconds, which no clock reaches.
 
+A denial voucher's tag is BLAKE3 in keyed mode under the group's voucher
+key, over the following, with the same encodings:
+
+| Bytes | Content |
+|---|---|
+| 15 | `taipe denial v1` in ASCII |
+| 16 | The connection id |
+| 1 | The method |
+| 8 | The request's id |
+| 32 | The request's hash |
+
 ### What a worker runs
 
 For a request its ACL server vouched for, a front sends its worker the
@@ -448,6 +487,9 @@ order:
 
 - It takes the identity and topic from the voucher, and trusts nothing
   else its front sends.
+- An answer that [wire.md](wire.md) has followed by a `Mac` reaches the
+  client as the worker made it, with the worker's `Mac` under the
+  connection's response key.
 - A request whose voucher expired is answered `UNAVAILABLE`.
 - The worker rejects a request that fails any other check.
 - It reports at debug level an expired voucher, a client's `Mac` that
@@ -456,6 +498,24 @@ order:
   failed check it reports as an error.
 - The query worker answers `INVALID` itself, and bounds a search's time
   by its voucher ([search.md](search.md)).
+- The ingest worker answers `DENIED` itself to a request whose topic is
+  gone when it runs it.
+
+### Denials
+
+For a request its ACL server answered with a denial voucher, a front
+sends its worker what it sends for a vouched request, with the denial
+voucher in place of the voucher. The ingest front sends it outside its
+share of the worker (see What a front keeps toward its worker); the
+query front queues it like any request, under the request's deadline,
+charged to the identity in a share of the worker all denials take
+together: they count as one topic's requests against
+`query.front.max_queued_per_topic`, and an identity's denials count
+apart from its other requests against `max_queued_per_identity`. The
+worker answers `DENIED`, with its `Mac`, only if the request passes
+every check above but the expiry; it runs no request under a denial
+voucher, rejects the request otherwise, and reports the failed check as
+it does a vouched request's.
 
 ### Refused and rejected requests
 
@@ -474,7 +534,10 @@ The ingest front:
 
 - asks its ACL server about each request in the order it read them, and
   passes a request to the worker only once that answer is in, and none
-  read after one its ACL server refused;
+  read after one its ACL server refused or denied, nor any not yet
+  passed after one its worker denied;
+- sends a denial and a fence voucher to the worker outside its share of
+  the worker;
 - passes each stream's requests in the order it read them, so a
   collector's pipelined appends reach the log in the order sent
   ([wire.md](wire.md));

@@ -98,19 +98,20 @@ The reply, Noise message 2, has this rest:
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| (76 for ingest, 68 for query) + padding + 16 | The payload, encrypted |
+| (108 for ingest, 100 for query) + padding + 16 | The payload, encrypted |
 
-Its payload is the mask seed, the connection's request key and the limits
-the client must keep, then padding:
+Its payload is the mask seed, the connection's request key and response
+key, and the limits the client must keep, then padding:
 
 | Bytes | Content |
 |---|---|
 | 32 | The mask seed, random |
 | 32 | The request key |
+| 32 | The response key |
 | 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
 | 4 | `max_in_flight`, big-endian `u32` |
 
-The rest is 1196 to 2219 bytes long for ingest and 1188 to 2211 for query.
+The rest is 1228 to 2251 bytes long for ingest and 1220 to 2243 for query.
 
 Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
 ignores its content.
@@ -207,9 +208,9 @@ The transport message's plaintext is:
   a constant of the major version, not announced. A receiver refuses a
   longer message from its prefix, before buffering it.
 - A line longer than a message travels in pieces, as `AppendData`.
-- Each direction ends with an `End` message carrying a reason. A
-  connection that stops without one was cut short, whatever it carried
-  before.
+- Each direction ends with an `End` message carrying a reason, and its
+  `Mac` where Response MACs requires one. A connection that stops without
+  them was cut short, whatever it carried before.
 
 ## Requests and responses
 
@@ -221,7 +222,8 @@ Rules common to every protocol:
 - A client of the ingest or query listener may send requests as soon as
   the handshake completes, and before earlier ones are answered, up to the
   reply's `max_in_flight`. The wire has no message to cancel a request.
-  Before the first request the server sends nothing but an `End`.
+  Before the first request the server sends nothing but an `End`, and
+  its `Mac` where Response MACs requires one.
 - Clients of the ingest and query listeners never name an identity or a
   topic: the server derives both from the key in the hello
   ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). The
@@ -229,9 +231,9 @@ Rules common to every protocol:
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
 - A request the server cannot answer as asked gets a `Failure` with a
   reason. No failure carries the text of a storage error.
-- A method the server does not know is answered `UNSUPPORTED`, which
-  is how a newer client learns what an older server lacks. A client reads
-  a failure or end reason it does not know as one of unknown cause.
+- A method the server does not know is answered `UNSUPPORTED`, without
+  a `Mac` (see Response MACs). A client reads a failure or end reason it
+  does not know as one of unknown cause.
 - A peer that breaks a rule is ended with `PROTOCOL`. Past the handshake
   the client is authenticated, so naming its mistake tells a prober
   nothing.
@@ -240,6 +242,8 @@ Rules common to every protocol:
 - On the ingest and query listeners, a client follows each request's
   messages with one `Mac` message, and sends a `Mac` nowhere else. The
   server runs a request only once its `Mac` verifies; see Request MACs.
+  The server follows its messages with a `Mac` as Response MACs states,
+  and a client acts on a message only as that section states.
 - A front that is stopping closes the connections still in their
   handshake at once. A connection whose handshake completes just then
   gets `End` with `SHUTDOWN` right after the reply. The others get `End`
@@ -270,6 +274,51 @@ which the reply carries, over:
   every one sent after it get no answer, those sent before it are
   answered, and the connection ends with `PROTOCOL`, unless it was already
   ending for another reason ([processes.md](processes.md)).
+
+### Response MACs
+
+The server sends these without a `Mac`:
+
+- a response holding a `Failure` with `BUSY`, `UNAVAILABLE`,
+  `UNSUPPORTED` or, on the query listener, `DEADLINE`;
+- an `End` with any reason but `FENCED`
+  ([ADR 0034](../decisions/0034-a-key-holder-per-group.md)).
+
+It follows every other message it sends with one `Mac`, whose tag is
+BLAKE3 in keyed mode under the connection's response key, which the reply
+carries, over:
+
+| Bytes | Content |
+|---|---|
+| 17 | `taipe response v1` in ASCII |
+| 8 | The id of the request answered, little-endian `u64` |
+| 32 | The hash of the request answered |
+| rest | The message, an `IngestServerMessage` or a `QueryServerMessage`, as sent without its length prefix |
+
+An `End` with `FENCED` answers no request, and its tag is over:
+
+| Bytes | Content |
+|---|---|
+| 12 | `taipe end v1` in ASCII |
+| rest | The `IngestServerMessage` holding the `End`, as sent without its length prefix |
+
+- The request a response answers is the oldest one still unanswered on
+  the connection. A client takes its id and hash from what it sent, not
+  from the response.
+- A client decodes a message only to tell whether the server sends it
+  without a `Mac`. It acts on any other message only once the message
+  after it is a `Mac` whose tag verifies over it.
+- A message the server sends with a `Mac` that is not followed by one,
+  such as an `End` with `FENCED` alone, a `Mac` after any other message or
+  at the start, a tag that is not 32 bytes and a tag that does not verify
+  each fail the connection: every request still unanswered on it has an
+  unknown outcome.
+- A message without a `Mac` leaves the outcome of the request it answers
+  unknown, as a connection cut short does. A client never shows text such
+  a message carries.
+- A client sends a hello only once it has stopped reading every earlier
+  connection it opened to that listener, so a client's own new hello
+  never fences a connection it still reads.
 
 ### Ingest
 
@@ -312,10 +361,15 @@ which the reply carries, over:
   what its ACL server answered before the fencing, and no request after.
   A server already finishing that on as many fenced connections as its
   cap on connections in all cuts a newly fenced one short instead: it
-  drops what that connection had left to send, and sends the `End` only
-  if the socket takes it at once ([processes.md](processes.md)).
-- After `DENIED` the server ends the connection, since every later request
-  would be refused alike.
+  drops what that connection had left to send, and sends the `End` and
+  its `Mac` only if the server's worker gives them and the socket takes
+  them at once. Nor does a fenced connection get an `End`
+  when the server's worker gives none for the fencing
+  ([processes.md](processes.md)).
+- After `DENIED` the server reads no more requests, since every later
+  request would be refused alike, and ends the connection with `DONE`
+  once it has answered those read before the denied one; those read
+  after it go unanswered.
 - A request to write a topic being archived is answered `UNAVAILABLE`, and
   the connection stays open: the archiving may end without archiving the
   topic ([backup.md](backup.md)).

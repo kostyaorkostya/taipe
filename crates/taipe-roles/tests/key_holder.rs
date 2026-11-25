@@ -68,7 +68,10 @@ fn complete<L: taipe_wire::noise::Limits>(
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
     let (mut client, limits, key) = client.finish().unwrap().unwrap();
-    assert_eq!(key.mac(Method::Head, 1, &[2; 32]), mac_of(connection));
+    assert_eq!(
+        key.request.mac(Method::Head, 1, &[2; 32]),
+        mac_of(connection)
+    );
     let mut data = Vec::new();
     client.open(&mut data).unwrap();
     assert_eq!(data, b"from the server");
