@@ -1511,6 +1511,14 @@ proptest! {
 }
 
 #[test]
+fn an_answer_takes_39_bytes_besides_58_for_each_fence_voucher() {
+    assert_eq!(Admitted::most_fenced(39 + 58 - 1), 0);
+    assert_eq!(Admitted::most_fenced(39 + 58), 1);
+    assert_eq!(Admitted::most_fenced(39 + 2 * 58 - 1), 1);
+    assert_eq!(Admitted::most_fenced(39 + 2 * 58), 2);
+}
+
+#[test]
 fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
     for frame in [80, 4_800, 67_586] {
         let fenced = Admitted::most_fenced(frame);

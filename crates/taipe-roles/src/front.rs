@@ -455,10 +455,10 @@ pub(crate) trait Front: 'static {
 impl Gate {
     /// Reads the client's hello and, once the key holder answers it and the
     /// ACL server answers its ticket and does not refuse it, returns the ACL
-    /// server's answer with the transport and message 2. A hello that is bad or refused,
-    /// or after which the client sends bytes before its reply, gets no reply:
-    /// everything after it is read and discarded until the client hangs up,
-    /// when this returns `None`.
+    /// server's answer with the transport and message 2. A hello that is bad
+    /// or refused, or after which the client sends bytes before its reply,
+    /// gets no reply: everything after it is read and discarded until the
+    /// client hangs up, when this returns `None`.
     async fn handshake(
         &self,
         reader: &mut impl AsyncRead,
@@ -1231,7 +1231,9 @@ pub(crate) struct Connection<S> {
     /// server's frames.
     reply: RefCell<Option<Vec<u8>>>,
     /// Bytes of frames being written: reading pauses while they are more
-    /// than a message, as answers queued behind them would be.
+    /// than a message, as answers queued behind them would be. Left set if a
+    /// write is dropped mid-frame, which is how [`Connection::cut`] knows not
+    /// to write.
     sending: Cell<usize>,
     /// Notified when the server may want input again.
     pub readable: Event,
@@ -1704,10 +1706,10 @@ mod tests {
     }
 
     /// Returns an ingest connection as a front holds one once its handshake
-    /// is done, and its reply.
-    fn connection() -> (Connection<IngestServer>, Vec<u8>) {
+    /// is done.
+    fn connection() -> Connection<IngestServer> {
         let (_, transport, reply) = handshaken(LIMITS);
-        (Connection::new(session(), transport, reply.clone()), reply)
+        Connection::new(session(), transport, reply)
     }
 
     /// Returns a client of a server that greets it and then reads and drops
@@ -1826,19 +1828,34 @@ mod tests {
 
     #[compio::test]
     async fn a_connection_cut_between_frames_writes_its_reply_then_its_last_message() {
-        let (connection, reply) = connection();
+        let (mut client, transport, reply) = handshaken(LIMITS);
+        let connection = Connection::new(session(), transport, reply.clone());
+        client.push(&reply);
+        let (mut transport, limits, key, _) = client.finish().unwrap().unwrap();
+        let mut ended = session();
+        ended.fence();
+        ended.fenced(Some(ingest::fenced(&key.response, HELLO)));
         let (ours, mut peer) = net::UnixStream::pair().unwrap();
         let ours = compio::net::UnixStream::from_std(ours).unwrap();
-        connection.cut(fenced(), ours).await.unwrap();
+        connection.cut(ended, ours).await.unwrap();
         let mut written = Vec::new();
         peer.read_to_end(&mut written).unwrap();
-        assert!(written.starts_with(&reply));
-        assert!(written.len() > reply.len());
+        let rest = written.strip_prefix(&reply[..]).expect("the reply first");
+        transport.push(rest);
+        let mut opened = Vec::new();
+        transport.open(&mut opened).unwrap();
+        let mut ingest = ingest::IngestClient::new(limits, key);
+        ingest.push(&opened);
+        assert!(matches!(
+            ingest.next_event().unwrap(),
+            Some(ingest::Event::Fenced { .. })
+        ));
+        assert_eq!(ingest.next_event().unwrap(), None);
     }
 
     #[compio::test]
     async fn a_connection_cut_while_a_frame_is_being_written_writes_nothing_more() {
-        let (connection, _) = connection();
+        let connection = connection();
         let (ours, mut peer) = net::UnixStream::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         let mut filled = 0;
@@ -2694,7 +2711,8 @@ mod tests {
     }
 
     #[compio::test]
-    async fn hellos_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived() {
+    async fn hellos_of_one_source_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived()
+     {
         let held = Held::start().await;
         let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
         let in_flight = call(&calls, 0, vec![0], later());

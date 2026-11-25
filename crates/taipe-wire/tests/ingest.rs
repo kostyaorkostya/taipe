@@ -1719,6 +1719,38 @@ fn the_worker_checks_an_append_s_lines_against_its_own_ceiling() {
 }
 
 #[test]
+fn the_worker_refuses_a_stub_of_a_line_its_own_ceiling_carries_whole() {
+    let len = LIMITS.line_ceiling - LINE_COST + 1;
+    let stub = Stub::of(&long_line(len, 5), 1024, len % 1024).unwrap();
+    let header = line_header::Kind::Stub(v1::StubHeader {
+        prefix: stub.cuts().prefix(),
+        suffix: stub.cuts().suffix(),
+        len,
+    });
+    let bytes = [
+        stub.prefix().as_ref(),
+        stub.suffix(),
+        stub.chaining_values(),
+    ]
+    .concat();
+    let sent = sent_as(
+        &[append_request(0, vec![header]), data(&bytes), mac()],
+        Method::Append,
+    );
+    let forwarded = forwarded(&sent);
+    assert!(wire::open_append(&worker_keys(), &forwarded, 0, len + LINE_COST - 1).is_ok());
+    assert!(matches!(
+        rejected(wire::open_append(
+            &worker_keys(),
+            &forwarded,
+            0,
+            len + LINE_COST
+        )),
+        Rejection::IngestViolation(_)
+    ));
+}
+
+#[test]
 fn a_head_opened_as_an_append_or_an_append_as_a_head_is_rejected() {
     let head = sent_as(&[head_request(0), mac()], Method::Append);
     assert!(matches!(

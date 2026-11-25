@@ -619,7 +619,7 @@ impl shared::Front for Front {
                     let fenced = async { connection.fenced(self.work.fence(voucher, None).await) };
                     return join(driven, fenced).await.0;
                 }
-                Either::Right((driven, _)) => return driven,
+                Either::Right((served, _)) => return served,
             }
         };
         warn!(

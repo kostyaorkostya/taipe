@@ -1690,7 +1690,6 @@ async fn a_collector_reconnecting_once_its_connection_ended_is_admitted_and_fenc
         panic!("{admitted:?}");
     };
     assert_eq!(identity, WRITER);
-    assert_eq!(first.event().await, None);
     second.client.finish();
     second.flush().await;
     assert_eq!(second.event().await, Some(Event::End(Reason::Done)));

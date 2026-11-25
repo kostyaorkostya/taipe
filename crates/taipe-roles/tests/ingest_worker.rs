@@ -10,6 +10,7 @@ use bytes::Bytes;
 use compio::net::UnixStream;
 use std::time::{Duration, Instant};
 use taipe_core::log::conformance::{MIB, OneTopic, records};
+use taipe_core::log::stub::{Cuts, Stub};
 use taipe_core::log::{
     self, Appended, Corrupt, Digest, Entry, Harness, IdentityId, Kept, Line, LogRead, LogWrite,
     Logs, Lsn, MemoryLog, MemoryLogs, PLACEHOLDER, ReadLimit, StorageError, StreamId, TopicId,
@@ -407,6 +408,43 @@ fn a_corrupt_append_is_refused() {
             claimed: corrupt.after,
             computed,
         })
+    );
+    drop(worker);
+    assert_eq!(entries(&logs, TOPIC), []);
+}
+
+#[test]
+fn a_stub_with_a_chaining_value_altered_is_corrupt_and_nothing_is_stored() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let cuts = Cuts::new(CEILING, 1024, 1024).unwrap();
+    let (prefix, suffix) = (Bytes::from(vec![b'a'; 1024]), Bytes::from(vec![b'b'; 1024]));
+    let mut values = vec![7; cuts.chaining_value_count() * 32];
+    let honest = Stub::new(cuts, prefix.clone(), suffix.clone(), values.clone().into()).unwrap();
+    let claimed = log::Append::continuing(
+        log::Head::empty(0),
+        Harness::from("claude-code"),
+        vec![Line::Stub(honest)],
+    )
+    .after;
+    values[31] ^= 1;
+    let forged = Stub::new(cuts, prefix, suffix, values.into()).unwrap();
+    let mut sent = log::Append::continuing(
+        log::Head::empty(0),
+        Harness::from("claude-code"),
+        vec![Line::Stub(forged)],
+    );
+    sent.after = claimed;
+
+    let said = worker
+        .checked()
+        .append(append(TOPIC, &stream("a.jsonl"), &sent))
+        .said;
+    assert!(
+        matches!(said, Said::Corrupt(Corrupt { claimed: got, .. }) if got == claimed),
+        "{said:?}"
     );
     drop(worker);
     assert_eq!(entries(&logs, TOPIC), []);
