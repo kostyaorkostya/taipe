@@ -391,7 +391,7 @@ async fn front_lasting(
 ) -> Listening {
     let key_holder = key_holder(config.limits(), ttl).await;
     let front =
-        Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, workers).unwrap());
+        Rc::new(Front::new(config, ttl, vec![public(SERVER)], key_holder, acl, workers).unwrap());
     let arrivals = Arrivals::default();
     let listener = arrivals.clone();
     let running = Rc::clone(&front);
@@ -1152,6 +1152,7 @@ async fn budgets_too_short_to_run_are_refused() {
     assert!(
         Front::new(
             config,
+            support::TTL,
             vec![public(SERVER)],
             key_holder,
             acl,

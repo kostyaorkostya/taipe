@@ -254,7 +254,7 @@ async fn front_lasting<L>(
     let driver = compio::runtime::spawn(driver);
     let key_holder = key_holder_lasting(config.limits(), ttl).await;
     let acl = acl_server_with(&registry(), caps(&config)).await;
-    let front = Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap();
+    let front = Front::new(config, ttl, vec![public(SERVER)], key_holder, acl, client).unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -284,7 +284,15 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         .unwrap();
     let driver = compio::runtime::spawn(driver);
     let key_holder = key_holder(config.limits()).await;
-    let front = Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap();
+    let front = Front::new(
+        config,
+        support::TTL,
+        vec![public(SERVER)],
+        key_holder,
+        acl,
+        client,
+    )
+    .unwrap();
     (Rc::new(front), registry, Running { served, driver })
 }
 
@@ -1201,7 +1209,14 @@ fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
         let acl = acl_server_with(&registry(), caps(&config)).await;
         let key_holder = key_holder(config.limits()).await;
         assert!(matches!(
-            Front::new(config, vec![public(SERVER)], key_holder, acl, client),
+            Front::new(
+                config,
+                support::TTL,
+                vec![public(SERVER)],
+                key_holder,
+                acl,
+                client
+            ),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
     });
@@ -1407,7 +1422,17 @@ async fn stalled_front(config: Config) -> Rc<Front> {
         .unwrap();
     compio::runtime::spawn(driver).detach();
     let key_holder = key_holder(config.limits()).await;
-    Rc::new(Front::new(config, vec![public(SERVER)], key_holder, acl, client).unwrap())
+    Rc::new(
+        Front::new(
+            config,
+            support::TTL,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            client,
+        )
+        .unwrap(),
+    )
 }
 
 #[compio::test]
@@ -1541,7 +1566,7 @@ async fn front_holding(
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let front = Front::new(config, keys, key_holder, acl, client).unwrap();
+    let front = Front::new(config, support::TTL, keys, key_holder, acl, client).unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -1806,6 +1831,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
     let front = Rc::new(
         Front::new(
             BRIEF_HANDSHAKES,
+            support::TTL,
             vec![public(SERVER)],
             key_holder,
             acl,
@@ -2520,7 +2546,17 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
     };
     let key_holder = key_holder(CONFIG.limits()).await;
     let acl = refusing_acl().await;
-    let front = Rc::new(Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap());
+    let front = Rc::new(
+        Front::new(
+            CONFIG,
+            support::TTL,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            client,
+        )
+        .unwrap(),
+    );
     let arrivals = listen(&front);
     let mut refused = connect(&arrivals, WRITER).await;
     refused.client.head(Path::new("/a")).unwrap();
@@ -2634,7 +2670,15 @@ async fn unhelpful_front(unhelpful: Unhelpful, registry: &MemoryRegistry) -> (Rc
     };
     let key_holder = key_holder(CONFIG.limits()).await;
     let acl = acl_server_with(registry, caps(&CONFIG)).await;
-    let front = Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap();
+    let front = Front::new(
+        CONFIG,
+        support::TTL,
+        vec![public(SERVER)],
+        key_holder,
+        acl,
+        client,
+    )
+    .unwrap();
     (Rc::new(front), running)
 }
 
@@ -2842,7 +2886,17 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
         driver: compio::runtime::spawn(driver),
     };
     let key_holder = key_holder(CONFIG.limits()).await;
-    let front = Rc::new(Front::new(CONFIG, vec![public(SERVER)], key_holder, acl, client).unwrap());
+    let front = Rc::new(
+        Front::new(
+            CONFIG,
+            support::TTL,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            client,
+        )
+        .unwrap(),
+    );
     let arrivals = listen(&front);
     let (ours, theirs) = net::UnixStream::pair().unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();

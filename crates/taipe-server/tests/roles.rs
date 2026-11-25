@@ -31,9 +31,9 @@ use taipe_roles::ingest::{Append, Head, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
-    AclConfig, ChaosError, Checkpoints, ConfigError, FrontError, IndexerConfig, IngestConfig,
-    IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels, ServerConfig,
-    indexer, ingest, ingest_front, query_front,
+    AclConfig, ChaosError, Checkpoints, ConfigError, FrontConfig, FrontError, IndexerConfig,
+    IngestConfig, IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels,
+    ServerConfig, indexer, ingest, ingest_front, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -896,6 +896,26 @@ fn each_key_holder_draws_from_its_services_ttl_and_head_vouchers_hold_the_drain_
 }
 
 #[test]
+fn each_front_is_handed_its_services_ttl() {
+    let text =
+        format!("{LEAST}[ingest]\nconnection_ttl = \"3m\"\n[query]\nconnection_ttl = \"4m\"\n");
+    assert_eq!(
+        server_config(&text)
+            .unwrap()
+            .into_ingest_front()
+            .connection_ttl,
+        Duration::from_secs(180)
+    );
+    assert_eq!(
+        server_config(&text)
+            .unwrap()
+            .into_query_front()
+            .connection_ttl,
+        Duration::from_secs(240)
+    );
+}
+
+#[test]
 fn a_line_ceiling_below_the_floor_is_refused() {
     let config = |ceiling: u64| {
         server_config(&format!(
@@ -1167,6 +1187,14 @@ fn key_holder<L: Limits + Send + 'static>(
     (ours, served)
 }
 
+/// Returns `front` with the connection TTL of [`key_holder`]'s lifetimes.
+fn front_config<C>(front: C) -> FrontConfig<C> {
+    FrontConfig {
+        front,
+        connection_ttl: Duration::from_nanos(LIFETIME),
+    }
+}
+
 /// Connections handed to the front in place of a socket on the network.
 #[derive(Clone, Default)]
 struct Arrivals {
@@ -1309,7 +1337,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         key_holder: UnixStream::from_std(key_holder_ours).unwrap(),
     };
     let front = compio::runtime::spawn(ingest_front(
-        front::Config::default(),
+        front_config(front::Config::default()),
         vec![server_public],
         arrivals.clone(),
         channels,
@@ -1492,7 +1520,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         key_holder: UnixStream::from_std(key_holder_ours).unwrap(),
     };
     let front = compio::runtime::spawn(query_front(
-        query::front::Config::default(),
+        front_config(query::front::Config::default()),
         vec![server_public],
         arrivals.clone(),
         channels,
@@ -1641,7 +1669,7 @@ async fn front_beside(
             ..front::Config::default()
         };
         let ended = ingest_front(
-            config,
+            front_config(config),
             keys,
             Arrivals::default(),
             channels,
@@ -1676,7 +1704,7 @@ async fn front_beside(
             ..config
         };
         let ended = query_front(
-            config,
+            front_config(config),
             keys,
             Arrivals::default(),
             channels,

@@ -344,8 +344,9 @@ impl Front {
     /// Serves hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, which `key_holder` answers, asking `acl` about
     /// each ticket and request, and running requests on `workers`, one at a
-    /// time on each. Starts the task
-    /// that dispatches requests, so it must be called on a compio runtime.
+    /// time on each. `connection_ttl` is the one `key_holder` draws lifetimes
+    /// from. Starts the task that dispatches requests, so it must be called
+    /// on a compio runtime.
     ///
     /// # Errors
     ///
@@ -353,6 +354,7 @@ impl Front {
     /// [`Config::validate`] returns.
     pub fn new(
         config: Config,
+        connection_ttl: Duration,
         keys: Vec<[u8; KEY_LEN]>,
         key_holder: Client<KeyHolder>,
         acl: Client<Acl>,
@@ -377,6 +379,7 @@ impl Front {
                 acl,
                 config.accepting,
                 config.max_connections.get(),
+                connection_ttl,
             ),
             config,
             work,

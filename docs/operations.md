@@ -53,7 +53,7 @@ and how to turn each on.
 | `ingest.front.retry_after` | About how long a collector refused as busy waits. Collectors hold the wait to between 1 s and 60 s ([spec/collector.md](spec/collector.md)), so a value above 40 s, whose draws pass 60 s ([spec/wire.md](spec/wire.md)), makes some of them send again before the server's wait has passed. | `5s` |
 | `ingest.acl.freshness`, `query.acl.freshness` | How far a hello's timestamp may be from the server's clock. | `2m` |
 | `ingest.acl.recorded`, `query.acl.recorded` | Hellos recorded per identity within the freshness window. | 256 |
-| `ingest.connection_ttl`, `query.connection_ttl` | The longest lifetime drawn for a connection. Each connection's lifetime is drawn between half this and this ([spec/processes.md](spec/processes.md)), and a collector connects again shortly before its lifetime ends ([spec/collector.md](spec/collector.md)). At least `2m`. | `30m` |
+| `ingest.connection_ttl`, `query.connection_ttl` | The longest lifetime drawn for a connection. Each connection's lifetime is drawn between half this and this ([spec/processes.md](spec/processes.md)), and a collector connects again shortly before its lifetime ends ([spec/collector.md](spec/collector.md)). Above an hour, also how long a source admitted counts as admitted recently ([spec/processes.md](spec/processes.md)). At least `2m`. | `30m` |
 | `query.worker.lanes` | Threads of the query worker, so requests that run at once. | 2 |
 | `query.front.max_in_flight` | Requests of one connection read and not yet answered. | 2 |
 | `query.front.max_connections` | Connections served at once. Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 128 |

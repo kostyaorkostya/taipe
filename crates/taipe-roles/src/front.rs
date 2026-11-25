@@ -252,17 +252,20 @@ impl Gate {
     /// Reads hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, and answers those `key_holder` answers once `acl`
     /// admits their tickets. Hellos from sources admitted recently, at most
-    /// `max_recent` of them, go to the key holder first.
+    /// `max_recent` of them, go to the key holder first; an admission counts
+    /// as recent for an hour, or for `connection_ttl` if that is longer.
     pub fn new(
         keys: Vec<[u8; KEY_LEN]>,
         key_holder: Client<KeyHolder>,
         acl: Client<Acl>,
         accepting: Accepting,
         max_recent: usize,
+        connection_ttl: Duration,
     ) -> Self {
+        let recent = Recent::new(max_recent, connection_ttl);
         Self {
             keys,
-            key_holder: KeyHolderCalls::new(key_holder, max_recent, accepting.max_handshakes.get()),
+            key_holder: KeyHolderCalls::new(key_holder, recent, accepting.max_handshakes.get()),
             fences: Rc::new(Fences {
                 acl,
                 connections: RefCell::default(),
@@ -799,13 +802,13 @@ struct KeyHolderCalls {
 }
 
 impl KeyHolderCalls {
-    /// Returns calls on `client` that serve first the hellos of at most
-    /// `max_recent` sources admitted recently, and keep the debts of at most
-    /// `max_idle` idle sources, and as many idle prefixes in each group.
-    fn new(client: Client<KeyHolder>, max_recent: usize, max_idle: usize) -> Rc<Self> {
+    /// Returns calls on `client` that serve first the hellos of the sources
+    /// `recent` holds, and keep the debts of at most `max_idle` idle sources,
+    /// and as many idle prefixes in each group.
+    fn new(client: Client<KeyHolder>, recent: Recent, max_idle: usize) -> Rc<Self> {
         Rc::new(Self {
             client,
-            hellos: RefCell::new(HelloQueue::new(max_recent, max_idle)),
+            hellos: RefCell::new(HelloQueue::new(recent, max_idle)),
             in_flight: Cell::new(false),
             changed: Event::new(),
         })
@@ -914,12 +917,12 @@ impl HelloQueue {
     /// starts, in trial decryptions.
     const LAG: u64 = 1;
 
-    fn new(max_recent: usize, max_idle: usize) -> Self {
+    fn new(recent: Recent, max_idle: usize) -> Self {
         Self {
             recent_hellos: Fair::new(Self::LAG),
             other_hellos: Fair::new(Self::LAG),
             places: HashMap::new(),
-            recent: Recent::new(max_recent),
+            recent,
             max_idle,
             next: Turn::default(),
         }
@@ -1054,20 +1057,26 @@ impl HelloQueue {
     }
 }
 
-/// The sources whose hellos were admitted within [`Recent::FOR`], at most
-/// `bound` of them: past it, the one admitted longest ago leaves.
+/// The sources whose hellos were admitted within `window`, at most `bound`
+/// of them: past it, the one admitted longest ago leaves.
 struct Recent {
     bound: usize,
+    window: Duration,
     admitted: HashMap<Source, Instant>,
     by_admission: BTreeSet<(Instant, Source)>,
 }
 
 impl Recent {
-    const FOR: Duration = Duration::from_hours(1);
+    /// The shortest window, whatever the connection TTL.
+    const LEAST_WINDOW: Duration = Duration::from_hours(1);
 
-    fn new(bound: usize) -> Self {
+    /// Returns an empty set of at most `bound` sources, each kept for the
+    /// longer of [`Self::LEAST_WINDOW`] and `connection_ttl`, so that a client
+    /// reconnecting as its connection's lifetime ends is still recent.
+    fn new(bound: usize, connection_ttl: Duration) -> Self {
         Self {
             bound,
+            window: connection_ttl.max(Self::LEAST_WINDOW),
             admitted: HashMap::new(),
             by_admission: BTreeSet::new(),
         }
@@ -1090,7 +1099,7 @@ impl Recent {
     fn contains(&self, source: Source, now: Instant) -> bool {
         self.admitted
             .get(&source)
-            .is_some_and(|&at| now.saturating_duration_since(at) < Self::FOR)
+            .is_some_and(|&at| now.saturating_duration_since(at) < self.window)
     }
 }
 
@@ -1769,6 +1778,7 @@ mod tests {
         let config = crate::ingest::front::Config::default();
         let front = crate::ingest::front::Front::new(
             config,
+            TTL,
             vec![[42; 32]],
             answering_nothing().await,
             fences().await.0.acl.clone(),
@@ -1790,6 +1800,7 @@ mod tests {
         let config = crate::query::front::Config::default();
         let front = crate::query::front::Front::new(
             config,
+            TTL,
             vec![[42; 32]],
             answering_nothing().await,
             fences().await.0.acl.clone(),
@@ -1880,7 +1891,7 @@ mod tests {
     const MAX_IDLE: usize = 8;
 
     fn queue() -> HelloQueue {
-        HelloQueue::new(1, MAX_IDLE)
+        HelloQueue::new(Recent::new(1, TTL), MAX_IDLE)
     }
 
     /// Passes the next hello on, has the key holder answer it, and returns
@@ -2143,11 +2154,30 @@ mod tests {
     }
 
     #[test]
+    fn hellos_from_a_recent_source_go_first_until_a_connection_ttl_longer_than_an_hour_has_passed()
+    {
+        let (recent, other) = (source("192.0.2.1"), source("198.51.100.1"));
+        let ttl = Duration::from_hours(3);
+        let admitted = Instant::now();
+        let mut queue = HelloQueue::new(Recent::new(1, ttl), MAX_IDLE);
+        queue.recent.admitted(recent, admitted);
+        let first = queue.push(other, 1, admitted);
+        let within = queue.push(
+            recent,
+            1,
+            admitted + ttl.saturating_sub(Duration::from_secs(1)),
+        );
+        let after = queue.push(recent, 1, admitted + ttl);
+        let order: Vec<_> = (0..3).map(|_| serve(&mut queue).0).collect();
+        assert_eq!(order, [within, first, after]);
+    }
+
+    #[test]
     fn past_its_bound_the_source_admitted_longest_ago_is_no_longer_recent() {
         let [a, b, c] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(source);
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        let mut recent = Recent::new(2);
+        let mut recent = Recent::new(2, TTL);
         recent.admitted(a, at(0));
         recent.admitted(b, at(1));
         recent.admitted(a, at(2));
@@ -2209,7 +2239,7 @@ mod tests {
         sources.extend((0..100).map(|n| source(&format!("10.{n}.0.1"))));
         sources.extend((0..100).map(|n| source(&format!("2001:db8:{:x}::1", n + 2))));
         let now = Instant::now();
-        let mut queue = HelloQueue::new(sources.len(), MAX_IDLE);
+        let mut queue = HelloQueue::new(Recent::new(sources.len(), TTL), MAX_IDLE);
         for &from in sources.iter().step_by(3) {
             queue.recent.admitted(from, now);
         }
@@ -2309,7 +2339,7 @@ mod tests {
         let recent = |n| source(&format!("2001:db8:{n:x}::1"));
         let other = source("198.51.100.1");
         let now = Instant::now();
-        let mut queue = HelloQueue::new(MAX_IDLE, MAX_IDLE);
+        let mut queue = HelloQueue::new(Recent::new(MAX_IDLE, TTL), MAX_IDLE);
         for n in 0..8 {
             queue.recent.admitted(recent(n), now);
             queue.push(recent(n), 1, now);
@@ -2393,7 +2423,7 @@ mod tests {
         let attacking: Vec<_> = (0..attackers)
             .map(|n| source(&format!("172.16.{n}.1")))
             .collect();
-        let mut queue = HelloQueue::new(1, max_idle);
+        let mut queue = HelloQueue::new(Recent::new(1, TTL), max_idle);
         for &from in &backlogged {
             push(&mut queue, from, 2);
         }
@@ -2521,7 +2551,7 @@ mod tests {
             steps in proptest::collection::vec(step(), 1..200),
         ) {
             let sources = SOURCES.map(source);
-            let mut queue = HelloQueue::new(4, 3);
+            let mut queue = HelloQueue::new(Recent::new(4, TTL), 3);
             let mut now = Instant::now();
             let mut waiting = BTreeMap::new();
             let mut taken_out = BTreeSet::new();
@@ -2666,7 +2696,7 @@ mod tests {
     #[compio::test]
     async fn hellos_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived() {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), 1, MAX_IDLE);
+        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let first = call(&calls, 1, vec![0], later());
@@ -2690,7 +2720,7 @@ mod tests {
     #[compio::test]
     async fn a_waiting_hello_whose_deadline_passes_is_never_passed_on() {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), 1, MAX_IDLE);
+        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let expiring = call(
@@ -2716,7 +2746,7 @@ mod tests {
     #[compio::test]
     async fn a_hello_is_charged_one_trial_decryption_per_candidate() {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), 1, MAX_IDLE);
+        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let waiting_call = call(&calls, 1, vec![0, 2, 5], later());
@@ -2749,7 +2779,7 @@ mod tests {
             .unwrap();
         compio::runtime::spawn(driver).detach();
         let (acl, closed) = acl(Some(admitted)).await;
-        let gate = Gate::new(vec![server], key_holder, acl, Accepting::default(), 1);
+        let gate = Gate::new(vec![server], key_holder, acl, Accepting::default(), 1, TTL);
         let (_, hello) =
             ClientHandshake::<ingest::Limits>::start(&[7; 32], &server, jiff::Timestamp::now())
                 .unwrap();

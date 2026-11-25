@@ -133,6 +133,14 @@ pub struct KeyHolderConfig<L> {
     pub connection_ttl: Duration,
 }
 
+/// A front's section, and the connection TTL its key holder draws lifetimes
+/// from.
+#[derive(Debug)]
+pub struct FrontConfig<C> {
+    pub front: C,
+    pub connection_ttl: Duration,
+}
+
 #[derive(Debug)]
 pub struct IndexerConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
@@ -376,7 +384,7 @@ pub enum FrontError {
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn ingest_front(
-    config: front::Config,
+    config: FrontConfig<front::Config>,
     keys: Vec<[u8; KEY_LEN]>,
     listener: impl Listener,
     channels: IngestFrontChannels,
@@ -392,7 +400,14 @@ pub async fn ingest_front(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
-    let front = Rc::new(Front::new(config, keys, key_holder, acl, worker)?);
+    let front = Rc::new(Front::new(
+        config.front,
+        config.connection_ttl,
+        keys,
+        key_holder,
+        acl,
+        worker,
+    )?);
     front.run(listener, stop).await;
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
@@ -412,7 +427,7 @@ pub async fn ingest_front(
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
 pub async fn query_front(
-    config: query::front::Config,
+    config: FrontConfig<query::front::Config>,
     keys: Vec<[u8; KEY_LEN]>,
     listener: impl Listener,
     channels: QueryFrontChannels,
@@ -434,7 +449,12 @@ pub async fn query_front(
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
     let front = Rc::new(query::front::Front::new(
-        config, keys, key_holder, acl, workers,
+        config.front,
+        config.connection_ttl,
+        keys,
+        key_holder,
+        acl,
+        workers,
     )?);
     front.run(listener, stop).await;
     drop(front);

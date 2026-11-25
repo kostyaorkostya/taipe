@@ -352,7 +352,7 @@ impl Child {
                 };
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::ingest_front(
-                    self.config.ingest.front,
+                    self.config.into_ingest_front(),
                     keys,
                     listener,
                     channels,
@@ -383,7 +383,7 @@ impl Child {
                 };
                 let listener = compio::net::TcpListener::from_std(listener)?;
                 crate::query_front(
-                    self.config.query.front,
+                    self.config.into_query_front(),
                     keys,
                     listener,
                     channels,

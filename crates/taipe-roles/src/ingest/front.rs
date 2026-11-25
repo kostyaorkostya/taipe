@@ -198,13 +198,15 @@ type Called<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
 
 impl Front {
     /// Starts the task that sends requests to `worker`, so it must be called
-    /// on a compio runtime.
+    /// on a compio runtime. `connection_ttl` is the one `key_holder` draws
+    /// lifetimes from.
     ///
     /// # Errors
     ///
     /// Returns what [`Config::validate`] returns.
     pub fn new(
         config: Config,
+        connection_ttl: Duration,
         keys: Vec<[u8; KEY_LEN]>,
         key_holder: Client<KeyHolder>,
         acl: Client<crate::acl::Acl>,
@@ -225,6 +227,7 @@ impl Front {
                 acl,
                 config.accepting,
                 config.max_connections.get(),
+                connection_ttl,
             ),
             limits: config.limits(),
             work,

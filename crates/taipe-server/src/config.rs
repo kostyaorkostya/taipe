@@ -15,8 +15,8 @@ use crate::Process;
 use crate::chaos::{ChaosConfig, ChaosError, ChaosMode};
 use crate::resources::{Resources, ResourcesError};
 use crate::{
-    AclConfig, Checkpoints, IndexerConfig, IngestConfig, KeyHolderConfig, LogConfig, QueryConfig,
-    VerifierConfig,
+    AclConfig, Checkpoints, FrontConfig, IndexerConfig, IngestConfig, KeyHolderConfig, LogConfig,
+    QueryConfig, VerifierConfig,
 };
 
 /// The server's configuration file, which every process reads whole and
@@ -379,6 +379,13 @@ impl ServerConfig {
         }
     }
 
+    pub fn into_ingest_front(self) -> FrontConfig<ingest::front::Config> {
+        FrontConfig {
+            front: self.ingest.front,
+            connection_ttl: self.ingest.connection_ttl,
+        }
+    }
+
     pub fn into_ingest_key_holder(self) -> KeyHolderConfig<taipe_wire::ingest::Limits> {
         KeyHolderConfig {
             limits: self.ingest.front.limits(),
@@ -409,6 +416,13 @@ impl ServerConfig {
             search: self.query.front.max_search_budget,
             show: self.query.front.show_budget,
             drain: self.query.front.accepting.drain_timeout,
+        }
+    }
+
+    pub fn into_query_front(self) -> FrontConfig<query::front::Config> {
+        FrontConfig {
+            front: self.query.front,
+            connection_ttl: self.query.connection_ttl,
         }
     }
 
