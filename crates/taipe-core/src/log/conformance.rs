@@ -45,6 +45,7 @@ macro_rules! log_conformance {
             unknown_stream_conflicts_as_empty_generation_zero,
             corrupt_append_stores_nothing,
             lines_that_would_end_their_generation_past_its_most_bytes_conflict,
+            a_line_that_ends_its_generation_at_its_most_bytes_commits,
             entries_carry_their_appends_harness,
             resend_in_another_harness_is_duplicate,
             lsns_follow_commit_order_across_streams,
@@ -499,6 +500,26 @@ pub fn lines_that_would_end_their_generation_past_its_most_bytes_conflict(log: &
     assert_eq!(apply(log, &s, past), Appended::Conflict(head));
     assert_eq!(head_of(log, &s), Some(head));
     assert_eq!(all(log).len(), A.len());
+}
+
+pub fn a_line_that_ends_its_generation_at_its_most_bytes_commits(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let cuts = Cuts::new(Head::MAX_END, 1024, 1023).expect("cut on chunks");
+    let values = vec![7; cuts.chaining_value_count() * 32];
+    let longest = Stub::new(
+        cuts,
+        Bytes::from(vec![b'a'; 1024]),
+        Bytes::from(vec![b'b'; 1023]),
+        values.into(),
+    )
+    .expect("as long as the cuts say");
+    let head = commit(
+        log,
+        &s,
+        append_lines(Head::empty(0), vec![Line::Stub(longest)]),
+    );
+    assert_eq!(head.end, Head::MAX_END);
+    assert_eq!(head_of(log, &s), Some(head));
 }
 
 pub fn entries_carry_their_appends_harness(log: &mut dyn Log) {
