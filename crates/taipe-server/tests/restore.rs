@@ -167,22 +167,26 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     let file = source.path().join("whole.backup");
     backed_up(&file, true).await;
     let records = records(&file);
-    let first_section = records
+    let section_start = records
         .iter()
-        .position(|record| matches!(record.body, Some(record::Body::SectionStart(_))))
+        .position(|record| {
+            matches!(&record.body, Some(record::Body::SectionStart(section))
+                if section.topic[..] == support::TOPIC.0)
+        })
         .unwrap();
-    let first_end = records
-        .iter()
-        .position(|record| matches!(record.body, Some(record::Body::SectionEnd(_))))
-        .unwrap();
+    let section_end = section_start
+        + records[section_start..]
+            .iter()
+            .position(|record| matches!(record.body, Some(record::Body::SectionEnd(_))))
+            .unwrap();
 
     let missing = source.path().join("missing.backup");
     let mut without = records.clone();
-    without.drain(first_section..=first_end);
+    without.drain(section_start..=section_end);
     rewritten(&missing, Kind::Backup, &without);
     let short = source.path().join("short.backup");
     let mut shortened = records.clone();
-    let last_entry = (first_section..first_end)
+    let last_entry = (section_start..section_end)
         .rev()
         .find(|&at| matches!(shortened[at].body, Some(record::Body::Entry(_))))
         .unwrap();
@@ -197,7 +201,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     rewritten(&unchanged, Kind::Backup, &changeless);
     let topicless = source.path().join("topicless.backup");
     let mut malformed = records.clone();
-    for record in &mut malformed[first_section..=first_end] {
+    for record in &mut malformed[section_start..=section_end] {
         if let Some(record::Body::SectionStart(section) | record::Body::SectionEnd(section)) =
             &mut record.body
         {
