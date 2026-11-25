@@ -8,10 +8,14 @@ use taipe_core::registry::PublicKey;
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{Client, Error, IncarnationId, Monotonic, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
-use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Listener, Method, TicketKey};
+use taipe_wire::auth::{ConnectionId, Listener, Method};
 use taipe_wire::noise::{ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys};
 use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
+
+pub mod keys;
+
+use keys::{connection_key_root, ticket_key};
 
 const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 16;
@@ -21,14 +25,6 @@ const LIMITS: ingest::Limits = ingest::Limits {
 };
 const CLIENT: [u8; 32] = [7; 32];
 const TTL: Duration = Duration::from_secs(120);
-
-fn ticket_key() -> TicketKey {
-    TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
-}
-
-fn root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
-}
 
 fn server_key(byte: u8) -> ServerKey {
     ServerKey::new(Zeroizing::new([byte; 32]))
@@ -40,7 +36,7 @@ fn key_holder() -> Server<ingest::Limits> {
     Server::new(
         ServerKeys::new(vec![server_key(42), server_key(43)]),
         ticket_key(),
-        root(),
+        connection_key_root(),
         LIMITS,
         TTL,
     )
@@ -91,7 +87,7 @@ fn complete<L: taipe_wire::noise::Limits>(
 /// Returns the MAC of a head request 1 hashing to `[2; 32]` under the
 /// request key of `connection`.
 fn mac_of(connection: ConnectionId) -> [u8; 32] {
-    root()
+    connection_key_root()
         .request_key(connection)
         .mac(Method::Head, 1, &[2; 32])
 }
@@ -116,7 +112,13 @@ fn a_key_holder_answers_a_hello_with_a_ticket_naming_its_client_and_key() {
 #[test]
 fn a_query_key_holder_mints_tickets_for_the_query_listener() {
     let limits = query::Limits { max_in_flight: 3 };
-    let key_holder = Server::new(server_key(42).into(), ticket_key(), root(), limits, TTL);
+    let key_holder = Server::new(
+        server_key(42).into(),
+        ticket_key(),
+        connection_key_root(),
+        limits,
+        TTL,
+    );
     let (client, mut request) = hello::<query::Limits>(&server_key(42));
     request.candidates = vec![0];
     let handshaken = key_holder.handshake(&request, Monotonic(0)).unwrap();

@@ -36,11 +36,12 @@ use taipe_wire::query::{
     CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
 };
 
+pub mod keys;
 mod reported;
 mod support;
 
 use reported::Log;
-use support::{Arrivals, received};
+use support::{Arrivals, received, within_limit};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const READER: IdentityId = IdentityId([7; 16]);
@@ -162,7 +163,7 @@ async fn acl_server_asking(
                 }
                 (Asked::Deny, acl::Request::Authorize(authorize)) => {
                     reply.answer(authorize, |authorize| {
-                        Err(Unauthorized::Denied(support::voucher_key().deny(
+                        Err(Unauthorized::Denied(keys::voucher_key().deny(
                             authorize.connection,
                             authorize.method,
                             authorize.id,
@@ -435,12 +436,6 @@ impl Listening {
 
 fn open(front: &Listening) -> UnixStream {
     front.arrivals.arrive(1)
-}
-
-async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
-    compio::time::timeout(Duration::from_secs(10), future)
-        .await
-        .expect("the server answers or ends the connection")
 }
 
 /// Connects as `identity`, completing the handshake.

@@ -10,8 +10,8 @@ use taipe_core::log::stub::{Cuts, ProofError, Prover, Stub};
 use taipe_core::log::{self, Appended, Corrupt, Digest, Harness, IdentityId, Line, TopicId};
 use taipe_proto::ingest::v1::{self, IngestClientMessage, ingest_client_message, line_header};
 use taipe_wire::auth::{
-    Authenticated, Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys,
-    Forwarded, Method, Rejection, RequestKey, ResponseKey, Sent, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, CheckError, ConnectionId, Forwarded, Method, Rejection, ResponseKey,
+    Sent, WorkerKeys,
 };
 use taipe_wire::ingest::{
     self as wire, Answer, AppendFailure, Budget, Error, Event, Failure, IngestClient, IngestServer,
@@ -20,33 +20,17 @@ use taipe_wire::ingest::{
 };
 use taipe_wire::message::{MessageReader, write_message};
 use taipe_wire::noise::HASH_LEN;
-use zeroize::Zeroizing;
+
+mod support;
+
+use support::{
+    CONNECTION, connection_keys, request_key, response_key, root, voucher_key, worker_keys,
+};
 
 const LIMITS: Limits = Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 4,
 };
-const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
-
-fn root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
-}
-
-fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
-}
-
-fn request_key() -> RequestKey {
-    root().request_key(CONNECTION)
-}
-
-fn response_key() -> ResponseKey {
-    root().response_key(CONNECTION)
-}
-
-fn connection_keys() -> ConnectionKeys {
-    root().keys(CONNECTION)
-}
 
 /// What answers one request as its worker does: its reply, and the id and
 /// hash its answer's MAC covers.
@@ -1694,10 +1678,6 @@ fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
             retry_after_ms: 4321
         })
     );
-}
-
-fn worker_keys() -> WorkerKeys {
-    WorkerKeys::new(voucher_key(), root())
 }
 
 /// Returns what a front reads of `messages`, as [`signed`] writes them,

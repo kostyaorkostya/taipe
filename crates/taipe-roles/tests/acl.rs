@@ -18,14 +18,15 @@ use taipe_roles::acl::{
     Tickets, Unauthorized, Vouchers,
 };
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Listener, MAC_LEN, Method, Ticket, TicketKey,
-    Voucher, VoucherKey, WorkerKeys,
+    Authorized, ConnectionId, Listener, MAC_LEN, Method, Ticket, TicketKey, Voucher, WorkerKeys,
 };
 use taipe_wire::noise::Hello;
 use zeroize::Zeroizing;
 
+pub mod keys;
 mod reported;
 
+use keys::{connection_key_root, ticket_key, voucher_key};
 use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -63,13 +64,15 @@ fn ingest() -> Config {
     }
 }
 
-fn ticket_key(byte: u8) -> TicketKey {
-    TicketKey::new(Zeroizing::new([byte; TicketKey::LEN]))
+/// A ticket key other than the one the tests' key holder and ACL server
+/// share.
+fn other_ticket_key() -> TicketKey {
+    TicketKey::new(Zeroizing::new([6; TicketKey::LEN]))
 }
 
 fn tickets() -> Tickets {
     Tickets {
-        key: ticket_key(5),
+        key: ticket_key(),
         listener: Listener::Ingest,
         handshake_timeout: HANDSHAKE_TIMEOUT,
         primary: PRIMARY,
@@ -96,10 +99,6 @@ fn server(registry: &mut dyn RegistryRead, config: Config) -> Server<'_> {
 
 fn capped(registry: &mut dyn RegistryRead, config: Config, caps: Caps) -> Server<'_> {
     Server::new(registry, config, tickets(), vouchers(), caps, started())
-}
-
-fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
 }
 
 const SEARCH_VOUCHER: Duration = Duration::from_secs(5);
@@ -192,7 +191,7 @@ fn hello(key: PublicKey, timestamp: Timestamp) -> Hello {
 
 /// Returns the ticket of `hello` as the key holder mints it at `MINTED`.
 fn ticket(hello: &Hello) -> Admit {
-    minted(hello, Listener::Ingest, &ticket_key(5))
+    minted(hello, Listener::Ingest, &ticket_key())
 }
 
 /// Returns a connection id of its own for each of the hellos these tests
@@ -208,7 +207,7 @@ fn minted(hello: &Hello, listener: Listener, key: &TicketKey) -> Admit {
 /// Returns the ticket of `hello` minted for `connection`, as a key holder
 /// mints one for a hello sent again.
 fn ticket_for(hello: &Hello, connection: ConnectionId) -> Admit {
-    sealed(hello, Listener::Ingest, &ticket_key(5), connection)
+    sealed(hello, Listener::Ingest, &ticket_key(), connection)
 }
 
 fn sealed(hello: &Hello, listener: Listener, key: &TicketKey, connection: ConnectionId) -> Admit {
@@ -252,10 +251,7 @@ enum Answer {
 /// Returns what `admitted` says, once each fence voucher it carries
 /// verifies under the voucher key, all for one fencing hello.
 fn seen(admitted: Result<Admitted, Refused>) -> Result<Answer, Refused> {
-    let keys = WorkerKeys::new(
-        voucher_key(),
-        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
-    );
+    let keys = WorkerKeys::new(voucher_key(), connection_key_root());
     Ok(match admitted? {
         Admitted::Accepted { identity, fences } => {
             for fence in &fences {
@@ -359,7 +355,7 @@ fn a_ticket_that_does_not_open_under_the_ticket_key_is_refused() {
     let mut server = server(&mut reader, ingest());
     let now = after_start(10);
     let hello = hello(WRITER_KEY, now);
-    let other = minted(&hello, Listener::Ingest, &ticket_key(6));
+    let other = minted(&hello, Listener::Ingest, &other_ticket_key());
     let refused = refusal(&mut server, &other, now);
     assert!(refused.contains("does not open"), "{refused}");
     let mut altered = ticket(&hello);
@@ -395,7 +391,7 @@ fn a_ticket_for_another_listener_is_refused() {
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
     let now = after_start(10);
-    let query = minted(&hello(WRITER_KEY, now), Listener::Query, &ticket_key(5));
+    let query = minted(&hello(WRITER_KEY, now), Listener::Query, &ticket_key());
     let refused = refusal(&mut server, &query, now);
     assert!(refused.contains("another listener"), "{refused}");
 }
@@ -408,12 +404,12 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
     let now = after_start(1000);
     let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
     let stale = hello(PublicKey([9; 32]), after_start(0));
-    let other_key_late = minted(&stale, Listener::Query, &ticket_key(6));
+    let other_key_late = minted(&stale, Listener::Query, &other_ticket_key());
     let log = Log::start();
     let _ = server.admit_at(&other_key_late, now, late);
     let logged = log.take();
     assert!(logged.contains("does not open"), "{logged}");
-    let query_late = minted(&stale, Listener::Query, &ticket_key(5));
+    let query_late = minted(&stale, Listener::Query, &ticket_key());
     let log = Log::start();
     let _ = server.admit_at(&query_late, now, late);
     let logged = log.take();
@@ -423,7 +419,7 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
     let query_recorded = sealed(
         &stale,
         Listener::Query,
-        &ticket_key(5),
+        &ticket_key(),
         live.ticket.connection,
     );
     let log = Log::start();
@@ -487,7 +483,11 @@ fn the_registry_is_read_before_any_check_of_a_ticket() {
     let mut unreadable = Unreadable;
     let mut server = server(&mut unreadable, ingest());
     let now = after_start(10);
-    let unopened = minted(&hello(WRITER_KEY, now), Listener::Ingest, &ticket_key(6));
+    let unopened = minted(
+        &hello(WRITER_KEY, now),
+        Listener::Ingest,
+        &other_ticket_key(),
+    );
     let logged = refusal(&mut server, &unopened, now);
     assert!(logged.contains("cannot read the registry"), "{logged}");
 }
@@ -647,7 +647,7 @@ const AUTHORIZED: u64 = 1 << 41;
 /// Admits a fresh hello of `key` at `listener`, and returns its connection.
 fn connected(server: &mut Server<'_>, key: PublicKey, listener: Listener) -> ConnectionId {
     let hello = hello(key, after_start(10));
-    let admit = minted(&hello, listener, &ticket_key(5));
+    let admit = minted(&hello, listener, &ticket_key());
     assert!(matches!(
         self::admit(server, &admit, after_start(60)),
         Ok(Answer::Accepted { .. })
@@ -765,7 +765,7 @@ fn a_head_or_append_voucher_expires_the_drain_timeout_after_its_lifetime_ends() 
     let admit = lasting(
         &hello,
         Listener::Ingest,
-        &ticket_key(5),
+        &ticket_key(),
         connection_of(&hello),
         lifetime,
     );
@@ -793,7 +793,7 @@ fn connected_for(
     let admit = lasting(
         &hello,
         listener,
-        &ticket_key(5),
+        &ticket_key(),
         connection_of(&hello),
         lifetime,
     );
@@ -837,7 +837,7 @@ fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it(
     let admit = sealed(
         &newer,
         Listener::Ingest,
-        &ticket_key(5),
+        &ticket_key(),
         connection_of(&newer),
     );
     assert_eq!(
@@ -865,7 +865,7 @@ fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it(
         sealed(
             &hello,
             Listener::Ingest,
-            &ticket_key(5),
+            &ticket_key(),
             connection_of(&hello),
         )
     };
@@ -894,7 +894,7 @@ fn a_ticket_whose_connection_has_ended_is_refused_after_the_mint_check_and_befor
     let ended = lasting(
         &other_hello(WRITER_KEY, now, 1),
         Listener::Ingest,
-        &ticket_key(5),
+        &ticket_key(),
         live,
         lifetime,
     );
@@ -912,7 +912,7 @@ fn a_ticket_whose_connection_has_ended_is_refused_after_the_mint_check_and_befor
     let on_time = lasting(
         &fresh,
         Listener::Ingest,
-        &ticket_key(5),
+        &ticket_key(),
         connection_of(&fresh),
         lifetime,
     );
@@ -1182,7 +1182,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
     );
     let minted = Admit {
         ticket: Ticket::seal(
-            &ticket_key(5),
+            &ticket_key(),
             [1; Ticket::NONCE_LEN],
             ConnectionId([1; 16]),
             LIFETIME,
@@ -1194,7 +1194,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
     assert_eq!(seen(server.admit(minted.clone())), Ok(fencing(WRITER, &[])));
     let old = Admit {
         ticket: Ticket::seal(
-            &ticket_key(5),
+            &ticket_key(),
             [2; Ticket::NONCE_LEN],
             ConnectionId([2; 16]),
             LIFETIME,
@@ -1365,7 +1365,7 @@ fn query_connections_are_never_fenced() {
     let now = after_start(60);
     for second in [10, 20] {
         let hello = hello(READER_KEY, after_start(second));
-        let admit = minted(&hello, Listener::Query, &ticket_key(5));
+        let admit = minted(&hello, Listener::Query, &ticket_key());
         assert_eq!(
             self::admit(&mut server, &admit, now),
             Ok(fencing(READER, &[]))
@@ -1572,7 +1572,7 @@ fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_
     let mut server = server(&mut reader, ingest());
     let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    let root = ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]));
+    let root = connection_key_root();
     let limits = wire::Limits {
         line_ceiling: 1 << 20,
         max_in_flight: 1,
@@ -1631,9 +1631,6 @@ fn a_hello_that_fences_gives_a_fence_voucher_per_fenced_connection_with_its_time
         i128::from(fence.hello),
         newer_hello.timestamp.as_nanosecond()
     );
-    let keys = WorkerKeys::new(
-        voucher_key(),
-        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
-    );
+    let keys = WorkerKeys::new(voucher_key(), connection_key_root());
     assert!(keys.open_fence(&fence).is_ok());
 }

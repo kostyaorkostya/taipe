@@ -15,24 +15,11 @@ use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl;
 use taipe_roles::ingest::front::{Listener, Source};
 use taipe_roles::key_holder::{self, KeyHolder};
-use taipe_wire::auth::{self, ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
+use taipe_wire::auth::{self, WorkerKeys};
 use taipe_wire::noise::{Limits, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
-/// The ticket key a test's key holder and ACL server share.
-pub fn ticket_key() -> TicketKey {
-    TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
-}
-
-/// The root a test's key holder and worker derive request keys from.
-pub fn connection_key_root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
-}
-
-/// The voucher key a test's ACL server and worker share.
-pub fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
-}
+use crate::keys::{connection_key_root, ticket_key, voucher_key};
 
 /// What a test's worker checks forwarded requests with.
 pub fn worker_keys() -> WorkerKeys {
@@ -143,18 +130,25 @@ impl Listener for Arrivals {
     }
 }
 
+/// Waits for `future`, failing the test if it takes longer than any read
+/// should, so that a connection the server never ends fails rather than
+/// hangs.
+pub async fn within_limit<T>(future: impl Future<Output = T>) -> T {
+    compio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("the server answers or ends the connection")
+}
+
 /// Waits until `seen` receives, failing the test if it takes longer than
 /// any answer should.
 pub async fn received<T>(seen: &mpsc::Receiver<T>) -> T {
-    let receiving = async {
+    within_limit(async {
         loop {
             if let Ok(received) = seen.try_recv() {
                 return received;
             }
             compio::time::sleep(Duration::from_millis(1)).await;
         }
-    };
-    compio::time::timeout(Duration::from_secs(10), receiving)
-        .await
-        .expect("the server answers or ends the connection")
+    })
+    .await
 }

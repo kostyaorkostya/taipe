@@ -30,18 +30,17 @@ use taipe_roles::query::{
     Answered, Deny, Queries, Search, SearchBudgets, Service, Serving, Show, Worker,
 };
 use taipe_wire::auth::Method;
-use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Sent, VoucherKey, WorkerKeys,
-};
+use taipe_wire::auth::{Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::message::write_message;
 use taipe_wire::query::{
     self as wire, CursorBytes, Event, Failure, QueryClient, QueryServer, Reply, SearchArgs,
     ShowArgs, Unauthenticated,
 };
-use zeroize::Zeroizing;
 
+pub mod keys;
 mod reported;
 
+use keys::{connection_key_root, voucher_key};
 use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -134,15 +133,8 @@ const BUDGETS: SearchBudgets = SearchBudgets {
     most: Duration::from_secs(5),
 };
 
-fn root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
-}
-
-fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
-}
-
-static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
+static KEYS: LazyLock<WorkerKeys> =
+    LazyLock::new(|| WorkerKeys::new(voucher_key(), connection_key_root()));
 
 /// A request a query CLI sent through its front, which holds it until the
 /// worker answers.
@@ -162,7 +154,7 @@ thread_local! {
 /// and keeps the CLI and the front's end for [`heard`].
 fn sent(send: impl FnOnce(&mut QueryClient)) -> Sent {
     let limits = wire::Limits { max_in_flight: 1 };
-    let mut client = QueryClient::new(limits, root().keys(CONNECTION));
+    let mut client = QueryClient::new(limits, connection_key_root().keys(CONNECTION));
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
@@ -436,7 +428,9 @@ fn raw_sent(body: query_request::Body, method: Method) -> Sent {
     let sent = server.next_request().unwrap().unwrap().sent().clone();
     Sent {
         method,
-        mac: root().request_key(CONNECTION).mac(method, 0, &sent.hash),
+        mac: connection_key_root()
+            .request_key(CONNECTION)
+            .mac(method, 0, &sent.hash),
         ..sent
     }
 }
@@ -465,7 +459,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
         panic!("not answered");
     };
     let invalid = wire::Answer::Invalid("the order is unset".to_owned())
-        .authenticate(&root().response_key(CONNECTION), 0, &hash)
+        .authenticate(&connection_key_root().response_key(CONNECTION), 0, &hash)
         .unwrap();
     assert_eq!(answer.message(), invalid.message());
     assert_eq!(answer.tag(), invalid.tag());

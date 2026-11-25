@@ -13,8 +13,7 @@ use taipe_core::search::{
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
-    Authenticated, Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys,
-    Forwarded, Method, Rejection, RequestKey, ResponseKey, Sent, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, CheckError, ConnectionId, Forwarded, Method, Rejection, Sent,
 };
 use taipe_wire::message::{self, MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::noise::HASH_LEN;
@@ -23,30 +22,14 @@ use taipe_wire::query::{
     QueryServer, Reason, Reply, Request, SearchArgs, SendError, ShowArgs, Unauthenticated,
     Violation,
 };
-use zeroize::Zeroizing;
+
+mod support;
+
+use support::{
+    CONNECTION, connection_keys, request_key, response_key, root, voucher_key, worker_keys,
+};
 
 const LIMITS: Limits = Limits { max_in_flight: 4 };
-const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
-
-fn root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
-}
-
-fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
-}
-
-fn request_key() -> RequestKey {
-    root().request_key(CONNECTION)
-}
-
-fn response_key() -> ResponseKey {
-    root().response_key(CONNECTION)
-}
-
-fn connection_keys() -> ConnectionKeys {
-    root().keys(CONNECTION)
-}
 
 /// What answers one request as its worker does: its reply, and the id and
 /// hash its answer's MAC covers.
@@ -73,10 +56,6 @@ impl Answering {
         let answer = self.authenticated(answer).unwrap();
         server.answer(self.reply, answer);
     }
-}
-
-fn worker_keys() -> WorkerKeys {
-    WorkerKeys::new(voucher_key(), root())
 }
 
 /// Returns `sent` as its front forwards it, under a voucher for it as the

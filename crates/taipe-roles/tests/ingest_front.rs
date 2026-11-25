@@ -34,11 +34,12 @@ use taipe_wire::ingest::{self as wire, AppendFailure, Event, Failure, IngestClie
 use taipe_wire::noise::{ClientHandshake, HelloReader, ServerKey, ServerKeys, Transport};
 use zeroize::Zeroizing;
 
+pub mod keys;
 mod reported;
 mod support;
 
 use reported::Log;
-use support::{Arrivals, received};
+use support::{Arrivals, received, within_limit};
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const WRITER: IdentityId = IdentityId([7; 16]);
@@ -296,15 +297,6 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
     (Rc::new(front), registry, Running { served, driver })
 }
 
-/// Waits for `future`, failing the test if it takes longer than any read
-/// should, so that a connection the server never ends fails rather than
-/// hangs.
-async fn within_limit<T>(future: impl std::future::Future<Output = T>) -> T {
-    compio::time::timeout(Duration::from_secs(10), future)
-        .await
-        .expect("the server answers or ends the connection")
-}
-
 /// Returns whatever `stream` receives until it ends.
 async fn read_to_end(stream: &mut impl AsyncRead) -> Vec<u8> {
     let mut received = Vec::new();
@@ -335,6 +327,31 @@ async fn shake_at<S: AsyncRead + AsyncWrite>(
     timestamp: jiff::Timestamp,
 ) -> Collector<S> {
     shake_sending(stream, identity, timestamp, None).await
+}
+
+/// Heads a stalled collector queues, enough that their answers fill the
+/// front's socket.
+const FILLING: u64 = 400;
+
+/// Connects as `identity` from a socket whose front end has the smallest
+/// send buffer, with a client that sends any number of requests at once
+/// and has queued [`FILLING`] heads, so that the front's writes stall once
+/// the collector flushes them and reads nothing.
+async fn connect_stalled(arrivals: &Arrivals, identity: IdentityId) -> Collector<UnixStream> {
+    let (ours, theirs) = net::UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();
+    arrivals.arrive_on(theirs, 1);
+    let mut collector = shake_sending(
+        UnixStream::from_std(ours).unwrap(),
+        identity,
+        jiff::Timestamp::now(),
+        Some(u32::MAX),
+    )
+    .await;
+    for n in 0..FILLING {
+        collector.client.head(Path::new(&format!("/{n}"))).unwrap();
+    }
+    collector
 }
 
 /// Completes a handshake as [`shake_at`] does, with a client that sends up
@@ -1518,8 +1535,8 @@ impl Held {
             );
             let server = key_holder::Server::new(
                 keys,
-                support::ticket_key(),
-                support::connection_key_root(),
+                keys::ticket_key(),
+                keys::connection_key_root(),
                 CONFIG.limits(),
                 support::TTL,
             );
@@ -2301,7 +2318,7 @@ async fn expiring_acl() -> Client<Acl> {
             |request, reply| match request {
                 acl::Request::Authorize(authorize) => reply.answer(authorize, |authorize| {
                     let voucher = server.authorize_at(&authorize, Monotonic::now())?;
-                    Ok(support::voucher_key().issue(auth::Authorized {
+                    Ok(keys::voucher_key().issue(auth::Authorized {
                         expiry: 0,
                         ..voucher.authorized
                     }))
@@ -2409,7 +2426,7 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_ends_the_conn
 /// carries, MAC'd for its client.
 fn given(answer: wire::Answer, forwarded: &auth::Forwarded) -> ingest::Answered {
     let authorized = forwarded.voucher.authorized;
-    let key = support::connection_key_root().response_key(authorized.connection);
+    let key = keys::connection_key_root().response_key(authorized.connection);
     ingest::Answered::Authenticated(answer.authenticate(&key, authorized.id, &authorized.hash))
 }
 
@@ -2738,7 +2755,6 @@ async fn a_denied_request_its_worker_does_not_answer_is_unavailable_and_the_fron
 
 #[compio::test]
 async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_its_end_fenced() {
-    const FILLING: u64 = 400;
     let config = Config {
         max_connections: NonZeroUsize::MIN,
         ..CONFIG
@@ -2746,19 +2762,7 @@ async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_it
     let (stream, served) = worker();
     let (front, _running) = front_of(config, stream, served).await;
     let arrivals = listen(&front);
-    let (ours, theirs) = net::UnixStream::pair().unwrap();
-    rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();
-    arrivals.arrive_on(theirs, 1);
-    let mut draining = shake_sending(
-        UnixStream::from_std(ours).unwrap(),
-        WRITER,
-        jiff::Timestamp::now(),
-        Some(u32::MAX),
-    )
-    .await;
-    for n in 0..FILLING {
-        draining.client.head(Path::new(&format!("/{n}"))).unwrap();
-    }
+    let mut draining = connect_stalled(&arrivals, WRITER).await;
     draining.flush().await;
     compio::time::sleep(Duration::from_millis(300)).await;
     let mut cut = connect(&arrivals, WRITER).await;
@@ -2810,7 +2814,7 @@ fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<PathBuf>) 
                         return Ok(given(wire::Answer::Head(None), &head.forwarded));
                     }
                     let authorized = head.forwarded.voucher.authorized;
-                    let key = support::connection_key_root().response_key(authorized.connection);
+                    let key = keys::connection_key_root().response_key(authorized.connection);
                     let denied =
                         wire::Answer::Denied.authenticate(&key, authorized.id, &authorized.hash);
                     Ok(ingest::Answered::Denied(denied))
@@ -2878,7 +2882,6 @@ async fn holding_acl(
 
 #[compio::test]
 async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_unanswered() {
-    const FILLING: u64 = 400;
     let (acl, held, release) = holding_acl(FILLING + 1).await;
     let (stream, served, asks) = denying_worker();
     let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
@@ -2901,19 +2904,7 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
         .unwrap(),
     );
     let arrivals = listen(&front);
-    let (ours, theirs) = net::UnixStream::pair().unwrap();
-    rustix::net::sockopt::set_socket_send_buffer_size(&theirs, 1).unwrap();
-    arrivals.arrive_on(theirs, 1);
-    let mut collector = shake_sending(
-        UnixStream::from_std(ours).unwrap(),
-        WRITER,
-        jiff::Timestamp::now(),
-        Some(u32::MAX),
-    )
-    .await;
-    for n in 0..FILLING {
-        collector.client.head(Path::new(&format!("/{n}"))).unwrap();
-    }
+    let mut collector = connect_stalled(&arrivals, WRITER).await;
     collector.client.head(Path::new("/denied")).unwrap();
     collector.client.head(Path::new("/later")).unwrap();
     collector.flush().await;

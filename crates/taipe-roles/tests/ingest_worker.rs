@@ -26,18 +26,16 @@ use taipe_roles::ingest::{
     Answered, Append, Config, Deny, Fence, Head, Ingest, LogError, Service, Serving, Stored, Train,
     TrainError, Worker,
 };
-use taipe_wire::auth::{
-    Authenticated, Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Sent, VoucherKey,
-    WorkerKeys,
-};
+use taipe_wire::auth::{Authenticated, Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::ingest::{
     self as wire, AppendFailure, Budget, Event, Failure, IngestClient, IngestServer, Reason, Reply,
     Request,
 };
-use zeroize::Zeroizing;
 
+pub mod keys;
 mod reported;
 
+use keys::{connection_key_root, voucher_key};
 use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -96,15 +94,8 @@ fn after(head: log::Head, text: &[&str]) -> log::Append {
 const CEILING: u64 = 1 << 30;
 const CONNECTION: ConnectionId = ConnectionId([2; ConnectionId::LEN]);
 
-fn root() -> ConnectionKeyRoot {
-    ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]))
-}
-
-fn voucher_key() -> VoucherKey {
-    VoucherKey::new(Zeroizing::new([4; VoucherKey::LEN]))
-}
-
-static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
+static KEYS: LazyLock<WorkerKeys> =
+    LazyLock::new(|| WorkerKeys::new(voucher_key(), connection_key_root()));
 
 /// The worker as it serves its front, with the tests' keys and ceiling.
 trait Checked<'a> {
@@ -250,7 +241,7 @@ fn sent(send: impl FnOnce(&mut IngestClient)) -> Sent {
         line_ceiling: CEILING,
         max_in_flight: 1,
     };
-    let mut client = IngestClient::new(limits, root().keys(CONNECTION));
+    let mut client = IngestClient::new(limits, connection_key_root().keys(CONNECTION));
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
@@ -1848,11 +1839,14 @@ fn a_fence_voucher_gets_its_connections_end_fenced_carrying_the_fencing_hello() 
     server.fenced(Some(end.clone()));
     let mut out = Vec::new();
     server.drain_output(&mut out);
-    let mut client = IngestClient::new(limits, root().keys(CONNECTION));
+    let mut client = IngestClient::new(limits, connection_key_root().keys(CONNECTION));
     client.push(&out);
     assert_eq!(client.next_event().unwrap(), Some(Event::Fenced { hello }));
 
-    let mut other = IngestClient::new(limits, root().keys(ConnectionId([9; ConnectionId::LEN])));
+    let mut other = IngestClient::new(
+        limits,
+        connection_key_root().keys(ConnectionId([9; ConnectionId::LEN])),
+    );
     other.push(&out);
     assert!(other.next_event().is_err());
 }
