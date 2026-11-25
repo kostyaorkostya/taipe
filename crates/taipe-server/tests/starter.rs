@@ -76,7 +76,11 @@ async fn the_server_stores_appends_restarts_a_failed_group_and_stops_in_order() 
     for role in ["ingest-key-holder", "query-key-holder"] {
         assert!(exits.contains(&role), "{exits:?}");
     }
-    assert_eq!(exits.last(), Some(&"indexer"));
+    let indexer = exits.iter().position(|&role| role == "indexer").unwrap();
+    assert!(
+        exits[indexer + 1..].iter().all(|&role| role == "verifier"),
+        "{exits:?}"
+    );
     let refused: Vec<&serde_json::Value> = lines
         .iter()
         .filter(|line| {

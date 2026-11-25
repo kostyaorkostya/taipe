@@ -196,9 +196,9 @@ starter.
 - Stopping. The fronts stop accepting and drain for up to their
   `drain_timeout`, and the admin server stops with them; the workers,
   the ACL servers and the key holders follow, and the indexer once every
-  other process is down. The starter kills what remains 10 s past the
-  longer drain timeout, and at once on a second stop signal. systemd kills
-  what remains after `TimeoutStopSec=`.
+  other process but the verifier is down. The starter kills what remains
+  10 s past the longer drain timeout, and at once on a second stop
+  signal. systemd kills what remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/`, `control/` and
   `incoming/` under
   `data`. The databases need one host and a local file system.
