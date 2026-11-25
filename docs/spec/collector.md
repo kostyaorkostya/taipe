@@ -103,6 +103,13 @@ its head, which the server commits in the same transaction as the entries
 - It follows each request with a `Mac` under the request key of its
   connection's reply ([wire.md](wire.md)).
 
+## Busy servers
+
+After a `Failure` with `BUSY` the collector sends no request, and after an
+`End` with `BUSY` it does not connect, until the wait named in
+`retry_after_ms` has passed, held to at least 1 s and at most 60 s, without
+jitter ([wire.md](wire.md)).
+
 ## Fencing
 
 A connection fences its identity's connections whose hello is older

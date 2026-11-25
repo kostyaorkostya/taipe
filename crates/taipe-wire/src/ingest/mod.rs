@@ -83,9 +83,8 @@ pub enum Failure {
     Denied,
     Unavailable,
     Unsupported,
-    /// The server holds all it can; the collector sends nothing more on this
-    /// connection until it has every answer, and starts over after
-    /// `retry_after_ms`.
+    /// The server holds all it can, and asks the collector to wait
+    /// `retry_after_ms` before sending again.
     Busy {
         retry_after_ms: u32,
     },
@@ -113,8 +112,8 @@ pub enum Reason {
     Denied,
     Shutdown,
     Protocol,
-    /// The server has as many connections as it serves; the collector
-    /// connects again after `retry_after_ms`.
+    /// The server has as many connections as it serves, and asks the
+    /// collector to wait `retry_after_ms` before connecting again.
     Busy {
         retry_after_ms: u32,
     },

@@ -27,6 +27,9 @@ struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
     backoff: Duration,
+    /// The wait a busy server named, slept instead of the backoff before the
+    /// next dial.
+    busy: Option<Duration>,
 }
 
 struct Live {
@@ -46,6 +49,7 @@ impl Server {
             addresses,
             credential,
             backoff: Duration::ZERO,
+            busy: None,
         };
         let (live, limits) = dialer.dial().await;
         Self {
@@ -61,6 +65,16 @@ impl Server {
             .as_mut()
             .ok_or_else(|| UploadError::Ended("not connected".into()))
     }
+
+    /// Returns the error an `End` with `reason` stands for, and keeps the
+    /// wait a busy server named for the next dial.
+    fn ended(&mut self, reason: Reason) -> UploadError {
+        let error = UploadError::from(reason);
+        if let UploadError::Busy(wait) = error {
+            self.dialer.busy = Some(wait);
+        }
+        error
+    }
 }
 
 impl Dialer {
@@ -74,8 +88,9 @@ impl Dialer {
 
     async fn dial(&mut self) -> (Live, Limits) {
         loop {
-            if !self.backoff.is_zero() {
-                compio::time::sleep(Self::jittered(self.backoff)).await;
+            let wait = self.wait();
+            if !wait.is_zero() {
+                compio::time::sleep(wait).await;
             }
             match self.connect_any().await {
                 Ok((live, limits)) => {
@@ -149,6 +164,18 @@ impl Dialer {
             plain: Vec::new(),
         };
         Ok((live, limits))
+    }
+
+    /// Returns how long to wait before the next attempt, taking the wait a
+    /// busy server named if there is one.
+    fn wait(&mut self) -> Duration {
+        self.busy
+            .take()
+            .unwrap_or_else(|| Self::jittered(self.backoff))
+    }
+
+    fn named_wait(retry_after_ms: u32) -> Duration {
+        Duration::from_millis(retry_after_ms.into()).clamp(Self::BACKOFF_FIRST, Self::BACKOFF_MAX)
     }
 
     /// Returns the next backoff, about `wait` and jittered by half either
@@ -229,7 +256,7 @@ impl Upload for Server {
                     Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
                     Err(AppendFailure::Failure(failure)) => failure.try_into(),
                 },
-                Event::End(reason) => Err(reason.into()),
+                Event::End(reason) => Err(self.ended(reason)),
             }
         })
     }
@@ -256,7 +283,7 @@ impl Upload for Server {
                 if let Event::End(reason) = event {
                     return match reason {
                         Reason::Done => Ok(()),
-                        other => Err(other.into()),
+                        other => Err(self.ended(other)),
                     };
                 }
             }
@@ -270,7 +297,7 @@ impl TryFrom<Failure> for Answer {
     fn try_from(failure: Failure) -> Result<Self, UploadError> {
         match failure {
             Failure::Busy { retry_after_ms } => Ok(Self::Busy {
-                retry_after: Duration::from_millis(retry_after_ms.into()),
+                retry_after: Dialer::named_wait(retry_after_ms),
             }),
             Failure::Unavailable => Ok(Self::Busy {
                 retry_after: Server::UNAVAILABLE,
@@ -289,9 +316,7 @@ impl From<Reason> for UploadError {
         match reason {
             Reason::Fenced => Self::Fenced,
             Reason::Denied => Self::Denied,
-            Reason::Busy { retry_after_ms } => {
-                Self::Busy(Duration::from_millis(retry_after_ms.into()))
-            }
+            Reason::Busy { retry_after_ms } => Self::Busy(Dialer::named_wait(retry_after_ms)),
             other => Self::Ended(format!("the server ended the connection: {other:?}")),
         }
     }
@@ -323,6 +348,7 @@ impl From<ingest::Error> for UploadError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::time::Instant;
 
     use compio::net::TcpListener;
@@ -351,6 +377,7 @@ mod tests {
                 server_key: *server_key().public(),
             },
             backoff: Duration::ZERO,
+            busy: None,
         }
     }
 
@@ -442,6 +469,159 @@ mod tests {
             .expect("the collector connects");
         assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
         assert_eq!(dialer.backoff, Dialer::BACKOFF_FIRST);
+        serving.await.unwrap();
+    }
+
+    /// Dials for `period`, from `backoff` and with `busy` named, a server
+    /// that closes every connection before answering its hello, and returns
+    /// the dialer and how long after the start the server took each
+    /// connection.
+    async fn dial_closing(
+        backoff: Duration,
+        busy: Duration,
+        period: Duration,
+    ) -> (Dialer, Vec<Duration>) {
+        let (listener, address) = listener().await;
+        let mut dialer = dialer(address);
+        dialer.backoff = backoff;
+        dialer.busy = Some(busy);
+        let accepted = RefCell::new(Vec::new());
+        let started = Instant::now();
+        let closing = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+                accepted.borrow_mut().push(started.elapsed());
+            }
+        };
+        let dialing = futures_util::future::join(dialer.dial(), closing);
+        assert!(timeout(period, dialing).await.is_err());
+        (dialer, accepted.into_inner())
+    }
+
+    #[compio::test]
+    async fn a_dial_waits_the_named_wait_once_instead_of_the_backoff() {
+        let named = Duration::from_millis(100);
+        let (dialer, accepted) =
+            dial_closing(Dialer::BACKOFF_MAX, named, Duration::from_secs(1)).await;
+        assert_eq!(accepted.len(), 1);
+        assert!(accepted[0] >= named, "{accepted:?}");
+        assert_eq!(dialer.busy, None);
+    }
+
+    #[compio::test]
+    async fn a_failed_dial_after_a_named_wait_doubles_the_backoff_not_the_wait() {
+        let named = Duration::from_millis(100);
+        let (dialer, accepted) =
+            dial_closing(Dialer::BACKOFF_FIRST, named, Duration::from_millis(900)).await;
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(dialer.backoff, Dialer::BACKOFF_FIRST * 2);
+    }
+
+    #[test]
+    fn a_named_wait_within_the_backoffs_bounds_is_kept_and_one_outside_is_held_to_them() {
+        for (retry_after_ms, held) in [
+            (0, 1_000),
+            (999, 1_000),
+            (1_000, 1_000),
+            (5_000, 5_000),
+            (60_000, 60_000),
+            (60_001, 60_000),
+            (u32::MAX, 60_000),
+        ] {
+            assert_eq!(
+                Dialer::named_wait(retry_after_ms),
+                Duration::from_millis(held),
+                "{retry_after_ms} ms"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn a_busy_failure_naming_no_wait_or_a_huge_one_is_held_to_the_backoffs_bounds() {
+        let (listener, address) = listener().await;
+        let mut named = [0, u32::MAX].into_iter();
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server| {
+            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+                let Request::Head { reply, .. } = request else {
+                    panic!("the collector sent only heads");
+                };
+                let retry_after_ms = named.next().expect("the collector sent two heads");
+                server.answer_head(reply, Err(Failure::Busy { retry_after_ms }));
+            }
+        }));
+        let mut server = connect(address).await;
+        server.head(Path::new("/none")).unwrap();
+        server.head(Path::new("/huge")).unwrap();
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Dialer::BACKOFF_FIRST
+            }
+        );
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Dialer::BACKOFF_MAX
+            }
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    /// Returns what a collector takes from a server that ends its connection
+    /// as busy for `retry_after_ms`: the error, and the wait before its next
+    /// dial.
+    async fn ended_busy(retry_after_ms: u32) -> (UploadError, Duration) {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server| {
+            server.close(Reason::Busy { retry_after_ms });
+        }));
+        let mut server = connect(address).await;
+        server.head(Path::new("/head")).unwrap();
+        let error = server.answer().await.err().unwrap();
+        let wait = server.dialer.wait();
+        drop(server);
+        serving.await.unwrap();
+        (error, wait)
+    }
+
+    #[compio::test]
+    async fn a_busy_end_naming_no_wait_waits_exactly_the_least_backoff() {
+        let (error, wait) = ended_busy(0).await;
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_FIRST),
+            "{error}"
+        );
+        assert_eq!(wait, Dialer::BACKOFF_FIRST);
+    }
+
+    #[compio::test]
+    async fn a_busy_end_naming_a_huge_wait_waits_exactly_the_largest_backoff() {
+        let (error, wait) = ended_busy(u32::MAX).await;
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
+            "{error}"
+        );
+        assert_eq!(wait, Dialer::BACKOFF_MAX);
+    }
+
+    #[compio::test]
+    async fn a_busy_end_while_finishing_keeps_the_held_wait_for_the_next_dial() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server| {
+            server.close(Reason::Busy {
+                retry_after_ms: u32::MAX,
+            });
+        }));
+        let mut server = connect(address).await;
+        let error = server.finish().await.err().unwrap();
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
+            "{error}"
+        );
+        assert_eq!(server.dialer.wait(), Dialer::BACKOFF_MAX);
+        drop(server);
         serving.await.unwrap();
     }
 
