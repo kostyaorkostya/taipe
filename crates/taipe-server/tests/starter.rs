@@ -1265,6 +1265,32 @@ fn the_processes_run_off_huge_pages_with_small_arenas() {
 }
 
 #[test]
+fn no_process_dumps_core_or_can_raise_its_core_limit() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    let check = |name: &str, pid: u32| {
+        let filter = std::fs::read_to_string(format!("/proc/{pid}/coredump_filter")).unwrap();
+        assert_eq!(filter.trim(), "00000000", "{name}");
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .unwrap();
+        assert_eq!(
+            core.split_whitespace().collect::<Vec<_>>(),
+            ["Max", "core", "file", "size", "0", "0", "bytes"],
+            "{name}"
+        );
+    };
+    server.reported("starting", 1);
+    check("starter", server.starter.id());
+    for process in Process::VARIANTS.iter().filter(|&&p| p != Process::Backup) {
+        let name = process.name();
+        check(name, server.pid_of(name).cast_unsigned());
+    }
+}
+
+#[test]
 fn without_the_memory_controller_a_processs_private_memory_is_capped() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(

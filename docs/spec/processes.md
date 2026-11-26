@@ -116,6 +116,11 @@ of a run is the starter's own build, with a fresh address space
   ([ADR 0027](../decisions/0027-delegated-cgroup-and-the-kill-order.md)).
 - A process asks to be signalled when its parent dies and checks that its
   parent is the starter, so a dead starter takes its processes down.
+- Before it reads the configuration or a key, the starter sets its
+  `RLIMIT_CORE` to 0, soft and hard, and its `coredump_filter` to 0. Every
+  process inherits both, so none writes a core file, and a core-dump
+  program the kernel pipes a crash to regardless gets none of the
+  process's memory but the vDSO (core(5)).
 - The starter draws an incarnation id at random when it starts and hands
   it to every process it runs. Every channel hello carries it.
 - The starter reads the server's keys and refuses two that are the same.

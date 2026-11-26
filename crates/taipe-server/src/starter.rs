@@ -20,7 +20,7 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::param::page_size;
 use rustix::process::{
     Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getrlimit, pidfd_open, pidfd_send_signal,
-    prlimit,
+    prlimit, setrlimit,
 };
 use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
@@ -122,6 +122,10 @@ pub enum StartError {
 /// socket activation handed it, in `mode`, until it is
 /// told to stop, and returns how it ended.
 pub fn run(path: &Path, activated: Result<Inherited, InheritError>, mode: Mode) -> ExitCode {
+    if let Err(error) = forbid_core_dumps() {
+        report_failure(Role::Starter.name(), "cannot forbid core dumps", &error);
+        return ExitCode::FAILURE;
+    }
     let signals = match SignalFd::new(&[Signal::TERM.as_raw(), Signal::INT.as_raw()]) {
         Ok(signals) => signals,
         Err(error) => {
@@ -1517,6 +1521,21 @@ impl GroupKeys {
         getrandom::fill(&mut *key).map_err(io::Error::other)?;
         sealed_copy(name, &*key)
     }
+}
+
+/// Keeps this process and every one it starts from writing a core file, and
+/// a core-dump program the kernel pipes a core to regardless from getting
+/// any of their memory. Both settings are kept across fork and exec;
+/// `PR_SET_DUMPABLE` is not, and would hide a process's `/proc` from the
+/// starter where `/proc` is mounted with `hidepid`.
+fn forbid_core_dumps() -> io::Result<()> {
+    fs::write("/proc/self/coredump_filter", "0")?;
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    setrlimit(Resource::Core, none)?;
+    Ok(())
 }
 
 /// Returns a memfd named `name` holding `bytes`, sealed so that no process

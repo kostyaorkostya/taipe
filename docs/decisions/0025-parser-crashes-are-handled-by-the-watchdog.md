@@ -35,3 +35,11 @@ timeouts, and [spec/index.md](../spec/index.md) the placeholder doc.
   applied costs one more failure to find the entry again.
 - A failure while a batch is written, slow storage or an out-of-memory
   kill, is no entry's and costs no entry a skip.
+
+## Update, 2026-11-26
+
+No process of the server dumps core, so that a crash puts no key or log
+content in a crash report ([spec/processes.md](../spec/processes.md)). A
+parser's crash no longer leaves a core dump where it failed; a panic's
+message still goes to standard error, and the watchdog still finds the
+entry.

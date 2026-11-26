@@ -133,6 +133,14 @@ A leaked server key also lets whoever has it:
   keys
   ([ADR 0030](decisions/0030-previous-server-keys-by-trial-decryption.md)).
 
+### Reader of crash reports
+
+Gets none of the server's memory from a crash. No process of the server
+writes a core file, and a core-dump program the kernel pipes a crash to
+regardless gets the registers of the process's threads but none of its
+memory ([spec/processes.md](spec/processes.md)). Not defended: key
+material those registers held at the crash.
+
 ### Hostile or misconfigured tree on the agent host
 
 An agent can write anything beneath the collector's roots. The collector
