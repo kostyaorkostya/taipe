@@ -33,9 +33,10 @@ const END_WAIT: Duration = Duration::from_secs(2);
 /// The most the CLI waits in all, across retries, for a busy or unavailable
 /// server.
 const MOST_RETRY_WAIT: Duration = Duration::from_secs(30);
-/// The least each retry counts against [`MOST_RETRY_WAIT`], so that a
-/// server that names no wait cannot keep the CLI asking for ever.
-const LEAST_RETRY_WAIT: Duration = Duration::from_millis(250);
+/// The least the CLI waits before asking a busy server again, whatever wait
+/// it names: the least a server draws from the shortest
+/// `query.front.retry_after` it accepts.
+const LEAST_RETRY_WAIT: Duration = Duration::from_millis(500);
 /// How long the CLI waits before asking an unavailable server again, once.
 const UNAVAILABLE_WAIT: Duration = Duration::from_secs(1);
 
@@ -226,7 +227,7 @@ fn ask<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<A::Answer, Failed> {
             Outcome::Answered(answer) => return Ok(answer),
             Outcome::Refused(Failure::Busy { retry_after_ms })
             | Outcome::Ended(Reason::Busy { retry_after_ms }) => {
-                Duration::from_millis(retry_after_ms.into())
+                Duration::from_millis(retry_after_ms.into()).max(LEAST_RETRY_WAIT)
             }
             Outcome::Refused(Failure::Unavailable) if !unavailable => {
                 unavailable = true;
@@ -235,7 +236,7 @@ fn ask<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<A::Answer, Failed> {
             Outcome::Refused(failure) => return Err(Failed(failure_message(&failure))),
             Outcome::Ended(reason) => return Err(Failed(end_message(reason))),
         };
-        waited += wait.max(LEAST_RETRY_WAIT);
+        waited += wait;
         if waited > MOST_RETRY_WAIT {
             return Err(Failed(format!(
                 "the server stayed busy or unavailable for {} s; try again later",

@@ -235,12 +235,13 @@ What it promises beyond the help text:
   identity, a clock off by more than the freshness window, or an address
   that is not the query listener.
 - A request or connection refused as busy is sent again after the wait the
-  server named, for up to 30 seconds in all; one refused as unavailable
-  once, after a second. Every other failure is a line on standard error
-  saying what to do, such as narrowing a search that ran past its search
-  budget, which it does not send again. The line is the CLI's own for the
-  failure's reason, with text from the server only from a failure whose
-  `Mac` verified ([wire.md](wire.md)).
+  server named, held to at least half a second, for up to 30 seconds in
+  all; one refused as unavailable once, after a second. Every other
+  failure is a line on standard error saying what to do, such as
+  narrowing a search that ran past its search budget, which it does not
+  send again. The line is the CLI's own for the failure's reason, with
+  text from the server only from a failure whose `Mac` verified
+  ([wire.md](wire.md)).
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken

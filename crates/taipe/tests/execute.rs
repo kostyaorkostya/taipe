@@ -605,13 +605,37 @@ fn show_prints_the_named_entry_among_its_neighbours() {
 }
 
 #[test]
-fn a_server_busy_without_a_wait_is_asked_a_bounded_number_of_times() {
+fn a_server_busy_without_a_wait_is_asked_again_after_half_a_second() {
+    let mut fake = Fake::new([
+        Script::End(Reason::Busy { retry_after_ms: 0 }),
+        Script::Search(Err(Failure::Busy {
+            retry_after_ms: 499,
+        })),
+        Script::Search(Err(Failure::Busy {
+            retry_after_ms: 501,
+        })),
+        Script::Search(Ok(page(vec![hit(4, "refused")], None))),
+    ]);
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    assert_eq!(
+        fake.waited,
+        [
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            Duration::from_millis(501)
+        ]
+    );
+}
+
+#[test]
+fn a_server_busy_without_a_wait_is_asked_for_30_seconds_half_a_second_apart() {
     let busy = || Script::Search(Err(Failure::Busy { retry_after_ms: 0 }));
     let mut fake = Fake::new(std::iter::repeat_with(busy).take(1000));
     let ran = run(&mut fake, &["search", "refused"]);
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert!(ran.err.contains("busy"), "{}", ran.err);
-    assert!(fake.waited.len() <= 120, "{} attempts", fake.waited.len());
+    assert_eq!(fake.waited, [Duration::from_millis(500); 60]);
 }
 
 #[test]
