@@ -141,10 +141,15 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
-    /// refused, and [`ConfigError::Budget`] if a budget is shorter than
-    /// [`Self::least_budget`] or the search budget longer than its maximum.
+    /// refused, [`ConfigError::RetryAfterTooShort`] if the wait is below
+    /// [`Self::MIN_RETRY_AFTER`], and [`ConfigError::Budget`] if a budget is
+    /// shorter than [`Self::least_budget`] or the search budget longer than
+    /// its maximum.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
+        if self.retry_after < Self::MIN_RETRY_AFTER {
+            return Err(ConfigError::RetryAfterTooShort);
+        }
         let least = self.least_budget();
         if !(least..=self.max_search_budget).contains(&self.search_budget)
             || self.show_budget < least
@@ -228,6 +233,10 @@ impl Config {
         Duration::from_secs(1)
     }
 
+    /// The shortest wait a CLI refused as busy is told: the least drawn
+    /// from it, half of it, is the least a CLI waits whatever it is told.
+    pub const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
+
     fn default_idle_timeout() -> Duration {
         Duration::from_secs(30)
     }
@@ -244,6 +253,13 @@ pub enum ConfigError {
          and show_budget must be at least twice min_run"
     )]
     Budget,
+    #[error(
+        "query.front.retry_after must be at least {least:#}, so that no wait drawn from it is \
+         shorter than a CLI waits anyway",
+        least = jiff::SignedDuration::try_from(Config::MIN_RETRY_AFTER)
+            .expect("the least wait fits a signed duration")
+    )]
+    RetryAfterTooShort,
 }
 
 /// Serves query CLIs' connections, passing their requests, once the ACL

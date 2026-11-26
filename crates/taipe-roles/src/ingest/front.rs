@@ -111,6 +111,11 @@ impl Config {
         Duration::from_secs(5)
     }
 
+    /// The shortest wait a collector refused as busy is told: the least
+    /// drawn from it, half of it, is the least a collector waits whatever
+    /// it is told.
+    pub const MIN_RETRY_AFTER: Duration = Duration::from_secs(2);
+
     /// Returns the limits each reply announces.
     #[must_use]
     pub fn limits(&self) -> ingest::Limits {
@@ -126,15 +131,20 @@ impl Config {
     ///
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
     /// refused, [`ConfigError::CeilingTooSmall`] if the line ceiling is
-    /// below [`ingest::MIN_LINE_CEILING`], and [`ConfigError::BudgetTooSmall`]
-    /// if the memory budget cannot hold two connections' windows of the
-    /// largest requests: alone, a connection's fair part is half the budget,
-    /// so a lone collector could not fill its window, and one request past
-    /// the budget is refused as busy every time it is sent.
+    /// below [`ingest::MIN_LINE_CEILING`], [`ConfigError::RetryAfterTooShort`]
+    /// if the wait is below [`Self::MIN_RETRY_AFTER`], and
+    /// [`ConfigError::BudgetTooSmall`] if the memory budget cannot hold two
+    /// connections' windows of the largest requests: alone, a connection's
+    /// fair part is half the budget, so a lone collector could not fill its
+    /// window, and one request past the budget is refused as busy every time
+    /// it is sent.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
         if self.line_ceiling.get() < ingest::MIN_LINE_CEILING {
             return Err(ConfigError::CeilingTooSmall);
+        }
+        if self.retry_after < Self::MIN_RETRY_AFTER {
+            return Err(ConfigError::RetryAfterTooShort);
         }
         if self.memory_budget
             < self
@@ -162,6 +172,13 @@ pub enum ConfigError {
         "ingest.front.memory_budget must hold at least two whole windows of the largest requests"
     )]
     BudgetTooSmall,
+    #[error(
+        "ingest.front.retry_after must be at least {least:#}, so that no wait drawn from it is \
+         shorter than a collector waits anyway",
+        least = jiff::SignedDuration::try_from(Config::MIN_RETRY_AFTER)
+            .expect("the least wait fits a signed duration")
+    )]
+    RetryAfterTooShort,
 }
 
 /// Serves collectors' connections, passing their requests, once the ACL

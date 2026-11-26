@@ -435,6 +435,7 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - A CLI past the cap on connections, in all or for its identity,
   completes its handshake and gets `End` with `BUSY` and a wait. There is
   no cap for a topic.
+- The waits in `retry_after_ms` are drawn as for ingest.
 - `PROTOCOL` covers: a message over the limit or without a known body, an
   id that does not increase, a digest that is not 32 bytes, a request
   without a field it must have, and a `Mac` that breaks a rule of Request

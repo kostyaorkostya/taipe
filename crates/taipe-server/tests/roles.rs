@@ -916,6 +916,40 @@ fn each_front_is_handed_its_services_ttl() {
 }
 
 #[test]
+fn a_retry_after_below_twice_what_its_clients_wait_anyway_is_refused() {
+    let config = |service: &str, wait: &str| {
+        server_config(&format!(
+            "{LEAST}[{service}.front]\nretry_after = \"{wait}\"\n"
+        ))
+        .unwrap()
+        .validate()
+    };
+    assert!(config("ingest", "2s").is_ok());
+    let refused = config("ingest", "1999ms");
+    assert!(matches!(
+        refused,
+        Err(ConfigError::IngestFront(
+            front::ConfigError::RetryAfterTooShort
+        ))
+    ));
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("at least 2s,"), "{message}");
+    assert!(config("query", "1s").is_ok());
+    let refused = config("query", "999ms");
+    assert!(matches!(
+        refused,
+        Err(ConfigError::QueryFront(
+            query::front::ConfigError::RetryAfterTooShort
+        ))
+    ));
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("at least 1s,"), "{message}");
+    let defaults = server_config(LEAST).unwrap();
+    assert_eq!(defaults.ingest.front.retry_after, Duration::from_secs(5));
+    assert_eq!(defaults.query.front.retry_after, Duration::from_secs(1));
+}
+
+#[test]
 fn a_line_ceiling_below_the_floor_is_refused() {
     let config = |ceiling: u64| {
         server_config(&format!(
