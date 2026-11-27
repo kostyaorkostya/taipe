@@ -302,13 +302,13 @@ fn serve_two(rest: &[u8]) {
         fuzz: 0,
         ingest: 0,
     };
-    let (front, other) = Share::split(0.5).unwrap();
+    let (fuzz_share, ingest_share) = Share::split(0.5).unwrap();
     let mut channels = Channels::new();
     let fuzz = channels
-        .bind::<Fuzz>(INCARNATION, front, None, MAX)
+        .bind::<Fuzz>(INCARNATION, fuzz_share, None, MAX)
         .unwrap();
     let ingest = channels
-        .bind::<Ingest>(INCARNATION, other, None, MAX)
+        .bind::<Ingest>(INCARNATION, ingest_share, None, MAX)
         .unwrap();
     let mut fed = Fed {
         fuzz,
@@ -351,13 +351,7 @@ fn serve_two(rest: &[u8]) {
 /// payloads to frame (bit 3) rather than the raw stream, and the read size in
 /// bits 4–7. Payloads are each prefixed with a little-endian `u16` length.
 fn stream<P: Protocol>(control: u8, rest: &[u8]) -> Stream {
-    let mut input = Vec::new();
-    write_frame(&mut input, MAX, |out| {
-        out.extend_from_slice(&INCARNATION.0);
-        out.extend_from_slice(P::NAME.as_bytes());
-        Ok(())
-    })
-    .unwrap();
+    let mut input = hello::<P>();
     if control & 8 == 0 {
         input.extend_from_slice(rest);
     } else {
