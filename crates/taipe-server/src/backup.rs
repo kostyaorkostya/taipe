@@ -13,9 +13,11 @@ use taipe_core::log::section::Section;
 use taipe_core::log::{Lsn, TopicId};
 use taipe_core::registry::{OperationId, RegistryRead};
 use taipe_core::search::Readers;
+use taipe_ipc::PollClient;
 use taipe_proto::backup::v1::record;
 use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::Handover;
+use taipe_roles::ingest::backup::Backup as Channel;
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
 use taipe_wire::admin::Reason;
 use taipe_wire::backup::{BackupAnswer, BackupRequest, BackupServer, Failure};
@@ -35,20 +37,24 @@ const RECORD_OVERHEAD: u64 = 8 << 10;
 /// Serves `listener` with the logs and the control database under `data`,
 /// whose entries keep at most `line_ceiling` bytes, until `stop` turns
 /// readable. Hands what a store holds to the ingest worker as `batching`
-/// says, after emptying what an earlier run left.
+/// says, after emptying what an earlier run left. Sends its channel hello
+/// on `worker` and holds it while it serves, as the ingest worker's serving
+/// ends when it closes.
 ///
 /// # Errors
 ///
-/// Returns the error of waiting on `listener` or `stop`, or of accepting a
-/// connection other than one that passes.
+/// Returns the error of sending the channel hello, of waiting on `listener`
+/// or `stop`, or of accepting a connection other than one that passes.
 pub fn backup(
     data: &Path,
     listener: &UnixListener,
+    mut worker: PollClient<Channel>,
     line_ceiling: u64,
     batching: Batching,
     stop: impl AsFd,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
+    worker.flush().map_err(io::Error::other)?;
     let mut readers = SqliteReaders::one_log_at_a_time(data);
     let mut registry = SqliteRegistryReader::new(data);
     let mut handover = DirectoryHandover::new(data);

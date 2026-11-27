@@ -273,13 +273,13 @@ impl Child {
     fn run_backup(mut self) -> Result<(), ChildError> {
         let listener = self.fds.take_unix_listener(fds::LISTENER)?;
         let worker = self.fds.take_stream(fds::WORKER)?;
-        let mut worker =
+        let worker =
             PollClient::<Backup>::new(worker, None, self.incarnation, self.config.ingest_frame())?;
-        worker.flush()?;
         let ceiling = self.config.ingest.front.line_ceiling.get();
         crate::backup(
             &self.config.data,
             &listener,
+            worker,
             ceiling,
             self.config.backup,
             &self.control,

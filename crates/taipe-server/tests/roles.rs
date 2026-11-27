@@ -22,10 +22,12 @@ use taipe_core::registry::{Access, Capabilities, Change, OperationId, PublicKey,
 use taipe_core::search::{Interrupt, Query, Search as _};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{
-    CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol, Stream, SystemClock,
+    CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, PollClient, Protocol, Stream,
+    SystemClock,
 };
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
+use taipe_roles::backup::Batching;
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::backup::{Backup, Finish};
@@ -330,6 +332,45 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
 
 /// Bounds a call or a join that a test waits on.
 const WAIT: Duration = Duration::from_secs(10);
+
+#[test]
+fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops() {
+    let data = TempDir::new().unwrap();
+    let listener = net::UnixListener::bind(data.path().join("backup.sock")).unwrap();
+    let (mut ours, theirs) = net::UnixStream::pair().unwrap();
+    let (mut stopper, stop) = net::UnixStream::pair().unwrap();
+    let at = data.path().to_owned();
+    let served = thread::spawn(move || {
+        let worker = PollClient::<Backup>::new(theirs, None, INCARNATION, MAX_FRAME).unwrap();
+        taipe_server::backup(&at, &listener, worker, 1 << 20, Batching::default(), stop)
+    });
+
+    let mut expected = Vec::new();
+    write_frame(&mut expected, MAX_FRAME, |out| {
+        out.extend_from_slice(&INCARNATION.0);
+        out.extend_from_slice(Backup::NAME.as_bytes());
+        Ok(())
+    })
+    .unwrap();
+    ours.set_read_timeout(Some(WAIT)).unwrap();
+    let mut hello = vec![0; expected.len()];
+    ours.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, expected);
+    ours.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let held = ours.read(&mut [0; 1]).unwrap_err();
+    assert_eq!(held.kind(), std::io::ErrorKind::WouldBlock, "{held}");
+
+    stopper.write_all(&[0]).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !served.is_finished() {
+        assert!(Instant::now() < deadline, "the backup server did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+    served.join().unwrap().unwrap();
+    ours.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!(ours.read(&mut [0; 1]).unwrap(), 0);
+}
 
 #[compio::test]
 async fn ingest_serves_the_backup_server_beside_its_front_until_either_closes() {
