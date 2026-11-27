@@ -220,6 +220,36 @@ message types are in `crates/taipe-roles`.
   is still answered, and the client then shuts its writing half, which the
   server reads as the end. Deadlines bound that drain.
 
+### Serving several channels
+
+A process may serve the server end of several channels on one thread
+(`Channels` in `crates/taipe-ipc`). Each channel keeps every rule above,
+its own cancels table and its own frame limit.
+
+- Each channel is bound to its protocol and that protocol's handler when
+  serving starts. Nothing a channel carries selects either: a frame that
+  does not decode as a request of the channel's protocol fails the
+  channel, and no handler sees it.
+- Each channel has a share of the process's time, given when serving
+  starts, and a charge, zero at the start. A request runs whole, and its
+  run time, measured from before its decoding to after its answer's
+  encoding, is added to its channel's charge divided by the channel's
+  share. Whatever a request does, a training included, is charged to its
+  channel.
+- A channel has a request waiting from the first byte of its frame. Among
+  the channels with one waiting, the process runs next the one with the
+  lowest charge, ties going to the channel bound first. If that request's
+  frame is still arriving, the process waits for it and runs nothing else
+  meanwhile.
+- Before it chooses, the process raises the charge of each channel with
+  nothing waiting to the lowest charge of those waiting, if it is below.
+  A charge is never lowered, so a channel banks no credit while it has
+  nothing waiting.
+- The process's own work between requests, such as the ingest worker's
+  periodic work, is charged to no channel.
+- Serving ends when any channel ends or fails. Requests read on the other
+  channels are left unanswered.
+
 ### Cancels table
 
 A channel may have a cancels table: memory in a memfd that both ends map,
@@ -557,8 +587,10 @@ answered as before it; on the query listener it is answered as
 
 ## What a front keeps toward its worker
 
-A worker answers the requests of one channel one at a time, in the order
-they arrive, for every topic.
+A worker answers the requests of each of its channels one at a time, in
+the order they arrive on it, for every topic, and shares its time between
+its channels as [Serving several channels](#serving-several-channels)
+states.
 
 The ingest front:
 
