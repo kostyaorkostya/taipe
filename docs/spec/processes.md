@@ -263,13 +263,14 @@ rules below state.
   waiting at every choice, and let the other's last run time be zero if
   it has not run. A request that arrives on the other with none before it
   waiting runs once the process has run at most: the busy channel's
-  request running when it arrives, if any; requests of the busy channel
-  whose run times sum to less than the other's last run time times the
-  busy channel's share over the other's; and one more of them. The wait
-  also holds the writing of each of these requests' answers; the rest of
-  the message of each that was still arriving when it was chosen; and the
-  process's own work under way when the request arrives, after each of
-  these, and while it waits for a message. The same bounds the wait between two runs on the other channel
+  request running, or whose answer is being written, when it arrives, if
+  any; requests of the busy channel whose run times sum to less than the
+  other's last run time times the busy channel's share over the other's;
+  and one more of them. The wait also holds the writing of each of these
+  requests' answers; the rest of the message of each that was still
+  arriving when it was chosen; and the process's own work under way when
+  the request arrives, after each of these, and while it waits for a
+  message. The same bounds the wait between two runs on the other channel
   while it has a request waiting throughout, the first of the two being
   its last run. For the ingest worker, this bounds the wait the backup
   server's requests add to a collector's request on the front's channel
