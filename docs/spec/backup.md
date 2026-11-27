@@ -372,9 +372,9 @@ mode ([operations.md](../operations.md),
   no other log for the topic
   ([registry.md](registry.md#deleting-a-topic)).
 - An unarchiving completed before its log is in place leaves the topic
-  stranded, live with no log, and it stays so. An admin client that does
-  not wait for the backup server's answer, or a backup server that
-  answers falsely, can complete it so.
+  stranded, and it stays so. An admin client that does not wait for the
+  backup server's answer, or a backup server that answers falsely, can
+  complete it so.
 - An append or a head request to a stranded topic fails as unavailable,
   and the ingest worker reports it as an error. A search or a show of it
   fails as unavailable ([search.md](search.md#refusals)), and so does a

@@ -255,8 +255,8 @@ starter.
   the archive file's entries are stored and end where the registry says,
   and is then read, searched and written as before. An unarchiving that
   is interrupted or fails leaves the topic archived. One completed without
-  its log in place leaves the topic stranded, live with no log, which the
-  ingest worker reports; restore an earlier backup or delete the topic
+  its log in place leaves the topic stranded, which the ingest worker
+  reports; restore an earlier backup or delete the topic
   ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
