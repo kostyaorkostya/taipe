@@ -23,7 +23,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId, Monotonic, SystemClock};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
@@ -218,11 +218,15 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
         Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
             .serve(
-                &mut theirs,
+                ingest::Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
                 &support::worker_keys(),
                 CONFIG.line_ceiling.get(),
                 INCARNATION,
                 MAX_FRAME,
+                &SystemClock,
             )
             .unwrap();
         logs

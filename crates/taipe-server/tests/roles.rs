@@ -21,20 +21,22 @@ use taipe_core::log::{
 use taipe_core::registry::{Access, Capabilities, Change, OperationId, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search as _};
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol};
+use taipe_ipc::{
+    CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol, Stream, SystemClock,
+};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::backup::{Backup, Finish};
 use taipe_roles::ingest::front::{self, Listener, Source};
-use taipe_roles::ingest::{Append, Head, Ingest};
+use taipe_roles::ingest::{Append, Channels, Head, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontConfig, FrontError, IndexerConfig,
     IngestConfig, IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels,
-    ServerConfig, indexer, ingest, ingest_front, ingest_restoring, query_front,
+    RunError, ServerConfig, indexer, ingest, ingest_front, ingest_restoring, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -88,6 +90,21 @@ fn ingest_worker_config(data: &Path) -> IngestConfig {
         ingest: ingest_config(),
         line_ceiling: front::Config::default().line_ceiling.get(),
     }
+}
+
+/// Runs the ingest worker as [`ingest`] does, on `front` and `backup`, by
+/// the system's clock.
+fn ingest_on(
+    config: IngestConfig,
+    front: &mut net::UnixStream,
+    backup: Option<&mut net::UnixStream>,
+    keys: &WorkerKeys,
+) -> Result<(), RunError> {
+    let channels = Channels {
+        front,
+        backup: backup.map(|backup| backup as &mut dyn Stream),
+    };
+    ingest(config, channels, keys, INCARNATION, MAX_FRAME, &SystemClock)
 }
 
 fn register(data: &Path, topic: TopicId) -> SqliteRegistry {
@@ -271,16 +288,7 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         line_ceiling: front::Config::default().line_ceiling.get(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        ingest(
-            config,
-            &mut theirs,
-            None,
-            &worker_keys(),
-            INCARNATION,
-            MAX_FRAME,
-        )
-    });
+    let server = thread::spawn(move || ingest_on(config, &mut theirs, None, &worker_keys()));
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -331,13 +339,11 @@ async fn ingest_serves_the_backup_server_beside_its_front_until_either_closes() 
     let (front_ours, mut front_theirs) = net::UnixStream::pair().unwrap();
     let (backup_ours, mut backup_theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
-        ingest(
+        ingest_on(
             config,
             &mut front_theirs,
             Some(&mut backup_theirs),
             &worker_keys(),
-            INCARNATION,
-            MAX_FRAME,
         )
     });
     let (front, front_driver) = Client::<Ingest>::connect(
@@ -405,8 +411,9 @@ async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_restores_m
         }
         let config = ingest_worker_config(data.path());
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-        let server =
-            thread::spawn(move || ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME));
+        let server = thread::spawn(move || {
+            ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &SystemClock)
+        });
         let (backup, driver) =
             Client::<Backup>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
                 .await
@@ -440,16 +447,7 @@ async fn ingest_creates_and_removes_logs_as_the_registry_says() {
     let mut registry = register(data.path(), TOPIC);
     let config = ingest_worker_config(data.path());
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        ingest(
-            config,
-            &mut theirs,
-            None,
-            &worker_keys(),
-            INCARNATION,
-            MAX_FRAME,
-        )
-    });
+    let server = thread::spawn(move || ingest_on(config, &mut theirs, None, &worker_keys()));
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -1470,16 +1468,8 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
 
     let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
     let ingest_config = ingest_worker_config(data.path());
-    let worker = thread::spawn(move || {
-        ingest(
-            ingest_config,
-            &mut worker_theirs,
-            None,
-            &worker_keys(),
-            INCARNATION,
-            MAX_FRAME,
-        )
-    });
+    let worker =
+        thread::spawn(move || ingest_on(ingest_config, &mut worker_theirs, None, &worker_keys()));
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
     let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
     let acl_server = thread::spawn(move || {
@@ -1814,16 +1804,7 @@ async fn front_beside(
         let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
         let config = ingest_worker_config(data.path());
         let checks = worker_keys();
-        let worker = thread::spawn(move || {
-            ingest(
-                config,
-                &mut worker_theirs,
-                None,
-                &checks,
-                INCARNATION,
-                MAX_FRAME,
-            )
-        });
+        let worker = thread::spawn(move || ingest_on(config, &mut worker_theirs, None, &checks));
         let channels = IngestFrontChannels {
             worker: UnixStream::from_std(worker_ours).unwrap(),
             acl,

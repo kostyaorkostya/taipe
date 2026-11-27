@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -9,7 +8,9 @@ use taipe_core::log::{
     section::{self, Section},
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
-use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, SystemClock, Tick};
+use taipe_ipc::{
+    Clock, Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, Stream, Tick,
+};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -106,6 +107,45 @@ pub struct Worker<'a> {
     /// The section whose log the backup channel's calls last moved into
     /// place.
     moved: Option<Open>,
+    backup_share: BackupShare,
+}
+
+/// The channels the ingest worker serves outside restore mode: its front's,
+/// and the backup server's when one runs.
+pub struct Channels<'s> {
+    pub front: &'s mut dyn Stream,
+    pub backup: Option<&'s mut dyn Stream>,
+}
+
+/// The peer at the other end of one of the ingest worker's channels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Peer {
+    Front,
+    Backup,
+}
+
+impl Peer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Backup => "backup server",
+        }
+    }
+}
+
+/// How serving failed, and on which peer's channel if not in a tick.
+#[derive(Debug, thiserror::Error)]
+#[error("{}{error}", peer.map_or(String::new(), |peer| format!("the {}'s channel: ", peer.name())))]
+pub struct ServeError {
+    pub peer: Option<Peer>,
+    #[source]
+    pub error: taipe_ipc::Error,
+}
+
+impl ServeError {
+    fn on(peer: Option<Peer>, error: taipe_ipc::Error) -> Self {
+        Self { peer, error }
+    }
 }
 
 /// A section of an operation that the backup channel's calls store into.
@@ -235,6 +275,7 @@ impl<'a> Worker<'a> {
             rules: RedactionRules::new(config.rules)?,
             failed_trainings: HashMap::new(),
             every: config.sync,
+            backup_share: config.backup_share,
             synced: None,
             busy: false,
             storing: None,
@@ -293,28 +334,57 @@ impl<'a> Worker<'a> {
         self
     }
 
-    /// Answers the ingest front's requests on `stream` until it closes, as
-    /// [`Self::serving`] with `keys` and `line_ceiling` does, and ticks after
-    /// each request and whenever [`next_tick`](Self::next_tick) comes due.
+    /// Answers the requests on `channels` as [`Self::serving`] with `keys`
+    /// and `line_ceiling` does, sharing its time between them by its
+    /// `backup_share`, and ticks after each request and whenever
+    /// [`next_tick`](Self::next_tick) comes due, measuring with `clock`.
+    /// Returns which channel's peer closed it, which ends serving.
     ///
     /// # Errors
     ///
-    /// Returns the error [`Server::channel`] fails with if our hello exceeds
-    /// `max_frame`, and the one [`Server::serve`] fails with.
+    /// Returns, with the channel it failed on, the error [`Server::channel`]
+    /// fails with if our channel hello exceeds `max_frame`, and the one
+    /// [`Server::serve`] fails with.
     pub fn serve(
         &mut self,
-        stream: &mut (impl Read + Write + std::os::fd::AsFd),
+        channels: Channels<'_>,
         keys: &WorkerKeys,
         line_ceiling: u64,
         incarnation: IncarnationId,
         max_frame: usize,
-    ) -> Result<(), taipe_ipc::Error> {
-        let mut server = Server::new(&SystemClock);
-        server.channel::<Ingest>(stream, incarnation, Share::WHOLE, None, max_frame)?;
+        clock: &dyn Clock,
+    ) -> Result<Peer, ServeError> {
+        let mut server = Server::new(clock);
+        let on = |peer| move |error| ServeError::on(Some(peer), error);
+        let (front_share, backup_share) = match channels.backup {
+            Some(_) => {
+                let (front, backup) = self.backup_share.shares();
+                (front, Some(backup))
+            }
+            None => (Share::WHOLE, None),
+        };
+        server
+            .channel::<Ingest>(channels.front, incarnation, front_share, None, max_frame)
+            .map_err(on(Peer::Front))?;
+        let backup = channels
+            .backup
+            .zip(backup_share)
+            .map(|(backup, share)| {
+                server.channel::<Backup>(backup, incarnation, share, None, max_frame)
+            })
+            .transpose()
+            .map_err(on(Peer::Backup))?;
+        let peer = |channel| {
+            if Some(channel) == backup {
+                Peer::Backup
+            } else {
+                Peer::Front
+            }
+        };
         server
             .serve(&mut self.serving(keys, line_ceiling))
-            .map(drop)
-            .map_err(|failed| *failed.error)
+            .map(|ended| peer(ended.channel))
+            .map_err(|failed| ServeError::on(failed.channel.map(peer), *failed.error))
     }
 
     /// Returns the worker as it serves its front: it runs a request the

@@ -13,10 +13,11 @@ use taipe_core::log::{
 };
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_core::search::MemoryReaders;
+use taipe_ipc::SystemClock;
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
-use taipe_roles::ingest::{BackupShare, Config, Taken, Worker};
+use taipe_roles::ingest::{BackupShare, Channels, Config, Peer, ServeError, Taken, Worker};
 use taipe_wire::backup::{BackupAnswer, Failure};
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -1596,7 +1597,11 @@ fn a_served_worker_with_an_idle_front_takes_batches_before_its_sync() {
             ..config()
         };
         let mut worker = Worker::new(&mut logs, &mut reader, &mut batches, config).unwrap();
-        let ended = worker.serve(&mut theirs, &keys, 1 << 20, incarnation, 1 << 20);
+        let channels = Channels {
+            front: &mut theirs,
+            backup: None,
+        };
+        let ended = worker.serve(channels, &keys, 1 << 20, incarnation, 1 << 20, &SystemClock);
         done.send(ended.map_err(|error| error.to_string())).unwrap();
     });
     let mut hello = Vec::new();
@@ -1626,7 +1631,7 @@ fn a_served_worker_with_an_idle_front_takes_batches_before_its_sync() {
 
     front.shutdown(std::net::Shutdown::Write).unwrap();
     let ended = served.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(ended, Ok(()));
+    assert_eq!(ended, Ok(Peer::Front));
 }
 
 #[test]
@@ -1646,11 +1651,15 @@ fn a_served_worker_fails_with_its_channel() {
         Worker::new(&mut logs, &mut reader, &mut handover, config())
             .unwrap()
             .serve(
-                &mut theirs,
+                Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
                 &keys,
                 1 << 20,
                 taipe_ipc::IncarnationId([5; 32]),
                 max_frame,
+                &SystemClock,
             )
     };
     let mut hello = Vec::new();
@@ -1662,11 +1671,17 @@ fn a_served_worker_fails_with_its_channel() {
     .unwrap();
     assert!(matches!(
         serve(&hello, 1 << 20),
-        Err(taipe_ipc::Error::Mismatch { .. })
+        Err(ServeError {
+            peer: Some(Peer::Front),
+            error: taipe_ipc::Error::Mismatch { .. }
+        })
     ));
     assert!(matches!(
         serve(&hello, 10),
-        Err(taipe_ipc::Error::TooLarge { max: 10, .. })
+        Err(ServeError {
+            peer: Some(Peer::Front),
+            error: taipe_ipc::Error::TooLarge { max: 10, .. }
+        })
     ));
 }
 

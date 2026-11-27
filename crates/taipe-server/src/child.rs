@@ -16,10 +16,10 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
-use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream, SystemClock};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
-use taipe_roles::ingest::backup::Backup;
+use taipe_roles::ingest::{self, backup::Backup};
 use taipe_roles::key_holder;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
@@ -235,9 +235,6 @@ impl Child {
         }
     }
 
-    /// Runs the ingest worker: in restore mode on the backup server's
-    /// channel alone, else on its front's and on the backup server's when
-    /// one runs.
     fn run_ingest_worker(mut self) -> Result<(), ChildError> {
         let frame = self.config.ingest_frame();
         if self.mode == Mode::Restore {
@@ -247,6 +244,7 @@ impl Child {
                 &mut backup,
                 self.incarnation,
                 frame,
+                &SystemClock,
             )?;
             return Ok(());
         }
@@ -257,13 +255,17 @@ impl Child {
         } else {
             None
         };
+        let channels = ingest::Channels {
+            front: &mut front,
+            backup: backup.as_mut().map(|backup| backup as &mut dyn Stream),
+        };
         crate::ingest(
             self.config.into_ingest_worker(),
-            &mut front,
-            backup.as_mut(),
+            channels,
             &keys,
             self.incarnation,
             frame,
+            &SystemClock,
         )?;
         Ok(())
     }

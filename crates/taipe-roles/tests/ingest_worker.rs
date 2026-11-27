@@ -19,10 +19,11 @@ use taipe_core::log::{
 
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId, Monotonic, SystemClock};
 use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::handover::MemoryHandover;
+use taipe_roles::ingest::Channels;
 use taipe_roles::ingest::{
     Answered, Append, BackupShare, Config, Deny, Fence, Head, Ingest, LogError, Service, Serving,
     Stored, Train, TrainError, Worker,
@@ -890,7 +891,19 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
         let mut handover = MemoryHandover::default();
         let served = Worker::new(&mut logs, &mut registry, &mut handover, config())
             .unwrap()
-            .serve(&mut theirs, &KEYS, CEILING, INCARNATION, MAX_FRAME);
+            .serve(
+                Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
+                &KEYS,
+                CEILING,
+                INCARNATION,
+                MAX_FRAME,
+                &SystemClock,
+            )
+            .map(drop)
+            .map_err(|failed| failed.error);
         (logs, served)
     });
     (UnixStream::from_std(ours).unwrap(), server)
@@ -1218,7 +1231,19 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
         let mut handover = MemoryHandover::default();
         let served = Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()
-            .serve(&mut theirs, &KEYS, CEILING, INCARNATION, MAX_FRAME);
+            .serve(
+                Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
+                &KEYS,
+                CEILING,
+                INCARNATION,
+                MAX_FRAME,
+                &SystemClock,
+            )
+            .map(drop)
+            .map_err(|failed| failed.error);
         (logs, served)
     });
     let (client, driver) =
