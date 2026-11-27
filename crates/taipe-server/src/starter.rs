@@ -176,7 +176,8 @@ struct Shared {
 enum Asked {
     AtOnce,
     /// Once the ingest front is down, so that the ingest worker serves the
-    /// front until it has drained.
+    /// front until it has drained; at once in restore mode, which runs no
+    /// ingest front.
     AfterIngestFront,
     /// Once every process but the verifier is down.
     Last,
@@ -185,12 +186,11 @@ enum Asked {
 }
 
 impl Asked {
-    fn of(process: Process, mode: Mode) -> Self {
+    fn of(process: Process) -> Self {
         match process {
             Process::IngestFront | Process::QueryFront | Process::Admin | Process::Verifier => {
                 Self::AtOnce
             }
-            Process::Backup if mode == Mode::Restore => Self::AtOnce,
             Process::Backup => Self::AfterIngestFront,
             Process::Indexer => Self::Last,
             Process::IngestWorker
@@ -256,6 +256,7 @@ struct Member {
     /// Whether the starter sent it SIGKILL, so that it waits for it to go
     /// rather than kill it again.
     killed: bool,
+    asked: bool,
     oom_kills_at_spawn: u64,
 }
 
@@ -268,8 +269,6 @@ struct Starter {
     /// While stopping, the time past which the processes left are killed,
     /// until they are.
     stop_deadline: Option<Instant>,
-    indexer_stopped: bool,
-    backup_stopped: bool,
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
     /// Outlives each verifier, so that the next passes over the entry one
@@ -387,8 +386,6 @@ impl Starter {
             groups,
             stopping: false,
             stop_deadline: None,
-            indexer_stopped: false,
-            backup_stopped: false,
             watchdog: Supervisor::new()?,
             progress: {
                 let fd = Page::create()?;
@@ -1199,6 +1196,7 @@ impl Starter {
             control,
             status: None,
             killed: false,
+            asked: false,
             oom_kills_at_spawn,
         })
     }
@@ -1245,11 +1243,10 @@ impl Starter {
         self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
         self.end_faults(|_| true);
-        let mode = self.shared.mode;
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
-                if Asked::of(member.role, mode) == Asked::AtOnce {
+                if Asked::of(member.role) == Asked::AtOnce {
                     member.send_stop();
                 }
             }
@@ -1257,45 +1254,25 @@ impl Starter {
         self.stop_those_waiting();
     }
 
-    /// Asks the backup server to stop once the ingest front is down, and
-    /// the indexer once every other process but the verifier is.
     fn stop_those_waiting(&mut self) {
-        self.stop_backup_once_the_ingest_front_is_down();
-        self.stop_indexer_once_others_are_down();
-    }
-
-    fn stop_backup_once_the_ingest_front_is_down(&mut self) {
-        let mode = self.shared.mode;
-        let ingest = self.group_of(Process::IngestFront);
-        let front_up = ingest
-            .members
-            .iter()
-            .any(|member| member.role == Process::IngestFront && member.status.is_none());
-        if front_up || self.backup_stopped {
-            return;
-        }
-        self.backup_stopped = true;
-        for member in &mut self.group_of(Process::IngestFront).members {
-            if Asked::of(member.role, mode) == Asked::AfterIngestFront {
-                member.send_stop();
-            }
-        }
-    }
-
-    fn stop_indexer_once_others_are_down(&mut self) {
+        let members = || self.groups.iter().flat_map(|group| &group.members);
+        let front_down =
+            !members().any(|member| member.role == Process::IngestFront && member.status.is_none());
         let others_down = self
             .groups
             .iter()
             .filter(|group| !matches!(group.kind, Kind::Indexer | Kind::Verifier))
             .all(Group::is_down);
-        if !others_down || self.indexer_stopped {
-            return;
-        }
-        self.indexer_stopped = true;
-        let mode = self.shared.mode;
-        for member in &mut self.group_of(Process::Indexer).members {
-            if Asked::of(member.role, mode) == Asked::Last {
-                member.send_stop();
+        for group in &mut self.groups {
+            for member in &mut group.members {
+                let due = match Asked::of(member.role) {
+                    Asked::AfterIngestFront => front_down,
+                    Asked::Last => others_down,
+                    Asked::AtOnce | Asked::Never => false,
+                };
+                if due {
+                    member.send_stop();
+                }
             }
         }
     }
@@ -1367,9 +1344,12 @@ impl Member {
     }
 
     fn send_stop(&mut self) {
-        if self.status.is_none()
-            && let Err(error) = Control::Stop.send(&self.control)
-        {
+        if self.status.is_some() || self.asked {
+            return;
+        }
+        self.asked = true;
+        info!(role = self.role.name(), "asked to stop");
+        if let Err(error) = Control::Stop.send(&self.control) {
             warn!(role = self.role.name(), %error, "cannot ask to stop");
         }
     }
@@ -1736,30 +1716,28 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_server_is_asked_to_stop_after_the_ingest_front_and_the_restoring_worker_never() {
-        let asked = |mode| -> Vec<Asked> {
-            Process::VARIANTS
-                .iter()
-                .map(|&process| Asked::of(process, mode))
-                .collect()
-        };
-        let mut serving = vec![
-            Asked::AtOnce,
-            Asked::Never,
-            Asked::Never,
-            Asked::AtOnce,
-            Asked::Never,
-            Asked::Never,
-            Asked::Never,
-            Asked::Never,
-            Asked::Last,
-            Asked::AtOnce,
-            Asked::AtOnce,
-            Asked::AfterIngestFront,
-        ];
-        assert_eq!(asked(Mode::Serving), serving);
-        serving[11] = Asked::AtOnce;
-        assert_eq!(asked(Mode::Restore), serving);
+    fn the_backup_server_is_asked_to_stop_after_the_ingest_front_and_the_ingest_worker_never() {
+        let asked: Vec<(Process, Asked)> = Process::VARIANTS
+            .iter()
+            .map(|&process| (process, Asked::of(process)))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (Process::IngestFront, Asked::AtOnce),
+                (Process::IngestWorker, Asked::Never),
+                (Process::IngestAcl, Asked::Never),
+                (Process::QueryFront, Asked::AtOnce),
+                (Process::QueryWorker, Asked::Never),
+                (Process::QueryAcl, Asked::Never),
+                (Process::IngestKeyHolder, Asked::Never),
+                (Process::QueryKeyHolder, Asked::Never),
+                (Process::Indexer, Asked::Last),
+                (Process::Verifier, Asked::AtOnce),
+                (Process::Admin, Asked::AtOnce),
+                (Process::Backup, Asked::AfterIngestFront),
+            ]
+        );
     }
 
     #[test]

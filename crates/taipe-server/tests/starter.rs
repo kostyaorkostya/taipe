@@ -1814,25 +1814,90 @@ fn in_restore_mode_the_backup_server_restarts_with_the_ingest_worker() {
     assert_ne!(server.pid_of("ingest-worker"), worker);
 }
 
+/// Returns, from the reports after the starter began to stop, each
+/// `asked to stop` and `exited` as the message and the role.
+fn stopped_in_turn(lines: &[serde_json::Value]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .skip_while(|line| line["fields"]["message"] != "stopping")
+        .filter(|line| {
+            line["fields"]["message"] == "asked to stop" || line["fields"]["message"] == "exited"
+        })
+        .map(|line| {
+            (
+                line["fields"]["message"].as_str().unwrap().to_owned(),
+                line["fields"]["role"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Stops `server` with SIGTERM, and returns its reports once it stopped.
+fn stop_and_wait(server: Server) -> Vec<serde_json::Value> {
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    lines.lock().unwrap().clone()
+}
+
 #[compio::test]
-async fn the_backup_server_is_stopped_once_the_ingest_front_is_down() {
+async fn the_backup_server_is_asked_to_stop_once_the_ingest_front_is_down() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
     let server = Server::start_with_backup(dir.path(), "");
     let _connected = Collector::connect(&server).await;
-    let starter = i32::try_from(server.starter.id()).unwrap();
-    signal(starter, Signal::TERM);
-    let lines = Arc::clone(&server.lines);
-    assert!(server.wait().success());
-    let lines = lines.lock().unwrap();
-    let exited: Vec<&str> = lines
-        .iter()
-        .skip_while(|line| line["fields"]["message"] != "stopping")
-        .filter(|line| line["fields"]["message"] == "exited")
-        .map(|line| line["fields"]["role"].as_str().unwrap())
-        .collect();
-    let at = |role| exited.iter().position(|&exited| exited == role);
-    assert!(at("ingest-front") < at("backup"), "{exited:?}");
-    assert!(at("ingest-front").is_some(), "{exited:?}");
+    let turns = stopped_in_turn(&stop_and_wait(server));
+    let at = |message: &str, role: &str| {
+        turns
+            .iter()
+            .position(|(said, by)| said == message && by == role)
+            .unwrap_or_else(|| panic!("no {message} of {role} in {turns:?}"))
+    };
+    assert!(
+        at("asked to stop", "ingest-front") < at("exited", "ingest-front"),
+        "{turns:?}"
+    );
+    assert!(
+        at("exited", "ingest-front") < at("asked to stop", "backup"),
+        "{turns:?}"
+    );
+    assert!(
+        !turns
+            .iter()
+            .any(|(said, by)| said == "asked to stop" && by == "ingest-worker"),
+        "{turns:?}"
+    );
+}
+
+#[test]
+fn in_restore_mode_the_ingest_worker_ends_with_the_backup_servers_channel() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_restoring(dir.path(), "");
+    server.reported("spawned", 5);
+    server.reported("sandboxed", 5);
+    let turns = stopped_in_turn(&stop_and_wait(server));
+    let has =
+        |message: &str, role: &str| turns.iter().any(|(said, by)| said == message && by == role);
+    assert!(has("asked to stop", "backup"), "{turns:?}");
+    assert!(!has("asked to stop", "ingest-worker"), "{turns:?}");
+    assert!(has("exited", "ingest-worker"), "{turns:?}");
+}
+
+#[test]
+fn a_stop_while_the_ingest_group_waits_to_restart_ends_at_once() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start_with_backup(dir.path(), "");
+    server.reported("spawned", 12);
+    signal(server.pid_of("ingest-front"), Signal::KILL);
+    server.reported("restarting", 1);
+    let began = Instant::now();
+    stop_and_wait(server);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }
