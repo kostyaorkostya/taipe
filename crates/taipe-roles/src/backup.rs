@@ -115,7 +115,8 @@ impl<'a> Backup<'a> {
     /// Returns [`Failure::NoSuchOperation`] unless `operation` is in
     /// progress and reads `topic`, [`Failure::EndPending`] while an
     /// archiving's log has not stopped, and [`Failure::Unavailable`] if the
-    /// registry or the log cannot be read.
+    /// registry or the log cannot be read, or the topic was unarchived
+    /// without its log.
     pub fn read_end(
         &mut self,
         operation: OperationId,
@@ -133,7 +134,8 @@ impl<'a> Backup<'a> {
     ///
     /// Returns [`Failure::NoSuchOperation`] unless `operation` is in
     /// progress and reads `topic`, and [`Failure::Unavailable`] if the
-    /// registry or the log cannot be read.
+    /// registry or the log cannot be read, or the topic was unarchived
+    /// without its log.
     pub fn read_section(
         &mut self,
         operation: OperationId,
@@ -362,7 +364,7 @@ impl<'a> Backup<'a> {
     /// Answers where `topic`'s log ends: for an archiving, where its writer
     /// stopped for it, once it has.
     fn end(&mut self, operation: Operation, topic: TopicId) -> Result<BackupAnswer, Failure> {
-        let log = self.readers.log(topic).map_err(Self::unavailable)?;
+        let log = self.log(topic)?;
         let end = match (operation, log) {
             (Operation::Archiving { id, .. }, Some(log)) => {
                 match log.stopped().map_err(Self::unavailable)? {
@@ -386,7 +388,7 @@ impl<'a> Backup<'a> {
         upto: Lsn,
         record: &mut dyn FnMut(Record),
     ) -> Result<BackupAnswer, Failure> {
-        let Some(log) = self.readers.log(topic).map_err(Self::unavailable)? else {
+        let Some(log) = self.log(topic)? else {
             return Ok(BackupAnswer::Read { stopped: after });
         };
         let wanted = usize::try_from(upto.0.saturating_sub(after.0)).unwrap_or(usize::MAX);
@@ -404,6 +406,18 @@ impl<'a> Backup<'a> {
             });
         }
         Ok(BackupAnswer::Read { stopped })
+    }
+
+    /// Returns the log of `topic`, failing as unavailable for a topic
+    /// unarchived without one, which no backup or archiving may take as
+    /// empty.
+    fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, Failure> {
+        let log = self.readers.log(topic).map_err(Self::unavailable)?;
+        if log.is_none() && self.seen.topic(topic).and_then(Topic::unarchived).is_some() {
+            error!(?topic, "the unarchived topic has no log");
+            return Err(Failure::Unavailable);
+        }
+        Ok(log)
     }
 
     #[expect(

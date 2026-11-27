@@ -107,7 +107,9 @@ message Failure {
   enum Reason {
     REASON_UNSPECIFIED = 0;
     // Storage failed or the server is restarting; the request may succeed
-    // if sent again.
+    // if sent again. Also answers a read of a topic whose unarchiving
+    // completed without its log in place, which stays so until the operator
+    // recovers it.
     REASON_UNAVAILABLE = 1;
     // The server does not know the request's method.
     REASON_UNSUPPORTED = 2;

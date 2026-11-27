@@ -227,6 +227,98 @@ fn an_archivings_end_is_pending_until_the_log_stopped_for_it() {
     );
 }
 
+/// Returns a registry where `topic` was archived and then unarchived
+/// without its log being put in place, and `other` was created live.
+fn stranded(topic: TopicId, other: TopicId) -> MemoryRegistry {
+    let mut registry = registry(&[topic, other]);
+    let end = End {
+        lsn: Lsn(3),
+        topic_chain: topic.seed(),
+    };
+    registry
+        .apply(Change::ArchiveTopic { id: topic, end }, Timestamp(1))
+        .unwrap();
+    registry
+        .begin(Operation::Unarchiving {
+            id: OperationId([9; 16]),
+            topic,
+            end,
+        })
+        .unwrap();
+    registry
+        .apply(Change::UnarchiveTopic { id: topic }, Timestamp(2))
+        .unwrap();
+    registry
+}
+
+#[test]
+fn a_backup_of_a_topic_unarchived_without_its_log_is_unavailable() {
+    let mut readers = MemoryReaders::default();
+    let mut registry = stranded(TOPIC, OTHER);
+    backup(&mut registry);
+    let unavailable = Err(Failure::Unavailable);
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
+        unavailable
+    );
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read(TOPIC, 0, 3)),
+        (Vec::new(), unavailable)
+    );
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(OTHER)).1,
+        Ok(BackupAnswer::End(End::start(OTHER)))
+    );
+
+    let mut log = MemoryLog::new(TOPIC);
+    push(&mut log, &stream(1, "a"), "h", &["one\n"]);
+    let end = log.end().unwrap();
+    readers.insert(TOPIC, log, None);
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
+        Ok(BackupAnswer::End(end))
+    );
+}
+
+#[test]
+fn an_archiving_of_a_topic_unarchived_without_its_log_is_unavailable_at_once() {
+    let mut readers = MemoryReaders::default();
+    let mut registry = stranded(TOPIC, OTHER);
+    registry
+        .begin(Operation::Archiving {
+            id: OPERATION,
+            topic: TOPIC,
+        })
+        .unwrap();
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
+        Err(Failure::Unavailable)
+    );
+}
+
+#[test]
+fn an_archiving_of_a_topic_created_live_whose_log_is_not_created_yet_is_pending_until_it_stops() {
+    let mut readers = MemoryReaders::default();
+    let mut registry = stranded(OTHER, TOPIC);
+    registry
+        .begin(Operation::Archiving {
+            id: OPERATION,
+            topic: TOPIC,
+        })
+        .unwrap();
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
+        Err(Failure::EndPending)
+    );
+    let mut log = MemoryLog::new(TOPIC);
+    let stopped = log.stop(OPERATION).unwrap();
+    readers.insert(TOPIC, log, None);
+    assert_eq!(
+        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
+        Ok(BackupAnswer::End(stopped.end))
+    );
+}
+
 /// Tries to append to a stopped log, which stores nothing.
 fn push_after_stop(log: &mut MemoryLog) {
     let head = log.head(&stream(1, "a")).unwrap().unwrap();

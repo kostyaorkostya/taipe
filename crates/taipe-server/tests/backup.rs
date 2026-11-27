@@ -433,6 +433,98 @@ async fn an_unarchiving_gives_back_every_entry_and_head_it_archived() {
     append(&server, head, 10, 1).await;
 }
 
+/// Leaves the topic of [`register`] live with an end it was unarchived at
+/// and no log, as an unarchiving completed before its log is in place does,
+/// and returns that end.
+fn strand(dir: &Path) -> log::End {
+    let mut registry = SqliteRegistry::open(dir.join("data")).unwrap();
+    let end = log::End {
+        lsn: Lsn(3),
+        topic_chain: TOPIC.seed(),
+    };
+    registry
+        .apply(
+            taipe_core::registry::Change::ArchiveTopic { id: TOPIC, end },
+            taipe_core::index::Timestamp(1),
+        )
+        .unwrap();
+    registry
+        .begin(taipe_core::registry::Operation::Unarchiving {
+            id: taipe_core::registry::OperationId([9; 16]),
+            topic: TOPIC,
+            end,
+        })
+        .unwrap();
+    registry
+        .apply(
+            taipe_core::registry::Change::UnarchiveTopic { id: TOPIC },
+            taipe_core::index::Timestamp(2),
+        )
+        .unwrap();
+    end
+}
+
+#[compio::test]
+async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_backed_up() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let end = strand(dir.path());
+    let server = Server::start_with_backup(dir.path(), "");
+    wait_for(
+        || dir.path().join("backup.sock").exists(),
+        "a backup socket",
+    );
+    let data = dir.path().join("data");
+
+    let file = dir.path().join("topic.archive");
+    for _ in 0..2 {
+        let started = Instant::now();
+        let archived = ran(admin(dir.path())
+            .args(["topic", "archive", "topic"])
+            .arg(&file)
+            .arg("--yes"));
+        assert_eq!(archived.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&archived.stderr);
+        assert!(said.contains("has no log"), "{said}");
+        assert!(started.elapsed() < WITHIN);
+        assert!(!file.exists());
+        let registry = || SqliteRegistry::open(&data).unwrap().registry().unwrap();
+        wait_for(|| registry().operation().is_none(), "the operation's end");
+        assert_eq!(
+            registry().topic(TOPIC).unwrap().state,
+            TopicState::Live {
+                unarchived: Some(end)
+            }
+        );
+    }
+    let backed_up = ran(admin(dir.path())
+        .arg("backup")
+        .arg(dir.path().join("backup")));
+    assert_eq!(backed_up.status.code(), Some(1));
+
+    let mut collector = Collector::connect(&server).await;
+    let append = log::Append::continuing(
+        log::Head::empty(0),
+        log::Harness::from("claude-code"),
+        vec![log::Line::Whole("{}\n".into())],
+    );
+    collector
+        .client
+        .append(Path::new("/s.jsonl"), &append)
+        .unwrap();
+    assert!(matches!(
+        collector.event().await,
+        Some(taipe_wire::ingest::Event::Append {
+            answer: Err(taipe_wire::ingest::AppendFailure::Failure(
+                taipe_wire::ingest::Failure::Unavailable
+            )),
+            ..
+        })
+    ));
+    assert!(!log_path(&data, TOPIC).exists());
+}
+
 /// Waits until no operation is in progress, and checks that the topic is
 /// archived with no log left of it, staged or in place.
 fn still_archived(dir: &Path) {
