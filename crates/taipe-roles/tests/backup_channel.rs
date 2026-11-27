@@ -1,7 +1,7 @@
 use std::os::unix::net;
 use std::sync::{LazyLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::index::Timestamp;
@@ -12,7 +12,7 @@ use taipe_core::log::{
 };
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
-use taipe_roles::handover::MemoryHandover;
+use taipe_roles::handover::{Batch, Handover, MemoryHandover};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
     self, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
@@ -671,6 +671,61 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
         Ok(())
     );
     assert!(!marker.present);
+    drop(worker);
+    for topic in [TOPIC, OTHER] {
+        assert_eq!(logs.get(topic).unwrap().syncs(), 1);
+    }
+}
+
+#[test]
+fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
+    let source = source(20);
+    let all = entries(&source);
+    let stored = source_of(&all[..10]);
+    let section = Section {
+        topic: TOPIC,
+        end: end(&stored),
+    };
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut putting = handover.clone();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut serving = worker.serving_restore(&mut marker);
+    for call in [
+        calls(RESTORE, section, &all[..10], 4),
+        calls(RESTORE, whole(OTHER), &[], 1),
+    ]
+    .concat()
+    {
+        serving.store(call).unwrap();
+    }
+    putting
+        .put(&Batch {
+            operation: RESTORE,
+            topic: TOPIC,
+            number: 0,
+            after: section.end,
+            entries: all[10..].to_vec(),
+            end: None,
+        })
+        .unwrap();
+    assert_eq!(worker.tick_alone(Instant::now()).stored, [(TOPIC, 0)]);
+
+    let finished = worker
+        .serving_restore(&mut marker)
+        .finish(Finish { operation: RESTORE });
+
+    assert_eq!(
+        finished,
+        Err(BackupError::Refused(format!(
+            "the log of topic {} does not end where its section did",
+            hex::encode(TOPIC.0)
+        )))
+    );
+    assert!(marker.present);
 }
 
 #[test]
