@@ -37,14 +37,14 @@ and how to turn each on.
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. | unset |
-| `backup.batch_bytes` | Bytes of encoded entries past which the backup server ends a batch of a restore or an unarchiving. A batch passes it by at most its last entry, at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
-| `backup.incoming_bytes` | Bytes of batches the backup server lets wait in `incoming/` for the ingest worker, on disk. At least `backup.batch_bytes`. | 64 MiB |
+| `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds one entry that does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. | 1 MiB |
+| `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. | 4 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
-| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. A restore or an unarchiving in progress is checked for more often. | `1s` |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and, outside restore mode, of `incoming/` for what an unarchive stores; each check stores every batch there. An unarchiving in progress is checked for more often. | `1s` |
 | `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
@@ -412,9 +412,9 @@ Events an operator acts on:
   archiving the topic (`resumed the log of a topic no longer being
   archived`); a log removed for a deleted or an archived topic, and one
   kept because it does not end where the registry recorded; a staged log
-  removed because no unarchiving stores it; a batch of a restore or an
-  unarchiving it refused (`refused a batch`), with the reason, and one its
-  log held already; an unarchived log moved into place; `restored` once
+  removed because no unarchiving stores it; a store of a restore or an
+  unarchiving it refused (`refused a store`), with the reason, and a
+  batch it refused (`refused a batch`) or found its log held already; an unarchived log moved into place; `restored` once
   a restore finished; and, as an error, a stranded topic (`the unarchived
   topic has no log`), at each sync with the registry (as it starts, and
   each time the registry changes) and on each append or head request to
@@ -430,9 +430,9 @@ Events an operator acts on:
 - from the ingest worker, `a fence voucher failed a check` for a fence
   voucher whose tag does not verify, which only a faulty front or ACL
   server causes;
-- from the backup server: a section of which the ingest worker stored
-  nothing more for 30 s, and a restore the ingest worker did not finish
-  within 30 s of being asked to; either fails the command; and, as an
+- from the backup server: a store or a restore's finish that waited 30 s
+  for the ingest worker ([spec/backup.md](spec/backup.md)), which fails
+  the command; and, as an
   error, a read for a backup or an archiving of a stranded topic (`the
   unarchived topic has no log`), which fails the command;
 - a system call outside a process's filter: the starter reports the kill,

@@ -56,8 +56,9 @@ None holds a whole log or file:
   compressed. Writing, zstd's state at level 9 with a 2 MiB window takes
   about 11 MiB more.
 - The backup server answers a read with at most 4 MiB of entries and the
-  entry that passes them. Storing, it holds one batch of
-  `backup.batch_bytes` and the entry that passes it, and one head for each
-  stream of the section; the batches that wait for the ingest worker are
-  on disk, in `incoming/`.
+  entry that passes them. Storing, it holds the batch it fills and one
+  waiting to be sent, each of `backup.batch_bytes` but for one entry that
+  passes it alone, one head for each stream of the section, and the calls
+  the ingest worker has not yet read, up to `backup.in_flight_bytes`, in a
+  buffer of up to twice that.
 - The ingest worker holds one batch.
