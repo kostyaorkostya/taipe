@@ -16,6 +16,7 @@ use taipe_ipc::{
 };
 use taipe_roles::Unchecked;
 use taipe_roles::acl::{self, Acl};
+use taipe_roles::ingest::backup::{self, Backup};
 use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries};
@@ -116,6 +117,20 @@ impl ingest::Service for Refuse {
         let opened = WORKER_KEYS.open_fence(&fence.voucher);
         assert!(opened.is_err(), "no fence voucher a fuzzer makes verifies");
         None
+    }
+}
+
+impl backup::Service for Refuse {
+    fn store(&mut self, _: backup::Store) -> Result<backup::Stored, backup::BackupError> {
+        Err(backup::BackupError::Refused("fuzzed".into()))
+    }
+
+    fn finish(&mut self, _: backup::Finish) -> Result<(), backup::BackupError> {
+        Err(backup::BackupError::Refused("fuzzed".into()))
+    }
+
+    fn train(&mut self, _: ingest::Train) -> Result<Option<log::Trained>, ingest::TrainError> {
+        Err(ingest::LogError::UnknownTopic.into())
     }
 }
 
@@ -401,6 +416,13 @@ fuzz_target!(|data: &[u8]| {
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
         3 => KEY_HOLDER.serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
+        4 => serve::<Backup>(
+            &mut stream::<Backup>(control, rest),
+            None,
+            INCARNATION,
+            MAX,
+            |request, reply| backup::dispatch(&mut Refuse, request, reply),
+        ),
         7 => {
             serve_two(rest);
             Ok(())
