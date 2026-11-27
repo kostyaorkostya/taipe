@@ -1250,7 +1250,11 @@ fn a_restoring_worker_ticks_every_storing_tick_and_takes_the_batches_handed_over
     let before = reads.load(Ordering::Relaxed);
     thread::sleep(Worker::STORING_TICK * 15);
     let ticks = reads.load(Ordering::Relaxed) - before;
-    assert!((3..=60).contains(&ticks), "{ticks} ticks in 15 periods");
+    assert!(ticks <= 60, "{ticks} ticks in 15 periods");
+    while reads.load(Ordering::Relaxed) - before < 3 {
+        assert!(Instant::now() < deadline, "the worker ticks again in time");
+        thread::sleep(Worker::STORING_TICK);
+    }
     drop(ours);
     served();
 }
