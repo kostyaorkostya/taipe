@@ -91,16 +91,20 @@ between the two
 ## Update, 2026-11-27
 
 The option rejected above, a channel of the backup server's own to the
-ingest worker, is taken, so that the worker can give the backup server a
-set share of its time, which a handover by files does not. The backup
-server joins the ingest group: the
-ingest front, its worker, its ACL server, its key holder and the backup
-server restart together, and in restore mode the ingest worker and the
-backup server. The worker shares its time between the two channels by
+ingest worker, is taken, so that the worker gives the backup server a set
+share of its time, restored and unarchived logs are trained as live ones
+are, and what a restore or an unarchiving stores no longer passes through
+files. The backup server joins the ingest group: the ingest front, its
+worker, its ACL server, its key holder and the backup server restart
+together, and in restore mode the ingest worker and the backup server.
+The worker shares its time between the two channels by
 `ingest.worker.backup_share` ([operations.md](../operations.md)). The
 costs are accepted: an ingest front that exits interrupts a backup, an
-archiving or an unarchiving, and a backup server that exits ends every
-collector connection. Under memory pressure the backup server ranks just
+archiving or an unarchiving; a backup server that exits ends every
+collector connection; and a compromised backup server can hold the
+worker's thread, and so stop ingest, for as long as it runs, by leaving a
+request half sent or its answers unread
+([the threat model](../threat-model.md)). Under memory pressure the backup server ranks just
 before the ingest worker, and the starter never kills it to relieve
 memory, as that would restart the ingest group. The channel carries no
 key ([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)).
