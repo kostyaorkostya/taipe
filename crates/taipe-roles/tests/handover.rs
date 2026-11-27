@@ -1575,7 +1575,7 @@ fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
 }
 
 #[test]
-fn a_served_worker_with_an_idle_front_takes_batches_within_its_storing_tick() {
+fn a_served_worker_with_an_idle_front_takes_batches_before_its_sync() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
     let mut handover = MemoryHandover::default();
