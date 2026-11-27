@@ -24,8 +24,8 @@ use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{
-    Answered, Append, Config, Deny, Fence, Head, Ingest, LogError, Service, Serving, Stored, Train,
-    TrainError, Worker,
+    Answered, Append, BackupShare, Config, Deny, Fence, Head, Ingest, LogError, Service, Serving,
+    Stored, Train, TrainError, Worker,
 };
 use taipe_wire::auth::{Authenticated, Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::ingest::{
@@ -52,6 +52,7 @@ fn config() -> Config {
     Config {
         rules: rules(),
         sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
     }
 }
 

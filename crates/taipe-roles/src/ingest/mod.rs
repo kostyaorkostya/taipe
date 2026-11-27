@@ -14,7 +14,9 @@ use taipe_wire::auth::{Authenticated, DenialVoucher, FenceVoucher, Forwarded};
 
 use crate::Unchecked;
 
-pub use worker::{Config, RestoreMarker, Restoring, Serving, Synced, Taken, Worker};
+pub use worker::{
+    BackupShare, BackupShareError, Config, RestoreMarker, Restoring, Serving, Synced, Taken, Worker,
+};
 
 /// The channel between the ingest front and the ingest worker.
 pub struct Ingest;

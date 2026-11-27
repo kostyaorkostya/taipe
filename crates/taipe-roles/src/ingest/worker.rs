@@ -35,11 +35,49 @@ pub struct Config {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub sync: Duration,
+    #[serde(default)]
+    pub backup_share: BackupShare,
 }
 
 fn default_sync() -> Duration {
     Duration::from_secs(1)
 }
+
+/// The backup server's part of the worker's time while both its channel
+/// and the front's have a request waiting, above 0 and below 1; the front
+/// gets the rest. Half by default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct BackupShare {
+    front: Share,
+    backup: Share,
+}
+
+impl BackupShare {
+    /// Returns the front's share and the backup server's.
+    pub fn shares(self) -> (Share, Share) {
+        (self.front, self.backup)
+    }
+}
+
+impl TryFrom<f64> for BackupShare {
+    type Error = BackupShareError;
+
+    fn try_from(fraction: f64) -> Result<Self, BackupShareError> {
+        let (front, backup) = Share::split(fraction).ok_or(BackupShareError(fraction))?;
+        Ok(Self { front, backup })
+    }
+}
+
+impl Default for BackupShare {
+    fn default() -> Self {
+        Self::try_from(0.5).expect("a half is above 0 and below 1")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("ingest.worker.backup_share must be above 0 and below 1, not {0}")]
+pub struct BackupShareError(f64);
 
 /// Appends to every topic's log in `logs`, one request at a time, redacting
 /// each line with its rules, keeps the logs in line with the topic

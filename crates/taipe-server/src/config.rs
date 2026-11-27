@@ -471,6 +471,7 @@ mod tests {
     use bytes::Bytes;
     use taipe_core::log::stub::Stub;
     use taipe_core::log::{self, Harness, IdentityId, Line, TopicId};
+    use taipe_ipc::Share;
     use taipe_roles::ingest::{Append, Request};
     use taipe_wire::auth::{Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey};
     use taipe_wire::ingest::{
@@ -539,6 +540,32 @@ mod tests {
             .unwrap()
             .min((MAX_MESSAGE - (8 << 10)) / 80);
         [vec![whole], vec![Line::Stub(stub); stubs]]
+    }
+
+    #[test]
+    fn the_backup_share_defaults_to_half_and_is_refused_unless_between_0_and_1() {
+        let shares = |extra: &str| {
+            ServerConfig::for_test(extra)
+                .ingest
+                .worker
+                .backup_share
+                .shares()
+        };
+        assert_eq!(shares(""), Share::split(0.5).unwrap());
+        assert_eq!(shares("backup_share = 0.25\n"), Share::split(0.25).unwrap());
+        for refused in ["0.0", "1.0", "-0.5", "1.5", "nan"] {
+            let text = format!(
+                "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n\
+                 backup_share = {refused}\n"
+            );
+            let error = toml::from_str::<ServerConfig>(&text).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("ingest.worker.backup_share must be above 0 and below 1"),
+                "{refused}: {error}"
+            );
+        }
     }
 
     #[test]

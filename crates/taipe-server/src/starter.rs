@@ -171,6 +171,38 @@ struct Shared {
     mode: Mode,
 }
 
+/// When the starter asks a process to stop, as the server stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    AtOnce,
+    /// Once the ingest front is down, so that the ingest worker serves the
+    /// front until it has drained.
+    AfterIngestFront,
+    /// Once every process but the verifier is down.
+    Last,
+    /// Never: it ends as the peers of its channels close them.
+    Never,
+}
+
+impl Asked {
+    fn of(process: Process, mode: Mode) -> Self {
+        match process {
+            Process::IngestFront | Process::QueryFront | Process::Admin | Process::Verifier => {
+                Self::AtOnce
+            }
+            Process::Backup if mode == Mode::Restore => Self::AtOnce,
+            Process::Backup => Self::AfterIngestFront,
+            Process::Indexer => Self::Last,
+            Process::IngestWorker
+            | Process::IngestAcl
+            | Process::IngestKeyHolder
+            | Process::QueryWorker
+            | Process::QueryAcl
+            | Process::QueryKeyHolder => Self::Never,
+        }
+    }
+}
+
 /// Processes that hold the two ends of each other's channels, and so start,
 /// fail and restart together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, IntoStaticStr, VariantArray)]
@@ -181,7 +213,6 @@ enum Kind {
     Indexer,
     Verifier,
     Admin,
-    Backup,
 }
 
 impl Kind {
@@ -194,7 +225,8 @@ impl Kind {
             Process::IngestFront
             | Process::IngestWorker
             | Process::IngestAcl
-            | Process::IngestKeyHolder => Self::Ingest,
+            | Process::IngestKeyHolder
+            | Process::Backup => Self::Ingest,
             Process::QueryFront
             | Process::QueryWorker
             | Process::QueryAcl
@@ -202,7 +234,6 @@ impl Kind {
             Process::Indexer => Self::Indexer,
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
-            Process::Backup => Self::Backup,
         }
     }
 }
@@ -238,6 +269,7 @@ struct Starter {
     /// until they are.
     stop_deadline: Option<Instant>,
     indexer_stopped: bool,
+    backup_stopped: bool,
     /// The indexer's watchdog, which outlives each indexer.
     watchdog: Supervisor,
     /// Outlives each verifier, so that the next passes over the entry one
@@ -337,14 +369,12 @@ impl Starter {
             mode,
         };
         let has_admin = shared.admin.is_some();
-        let has_backup = shared.backup.is_some();
         let has_query = shared.query.is_some();
         let verifies = shared.config.verifier.enabled;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
             let runs = match kind {
                 Kind::Admin => has_admin,
-                Kind::Backup => has_backup,
                 Kind::Verifier => verifies,
                 Kind::Query => has_query,
                 Kind::Ingest | Kind::Indexer => true,
@@ -358,6 +388,7 @@ impl Starter {
             stopping: false,
             stop_deadline: None,
             indexer_stopped: false,
+            backup_stopped: false,
             watchdog: Supervisor::new()?,
             progress: {
                 let fd = Page::create()?;
@@ -858,7 +889,7 @@ impl Starter {
             warn!(role, pid, code = status.code(), "exited with a failure");
         }
         if self.stopping {
-            self.stop_indexer_once_others_are_down();
+            self.stop_those_waiting();
             return Ok(());
         }
         if self.groups[g].kind == Kind::Indexer && !status.success() {
@@ -941,12 +972,6 @@ impl Starter {
                             .push(self.spawn(Process::Admin, &[(fds::LISTENER, admin.as_fd())])?);
                     }
                 }
-                Kind::Backup => {
-                    if let Some((backup, _)) = &shared.backup {
-                        members
-                            .push(self.spawn(Process::Backup, &[(fds::LISTENER, backup.as_fd())])?);
-                    }
-                }
             }
             Ok(())
         })();
@@ -965,25 +990,51 @@ impl Starter {
         Ok(members)
     }
 
-    /// Starts the ingest group into `members`: the worker alone in restore
-    /// mode, else the worker, the ACL server, the key holder and the front.
+    /// Starts the ingest group into `members`: the worker and the backup
+    /// server in restore mode, else the worker, the backup server if a
+    /// backup socket was given, the ACL server, the key holder and the
+    /// front.
     fn start_ingest(&self, members: &mut Vec<Member>) -> io::Result<()> {
+        let backup_channel = self
+            .shared
+            .backup
+            .as_ref()
+            .map(|(listener, _)| {
+                UnixStream::pair().map(|(worker, backup)| (listener, worker, backup))
+            })
+            .transpose()?;
+        let worker_backup = backup_channel
+            .as_ref()
+            .map(|(_, worker, _)| (fds::BACKUP, worker.as_fd()));
+        let start_backup = |members: &mut Vec<Member>| -> io::Result<()> {
+            if let Some((listener, _, backup)) = &backup_channel {
+                members.push(self.spawn(
+                    Process::Backup,
+                    &[
+                        (fds::LISTENER, listener.as_fd()),
+                        (fds::WORKER, backup.as_fd()),
+                    ],
+                )?);
+            }
+            Ok(())
+        };
         let Some(ingest) = &self.shared.ingest else {
-            members.push(self.spawn(Process::IngestWorker, &[])?);
-            return Ok(());
+            let worker_fds: Vec<_> = worker_backup.into_iter().collect();
+            members.push(self.spawn(Process::IngestWorker, &worker_fds)?);
+            return start_backup(members);
         };
         let keys = GroupKeys::draw()?;
         let (front_worker, worker) = UnixStream::pair()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
-        members.push(self.spawn(
-            Process::IngestWorker,
-            &[
-                (fds::FRONT, worker.as_fd()),
-                (fds::VOUCHER_KEY, keys.voucher.as_fd()),
-                (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
-            ],
-        )?);
+        let mut worker_fds = vec![
+            (fds::FRONT, worker.as_fd()),
+            (fds::VOUCHER_KEY, keys.voucher.as_fd()),
+            (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
+        ];
+        worker_fds.extend(worker_backup);
+        members.push(self.spawn(Process::IngestWorker, &worker_fds)?);
+        start_backup(members)?;
         members.push(self.spawn(
             Process::IngestAcl,
             &[
@@ -1174,8 +1225,8 @@ impl Starter {
 
     /// Stops the server: the fronts first, which drain and close their
     /// channels, so that the workers, ACL servers and key holders end; the
-    /// indexer once they are down. A second request kills every process at
-    /// once.
+    /// backup server once the ingest front is down; the indexer once the
+    /// others are. A second request kills every process at once.
     fn stop(&mut self) {
         if self.stopping {
             warn!("asked again to stop, killing the processes");
@@ -1194,26 +1245,41 @@ impl Starter {
         self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
         info!("stopping");
         self.end_faults(|_| true);
-        let restore = self.shared.mode == Mode::Restore;
+        let mode = self.shared.mode;
         for group in &mut self.groups {
             group.restart_at = None;
             for member in &mut group.members {
-                let without_front = restore && member.role == Process::IngestWorker;
-                if without_front
-                    || matches!(
-                        member.role,
-                        Process::IngestFront
-                            | Process::QueryFront
-                            | Process::Admin
-                            | Process::Backup
-                            | Process::Verifier
-                    )
-                {
+                if Asked::of(member.role, mode) == Asked::AtOnce {
                     member.send_stop();
                 }
             }
         }
+        self.stop_those_waiting();
+    }
+
+    /// Asks the backup server to stop once the ingest front is down, and
+    /// the indexer once every other process but the verifier is.
+    fn stop_those_waiting(&mut self) {
+        self.stop_backup_once_the_ingest_front_is_down();
         self.stop_indexer_once_others_are_down();
+    }
+
+    fn stop_backup_once_the_ingest_front_is_down(&mut self) {
+        let mode = self.shared.mode;
+        let ingest = self.group_of(Process::IngestFront);
+        let front_up = ingest
+            .members
+            .iter()
+            .any(|member| member.role == Process::IngestFront && member.status.is_none());
+        if front_up || self.backup_stopped {
+            return;
+        }
+        self.backup_stopped = true;
+        for member in &mut self.group_of(Process::IngestFront).members {
+            if Asked::of(member.role, mode) == Asked::AfterIngestFront {
+                member.send_stop();
+            }
+        }
     }
 
     fn stop_indexer_once_others_are_down(&mut self) {
@@ -1226,8 +1292,11 @@ impl Starter {
             return;
         }
         self.indexer_stopped = true;
+        let mode = self.shared.mode;
         for member in &mut self.group_of(Process::Indexer).members {
-            member.send_stop();
+            if Asked::of(member.role, mode) == Asked::Last {
+                member.send_stop();
+            }
         }
     }
 
@@ -1661,9 +1730,36 @@ mod tests {
                 Kind::Indexer,
                 Kind::Verifier,
                 Kind::Admin,
-                Kind::Backup,
+                Kind::Ingest,
             ]
         );
+    }
+
+    #[test]
+    fn the_backup_server_is_asked_to_stop_after_the_ingest_front_and_the_restoring_worker_never() {
+        let asked = |mode| -> Vec<Asked> {
+            Process::VARIANTS
+                .iter()
+                .map(|&process| Asked::of(process, mode))
+                .collect()
+        };
+        let mut serving = vec![
+            Asked::AtOnce,
+            Asked::Never,
+            Asked::Never,
+            Asked::AtOnce,
+            Asked::Never,
+            Asked::Never,
+            Asked::Never,
+            Asked::Never,
+            Asked::Last,
+            Asked::AtOnce,
+            Asked::AtOnce,
+            Asked::AfterIngestFront,
+        ];
+        assert_eq!(asked(Mode::Serving), serving);
+        serving[11] = Asked::AtOnce;
+        assert_eq!(asked(Mode::Restore), serving);
     }
 
     #[test]

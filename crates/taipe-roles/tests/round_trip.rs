@@ -19,7 +19,7 @@ use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::MemoryHandover;
-use taipe_roles::ingest::{Config, Worker};
+use taipe_roles::ingest::{BackupShare, Config, Worker};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun, Listed};
 use taipe_wire::backup::BackupAnswer;
 
@@ -160,6 +160,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let config = Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
     };
     let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
     let AdminAnswer::Begun(Begun { operation, .. }) =
@@ -348,6 +349,7 @@ fn written_after(
     let config = Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
     };
     let mut worker = Worker::new(restored_logs, &mut reader, &mut handover, config).unwrap();
     let synced = worker.sync();

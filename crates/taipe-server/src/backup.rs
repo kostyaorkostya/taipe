@@ -597,6 +597,7 @@ mod tests {
             let config = taipe_roles::ingest::Config {
                 rules: Vec::new(),
                 sync: Duration::from_secs(1),
+                backup_share: taipe_roles::ingest::BackupShare::default(),
             };
             let mut worker =
                 taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, config)

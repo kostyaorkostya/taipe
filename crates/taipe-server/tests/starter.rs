@@ -1,6 +1,7 @@
 //! The server as it runs: the binary's starter and the processes it starts,
 //! reached over TCP as a collector reaches them.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -1225,17 +1226,22 @@ fn the_starter_reports_each_processs_limits() {
 #[test]
 fn the_out_of_memory_killer_takes_the_indexer_first_and_the_ingest_worker_last() {
     let dir = TempDir::new().unwrap();
-    let server = Server::start(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    let server = Server::start_with_backup(dir.path(), "[starter]\ncgroups = \"off\"\n");
     let adj = |pid: u32| -> i32 {
         let adj = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"));
         adj.unwrap().trim().parse().unwrap()
     };
     let of = |process: Process| adj(server.pid_of(process.name()).cast_unsigned());
-    let (indexer, ingest) = (of(Process::Indexer), of(Process::IngestWorker));
+    let (indexer, admin, backup, ingest) = (
+        of(Process::Indexer),
+        of(Process::Admin),
+        of(Process::Backup),
+        of(Process::IngestWorker),
+    );
     let starter = adj(server.starter.id());
     assert!(
-        indexer > ingest && ingest > starter,
-        "{indexer} > {ingest} > {starter}"
+        indexer > admin && admin > backup && backup > ingest && ingest > starter,
+        "{indexer} > {admin} > {backup} > {ingest} > {starter}"
     );
 }
 
@@ -1564,23 +1570,7 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start_with_previous_keys(dir.path(), &["old.key"]);
     server.reported("spawned", 11);
-    let handed = |role: &str| -> Vec<String> {
-        let deadline = Instant::now() + WITHIN;
-        let fds = loop {
-            let fds = server
-                .environment(role)
-                .into_iter()
-                .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned));
-            if let Some(fds) = fds {
-                break fds;
-            }
-            assert!(Instant::now() < deadline, "{role} shows no environment");
-            thread::sleep(Duration::from_millis(10));
-        };
-        fds.split(',')
-            .map(|named| named.split_once(':').unwrap().0.to_owned())
-            .collect()
-    };
+    let handed = |role: &str| -> Vec<String> { handed(&server, role).into_iter().collect() };
     for service in ["ingest", "query"] {
         let front = handed(&format!("{service}-front"));
         assert!(front.contains(&"public-keys".to_owned()), "{front:?}");
@@ -1621,4 +1611,195 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
         let root = names.contains(&"connection-key-root".to_owned());
         assert_eq!(root, worker, "{role}: {names:?}");
     }
+}
+
+/// Returns the names of the descriptors the starter handed the latest
+/// process spawned as `role`, from its `TAIPE_FDS`.
+fn handed(server: &Server, role: &str) -> BTreeSet<String> {
+    let deadline = Instant::now() + WITHIN;
+    let fds = loop {
+        let fds = server
+            .environment(role)
+            .into_iter()
+            .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned));
+        if let Some(fds) = fds {
+            break fds;
+        }
+        assert!(Instant::now() < deadline, "{role} shows no environment");
+        thread::sleep(Duration::from_millis(10));
+    };
+    fds.split(',')
+        .map(|named| named.split_once(':').unwrap().0.to_owned())
+        .collect()
+}
+
+fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
+    names.into_iter().map(str::to_owned).collect()
+}
+
+#[test]
+fn the_ingest_group_holds_the_backup_server_and_each_its_named_descriptors() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start_with_backup(dir.path(), "");
+    server.reported("spawned", 12);
+    assert_eq!(
+        handed(&server, "ingest-worker"),
+        names([
+            "control",
+            "config",
+            "front",
+            "voucher-key",
+            "connection-key-root",
+            "backup"
+        ])
+    );
+    assert_eq!(
+        handed(&server, "backup"),
+        names(["control", "config", "listener", "worker"])
+    );
+    assert_eq!(
+        handed(&server, "ingest-front"),
+        names([
+            "control",
+            "config",
+            "public-keys",
+            "listener",
+            "worker",
+            "acl",
+            "key-holder"
+        ])
+    );
+    assert_eq!(
+        handed(&server, "ingest-acl"),
+        names(["control", "config", "front", "ticket-key", "voucher-key"])
+    );
+    assert_eq!(
+        handed(&server, "ingest-key-holder"),
+        names([
+            "control",
+            "config",
+            "key",
+            "front",
+            "ticket-key",
+            "connection-key-root"
+        ])
+    );
+    succeeded(&ran(support::admin(dir.path())
+        .arg("backup")
+        .arg(dir.path().join("backup"))));
+}
+
+#[test]
+fn without_a_backup_socket_the_ingest_worker_has_no_backup_channel() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    server.reported("spawned", 11);
+    assert_eq!(
+        handed(&server, "ingest-worker"),
+        names([
+            "control",
+            "config",
+            "front",
+            "voucher-key",
+            "connection-key-root"
+        ])
+    );
+}
+
+#[test]
+fn in_restore_mode_the_ingest_worker_holds_the_backup_channel_alone() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_restoring(dir.path(), "");
+    server.reported("spawned", 5);
+    assert_eq!(
+        handed(&server, "ingest-worker"),
+        names(["control", "config", "backup"])
+    );
+    assert_eq!(
+        handed(&server, "backup"),
+        names(["control", "config", "listener", "worker"])
+    );
+}
+
+#[test]
+fn a_backup_socket_handed_over_puts_the_backup_server_in_the_ingest_group() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let networked = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let local = ["admin.sock", "backup.sock"]
+        .map(|name| UnixListener::bind(dir.path().join(name)).unwrap());
+    let handed_over = consecutive(&[&networked[0], &networked[1], &local[0], &local[1]]);
+    let server = Server::start_with(dir.path(), "", Some(handed_over));
+    server.reported("spawned", 12);
+    assert!(handed(&server, "ingest-worker").contains("backup"));
+    assert_eq!(
+        handed(&server, "backup"),
+        names(["control", "config", "listener", "worker"])
+    );
+    signal(server.pid_of("backup"), Signal::KILL);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "ingest");
+}
+
+#[test]
+fn the_backup_server_and_the_ingest_processes_restart_together() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start_with_backup(dir.path(), "");
+    server.reported("spawned", 12);
+    let (worker, front) = (
+        server.pid_of("ingest-worker"),
+        server.pid_of("ingest-front"),
+    );
+    signal(server.pid_of("backup"), Signal::KILL);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "ingest");
+    server.reported("spawned", 17);
+    assert_ne!(server.pid_of("ingest-worker"), worker);
+    assert_ne!(server.pid_of("ingest-front"), front);
+
+    let backup = server.pid_of("backup");
+    signal(server.pid_of("ingest-front"), Signal::KILL);
+    let restarting = server.reported("restarting", 2);
+    assert_eq!(restarting[1]["fields"]["group"], "ingest");
+    server.reported("spawned", 22);
+    assert_ne!(server.pid_of("backup"), backup);
+}
+
+#[test]
+fn in_restore_mode_the_backup_server_restarts_with_the_ingest_worker() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_restoring(dir.path(), "");
+    server.reported("spawned", 5);
+    let worker = server.pid_of("ingest-worker");
+    signal(server.pid_of("backup"), Signal::KILL);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "ingest");
+    server.reported("spawned", 7);
+    assert_ne!(server.pid_of("ingest-worker"), worker);
+}
+
+#[compio::test]
+async fn the_backup_server_is_stopped_once_the_ingest_front_is_down() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start_with_backup(dir.path(), "");
+    let _connected = Collector::connect(&server).await;
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    signal(starter, Signal::TERM);
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    let lines = lines.lock().unwrap();
+    let exited: Vec<&str> = lines
+        .iter()
+        .skip_while(|line| line["fields"]["message"] != "stopping")
+        .filter(|line| line["fields"]["message"] == "exited")
+        .map(|line| line["fields"]["role"].as_str().unwrap())
+        .collect();
+    let at = |role| exited.iter().position(|&exited| exited == role);
+    assert!(at("ingest-front") < at("backup"), "{exited:?}");
+    assert!(at("ingest-front").is_some(), "{exited:?}");
 }

@@ -16,7 +16,7 @@ use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{Backup, Batching, Handing};
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
-use taipe_roles::ingest::{Config, Taken, Worker};
+use taipe_roles::ingest::{BackupShare, Config, Taken, Worker};
 use taipe_wire::backup::{BackupAnswer, Failure};
 
 const TOPIC: TopicId = TopicId([1; 16]);
@@ -28,6 +28,7 @@ fn config() -> Config {
     Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
     }
 }
 

@@ -23,7 +23,7 @@ use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClo
 use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
-    self, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
+    self, BackupShare, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
 };
 use taipe_wire::auth::WorkerKeys;
 
@@ -50,6 +50,7 @@ fn config() -> Config {
     Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
     }
 }
 

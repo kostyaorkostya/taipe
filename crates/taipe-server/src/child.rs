@@ -16,9 +16,10 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
-use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
+use taipe_roles::ingest::backup::Backup;
 use taipe_roles::key_holder;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
@@ -56,6 +57,7 @@ pub(crate) mod fds {
     pub const FRONT: &str = "front";
     pub const CANCELS: &str = "cancels";
     pub const HEARTBEAT: &str = "heartbeat";
+    pub const BACKUP: &str = "backup";
 
     /// Names one of a query channel's lanes, such as `worker-0`, or one of
     /// the previous keys, such as `previous-key-0`.
@@ -172,27 +174,7 @@ impl Child {
         }
         let _span = tracing::info_span!("process", role = self.process.name()).entered();
         match self.process {
-            Process::IngestWorker if self.mode == Mode::Restore => {
-                let (stop, stopped) = std::sync::mpsc::channel();
-                self.watch_stop(move || {
-                    let _ = stop.send(());
-                })?;
-                crate::ingest_restoring(self.config.into_ingest_worker(), &stopped)?;
-                Ok(())
-            }
-            Process::IngestWorker => {
-                let frame = self.config.ingest_frame();
-                let keys = self.take_worker_keys()?;
-                let mut front = self.fds.take_stream(fds::FRONT)?;
-                crate::ingest(
-                    self.config.into_ingest_worker(),
-                    &mut front,
-                    &keys,
-                    self.incarnation,
-                    frame,
-                )?;
-                Ok(())
-            }
+            Process::IngestWorker => self.run_ingest_worker(),
             Process::IngestAcl | Process::QueryAcl => self.run_acl(),
             Process::IngestKeyHolder | Process::QueryKeyHolder => self.run_key_holder(),
             Process::QueryWorker => {
@@ -249,19 +231,58 @@ impl Child {
                 )?;
                 Ok(())
             }
-            Process::Backup => {
-                let listener = self.fds.take_unix_listener(fds::LISTENER)?;
-                let ceiling = self.config.ingest.front.line_ceiling.get();
-                crate::backup(
-                    &self.config.data,
-                    &listener,
-                    ceiling,
-                    self.config.backup,
-                    &self.control,
-                )?;
-                Ok(())
-            }
+            Process::Backup => self.run_backup(),
         }
+    }
+
+    /// Runs the ingest worker: in restore mode on the backup server's
+    /// channel alone, else on its front's and on the backup server's when
+    /// one runs.
+    fn run_ingest_worker(mut self) -> Result<(), ChildError> {
+        let frame = self.config.ingest_frame();
+        if self.mode == Mode::Restore {
+            let mut backup = self.fds.take_stream(fds::BACKUP)?;
+            crate::ingest_restoring(
+                self.config.into_ingest_worker(),
+                &mut backup,
+                self.incarnation,
+                frame,
+            )?;
+            return Ok(());
+        }
+        let keys = self.take_worker_keys()?;
+        let mut front = self.fds.take_stream(fds::FRONT)?;
+        let mut backup = if self.fds.has(fds::BACKUP) {
+            Some(self.fds.take_stream(fds::BACKUP)?)
+        } else {
+            None
+        };
+        crate::ingest(
+            self.config.into_ingest_worker(),
+            &mut front,
+            backup.as_mut(),
+            &keys,
+            self.incarnation,
+            frame,
+        )?;
+        Ok(())
+    }
+
+    fn run_backup(mut self) -> Result<(), ChildError> {
+        let listener = self.fds.take_unix_listener(fds::LISTENER)?;
+        let worker = self.fds.take_stream(fds::WORKER)?;
+        let mut worker =
+            PollClient::<Backup>::new(worker, None, self.incarnation, self.config.ingest_frame())?;
+        worker.flush()?;
+        let ceiling = self.config.ingest.front.line_ceiling.get();
+        crate::backup(
+            &self.config.data,
+            &listener,
+            ceiling,
+            self.config.backup,
+            &self.control,
+        )?;
+        Ok(())
     }
 
     fn run_acl(mut self) -> Result<(), ChildError> {

@@ -213,6 +213,7 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
         let config = ingest::Config {
             rules: Vec::new(),
             sync: Duration::from_secs(1),
+            backup_share: ingest::BackupShare::default(),
         };
         Worker::new(&mut logs, &mut registry, &mut handover, config)
             .unwrap()

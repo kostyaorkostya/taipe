@@ -18,7 +18,7 @@ use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
     self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
 };
-use taipe_core::registry::{Access, Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_core::registry::{Access, Capabilities, Change, OperationId, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search as _};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, Protocol};
@@ -26,6 +26,7 @@ use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
+use taipe_roles::ingest::backup::{Backup, Finish};
 use taipe_roles::ingest::front::{self, Listener, Source};
 use taipe_roles::ingest::{Append, Head, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
@@ -33,11 +34,12 @@ use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontConfig, FrontError, IndexerConfig,
     IngestConfig, IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels,
-    ServerConfig, indexer, ingest, ingest_front, query_front,
+    ServerConfig, indexer, ingest, ingest_front, ingest_restoring, query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
-    SqliteRegistryReader, create_index, index_path, log_path,
+    SqliteRegistryReader, create_index, index_path, is_restoring, log_path, mark_restoring,
+    unmark_restoring,
 };
 use taipe_sys::SharedTable;
 use taipe_wire::auth::{
@@ -75,6 +77,16 @@ fn ingest_config() -> taipe_roles::ingest::Config {
     taipe_roles::ingest::Config {
         rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
         sync: Duration::from_millis(10),
+        backup_share: taipe_roles::ingest::BackupShare::default(),
+    }
+}
+
+fn ingest_worker_config(data: &Path) -> IngestConfig {
+    IngestConfig {
+        data: data.to_owned(),
+        checkpoints: Checkpoints::default(),
+        ingest: ingest_config(),
+        line_ceiling: front::Config::default().line_ceiling.get(),
     }
 }
 
@@ -259,8 +271,16 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         line_ceiling: front::Config::default().line_ceiling.get(),
     };
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || ingest(config, &mut theirs, &worker_keys(), INCARNATION, MAX_FRAME));
+    let server = thread::spawn(move || {
+        ingest(
+            config,
+            &mut theirs,
+            None,
+            &worker_keys(),
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -300,19 +320,136 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
     assert_eq!(stored[0].kept, Kept::Whole("one\n".into()));
 }
 
+/// Bounds a call or a join that a test waits on.
+const WAIT: Duration = Duration::from_secs(10);
+
+#[compio::test]
+async fn ingest_serves_the_backup_server_beside_its_front_until_either_closes() {
+    let data = TempDir::new().unwrap();
+    register(data.path(), TOPIC);
+    let config = ingest_worker_config(data.path());
+    let (front_ours, mut front_theirs) = net::UnixStream::pair().unwrap();
+    let (backup_ours, mut backup_theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        ingest(
+            config,
+            &mut front_theirs,
+            Some(&mut backup_theirs),
+            &worker_keys(),
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
+    let (front, front_driver) = Client::<Ingest>::connect(
+        UnixStream::from_std(front_ours).unwrap(),
+        INCARNATION,
+        MAX_FRAME,
+    )
+    .await
+    .unwrap();
+    let front_driver = compio::runtime::spawn(front_driver);
+    let (backup, backup_driver) = Client::<Backup>::connect(
+        UnixStream::from_std(backup_ours).unwrap(),
+        INCARNATION,
+        MAX_FRAME,
+    )
+    .await
+    .unwrap();
+    let backup_driver = compio::runtime::spawn(backup_driver);
+
+    let finished = compio::time::timeout(
+        WAIT,
+        backup.call(Finish {
+            operation: OperationId([9; 16]),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(finished, Ok(()));
+    let (head, asked) = head_of(TOPIC);
+    let answered = compio::time::timeout(WAIT, front.call(head))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        asked.event(answered),
+        Event::Head { answer: Ok(_), .. }
+    ));
+
+    drop(backup);
+    compio::time::timeout(WAIT, backup_driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    compio::time::timeout(WAIT, joined(server))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(front);
+    drop(compio::time::timeout(WAIT, front_driver).await.unwrap());
+}
+
+#[compio::test]
+async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_restores_marker() {
+    let data = TempDir::new().unwrap();
+    fs::create_dir(data.path().join("logs")).unwrap();
+    let restore = Finish {
+        operation: OperationId([9; 16]),
+    };
+    for marked in [true, false] {
+        if marked {
+            mark_restoring(data.path()).unwrap();
+        }
+        let config = ingest_worker_config(data.path());
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server =
+            thread::spawn(move || ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME));
+        let (backup, driver) =
+            Client::<Backup>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
+        let finished = compio::time::timeout(WAIT, backup.call(restore))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.is_ok(), !marked, "{finished:?}");
+        assert_eq!(is_restoring(data.path()).unwrap(), marked);
+        if marked {
+            unmark_restoring(data.path()).unwrap();
+        }
+        drop(backup);
+        compio::time::timeout(WAIT, driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        compio::time::timeout(WAIT, joined(server))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[compio::test]
 async fn ingest_creates_and_removes_logs_as_the_registry_says() {
     let data = TempDir::new().unwrap();
     let mut registry = register(data.path(), TOPIC);
-    let config = IngestConfig {
-        data: data.path().to_owned(),
-        checkpoints: Checkpoints::default(),
-        ingest: ingest_config(),
-        line_ceiling: front::Config::default().line_ceiling.get(),
-    };
+    let config = ingest_worker_config(data.path());
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || ingest(config, &mut theirs, &worker_keys(), INCARNATION, MAX_FRAME));
+    let server = thread::spawn(move || {
+        ingest(
+            config,
+            &mut theirs,
+            None,
+            &worker_keys(),
+            INCARNATION,
+            MAX_FRAME,
+        )
+    });
     let (client, driver) =
         Client::<Ingest>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
             .await
@@ -1332,16 +1469,12 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         .unwrap();
 
     let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
-    let ingest_config = IngestConfig {
-        data: data.path().to_owned(),
-        checkpoints: Checkpoints::default(),
-        ingest: ingest_config(),
-        line_ceiling: front::Config::default().line_ceiling.get(),
-    };
+    let ingest_config = ingest_worker_config(data.path());
     let worker = thread::spawn(move || {
         ingest(
             ingest_config,
             &mut worker_theirs,
+            None,
             &worker_keys(),
             INCARNATION,
             MAX_FRAME,
@@ -1679,15 +1812,17 @@ async fn front_beside(
     let keys = vec![server_public()];
     let ended = if ingest_service {
         let (worker_ours, mut worker_theirs) = net::UnixStream::pair().unwrap();
-        let config = IngestConfig {
-            data: data.path().to_owned(),
-            checkpoints: Checkpoints::default(),
-            ingest: ingest_config(),
-            line_ceiling: front::Config::default().line_ceiling.get(),
-        };
+        let config = ingest_worker_config(data.path());
         let checks = worker_keys();
         let worker = thread::spawn(move || {
-            ingest(config, &mut worker_theirs, &checks, INCARNATION, MAX_FRAME)
+            ingest(
+                config,
+                &mut worker_theirs,
+                None,
+                &checks,
+                INCARNATION,
+                MAX_FRAME,
+            )
         });
         let channels = IngestFrontChannels {
             worker: UnixStream::from_std(worker_ours).unwrap(),
