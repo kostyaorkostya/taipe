@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::os::unix::net;
 use std::rc::Rc;
-use std::sync::{LazyLock, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1206,7 +1207,7 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
 }
 
 #[test]
-fn a_restoring_worker_ticks_and_takes_the_batches_handed_over() {
+fn a_restoring_worker_ticks_every_storing_tick_and_takes_the_batches_handed_over() {
     let source = source(10);
     let mut handover = MemoryHandover::default();
     handover
@@ -1220,11 +1221,16 @@ fn a_restoring_worker_ticks_and_takes_the_batches_handed_over() {
         })
         .unwrap();
     let outcomes = handover.clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = bounded(move || {
         let registry = restoring();
         let mut logs = MemoryLogs::default();
-        let mut reader = registry.reader();
+        let mut reader = Counted {
+            reader: registry.reader(),
+            reads: counted,
+        };
         let mut marker = marked();
         let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
         let mut server = Server::new(&SystemClock);
@@ -1249,8 +1255,62 @@ fn a_restoring_worker_ticks_and_takes_the_batches_handed_over() {
             end: Some(end(&source)),
         }
     );
+    let before = reads.load(Ordering::Relaxed);
+    thread::sleep(Worker::STORING_TICK * 15);
+    let ticks = reads.load(Ordering::Relaxed) - before;
+    assert!((3..=60).contains(&ticks), "{ticks} ticks in 15 periods");
     drop(ours);
     served();
+}
+
+/// Reads `reader`, counting each read.
+struct Counted {
+    reader: MemoryRegistryReader,
+    reads: Arc<AtomicUsize>,
+}
+
+impl RegistryRead for Counted {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.reader.refresh()
+    }
+}
+
+#[test]
+fn a_backup_train_trains_no_log_of_another_unarchiving_of_its_topic() {
+    let source = source(800);
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    for ends in [false, true] {
+        let mut registry = unarchiving(end(&source));
+        let mut logs = MemoryLogs::default();
+        let mut reader = registry.reader();
+        let mut handover = MemoryHandover::default();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut serving = worker.serving(&KEYS, CEILING);
+        serving
+            .store(Store {
+                operation: UNARCHIVING,
+                opens: Some(section),
+                entries: entries(&source),
+                ends,
+            })
+            .unwrap();
+        registry.end_operation().unwrap();
+        registry
+            .begin(Operation::Unarchiving {
+                id: ELSEWHERE,
+                topic: TOPIC,
+                end: end(&source),
+            })
+            .unwrap();
+
+        let trained = Service::train(&mut serving, train(0));
+
+        assert_eq!(trained, Err(TrainError::Log(LogError::UnknownTopic)));
+    }
 }
 
 fn altered(mut entry: section::Entry) -> section::Entry {
