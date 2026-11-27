@@ -292,11 +292,13 @@ impl<'a> Worker<'a> {
     }
 
     /// Returns the worker as it serves the backup server in restore mode,
-    /// which finishes a restore by removing `marker`.
+    /// into which it puts the worker as [`restoring`](Self::restoring)
+    /// does, and where it finishes a restore by removing `marker`.
     pub fn serving_restore<'w>(
         &'w mut self,
         marker: &'w mut dyn RestoreMarker,
     ) -> Restoring<'w, 'a> {
+        self.topics.restoring = true;
         Restoring {
             worker: self,
             marker,

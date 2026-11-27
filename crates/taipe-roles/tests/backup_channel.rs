@@ -444,42 +444,90 @@ fn a_backup_or_an_archiving_stores_no_section() {
 }
 
 #[test]
-fn a_restore_creates_a_log_only_for_a_live_topic_without_one_in_restore_mode() {
-    let mut deleted = restoring();
-    deleted
+fn a_restore_section_opens_no_log_for_a_topic_that_is_not_live() {
+    let mut registry = restoring();
+    registry
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
-    for (registry, restoring, twice, reason) in [
-        (deleted, true, false, "the topic is not live"),
-        (
-            restoring(),
-            false,
-            false,
-            "the server is not in restore mode",
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+
+    let stored = worker
+        .serving_restore(&mut marker)
+        .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
+
+    assert_eq!(refused(stored), "the topic is not live");
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
+#[test]
+fn a_restore_section_sent_twice_leaves_the_first_in_the_log_and_to_finish() {
+    let first = source(10);
+    let second = source(20);
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut serving = worker.serving_restore(&mut marker);
+    for call in [
+        calls(
+            RESTORE,
+            Section {
+                topic: TOPIC,
+                end: end(&first),
+            },
+            &entries(&first),
+            4,
         ),
-        (restoring(), true, true, "the topic has a log already"),
-    ] {
-        let mut logs = MemoryLogs::default();
-        let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
-        if restoring {
-            worker = worker.restoring();
-        }
-        let mut serving = worker.serving_restore(&mut marker);
-        if twice {
-            serving
-                .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0))
-                .unwrap();
-        }
-
-        let stored = serving.store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
-
-        assert_eq!(refused(stored), reason);
-        drop(worker);
-        assert_eq!(logs.get(TOPIC).is_some(), twice);
+        calls(RESTORE, whole(OTHER), &[], 1),
+    ]
+    .concat()
+    {
+        serving.store(call).unwrap();
     }
+
+    let stored = serving.store(
+        calls(
+            RESTORE,
+            Section {
+                topic: TOPIC,
+                end: end(&second),
+            },
+            &entries(&second),
+            20,
+        )
+        .remove(0),
+    );
+
+    assert_eq!(refused(stored), "the topic has a log already");
+    assert_eq!(serving.finish(Finish { operation: RESTORE }), Ok(()));
+    drop(worker);
+    let log = logs.get(TOPIC).unwrap();
+    assert_eq!(entries(log), entries(&first));
+    assert_eq!(end(log), end(&first));
+}
+
+#[test]
+fn a_worker_serving_its_front_stores_no_restore_section() {
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+
+    let stored = worker
+        .serving(&KEYS, CEILING)
+        .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
+
+    assert_eq!(refused(stored), "the server is not in restore mode");
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
 }
 
 #[test]
