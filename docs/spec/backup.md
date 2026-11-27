@@ -257,7 +257,7 @@ answers each call in the order it was sent
   its section, the last as stored to its end or moved into place, and no
   training of its topic is waiting or running.
 - The backup server waits for the worker no more than 30 s on each wait,
-  give or take less than a millisecond of rounding. A store that has not
+  plus less than a millisecond of rounding. A store that has not
   taken its section's end and whose call waits for room to be sent fails
   as unavailable 30 s after it began to wait. A store that has taken its
   section's end fails as unavailable 30 s after the backup server stopped
@@ -287,7 +287,7 @@ answers each call in the order it was sent
 
 Outside restore mode the ingest worker still stores the batches it finds
 in `incoming/` and records their outcomes under `logs/.outcomes/`;
-nothing writes them.
+nothing writes the batches.
 
 ## Restore
 

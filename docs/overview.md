@@ -221,7 +221,8 @@ Processes and storage:
   [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - Each tree has one writer, and no writer calls another but for the
   backup server, which calls the ingest worker on its channel to store
-  what a restore or an unarchive stores
+  what a restore or an unarchive stores, to finish a restore and to train
+  the logs it stores
   ([spec/storage.md](spec/storage.md),
   [ADR 0015](decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 - A topic is a log database and an index database of its own; the control

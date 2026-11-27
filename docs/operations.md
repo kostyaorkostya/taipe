@@ -415,8 +415,9 @@ Events an operator acts on:
   removed because no unarchiving stores it; a store of a restore or an
   unarchiving it refused (`refused a store`), with the reason, and a batch
   it refused (`refused a batch`) or found its log held already; an
-  unarchived log moved into place; `restored` once a restore finished; and, as an error, a stranded topic (`the unarchived
-  topic has no log`), at each sync with the registry (as it starts, and
+  unarchived log moved into place; `restored` once a restore finished;
+  and, as an error, a stranded topic (`the unarchived topic has no
+  log`), at each sync with the registry (as it starts, and
   each time the registry changes) and on each append or head request to
   it;
 - from a worker, `a forwarded request failed a check` for a voucher or a

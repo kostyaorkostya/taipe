@@ -70,9 +70,10 @@ each has exactly one writing process
   stores the logs ([backup.md](backup.md)).
 - No writer calls another but for the backup server, which calls the
   ingest worker on its channel to store what a restore or an unarchive
-  stores ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
-  Each polls the databases it depends on and brings what it owns in
-  line. A late poll costs latency, never correctness.
+  stores, to finish a restore and to train the logs it stores
+  ([backup.md](backup.md#handing-over-to-the-ingest-worker)). Each polls
+  the databases it depends on and brings what it owns in line. A late
+  poll costs latency, never correctness.
 - The processes share a database through SQLite's WAL and its `-shm`
   file, which needs one host and a local filesystem.
 - A reader opens a database read-only and maps its `-shm` read-only
@@ -147,10 +148,8 @@ each has exactly one writing process
   While the log holds that record the writer stores nothing and trains no
   dictionary, and it removes the record once no operation archives the
   topic ([backup.md](backup.md)).
-- A batch in `incoming/` is written whole under a staging name and
-  renamed into place, so the ingest worker never reads one half written,
-  and so is an outcome in `logs/.outcomes/`. [backup.md](backup.md)
-  states their names and what each holds.
+- An outcome in `logs/.outcomes/` is written whole under a staging name
+  and renamed into place.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).
