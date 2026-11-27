@@ -96,8 +96,6 @@ fn ingest_worker_config(data: &Path) -> IngestConfig {
     }
 }
 
-/// Runs the ingest worker as [`ingest`] does, on `front` and `backup`, by
-/// the system's clock.
 fn ingest_on(
     config: IngestConfig,
     front: &mut net::UnixStream,
