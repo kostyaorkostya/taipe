@@ -239,7 +239,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
                 taking.record(read, &mut in_flight, now);
                 in_flight.send(&mut channel).unwrap();
                 for (_, answer) in in_flight.take(&mut channel, now) {
-                    taking.answered(answer, &mut in_flight);
+                    taking.answered(direct::of_store(answer), &mut in_flight);
                 }
                 if ends {
                     let stored = taking.outcome(&mut in_flight, now);
@@ -257,7 +257,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let mut finishing = Finishing::new(id, operation, &mut in_flight, now, TIMEOUT);
     in_flight.send(&mut channel).unwrap();
     for (_, answer) in in_flight.take(&mut channel, now) {
-        finishing.answered(answer);
+        finishing.answered(direct::of_finish(answer));
     }
     assert_eq!(
         finishing.outcome(&mut in_flight, now),

@@ -8,8 +8,8 @@ use taipe_proto::backup::v1::{Record, record};
 use taipe_wire::backup::{BackupAnswer, Failure};
 use tracing::{error, info, warn};
 
-use super::in_flight::{Answer, InFlight, RequestId};
-use crate::ingest::backup::{BackupError, Ended, Finish, Request, Store};
+use super::in_flight::{InFlight, RequestId};
+use crate::ingest::backup::{BackupError, Ended, Finish, Request, Store, Stored};
 
 /// A store of a section that the admin CLI sends: its records, checked as
 /// they come, made into store calls, and the answers to them.
@@ -33,9 +33,10 @@ pub struct Storing {
 }
 
 impl Storing {
-    /// Stores `section` for `operation` as the request `id`, unless it was
-    /// refused `admitted`, in calls of at most `batch_bytes`; waits for the
-    /// ingest worker `timeout` at most on each wait.
+    /// Stores `section` for `operation` as the request `id`, unless
+    /// `admitted` refused it, cutting batches at `batch_bytes` as
+    /// [`Batching`](super::Batching) says; waits for the ingest worker
+    /// `timeout` at most on each wait.
     #[must_use]
     pub fn new(
         id: RequestId,
@@ -122,7 +123,7 @@ impl Storing {
                 self.ready(true, in_flight);
                 Ok(())
             }
-            _ => Err(Failure::Invalid("a record out of place".into())),
+            _ => unreachable!("the backup socket's server yields only entries and section ends"),
         }
     }
 
@@ -130,7 +131,9 @@ impl Storing {
     /// `entries_bytes`, encoded.
     fn call_len(&self, entries: usize, entries_bytes: u64) -> u64 {
         let empty = Request::Store(self.store(Vec::new(), false));
-        InFlight::encoded_len(&empty) - varint_len(0) + varint_len(entries) + entries_bytes
+        InFlight::encoded_len(&empty) - InFlight::varint_len(0)
+            + InFlight::varint_len(entries)
+            + entries_bytes
     }
 
     fn store(&self, entries: Vec<section::Entry>, ends: bool) -> Store {
@@ -156,7 +159,8 @@ impl Storing {
     }
 
     /// Notes at `now` whether a call of the store waits for room, and
-    /// returns whether one that waited has been handed over.
+    /// returns whether a wait for room has ended: its call was handed over,
+    /// or the store failed.
     pub fn notice(&mut self, in_flight: &InFlight, now: Instant) -> bool {
         let holds = self.failed.is_none() && in_flight.holds(self.id);
         match (holds, self.held_at) {
@@ -183,22 +187,28 @@ impl Storing {
     }
 
     /// Takes the answer to one of the store's calls.
-    pub fn answered(&mut self, answer: Answer, in_flight: &mut InFlight) {
-        self.outstanding = self.outstanding.saturating_sub(1);
+    pub fn answered(
+        &mut self,
+        answer: Result<Result<Stored, BackupError>, taipe_ipc::Error>,
+        in_flight: &mut InFlight,
+    ) {
+        self.outstanding -= 1;
         let failure = match answer {
-            Answer::Store(Ok(Ok(stored))) => {
+            Ok(Ok(stored)) => {
                 if stored.ended.is_some() {
                     self.stored = stored.ended;
                 }
                 return;
             }
-            Answer::Store(Ok(Err(error))) | Answer::Finish(Ok(Err(error))) => {
-                Self::refusal(error, self.section.topic)
-            }
-            Answer::Store(Err(error)) | Answer::Finish(Err(error)) => unanswered(&error),
-            Answer::Finish(Ok(Ok(()))) | Answer::Train(_) => Failure::Unavailable,
+            Ok(Err(error)) => Self::refusal(error, self.section.topic),
+            Err(error) => Self::unanswered(&error),
         };
         self.fail(failure, in_flight);
+    }
+
+    fn unanswered(error: &taipe_ipc::Error) -> Failure {
+        error!(%error, "a call to the ingest worker failed");
+        Failure::Unavailable
     }
 
     fn refusal(error: BackupError, topic: taipe_core::log::TopicId) -> Failure {
@@ -245,6 +255,9 @@ impl Storing {
         if self.outstanding == 0 && self.stored.is_none() {
             warn!(?topic, "the ingest worker did not end the section");
             self.fail(Failure::Unavailable, in_flight);
+        } else if self.outstanding == 0 && in_flight.lost_training(topic) {
+            warn!(?topic, "the training of the section's log was not sent");
+            self.fail(Failure::Unavailable, in_flight);
         } else if self.outstanding == 0 && !in_flight.trains(topic) {
             info!(?topic, "stored a section");
             return Some(Ok(BackupAnswer::Stored));
@@ -257,15 +270,12 @@ impl Storing {
         self.failed.clone().map(Err)
     }
 
-    /// Returns whether the store, told to stop, must be answered at once:
-    /// it has not taken the section's end, or a call it waits on is not
-    /// handed over.
+    /// Returns whether the store, told to stop, must be answered as
+    /// unavailable at once: it has not taken the section's end, or a call it
+    /// waits on, its topic's training included, is not handed over.
     #[must_use]
     pub fn stops_at_once(&self, in_flight: &InFlight) -> bool {
-        !self.end_taken
-            || self.failed.is_some()
-            || in_flight.holds(self.id)
-            || in_flight.holds_train(self.section.topic)
+        !self.end_taken || in_flight.holds(self.id) || in_flight.trains_unsent(self.section.topic)
     }
 
     /// Gives the store up, dropping its calls not yet handed over.
@@ -277,7 +287,6 @@ impl Storing {
         self.failed.get_or_insert(failure);
         self.outstanding -= in_flight.drop_ready(self.id);
         self.batch.clear();
-        self.held_at = None;
     }
 }
 
@@ -314,16 +323,15 @@ impl Finishing {
         self.id
     }
 
-    pub fn answered(&mut self, answer: Answer) {
+    pub fn answered(&mut self, answer: Result<Result<(), BackupError>, taipe_ipc::Error>) {
         self.answer = Some(match answer {
-            Answer::Finish(Ok(Ok(()))) => Ok(BackupAnswer::Finished),
-            Answer::Finish(Ok(Err(BackupError::Refused(reason)))) => Err(Failure::Refused(reason)),
-            Answer::Finish(Ok(Err(BackupError::Storage(reason)))) => {
+            Ok(Ok(())) => Ok(BackupAnswer::Finished),
+            Ok(Err(BackupError::Refused(reason))) => Err(Failure::Refused(reason)),
+            Ok(Err(BackupError::Storage(reason))) => {
                 error!(reason, "the ingest worker failed to finish the restore");
                 Err(Failure::Unavailable)
             }
-            Answer::Finish(Err(error)) | Answer::Store(Err(error)) => Err(unanswered(&error)),
-            Answer::Store(Ok(_)) | Answer::Train(_) => Err(Failure::Unavailable),
+            Err(error) => Err(Storing::unanswered(&error)),
         });
     }
 
@@ -358,15 +366,4 @@ impl Finishing {
     pub fn abandon(&self, in_flight: &mut InFlight) {
         in_flight.drop_ready(self.id);
     }
-}
-
-fn unanswered(error: &taipe_ipc::Error) -> Failure {
-    error!(%error, "a call to the ingest worker failed");
-    Failure::Unavailable
-}
-
-/// Returns the bytes postcard takes to encode `n` as a length.
-fn varint_len(n: usize) -> u64 {
-    let bits = n.bit_width();
-    u64::from(bits.div_ceil(7).max(1))
 }

@@ -61,7 +61,7 @@ impl Training {
     }
 
     /// Returns whether `topic` waits to train or is training.
-    pub fn holds(&self, topic: TopicId) -> bool {
+    pub fn is_busy(&self, topic: TopicId) -> bool {
         self.running == Some(topic) || self.waiting.contains(&topic)
     }
 
@@ -209,14 +209,14 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_is_held_while_it_waits_or_trains() {
+    fn a_topic_is_busy_while_it_waits_or_trains() {
         let mut training = Training::default();
-        assert!(!training.holds(A));
+        assert!(!training.is_busy(A));
         training.observe(A, trainable(MIB, 0));
         training.observe(B, trainable(MIB, 0));
-        assert!(training.holds(A) && training.holds(B));
+        assert!(training.is_busy(A) && training.is_busy(B));
         training.trained(A);
-        assert!(!training.holds(A) && training.holds(B));
+        assert!(!training.is_busy(A) && training.is_busy(B));
     }
 
     #[test]

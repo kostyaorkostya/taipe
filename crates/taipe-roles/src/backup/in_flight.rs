@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use taipe_core::log::{TopicId, Trained};
@@ -29,7 +29,7 @@ pub enum Answer {
     Train(Result<Result<Option<Trained>, TrainError>, taipe_ipc::Error>),
 }
 
-/// Names a request of the admin CLI whose calls the server makes.
+/// Names a request of the admin CLI whose calls the backup server makes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RequestId(u64);
 
@@ -45,6 +45,8 @@ pub struct InFlight {
     bytes: u64,
     queue: VecDeque<Ready>,
     training: Training,
+    /// Topics whose training ended unsent.
+    lost: HashSet<TopicId>,
     next_id: u64,
     hung_up: bool,
 }
@@ -53,6 +55,7 @@ struct Sent {
     bytes: u64,
     owner: Option<RequestId>,
     topic: Option<TopicId>,
+    train: bool,
 }
 
 struct Ready {
@@ -75,6 +78,7 @@ impl InFlight {
             bytes: 0,
             queue: VecDeque::new(),
             training: Training::default(),
+            lost: HashSet::new(),
             next_id: 0,
             hung_up: false,
         }
@@ -101,12 +105,14 @@ impl InFlight {
     }
 
     /// Queues `request`, a call of `owner`'s or a training, about `topic`:
-    /// the topic of the section it stores or of the log it trains.
+    /// the topic of the section it stores or of the log it trains. Once hung
+    /// up, it drops the call, ending a training unsent.
     pub fn ready(&mut self, request: Request, owner: Option<RequestId>, topic: Option<TopicId>) {
         if let Request::Store(store) = &request
             && let Some(section) = store.opens
         {
             self.training.forget(section.topic);
+            self.lost.remove(&section.topic);
         }
         if self.hung_up {
             if let Request::Train(train) = request {
@@ -148,6 +154,7 @@ impl InFlight {
                         bytes: ready.bytes,
                         owner: ready.owner,
                         topic: ready.topic,
+                        train: train.is_some(),
                     });
                 }
                 (Err(_), Some(topic)) => self.not_trained(topic),
@@ -160,7 +167,8 @@ impl InFlight {
     /// Takes every answer `channel` has by `now`, passes the trainable bytes
     /// and the trainings' answers to the training, and readies the
     /// trainings it returns. Returns the answers of calls that a request
-    /// made, with it, to be taken before the next [`send`](Self::send).
+    /// made, each paired with the request's id, to be taken before the next
+    /// [`send`](Self::send).
     ///
     /// # Panics
     ///
@@ -216,15 +224,24 @@ impl InFlight {
     /// Returns whether `topic`'s log waits to train or is training.
     #[must_use]
     pub fn trains(&self, topic: TopicId) -> bool {
-        self.training.holds(topic)
+        self.training.is_busy(topic)
     }
 
-    /// Returns whether a training of `topic` waits to be handed over.
+    /// Returns whether `topic`'s log waits to train and its training is not
+    /// handed over.
     #[must_use]
-    pub fn holds_train(&self, topic: TopicId) -> bool {
-        self.queue
-            .iter()
-            .any(|ready| matches!(&ready.request, Request::Train(train) if train.topic == topic))
+    pub fn trains_unsent(&self, topic: TopicId) -> bool {
+        self.training.is_busy(topic)
+            && !self
+                .sent
+                .iter()
+                .any(|sent| sent.train && sent.topic == Some(topic))
+    }
+
+    /// Returns whether `topic`'s training ended without being handed over.
+    #[must_use]
+    pub fn lost_training(&self, topic: TopicId) -> bool {
+        self.lost.contains(&topic)
     }
 
     /// Drops every call waiting to be handed over; no call is made after.
@@ -256,13 +273,20 @@ impl InFlight {
 
     /// Ends `topic`'s training unsent, and readies the next.
     fn not_trained(&mut self, topic: TopicId) {
+        self.lost.insert(topic);
         let mut next = self.training.trained(topic);
         while let Some(train) = next.take() {
             if self.hung_up {
+                self.lost.insert(train.topic);
                 next = self.training.trained(train.topic);
             } else {
                 self.ready_train(train);
             }
         }
+    }
+
+    /// Returns the bytes postcard takes to encode `n` as a length.
+    pub(super) fn varint_len(n: usize) -> u64 {
+        u64::from(n.bit_width().div_ceil(7).max(1))
     }
 }

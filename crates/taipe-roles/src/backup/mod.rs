@@ -38,7 +38,8 @@ pub struct Batching {
     /// Bytes of an encoded store call within which a batch ends.
     #[serde(default = "Batching::default_batch_bytes")]
     pub batch_bytes: u64,
-    /// Bytes of encoded calls handed to the channel and not yet answered.
+    /// At most this many bytes of encoded calls handed to the channel and
+    /// not yet answered.
     #[serde(default = "Batching::default_in_flight_bytes")]
     pub in_flight_bytes: u64,
 }
@@ -55,7 +56,7 @@ impl Batching {
     /// Returns how many calls may be unanswered at once.
     #[must_use]
     pub fn max_calls(&self) -> usize {
-        usize::try_from(self.in_flight_bytes / self.batch_bytes.max(1))
+        usize::try_from(self.in_flight_bytes / self.batch_bytes)
             .unwrap_or(usize::MAX)
             .saturating_add(1)
     }

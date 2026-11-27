@@ -54,9 +54,9 @@ pub struct Read {
 
 impl Connection {
     /// Serves a connection opened at `now`, whose records are at most
-    /// `max_record` bytes, storing in calls of at most `batch_bytes`, and
-    /// ending it once the admin CLI or the ingest worker keeps it waiting
-    /// for `timeout`.
+    /// `max_record` bytes, cutting a store's batches at `batch_bytes` as
+    /// [`Batching`](super::Batching) says, and ending a wait on the admin
+    /// CLI or the ingest worker after `timeout`.
     #[must_use]
     pub fn new(max_record: u64, batch_bytes: u64, timeout: Duration, now: Instant) -> Self {
         Self {
@@ -92,21 +92,29 @@ impl Connection {
     /// Takes the answer to a call that the request `id` made, if it is the
     /// one in progress.
     pub fn answered(&mut self, id: RequestId, answer: Answer, in_flight: &mut InFlight) {
-        match &mut self.doing {
-            Some(Doing::Store(storing, _)) if storing.id() == id => {
+        let ours = match &self.doing {
+            Some(Doing::Store(storing, _)) => storing.id() == id,
+            Some(Doing::Finish(finishing, _)) => finishing.id() == id,
+            None => false,
+        };
+        if !ours {
+            return;
+        }
+        match (&mut self.doing, answer) {
+            (Some(Doing::Store(storing, _)), Answer::Store(answer)) => {
                 storing.answered(answer, in_flight);
             }
-            Some(Doing::Finish(finishing, _)) if finishing.id() == id => {
+            (Some(Doing::Finish(finishing, _)), Answer::Finish(answer)) => {
                 finishing.answered(answer);
             }
-            _ => {}
+            _ => unreachable!("a request is answered only for the calls it made"),
         }
     }
 
     /// Takes no further request, and ends the connection by `until`: a
-    /// request that waits on calls not yet handed over is answered as
-    /// unavailable at once, and one whose calls are all handed over once it
-    /// has its outcome, or as unavailable at `until`.
+    /// request that [`Storing::stops_at_once`] or
+    /// [`Finishing::stops_at_once`] is answered as unavailable at once, and
+    /// any other once it has its outcome, or as unavailable at `until`.
     pub fn stop(&mut self, in_flight: &mut InFlight, until: Instant) {
         self.stopping = Some(until);
         let at_once = match &self.doing {
@@ -121,7 +129,7 @@ impl Connection {
     }
 
     /// Answers the request in progress as unavailable and ends the
-    /// connection, as the ingest worker's channel has ended.
+    /// connection with `SHUTDOWN`.
     pub fn abort(&mut self, in_flight: &mut InFlight) {
         self.give_up(in_flight);
         self.server.close(Reason::Shutdown);
@@ -177,6 +185,9 @@ impl Connection {
         channel: &mut dyn Channel,
         now: Instant,
     ) -> Result<Option<Next>, taipe_ipc::Error> {
+        if storing.notice(in_flight, now) {
+            self.heard = now;
+        }
         while storing.wants_record(in_flight) && self.server.wants_input() {
             match self.server.next_record() {
                 Ok(Some(record)) => {
@@ -209,6 +220,10 @@ impl Connection {
             return Ok(None);
         } else if let Some(answer) = storing.outcome(in_flight, now) {
             Some(answer)
+        } else if storing.notice(in_flight, now) {
+            self.heard = now;
+            self.doing = Some(Doing::Store(storing, reply));
+            return Ok(None);
         } else if self.stopping.is_some_and(|until| now >= until) {
             storing.abandon(in_flight);
             Some(Err(Failure::Unavailable))
@@ -270,10 +285,6 @@ impl Connection {
         let request = match self.server.next_request() {
             Ok(Some(request)) => request,
             Ok(None) if self.server.is_finished() => return Ok(Some(Next::Ended)),
-            Ok(None) if self.stopping.is_some() => {
-                self.server.close(Reason::Shutdown);
-                return Ok(Some(Next::Ended));
-            }
             Ok(None) if now >= self.heard + self.timeout => {
                 self.server.close(Reason::Idle);
                 return Ok(Some(Next::Ended));

@@ -20,6 +20,9 @@ use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Train, TrainError,
 use taipe_wire::admin::Reason;
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
 
+#[path = "backup_server/direct.rs"]
+mod direct;
+
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
 const OPERATION: OperationId = OperationId([8; 16]);
@@ -159,7 +162,8 @@ impl Run {
     fn take(&mut self, now: Instant) {
         for (id, answer) in self.in_flight.take(&mut self.channel, now) {
             assert_eq!(id, self.storing.id());
-            self.storing.answered(answer, &mut self.in_flight);
+            self.storing
+                .answered(direct::of_store(answer), &mut self.in_flight);
         }
         self.in_flight.send(&mut self.channel).unwrap();
         self.storing.notice(&self.in_flight, now);
@@ -571,7 +575,7 @@ fn a_training_ready_after_a_held_batch_waits_behind_it() {
     in_flight.take(&mut channel, now);
     in_flight.send(&mut channel).unwrap();
     assert_eq!(channel.calls.len(), held, "the training does not overtake");
-    assert!(in_flight.holds_train(OTHER));
+    assert!(in_flight.trains_unsent(OTHER));
     channel.answer_next(0);
     in_flight.take(&mut channel, now);
     in_flight.send(&mut channel).unwrap();
@@ -665,7 +669,7 @@ fn unread_answers_never_pass_the_most_calls_with_small_sections_trainings_and_or
             channel.answer_next(300 * KIB);
         }
         for (_, answer) in in_flight.take(&mut channel, now) {
-            storing.answered(answer, &mut in_flight);
+            storing.answered(direct::of_store(answer), &mut in_flight);
         }
         now += TIMEOUT;
         let _ = storing.outcome(&mut in_flight, now);
@@ -709,7 +713,7 @@ fn a_finish_is_answered_from_the_workers_answer_or_fails_30_s_after_it_was_asked
         assert_eq!(finishing.outcome(&mut in_flight, now), None);
         channel.answer(answer);
         for (_, answer) in in_flight.take(&mut channel, now) {
-            finishing.answered(answer);
+            finishing.answered(direct::of_finish(answer));
         }
         assert_eq!(finishing.outcome(&mut in_flight, now), Some(expected));
     }
@@ -729,7 +733,7 @@ fn a_finish_is_answered_from_the_workers_answer_or_fails_30_s_after_it_was_asked
 }
 
 #[test]
-fn a_training_readied_after_the_hang_up_ends_unsent() {
+fn a_training_readied_after_the_hang_up_ends_unsent_and_fails_its_store() {
     let (records, section) = section(TOPIC, 3, 100);
     let now = Instant::now();
     let mut run = Run::new(Batching::default(), records, section, now);
@@ -739,7 +743,7 @@ fn a_training_readied_after_the_hang_up_ends_unsent() {
     run.take(now);
     assert_eq!(run.channel.calls.len(), 1);
     assert!(!run.in_flight.trains(TOPIC));
-    assert_eq!(run.outcome(now), Some(Ok(BackupAnswer::Stored)));
+    assert_eq!(run.outcome(now), Some(Err(Failure::Unavailable)));
 }
 
 #[test]
@@ -1085,9 +1089,6 @@ fn a_connection_cut_short_in_a_store_ends_and_drops_its_waiting_calls() {
     assert_eq!(served.channel.calls.len(), 2, "the waiting call is dropped");
 }
 
-#[path = "backup_server/direct.rs"]
-mod direct;
-
 /// The marker of a restore in progress, until it is removed.
 struct Marker(bool);
 
@@ -1125,7 +1126,7 @@ fn restore_section(
         storing.record(record, &mut in_flight, now);
         in_flight.send(channel).unwrap();
         for (_, answer) in in_flight.take(channel, now) {
-            storing.answered(answer, &mut in_flight);
+            storing.answered(direct::of_store(answer), &mut in_flight);
         }
     }
     storing.outcome(&mut in_flight, now)
@@ -1141,7 +1142,7 @@ fn finish_restore(
     let mut finishing = Finishing::new(id, OPERATION, &mut in_flight, now, TIMEOUT);
     in_flight.send(channel).unwrap();
     for (_, answer) in in_flight.take(channel, now) {
-        finishing.answered(answer);
+        finishing.answered(direct::of_finish(answer));
     }
     finishing.outcome(&mut in_flight, now)
 }
@@ -1189,4 +1190,191 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         "finished by a worker that stored no section"
     );
     assert!(marker.0, "the marker stays");
+}
+
+impl Served {
+    /// Puts the registry in a restore of `OPERATION`, as a finish needs.
+    fn restoring(&mut self) {
+        self.registry.end_operation().unwrap();
+        self.registry
+            .begin(Operation::Restore { id: OPERATION })
+            .unwrap();
+    }
+
+    fn send_finish(&mut self) {
+        self.client
+            .send(OPERATION, BackupRequest::FinishRestore)
+            .unwrap();
+        self.flush();
+    }
+
+    /// Hands over, outside the connection, a store of a section of `OTHER`
+    /// with `count` entries of `len` bytes, and returns it.
+    fn other_store(&mut self, count: usize, len: usize, now: Instant) -> Storing {
+        let (records, section) = section(OTHER, count, len);
+        let id = self.in_flight.request_id();
+        let batch_bytes = NARROW.batch_bytes;
+        let mut storing = Storing::new(id, OPERATION, section, Ok(()), batch_bytes, TIMEOUT);
+        for record in records {
+            if !storing.wants_record(&self.in_flight) {
+                break;
+            }
+            storing.record(record, &mut self.in_flight, now);
+            self.in_flight.send(&mut self.channel).unwrap();
+        }
+        storing
+    }
+
+    /// Stops the connection at `now` and returns what the admin CLI got,
+    /// once the connection ended at once.
+    fn stopped_at_once(&mut self, now: Instant) -> Vec<Event> {
+        self.stop(now);
+        assert!(matches!(self.step(now), Next::Ended), "ended at once");
+        self.events()
+    }
+}
+
+#[test]
+fn a_hold_that_fails_at_its_bound_drains_the_section_and_answers_unavailable() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    served.send_store(3 * per_call() + 1);
+    assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
+    let failed = now + TIMEOUT;
+    let Next::Wait {
+        cli: true,
+        deadline,
+    } = served.step(failed)
+    else {
+        panic!("drains");
+    };
+    assert_eq!(
+        deadline,
+        Some(failed + TIMEOUT),
+        "the admin CLI's wait starts afresh"
+    );
+    assert_eq!(served.events(), []);
+    let records = served.records.len();
+    served.send_records(3 * per_call() + 1..records);
+    served.step(failed + Duration::from_secs(1));
+    let events = served.events();
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), None, "the connection serves on");
+}
+
+#[test]
+fn each_wait_for_room_in_a_row_gets_its_own_bound() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 6, 3000, now);
+    let records = served.records.len();
+    served.send_store(records);
+    let Next::Wait { deadline, .. } = served.step(now) else {
+        panic!("waits");
+    };
+    assert_eq!(deadline, Some(now + TIMEOUT));
+    let freed = now + Duration::from_secs(20);
+    served.channel.answer_next(0);
+    let Next::Wait { deadline, .. } = served.step(freed) else {
+        panic!("waits again");
+    };
+    assert_eq!(deadline, Some(freed + TIMEOUT));
+}
+
+#[test]
+fn a_stop_after_the_section_end_with_the_last_call_waiting_for_room_answers_at_once() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    served.channel.answer_next(0);
+    served.channel.answer_next(0);
+    served.step(now);
+    let events = served.stopped_at_once(now);
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_stop_while_a_store_waits_on_a_training_not_yet_sent_answers_at_once() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let _other = served.other_store(1, 100, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    served
+        .channel
+        .answer(stored(300 * KIB, Some(Ended::InPlace)));
+    served
+        .channel
+        .answer(stored(300 * KIB, Some(Ended::InPlace)));
+    served.step(now);
+    assert!(
+        matches!(
+            served.channel.calls.last(),
+            Some(Request::Train(Train { topic: OTHER, .. }))
+        ),
+        "the other topic trains first"
+    );
+    assert!(served.in_flight.trains_unsent(TOPIC));
+    let events = served.stopped_at_once(now);
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+}
+
+#[test]
+fn a_stop_after_a_store_failed_past_its_section_end_answers_its_failure() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    served
+        .channel
+        .answer(Answer::Store(Ok(Err(BackupError::Refused("no".into())))));
+    for (id, answer) in served.in_flight.take(&mut served.channel, now) {
+        served
+            .connection
+            .answered(id, answer, &mut served.in_flight);
+    }
+    let events = served.stopped_at_once(now);
+    assert_eq!(answered(&events), [Err(Failure::Refused("no".into()))]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_stop_while_a_finish_waits_for_room_answers_it_at_once() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 3, 100, now);
+    served.restoring();
+    let _other = served.other_store(3 * per_call() + 1, 300, now);
+    served.send_finish();
+    served.step(now);
+    assert!(
+        !served
+            .channel
+            .calls
+            .iter()
+            .any(|call| matches!(call, Request::Finish(_))),
+        "the finish waits for room"
+    );
+    let events = served.stopped_at_once(now);
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_stop_while_a_finish_is_unanswered_answers_it_unavailable_at_the_hang_ups_end() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.restoring();
+    served.send_finish();
+    served.step(now);
+    served.stop(now);
+    let until = served.stop.unwrap();
+    assert!(matches!(served.step(just_before(until)), Next::Wait { .. }));
+    assert!(matches!(served.step(until), Next::Ended));
+    let events = served.events();
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
 }
