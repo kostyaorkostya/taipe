@@ -957,3 +957,68 @@ async fn a_serving_worker_takes_the_backup_channel_beside_its_fronts() {
     assert_eq!(entries(logs.get(TOPIC).unwrap()), entries(&source));
     drop(front);
 }
+
+#[test]
+fn a_backup_train_trains_the_unarchived_log_in_place_until_the_commit() {
+    let source = source(800);
+    let mut registry = unarchiving(end(&source));
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let mut serving = worker.serving(&KEYS, CEILING);
+    let stored = store_all(
+        &mut serving,
+        calls(UNARCHIVING, section, &entries(&source), 800),
+    );
+    assert_eq!(stored[0].as_ref().unwrap().ended, Some(Ended::InPlace));
+
+    assert!(Service::train(&mut serving, train(0)).unwrap().is_some());
+    registry
+        .apply(Change::UnarchiveTopic { id: TOPIC }, Timestamp(2))
+        .unwrap();
+    assert_eq!(
+        Service::train(&mut serving, train(0)),
+        Err(TrainError::Log(LogError::UnknownTopic))
+    );
+}
+
+#[test]
+fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
+    let mut deleted = restoring();
+    deleted
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    for (registry, restoring) in [
+        (unarchiving(End::start(TOPIC)), false),
+        (deleted, true),
+        (restoring(), false),
+    ] {
+        let mut logs = MemoryLogs::default();
+        push(logs.create(TOPIC), &stream(1, "a"), "h", &records(0, 800));
+        let mut reader = registry.reader();
+        let mut handover = MemoryHandover::default();
+        let mut marker = marked();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+
+        let trained = if restoring {
+            worker = worker.restoring();
+            Service::train(&mut worker.serving_restore(&mut marker), train(0))
+        } else {
+            Service::train(&mut worker.serving(&KEYS, CEILING), train(0))
+        };
+
+        assert_eq!(trained, Err(TrainError::Log(LogError::UnknownTopic)));
+        drop(worker);
+        assert_eq!(
+            LogWrite::trainable(logs.get(TOPIC).unwrap())
+                .unwrap()
+                .trained,
+            0
+        );
+    }
+}

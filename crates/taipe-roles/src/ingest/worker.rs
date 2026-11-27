@@ -65,6 +65,9 @@ pub struct Worker<'a> {
     /// ended, which finishing the restore checks each live topic's log
     /// against.
     restored: HashMap<(OperationId, TopicId), End>,
+    /// The section whose log the backup channel's calls last moved into
+    /// place.
+    moved: Option<Open>,
 }
 
 /// A section that the backup channel's calls store into, until its last.
@@ -199,6 +202,7 @@ impl<'a> Worker<'a> {
             storing: None,
             open: None,
             restored: HashMap::new(),
+            moved: None,
         })
     }
 
@@ -1294,6 +1298,7 @@ impl Worker<'_> {
                 if end == open.section.end && end == archived =>
             {
                 self.topics.logs.move_staged(topic)?;
+                self.moved = Some(open);
                 info!(?topic, "moved the unarchived log into place");
                 Ended::InPlace
             }
@@ -1412,37 +1417,44 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Trains, for the backup server, the log the operation in progress
-    /// stores `train`'s topic into: the staged log of the section an
-    /// unarchiving stores, or else the topic's log in an unarchiving of it or
-    /// a restore.
+    /// Trains a log for the backup server, as [`Topics::log_to_train`]
+    /// picks it.
     fn train_stored(&mut self, train: Train) -> Result<Option<Trained>, TrainError> {
-        let topic = train.topic;
-        let log = self.topics.stored(topic, self.open);
+        let log = self.topics.log_to_train(train.topic, self.open, self.moved);
         Self::train_log(&mut self.failed_trainings, log, train)
     }
 }
 
 impl Topics<'_> {
-    /// Returns the log the operation in progress stores `topic` into, as
-    /// [`Worker::train_stored`] names it, with `open` the section open.
-    fn stored(
+    /// Returns the log of `topic` that the backup channel's calls of the
+    /// operation in progress stored into, which alone the backup server
+    /// may train: in an unarchiving of `topic`, the staged log of `open`,
+    /// its section open, or else the log of `moved`, the section it moved
+    /// into place; in a restore, in restore mode, the log of a live topic.
+    /// Any other is [`LogError::UnknownTopic`].
+    fn log_to_train(
         &mut self,
         topic: TopicId,
         open: Option<Open>,
+        moved: Option<Open>,
     ) -> Result<&mut dyn LogWrite, LogError> {
         self.refresh()?;
-        let staged = match self.seen.operation() {
-            Some(Operation::Unarchiving { id, topic: of, .. }) if of == topic => {
-                open.is_some_and(|open| open.operation == id && open.section.topic == topic)
-            }
-            Some(Operation::Restore { .. }) => false,
-            _ => return Err(LogError::UnknownTopic),
+        let of = |section: Option<Open>, id| {
+            section.is_some_and(|section| section.operation == id && section.section.topic == topic)
         };
-        if staged {
-            Ok(self.logs.staged(topic)?)
-        } else {
-            self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
+        match self.seen.operation() {
+            Some(Operation::Unarchiving { id, .. }) if of(open, id) => {
+                Ok(self.logs.staged(topic)?)
+            }
+            Some(Operation::Unarchiving { id, .. }) if of(moved, id) => {
+                self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
+            }
+            Some(Operation::Restore { .. })
+                if self.restoring && self.seen.topic(topic).is_some_and(Topic::is_live) =>
+            {
+                self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
+            }
+            _ => Err(LogError::UnknownTopic),
         }
     }
 }
