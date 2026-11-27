@@ -281,8 +281,10 @@ answers each call in the order it was sent
   or finish in progress it answers as unavailable at once. It then ends
   the connection with `SHUTDOWN` and closes its channel.
 - When the worker's end of the channel closes or fails, the backup
-  server answers the request in progress as unavailable, ends the
-  connection with `SHUTDOWN` and exits, which restarts the ingest group
+  server answers the request in progress as unavailable and ends the
+  connection with `SHUTDOWN`. It then takes no connection: on a channel
+  that closed it waits to be stopped, as the ingest group ends with the
+  ingest worker, and on one that failed it exits
   ([processes.md](processes.md)).
 
 Outside restore mode the ingest worker still stores the batches it finds
