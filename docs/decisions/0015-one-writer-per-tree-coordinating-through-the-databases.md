@@ -60,3 +60,11 @@ ingest worker records what it did with them as outcomes under
 `logs/.outcomes/`, and the backup server asks it to finish a restore by a
 file in `incoming/`. Each still writes only its own tree
 ([spec/backup.md](../spec/backup.md)).
+
+## Update, 2026-11-27
+
+The backup server, the writer of `incoming/`, holds a channel to the
+ingest worker, the writer of `logs/`, and the two restart together in the
+ingest group
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+It makes no call on the channel: each still reads what the other writes.

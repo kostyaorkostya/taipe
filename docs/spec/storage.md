@@ -68,9 +68,10 @@ each has exactly one writing process
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker
   stores the logs ([backup.md](backup.md)).
-- The writers send each other no messages. Each polls the databases it
-  depends on and brings what it owns in line. A late poll costs latency,
-  never correctness.
+- No writer calls another: the backup server holds a channel to the
+  ingest worker and makes no call on it ([processes.md](processes.md)).
+  Each polls the databases it depends on and brings what it owns in
+  line. A late poll costs latency, never correctness.
 - The processes share a database through SQLite's WAL and its `-shm`
   file, which needs one host and a local filesystem.
 - A reader opens a database read-only and maps its `-shm` read-only

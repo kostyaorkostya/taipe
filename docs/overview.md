@@ -216,7 +216,8 @@ Processes and storage:
   server: of the processes the starter runs, only the key holders do
   ([spec/processes.md](spec/processes.md),
   [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
-- Each tree has one writer, and no message passes between the writers
+- Each tree has one writer, and no writer calls another: the backup
+  server holds a channel to the ingest worker and makes no call on it
   ([spec/storage.md](spec/storage.md),
   [ADR 0015](decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 - A topic is a log database and an index database of its own; the control
