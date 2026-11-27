@@ -1,15 +1,19 @@
 #![no_main]
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{self, IdentityId, TopicId};
 use taipe_core::search::Interrupt;
-use taipe_ipc::frame::write_frame;
-use taipe_ipc::{IncarnationId, Method, Protocol, serve};
+use taipe_ipc::frame::{FrameReader, write_frame};
+use taipe_ipc::{
+    ChannelId, Channels, Clock, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent,
+    Share, serve,
+};
 use taipe_roles::Unchecked;
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::{self, Ingest};
@@ -208,6 +212,141 @@ impl Write for Stream {
     }
 }
 
+/// A clock that the requests [`Counted`] handles advance.
+struct FuzzClock(Cell<Instant>);
+
+impl Clock for FuzzClock {
+    fn now(&self) -> Instant {
+        self.0.get()
+    }
+}
+
+/// Counts the requests of each protocol it handles, and advances its clock
+/// by a nanosecond per request.
+struct Counted<'c> {
+    clock: &'c FuzzClock,
+    fuzz: usize,
+    ingest: usize,
+}
+
+impl Counted<'_> {
+    fn advance(&self) {
+        self.clock.0.set(self.clock.0.get() + Duration::from_nanos(1));
+    }
+}
+
+impl Handler<Fuzz> for Counted<'_> {
+    fn handle<'a>(&mut self, request: Request, reply: Reply<'a, Fuzz>) -> Result<Sent<'a>, Error> {
+        self.fuzz += 1;
+        self.advance();
+        reply.answer(request, |request| request)
+    }
+}
+
+impl Handler<Ingest> for Counted<'_> {
+    fn handle<'a>(
+        &mut self,
+        request: <Ingest as Protocol>::Request,
+        reply: Reply<'a, Ingest>,
+    ) -> Result<Sent<'a>, Error> {
+        self.ingest += 1;
+        self.advance();
+        ingest::dispatch(&mut Refuse, request, reply)
+    }
+}
+
+fn hello<P: Protocol>() -> Vec<u8> {
+    let mut hello = Vec::new();
+    write_frame(&mut hello, MAX, |out| {
+        out.extend_from_slice(&INCARNATION.0);
+        out.extend_from_slice(P::NAME.as_bytes());
+        Ok(())
+    })
+    .unwrap();
+    hello
+}
+
+/// The whole frames each channel of [`serve_two`] got, its hello included.
+struct Fed {
+    fuzz: ChannelId,
+    shadows: [FrameReader; 2],
+    frames: [usize; 2],
+}
+
+impl Fed {
+    fn feed(
+        &mut self,
+        channels: &mut Channels<Counted<'_>>,
+        channel: ChannelId,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let index = usize::from(channel != self.fuzz);
+        self.shadows[index].push(bytes);
+        while let Ok(Some(_)) = self.shadows[index].next_frame() {
+            self.frames[index] += 1;
+        }
+        channels.spare(channel, bytes.len())[..bytes.len()].copy_from_slice(bytes);
+        channels.filled(channel, bytes.len())
+    }
+}
+
+/// Serves a channel bound to `Fuzz` and one bound to `Ingest` on one
+/// [`Channels`], each greeted, feeding them `rest` in segments: each a byte
+/// whose bit 0 names the channel and whose other bits the segment's length,
+/// then that many bytes. Checks that no protocol's handler runs more
+/// requests than whole frames reached its channel.
+fn serve_two(rest: &[u8]) {
+    let clock = FuzzClock(Cell::new(Instant::now()));
+    let mut counted = Counted {
+        clock: &clock,
+        fuzz: 0,
+        ingest: 0,
+    };
+    let (front, other) = Share::split(0.5).unwrap();
+    let mut channels = Channels::new();
+    let fuzz = channels
+        .bind::<Fuzz>(INCARNATION, front, None, MAX)
+        .unwrap();
+    let ingest = channels
+        .bind::<Ingest>(INCARNATION, other, None, MAX)
+        .unwrap();
+    let mut fed = Fed {
+        fuzz,
+        shadows: [FrameReader::new(MAX), FrameReader::new(MAX)],
+        frames: [0; 2],
+    };
+    fed.feed(&mut channels, fuzz, &hello::<Fuzz>())
+        .expect("our own hello is accepted");
+    fed.feed(&mut channels, ingest, &hello::<Ingest>())
+        .expect("our own hello is accepted");
+    let mut rest = rest;
+    while let Some((&segment, tail)) = rest.split_first() {
+        let channel = if segment & 1 == 0 { fuzz } else { ingest };
+        let (bytes, tail) = tail.split_at(usize::from(segment >> 1).min(tail.len()));
+        rest = tail;
+        if fed.feed(&mut channels, channel, bytes).is_err() {
+            break;
+        }
+        loop {
+            match channels.run(&mut counted, &clock) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return,
+            }
+            assert!(
+                counted.fuzz < fed.frames[0],
+                "Fuzz ran more requests than it got frames"
+            );
+            assert!(
+                counted.ingest < fed.frames[1],
+                "Ingest ran more requests than it got frames"
+            );
+        }
+    }
+    let _ = channels.closed(fuzz);
+    let _ = channels.closed(ingest);
+}
+
 /// Reads the first byte as: the protocol in bits 0–2, whether the rest is
 /// payloads to frame (bit 3) rather than the raw stream, and the read size in
 /// bits 4–7. Payloads are each prefixed with a little-endian `u16` length.
@@ -268,6 +407,10 @@ fuzz_target!(|data: &[u8]| {
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
         3 => KEY_HOLDER.serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
+        7 => {
+            serve_two(rest);
+            Ok(())
+        }
         _ => serve::<Fuzz>(
             &mut stream::<Fuzz>(control, rest),
             None,
