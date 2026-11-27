@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,13 +85,12 @@ async fn within<T>(test: impl Future<Output = T>) -> T {
 }
 
 /// Joins `server`, failing if its thread runs longer than [`BOUND`].
-fn joined<T>(server: thread::JoinHandle<T>) -> thread::Result<T> {
-    let started = Instant::now();
-    while !server.is_finished() {
-        assert!(started.elapsed() < BOUND, "the server ended in time");
-        thread::sleep(Duration::from_millis(1));
-    }
-    server.join()
+fn joined<T: Send + 'static>(server: thread::JoinHandle<T>) -> thread::Result<T> {
+    let (done, joined) = mpsc::channel();
+    thread::spawn(move || done.send(server.join()));
+    joined
+        .recv_timeout(BOUND)
+        .expect("the server ended in time")
 }
 
 fn start<P: Protocol<Request = Request>>(
