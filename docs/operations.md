@@ -255,8 +255,8 @@ starter.
   the archive file's entries are stored and end where the registry says,
   and is then read, searched and written as before. An unarchiving that
   is interrupted or fails leaves the topic archived. One completed without
-  its log in place leaves the topic live with no log, which the ingest
-  worker reports; restore an earlier backup or delete the topic
+  its log in place leaves the topic stranded, live with no log, which the
+  ingest worker reports; restore an earlier backup or delete the topic
   ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
@@ -415,10 +415,10 @@ Events an operator acts on:
   removed because no unarchiving stores it; a batch of a restore or an
   unarchiving it refused (`refused a batch`), with the reason, and one its
   log held already; an unarchived log moved into place; `restored` once
-  a restore finished; and, as an error, a live topic whose unarchiving
-  completed without its log in place (`the unarchived topic has no log`),
-  at each sync with the registry (as it starts, and each time the
-  registry changes) and on each append or head request to it;
+  a restore finished; and, as an error, a stranded topic (`the unarchived
+  topic has no log`), at each sync with the registry (as it starts, and
+  each time the registry changes) and on each append or head request to
+  it;
 - from a worker, `a forwarded request failed a check` for a voucher or a
   denial voucher whose tag does not verify, bytes that are not the
   voucher's request, or an ingest request that breaks a rule of its
@@ -433,9 +433,8 @@ Events an operator acts on:
 - from the backup server: a section of which the ingest worker stored
   nothing more for 30 s, and a restore the ingest worker did not finish
   within 30 s of being asked to; either fails the command; and, as an
-  error, a read for a backup or an archiving of a live topic whose
-  unarchiving completed without its log in place (`the unarchived topic
-  has no log`), which fails the command;
+  error, a read for a backup or an archiving of a stranded topic (`the
+  unarchived topic has no log`), which fails the command;
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 

@@ -75,8 +75,8 @@ socket:
 - No log of a live topic is removed during a backup, since only a change
   to the registry removes one.
 - A live topic whose log does not exist when its end is read gets an
-  empty section, unless it has an end it was unarchived at: then reading
-  its end fails as unavailable, and so does the backup
+  empty section, unless it is a stranded topic: then reading its end
+  fails as unavailable, and so does the backup
   ([Unarchiving](#unarchiving)).
 - The backup links the topic chain over each section's entries as it
   reads them, and fails if it does not come to the section's end, or at
@@ -314,8 +314,8 @@ mode ([operations.md](../operations.md),
    dictionary. That record is the worker's acknowledgement.
 3. The backup server answers the topic's end only once the log holds that
    record with the id of the operation in progress, and until then
-   answers that the end is pending. For a topic with an end it was
-   unarchived at and no log, it answers that the end is unavailable
+   answers that the end is pending. For a stranded topic, it answers
+   that the end is unavailable
    ([Unarchiving](#unarchiving)). The admin CLI reads the section up to
    the end, writes the archive file, syncs it and its directory, reads it
    back, and checks that it ends there. Reading the section and reading
@@ -372,11 +372,11 @@ mode ([operations.md](../operations.md),
   no other log for the topic
   ([registry.md](registry.md#deleting-a-topic)).
 - An unarchiving completed before its log is in place leaves the topic
-  live with no log, and it stays so. An admin client that does not wait
-  for the backup server's answer, or a backup server that answers
-  falsely, can complete it so.
-- An append or a head request to such a topic fails as unavailable, and
-  the ingest worker reports it as an error. A search or a show of it
+  stranded, live with no log, and it stays so. An admin client that does
+  not wait for the backup server's answer, or a backup server that
+  answers falsely, can complete it so.
+- An append or a head request to a stranded topic fails as unavailable,
+  and the ingest worker reports it as an error. A search or a show of it
   fails as unavailable ([search.md](search.md#refusals)), and so does a
   backup ([Consistency](#consistency)) or an archiving
   ([Archiving](#archiving)) of it.

@@ -347,6 +347,11 @@ into place only if they end where the registry says the log ended, and
 then to make the topic live again.
 _Avoid_: restore, import
 
+**Stranded topic**:
+A live topic that has an end it was unarchived at and no log: an
+unarchiving completed before its log was in place.
+_Avoid_: orphan
+
 ### Transport
 
 **Connection**:
