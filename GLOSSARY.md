@@ -478,7 +478,7 @@ _Avoid_: server, gateway, proxy, listener
 
 **Worker**:
 The process of a service that holds the databases and answers its front,
-out of reach of the network.
+and for ingest the backup server too, out of reach of the network.
 _Avoid_: backend, worker for a thread or for any other process
 
 **Lane**:
@@ -507,8 +507,7 @@ database.
 **Backup server**:
 The process that serves the backup socket: it reads the logs and the
 control database, and hands what a restore or an unarchive stores to the
-ingest worker through a tree it alone writes. It is in the ingest
-**Group**.
+ingest worker through a tree it alone writes.
 
 **Indexer**:
 The process that folds each topic's log into its index.
@@ -536,7 +535,8 @@ _Avoid_: cancel map, cancellation token
 **Group**:
 The processes joined by channels, which restart together: a front with its
 worker, its ACL server and its key holder, and in the ingest group the
-backup server too.
+backup server too. In restore mode the ingest group is the ingest worker
+and the backup server.
 _Avoid_: service
 
 **Narrow**:

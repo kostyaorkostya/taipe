@@ -96,9 +96,9 @@ answer ([ADR 0034](0034-a-key-holder-per-group.md)).
 
 ## Update, 2026-11-27
 
-The ingest worker serves a second channel, the backup server's, which
-joins the ingest group, so the ingest front, its worker, its ACL server,
-its key holder and the backup server restart together
+The backup server joins the ingest group, and the ingest worker serves
+its channel beside the front's, so the ingest front, its worker, its ACL
+server, its key holder and the backup server restart together
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
 The worker binds the front's channel to the ingest protocol and the
 backup server's to a protocol of its own, so a compromised front cannot

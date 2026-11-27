@@ -56,9 +56,9 @@ command line, in the `resources` section and in reports (`Process` in
 - The admin server serves the admin socket and alone writes the control
   database. It has no channel to any other process. Without an admin
   socket, no admin server runs.
-- The backup server serves the backup socket. Its one channel but its
-  control channel is to the ingest worker, which serves it beside its
-  front's. Without a backup socket, no backup server runs.
+- The backup server serves the backup socket. It has no channel but its
+  control channel and the one to the ingest worker, which serves it
+  beside its front's. Without a backup socket, no backup server runs.
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
 - The query worker has one or more lanes, each a thread with a channel, a
@@ -287,7 +287,8 @@ postcard decodes without a depth limit, and trusts the length of a
 sequence whose elements take no bytes. So the types of messages between
 processes are never recursive and never hold a sequence of zero-sized
 values. Workers, ACL servers and key holders decode what a front sends,
-and a front is the process an attacker reaches first.
+and a front is the process an attacker reaches first. The ingest worker
+and the backup server decode what each other sends.
 
 ## The handshake
 

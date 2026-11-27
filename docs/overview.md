@@ -245,8 +245,7 @@ Processes and storage:
   backup server by a configured share, and within its front's part by
   bytes, between topics, then identities, then streams; the query worker
   by its time, between topics, then identities. A search is never
-  preempted
-  ([spec/processes.md](spec/processes.md)).
+  preempted ([spec/processes.md](spec/processes.md)).
 - A key holder is shared by the keys each call to it lists, between the
   prefixes of the calls' sources, then between sources, with sources
   admitted recently first ([spec/processes.md](spec/processes.md)).
@@ -256,7 +255,8 @@ Processes and storage:
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
 - A front restarts with its worker, ACL server and key holder, and the
   ingest front with the backup server too; the admin server, the indexer
-  and the verifier restart alone. Clients reconnect ([spec/processes.md](spec/processes.md)).
+  and the verifier restart alone. Clients reconnect
+  ([spec/processes.md](spec/processes.md)).
 - Under memory pressure the verifier goes first, then the indexer, and
   the backup server just before the ingest worker, which goes last
   ([operations.md](operations.md)).

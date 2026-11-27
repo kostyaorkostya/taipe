@@ -104,7 +104,8 @@ archiving or an unarchiving; a backup server that exits ends every
 collector connection; and a compromised backup server can hold the
 worker's thread, and so stop ingest, for as long as it runs, by leaving a
 request half sent or its answers unread
-([the threat model](../threat-model.md)). Under memory pressure the backup server ranks just
-before the ingest worker, and the starter never kills it to relieve
-memory, as that would restart the ingest group. The channel carries no
-key ([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)).
+([the threat model](../threat-model.md)). Under memory pressure the
+backup server ranks just before the ingest worker, and the starter never
+kills it to relieve memory, as that would restart the ingest group. The
+channel carries no key
+([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)).
