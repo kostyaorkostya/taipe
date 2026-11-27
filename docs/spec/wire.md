@@ -471,9 +471,15 @@ An `End` with `FENCED` answers no request, and its tag is over:
   any of it.
 - A read is answered with the records it yields and then its response,
   which says where it stopped. A store is its request, the section's
-  records, and one response. Finishing a restore is answered once the
-  ingest worker finished or refused it, or as unavailable if it has done
-  neither 30 s after being asked.
+  records, and one response, which follows the section's end. A store is
+  answered once the ingest worker has stored the section and the
+  training of its topic it made due has ended, or with the store's first
+  failure. The server waits for the ingest worker no more than 30 s from
+  when it stopped taking a store's records, and then fails the store as
+  unavailable.
+  Finishing a restore is answered once the ingest worker finished or
+  refused it, or as unavailable if it has done neither 30 s after being
+  asked ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
 - The server serves one connection at a time, and ends one that is idle
   as the admin server does. A second connection waits until the first
   ends.
