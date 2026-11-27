@@ -301,7 +301,7 @@ fn failure_message(failure: &Failure) -> String {
             .to_owned(),
         Failure::Unavailable => {
             "the server cannot reach its storage, is restarting, or the topic has no log; try again \
-             shortly, and report it if it lasts"
+             shortly, and report it to the operator if it lasts"
                 .to_owned()
         }
         Failure::Unsupported => {

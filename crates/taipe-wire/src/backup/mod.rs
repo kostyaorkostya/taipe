@@ -53,7 +53,11 @@ pub enum Failure {
     /// Reason of a newer server that this build does not know.
     #[error("failed for a reason this build does not know")]
     Unspecified,
-    #[error("the backup server cannot reach its storage, or the topic has no log; see its reports")]
+    #[error(
+        "the backup server cannot reach its storage or the ingest worker did not answer, which \
+         a retry may fix, or the topic was unarchived without its log, which it will not; see \
+         the server's reports"
+    )]
     Unavailable,
     #[error("the backup server does not know this request")]
     Unsupported,

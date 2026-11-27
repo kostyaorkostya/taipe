@@ -486,7 +486,7 @@ async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_back
             .arg("--yes"));
         assert_eq!(archived.status.code(), Some(1));
         let said = String::from_utf8_lossy(&archived.stderr);
-        assert!(said.contains("has no log"), "{said}");
+        assert!(said.contains("unarchived without its log"), "{said}");
         assert!(started.elapsed() < WITHIN);
         assert!(!file.exists());
         let registry = || SqliteRegistry::open(&data).unwrap().registry().unwrap();
