@@ -72,11 +72,16 @@ pub fn backup(
             debug!(%error, "backup connection failed");
         }
     })?;
-    if let Err(error) = hang_up(&mut worker, Instant::now() + TIMEOUT) {
+    if let Err(error) = hang_up(&mut worker, Instant::now() + HANG_UP) {
         debug!(%error, "the ingest worker's channel failed as it closed");
     }
     Ok(())
 }
+
+/// How long the backup server waits for the ingest worker's channel to end
+/// as it hangs up: less than the starter's stop margin, so that it ends on
+/// its own rather than be killed.
+const HANG_UP: Duration = Duration::from_secs(5);
 
 /// Hangs up `worker` and reads what the ingest worker sent on it, its
 /// channel hello included, until the channel has ended or `deadline`
@@ -89,10 +94,8 @@ fn hang_up(worker: &mut PollClient<Channel>, deadline: Instant) -> Result<(), ta
         if left.is_zero() {
             break;
         }
-        let wait = Timespec::try_from(left).unwrap_or(Timespec {
-            tv_sec: i64::MAX,
-            tv_nsec: 0,
-        });
+        let wait =
+            Timespec::try_from(left).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         match poll(&mut [PollFd::new(worker, interest)], Some(&wait)) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(io::Error::from(error).into()),
@@ -433,6 +436,7 @@ mod tests {
     use taipe_core::log::{LogWrite, MemoryLog, MemoryLogs, TopicId};
     use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
     use taipe_core::search::MemoryReaders;
+    use taipe_ipc::IncarnationId;
     use taipe_proto::backup::v1::{Record, backup_client_message};
     use taipe_roles::handover::{Batches, MemoryHandover};
     use taipe_wire::backup::{BackupClient, BackupRequest, Event};
@@ -497,6 +501,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hangs up a client of a fresh pair on a thread, by `deadline`, once
+    /// `peer` has had the other end, and returns how it ended and when.
+    fn hung_up(
+        peer: impl FnOnce(UnixStream) + Send + 'static,
+        deadline: Duration,
+    ) -> (Result<(), String>, Instant) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        peer(theirs);
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let mut worker =
+                PollClient::<Channel>::new(ours, None, IncarnationId([5; 32]), 1 << 10).unwrap();
+            let hung = hang_up(&mut worker, Instant::now() + deadline);
+            done.send((hung.map_err(|error| error.to_string()), Instant::now()))
+                .unwrap();
+        });
+        ended.recv_timeout(WITHIN).unwrap()
+    }
+
+    #[test]
+    fn a_hang_up_ends_at_its_deadline_when_the_ingest_worker_never_greets() {
+        let (keep, kept) = mpsc::channel();
+        let began = Instant::now();
+        let (hung, at) = hung_up(move |theirs| keep.send(theirs).unwrap(), SHORT);
+        assert_eq!(hung, Ok(()));
+        assert!(at >= began + SHORT, "{:?}", at - began);
+        drop(kept);
+    }
+
+    #[test]
+    fn a_hang_up_ends_at_once_when_the_ingest_worker_is_gone() {
+        let began = Instant::now();
+        let (hung, at) = hung_up(drop, LONG);
+        assert!(at < began + LONG, "{hung:?} after {:?}", at - began);
     }
 
     #[test]
