@@ -20,8 +20,10 @@ use taipe_roles::ingest::{
 use taipe_wire::auth::WorkerKeys;
 
 pub mod keys;
+mod reported;
 
 use keys::{connection_key_root, voucher_key};
+use reported::Log;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -259,7 +261,13 @@ fn a_restore_section_ending_elsewhere_is_refused_and_holds_no_end() {
 
     let mut stored = store_all(&mut serving, calls(RESTORE, section, &all[..15], 5));
     let reason = refused(stored.pop().unwrap());
-    assert!(reason.contains("the section ends at LSN 15"), "{reason}");
+    assert!(
+        reason.starts_with(&format!(
+            "the section of topic {} ends at LSN 15,",
+            hex::encode(TOPIC.0)
+        )),
+        "{reason}"
+    );
     assert!(stored.into_iter().all(|stored| stored.is_ok()));
     store_all(&mut serving, calls(RESTORE, whole(OTHER), &[], 1))
         .pop()
@@ -299,7 +307,13 @@ fn an_unarchiving_section_ending_elsewhere_is_refused_and_its_staged_log_dropped
         );
 
         let reason = refused(stored.pop().unwrap());
-        assert!(reason.contains("the section ends at LSN"), "{reason}");
+        assert!(
+            reason.starts_with(&format!(
+                "the section of topic {} ends at LSN",
+                hex::encode(TOPIC.0)
+            )),
+            "{reason}"
+        );
         drop(worker);
         assert_eq!(logs.staged_topics().unwrap(), []);
         assert!(logs.get(TOPIC).is_none());
@@ -454,12 +468,18 @@ fn a_restore_section_opens_no_log_for_a_topic_that_is_not_live() {
     let mut handover = MemoryHandover::default();
     let mut marker = marked();
     let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let log = Log::start();
 
     let stored = worker
         .serving_restore(&mut marker)
         .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
 
     assert_eq!(refused(stored), "the topic is not live");
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!("refused a store topic=Some({TOPIC:?})")),
+        "{logged}"
+    );
     drop(worker);
     assert!(logs.get(TOPIC).is_none());
 }

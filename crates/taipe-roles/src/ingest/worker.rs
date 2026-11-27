@@ -1230,9 +1230,12 @@ impl Worker<'_> {
     /// log in an unarchiving. A call refused or failed ends its section.
     fn store(&mut self, store: Store) -> Result<backup::Stored, BackupError> {
         let operation = store.operation;
+        let topic = store
+            .opens
+            .or(self.open.map(|open| open.section))
+            .map(|section| section.topic);
         let stored = self.store_section(store);
         if let Err(error) = &stored {
-            let topic = self.open.map(|open| open.section.topic);
             self.open = None;
             match error {
                 BackupError::Refused(reason) => {
@@ -1308,9 +1311,12 @@ impl Worker<'_> {
             Operation::Unarchiving { end: archived, .. } => {
                 self.topics.logs.remove_staged(topic)?;
                 return Err(BackupError::Refused(format!(
-                    "the section ends at LSN {}, not at the end it names, LSN {}, and the \
-                     topic was archived at, LSN {}",
-                    end.lsn.0, open.section.end.lsn.0, archived.lsn.0
+                    "the section of topic {} ends at LSN {}, not at the end it names, LSN {}, \
+                     and the topic was archived at, LSN {}",
+                    hex::encode(topic.0),
+                    end.lsn.0,
+                    open.section.end.lsn.0,
+                    archived.lsn.0
                 )));
             }
             _ if end == open.section.end => {
@@ -1319,8 +1325,10 @@ impl Worker<'_> {
             }
             _ => {
                 return Err(BackupError::Refused(format!(
-                    "the section ends at LSN {}, not at the end it names, LSN {}",
-                    end.lsn.0, open.section.end.lsn.0
+                    "the section of topic {} ends at LSN {}, not at the end it names, LSN {}",
+                    hex::encode(topic.0),
+                    end.lsn.0,
+                    open.section.end.lsn.0
                 )));
             }
         };
