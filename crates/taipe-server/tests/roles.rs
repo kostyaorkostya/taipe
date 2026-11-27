@@ -599,13 +599,14 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let clock = CountedClock(Arc::clone(&reads));
+    let began = Instant::now();
     let server = thread::spawn(move || {
         ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &clock)
     });
-    let idle = Duration::from_millis(300);
-    thread::sleep(idle);
-    let ticks_at_most = usize::try_from(idle.as_nanos() / every.as_nanos()).unwrap() + 2;
+    thread::sleep(Duration::from_millis(300));
     let read = reads.load(Ordering::Relaxed);
+    let idle = began.elapsed();
+    let ticks_at_most = usize::try_from(idle.as_nanos() / every.as_nanos()).unwrap() + 2;
     drop(ours);
     let deadline = Instant::now() + WAIT;
     while !server.is_finished() {
