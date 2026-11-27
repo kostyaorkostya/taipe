@@ -449,7 +449,7 @@ async fn query_searches_and_shows_from_sqlite() {
     assert!(matches!(
         asked.event(answered),
         QueryEvent::Search {
-            answer: Err(QueryFailure::NotIndexed),
+            answer: Err(QueryFailure::Unavailable),
             ..
         }
     ));

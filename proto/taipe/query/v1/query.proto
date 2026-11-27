@@ -269,9 +269,11 @@ message Failure {
     // The identity may not make the request: it lacks the capability, is
     // revoked, or its topic is gone.
     REASON_DENIED = 1;
-    // Storage failed, the server is restarting, the request's voucher
-    // expired before it ran, or the connection reached the end of its
-    // lifetime; the request may succeed if sent again.
+    // Storage failed, the server is restarting, the topic has no log yet,
+    // the request's voucher expired before it ran, or the connection reached
+    // the end of its lifetime; the request may succeed if sent again. A
+    // topic whose unarchiving completed without its log in place stays
+    // without one until the operator recovers it.
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;

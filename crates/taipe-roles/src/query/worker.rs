@@ -178,8 +178,8 @@ impl SearchError {
     /// Returns the answer it stands for, or the one sent without a `Mac`.
     fn answer(self) -> Result<Answer, Plain> {
         match self {
-            Self::Read(ReadError::UnknownTopic) | Self::NotIndexed => Ok(Answer::NotIndexed),
-            Self::Read(ReadError::Storage(_)) => Err(Plain::Unavailable),
+            Self::NotIndexed => Ok(Answer::NotIndexed),
+            Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
             Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
             Self::Interrupted => Err(Plain::Deadline),
@@ -191,8 +191,8 @@ impl ShowError {
     /// Returns the answer it stands for, or the one sent without a `Mac`.
     fn answer(self) -> Result<Answer, Plain> {
         match self {
-            Self::Read(ReadError::UnknownTopic) | Self::Stale => Ok(Answer::Stale),
-            Self::Read(ReadError::Storage(_)) => Err(Plain::Unavailable),
+            Self::Stale => Ok(Answer::Stale),
+            Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
             Self::NotIndexed => Ok(Answer::NotIndexed),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
         }
@@ -300,7 +300,7 @@ mod tests {
         for (error, answer) in [
             (
                 SearchError::Read(ReadError::UnknownTopic),
-                Ok(Answer::NotIndexed),
+                Err(Plain::Unavailable),
             ),
             (SearchError::NotIndexed, Ok(Answer::NotIndexed)),
             (SearchError::Read(storage()), Err(Plain::Unavailable)),
@@ -319,7 +319,10 @@ mod tests {
     #[test]
     fn a_show_error_answers_with_its_failure_macd_or_plain() {
         for (error, answer) in [
-            (ShowError::Read(ReadError::UnknownTopic), Ok(Answer::Stale)),
+            (
+                ShowError::Read(ReadError::UnknownTopic),
+                Err(Plain::Unavailable),
+            ),
             (ShowError::Stale, Ok(Answer::Stale)),
             (
                 ShowError::Read(ReadError::Storage("gone".to_owned())),

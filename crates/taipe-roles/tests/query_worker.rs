@@ -376,20 +376,25 @@ fn search_finds_what_the_index_holds() {
 }
 
 #[test]
-fn a_topic_without_a_log_is_refused() {
+fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
     let mut readers = readers(STREAMS, true);
     let mut worker = Worker::new(&mut readers);
     let mut unknown = search(&["alpha5"]);
     unknown.topic = OTHER;
     let entry = hit(&mut worker, "alpha5");
 
+    let log = Log::start();
     assert_eq!(
         worker.search(unknown, &Interrupt::NEVER),
-        Err(Failure::NotIndexed)
+        Err(Failure::Unavailable)
     );
     let mut unknown = show(entry, 0, 0);
     unknown.topic = OTHER;
-    assert_eq!(worker.show(unknown), Err(Failure::Stale));
+    assert_eq!(worker.show(unknown), Err(Failure::Unavailable));
+    let logged = log.take();
+    assert!(logged.contains("the topic has no log"), "{logged}");
+    assert!(logged.contains("DEBUG"), "{logged}");
+    assert!(!logged.contains("ERROR"), "{logged}");
 }
 
 #[test]

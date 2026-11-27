@@ -300,7 +300,9 @@ fn failure_message(failure: &Failure) -> String {
                             topic is gone"
             .to_owned(),
         Failure::Unavailable => {
-            "the server cannot reach its storage or is restarting; try again shortly".to_owned()
+            "the server cannot reach its storage, is restarting, or the topic has no log; try again \
+             shortly, and report it if it lasts"
+                .to_owned()
         }
         Failure::Unsupported => {
             "the server does not know this request; it may be older than this CLI".to_owned()
