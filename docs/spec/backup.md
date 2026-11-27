@@ -218,8 +218,8 @@ answers each call in the order it was sent
   no entry yet. The section's end ends the last batch, which may be
   empty.
 - Calls carry no deadline. A call's size is its encoded length as the
-  channel sends it, and both the end of a batch and the room for a call
-  count it. The backup server hands the channel a call only while every
+  channel sends it, counting the longest call id, and both the end of a
+  batch and the room for a call count it. The backup server hands the channel a call only while every
   call sent and not yet answered, with it, holds no more than
   `backup.in_flight_bytes` of encoded calls and numbers no more than
   `backup.in_flight_bytes` over `backup.batch_bytes`, rounded down, plus
@@ -283,8 +283,8 @@ answers each call in the order it was sent
 - When the worker's end of the channel closes or fails, the backup
   server answers the request in progress as unavailable and ends the
   connection with `SHUTDOWN`. It then takes no connection: on a channel
-  that closed it waits to be stopped, as the ingest group ends with the
-  ingest worker, and on one that failed it exits
+  that ended or was reset it waits to be stopped, as the ingest group
+  ends with the ingest worker, and on any other failure it exits
   ([processes.md](processes.md)).
 
 Outside restore mode the ingest worker still stores the batches it finds
