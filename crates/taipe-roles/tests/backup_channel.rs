@@ -1,18 +1,25 @@
+use std::cell::Cell;
 use std::os::unix::net;
+use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use compio::net::UnixStream;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{MIB, push, records, stream};
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{
-    End, LogRead, LogWrite, Logs, Lsn, MemoryLog, MemoryLogs, ReadLimit, StorageError, TopicId,
+    End, Kept, LogRead, LogWrite, Logs, Lsn, MemoryLog, MemoryLogs, ReadLimit, StorageError,
+    TopicId,
 };
-use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
+use taipe_core::registry::{
+    Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry, RegistryRead,
+    RegistryWrite,
+};
 use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
-use taipe_roles::handover::{Batch, Handover, MemoryHandover};
+use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
     self, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
@@ -999,11 +1006,13 @@ async fn a_restore_is_stored_and_finished_over_the_backup_channel() {
     .into_iter()
     .map(|call| client.call(call))
     .collect();
+    let trained = client.call(train(0));
     let finished = client.call(Finish { operation: RESTORE });
     let mut ends = Vec::new();
     for stored in pending {
         ends.push(stored.await.unwrap().unwrap().ended);
     }
+    assert_eq!(trained.await.unwrap(), Err(TrainError::NotDue));
     assert_eq!(finished.await.unwrap(), Ok(()));
 
     drop(client);
@@ -1029,7 +1038,7 @@ async fn a_restore_is_stored_and_finished_over_the_backup_channel() {
 }
 
 #[compio::test]
-async fn a_serving_worker_takes_the_backup_channel_beside_its_fronts() {
+async fn a_serving_worker_stores_over_the_backup_channel_bound_beside_the_fronts() {
     let source = source(10);
     let section = Section {
         topic: TOPIC,
@@ -1194,4 +1203,185 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
             0
         );
     }
+}
+
+#[test]
+fn a_restoring_worker_ticks_and_takes_the_batches_handed_over() {
+    let source = source(10);
+    let mut handover = MemoryHandover::default();
+    handover
+        .put(&Batch {
+            operation: RESTORE,
+            topic: TOPIC,
+            number: 0,
+            after: End::start(TOPIC),
+            entries: entries(&source),
+            end: Some(end(&source)),
+        })
+        .unwrap();
+    let outcomes = handover.clone();
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let served = bounded(move || {
+        let registry = restoring();
+        let mut logs = MemoryLogs::default();
+        let mut reader = registry.reader();
+        let mut marker = marked();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut server = Server::new(&SystemClock);
+        server
+            .channel::<Backup>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX_FRAME)
+            .unwrap();
+        drop(server.serve(&mut worker.serving_restore(&mut marker)));
+    });
+    let deadline = Instant::now() + WAIT;
+    let outcome = loop {
+        if let Some(outcome) = outcomes.outcome(RESTORE, Some(TOPIC)).unwrap() {
+            break outcome;
+        }
+        assert!(Instant::now() < deadline, "the batch is taken in time");
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    assert_eq!(
+        outcome,
+        Outcome::Stored {
+            number: 0,
+            end: Some(end(&source)),
+        }
+    );
+    drop(ours);
+    served();
+}
+
+fn altered(mut entry: section::Entry) -> section::Entry {
+    entry.kept = Kept::Whole(Bytes::from_static(b"altered\n"));
+    entry
+}
+
+#[test]
+fn a_call_with_an_entry_its_log_refuses_ends_its_section_and_a_new_opening_is_taken() {
+    let source = source(20);
+    let registry = unarchiving(end(&source));
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let all = entries(&source);
+    let mut serving = worker.serving(&KEYS, CEILING);
+    let mut cut = calls(UNARCHIVING, section, &all, 5).into_iter();
+    serving.store(cut.next().unwrap()).unwrap();
+    let mut broken = cut.next().unwrap();
+    broken.entries[2] = altered(broken.entries[2].clone());
+
+    let reason = refused(serving.store(broken));
+
+    assert!(
+        reason.contains("keeps a line other than its digest names"),
+        "{reason}"
+    );
+    for call in cut {
+        assert_eq!(
+            refused(serving.store(call)),
+            "the call continues no section"
+        );
+    }
+    let stored = store_all(&mut serving, calls(UNARCHIVING, section, &all, 5));
+    assert_eq!(
+        stored.last().unwrap().as_ref().unwrap().ended,
+        Some(Ended::InPlace)
+    );
+    drop(worker);
+    assert_eq!(entries(logs.get(TOPIC).unwrap()), all);
+}
+
+#[test]
+fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
+    let source = source(20);
+    let mut registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let mut cut = calls(RESTORE, section, &entries(&source), 10);
+    worker
+        .serving_restore(&mut marker)
+        .store(cut.remove(0))
+        .unwrap();
+    registry
+        .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
+        .unwrap();
+    assert_eq!(worker.tick_alone(Instant::now()).failed.len(), 0);
+
+    let stored = worker.serving_restore(&mut marker).store(cut.remove(0));
+
+    assert_eq!(refused(stored), "the topic has no log");
+}
+
+/// Reads `reader`, unless `failing` is set.
+struct Flaky {
+    reader: MemoryRegistryReader,
+    failing: Rc<Cell<bool>>,
+}
+
+impl RegistryRead for Flaky {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
+        if self.failing.get() {
+            return Err(StorageError::new("unreadable"));
+        }
+        self.reader.refresh()
+    }
+}
+
+#[test]
+fn a_store_failed_mid_section_leaves_the_section_unended_and_the_restore_unfinished() {
+    let source = source(20);
+    let registry = restoring();
+    let failing = Rc::new(Cell::new(false));
+    let mut reader = Flaky {
+        reader: registry.reader(),
+        failing: Rc::clone(&failing),
+    };
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut serving = worker.serving_restore(&mut marker);
+    serving
+        .store(calls(RESTORE, whole(OTHER), &[], 1).remove(0))
+        .unwrap();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let mut cut = calls(RESTORE, section, &entries(&source), 5).into_iter();
+    serving.store(cut.next().unwrap()).unwrap();
+    failing.set(true);
+
+    let failed = serving.store(cut.next().unwrap());
+
+    assert!(matches!(failed, Err(BackupError::Storage(_))), "{failed:?}");
+    failing.set(false);
+    for call in cut {
+        assert_eq!(
+            refused(serving.store(call)),
+            "the call continues no section"
+        );
+    }
+    assert_eq!(
+        serving.finish(Finish { operation: RESTORE }),
+        Err(BackupError::Refused(format!(
+            "topic {} has no section stored to its end",
+            hex::encode(TOPIC.0)
+        )))
+    );
+    assert!(marker.present);
 }
