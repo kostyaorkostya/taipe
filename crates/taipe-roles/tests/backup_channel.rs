@@ -56,6 +56,8 @@ fn config() -> Config {
 
 struct Marker {
     present: bool,
+    durable: bool,
+    failing_syncs: usize,
 }
 
 impl RestoreMarker for Marker {
@@ -65,12 +67,21 @@ impl RestoreMarker for Marker {
 
     fn remove(&mut self) -> Result<(), StorageError> {
         self.present = false;
+        if self.failing_syncs > 0 {
+            self.failing_syncs -= 1;
+            return Err(StorageError::new("the directory sync failed"));
+        }
+        self.durable = true;
         Ok(())
     }
 }
 
 fn marked() -> Marker {
-    Marker { present: true }
+    Marker {
+        present: true,
+        durable: false,
+        failing_syncs: 0,
+    }
 }
 
 /// Returns a log of `TOPIC` holding `count` records, ten to an append.
@@ -696,6 +707,48 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
     for topic in [TOPIC, OTHER] {
         assert_eq!(logs.get(topic).unwrap().syncs(), 1);
     }
+}
+
+#[test]
+fn finishing_answers_finished_once_the_markers_removal_is_durable() {
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = Marker {
+        failing_syncs: 2,
+        ..marked()
+    };
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring();
+    let mut serving = worker.serving_restore(&mut marker);
+    for call in [
+        calls(RESTORE, whole(TOPIC), &[], 1),
+        calls(RESTORE, whole(OTHER), &[], 1),
+    ]
+    .concat()
+    {
+        serving.store(call).unwrap();
+    }
+
+    let answers: Vec<_> = (0..3)
+        .map(|_| serving.finish(Finish { operation: RESTORE }))
+        .collect();
+
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [
+                Err(BackupError::Storage(_)),
+                Err(BackupError::Storage(_)),
+                Ok(())
+            ]
+        ),
+        "{answers:?}"
+    );
+    assert!(!marker.present);
+    assert!(marker.durable);
 }
 
 #[test]

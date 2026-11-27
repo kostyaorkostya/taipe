@@ -1324,7 +1324,8 @@ pub trait RestoreMarker {
     /// there.
     fn is_present(&self) -> Result<bool, StorageError>;
 
-    /// Removes the marker durably.
+    /// Removes the marker durably, or makes its absence durable if it is
+    /// gone already.
     ///
     /// # Errors
     ///
@@ -1493,16 +1494,17 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Finishes the restore `operation` unless `marker` is gone already:
-    /// checks that the log of every topic the registry marks live ends where
-    /// a section this worker stored to its end ended, makes those logs
-    /// durable and removes `marker`.
+    /// Finishes the restore `operation` unless `marker` is gone already,
+    /// then only making its removal durable: checks that the log of every
+    /// topic the registry marks live ends where a section this worker stored
+    /// to its end ended, makes those logs durable and removes `marker`.
     fn finish_restore(
         &mut self,
         Finish { operation }: Finish,
         marker: &mut dyn RestoreMarker,
     ) -> Result<(), BackupError> {
         if !marker.is_present()? {
+            marker.remove()?;
             return Ok(());
         }
         self.topics.refresh()?;
