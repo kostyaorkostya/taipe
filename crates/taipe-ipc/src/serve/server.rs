@@ -599,6 +599,26 @@ mod tests {
     }
 
     #[test]
+    fn serving_one_channel_ends_with_a_failed_read() {
+        let (ours, theirs) = client();
+        let served = bounded(move || {
+            let mut flaky = Flaky::new(theirs, true);
+            crate::serve::<Echo>(&mut flaky, None, INCARNATION, MAX, |request, reply| {
+                reply.answer(request, |Say::Say(bytes)| bytes)
+            })
+            .map_err(|error| match error {
+                Error::Io(error) => (error.kind(), error.to_string()),
+                error => panic!("{error:?}"),
+            })
+        });
+        assert_eq!(
+            served,
+            Err((ErrorKind::Other, "the read failed".to_owned()))
+        );
+        drop(ours);
+    }
+
+    #[test]
     fn a_due_tick_runs_between_the_chunks_of_a_message_still_arriving() {
         let (mut ours, mut theirs) = client();
         let max = 1 << 20;
