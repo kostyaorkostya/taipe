@@ -67,9 +67,14 @@ pub trait RegistryWrite {
     /// changed or recorded.
     fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError>;
 
-    /// Records the replay of the restore begun in the data directory ended,
-    /// and returns the `seq` of the last change applied. Asked again, it
-    /// changes nothing.
+    /// Records that the replay of the restore begun in the data directory
+    /// has ended, and returns the `seq` of the last change applied. Asked
+    /// again, it changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if no restore has begun, or if the store
+    /// fails.
     fn end_replay(&mut self) -> Result<u64, StorageError>;
 
     /// Records `operation` as the one in progress, and a restore's
@@ -77,7 +82,8 @@ pub trait RegistryWrite {
     ///
     /// # Errors
     ///
-    /// Returns [`BeginError::Busy`] if another operation is in progress, and
+    /// Returns [`BeginError::Busy`] if another operation is in progress,
+    /// [`BeginError::Refused`] if [`Registry::check_begin`] refuses it, and
     /// [`BeginError::Storage`] if the store fails.
     fn begin(&mut self, operation: Operation) -> Result<(), BeginError>;
 
@@ -394,7 +400,7 @@ pub struct Audited {
     pub change: Change,
 }
 
-/// Why the registry refuses a change.
+/// Why the registry refuses a change or the beginning of an operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Refusal {
@@ -513,8 +519,8 @@ impl Registry {
         self.restore
     }
 
-    pub(crate) fn set_restore(&mut self, restore: Option<RestoreRecord>) {
-        self.restore = restore;
+    pub(crate) fn set_restore(&mut self, restore: RestoreRecord) {
+        self.restore = Some(restore);
     }
 
     /// Decides whether a replay may apply records to this registry. Every

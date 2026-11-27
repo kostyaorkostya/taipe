@@ -1,9 +1,10 @@
 use taipe_core::index::Timestamp;
+use taipe_core::log::StorageError;
 use taipe_core::log::{Digest, End, Lsn};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{
-    Access, Audited, Capabilities, Change, MemoryRegistry, Operation, PublicKey, Refusal,
-    RegistryRead, RegistryWrite, TopicState,
+    Access, Audited, BeginError, Capabilities, Change, ChangeError, MemoryRegistry, Operation,
+    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, TopicState,
 };
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
@@ -673,4 +674,54 @@ fn the_replay_is_not_ended_outside_a_restore() {
     );
     drop(admin);
     assert_eq!(registry.registry().unwrap().restore(), None);
+}
+
+/// A registry whose replay cannot be ended.
+struct Unendable(MemoryRegistry);
+
+impl RegistryWrite for Unendable {
+    fn registry(&self) -> Result<Registry, StorageError> {
+        self.0.registry()
+    }
+
+    fn apply_by(
+        &mut self,
+        change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
+        self.0.apply_by(change, at, uid)
+    }
+
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
+        self.0.audit(after, limit)
+    }
+
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
+        self.0.replay(records)
+    }
+
+    fn end_replay(&mut self) -> Result<u64, StorageError> {
+        Err(StorageError::new("the disk is gone"))
+    }
+
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
+        self.0.begin(operation)
+    }
+
+    fn end_operation(&mut self) -> Result<(), StorageError> {
+        self.0.end_operation()
+    }
+}
+
+#[test]
+fn a_replay_whose_end_cannot_be_recorded_is_answered_unavailable() {
+    let mut registry = Unendable(MemoryRegistry::new());
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    begun(admin.answer(AdminRequest::BeginRestore, STAMP));
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        Err(Failure::Unavailable)
+    );
+    assert!(admin.holds_operation());
 }

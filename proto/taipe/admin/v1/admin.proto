@@ -122,7 +122,8 @@ message Begun {
 }
 
 message Replayed {
-  // The `seq` of the last record applied.
+  // The `seq` of the last record a replay applied, or of the last change
+  // applied when the replay ends.
   uint64 last = 1;
 }
 

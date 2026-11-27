@@ -1392,6 +1392,8 @@ pub fn a_second_restore_is_refused_once_one_has_begun(registries: &mut dyn Regis
 }
 
 pub fn no_replay_is_applied_once_the_replay_ended(registries: &mut dyn Registries) {
+    assert!(registries.writer().end_replay().is_err());
+    assert_eq!(registry(registries).restore(), None);
     begin(
         registries,
         Operation::Restore {
@@ -1417,6 +1419,7 @@ pub fn no_replay_is_applied_once_the_replay_ended(registries: &mut dyn Registrie
         Err(ChangeError::Refused(Refusal::ReplayEnded))
     ));
     assert_eq!(registries.writer().end_replay().expect("end_replay"), 1);
+    assert_eq!(read(registries), None);
     assert_eq!(registry(registries), before);
     assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
 

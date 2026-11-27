@@ -111,10 +111,10 @@ impl RegistryWrite for MemoryRegistry {
         shared.registry.check_begin(operation)?;
         shared.registry.set_operation(Some(operation));
         if let Operation::Restore { id } = operation {
-            shared.registry.set_restore(Some(RestoreRecord {
+            shared.registry.set_restore(RestoreRecord {
                 id,
                 replay_ended: false,
-            }));
+            });
         }
         shared.version += 1;
         Ok(())
@@ -122,13 +122,15 @@ impl RegistryWrite for MemoryRegistry {
 
     fn end_replay(&mut self) -> Result<u64, StorageError> {
         let mut shared = self.shared();
-        if let Some(restore) = shared.registry.restore()
-            && !restore.replay_ended
-        {
-            shared.registry.set_restore(Some(RestoreRecord {
+        let restore = shared
+            .registry
+            .restore()
+            .ok_or_else(|| StorageError::new("no restore has begun"))?;
+        if !restore.replay_ended {
+            shared.registry.set_restore(RestoreRecord {
                 replay_ended: true,
                 ..restore
-            }));
+            });
             shared.version += 1;
         }
         Ok(shared.audit.len() as u64)

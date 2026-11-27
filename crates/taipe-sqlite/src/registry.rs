@@ -249,6 +249,9 @@ impl RegistryWrite for SqliteRegistry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
+        if tables.restore()?.is_none() {
+            return Err(StorageError::new("no restore has begun"));
+        }
         tables.end_replay()?;
         let last = tables.last_seq()?;
         tx.commit().map_err(Error::from)?;
