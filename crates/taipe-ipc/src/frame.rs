@@ -116,7 +116,7 @@ impl FrameReader {
     /// # Errors
     ///
     /// Returns [`Error::TooLarge`] if it announces more than the limit.
-    pub fn next_len(&self) -> Result<Option<usize>, Error> {
+    pub(crate) fn next_len(&self) -> Result<Option<usize>, Error> {
         let Some(header) = self.unread().first_chunk::<HEADER>() else {
             return Ok(None);
         };
@@ -129,7 +129,7 @@ impl FrameReader {
 
     /// Whether [`Self::next_frame`] returns a frame, or fails, without more
     /// bytes.
-    pub fn holds_frame(&self) -> bool {
+    pub(crate) fn holds_frame(&self) -> bool {
         match self.next_len() {
             Ok(Some(len)) => self.unread().len() - HEADER >= len,
             Ok(None) => false,
@@ -138,7 +138,7 @@ impl FrameReader {
     }
 
     /// Whether no byte past the frames returned is buffered.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.unread().is_empty()
     }
 
