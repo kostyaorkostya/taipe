@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use taipe_core::log::{
     self, Appended, Corrupt, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trainable,
-    Trained, section,
+    Trained,
+    section::{self, Section},
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
 use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, SystemClock, Tick};
@@ -14,6 +15,7 @@ use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
 use tracing::{debug, error, info, warn};
 
+use super::backup::{self, Backup, BackupError, Ended, Finish, Store};
 use super::{
     Answered, Append, Deny, Fence, Head, Ingest, LogError, Request, Service, Stored, Train,
     TrainError, dispatch,
@@ -57,6 +59,19 @@ pub struct Worker<'a> {
     /// When the last tick ran, if it read a registry with a restore or an
     /// unarchiving in progress, whose batches may come at any time.
     storing: Option<Instant>,
+    /// The section the backup channel's calls store into.
+    open: Option<Open>,
+    /// Where each section of a restore that this worker stored to its end
+    /// ended, which finishing the restore checks each live topic's log
+    /// against.
+    restored: HashMap<(OperationId, TopicId), End>,
+}
+
+/// A section that the backup channel's calls store into, until its last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Open {
+    operation: OperationId,
+    section: Section,
 }
 
 /// The logs, with the registry they follow.
@@ -182,6 +197,8 @@ impl<'a> Worker<'a> {
             synced: None,
             busy: false,
             storing: None,
+            open: None,
+            restored: HashMap::new(),
         })
     }
 
@@ -267,6 +284,18 @@ impl<'a> Worker<'a> {
             worker: self,
             keys,
             line_ceiling,
+        }
+    }
+
+    /// Returns the worker as it serves the backup server in restore mode,
+    /// which finishes a restore by removing `marker`.
+    pub fn serving_restore<'w>(
+        &'w mut self,
+        marker: &'w mut dyn RestoreMarker,
+    ) -> Restoring<'w, 'a> {
+        Restoring {
+            worker: self,
+            marker,
         }
     }
 
@@ -905,7 +934,8 @@ impl Taken {
     }
 }
 
-/// A worker serving its front, as [`Worker::serving`] returns it.
+/// A worker serving its front, and the backup server outside restore mode,
+/// as [`Worker::serving`] returns it.
 pub struct Serving<'w, 'a> {
     worker: &'w mut Worker<'a>,
     keys: &'w WorkerKeys,
@@ -922,7 +952,75 @@ impl Handler<Ingest> for Serving<'_, '_> {
     }
 }
 
+impl Handler<Backup> for Serving<'_, '_> {
+    fn handle<'a>(
+        &mut self,
+        request: backup::Request,
+        reply: Reply<'a, Backup>,
+    ) -> Result<Sent<'a>, taipe_ipc::Error> {
+        backup::dispatch(self, request, reply)
+    }
+}
+
+impl backup::Service for Serving<'_, '_> {
+    fn store(&mut self, request: Store) -> Result<backup::Stored, BackupError> {
+        self.worker.store(request)
+    }
+
+    // Outside restore mode the starter has seen to it that no restore's
+    // marker is there: the restore was finished.
+    fn finish(&mut self, _: Finish) -> Result<(), BackupError> {
+        Ok(())
+    }
+
+    fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
+        self.worker.train_stored(request)
+    }
+}
+
 impl Tick for Serving<'_, '_> {
+    fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
+        self.worker.tick_alone(now);
+        Ok(())
+    }
+
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        Some(self.worker.next_tick(now))
+    }
+}
+
+/// A worker serving the backup server in restore mode, as
+/// [`Worker::serving_restore`] returns it.
+pub struct Restoring<'w, 'a> {
+    worker: &'w mut Worker<'a>,
+    marker: &'w mut dyn RestoreMarker,
+}
+
+impl Handler<Backup> for Restoring<'_, '_> {
+    fn handle<'a>(
+        &mut self,
+        request: backup::Request,
+        reply: Reply<'a, Backup>,
+    ) -> Result<Sent<'a>, taipe_ipc::Error> {
+        backup::dispatch(self, request, reply)
+    }
+}
+
+impl backup::Service for Restoring<'_, '_> {
+    fn store(&mut self, request: Store) -> Result<backup::Stored, BackupError> {
+        self.worker.store(request)
+    }
+
+    fn finish(&mut self, request: Finish) -> Result<(), BackupError> {
+        self.worker.finish_restore(request, self.marker)
+    }
+
+    fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
+        self.worker.train_stored(request)
+    }
+}
+
+impl Tick for Restoring<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
         self.worker.tick_alone(now);
         Ok(())
@@ -1054,18 +1152,22 @@ impl Worker<'_> {
         stored
     }
 
-    fn train(
-        &mut self,
+    fn train(&mut self, train: Train) -> Result<Option<Trained>, TrainError> {
+        let log = self.topics.log(train.topic);
+        Self::train_log(&mut self.failed_trainings, log, train)
+    }
+
+    /// Trains `log`, the log of `train`'s topic, as [`Train`] asks.
+    fn train_log(
+        failed_trainings: &mut HashMap<TopicId, u64>,
+        log: Result<&mut dyn LogWrite, LogError>,
         Train {
             topic,
             trained,
             sample,
         }: Train,
     ) -> Result<Option<Trained>, TrainError> {
-        let found = self
-            .topics
-            .log(topic)
-            .and_then(|log| Ok((log.trainable()?, log)));
+        let found = log.and_then(|log| Ok((log.trainable()?, log)));
         let (trainable, log) = match found {
             Ok(found) => found,
             Err(error) => {
@@ -1073,7 +1175,7 @@ impl Worker<'_> {
                 return Err(error.into());
             }
         };
-        if !trainable.is_due(self.failed_trainings.get(&topic).copied()) {
+        if !trainable.is_due(failed_trainings.get(&topic).copied()) {
             debug!(?topic, ?trainable, "training asked before the log is due");
             return Err(TrainError::NotDue);
         }
@@ -1092,10 +1194,256 @@ impl Worker<'_> {
             Ok(None) => debug!(?topic, trained, "training asked on stale numbers"),
             Err(error) => {
                 warn!(?topic, %error, "training a dictionary failed");
-                self.failed_trainings.insert(topic, trainable.bytes);
+                failed_trainings.insert(topic, trainable.bytes);
             }
         }
         outcome.map_err(Into::into)
+    }
+}
+
+/// The marker of a restore in progress, `logs/.restoring`, whose removal
+/// commits the restore.
+pub trait RestoreMarker {
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if it cannot be told whether the marker is
+    /// there.
+    fn is_present(&self) -> Result<bool, StorageError>;
+
+    /// Removes the marker durably.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if it cannot be removed.
+    fn remove(&mut self) -> Result<(), StorageError>;
+}
+
+impl Worker<'_> {
+    /// Stores the entries of a backup channel's call in the log of the
+    /// section it opens or continues: the topic's log in a restore, its staged
+    /// log in an unarchiving. A call refused or failed ends its section.
+    fn store(&mut self, store: Store) -> Result<backup::Stored, BackupError> {
+        let operation = store.operation;
+        let stored = self.store_section(store);
+        if let Err(error) = &stored {
+            let topic = self.open.map(|open| open.section.topic);
+            self.open = None;
+            match error {
+                BackupError::Refused(reason) => {
+                    warn!(?topic, ?operation, reason, "refused a store");
+                }
+                BackupError::Storage(_) => error!(?topic, ?operation, %error, "storing failed"),
+            }
+        }
+        stored
+    }
+
+    fn store_section(
+        &mut self,
+        Store {
+            operation,
+            opens,
+            entries,
+            ends,
+        }: Store,
+    ) -> Result<backup::Stored, BackupError> {
+        self.topics.refresh()?;
+        let Some(in_progress) = self
+            .topics
+            .seen
+            .operation()
+            .filter(|in_progress| in_progress.id() == operation)
+        else {
+            return Err(BackupError::Refused(
+                "the call names no operation in progress".into(),
+            ));
+        };
+        if let Some(section) = opens {
+            self.open(in_progress, section)?;
+        }
+        let Some(open) = self.open.filter(|open| open.operation == operation) else {
+            return Err(BackupError::Refused("the call continues no section".into()));
+        };
+        let topic = open.section.topic;
+        let log = if let Operation::Unarchiving { .. } = in_progress {
+            self.topics.logs.staged(topic)?
+        } else {
+            self.topics
+                .logs
+                .log(topic)?
+                .ok_or_else(|| BackupError::Refused("the topic has no log".into()))?
+        };
+        if !entries.is_empty() {
+            let after = log.end()?;
+            log.restore(after, entries)?;
+        }
+        let trainable = log
+            .trainable()
+            .inspect_err(|error| warn!(?topic, %error, "reading the trainable bytes failed"))
+            .ok();
+        if !ends {
+            return Ok(backup::Stored {
+                trainable,
+                ended: None,
+            });
+        }
+        self.open = None;
+        let end = log.end()?;
+        let ended = match in_progress {
+            Operation::Unarchiving { end: archived, .. }
+                if end == open.section.end && end == archived =>
+            {
+                self.topics.logs.move_staged(topic)?;
+                info!(?topic, "moved the unarchived log into place");
+                Ended::InPlace
+            }
+            Operation::Unarchiving { end: archived, .. } => {
+                self.topics.logs.remove_staged(topic)?;
+                return Err(BackupError::Refused(format!(
+                    "the section ends at LSN {}, not at the end it names, LSN {}, and the \
+                     topic was archived at, LSN {}",
+                    end.lsn.0, open.section.end.lsn.0, archived.lsn.0
+                )));
+            }
+            _ if end == open.section.end => {
+                self.restored.insert((operation, topic), end);
+                Ended::Restored
+            }
+            _ => {
+                return Err(BackupError::Refused(format!(
+                    "the section ends at LSN {}, not at the end it names, LSN {}",
+                    end.lsn.0, open.section.end.lsn.0
+                )));
+            }
+        };
+        Ok(backup::Stored {
+            trainable,
+            ended: Some(ended),
+        })
+    }
+
+    /// Opens `section` for `in_progress`, the operation in progress, with a
+    /// log of its own: a staged log made anew for an unarchiving of its
+    /// topic, or a new log for a restore of a live topic that has none.
+    fn open(&mut self, in_progress: Operation, section: Section) -> Result<(), BackupError> {
+        self.open = None;
+        let topic = section.topic;
+        match in_progress {
+            Operation::Unarchiving { topic: of, .. } if of == topic => {
+                self.topics.logs.remove_staged(topic)?;
+            }
+            Operation::Unarchiving { .. } => {
+                return Err(BackupError::Refused(
+                    "the unarchiving in progress is of another topic".into(),
+                ));
+            }
+            Operation::Restore { .. } if !self.topics.restoring => {
+                return Err(BackupError::Refused(
+                    "the server is not in restore mode".into(),
+                ));
+            }
+            Operation::Restore { .. } => {
+                if !self.topics.seen.topic(topic).is_some_and(Topic::is_live) {
+                    return Err(BackupError::Refused("the topic is not live".into()));
+                }
+                if self.topics.logs.log(topic)?.is_some() {
+                    return Err(BackupError::Refused("the topic has a log already".into()));
+                }
+                self.topics.logs.create(topic)?;
+            }
+            Operation::Backup { .. } | Operation::Archiving { .. } => {
+                return Err(BackupError::Refused(
+                    "the operation in progress stores no section".into(),
+                ));
+            }
+        }
+        self.open = Some(Open {
+            operation: in_progress.id(),
+            section,
+        });
+        Ok(())
+    }
+
+    /// Finishes the restore `operation` unless `marker` is gone already:
+    /// checks that the log of every topic the registry marks live ends where
+    /// a section this worker stored to its end ended, makes those logs
+    /// durable and removes `marker`.
+    fn finish_restore(
+        &mut self,
+        Finish { operation }: Finish,
+        marker: &mut dyn RestoreMarker,
+    ) -> Result<(), BackupError> {
+        if !marker.is_present()? {
+            return Ok(());
+        }
+        self.topics.refresh()?;
+        if self.topics.seen.operation() != Some(Operation::Restore { id: operation }) {
+            return Err(BackupError::Refused(
+                "the call names no restore in progress".into(),
+            ));
+        }
+        let live: Vec<TopicId> = self
+            .topics
+            .seen
+            .topics()
+            .filter(|topic| topic.is_live())
+            .map(|topic| topic.id)
+            .collect();
+        for topic in live {
+            let Some(&end) = self.restored.get(&(operation, topic)) else {
+                return Err(BackupError::Refused(format!(
+                    "topic {} has no section stored to its end",
+                    hex::encode(topic.0)
+                )));
+            };
+            let log = match self.topics.logs.log(topic)? {
+                Some(log) if log.end()? == end => log,
+                _ => {
+                    return Err(BackupError::Refused(format!(
+                        "the log of topic {} does not end where its section did",
+                        hex::encode(topic.0)
+                    )));
+                }
+            };
+            log.sync()?;
+        }
+        marker.remove()?;
+        info!("restored");
+        Ok(())
+    }
+
+    /// Trains, for the backup server, the log the operation in progress
+    /// stores `train`'s topic into: the staged log of the section an
+    /// unarchiving stores, or else the topic's log in an unarchiving of it or
+    /// a restore.
+    fn train_stored(&mut self, train: Train) -> Result<Option<Trained>, TrainError> {
+        let topic = train.topic;
+        let log = self.topics.stored(topic, self.open);
+        Self::train_log(&mut self.failed_trainings, log, train)
+    }
+}
+
+impl Topics<'_> {
+    /// Returns the log the operation in progress stores `topic` into, as
+    /// [`Worker::train_stored`] names it, with `open` the section open.
+    fn stored(
+        &mut self,
+        topic: TopicId,
+        open: Option<Open>,
+    ) -> Result<&mut dyn LogWrite, LogError> {
+        self.refresh()?;
+        let staged = match self.seen.operation() {
+            Some(Operation::Unarchiving { id, topic: of, .. }) if of == topic => {
+                open.is_some_and(|open| open.operation == id && open.section.topic == topic)
+            }
+            Some(Operation::Restore { .. }) => false,
+            _ => return Err(LogError::UnknownTopic),
+        };
+        if staged {
+            Ok(self.logs.staged(topic)?)
+        } else {
+            self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
+        }
     }
 }
 

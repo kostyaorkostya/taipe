@@ -1,6 +1,7 @@
 //! Ingest: the ingest front passes collectors' requests to the ingest
 //! worker, which owns every topic's log.
 
+pub mod backup;
 pub mod front;
 mod schedule;
 mod train;
@@ -13,7 +14,7 @@ use taipe_wire::auth::{Authenticated, DenialVoucher, FenceVoucher, Forwarded};
 
 use crate::Unchecked;
 
-pub use worker::{Config, Serving, Synced, Taken, Worker};
+pub use worker::{Config, RestoreMarker, Restoring, Serving, Synced, Taken, Worker};
 
 /// The channel between the ingest front and the ingest worker.
 pub struct Ingest;
