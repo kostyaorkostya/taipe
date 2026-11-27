@@ -7,7 +7,9 @@ use taipe_core::log::{
     Trained,
     section::{self, Section},
 };
-use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
+use taipe_core::registry::{
+    Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
+};
 use taipe_ipc::{
     Clock, Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, Stream, Tick,
 };
@@ -574,8 +576,10 @@ impl<'a> Worker<'a> {
     }
 
     /// Finishes the restore `operation` if `asked` and no batch of it
-    /// waits: checks that every topic the registry marks live has a log
-    /// that ends at the end its section named, and records the outcome.
+    /// waits: checks, in the registry read after the handover was listed,
+    /// that its replay ended, then that every topic the registry marks live
+    /// has a log that ends at the end its section named, and records the
+    /// outcome.
     /// Reports a restore finished before as finished again.
     fn finish(
         &mut self,
@@ -599,10 +603,13 @@ impl<'a> Worker<'a> {
         if waiting {
             return Ok(());
         }
-        let refusal = if self.topics.restoring {
-            self.unfinished(operation)?
-        } else {
+        self.topics.refresh()?;
+        let refusal = if !self.topics.restoring {
             Some("the server is not in restore mode".to_owned())
+        } else if !self.topics.replay_ended(operation) {
+            Some("the restore's audit records are not all replayed".to_owned())
+        } else {
+            self.unfinished(operation)?
         };
         let outcome = match refusal {
             None => Outcome::Finished,
@@ -834,6 +841,16 @@ impl Topics<'_> {
             self.unsynced = true;
         }
         Ok(())
+    }
+
+    /// Returns whether the registry last read holds the restore `operation`
+    /// with its replay ended.
+    fn replay_ended(&self, operation: OperationId) -> bool {
+        self.seen.restore()
+            == Some(RestoreRecord {
+                id: operation,
+                replay_ended: true,
+            })
     }
 
     /// Stores `batch` of an unarchiving into its topic's staged log, made
@@ -1494,24 +1511,30 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Finishes the restore `operation` unless `marker` is gone already,
-    /// then only making its removal durable: checks that the log of every
-    /// topic the registry marks live ends where a section this worker stored
-    /// to its end ended, makes those logs durable and removes `marker`.
+    /// Finishes the restore `operation`, which must be in progress with its
+    /// replay ended, unless `marker` is gone already, then only making its
+    /// removal durable: checks that the log of every topic the registry marks
+    /// live ends where a section this worker stored to its end ended, makes
+    /// those logs durable and removes `marker`.
     fn finish_restore(
         &mut self,
         Finish { operation }: Finish,
         marker: &mut dyn RestoreMarker,
     ) -> Result<(), BackupError> {
-        if !marker.is_present()? {
-            marker.remove()?;
-            return Ok(());
-        }
         self.topics.refresh()?;
         if self.topics.seen.operation() != Some(Operation::Restore { id: operation }) {
             return Err(BackupError::Refused(
                 "the call names no restore in progress".into(),
             ));
+        }
+        if !self.topics.replay_ended(operation) {
+            return Err(BackupError::Refused(
+                "the restore's audit records are not all replayed".into(),
+            ));
+        }
+        if !marker.is_present()? {
+            marker.remove()?;
+            return Ok(());
         }
         let live: Vec<TopicId> = self
             .topics
@@ -1538,6 +1561,7 @@ impl Worker<'_> {
             };
             log.sync()?;
         }
+        self.open = None;
         marker.remove()?;
         info!("restored");
         Ok(())

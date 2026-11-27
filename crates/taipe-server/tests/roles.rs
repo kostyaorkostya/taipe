@@ -20,7 +20,9 @@ use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
     self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
 };
-use taipe_core::registry::{Access, Capabilities, Change, OperationId, PublicKey, RegistryWrite};
+use taipe_core::registry::{
+    Access, Capabilities, Change, Operation, OperationId, PublicKey, RegistryWrite,
+};
 use taipe_core::search::{Interrupt, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{
@@ -45,7 +47,6 @@ use taipe_server::{
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
     SqliteRegistryReader, create_index, index_path, is_restoring, log_path, mark_restoring,
-    unmark_restoring,
 };
 use taipe_sys::SharedTable;
 use taipe_wire::auth::{
@@ -619,15 +620,22 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
 }
 
 #[compio::test]
-async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_restores_marker() {
+async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_registry_and_the_marker() {
     let data = TempDir::new().unwrap();
     fs::create_dir(data.path().join("logs")).unwrap();
-    let restore = Finish {
-        operation: OperationId([9; 16]),
-    };
-    for marked in [true, false] {
-        if marked {
-            mark_restoring(data.path()).unwrap();
+    let restore = OperationId([9; 16]);
+    let elsewhere = OperationId([7; 16]);
+    mark_restoring(data.path()).unwrap();
+    let mut registry = SqliteRegistry::open(data.path()).unwrap();
+    for (step, operation, finished, marked) in [
+        ("no restore", restore, false, true),
+        ("replay ended", restore, true, false),
+        ("asked again", restore, true, false),
+        ("another operation", elsewhere, false, false),
+    ] {
+        if step == "replay ended" {
+            registry.begin(Operation::Restore { id: restore }).unwrap();
+            registry.end_replay().unwrap();
         }
         let config = ingest_worker_config(data.path());
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -639,15 +647,12 @@ async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_restores_m
                 .await
                 .unwrap();
         let driver = compio::runtime::spawn(driver);
-        let finished = compio::time::timeout(WAIT, backup.call(restore))
+        let answer = compio::time::timeout(WAIT, backup.call(Finish { operation }))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(finished.is_ok(), !marked, "{finished:?}");
-        assert_eq!(is_restoring(data.path()).unwrap(), marked);
-        if marked {
-            unmark_restoring(data.path()).unwrap();
-        }
+        assert_eq!(answer.is_ok(), finished, "{step}: {answer:?}");
+        assert_eq!(is_restoring(data.path()).unwrap(), marked, "{step}");
         drop(backup);
         compio::time::timeout(WAIT, driver)
             .await

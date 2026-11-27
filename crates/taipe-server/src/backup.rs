@@ -912,6 +912,7 @@ mod tests {
         let restore = OperationId([9; 16]);
         let mut registry = MemoryRegistry::new();
         registry.begin(Operation::Restore { id: restore }).unwrap();
+        registry.end_replay().unwrap();
         let handover = MemoryHandover::default();
         let (mut client, mut stopper, ended) =
             served_with(SHORT, &registry, &handover, Batching::default());

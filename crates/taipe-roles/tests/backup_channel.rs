@@ -16,8 +16,8 @@ use taipe_core::log::{
     TopicId,
 };
 use taipe_core::registry::{
-    Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry, RegistryRead,
-    RegistryWrite,
+    Audited, Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry,
+    RegistryRead, RegistryWrite,
 };
 use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
 use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcome, Outcomes};
@@ -592,9 +592,9 @@ fn a_sections_first_call_starts_its_staged_log_afresh() {
     assert_eq!(entries(logs.get(TOPIC).unwrap()), all);
 }
 
-/// Returns a registry where a restore is in progress and `TOPIC` and
-/// `OTHER` are live, `OTHER` with an end it was unarchived at if
-/// `unarchived`.
+/// Returns a registry where a restore is in progress with its replay ended
+/// and `TOPIC` and `OTHER` are live, `OTHER` with an end it was unarchived at
+/// if `unarchived`.
 fn restoring_with(unarchived: bool) -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
     create(&mut registry, TOPIC);
@@ -614,6 +614,7 @@ fn restoring_with(unarchived: bool) -> MemoryRegistry {
             .unwrap();
     }
     registry.begin(Operation::Restore { id: RESTORE }).unwrap();
+    registry.end_replay().unwrap();
     registry
 }
 
@@ -700,7 +701,9 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
         serving.finish(Finish {
             operation: ELSEWHERE
         }),
-        Ok(())
+        Err(BackupError::Refused(
+            "the call names no restore in progress".into()
+        ))
     );
     assert!(!marker.present);
     drop(worker);
@@ -842,6 +845,137 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         "{finished:?}"
     );
     assert!(marker.present);
+}
+
+#[test]
+fn finishing_is_refused_until_the_replay_ended() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, TOPIC);
+    registry.begin(Operation::Restore { id: RESTORE }).unwrap();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring();
+    let mut serving = worker.serving_restore(&mut marker);
+    for call in calls(RESTORE, whole(TOPIC), &[], 1) {
+        serving.store(call).unwrap();
+    }
+
+    assert_eq!(
+        serving.finish(Finish { operation: RESTORE }),
+        Err(BackupError::Refused(
+            "the restore's audit records are not all replayed".into()
+        ))
+    );
+    assert!(marker.present);
+    marker.present = false;
+    assert_eq!(
+        worker
+            .serving_restore(&mut marker)
+            .finish(Finish { operation: RESTORE }),
+        Err(BackupError::Refused(
+            "the restore's audit records are not all replayed".into()
+        ))
+    );
+    assert!(!marker.durable);
+    marker.present = true;
+
+    registry.end_replay().unwrap();
+    assert_eq!(
+        worker
+            .serving_restore(&mut marker)
+            .finish(Finish { operation: RESTORE }),
+        Ok(())
+    );
+    assert!(!marker.present);
+}
+
+#[test]
+fn a_fresh_worker_answers_the_restore_in_progress_finished_once_its_marker_is_gone() {
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = Marker {
+        present: false,
+        ..marked()
+    };
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring();
+    let mut serving = worker.serving_restore(&mut marker);
+
+    assert_eq!(
+        serving.finish(Finish {
+            operation: ELSEWHERE
+        }),
+        Err(BackupError::Refused(
+            "the call names no restore in progress".into()
+        ))
+    );
+    assert_eq!(serving.finish(Finish { operation: RESTORE }), Ok(()));
+    assert!(marker.durable);
+}
+
+#[test]
+fn no_store_changes_a_log_once_the_restore_finished() {
+    const THIRD: TopicId = TopicId([3; 16]);
+    let source = source(20);
+    let all = entries(&source);
+    let mut registry = MemoryRegistry::new();
+    for topic in [TOPIC, OTHER, THIRD] {
+        create(&mut registry, topic);
+    }
+    registry.begin(Operation::Restore { id: RESTORE }).unwrap();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut handover = MemoryHandover::default();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring();
+    let third = Section {
+        topic: THIRD,
+        end: end(&source),
+    };
+    let mut cut = calls(RESTORE, third, &all, 10);
+    let mut serving = worker.serving_restore(&mut marker);
+    for call in [
+        calls(RESTORE, whole(TOPIC), &[], 1),
+        calls(RESTORE, whole(OTHER), &[], 1),
+    ]
+    .concat()
+    {
+        serving.store(call).unwrap();
+    }
+    serving.store(cut.remove(0)).unwrap();
+    registry
+        .replay(&[Audited {
+            seq: 4,
+            at: Timestamp(4),
+            uid: None,
+            change: Change::DeleteTopic { id: THIRD },
+        }])
+        .unwrap();
+    registry.end_replay().unwrap();
+    assert_eq!(serving.finish(Finish { operation: RESTORE }), Ok(()));
+
+    assert_eq!(
+        refused(serving.store(cut.remove(0))),
+        "the call continues no section"
+    );
+    assert_eq!(
+        refused(serving.store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0))),
+        "the topic has a log already"
+    );
+    drop(worker);
+    assert_eq!(entries(logs.get(THIRD).unwrap()), all[..10]);
+    for topic in [TOPIC, OTHER] {
+        assert_eq!(end(logs.get(topic).unwrap()), End::start(topic));
+    }
 }
 
 #[test]

@@ -710,13 +710,120 @@ fn records_no_log_would_store_are_refused() {
 const RESTORE: OperationId = OperationId([9; 16]);
 
 /// Returns a registry where `TOPIC` and `OTHER` are live, and a restore is
-/// in progress.
+/// in progress with its replay ended.
 fn restoring() -> MemoryRegistry {
+    let mut registry = replaying();
+    registry.end_replay().unwrap();
+    registry
+}
+
+/// Returns a registry where `TOPIC` and `OTHER` are live, and a restore is
+/// in progress whose replay has not ended.
+fn replaying() -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
     create(&mut registry, TOPIC);
     create(&mut registry, OTHER);
     registry.begin(Operation::Restore { id: RESTORE }).unwrap();
     registry
+}
+
+/// Returns a handover holding the finishing of the restore, with both live
+/// topics' sections recorded as stored to their start, and logs that end
+/// there.
+fn stored_to_their_start() -> (MemoryHandover, MemoryLogs) {
+    let mut handover = MemoryHandover::default();
+    let mut logs = MemoryLogs::default();
+    for topic in [TOPIC, OTHER] {
+        Logs::create(&mut logs, topic).unwrap();
+        let stored = Outcome::Stored {
+            number: 0,
+            end: Some(End::start(topic)),
+        };
+        handover.record(RESTORE, Some(topic), &stored).unwrap();
+    }
+    handover.put_finish(RESTORE).unwrap();
+    (handover, logs)
+}
+
+#[test]
+fn a_restore_whose_replay_has_not_ended_is_refused_its_finish() {
+    let registry = replaying();
+    let (mut handover, mut logs) = stored_to_their_start();
+    let mut reader = registry.reader();
+    let taken = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!(
+        (taken.finished, taken.finish_refused),
+        (
+            false,
+            Some("the restore's audit records are not all replayed".into())
+        )
+    );
+}
+
+/// A handover that ends the restore's replay as it is first listed, as the
+/// admin CLI does just before it hands the finishing over.
+struct EndsTheReplay {
+    handover: MemoryHandover,
+    registry: std::cell::RefCell<Option<MemoryRegistry>>,
+}
+
+impl Outcomes for EndsTheReplay {
+    fn outcome(
+        &self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+    ) -> Result<Option<Outcome>, StorageError> {
+        Outcomes::outcome(&self.handover, operation, topic)
+    }
+}
+
+impl Batches for EndsTheReplay {
+    fn list(&self) -> Result<Vec<Handed>, StorageError> {
+        if let Some(mut registry) = self.registry.borrow_mut().take() {
+            registry.end_replay()?;
+        }
+        self.handover.list()
+    }
+
+    fn read(&self, handed: Handed) -> Result<Option<Batch>, StorageError> {
+        self.handover.read(handed)
+    }
+
+    fn record(
+        &mut self,
+        operation: OperationId,
+        topic: Option<TopicId>,
+        outcome: &Outcome,
+    ) -> Result<(), StorageError> {
+        self.handover.record(operation, topic, outcome)
+    }
+
+    fn remove_outcomes(&mut self, keep: Option<OperationId>) -> Result<(), StorageError> {
+        self.handover.remove_outcomes(keep)
+    }
+}
+
+#[test]
+fn a_finish_handed_over_just_after_the_replay_ended_is_taken() {
+    let registry = replaying();
+    let mut reader = registry.reader();
+    let (handover, mut logs) = stored_to_their_start();
+    let mut batches = EndsTheReplay {
+        handover,
+        registry: std::cell::RefCell::new(Some(registry)),
+    };
+    let taken = Worker::new(&mut logs, &mut reader, &mut batches, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!((taken.finished, taken.finish_refused), (true, None));
+    assert_eq!(
+        Outcomes::outcome(&batches.handover, RESTORE, None).unwrap(),
+        Some(Outcome::Finished)
+    );
 }
 
 /// Returns the empty section of `OTHER`, as its records.
