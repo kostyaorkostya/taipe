@@ -27,9 +27,10 @@ the ingest protocol, which has none of them.
   Landlock prevents by keeping it out of `/proc`, and without Landlock
   only Yama's `ptrace_scope` of 1 or more does
   ([spec/processes.md](../spec/processes.md), Narrowing;
-  `crates/taipe-sys/src/sandbox.rs`). Where neither holds, a server
-  process allowed to open files can call on the channel as the backup
-  server, as it can reopen another's memfd and so reach the group keys
+  `crates/taipe-sys/src/sandbox.rs`). Where the second does not hold, a
+  server process allowed to open files can write the backup server's
+  memory and so call on the channel as it; it can also reopen another's
+  memfd and reach the group keys
   ([the threat model](../threat-model.md)).
 
 ## Invariants
