@@ -571,7 +571,7 @@ fn caps_json(capabilities: Capabilities) -> Value {
 pub(crate) fn topic_json(topic: &Topic) -> Value {
     let mut json = json!({ "id": hex::encode(topic.id.0), "name": topic.name });
     json["state"] = match topic.state {
-        TopicState::Live => json!("live"),
+        TopicState::Live { .. } => json!("live"),
         TopicState::Archived(end) => {
             json["end"] = end_json(end);
             json!("archived")

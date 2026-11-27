@@ -494,7 +494,7 @@ fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_once_s
         if completes {
             assert!(matches!(
                 unarchived,
-                Ok(AdminAnswer::Topic(topic)) if topic.state == TopicState::Live
+                Ok(AdminAnswer::Topic(topic)) if topic.state == TopicState::Live { unarchived: Some(END) }
             ));
         } else {
             assert_eq!(unarchived, not_stored, "{end:?}");

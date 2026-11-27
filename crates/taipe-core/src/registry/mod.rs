@@ -188,12 +188,22 @@ pub struct Topic {
 impl Topic {
     #[must_use]
     pub fn is_live(&self) -> bool {
-        self.state == TopicState::Live
+        matches!(self.state, TopicState::Live { .. })
     }
 
     #[must_use]
     pub fn is_deleted(&self) -> bool {
         self.state == TopicState::Deleted
+    }
+
+    /// Returns the end a live topic was unarchived at, `None` for a topic
+    /// created live or not live.
+    #[must_use]
+    pub fn unarchived(&self) -> Option<End> {
+        match self.state {
+            TopicState::Live { unarchived } => unarchived,
+            TopicState::Archived(_) | TopicState::Deleted => None,
+        }
     }
 }
 
@@ -201,7 +211,12 @@ impl Topic {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TopicState {
-    Live,
+    /// Live, with the end it was unarchived at, which only an
+    /// [`ArchiveTopic`](Change::ArchiveTopic) replaces. The ingest worker
+    /// creates no log of its own for a topic that has one.
+    Live {
+        unarchived: Option<End>,
+    },
     /// Archived, with where its log ended.
     Archived(End),
     Deleted,
@@ -520,7 +535,7 @@ impl Registry {
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
             Some(TopicState::Archived(_)) => return Err(Denied::TopicArchived),
-            Some(TopicState::Live) => {}
+            Some(TopicState::Live { .. }) => {}
         }
         let archiving = matches!(
             self.operation,
@@ -564,11 +579,11 @@ impl Registry {
             }
             Change::ArchiveTopic { id, .. } => match self.undeleted_topic_of(*id)?.state {
                 TopicState::Archived(_) => Err(Refusal::TopicArchived),
-                TopicState::Live | TopicState::Deleted => Ok(()),
+                TopicState::Live { .. } | TopicState::Deleted => Ok(()),
             },
             Change::UnarchiveTopic { id } => match self.undeleted_topic_of(*id)?.state {
                 TopicState::Archived(_) => Ok(()),
-                TopicState::Live | TopicState::Deleted => Err(Refusal::TopicNotArchived),
+                TopicState::Live { .. } | TopicState::Deleted => Err(Refusal::TopicNotArchived),
             },
             Change::AddIdentity {
                 id,
@@ -616,7 +631,7 @@ impl Registry {
         match operation {
             Operation::Backup { .. } | Operation::Restore { .. } => Ok(()),
             Operation::Archiving { topic, .. } => match self.undeleted_topic_of(topic)?.state {
-                TopicState::Live => Ok(()),
+                TopicState::Live { .. } => Ok(()),
                 TopicState::Archived(_) | TopicState::Deleted => Err(Refusal::TopicArchived.into()),
             },
             Operation::Unarchiving { topic, end, .. } => {
@@ -638,7 +653,7 @@ impl Registry {
                     Topic {
                         id: *id,
                         name: name.clone(),
-                        state: TopicState::Live,
+                        state: TopicState::Live { unarchived: None },
                     },
                 );
             }
@@ -663,8 +678,12 @@ impl Registry {
                 }
             }
             Change::UnarchiveTopic { id } => {
-                if let Some(topic) = self.topics.get_mut(id) {
-                    topic.state = TopicState::Live;
+                if let Some(topic) = self.topics.get_mut(id)
+                    && let TopicState::Archived(end) = topic.state
+                {
+                    topic.state = TopicState::Live {
+                        unarchived: Some(end),
+                    };
                 }
             }
             Change::AddIdentity {

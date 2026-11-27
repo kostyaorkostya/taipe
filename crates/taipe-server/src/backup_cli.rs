@@ -12,7 +12,7 @@ use serde_json::json;
 use taipe_backup::{Convert, Event as FileEvent, Kind, ReadError, Reader, Writer};
 use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, Lsn, TopicId};
-use taipe_core::registry::{Audited, OperationId, Topic, TopicState};
+use taipe_core::registry::{Audited, OperationId, Topic};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun};
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
@@ -92,10 +92,7 @@ pub(crate) fn backup(
         )))?;
     }
     let mut sections = 0;
-    for topic in topics
-        .iter()
-        .filter(|topic| topic.state == TopicState::Live)
-    {
+    for topic in topics.iter().filter(|topic| topic.is_live()) {
         let end = backup.end(operation, topic.id)??;
         backup.section(
             operation,

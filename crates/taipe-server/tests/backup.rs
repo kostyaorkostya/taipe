@@ -221,7 +221,10 @@ async fn an_archiving_not_confirmed_leaves_the_topic_written() {
         .unwrap()
         .registry()
         .unwrap();
-    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(
+        registry.topic(TOPIC).unwrap().state,
+        TopicState::Live { unarchived: None }
+    );
     written_again(dir.path(), &server, head).await;
 }
 
@@ -289,7 +292,10 @@ async fn written_again(dir: &Path, server: &Server, head: log::Head) {
             .unwrap()
     };
     wait_for(|| registry().operation().is_none(), "the operation's end");
-    assert_eq!(registry().topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(
+        registry().topic(TOPIC).unwrap().state,
+        TopicState::Live { unarchived: None }
+    );
     append(server, head, 100, 1).await;
 }
 
@@ -329,7 +335,10 @@ async fn an_archiving_whose_admin_server_is_killed_leaves_the_topic_written() {
         .unwrap()
         .registry()
         .unwrap();
-    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(
+        registry.topic(TOPIC).unwrap().state,
+        TopicState::Live { unarchived: None }
+    );
 }
 
 #[compio::test]
@@ -414,7 +423,12 @@ async fn an_unarchiving_gives_back_every_entry_and_head_it_archived() {
     let reader = SqliteReader::open(log_path(&data, TOPIC)).unwrap();
     assert_eq!(LogRead::end(&reader).unwrap(), section.end);
     let registry = SqliteRegistry::open(&data).unwrap().registry().unwrap();
-    assert_eq!(registry.topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(
+        registry.topic(TOPIC).unwrap().state,
+        TopicState::Live {
+            unarchived: Some(section.end)
+        }
+    );
     assert_eq!(registry.operation(), None);
     append(&server, head, 10, 1).await;
 }
@@ -594,9 +608,14 @@ async fn an_unarchiving_begun_before_the_archived_log_was_removed_replaces_it() 
     wait_for(|| registry().operation().is_some(), "the unarchiving");
     signal(worker, rustix::process::Signal::CONT);
     succeeded(&unarchiving.wait_with_output().unwrap());
-    let (_, entries) = sections(&records(&file)).remove(0);
+    let (section, entries) = sections(&records(&file)).remove(0);
     assert_eq!(logged(dir.path(), TOPIC, Lsn::MAX), entries);
-    assert_eq!(registry().topic(TOPIC).unwrap().state, TopicState::Live);
+    assert_eq!(
+        registry().topic(TOPIC).unwrap().state,
+        TopicState::Live {
+            unarchived: Some(section.end)
+        }
+    );
     append(&server, head, 5, 1).await;
 }
 

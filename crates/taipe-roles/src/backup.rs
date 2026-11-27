@@ -4,7 +4,7 @@
 use taipe_backup::Convert;
 use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, LogRead, Lsn, ReadLimit, StorageError, TopicId};
-use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, TopicState};
+use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic};
 use taipe_core::search::Readers;
 use taipe_proto::backup::v1::{Record, record};
 use taipe_wire::backup::{BackupAnswer, Failure};
@@ -173,10 +173,7 @@ impl<'a> Backup<'a> {
                 }
             }
             Operation::Restore { .. }
-                if self
-                    .seen
-                    .topic(section.topic)
-                    .is_some_and(|topic| topic.state == TopicState::Live) => {}
+                if self.seen.topic(section.topic).is_some_and(Topic::is_live) => {}
             _ => return Err(Failure::NoSuchOperation),
         }
         if self
@@ -347,10 +344,7 @@ impl<'a> Backup<'a> {
     /// Admits a read of `topic` for a backup of a live topic, or for an
     /// archiving of that topic.
     fn admit_read(&self, operation: Operation, topic: TopicId) -> Result<(), Failure> {
-        let live = self
-            .seen
-            .topic(topic)
-            .is_some_and(|topic| topic.state == TopicState::Live);
+        let live = self.seen.topic(topic).is_some_and(Topic::is_live);
         let admitted = match operation {
             Operation::Backup { .. } => live,
             Operation::Archiving {

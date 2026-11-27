@@ -145,7 +145,9 @@ message Topic {
   bytes id = 1;
   string name = 2;
   TopicState state = 3;
-  // Where the log of an archived topic ended; unset in any other state.
+  // Where the log of an archived topic ended, or the end a live topic was
+  // unarchived at; unset for a topic created live and not archived since,
+  // and for a deleted topic.
   LogEnd archived_end = 4;
 }
 

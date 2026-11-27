@@ -59,7 +59,7 @@ fn an_answer_printed_stands_however_the_connection_ends() {
         Ok(AdminAnswer::Topic(Topic {
             id: TopicId([3; 16]),
             name: "work".into(),
-            state: TopicState::Live,
+            state: TopicState::Live { unarchived: None },
         })),
     );
     let run = admin(&socket, &["topic", "create", "work"]);

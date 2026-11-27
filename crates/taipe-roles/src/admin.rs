@@ -282,7 +282,7 @@ impl<'a> Admin<'a> {
         Ok(AdminAnswer::Topic(Topic {
             id,
             name,
-            state: TopicState::Live,
+            state: TopicState::Live { unarchived: None },
         }))
     }
 

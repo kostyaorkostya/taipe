@@ -13,7 +13,7 @@ use taipe_core::log::{
     Append, Harness, Head, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLogs, ReadLimit,
     StorageError, TopicId,
 };
-use taipe_core::registry::{Audited, MemoryRegistry, Topic, TopicState};
+use taipe_core::registry::{Audited, MemoryRegistry, Topic};
 use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
@@ -109,10 +109,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut readers = LogsOf(logs);
     let mut handover = MemoryHandover::default();
     let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, BATCHING);
-    for topic in topics
-        .iter()
-        .filter(|topic| topic.state == TopicState::Live)
-    {
+    for topic in topics.iter().filter(|topic| topic.is_live()) {
         let answered = backup.read_end(operation, topic.id);
         let Ok(BackupAnswer::End(end)) = answered else {
             panic!("{answered:?}");

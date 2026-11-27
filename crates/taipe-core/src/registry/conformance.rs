@@ -54,6 +54,8 @@ macro_rules! registry_conformance {
             archived_topic_holds_its_end_and_is_audited,
             archiving_is_refused_unless_the_topic_is_live,
             unarchived_topic_is_live_again,
+            a_later_archiving_replaces_the_unarchived_end,
+            no_other_change_alters_the_unarchived_end,
             unarchiving_is_refused_unless_the_topic_is_archived,
             archived_topic_keeps_its_name_and_is_renamed,
             archived_topic_is_deleted,
@@ -64,6 +66,7 @@ macro_rules! registry_conformance {
             operation_is_ended_alone,
             an_operation_begins_only_on_a_topic_in_the_state_it_needs,
             a_topic_an_operation_names_is_not_deleted,
+            replay_reproduces_the_unarchived_end,
             replay_applies_records_in_order_as_recorded,
             a_replay_with_a_record_refused_applies_none_of_its_records,
             replay_out_of_order_is_refused,
@@ -178,7 +181,7 @@ pub fn created_topic_is_listed(registries: &mut dyn Registries) {
     let topic = Topic {
         id: topic_id(1),
         name: "a".into(),
-        state: TopicState::Live,
+        state: TopicState::Live { unarchived: None },
     };
     assert_eq!(registry.topic(topic_id(1)), Some(&topic));
     assert_eq!(registry.topic_named("a"), Some(&topic));
@@ -818,11 +821,79 @@ pub fn unarchived_topic_is_live_again(registries: &mut dyn Registries) {
     apply(registries, create_topic(1, "a"));
     apply(registries, archive_topic(1));
     apply(registries, unarchive_topic(1));
-    assert_eq!(state(registries, 1), TopicState::Live);
+    let unarchived = TopicState::Live {
+        unarchived: Some(end(1)),
+    };
+    assert_eq!(state(registries, 1), unarchived);
+    let seen = read(registries).expect("changed");
+    assert_eq!(seen.topic(topic_id(1)).expect("topic").state, unarchived);
     let audit = registries.writer().audit(2, 10).expect("audit");
     assert_eq!(audit[0].change, unarchive_topic(1));
     apply(registries, archive_topic(1));
     assert_eq!(state(registries, 1), TopicState::Archived(end(1)));
+}
+
+pub fn a_later_archiving_replaces_the_unarchived_end(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    apply(registries, unarchive_topic(1));
+    apply(
+        registries,
+        Change::ArchiveTopic {
+            id: topic_id(1),
+            end: end(2),
+        },
+    );
+    assert_eq!(state(registries, 1), TopicState::Archived(end(2)));
+    apply(registries, unarchive_topic(1));
+    let unarchived = TopicState::Live {
+        unarchived: Some(end(2)),
+    };
+    assert_eq!(state(registries, 1), unarchived);
+    assert_eq!(
+        read(registries)
+            .expect("changed")
+            .topic(topic_id(1))
+            .expect("topic")
+            .state,
+        unarchived
+    );
+}
+
+pub fn no_other_change_alters_the_unarchived_end(registries: &mut dyn Registries) {
+    apply(registries, create_topic(1, "a"));
+    apply(registries, archive_topic(1));
+    apply(registries, unarchive_topic(1));
+    apply(
+        registries,
+        Change::RenameTopic {
+            id: topic_id(1),
+            name: "b".to_owned(),
+        },
+    );
+    apply(
+        registries,
+        add_identity(1, "w", Capabilities::WRITE, topic_id(1)),
+    );
+    apply(
+        registries,
+        Change::SetCapabilities {
+            id: identity_id(1),
+            capabilities: Capabilities::READ,
+        },
+    );
+    apply(registries, Change::RevokeIdentity { id: identity_id(1) });
+    apply(registries, create_topic(2, "c"));
+    apply(registries, archive_topic(2));
+    apply(registries, unarchive_topic(2));
+    let registry = read(registries).expect("changed");
+    assert_eq!(
+        registry.topic(topic_id(1)).expect("topic").unarchived(),
+        Some(end(1))
+    );
+    assert_eq!(registry, self::registry(registries));
+    apply(registries, Change::DeleteTopic { id: topic_id(1) });
+    assert_eq!(state(registries, 1), TopicState::Deleted);
 }
 
 pub fn unarchiving_is_refused_unless_the_topic_is_archived(registries: &mut dyn Registries) {
@@ -977,7 +1048,7 @@ pub fn operation_is_ended_alone(registries: &mut dyn Registries) {
     assert_eq!(registry.operation(), None);
     assert_eq!(
         registry.topic(topic_id(1)).expect("topic").state,
-        TopicState::Live
+        TopicState::Live { unarchived: None }
     );
     begin(
         registries,
@@ -1077,6 +1148,23 @@ fn replay(registries: &mut dyn Registries, record: Audited) -> Result<(), Refusa
         Err(ChangeError::Refused(refusal)) => Err(refusal),
         Err(error) => panic!("replay failed: {error}"),
     }
+}
+
+pub fn replay_reproduces_the_unarchived_end(registries: &mut dyn Registries) {
+    read(registries);
+    for record in [
+        audited(1, create_topic(1, "a")),
+        audited(2, archive_topic(1)),
+        audited(3, unarchive_topic(1)),
+    ] {
+        replay(registries, record).expect("replayed");
+    }
+    let unarchived = TopicState::Live {
+        unarchived: Some(end(1)),
+    };
+    assert_eq!(state(registries, 1), unarchived);
+    let seen = read(registries).expect("changed");
+    assert_eq!(seen.topic(topic_id(1)).expect("topic").state, unarchived);
 }
 
 pub fn replay_applies_records_in_order_as_recorded(registries: &mut dyn Registries) {

@@ -570,7 +570,7 @@ impl Topics<'_> {
         synced: &mut Synced,
     ) -> Result<(), StorageError> {
         match topic.state {
-            TopicState::Live => {
+            TopicState::Live { .. } => {
                 if !present && !restoring {
                     logs.create(topic.id)?;
                     synced.created.push(topic.id);
@@ -615,11 +615,7 @@ impl Topics<'_> {
         match self.stops {
             Stops::Known(known) if known == archiving => return,
             Stops::Known(known) => {
-                let live = |topic| {
-                    self.seen
-                        .topic(topic)
-                        .is_some_and(|topic| topic.state == TopicState::Live)
-                };
+                let live = |topic| self.seen.topic(topic).is_some_and(Topic::is_live);
                 if let Some((_, topic)) = known.filter(|&(_, topic)| live(topic))
                     && let Err(error) = Self::stop(self.logs, topic, None, synced)
                 {
@@ -633,7 +629,7 @@ impl Topics<'_> {
             }
             Stops::Unchecked => {
                 for topic in self.seen.topics() {
-                    if topic.state != TopicState::Live {
+                    if !topic.is_live() {
                         continue;
                     }
                     let id = archiving

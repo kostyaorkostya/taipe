@@ -29,8 +29,9 @@ CREATE TABLE topics (
     state INTEGER NOT NULL CHECK (state IN (0, 1, 2)),
     archived_lsn INTEGER,
     archived_chain BLOB CHECK (length(archived_chain) = 32),
-    CHECK ((state = 1) = (archived_lsn IS NOT NULL)
-           AND (state = 1) = (archived_chain IS NOT NULL))
+    CHECK ((archived_lsn IS NULL) = (archived_chain IS NULL)
+           AND (state != 1 OR archived_lsn IS NOT NULL)
+           AND (state != 2 OR archived_lsn IS NULL))
 ) STRICT, WITHOUT ROWID;
 
 CREATE UNIQUE INDEX undeleted_topic_names ON topics (name) WHERE state != 2;
@@ -411,7 +412,16 @@ impl Tables<'_> {
 
     fn state(row: &Row<'_>) -> rusqlite::Result<TopicState> {
         match row.get::<_, i64>("state")? {
-            Self::LIVE => Ok(TopicState::Live),
+            Self::LIVE => {
+                let lsn: Option<u64> = row.get("archived_lsn")?;
+                let chain: Option<[u8; 32]> = row.get("archived_chain")?;
+                Ok(TopicState::Live {
+                    unarchived: lsn.zip(chain).map(|(lsn, chain)| End {
+                        lsn: Lsn(lsn),
+                        topic_chain: Digest::from_bytes(chain),
+                    }),
+                })
+            }
             Self::ARCHIVED => Ok(TopicState::Archived(End {
                 lsn: Lsn(row.get("archived_lsn")?),
                 topic_chain: Digest::from_bytes(row.get("archived_chain")?),
@@ -474,12 +484,8 @@ impl Tables<'_> {
                 })?;
             }
             Change::UnarchiveTopic { id } => {
-                conn.prepare_cached(
-                    "UPDATE topics
-                     SET state = :live, archived_lsn = NULL, archived_chain = NULL
-                     WHERE id = :id",
-                )?
-                .execute(named_params! { ":id": id.0, ":live": Self::LIVE })?;
+                conn.prepare_cached("UPDATE topics SET state = :live WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0, ":live": Self::LIVE })?;
             }
             Change::AddIdentity {
                 id,

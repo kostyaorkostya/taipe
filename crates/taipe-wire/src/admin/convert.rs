@@ -166,7 +166,9 @@ impl Wire for Topic {
 
     fn into_wire(self) -> v1::Topic {
         let (state, archived_end) = match self.state {
-            TopicState::Live => (v1::TopicState::Live, None),
+            TopicState::Live { unarchived } => {
+                (v1::TopicState::Live, unarchived.map(Wire::into_wire))
+            }
             TopicState::Archived(end) => (v1::TopicState::Archived, Some(end.into_wire())),
             TopicState::Deleted => (v1::TopicState::Deleted, None),
         };
@@ -180,7 +182,9 @@ impl Wire for Topic {
 
     fn from_wire(topic: v1::Topic) -> Result<Self, Violation> {
         let state = match v1::TopicState::try_from(topic.state) {
-            Ok(v1::TopicState::Live) => TopicState::Live,
+            Ok(v1::TopicState::Live) => TopicState::Live {
+                unarchived: topic.archived_end.map(Wire::from_wire).transpose()?,
+            },
             Ok(v1::TopicState::Archived) => {
                 TopicState::Archived(Wire::from_required(topic.archived_end, "archived_end")?)
             }

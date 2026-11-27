@@ -50,12 +50,18 @@ fn topic(n: u8) -> Topic {
     Topic {
         id: TopicId([n; 16]),
         name: longest(n.into()),
-        state: match n % 3 {
-            0 => TopicState::Live,
+        state: match n % 4 {
+            0 => TopicState::Live { unarchived: None },
             1 => TopicState::Archived(End {
                 lsn: Lsn(u64::MAX),
                 topic_chain: Digest::from_bytes([n; 32]),
             }),
+            2 => TopicState::Live {
+                unarchived: Some(End {
+                    lsn: Lsn(u64::MAX),
+                    topic_chain: Digest::from_bytes([n; 32]),
+                }),
+            },
             _ => TopicState::Deleted,
         },
     }
