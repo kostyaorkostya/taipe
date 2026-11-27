@@ -146,3 +146,24 @@ the marker ([operations.md](../operations.md)). Considered and rejected:
 - Ending restore mode once the marker is removed. The admin server cannot
   see the marker, so it admits restores and replays until the stop
   lands, and it is a larger change to how the processes behave.
+
+## Update, 2026-11-27
+
+The backup server stores over its channel to the ingest worker: a
+section's batches as store calls, a restore's finish as a call, and the
+trainings of the logs it stores as the ingest front asks for them, so a
+restored or unarchived log is trained as its section is stored rather
+than once appends follow. It no longer writes `incoming/` or reads
+outcomes. It keeps calls in flight up to `backup.in_flight_bytes`, so
+that one waits in the worker while another runs, and the budget counts
+the calls of requests that have ended, since they outlive them. Calls
+carry no deadline: the worker would skip an expired one and leave a gap
+in the section, as appends carry none
+([ADR 0004](0004-conditional-appends-and-a-stateless-collector.md)).
+The backup server bounds instead each of its waits for the worker to
+30 s, counted from when it stopped taking the admin CLI's records. A
+bound of 30 s with no answer at all was rejected: a worker that answers,
+but slowly, could hold a store past the admin CLI's own timeout. The
+ingest worker holds each section's end in memory, so a worker restarted
+during a restore refuses to finish it, and the restore is run again
+([spec/backup.md](../spec/backup.md)).

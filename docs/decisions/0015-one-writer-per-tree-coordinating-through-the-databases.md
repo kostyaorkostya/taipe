@@ -68,3 +68,12 @@ ingest worker, the writer of `logs/`, and the two restart together in the
 ingest group
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
 It makes no call on the channel: each still reads what the other writes.
+
+## Update, 2026-11-27
+
+The backup server now hands what a restore or an unarchiving stores to the
+ingest worker by calls on that channel, and answers from the worker's
+answers rather than from outcomes; it no longer writes `incoming/`. The
+ingest worker and the backup server are the one pair that coordinates by
+messages, which their restarting together allows
+([spec/backup.md](../spec/backup.md)).
