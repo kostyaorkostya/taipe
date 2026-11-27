@@ -16,7 +16,8 @@ pub trait Stream: Read + Write + AsFd {}
 impl<T: Read + Write + AsFd> Stream for T {}
 
 /// Serves several channels on the calling thread, as [`Channels`] does,
-/// waiting on all of them at once, and ticks its handler between requests.
+/// polling the channels [`Channels::interest`] names, and ticks its handler
+/// between requests.
 pub struct Server<'s, H> {
     channels: Channels<H>,
     streams: Vec<&'s mut dyn Stream>,
@@ -62,7 +63,7 @@ impl<'s, H> Server<'s, H> {
         }
     }
 
-    /// Serves protocol `P` on `stream`, as [`Channels::bind`] binds it.
+    /// Binds `stream` to protocol `P`, as [`Channels::bind`] does.
     ///
     /// # Errors
     ///

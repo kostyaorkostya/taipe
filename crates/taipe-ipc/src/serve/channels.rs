@@ -36,7 +36,8 @@ pub struct Channels<H> {
     out: Vec<u8>,
 }
 
-/// What [`Channels`] waits for before it can go on.
+/// Which channels [`Channels`] reads from, and whether it can run a
+/// request without reading.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Interest {
     /// The channels to read from.
@@ -140,8 +141,9 @@ impl<H> Channels<H> {
     /// # Errors
     ///
     /// Returns [`Error::Mismatch`] if the peer's hello differs from ours,
-    /// and [`Error::TooLarge`] if a frame's header announces more than the
-    /// limit. The channel is unusable afterwards.
+    /// and [`Error::TooLarge`] if the next frame's header announces more than
+    /// the limit; [`Self::run`] refuses a later one. The channel is unusable
+    /// afterwards.
     pub fn filled(&mut self, channel: ChannelId, read: usize) -> Result<(), Error> {
         self.bound[channel.0].filled(read)
     }

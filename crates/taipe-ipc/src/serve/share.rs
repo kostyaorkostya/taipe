@@ -23,25 +23,25 @@ impl Share {
             clippy::cast_sign_loss,
             reason = "the product is in (0, 2^64) and is to be truncated"
         )]
-        let part = NonZeroU64::new((fraction * TWO_POW_64) as u64).unwrap_or(NonZeroU64::MIN);
+        let part = NonZeroU64::new((fraction * Self::TWO_POW_64) as u64).unwrap_or(NonZeroU64::MIN);
         let rest = NonZeroU64::MIN.saturating_add(!part.get());
         Some((Self(rest), Self(part)))
     }
+
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
 
     fn weight(self) -> u64 {
         self.0.get()
     }
 }
 
-const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
-
 /// Identifies a channel among those one server serves, in the order they
 /// were bound.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ChannelId(pub(crate) usize);
 
-/// A channel's weighted run time, `units + rest / weight` nanoseconds of run
-/// time over the channel's share.
+/// A channel's weighted run time, `units + rest / weight`: the sum of each
+/// run's nanoseconds times 2^64 over the channel's weight.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct Charge {
     units: u128,
@@ -195,7 +195,7 @@ mod tests {
         for fraction in [
             f64::MIN_POSITIVE,
             5e-324,
-            1.0 / TWO_POW_64,
+            1.0 / Share::TWO_POW_64,
             0.5,
             1.0 - f64::EPSILON / 2.0,
             0.1,

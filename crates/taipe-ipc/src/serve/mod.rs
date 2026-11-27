@@ -77,7 +77,7 @@ pub trait Handler<P: Protocol> {
     fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error>;
 }
 
-/// The work a [`Server`] does between requests, on no channel's account.
+/// The work a [`Server`] does between requests, charged to no channel.
 pub trait Tick {
     /// Runs after each request, and whenever
     /// [`next_tick`](Self::next_tick) comes due with no request to run.

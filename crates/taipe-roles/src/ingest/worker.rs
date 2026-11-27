@@ -240,7 +240,8 @@ impl<'a> Worker<'a> {
     ///
     /// # Errors
     ///
-    /// Returns the error [`Server::serve`] fails with.
+    /// Returns the error [`Server::channel`] fails with if our hello exceeds
+    /// `max_frame`, and the one [`Server::serve`] fails with.
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write + std::os::fd::AsFd),

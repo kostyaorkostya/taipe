@@ -223,11 +223,12 @@ message types are in `crates/taipe-roles`.
 ### Serving several channels
 
 A process may serve the server end of several channels on one thread
-(`Channels` and `Server` in `crates/taipe-ipc/src/serve/`). Each channel
-keeps every rule above, its own cancels table and its own limit on a
-message's length. In this section, a channel's share is the part of the
-process's time it is given when serving starts, and its charge starts at
-zero and grows as the rules below state.
+(`Channels` in `crates/taipe-ipc/src/serve/channels.rs`, `Server` in
+`crates/taipe-ipc/src/serve/server.rs`). Each channel keeps every rule
+above, its own cancels table and its own limit on a message's length. In
+this section, a channel's share is the part of the process's time it is
+given when serving starts, and its charge starts at zero and grows as the
+rules below state.
 
 - Each channel is bound to its protocol and that protocol's handler when
   serving starts. Nothing a channel carries selects either: a message
