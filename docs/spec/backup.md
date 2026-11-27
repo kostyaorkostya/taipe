@@ -355,7 +355,8 @@ mode ([operations.md](../operations.md),
 - Such a topic with no log, which only an admin client that completes
   the unarchiving before the log is in place leaves, stays without one.
   An append or a head to it fails as unavailable and the ingest worker
-  reports it as an error; a backup's read of its end fails as
+  reports it as an error; a search or a show of it fails as unavailable
+  ([search.md](search.md#refusals)); a backup's read of its end fails as
   unavailable.
 - An unarchiving can begin before the ingest worker has removed the log
   of the archiving before it. That log is then kept as the unarchiving's

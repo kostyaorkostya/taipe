@@ -73,9 +73,9 @@ topic keeps the end it was unarchived at, and that outside restore mode
 the ingest worker creates no log for such a topic. The log moved into
 place is the topic's whatever it ends at, and takes appends past that end.
 A client of the admin socket that completes the unarchiving before the log
-is in place leaves the topic live with no log, and it stays so: its writes
-fail as unavailable, the ingest worker reports it as an error, and a
-backup fails on it. Recovering it is the operator's, by
+is in place leaves the topic live with no log, and it stays so: its writes,
+searches and shows fail as unavailable, the ingest worker reports it as an
+error, and a backup fails on it. Recovering it is the operator's, by
 restoring an earlier backup or deleting the topic.
 
 - Creating an empty log for it, as for a topic created live, was rejected:
