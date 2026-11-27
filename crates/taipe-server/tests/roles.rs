@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -362,15 +363,20 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
     let held = ours.read(&mut [0; 1]).unwrap_err();
     assert_eq!(held.kind(), std::io::ErrorKind::WouldBlock, "{held}");
 
+    ours.write_all(&expected).unwrap();
     stopper.write_all(&[0]).unwrap();
+    ours.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!(
+        ours.read(&mut [0; 1]).unwrap(),
+        0,
+        "the backup server hangs up"
+    );
     let deadline = Instant::now() + WAIT;
     while !served.is_finished() {
         assert!(Instant::now() < deadline, "the backup server did not stop");
         thread::sleep(Duration::from_millis(10));
     }
     served.join().unwrap().unwrap();
-    ours.set_read_timeout(Some(WAIT)).unwrap();
-    assert_eq!(ours.read(&mut [0; 1]).unwrap(), 0);
 }
 
 /// A clock that steps 1 µs at each reading and, at each, notes which of
@@ -500,69 +506,117 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
 
 #[compio::test]
 async fn ingest_serves_the_backup_server_beside_its_front_until_either_closes() {
-    let data = TempDir::new().unwrap();
-    register(data.path(), TOPIC);
-    let config = ingest_worker_config(data.path());
-    let (front_ours, mut front_theirs) = net::UnixStream::pair().unwrap();
-    let (backup_ours, mut backup_theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        ingest_on(
-            config,
-            &mut front_theirs,
-            Some(&mut backup_theirs),
-            &worker_keys(),
+    for front_first in [false, true] {
+        let data = TempDir::new().unwrap();
+        register(data.path(), TOPIC);
+        let config = ingest_worker_config(data.path());
+        let (front_ours, mut front_theirs) = net::UnixStream::pair().unwrap();
+        let (backup_ours, mut backup_theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            ingest_on(
+                config,
+                &mut front_theirs,
+                Some(&mut backup_theirs),
+                &worker_keys(),
+            )
+        });
+        let (front, front_driver) = Client::<Ingest>::connect(
+            UnixStream::from_std(front_ours).unwrap(),
+            INCARNATION,
+            MAX_FRAME,
         )
+        .await
+        .unwrap();
+        let front_driver = compio::runtime::spawn(front_driver);
+        let (backup, backup_driver) = Client::<Backup>::connect(
+            UnixStream::from_std(backup_ours).unwrap(),
+            INCARNATION,
+            MAX_FRAME,
+        )
+        .await
+        .unwrap();
+        let backup_driver = compio::runtime::spawn(backup_driver);
+
+        let finished = compio::time::timeout(
+            WAIT,
+            backup.call(Finish {
+                operation: OperationId([9; 16]),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(finished, Ok(()));
+        let (head, asked) = head_of(TOPIC);
+        let answered = compio::time::timeout(WAIT, front.call(head))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            asked.event(answered),
+            Event::Head { answer: Ok(_), .. }
+        ));
+
+        if front_first {
+            drop(front);
+            compio::time::timeout(WAIT, front_driver)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        } else {
+            drop(backup);
+            compio::time::timeout(WAIT, backup_driver)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        compio::time::timeout(WAIT, joined(server))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The system's clock, counting how often it is read.
+struct CountedClock(Arc<AtomicUsize>);
+
+impl taipe_ipc::Clock for CountedClock {
+    fn now(&self) -> Instant {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Instant::now()
+    }
+}
+
+#[test]
+fn the_restoring_ingest_worker_waits_for_its_next_tick() {
+    let data = TempDir::new().unwrap();
+    fs::create_dir(data.path().join("logs")).unwrap();
+    let config = ingest_worker_config(data.path());
+    let every = config.ingest.sync;
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let clock = CountedClock(Arc::clone(&reads));
+    let server = thread::spawn(move || {
+        ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &clock)
     });
-    let (front, front_driver) = Client::<Ingest>::connect(
-        UnixStream::from_std(front_ours).unwrap(),
-        INCARNATION,
-        MAX_FRAME,
-    )
-    .await
-    .unwrap();
-    let front_driver = compio::runtime::spawn(front_driver);
-    let (backup, backup_driver) = Client::<Backup>::connect(
-        UnixStream::from_std(backup_ours).unwrap(),
-        INCARNATION,
-        MAX_FRAME,
-    )
-    .await
-    .unwrap();
-    let backup_driver = compio::runtime::spawn(backup_driver);
-
-    let finished = compio::time::timeout(
-        WAIT,
-        backup.call(Finish {
-            operation: OperationId([9; 16]),
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(finished, Ok(()));
-    let (head, asked) = head_of(TOPIC);
-    let answered = compio::time::timeout(WAIT, front.call(head))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        asked.event(answered),
-        Event::Head { answer: Ok(_), .. }
-    ));
-
-    drop(backup);
-    compio::time::timeout(WAIT, backup_driver)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    compio::time::timeout(WAIT, joined(server))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(front);
-    drop(compio::time::timeout(WAIT, front_driver).await.unwrap());
+    let idle = Duration::from_millis(300);
+    thread::sleep(idle);
+    let ticks_at_most = usize::try_from(idle.as_nanos() / every.as_nanos()).unwrap() + 2;
+    let read = reads.load(Ordering::Relaxed);
+    drop(ours);
+    let deadline = Instant::now() + WAIT;
+    while !server.is_finished() {
+        assert!(Instant::now() < deadline, "the worker did not end");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(server.join().unwrap());
+    assert!(
+        read <= 4 * ticks_at_most,
+        "{read} readings of the clock in {idle:?} of ticks every {every:?}"
+    );
 }
 
 #[compio::test]

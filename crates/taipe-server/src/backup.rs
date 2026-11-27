@@ -39,7 +39,7 @@ const RECORD_OVERHEAD: u64 = 8 << 10;
 /// readable. Hands what a store holds to the ingest worker as `batching`
 /// says, after emptying what an earlier run left. Sends its channel hello
 /// on `worker` and holds it while it serves, as the ingest worker's serving
-/// ends when it closes.
+/// ends when it closes; then hangs it up.
 ///
 /// # Errors
 ///
@@ -71,7 +71,35 @@ pub fn backup(
         if let Err(error) = serving.serve(stream, &mut readers, &mut registry, &mut handover) {
             debug!(%error, "backup connection failed");
         }
-    })
+    })?;
+    if let Err(error) = hang_up(&mut worker, Instant::now() + TIMEOUT) {
+        debug!(%error, "the ingest worker's channel failed as it closed");
+    }
+    Ok(())
+}
+
+/// Hangs up `worker` and reads what the ingest worker sent on it, its
+/// channel hello included, until the channel has ended or `deadline`
+/// passes. A Unix socket closed with bytes unread resets its peer, which
+/// the ingest worker would report as its channel failing.
+fn hang_up(worker: &mut PollClient<Channel>, deadline: Instant) -> Result<(), taipe_ipc::Error> {
+    worker.hang_up();
+    while let Some(interest) = worker.flush()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let wait = Timespec::try_from(left).unwrap_or(Timespec {
+            tv_sec: i64::MAX,
+            tv_nsec: 0,
+        });
+        match poll(&mut [PollFd::new(worker, interest)], Some(&wait)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        worker.receive()?;
+    }
+    Ok(())
 }
 
 /// Returns the bytes a record may take encoded, of an entry that keeps at
