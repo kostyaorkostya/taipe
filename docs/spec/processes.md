@@ -226,9 +226,8 @@ A process may serve the server end of several channels on one thread
 (`Channels` and `Server` in `crates/taipe-ipc/src/serve.rs`). Each channel
 keeps every rule above, its own cancels table and its own limit on a
 message's length. In this section, a channel's share is the part of the
-process's time it is given when serving starts, and its charge is the run
-time of its requests so far, each divided by the share; a charge is zero
-at the start.
+process's time it is given when serving starts, and its charge starts at
+zero and grows as the rules below state.
 
 - Each channel is bound to its protocol and that protocol's handler when
   serving starts. Nothing a channel carries selects either: a message
@@ -245,8 +244,8 @@ at the start.
   no other request meanwhile.
 - Before it chooses, the process raises the charge of each channel with
   nothing waiting to the lowest charge of those waiting, if it is below,
-  which can leave it above that charge by less than 2^-64 ns of run time
-  would add to it. The raise keeps a channel with nothing waiting from
+  which can leave it above that charge by less than what 2^-64 ns of run
+  time would add to it. The raise keeps a channel with nothing waiting from
   banking credit. A charge is never lowered, so a channel that ran a costly
   request keeps its lead until the others catch up.
 - The process's own work between requests, such as the ingest worker's
@@ -563,7 +562,7 @@ order:
 For a request its ACL server answered with a denial voucher, a front
 sends its worker what it sends for a vouched request, with the denial
 voucher in place of the voucher. The ingest front sends it outside its
-share of the worker (see What a front keeps toward its worker); the
+scheduler (see What a front keeps toward its worker); the
 query front queues it like any request, under the request's deadline,
 charged to the identity in a share of the worker all denials take
 together ([operations.md](../operations.md)). The worker answers
@@ -602,8 +601,7 @@ The ingest front:
   passes a request to the worker only once that answer is in, and none
   read after one its ACL server refused or denied, nor any not yet
   passed after one its worker denied;
-- sends a denial and a fence voucher to the worker outside its sharing
-  of the worker between topics;
+- sends a denial and a fence voucher to the worker outside its scheduler;
 - passes each stream's requests in the order it read them, so a
   collector's pipelined appends reach the log in the order sent
   ([wire.md](wire.md));
