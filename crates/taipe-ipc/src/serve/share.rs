@@ -40,8 +40,8 @@ const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ChannelId(pub(crate) usize);
 
-/// A channel's weighted run time, `units + rest / weight` units, where a
-/// unit is 2^-64 ns over the channel's share.
+/// A channel's weighted run time, `units + rest / weight` nanoseconds of run
+/// time over the channel's share.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct Charge {
     units: u128,
