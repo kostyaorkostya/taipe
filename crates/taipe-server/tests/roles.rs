@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::os::unix::net;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use taipe_core::log::{
 };
 use taipe_core::registry::{Access, Capabilities, Change, OperationId, PublicKey, RegistryWrite};
 use taipe_core::search::{Interrupt, Query, Search as _};
-use taipe_ipc::frame::write_frame;
+use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{
     CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, PollClient, Protocol, Stream,
     SystemClock,
@@ -32,7 +33,7 @@ use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::backup::{Backup, Finish};
 use taipe_roles::ingest::front::{self, Listener, Source};
-use taipe_roles::ingest::{Append, Channels, Head, Ingest};
+use taipe_roles::ingest::{self as ingest_role, Append, BackupShare, Channels, Head, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
@@ -370,6 +371,131 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
     served.join().unwrap().unwrap();
     ours.set_read_timeout(Some(WAIT)).unwrap();
     assert_eq!(ours.read(&mut [0; 1]).unwrap(), 0);
+}
+
+/// A clock that steps 1 µs at each reading and, at each, notes which of
+/// `peers` the answers that arrived since the last reading went to. A
+/// server reads its clock after it writes each answer, so the notes are in
+/// the order it answered.
+struct AnsweredOrder {
+    at: Cell<Instant>,
+    peers: [net::UnixStream; 2],
+    frames: RefCell<[FrameReader; 2]>,
+    greeted: Cell<[bool; 2]>,
+    order: Arc<Mutex<Vec<usize>>>,
+}
+
+impl taipe_ipc::Clock for AnsweredOrder {
+    fn now(&self) -> Instant {
+        let mut frames = self.frames.borrow_mut();
+        let mut greeted = self.greeted.get();
+        for peer in 0..2 {
+            let mut chunk = [0; 1 << 16];
+            while let Ok(read) = (&self.peers[peer]).read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                frames[peer].push(&chunk[..read]);
+            }
+            while frames[peer].next_frame().unwrap().is_some() {
+                if greeted[peer] {
+                    self.order.lock().unwrap().push(peer);
+                } else {
+                    greeted[peer] = true;
+                }
+            }
+        }
+        self.greeted.set(greeted);
+        let at = self.at.get() + Duration::from_micros(1);
+        self.at.set(at);
+        at
+    }
+}
+
+#[test]
+fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
+    const CALLS: u64 = 40;
+    let data = TempDir::new().unwrap();
+    register(data.path(), TOPIC);
+    let mut config = ingest_worker_config(data.path());
+    config.ingest.backup_share = BackupShare::try_from(0.25).unwrap();
+    let (mut front_ours, mut front_theirs) = net::UnixStream::pair().unwrap();
+    let (mut backup_ours, mut backup_theirs) = net::UnixStream::pair().unwrap();
+    let hello = |protocol: &str| {
+        let mut hello = Vec::new();
+        write_frame(&mut hello, MAX_FRAME, |out| {
+            out.extend_from_slice(&INCARNATION.0);
+            out.extend_from_slice(protocol.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        hello
+    };
+    let mut front_calls = hello(Ingest::NAME);
+    let mut backup_calls = hello(Backup::NAME);
+    let (head, _) = head_of(TOPIC);
+    let finish = Finish {
+        operation: OperationId([9; 16]),
+    };
+    for id in 0..CALLS {
+        let call = (id, None::<u64>, ingest_role::Request::Head(head.clone()));
+        write_message(&mut front_calls, MAX_FRAME, &call).unwrap();
+        let call = (
+            id,
+            None::<u64>,
+            ingest_role::backup::Request::Finish(finish),
+        );
+        write_message(&mut backup_calls, MAX_FRAME, &call).unwrap();
+    }
+    front_ours.write_all(&front_calls).unwrap();
+    backup_ours.write_all(&backup_calls).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let peers = [
+        front_ours.try_clone().unwrap(),
+        backup_ours.try_clone().unwrap(),
+    ];
+    for peer in &peers {
+        peer.set_nonblocking(true).unwrap();
+    }
+    let noted = Arc::clone(&order);
+    let server = thread::spawn(move || {
+        let clock = AnsweredOrder {
+            at: Cell::new(Instant::now()),
+            peers,
+            frames: RefCell::new([FrameReader::new(MAX_FRAME), FrameReader::new(MAX_FRAME)]),
+            greeted: Cell::new([false; 2]),
+            order: noted,
+        };
+        let channels = Channels {
+            front: &mut front_theirs,
+            backup: Some(&mut backup_theirs),
+        };
+        ingest(
+            config,
+            channels,
+            &worker_keys(),
+            INCARNATION,
+            MAX_FRAME,
+            &clock,
+        )
+    });
+
+    let deadline = Instant::now() + WAIT;
+    while order.lock().unwrap().len() < 32 {
+        assert!(Instant::now() < deadline, "{:?}", order.lock().unwrap());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let backup_runs = order.lock().unwrap()[..32]
+        .iter()
+        .filter(|&&peer| peer == 1)
+        .count();
+    assert_eq!(backup_runs, 8, "{:?}", order.lock().unwrap());
+    front_ours.shutdown(std::net::Shutdown::Write).unwrap();
+    while !server.is_finished() {
+        assert!(Instant::now() < deadline, "the worker did not end");
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.join().unwrap().unwrap();
 }
 
 #[compio::test]
