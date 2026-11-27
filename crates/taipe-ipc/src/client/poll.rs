@@ -385,4 +385,49 @@ mod tests {
         drop(client);
         server.join().unwrap();
     }
+
+    #[test]
+    fn written_bytes_are_dropped_once_they_are_more_than_half_of_those_held() {
+        let (stream, mut theirs) = UnixStream::pair().unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let mut hello = Vec::new();
+        Hello {
+            incarnation: INCARNATION,
+            protocol: Echo::NAME.to_owned(),
+        }
+        .write(&mut hello, MAX)
+        .unwrap();
+        let mut client = PollClient::<Echo>::new(stream, None, INCARNATION, MAX).unwrap();
+        let calls = Vec::from_fn(32, |_| client.call(Say(vec![1; 64 << 10])).unwrap());
+        let queued = hello.len() + calls.iter().map(Pending::frame_len).sum::<usize>();
+
+        assert_eq!(
+            client.flush().unwrap(),
+            Some(PollFlags::IN | PollFlags::OUT)
+        );
+        assert_eq!(client.unsent.len(), queued);
+        assert!(
+            client.sent > 1 && 2 * client.sent <= queued,
+            "{} of {queued} sent",
+            client.sent
+        );
+
+        let mut chunk = vec![0; 64 << 10];
+        let mut compacted = false;
+        let started = Instant::now();
+        while !client.unsent.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never written");
+            while theirs.read(&mut chunk).is_ok_and(|read| read > 0) {}
+            let held = client.unsent.len();
+            client.flush().unwrap();
+            compacted |= !client.unsent.is_empty() && client.unsent.len() < held;
+            assert!(
+                2 * client.sent <= client.unsent.len(),
+                "{} of {} sent",
+                client.sent,
+                client.unsent.len()
+            );
+        }
+        assert!(compacted, "never compacted");
+    }
 }
