@@ -40,8 +40,8 @@ impl Share {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ChannelId(pub(crate) usize);
 
-/// A channel's weighted run time, `units + rest / weight`: the sum of each
-/// run's nanoseconds times 2^64 over the channel's weight.
+/// A channel's weighted run time, `units + rest / weight`: a run of `t` ns
+/// adds `t · 2^64 / weight`, and a raise at a choice only increases it.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) struct Charge {
     units: u128,
