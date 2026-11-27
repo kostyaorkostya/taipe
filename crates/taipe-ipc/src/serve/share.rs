@@ -23,8 +23,8 @@ impl Share {
             clippy::cast_sign_loss,
             reason = "the product is in (0, 2^64) and is to be truncated"
         )]
-        let part = NonZeroU64::new(((fraction * TWO_POW_64) as u64).max(1))?;
-        let rest = NonZeroU64::new(part.get().wrapping_neg())?;
+        let part = NonZeroU64::new((fraction * TWO_POW_64) as u64).unwrap_or(NonZeroU64::MIN);
+        let rest = NonZeroU64::MIN.saturating_add(!part.get());
         Some((Self(rest), Self(part)))
     }
 
