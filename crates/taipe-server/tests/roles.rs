@@ -376,6 +376,11 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
         thread::sleep(Duration::from_millis(10));
     }
     served.join().unwrap().unwrap();
+    assert_eq!(
+        ours.read(&mut [0; 1]).unwrap(),
+        0,
+        "the backup server read the hello before it closed"
+    );
 }
 
 /// A clock that steps 1 µs at each reading and, at each, notes which of
