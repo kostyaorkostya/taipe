@@ -248,10 +248,7 @@ pub fn ingest_restoring(
         .map_err(RunError::Checkpointer)?;
     let mut worker =
         ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.restoring();
-    let on_backup = |error| ingest::ServeError {
-        peer: Some(ingest::Peer::Backup),
-        error,
-    };
+    let on_backup = |error| ingest::ServeError::new(Some(ingest::Peer::Backup), error);
     let mut server = Server::new(clock);
     server
         .channel::<Backup>(backup, incarnation, Share::WHOLE, None, max_frame)
@@ -261,12 +258,9 @@ pub fn ingest_restoring(
         marker: &mut marker,
         finished: false,
     };
-    server
-        .serve(&mut restoring)
-        .map_err(|failed| ingest::ServeError {
-            peer: failed.channel.map(|_| ingest::Peer::Backup),
-            error: *failed.error,
-        })?;
+    server.serve(&mut restoring).map_err(|failed| {
+        ingest::ServeError::new(failed.channel.map(|_| ingest::Peer::Backup), *failed.error)
+    })?;
     info!(
         peer = ingest::Peer::Backup.name(),
         "the peer closed its channel"

@@ -143,7 +143,7 @@ pub struct ServeError {
 }
 
 impl ServeError {
-    fn on(peer: Option<Peer>, error: taipe_ipc::Error) -> Self {
+    pub fn new(peer: Option<Peer>, error: taipe_ipc::Error) -> Self {
         Self { peer, error }
     }
 }
@@ -355,20 +355,18 @@ impl<'a> Worker<'a> {
         clock: &dyn Clock,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
-        let on = |peer| move |error| ServeError::on(Some(peer), error);
-        let (front_share, backup_share) = match channels.backup {
-            Some(_) => {
-                let (front, backup) = self.backup_share.shares();
-                (front, Some(backup))
+        let on = |peer| move |error| ServeError::new(Some(peer), error);
+        let (front_share, backup) = match channels.backup {
+            Some(backup) => {
+                let (front, part) = self.backup_share.shares();
+                (front, Some((backup, part)))
             }
             None => (Share::WHOLE, None),
         };
         server
             .channel::<Ingest>(channels.front, incarnation, front_share, None, max_frame)
             .map_err(on(Peer::Front))?;
-        let backup = channels
-            .backup
-            .zip(backup_share)
+        let backup = backup
             .map(|(backup, share)| {
                 server.channel::<Backup>(backup, incarnation, share, None, max_frame)
             })
@@ -384,7 +382,7 @@ impl<'a> Worker<'a> {
         server
             .serve(&mut self.serving(keys, line_ceiling))
             .map(|ended| peer(ended.channel))
-            .map_err(|failed| ServeError::on(failed.channel.map(peer), *failed.error))
+            .map_err(|failed| ServeError::new(failed.channel.map(peer), *failed.error))
     }
 
     /// Returns the worker as it serves its front: it runs a request the
