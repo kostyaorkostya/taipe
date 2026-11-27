@@ -46,7 +46,7 @@ fn default_sync() -> Duration {
 
 /// The backup server's part of the worker's time while both its channel
 /// and the front's have a request waiting, above 0 and below 1; the front
-/// gets the rest. Half by default.
+/// gets the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(try_from = "f64")]
 pub struct BackupShare {
