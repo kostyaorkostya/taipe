@@ -77,8 +77,7 @@ socket:
 - A live topic whose log does not exist when its end is read gets an
   empty section, unless it has an end it was unarchived at: then reading
   its end fails as unavailable, and so does the backup
-  ([Unarchiving](#unarchiving)). An archiving's read of such a topic's
-  end fails as unavailable too.
+  ([Unarchiving](#unarchiving)).
 - The backup links the topic chain over each section's entries as it
   reads them, and fails if it does not come to the section's end, or at
   an entry a restore would refuse ([log.md](log.md#stores)).
@@ -300,7 +299,9 @@ mode ([operations.md](../operations.md),
    dictionary. That record is the worker's acknowledgement.
 3. The backup server answers the topic's end only once the log holds that
    record with the id of the operation in progress, and until then
-   answers that the end is pending. The admin CLI reads the section up to
+   answers that the end is pending. For a topic with an end it was
+   unarchived at and no log, it answers that the end is unavailable
+   ([Unarchiving](#unarchiving)). The admin CLI reads the section up to
    the end, writes the archive file, syncs it and its directory, reads it
    back, and checks that it ends there. Reading the section and reading
    the file back each fail at an entry a restore would refuse
@@ -352,8 +353,9 @@ mode ([operations.md](../operations.md),
   unarchiving that ends before step 3, for whatever reason, therefore
   leaves the topic archived with no log.
 - The log moved into place is the topic's whatever it ends at, and takes
-  appends past that end. The ingest worker creates no other log for the
-  topic ([registry.md](registry.md#deleting-a-topic)).
+  appends past that end. Outside restore mode, the ingest worker creates
+  no other log for the topic
+  ([registry.md](registry.md#deleting-a-topic)).
 - An unarchiving completed before its log is in place leaves the topic
   live with no log, and it stays so. An admin client that does not wait
   for the backup server's answer, or a backup server that answers
@@ -361,7 +363,8 @@ mode ([operations.md](../operations.md),
 - An append or a head request to such a topic fails as unavailable, and
   the ingest worker reports it as an error. A search or a show of it
   fails as unavailable ([search.md](search.md#refusals)), and so does a
-  backup or an archiving of it ([Consistency](#consistency)).
+  backup ([Consistency](#consistency)) or an archiving
+  ([Archiving](#archiving)) of it.
 - An unarchiving can begin before the ingest worker has removed the log
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.

@@ -90,5 +90,5 @@ restoring an earlier backup or deleting the topic.
   registry, so it cannot tell such a topic from a topic created live whose
   log the ingest worker has not created yet; a search or a show of any
   topic with no log therefore fails as unavailable. For a topic created
-  live that lasts until the ingest worker's next sync with the registry,
+  live, this lasts until the ingest worker's next sync with the registry,
   which creates its log.

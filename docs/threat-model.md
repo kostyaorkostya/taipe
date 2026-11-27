@@ -279,8 +279,8 @@ every hit says what produced it.
 
 The ingest worker moves an unarchived log into place only if its entries
 end at the LSN and topic chain the registry recorded when the topic was
-archived, which commits to every entry, and creates no other log for the
-topic. An archive file changed or swapped for another topic's is refused,
+archived, which commits to every entry, and outside restore mode creates
+no other log for the topic. An archive file changed or swapped for another topic's is refused,
 and what it stored is removed. The admin CLI completes the unarchiving
 only once the backup server answers that the log is in place
 ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
