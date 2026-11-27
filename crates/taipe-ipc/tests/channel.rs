@@ -526,6 +526,48 @@ async fn hanging_up_while_requests_are_written_answers_them_all() {
 }
 
 #[compio::test]
+async fn a_call_made_while_a_write_is_blocked_is_sent_before_the_hang_up() {
+    within(async {
+        let running = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (stream, server) = start::<Echo>(INCARNATION, 2 << 20, {
+            let running = Arc::clone(&running);
+            let release = Arc::clone(&release);
+            move |bytes: Vec<u8>| {
+                if bytes.is_empty() {
+                    running.store(true, Ordering::Relaxed);
+                    let started = Instant::now();
+                    while !release.load(Ordering::Relaxed) {
+                        assert!(started.elapsed() < BOUND, "never released");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                bytes
+            }
+        });
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, 2 << 20)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
+
+        let held = client.call(Say(Vec::new()));
+        eventually(&running).await;
+        let large = client.call(Say(vec![1; 1 << 20]));
+        compio::time::sleep(Duration::from_millis(50)).await;
+        let last = client.call(Say(vec![2]));
+        drop(client);
+        release.store(true, Ordering::Relaxed);
+
+        assert_eq!(held.await.unwrap(), Vec::<u8>::new());
+        assert_eq!(large.await.unwrap(), vec![1; 1 << 20]);
+        assert_eq!(last.await.unwrap(), vec![2]);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
 async fn hanging_up_ends_the_driver_while_the_server_end_stays_open() {
     within(async {
         let (ours, theirs) = net::UnixStream::pair().unwrap();
