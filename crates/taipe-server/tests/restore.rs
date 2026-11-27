@@ -283,16 +283,14 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert!(stderr.contains(said), "{said}: {stderr}");
         let marker = restoring_marker(&dir.path().join("data"));
         assert!(marker.exists(), "{said}");
-        if path != &archive && path != &cut {
-            let again = restore(dir.path(), &file);
-            assert_eq!(again.status.code(), Some(1), "{said}");
-            let stderr = String::from_utf8_lossy(&again.stderr);
-            assert!(
-                stderr.contains("a restore has begun in the data directory"),
-                "{said}: {stderr}"
-            );
-            assert!(marker.exists(), "{said}");
-        }
+        let again = restore(dir.path(), &file);
+        assert_eq!(again.status.code(), Some(1), "{said}");
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(
+            stderr.contains("a restore has begun in the data directory"),
+            "{said}: {stderr}"
+        );
+        assert!(marker.exists(), "{said}");
         assert!(
             !server
                 .lines
@@ -356,4 +354,10 @@ async fn a_second_restore_after_one_of_an_empty_backup_is_refused_and_leaves_no_
     let registry = SqliteRegistry::open(&data).unwrap();
     assert_eq!(registry.audit(0, 10).unwrap(), []);
     assert_eq!(registry.registry().unwrap().topics().count(), 0);
+    let logs: Vec<_> = fs::read_dir(data.join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| !name.to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(logs, Vec::<std::ffi::OsString>::new());
 }
