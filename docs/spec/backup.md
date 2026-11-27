@@ -279,6 +279,14 @@ mode ([operations.md](../operations.md),
    named, and if so makes those logs durable. It records the outcome,
    and on success removes the marker.
 
+- Removing the marker commits the restore, and a restore-mode run
+  commits at most one. Once the marker is gone, the ingest worker refuses
+  to store any section and refuses every finish but that of the restore
+  it committed itself, which it answers as finished, so that an admin CLI
+  that lost the answer can ask again. A worker started after the commit
+  refuses every finish, though the restore committed; the server starts
+  next outside restore mode
+  ([ADR 0031](../decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - A restore that fails or is cut short leaves the data directory to be
   emptied and the restore run again from the start.
 - A restore records nothing in the audit log.

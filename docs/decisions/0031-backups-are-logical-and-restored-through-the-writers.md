@@ -113,3 +113,21 @@ backup server ranks just before the ingest worker, and the starter never
 kills it to relieve memory, as that would restart the ingest group. The
 channel carries no key
 ([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)).
+
+## Update, 2026-11-27
+
+A restore-mode run commits at most one restore. The admin server admits a
+restore while the audit log is empty, and a restore of a backup without
+audit records leaves it empty after its commit, so a second restore could
+begin in the same run and its finish be answered finished with the marker
+already gone. Once the marker is gone, the ingest worker therefore stores
+no section and answers finished only a finish of the restore it committed
+itself, which it holds in memory; a worker started after the commit
+refuses every finish, and the operator, told the restore failed, finds
+the server starting outside restore mode
+([spec/backup.md](../spec/backup.md)). Considered and rejected:
+
+- A durable record in the registry that a restore committed, which
+  `BeginRestore` would check. It changes the schema for the same effect.
+- Ending restore mode at the commit. It is a larger change to how the
+  processes behave.
