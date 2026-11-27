@@ -10,10 +10,10 @@ use taipe_core::log::conformance::{RedactSecret, SECRET, push, stream};
 use taipe_core::log::section::Section;
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
-    Append, Harness, Head, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLogs, ReadLimit,
+    Append, End, Harness, Head, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLogs, ReadLimit,
     StorageError, TopicId,
 };
-use taipe_core::registry::{Audited, MemoryRegistry, Topic};
+use taipe_core::registry::{Audited, MemoryRegistry, RegistryRead, Topic};
 use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
@@ -286,9 +286,11 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
         matches!(&stored[0].kept, Kept::Stub { chaining_values, .. } if !chaining_values.is_empty())
     );
     assert!(stored[1].redacted && stored[1].kept.len() > stored[1].len);
+    let unarchived = LogWrite::end(logs.get(ids[1]).unwrap()).unwrap();
+    archive_and_unarchive(&mut registry, "notes", unarchived);
 
     let first = backup(&mut registry, &logs);
-    let (mut restored, restored_logs) = restore(&first);
+    let (mut restored, mut restored_logs) = restore(&first);
     let second = backup(&mut restored, &restored_logs);
     assert!(first == second, "the restored backup differs");
     assert_eq!(
@@ -304,4 +306,54 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
         stored
     );
     assert!(restored_logs.get(ids[2]).is_none());
+    written_after(&mut restored, &mut restored_logs, ids[1], unarchived);
+}
+
+/// Archives the topic `name` at `end` and unarchives it, as the admin CLI
+/// does once its log is in place.
+fn archive_and_unarchive(registry: &mut MemoryRegistry, name: &str, end: End) {
+    let mut admin = Admin::new(registry, SERVER_KEY, Mode::Serving);
+    for request in [
+        AdminRequest::BeginArchiving { name: name.into() },
+        AdminRequest::CompleteArchiving { end },
+        AdminRequest::BeginUnarchiving { name: name.into() },
+        AdminRequest::CompleteUnarchiving,
+    ] {
+        admin.answer(request, stamp(6)).unwrap();
+    }
+}
+
+/// Checks that the restored `topic` keeps the end `unarchived`, that the
+/// ingest worker finds its log and creates none, and that it takes an
+/// append past that end.
+fn written_after(
+    restored: &mut MemoryRegistry,
+    restored_logs: &mut MemoryLogs,
+    topic: TopicId,
+    unarchived: End,
+) {
+    assert_eq!(
+        restored
+            .reader()
+            .refresh()
+            .unwrap()
+            .unwrap()
+            .topic(topic)
+            .unwrap()
+            .unarchived(),
+        Some(unarchived)
+    );
+    let mut reader = restored.reader();
+    let mut handover = MemoryHandover::default();
+    let config = Config {
+        rules: Vec::new(),
+        sync: Duration::from_secs(1),
+    };
+    let mut worker = Worker::new(restored_logs, &mut reader, &mut handover, config).unwrap();
+    let synced = worker.sync();
+    assert_eq!((synced.created, synced.stranded), (vec![], vec![]));
+    drop(worker);
+    let log = Logs::log(restored_logs, topic).unwrap().unwrap();
+    push(log, &stream(1, "a"), "h", &["six\n"]);
+    assert!(LogWrite::end(log).unwrap().lsn > unarchived.lsn);
 }

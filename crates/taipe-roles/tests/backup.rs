@@ -10,6 +10,10 @@ use taipe_roles::backup::{Backup, Batching};
 use taipe_roles::handover::MemoryHandover;
 use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
 
+mod reported;
+
+use reported::Log;
+
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
 const OPERATION: OperationId = OperationId([7; 16]);
@@ -257,14 +261,17 @@ fn a_backup_of_a_topic_unarchived_without_its_log_is_unavailable() {
     let mut registry = stranded(TOPIC, OTHER);
     backup(&mut registry);
     let unavailable = Err(Failure::Unavailable);
-    assert_eq!(
-        answer(&mut readers, &registry, OPERATION, &read_end(TOPIC)).1,
-        unavailable
-    );
-    assert_eq!(
-        answer(&mut readers, &registry, OPERATION, &read(TOPIC, 0, 3)),
-        (Vec::new(), unavailable)
-    );
+    for request in [read_end(TOPIC), read(TOPIC, 0, 3)] {
+        let log = Log::start();
+        let answered = answer(&mut readers, &registry, OPERATION, &request);
+        let logged = log.take();
+        assert_eq!(answered, (Vec::new(), unavailable.clone()));
+        assert!(
+            logged.contains("the unarchived topic has no log"),
+            "{logged}"
+        );
+        assert!(logged.contains("ERROR"), "{logged}");
+    }
     assert_eq!(
         answer(&mut readers, &registry, OPERATION, &read_end(OTHER)).1,
         Ok(BackupAnswer::End(End::start(OTHER)))

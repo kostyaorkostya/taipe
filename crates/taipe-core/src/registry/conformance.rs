@@ -845,6 +845,13 @@ pub fn a_later_archiving_replaces_the_unarchived_end(registries: &mut dyn Regist
         },
     );
     assert_eq!(state(registries, 1), TopicState::Archived(end(2)));
+    assert_eq!(
+        registry(registries)
+            .topic(topic_id(1))
+            .expect("topic")
+            .unarchived(),
+        None
+    );
     apply(registries, unarchive_topic(1));
     let unarchived = TopicState::Live {
         unarchived: Some(end(2)),
@@ -894,6 +901,13 @@ pub fn no_other_change_alters_the_unarchived_end(registries: &mut dyn Registries
     assert_eq!(registry, self::registry(registries));
     apply(registries, Change::DeleteTopic { id: topic_id(1) });
     assert_eq!(state(registries, 1), TopicState::Deleted);
+    assert_eq!(
+        self::registry(registries)
+            .topic(topic_id(1))
+            .expect("topic")
+            .unarchived(),
+        None
+    );
 }
 
 pub fn unarchiving_is_refused_unless_the_topic_is_archived(registries: &mut dyn Registries) {

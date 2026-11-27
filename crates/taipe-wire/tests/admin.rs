@@ -518,13 +518,12 @@ fn a_topic_without_a_state_or_an_archived_end_breaks_the_protocol() {
         answered_with(delete(), wire_topic(v1::TopicState::Archived, None)),
         Err(Error::Violation(Violation::Missing("archived_end")))
     ));
-    assert!(matches!(
-        answered_with(
-            delete(),
-            wire_topic(v1::TopicState::Archived, Some(end(31)))
-        ),
-        Err(Error::Violation(Violation::DigestLength))
-    ));
+    for state in [v1::TopicState::Archived, v1::TopicState::Live] {
+        assert!(matches!(
+            answered_with(delete(), wire_topic(state, Some(end(31)))),
+            Err(Error::Violation(Violation::DigestLength))
+        ));
+    }
     let archived = answered_with(
         delete(),
         wire_topic(v1::TopicState::Archived, Some(end(32))),
