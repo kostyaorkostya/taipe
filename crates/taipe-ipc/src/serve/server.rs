@@ -613,6 +613,7 @@ mod tests {
             },
         )
         .unwrap();
+        ours.set_write_timeout(Some(BOUND)).unwrap();
         ours.write_all(&hello("echo")).unwrap();
         ours.write_all(&frame).unwrap();
         ours.shutdown(Shutdown::Write).unwrap();
