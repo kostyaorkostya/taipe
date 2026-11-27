@@ -8,7 +8,7 @@ use taipe_core::log::{
     Trained, section,
 };
 use taipe_core::registry::{Operation, OperationId, Registry, RegistryRead, Topic, TopicState};
-use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, serve_with};
+use taipe_ipc::{Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, SystemClock, Tick};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -239,7 +239,7 @@ impl<'a> Worker<'a> {
     ///
     /// # Errors
     ///
-    /// Returns what [`serve_with`] returns.
+    /// Returns the error [`Server::serve`] fails with.
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write + std::os::fd::AsFd),
@@ -248,13 +248,12 @@ impl<'a> Worker<'a> {
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve_with(
-            stream,
-            None,
-            incarnation,
-            max_frame,
-            &mut self.serving(keys, line_ceiling),
-        )
+        let mut server = Server::new(&SystemClock);
+        server.channel::<Ingest>(stream, incarnation, Share::WHOLE, None, max_frame)?;
+        server
+            .serve(&mut self.serving(keys, line_ceiling))
+            .map(drop)
+            .map_err(|failed| *failed.error)
     }
 
     /// Returns the worker as it serves its front: it runs a request the
@@ -919,7 +918,9 @@ impl Handler<Ingest> for Serving<'_, '_> {
     ) -> Result<Sent<'a>, taipe_ipc::Error> {
         dispatch(self, request, reply)
     }
+}
 
+impl Tick for Serving<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
         self.worker.tick_alone(now);
         Ok(())

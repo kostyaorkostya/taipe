@@ -1620,10 +1620,7 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
         taipe_wire::auth::ConnectionKeyRoot::new([6; 32].into()),
     );
     assert_eq!(
-        taipe_ipc::Handler::<taipe_roles::ingest::Ingest>::next_tick(
-            &worker.serving(&keys, 1),
-            now
-        ),
+        taipe_ipc::Tick::next_tick(&worker.serving(&keys, 1), now),
         Some(config().sync)
     );
 }

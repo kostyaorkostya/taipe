@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 pub use client::{Client, Pending, PollClient, Submitted};
 pub use deadline::Monotonic;
 pub use hello::{Hello, IncarnationId};
-pub use serve::{Handler, Reply, Sent, serve, serve_with};
+pub use serve::{
+    ChannelId, Channels, Clock, Ended, Failed, Handler, Interest, Ran, Reply, Sent, Server, Share,
+    Stream, SystemClock, Tick, serve,
+};
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
 
 /// One kind of channel: the requests a client may send, as one enum whose

@@ -1,15 +1,20 @@
 use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
-use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use tracing::{debug, debug_span};
-use zeroize::Zeroize;
-
-use crate::frame::{FrameReader, read_message, write_message, write_secret_message};
+use crate::frame::{write_message, write_secret_message};
 use crate::stop::{Cancels, Stop, Unanswered};
-use crate::{Answer, Call, Envelope, Error, Hello, IncarnationId, Method, Protocol};
+use crate::{Answer, Envelope, Error, IncarnationId, Method, Protocol};
+
+mod channels;
+mod server;
+mod share;
+#[cfg(test)]
+mod testing;
+
+pub use channels::{Channels, Clock, Interest, Ran, SystemClock};
+pub use server::{Ended, Failed, Server, Stream};
+pub use share::{ChannelId, Share};
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -38,17 +43,31 @@ pub fn serve<P: Protocol>(
     max_frame: usize,
     handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
-    serve_ticking(
-        stream,
-        |_, _| Ok(true),
-        cancels,
-        incarnation,
-        max_frame,
-        &mut Closure(handle),
-    )
+    let mut handler = Closure(handle);
+    let mut channels = Channels::new();
+    let channel = channels.bind::<P>(incarnation, Share::WHOLE, cancels.cloned(), max_frame)?;
+    stream.write_all(channels.hello(channel))?;
+    loop {
+        if let Some(ran) = channels
+            .run(&mut handler, &SystemClock)
+            .map_err(|(_, error)| error)?
+        {
+            stream.write_all(ran.answer())?;
+            continue;
+        }
+        let read = match stream.read(channels.spare(channel, READ_CHUNK)) {
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            return channels.closed(channel);
+        }
+        channels.filled(channel, read)?;
+    }
 }
 
-/// What [`serve_with`] answers requests with, and tells the time.
+/// Answers the requests of protocol `P` on the channels bound to it.
 pub trait Handler<P: Protocol> {
     /// Answers `request` through `reply`, as [`serve`]'s `handle` does.
     ///
@@ -56,11 +75,13 @@ pub trait Handler<P: Protocol> {
     ///
     /// An error ends serving with it.
     fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error>;
+}
 
-    /// Runs after each request it answers, and whenever
-    /// [`next_tick`](Self::next_tick) comes due with no request waiting.
-    /// `now` is when it runs: [`serve_with`] owns the clock, as it owns the
-    /// stream, so that a handler takes the time as an input.
+/// The work a [`Server`] does between requests, on no channel's account.
+pub trait Tick {
+    /// Runs after each request, and whenever
+    /// [`next_tick`](Self::next_tick) comes due with no request to run.
+    /// `now` is when it runs, by the server's clock.
     ///
     /// # Errors
     ///
@@ -70,9 +91,8 @@ pub trait Handler<P: Protocol> {
         Ok(())
     }
 
-    /// Returns how soon after `now` the next tick is due: [`serve_with`]
-    /// waits that long for a request, then ticks. `None` waits for a request
-    /// alone.
+    /// Returns how soon after `now` the next tick is due. `None` waits for
+    /// a request alone.
     fn next_tick(&self, now: Instant) -> Option<Duration> {
         let _ = now;
         None
@@ -88,117 +108,6 @@ where
 {
     fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error> {
         (self.0)(request, reply)
-    }
-}
-
-/// Serves as [`serve`] does, answering with `handler`, and runs
-/// [`Handler::tick`] after each request and whenever [`Handler::next_tick`]
-/// comes due with no request waiting.
-///
-/// # Errors
-///
-/// Returns what [`serve`] returns, and the errors of `handler`.
-pub fn serve_with<P: Protocol>(
-    stream: &mut (impl Read + Write + AsFd),
-    cancels: Option<&Cancels>,
-    incarnation: IncarnationId,
-    max_frame: usize,
-    handler: &mut impl Handler<P>,
-) -> Result<(), Error> {
-    serve_ticking(stream, readable, cancels, incarnation, max_frame, handler)
-}
-
-/// Serves as [`serve_with`] does, asking `readable` whether a request
-/// arrives within the time to the handler's next tick.
-fn serve_ticking<P: Protocol, S: Read + Write>(
-    stream: &mut S,
-    readable: impl Fn(&S, Duration) -> Result<bool, Error>,
-    cancels: Option<&Cancels>,
-    incarnation: IncarnationId,
-    max_frame: usize,
-    handler: &mut impl Handler<P>,
-) -> Result<(), Error> {
-    let hello = Hello {
-        incarnation,
-        protocol: P::NAME.to_owned(),
-    };
-    let mut out = Vec::new();
-    hello.write(&mut out, max_frame)?;
-    stream.write_all(&out)?;
-
-    let mut frames = FrameReader::new(max_frame);
-    let mut greeted = false;
-    loop {
-        if let Some(wait) = handler.next_tick(Instant::now())
-            && !readable(stream, wait)?
-        {
-            handler.tick(Instant::now())?;
-            continue;
-        }
-        let read = match stream.read(frames.spare(READ_CHUNK)) {
-            Ok(read) => read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if read == 0 {
-            return if greeted {
-                frames.end()
-            } else {
-                Err(Error::Closed)
-            };
-        }
-        frames.filled(read);
-        while let Some(payload) = frames.next_frame()? {
-            if !greeted {
-                hello.check(payload)?;
-                greeted = true;
-                continue;
-            }
-            let request: Call<P::Request> = read_message(payload)?;
-            let _span = debug_span!("request", protocol = P::NAME, id = request.id).entered();
-            let stop = Stop::new(request.id, request.deadline, cancels.cloned());
-            out.clear();
-            if let Some(reason) = stop.reason() {
-                debug!(%reason, "request not run");
-                unanswered(&mut out, max_frame, request.id, reason)?;
-            } else {
-                let reply = Reply {
-                    id: request.id,
-                    out: &mut out,
-                    max_frame,
-                    stop: &stop,
-                    protocol: PhantomData,
-                    brand: PhantomData,
-                };
-                handler.handle(request.body, reply)?;
-                if let Some(reason) = stop.reason() {
-                    debug!(%reason, "request stopped");
-                    out.clear();
-                    unanswered(&mut out, max_frame, request.id, reason)?;
-                }
-            }
-            stream.write_all(&out)?;
-            if P::SECRET_RESPONSES {
-                out.zeroize();
-            }
-            handler.tick(Instant::now())?;
-        }
-    }
-}
-
-/// Returns whether `stream` has something to read within `wait`.
-fn readable(stream: &impl AsFd, wait: Duration) -> Result<bool, Error> {
-    let wait = Timespec::try_from(wait).unwrap_or(Timespec {
-        tv_sec: i64::MAX,
-        tv_nsec: 0,
-    });
-    let mut polled = [PollFd::new(stream, PollFlags::IN)];
-    loop {
-        match poll(&mut polled, Some(&wait)) {
-            Ok(_) => return Ok(!polled[0].revents().is_empty()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        }
     }
 }
 

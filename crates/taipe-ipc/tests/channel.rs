@@ -9,8 +9,8 @@ use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{
-    Cancels, Client, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent, Unanswered,
-    serve, serve_with,
+    Cancels, Client, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent, Share,
+    SystemClock, Tick, Unanswered, serve,
 };
 
 const INCARNATION: IncarnationId = IncarnationId([7; 32]);
@@ -140,6 +140,20 @@ async fn pipelined_requests_are_answered_in_the_order_called() {
     assert_eq!(*seen.lock().unwrap(), sent);
 }
 
+/// Serves `Echo` on `stream` alone with `handler`, ticking it, until the
+/// client closes its end.
+fn serve_ticking(
+    stream: &mut net::UnixStream,
+    handler: &mut (impl Handler<Echo> + Tick),
+) -> Result<(), Error> {
+    let mut server = taipe_ipc::Server::new(&SystemClock);
+    server.channel::<Echo>(stream, INCARNATION, Share::WHOLE, None, MAX)?;
+    server
+        .serve(handler)
+        .map(drop)
+        .map_err(|failed| *failed.error)
+}
+
 #[derive(Default)]
 struct Ticking {
     ticks: Vec<Instant>,
@@ -151,7 +165,9 @@ impl Handler<Echo> for Ticking {
         self.before_request.get_or_insert(self.ticks.len());
         dispatch(echo)(request, reply)
     }
+}
 
+impl Tick for Ticking {
     fn tick(&mut self, now: Instant) -> Result<(), Error> {
         self.ticks.push(now);
         Ok(())
@@ -171,7 +187,7 @@ async fn ticks_come_when_due_and_after_requests_in_time_order() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut ticking = Ticking::default();
-        serve_with(&mut theirs, None, INCARNATION, MAX, &mut ticking).map(|()| ticking)
+        serve_ticking(&mut theirs, &mut ticking).map(|()| ticking)
     });
     let (client, driver) =
         Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
@@ -203,7 +219,9 @@ impl Handler<Echo> for Counting {
         self.before_request.get_or_insert(self.ticks);
         dispatch(echo)(request, reply)
     }
+}
 
+impl Tick for Counting {
     fn tick(&mut self, _: Instant) -> Result<(), Error> {
         self.ticks += 1;
         Ok(())
@@ -215,7 +233,7 @@ async fn a_handler_without_a_next_tick_ticks_only_after_requests() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut counting = Counting::default();
-        serve_with(&mut theirs, None, INCARNATION, MAX, &mut counting).map(|()| counting)
+        serve_ticking(&mut theirs, &mut counting).map(|()| counting)
     });
     let (client, driver) =
         Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
@@ -244,7 +262,9 @@ impl Handler<Echo> for Busy {
         self.before_request.get_or_insert(self.ticks);
         dispatch(echo)(request, reply)
     }
+}
 
+impl Tick for Busy {
     fn tick(&mut self, _: Instant) -> Result<(), Error> {
         self.ticks += 1;
         Ok(())
@@ -265,7 +285,7 @@ async fn a_busy_handler_ticks_again_at_once_and_still_answers_what_waits() {
             before_request: None,
         };
         let started = Instant::now();
-        let served = serve_with(&mut theirs, None, INCARNATION, MAX, &mut busy);
+        let served = serve_ticking(&mut theirs, &mut busy);
         served.map(|()| (busy, started.elapsed()))
     });
     let (client, driver) =

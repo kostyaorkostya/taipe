@@ -99,19 +99,51 @@ impl FrameReader {
     /// than the limit.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>, Error> {
         self.release();
-        let Some(header) = self.buf[self.start..self.end].first_chunk::<HEADER>() else {
+        let Some(len) = self.next_len()? else {
             return Ok(None);
         };
-        let len = usize::try_from(u32::from_le_bytes(*header)).unwrap_or(usize::MAX);
-        if len > self.max {
-            return Err(Error::TooLarge { len, max: self.max });
-        }
         let from = self.start + HEADER;
         if self.end - from < len {
             return Ok(None);
         }
         self.taken = HEADER + len;
         Ok(Some(&self.buf[from..from + len]))
+    }
+
+    /// Returns the length the next frame's header announces, once it has
+    /// arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] if it announces more than the limit.
+    pub fn next_len(&self) -> Result<Option<usize>, Error> {
+        let Some(header) = self.unread().first_chunk::<HEADER>() else {
+            return Ok(None);
+        };
+        let len = usize::try_from(u32::from_le_bytes(*header)).unwrap_or(usize::MAX);
+        if len > self.max {
+            return Err(Error::TooLarge { len, max: self.max });
+        }
+        Ok(Some(len))
+    }
+
+    /// Whether [`Self::next_frame`] returns a frame, or fails, without more
+    /// bytes.
+    pub fn holds_frame(&self) -> bool {
+        match self.next_len() {
+            Ok(Some(len)) => self.unread().len() - HEADER >= len,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Whether no byte past the frames returned is buffered.
+    pub fn is_empty(&self) -> bool {
+        self.unread().is_empty()
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.start + self.taken..self.end]
     }
 
     /// Checks that the stream ended between frames.
@@ -328,6 +360,39 @@ mod tests {
         reader.push(&bytes[..bytes.len() - 1]);
         assert!(reader.next_frame().unwrap().is_none());
         assert!(matches!(reader.end(), Err(Error::Truncated)));
+    }
+
+    #[test]
+    fn a_reader_tells_what_it_holds_without_taking_it() {
+        let bytes = frames(&[vec![1, 2, 3], vec![4]], 1024);
+        let mut reader = FrameReader::new(1024);
+        assert!(reader.is_empty());
+        assert!(!reader.holds_frame());
+        assert!(matches!(reader.next_len(), Ok(None)));
+        reader.push(&bytes[..3]);
+        assert!(!reader.is_empty());
+        assert!(!reader.holds_frame());
+        reader.push(&bytes[3..7]);
+        assert!(matches!(reader.next_len(), Ok(Some(4))));
+        assert!(!reader.holds_frame());
+        reader.push(&bytes[7..8]);
+        assert!(reader.holds_frame());
+        assert!(reader.holds_frame());
+        assert!(reader.next_frame().unwrap().is_some());
+        assert!(reader.is_empty());
+        assert!(!reader.holds_frame());
+        reader.push(&bytes[8..]);
+        assert!(reader.holds_frame());
+        assert!(reader.next_frame().unwrap().is_some());
+        assert!(reader.is_empty());
+
+        let mut reader = FrameReader::new(2);
+        reader.push(&bytes[..4]);
+        assert!(matches!(
+            reader.next_len(),
+            Err(Error::TooLarge { len: 4, max: 2 })
+        ));
+        assert!(reader.holds_frame());
     }
 
     #[test]
