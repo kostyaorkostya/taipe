@@ -9,7 +9,7 @@ use taipe_backup::{Convert, Kind, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::section::Section;
 use taipe_core::log::{self, IdentityId};
-use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_core::registry::{Audited, Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::{SqliteRegistry, restoring_marker};
 use tempfile::TempDir;
@@ -184,6 +184,39 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     let mut without = records.clone();
     without.drain(section_start..=section_end);
     rewritten(&missing, Kind::Backup, &without);
+    let unarchived = source.path().join("unarchived.backup");
+    let mut stranded = without.clone();
+    let last_audited = stranded
+        .iter()
+        .rposition(|record| matches!(record.body, Some(record::Body::AuditRecord(_))))
+        .unwrap();
+    let Some(record::Body::AuditRecord(last)) = &stranded[last_audited].body else {
+        unreachable!();
+    };
+    let last = Audited::from_record(last.clone()).unwrap();
+    let Some(record::Body::SectionStart(section)) = &records[section_start].body else {
+        unreachable!();
+    };
+    let end = Section::from_record(section.clone()).unwrap().end;
+    let changes = [
+        Change::ArchiveTopic {
+            id: support::TOPIC,
+            end,
+        },
+        Change::UnarchiveTopic { id: support::TOPIC },
+    ];
+    for (n, change) in (1..).zip(changes) {
+        let audited = Audited {
+            seq: last.seq + n,
+            change,
+            ..last.clone()
+        };
+        stranded.insert(
+            last_audited + usize::try_from(n).unwrap(),
+            Record::from(record::Body::AuditRecord(audited.into_record())),
+        );
+    }
+    rewritten(&unarchived, Kind::Backup, &stranded);
     let short = source.path().join("short.backup");
     let mut shortened = records.clone();
     let last_entry = (section_start..section_end)
@@ -234,6 +267,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     for (path, said) in [
         (&archive, "is not a backup"),
         (&missing, "has no section stored to its end"),
+        (&unarchived, "has no section stored to its end"),
         (&short, "does not end at the LSN and topic chain it names"),
         (&cut, "cannot read the file"),
         (&unchanged, "the file holds a malformed record"),
@@ -249,6 +283,15 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert!(stderr.contains(said), "{said}: {stderr}");
         let marker = restoring_marker(&dir.path().join("data"));
         assert!(marker.exists(), "{said}");
+        assert!(
+            !server
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line["fields"]["message"] == "the unarchived topic has no log"),
+            "{said}"
+        );
         drop(server);
 
         let serving = Server::start_with_backup(dir.path(), "");
