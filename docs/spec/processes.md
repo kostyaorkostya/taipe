@@ -223,30 +223,34 @@ message types are in `crates/taipe-roles`.
 ### Serving several channels
 
 A process may serve the server end of several channels on one thread
-(`Channels` in `crates/taipe-ipc`). Each channel keeps every rule above,
-its own cancels table and its own frame limit.
+(`Channels` and `Server` in `crates/taipe-ipc/src/serve.rs`). Each channel
+keeps every rule above, its own cancels table and its own limit on a
+message's length. In this section, a channel's share is the part of the
+process's time it is given when serving starts, and its charge is the run
+time of its requests so far, each divided by the share; a charge is zero
+at the start.
 
 - Each channel is bound to its protocol and that protocol's handler when
-  serving starts. Nothing a channel carries selects either: a frame that
-  does not decode as a request of the channel's protocol fails the
+  serving starts. Nothing a channel carries selects either: a message
+  that does not decode as a request of the channel's protocol fails the
   channel, and no handler sees it.
-- Each channel has a share of the process's time, given when serving
-  starts, and a charge, zero at the start. A request runs whole, and its
-  run time, measured from before its decoding to after its answer's
-  encoding, is added to its channel's charge divided by the channel's
-  share. Whatever a request does, a training included, is charged to its
-  channel.
-- A channel has a request waiting from the first byte of its frame. Among
-  the channels with one waiting, the process runs next the one with the
-  lowest charge, ties going to the channel bound first. If that request's
-  frame is still arriving, the process waits for it and runs nothing else
-  meanwhile.
+- A request runs whole. Its run time, measured from before its decoding
+  to after its answer's encoding and at least 1 ns, divided by its
+  channel's share, is added to the channel's charge. Whatever a request
+  does, a training included, is charged to its channel.
+- A channel has a request waiting from the first byte of its message.
+  Among the channels with one waiting, the process runs next the one with
+  the lowest charge, ties going to the channel bound first. If that
+  request's message is still arriving, the process waits for it and runs
+  no other request meanwhile.
 - Before it chooses, the process raises the charge of each channel with
-  nothing waiting to the lowest charge of those waiting, if it is below.
-  A charge is never lowered, so a channel banks no credit while it has
-  nothing waiting.
+  nothing waiting to the lowest charge of those waiting, if it is below,
+  which can leave it above that charge by less than 2^-64 ns of run time
+  would add to it. The raise keeps a channel with nothing waiting from
+  banking credit. A charge is never lowered, so a channel that ran a costly
+  request keeps its lead until the others catch up.
 - The process's own work between requests, such as the ingest worker's
-  periodic work, is charged to no channel.
+  ticks, is charged to no channel.
 - Serving ends when any channel ends or fails. Requests read on the other
   channels are left unanswered.
 
@@ -588,9 +592,9 @@ answered as before it; on the query listener it is answered as
 ## What a front keeps toward its worker
 
 A worker answers the requests of each of its channels one at a time, in
-the order they arrive on it, for every topic, and shares its time between
-its channels as [Serving several channels](#serving-several-channels)
-states.
+the order they arrive on it, for every topic. A worker that serves several
+channels on one thread shares its time between them as
+[Serving several channels](#serving-several-channels) states.
 
 The ingest front:
 
@@ -598,8 +602,8 @@ The ingest front:
   passes a request to the worker only once that answer is in, and none
   read after one its ACL server refused or denied, nor any not yet
   passed after one its worker denied;
-- sends a denial and a fence voucher to the worker outside its share of
-  the worker;
+- sends a denial and a fence voucher to the worker outside its sharing
+  of the worker between topics;
 - passes each stream's requests in the order it read them, so a
   collector's pipelined appends reach the log in the order sent
   ([wire.md](wire.md));
