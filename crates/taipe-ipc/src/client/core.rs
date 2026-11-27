@@ -124,20 +124,22 @@ impl<P: Protocol> Calls<P> {
         self.frames.push(bytes);
     }
 
-    /// Takes the server's hello alone, leaving any frame after it buffered,
-    /// and returns whether it has arrived.
+    /// Takes the server's channel hello alone, leaving any frame after it
+    /// buffered, and returns whether it has arrived.
     pub(crate) fn greet(&mut self) -> Result<bool, Error> {
         let greeted = self.take_hello();
         self.closing(greeted)
     }
 
-    /// Takes the server's hello and every whole answer received.
+    /// Takes the server's channel hello and every whole answer received.
     pub(crate) fn receive(&mut self) -> Result<(), Error> {
         let received = self.take_answers();
         self.closing(received)
     }
 
-    /// Ends the channel on the end of its stream.
+    /// Ends the channel on the end of its stream: `Ok` once the server's
+    /// channel hello arrived, no frame is cut short, the client hung up and
+    /// nothing is pending.
     pub(crate) fn end_of_stream(&mut self) -> Result<(), Error> {
         let ended = if !self.greeted {
             Err(Error::Closed)
@@ -275,7 +277,8 @@ impl<R> Pending<R> {
     }
 
     /// Returns when the call fails unanswered unless its answer comes first,
-    /// which bounds how long its caller may wait for the channel.
+    /// which bounds how long its caller may wait for the channel; `None` for
+    /// a call that does not expire.
     pub fn expires_at(&self) -> Option<Instant> {
         self.expires
     }

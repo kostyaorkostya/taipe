@@ -54,16 +54,17 @@ enum State {
 }
 
 impl<P: Protocol> PollClient<P> {
-    /// Makes `stream` non-blocking and returns the client. Our hello goes out
-    /// at the first [`flush`](Self::flush), and the server's is checked by
-    /// the [`receive`](Self::receive) that completes it.
+    /// Makes `stream` non-blocking and returns the client. Our channel hello
+    /// goes out at the first [`flush`](Self::flush), and the server's is
+    /// checked by the [`receive`](Self::receive) that completes it.
     ///
     /// With `cancels`, the table the server reads too, a call dropped or
-    /// cancelled before its answer arrives is marked there.
+    /// cancelled before it resolves is marked there.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TooLarge`] if `max_frame` cannot hold our hello.
+    /// Returns [`Error::TooLarge`] if `max_frame` cannot hold our channel
+    /// hello, and [`Error::Io`] if `stream` cannot be made non-blocking.
     pub fn new(
         stream: UnixStream,
         cancels: Option<Cancels>,
@@ -131,7 +132,7 @@ impl<P: Protocol> PollClient<P> {
 
     /// Writes what the socket takes of what is queued, and the end of the
     /// stream once it is due, then returns what to poll the descriptor for,
-    /// or `None` once the client has ended with nothing pending.
+    /// or `None` once the client has ended or failed.
     ///
     /// # Errors
     ///
@@ -178,10 +179,11 @@ impl<P: Protocol> PollClient<P> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Mismatch`] for a server's hello that differs from
-    /// ours, and an error if the stream fails, ends while calls are pending,
-    /// or carries a frame that answers none in order; the client has then
-    /// failed every pending call with [`Error::Closed`].
+    /// Returns [`Error::Mismatch`] for a server's channel hello that differs
+    /// from ours, and an error if the stream fails, ends unless the client
+    /// hung up and nothing is pending, or carries a frame that answers no call
+    /// in order; the client has then failed every pending call with
+    /// [`Error::Closed`].
     pub fn receive(&mut self) -> Result<(), Error> {
         if self.state != State::Open {
             return Ok(());
