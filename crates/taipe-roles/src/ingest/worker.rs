@@ -54,9 +54,9 @@ pub struct Worker<'a> {
     synced: Option<Instant>,
     /// Whether the last tick stored or found a batch, so that more may wait.
     busy: bool,
-    /// Whether the last tick read a registry with a restore or an
+    /// When the last tick ran, if it read a registry with a restore or an
     /// unarchiving in progress, whose batches may come at any time.
-    storing: bool,
+    storing: Option<Instant>,
 }
 
 /// The logs, with the registry they follow.
@@ -181,7 +181,7 @@ impl<'a> Worker<'a> {
             every: config.sync,
             synced: None,
             busy: false,
-            storing: false,
+            storing: None,
         })
     }
 
@@ -195,11 +195,12 @@ impl<'a> Worker<'a> {
         let taken = self.take();
         taken.report();
         self.busy = !taken.stored.is_empty() || !taken.held.is_empty();
-        self.storing = taken.failed.is_empty()
+        self.storing = (taken.failed.is_empty()
             && matches!(
                 self.topics.seen.operation(),
                 Some(Operation::Unarchiving { .. } | Operation::Restore { .. })
-            );
+            ))
+        .then_some(now);
         taken
     }
 
@@ -209,8 +210,8 @@ impl<'a> Worker<'a> {
 
     /// Returns how soon after `now` the worker ticks again: when its next
     /// sync is due, at once after a tick that stored or found a batch, and
-    /// within [`STORING_TICK`](Self::STORING_TICK) while a restore or an
-    /// unarchiving is in progress, unless the last tick failed.
+    /// [`STORING_TICK`](Self::STORING_TICK) after its last tick while a
+    /// restore or an unarchiving is in progress, unless the last tick failed.
     #[must_use]
     pub fn next_tick(&self, now: Instant) -> Duration {
         let sync = self.synced.map_or(Duration::ZERO, |synced| {
@@ -218,8 +219,8 @@ impl<'a> Worker<'a> {
         });
         if self.busy {
             Duration::ZERO
-        } else if self.storing {
-            sync.min(Self::STORING_TICK)
+        } else if let Some(ticked) = self.storing {
+            sync.min((ticked + Self::STORING_TICK).saturating_duration_since(now))
         } else {
             sync
         }

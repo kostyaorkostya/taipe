@@ -1575,6 +1575,60 @@ fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
 }
 
 #[test]
+fn a_served_worker_with_an_idle_front_takes_batches_within_its_storing_tick() {
+    let (records, section) = section();
+    let registry = unarchiving(section.end);
+    let mut handover = MemoryHandover::default();
+    let (mut front, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let incarnation = taipe_ipc::IncarnationId([5; 32]);
+    let (done, served) = std::sync::mpsc::channel();
+    let mut reader = registry.reader();
+    let mut batches = handover.clone();
+    std::thread::spawn(move || {
+        let keys = taipe_wire::auth::WorkerKeys::new(
+            taipe_wire::auth::VoucherKey::new([4; 32].into()),
+            taipe_wire::auth::ConnectionKeyRoot::new([6; 32].into()),
+        );
+        let mut logs = MemoryLogs::default();
+        let config = Config {
+            sync: Duration::from_secs(3600),
+            ..config()
+        };
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut batches, config).unwrap();
+        let ended = worker.serve(&mut theirs, &keys, 1 << 20, incarnation, 1 << 20);
+        done.send(ended.map_err(|error| error.to_string())).unwrap();
+    });
+    let mut hello = Vec::new();
+    taipe_ipc::frame::write_frame(&mut hello, 1 << 20, |out| {
+        out.extend_from_slice(&incarnation.0);
+        out.extend_from_slice(
+            <taipe_roles::ingest::Ingest as taipe_ipc::Protocol>::NAME.as_bytes(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    std::io::Write::write_all(&mut front, &hello).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    hand_over(&registry, &mut handover, records);
+    let handed = std::time::Instant::now();
+    while Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC))
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            handed.elapsed() < Duration::from_secs(5),
+            "the batches wait for the sync"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    front.shutdown(std::net::Shutdown::Write).unwrap();
+    let ended = served.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(ended, Ok(()));
+}
+
+#[test]
 fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
@@ -1590,6 +1644,9 @@ fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come(
     assert_eq!(worker.next_tick(now), Duration::ZERO);
     assert_eq!(worker.tick_alone(now).stored, []);
     assert_eq!(worker.next_tick(now), Worker::STORING_TICK);
+    assert_eq!(worker.next_tick(later(5)), Duration::from_millis(15));
+    assert_eq!(worker.next_tick(later(20)), Duration::ZERO);
+    assert_eq!(worker.tick_alone(later(990)).stored, []);
     assert_eq!(worker.next_tick(later(990)), Duration::from_millis(10));
     drop(worker);
     let mut registry = registry;
