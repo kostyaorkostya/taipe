@@ -532,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_frame_of_the_lowest_channel_commits_the_server() {
+    fn a_partial_frame_of_the_lowest_channel_holds_back_the_others_whole_one() {
         let clock = ManualClock::new();
         let mut recorder = Recorder::new(&clock);
         let mut channels = echo_and_store();
@@ -693,6 +693,95 @@ mod tests {
             ),
             "{failed:?}"
         );
+    }
+
+    #[test]
+    fn a_channel_not_greeted_is_never_waiting_beside_one_with_a_request() {
+        let clock = ManualClock::new();
+        let mut recorder = Recorder::new(&clock);
+        let mut channels = Channels::new();
+        let (rest, part) = Share::split(0.5).unwrap();
+        channels.bind::<Echo>(INCARNATION, rest, None, MAX).unwrap();
+        channels
+            .bind::<Store>(INCARNATION, part, None, MAX)
+            .unwrap();
+        feed(&mut channels, A, &hello("echo")[..5]).unwrap();
+        feed(&mut channels, B, &hello("store")).unwrap();
+        feed(&mut channels, B, &put(0, 5)).unwrap();
+        assert_eq!(
+            channels.interest(),
+            Interest {
+                read: vec![A],
+                runnable: true
+            }
+        );
+        let ran = run_all(&mut channels, &mut recorder, &clock);
+        assert_eq!(order(&ran), [B]);
+    }
+
+    #[test]
+    fn a_hello_over_the_limit_is_refused_by_either_end() {
+        let mut channels = Channels::<Recorder<'_>>::new();
+        let refused = channels.bind::<Echo>(INCARNATION, Share::WHOLE, None, 10);
+        assert!(
+            matches!(refused, Err(Error::TooLarge { len: 36, max: 10 })),
+            "{refused:?}"
+        );
+
+        channels
+            .bind::<Echo>(INCARNATION, Share::WHOLE, None, MAX)
+            .unwrap();
+        let refused = feed(&mut channels, A, &[0xff, 0xff, 0, 0]);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    len: 0xffff,
+                    max: MAX
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_header_over_the_limit_behind_a_run_frame_fails_its_channel_at_its_turn() {
+        let clock = ManualClock::new();
+        let mut recorder = Recorder::new(&clock);
+        let mut channels = echo_and_store();
+        let mut frames = say(0, 30);
+        frames.extend_from_slice(&[0xff, 0xff, 0xff, 0x7f]);
+        feed(&mut channels, A, &frames).unwrap();
+        for id in 0..4 {
+            feed(&mut channels, B, &put(id, 10)).unwrap();
+        }
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            order.push(
+                channels
+                    .run(&mut recorder, &clock)
+                    .unwrap()
+                    .unwrap()
+                    .channel(),
+            );
+        }
+        assert_eq!(order, [A, B, B, B]);
+        let charged = channels.shares().charges();
+        let failed = channels.run(&mut recorder, &clock).err().unwrap();
+        assert!(
+            matches!(
+                failed,
+                (
+                    A,
+                    Error::TooLarge {
+                        len: 0x7fff_ffff,
+                        max: MAX
+                    }
+                )
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(channels.shares().charges(), charged);
     }
 
     #[test]

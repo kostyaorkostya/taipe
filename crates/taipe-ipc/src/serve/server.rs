@@ -213,7 +213,8 @@ mod tests {
     use crate::frame::FrameReader;
     use crate::serve::channels::SystemClock;
     use crate::serve::testing::{
-        Echo, INCARNATION, MAX, ManualClock, Recorder, Say, Seen, Store, answers, hello, put, say,
+        Echo, INCARNATION, MAX, ManualClock, Put, Recorder, Say, Seen, Store, answers, call, hello,
+        put, say,
     };
     use crate::serve::{Reply, Sent};
 
@@ -254,18 +255,16 @@ mod tests {
     type Served = (Result<Ended, Failed>, Vec<Seen>);
 
     /// Serves `Echo` on `echo` and `Store` on `store` at equal shares, with
-    /// a manual clock that requests advance by their cost and the first
-    /// tick by `tick_cost`.
+    /// a manual clock that requests advance by their cost, and a recorder
+    /// that `set` sets up.
     fn serve_two(
-        mut echo: UnixStream,
-        mut store: UnixStream,
-        tick_cost: Duration,
-        fail_tick: bool,
+        mut echo: impl Stream,
+        mut store: impl Stream,
+        set: impl FnOnce(&mut Recorder<'_>),
     ) -> Served {
         let clock = ManualClock::new();
         let mut recorder = Recorder::new(&clock);
-        recorder.tick_cost = tick_cost;
-        recorder.fail_tick = fail_tick;
+        set(&mut recorder);
         let (rest, part) = Share::split(0.5).unwrap();
         let mut server = Server::new(&clock);
         let a = server
@@ -292,8 +291,10 @@ mod tests {
         }
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
-            done.send(serve_two(echo_theirs, store_theirs, tick_cost, false))
-                .unwrap();
+            done.send(serve_two(echo_theirs, store_theirs, |recorder| {
+                recorder.tick_cost = tick_cost;
+            }))
+            .unwrap();
         });
         let said = read_answers(&mut echo, 3);
         let stored = read_answers(&mut store, 3);
@@ -374,8 +375,7 @@ mod tests {
         echo.write_all(&hello("echo")).unwrap();
         store.write_all(&hello("store")).unwrap();
         store.shutdown(Shutdown::Write).unwrap();
-        let (served, seen) =
-            bounded(move || serve_two(echo_theirs, store_theirs, Duration::ZERO, false));
+        let (served, seen) = bounded(move || serve_two(echo_theirs, store_theirs, |_| {}));
         assert_eq!(
             served.unwrap(),
             Ended {
@@ -392,8 +392,7 @@ mod tests {
         let (mut store, store_theirs) = client();
         echo.write_all(&hello("echo")).unwrap();
         store.write_all(&hello("echo")).unwrap();
-        let (served, _) =
-            bounded(move || serve_two(echo_theirs, store_theirs, Duration::ZERO, false));
+        let (served, _) = bounded(move || serve_two(echo_theirs, store_theirs, |_| {}));
         let failed = served.unwrap_err();
         assert_eq!(failed.channel, Some(ChannelId(1)));
         assert!(
@@ -407,8 +406,7 @@ mod tests {
         echo.write_all(&say(0, 10)[..5]).unwrap();
         echo.shutdown(Shutdown::Write).unwrap();
         store.write_all(&hello("store")).unwrap();
-        let (served, _) =
-            bounded(move || serve_two(echo_theirs, store_theirs, Duration::ZERO, false));
+        let (served, _) = bounded(move || serve_two(echo_theirs, store_theirs, |_| {}));
         let failed = served.unwrap_err();
         assert_eq!(failed.channel, Some(ChannelId(0)));
         assert!(matches!(*failed.error, Error::Truncated), "{failed:?}");
@@ -421,8 +419,7 @@ mod tests {
         let (mut store, store_theirs) = client();
         echo.write_all(&hello("echo")).unwrap();
         store.write_all(&hello("store")).unwrap();
-        let served =
-            thread::spawn(move || serve_two(echo_theirs, store_theirs, Duration::ZERO, false));
+        let served = thread::spawn(move || serve_two(echo_theirs, store_theirs, |_| {}));
         read_answers(&mut store, 0);
         store.shutdown(Shutdown::Read).unwrap();
         store.write_all(&put(0, 10)).unwrap();
@@ -443,8 +440,11 @@ mod tests {
         echo.write_all(&hello("echo")).unwrap();
         echo.write_all(&say(0, 10)).unwrap();
         store.write_all(&hello("store")).unwrap();
-        let (served, seen) =
-            bounded(move || serve_two(echo_theirs, store_theirs, Duration::ZERO, true));
+        let (served, seen) = bounded(move || {
+            serve_two(echo_theirs, store_theirs, |recorder| {
+                recorder.fail_tick = true;
+            })
+        });
         let failed = served.unwrap_err();
         assert_eq!(failed.channel, None);
         assert!(matches!(*failed.error, Error::Closed), "{failed:?}");
@@ -452,23 +452,221 @@ mod tests {
         drop((echo, store));
     }
 
-    /// Ticks every `PERIOD`, counting its ticks and those before its first
-    /// request.
+    #[test]
+    fn a_request_that_fails_ends_serving_naming_its_channel() {
+        let (mut echo, echo_theirs) = client();
+        let (mut store, store_theirs) = client();
+        echo.write_all(&hello("echo")).unwrap();
+        store.write_all(&hello("store")).unwrap();
+        store
+            .write_all(&call(0, None, Say::Say(vec![1, 2])))
+            .unwrap();
+        let (served, seen) = bounded(move || serve_two(echo_theirs, store_theirs, |_| {}));
+        let failed = served.unwrap_err();
+        assert_eq!(failed.channel, Some(ChannelId(1)));
+        assert!(matches!(*failed.error, Error::Decode(_)), "{failed:?}");
+        assert_eq!(seen, []);
+        drop((echo, store));
+    }
+
+    #[test]
+    fn a_due_tick_that_fails_ends_serving_naming_no_channel() {
+        let (mut echo, echo_theirs) = client();
+        let (mut store, store_theirs) = client();
+        echo.write_all(&hello("echo")).unwrap();
+        store.write_all(&hello("store")).unwrap();
+        let (served, seen) = bounded(move || {
+            serve_two(echo_theirs, store_theirs, |recorder| {
+                recorder.fail_tick = true;
+                recorder.due_ticks = 1;
+            })
+        });
+        let failed = served.unwrap_err();
+        assert_eq!(failed.channel, None);
+        assert!(matches!(*failed.error, Error::Closed), "{failed:?}");
+        assert_eq!(seen, []);
+        drop((echo, store));
+    }
+
+    #[test]
+    fn a_hello_that_cannot_be_written_ends_serving_naming_its_channel() {
+        let (echo, echo_theirs) = client();
+        let (store, store_theirs) = client();
+        echo.shutdown(Shutdown::Read).unwrap();
+        let (served, _) = bounded(move || serve_two(echo_theirs, store_theirs, |_| {}));
+        let failed = served.unwrap_err();
+        assert_eq!(failed.channel, Some(ChannelId(0)));
+        assert!(matches!(*failed.error, Error::Io(_)), "{failed:?}");
+        drop((echo, store));
+    }
+
+    /// A stream whose first read is interrupted, and whose reads all fail
+    /// after that if `fails`.
+    struct Flaky {
+        stream: UnixStream,
+        interrupted: bool,
+        fails: bool,
+    }
+
+    impl Flaky {
+        fn new(stream: UnixStream, fails: bool) -> Self {
+            Self {
+                stream,
+                interrupted: false,
+                fails,
+            }
+        }
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self.fails {
+                return Err(std::io::Error::other("the read failed"));
+            }
+            self.stream.read(buf)
+        }
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.stream.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stream.flush()
+        }
+    }
+
+    impl AsFd for Flaky {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.stream.as_fd()
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_and_a_failed_one_ends_serving() {
+        let (mut echo, echo_theirs) = client();
+        let (mut store, store_theirs) = client();
+        echo.write_all(&hello("echo")).unwrap();
+        echo.write_all(&say(0, 10)).unwrap();
+        store.write_all(&hello("store")).unwrap();
+        let served =
+            thread::spawn(move || serve_two(Flaky::new(echo_theirs, false), store_theirs, |_| {}));
+        let said = read_answers(&mut echo, 1);
+        assert_eq!(answers::<Vec<u8>>(&said, true), [(0, Ok(vec![7; 10]))]);
+        echo.shutdown(Shutdown::Write).unwrap();
+        let (served, seen) = bounded(move || served.join().unwrap());
+        assert_eq!(
+            served.unwrap(),
+            Ended {
+                channel: ChannelId(0)
+            }
+        );
+        assert_eq!(seen, [Seen::Said(10), Seen::Tick]);
+
+        let (mut echo, echo_theirs) = client();
+        let (mut store, store_theirs) = client();
+        echo.write_all(&hello("echo")).unwrap();
+        store.write_all(&hello("store")).unwrap();
+        let (served, _) =
+            bounded(move || serve_two(echo_theirs, Flaky::new(store_theirs, true), |_| {}));
+        let failed = served.unwrap_err();
+        assert_eq!(failed.channel, Some(ChannelId(1)));
+        assert!(matches!(*failed.error, Error::Io(_)), "{failed:?}");
+        drop((echo, store));
+    }
+
+    #[test]
+    fn serving_one_channel_retries_an_interrupted_read() {
+        let (mut ours, theirs) = client();
+        ours.write_all(&hello("echo")).unwrap();
+        ours.write_all(&say(0, 3)).unwrap();
+        ours.shutdown(Shutdown::Write).unwrap();
+        let served = bounded(move || {
+            let mut flaky = Flaky::new(theirs, false);
+            crate::serve::<Echo>(&mut flaky, None, INCARNATION, MAX, |request, reply| {
+                reply.answer(request, |Say::Say(bytes)| bytes)
+            })
+            .map_err(|error| error.to_string())
+        });
+        assert_eq!(served, Ok(()));
+        let said = read_answers(&mut ours, 1);
+        assert_eq!(answers::<Vec<u8>>(&said, true), [(0, Ok(vec![7; 3]))]);
+    }
+
+    #[test]
+    fn a_due_tick_runs_between_the_chunks_of_a_message_still_arriving() {
+        let (mut ours, mut theirs) = client();
+        let max = 1 << 20;
+        let mut frame = Vec::new();
+        crate::frame::write_message(
+            &mut frame,
+            max,
+            &crate::Call {
+                id: 0,
+                deadline: None,
+                body: Say::Say(vec![7; 2 * READ_CHUNK]),
+            },
+        )
+        .unwrap();
+        ours.write_all(&hello("echo")).unwrap();
+        ours.write_all(&frame).unwrap();
+        ours.shutdown(Shutdown::Write).unwrap();
+        let (ended, seen) = bounded(move || {
+            let clock = ManualClock::new();
+            let mut recorder = Recorder::new(&clock);
+            recorder.due_ticks = usize::MAX;
+            let mut server = Server::new(&clock);
+            server
+                .channel::<Echo>(&mut theirs, INCARNATION, Share::WHOLE, None, max)
+                .unwrap();
+            let ended = server.serve(&mut recorder);
+            (ended, recorder.seen.into_inner())
+        });
+        ended.unwrap();
+        let before = seen
+            .iter()
+            .position(|seen| *seen == Seen::Said(2 * READ_CHUNK))
+            .unwrap();
+        assert!(before >= 2, "{before} ticks before the request");
+        drop(ours);
+    }
+
+    /// Ticks every `PERIOD` by the system clock, and records the requests it
+    /// handles and how many ticks came before the first.
     #[derive(Default)]
     struct Periodic {
         last: Option<Instant>,
         ticks: usize,
         before_request: Option<usize>,
+        handled: Vec<ChannelId>,
     }
 
     impl Periodic {
-        const PERIOD: Duration = Duration::from_millis(20);
+        const PERIOD: Duration = Duration::from_millis(5);
+
+        fn handled(&mut self, channel: ChannelId) {
+            self.before_request.get_or_insert(self.ticks);
+            self.handled.push(channel);
+        }
     }
 
     impl Handler<Echo> for Periodic {
         fn handle<'a>(&mut self, request: Say, reply: Reply<'a, Echo>) -> Result<Sent<'a>, Error> {
-            self.before_request.get_or_insert(self.ticks);
+            self.handled(ChannelId(0));
             reply.answer(request, |Say::Say(bytes)| bytes)
+        }
+    }
+
+    impl Handler<Store> for Periodic {
+        fn handle<'a>(&mut self, request: Put, reply: Reply<'a, Store>) -> Result<Sent<'a>, Error> {
+            self.handled(ChannelId(1));
+            let Put::Put(value) = request;
+            reply.answer(request, |_| value)
         }
     }
 
@@ -487,32 +685,38 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_comes_due_while_bytes_trickle() {
-        let (mut ours, mut theirs) = client();
-        ours.write_all(&hello("echo")).unwrap();
+    fn a_due_tick_runs_while_the_server_waits_for_a_partial_message() {
+        let (mut echo, mut echo_theirs) = client();
+        let (mut store, mut store_theirs) = client();
+        echo.write_all(&hello("echo")).unwrap();
+        let frame = say(0, 10);
+        echo.write_all(&frame[..6]).unwrap();
+        store.write_all(&hello("store")).unwrap();
+        store.write_all(&put(0, 10)).unwrap();
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
             let mut periodic = Periodic::default();
+            let (rest, part) = Share::split(0.5).unwrap();
             let mut server = Server::new(&SystemClock);
             server
-                .channel::<Echo>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX)
+                .channel::<Echo>(&mut echo_theirs, INCARNATION, rest, None, MAX)
+                .unwrap();
+            server
+                .channel::<Store>(&mut store_theirs, INCARNATION, part, None, MAX)
                 .unwrap();
             let ended = server.serve(&mut periodic);
             done.send((ended, periodic)).unwrap();
         });
-        let frame = say(0, 150);
-        let started = Instant::now();
-        for byte in &frame {
-            ours.write_all(&[*byte]).unwrap();
-            thread::sleep(Duration::from_millis(2));
-        }
-        let trickled = started.elapsed();
-        read_answers(&mut ours, 1);
-        drop(ours);
-        let (served, periodic) = result.recv_timeout(BOUND).unwrap();
-        served.unwrap();
+        thread::sleep(Duration::from_millis(100));
+        echo.write_all(&frame[6..]).unwrap();
+        read_answers(&mut echo, 1);
+        read_answers(&mut store, 1);
+        echo.shutdown(Shutdown::Write).unwrap();
+        let (ended, periodic) = result.recv_timeout(BOUND).unwrap();
+        ended.unwrap();
+        assert_eq!(periodic.handled, [ChannelId(0), ChannelId(1)]);
         let before = periodic.before_request.unwrap();
-        let due = usize::try_from(trickled.as_millis() / Periodic::PERIOD.as_millis()).unwrap();
-        assert!(before >= due / 2, "{before} ticks in {trickled:?}");
+        assert!(before >= 3, "{before} ticks before the first request");
+        drop(store);
     }
 }

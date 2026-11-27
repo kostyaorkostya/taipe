@@ -37,7 +37,6 @@ impl Protocol for Store {
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) enum Put {
     Put(u64),
-    Ping,
 }
 
 impl Method<Store> for Put {
@@ -86,12 +85,15 @@ pub(crate) enum Seen {
 
 /// Records what it handles, and advances its clock by a request's cost: a
 /// `Say`'s length or a `Put`'s value, in nanoseconds; and by `tick_cost` on
-/// its first tick.
+/// its first tick. Its tick is due at once until it has ticked `due_ticks`
+/// times, and never after.
 pub(crate) struct Recorder<'c> {
     pub(crate) clock: &'c ManualClock,
     pub(crate) seen: RefCell<Vec<Seen>>,
     pub(crate) tick_cost: Duration,
     pub(crate) fail_tick: bool,
+    pub(crate) due_ticks: usize,
+    ticked: usize,
 }
 
 impl<'c> Recorder<'c> {
@@ -101,6 +103,8 @@ impl<'c> Recorder<'c> {
             seen: RefCell::new(Vec::new()),
             tick_cost: Duration::ZERO,
             fail_tick: false,
+            due_ticks: 0,
+            ticked: 0,
         }
     }
 
@@ -136,10 +140,7 @@ impl Handler<Secret> for Recorder<'_> {
 
 impl Handler<Store> for Recorder<'_> {
     fn handle<'a>(&mut self, request: Put, reply: Reply<'a, Store>) -> Result<Sent<'a>, Error> {
-        let value = match request {
-            Put::Ping => 0,
-            Put::Put(value) => value,
-        };
+        let Put::Put(value) = request;
         self.seen.borrow_mut().push(Seen::Put(value));
         self.cost(usize::try_from(value).unwrap());
         reply.answer(request, |_| value)
@@ -151,12 +152,16 @@ impl Tick for Recorder<'_> {
         if self.fail_tick {
             return Err(Error::Closed);
         }
-        let first = !self.seen.borrow().contains(&Seen::Tick);
         self.seen.borrow_mut().push(Seen::Tick);
-        if first {
+        self.ticked += 1;
+        if self.ticked == 1 {
             self.clock.advance(self.tick_cost);
         }
         Ok(())
+    }
+
+    fn next_tick(&self, _: Instant) -> Option<Duration> {
+        (self.ticked < self.due_ticks).then_some(Duration::ZERO)
     }
 }
 

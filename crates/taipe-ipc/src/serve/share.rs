@@ -504,6 +504,16 @@ mod tests {
         Ok(())
     }
 
+    /// A stretch of choices with both of two channels waiting, from one
+    /// at which `channel` rejoined: the weighted time each got since, and
+    /// the costliest run since the one before the rejoin, in units rounded
+    /// up.
+    struct Rejoin {
+        channel: usize,
+        since: [Charge; 2],
+        costliest: u128,
+    }
+
     fn units_apart(charges: &[Charge]) -> u128 {
         charges[0].units.abs_diff(charges[1].units)
     }
@@ -521,13 +531,19 @@ mod tests {
             let mut last_front_run = 0_u64;
             let mut calls_waited: Vec<u64> = Vec::new();
             let mut stretch: Option<(u128, u128)> = None;
+            let mut previous: Option<(&[bool], u128)> = None;
+            let mut rejoin: Option<Rejoin> = None;
             for choice in &choices {
                 let before = shares.charges();
                 let Some(picked) = shares.choose(|id| choice.waiting[id.0]) else {
                     stretch = None;
+                    previous = None;
+                    rejoin = None;
                     continue;
                 };
                 check_choice(&shares, &before, &choice.waiting, picked)?;
+                let mut run = Charge::default();
+                run.add(choice.cost, shares.0[picked.0].0);
 
                 if choice.waiting[F.0] && !front_waiting {
                     calls_waited.clear();
@@ -552,12 +568,33 @@ mod tests {
                 let saturated = choice.waiting.iter().all(|&waiting| waiting);
                 if !saturated {
                     stretch = None;
+                    rejoin = None;
+                } else if rejoin.is_none()
+                    && let Some((was, last_run)) = previous
+                    && let Some(channel) = was.iter().position(|&waiting| !waiting)
+                {
+                    rejoin = Some(Rejoin {
+                        channel,
+                        since: [Charge::default(); 2],
+                        costliest: last_run,
+                    });
+                }
+                previous = Some((&choice.waiting, run.units + 1));
+                if let Some(rejoin) = &mut rejoin {
+                    rejoin.since[picked.0].add(choice.cost, shares.0[picked.0].0);
+                    rejoin.costliest = rejoin.costliest.max(run.units + 1);
+                    let (rejoined, other) = (rejoin.since[rejoin.channel], rejoin.since[1 - rejoin.channel]);
+                    prop_assert!(
+                        rejoined.units <= other.units + 2 * rejoin.costliest,
+                        "{:?} against {:?} since a rejoin, with runs of up to {}",
+                        rejoined,
+                        other,
+                        rejoin.costliest
+                    );
                 }
                 let start = units_apart(&shares.charges());
                 shares.charge(picked, ns(choice.cost));
                 if saturated {
-                    let mut run = Charge::default();
-                    run.add(choice.cost, shares.0[picked.0].0);
                     let (start, costliest) = stretch.get_or_insert((start, 0));
                     *costliest = (*costliest).max(run.units + 1);
                     let apart = units_apart(&shares.charges());

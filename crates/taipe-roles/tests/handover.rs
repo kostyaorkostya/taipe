@@ -1629,6 +1629,47 @@ fn a_served_worker_with_an_idle_front_takes_batches_within_its_storing_tick() {
 }
 
 #[test]
+fn a_served_worker_fails_with_its_channel() {
+    let serve = |hello: &[u8], max_frame| {
+        let registry = MemoryRegistry::new();
+        let mut reader = registry.reader();
+        let mut handover = MemoryHandover::default();
+        let mut logs = MemoryLogs::default();
+        let (mut front, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut front, hello).unwrap();
+        front.shutdown(std::net::Shutdown::Write).unwrap();
+        let keys = taipe_wire::auth::WorkerKeys::new(
+            taipe_wire::auth::VoucherKey::new([4; 32].into()),
+            taipe_wire::auth::ConnectionKeyRoot::new([6; 32].into()),
+        );
+        Worker::new(&mut logs, &mut reader, &mut handover, config())
+            .unwrap()
+            .serve(
+                &mut theirs,
+                &keys,
+                1 << 20,
+                taipe_ipc::IncarnationId([5; 32]),
+                max_frame,
+            )
+    };
+    let mut hello = Vec::new();
+    taipe_ipc::frame::write_frame(&mut hello, 1 << 20, |out| {
+        out.extend_from_slice(&[5; 32]);
+        out.extend_from_slice(b"backup");
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        serve(&hello, 1 << 20),
+        Err(taipe_ipc::Error::Mismatch { .. })
+    ));
+    assert!(matches!(
+        serve(&hello, 10),
+        Err(taipe_ipc::Error::TooLarge { max: 10, .. })
+    ));
+}
+
+#[test]
 fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
