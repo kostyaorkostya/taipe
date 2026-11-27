@@ -14,6 +14,24 @@ this repository. Make breaking changes directly.
   a design decision, adds a term, or contradicts a record in
   `docs/decisions/`, load the `design-docs` skill.
 
+## Writing code
+
+- A new free function or constant belongs to the type or trait whose
+  concept it is, unless it truly stands alone.
+- Use `dyn` at contract boundaries, such as a role and its storage or the
+  channel client it calls through; use generics where a call is hot or the
+  type stays local. Containers, `Fn` and `impl Iterator` parameters are
+  fine anywhere.
+- Protocols and file formats are sans-io: a state machine takes bytes and
+  returns what to send or what a frame means, and a thin driver does the
+  I/O and the waiting.
+- Take the time and randomness as inputs, a clock and a source of random
+  bytes, rather than reading them where they are used.
+- No accidental complexity and no hedging. Do not build for a future the
+  design does not name, and do not write code for the case where an
+  invariant the design states is broken: rely on the invariant, and test
+  that it holds.
+
 ## Checking a change's tests
 
 Before reporting a change that touches Rust code, check it against its base,
