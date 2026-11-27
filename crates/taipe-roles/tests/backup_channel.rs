@@ -867,7 +867,7 @@ fn finishing_is_refused_until_the_replay_ended() {
     assert_eq!(
         serving.finish(Finish { operation: RESTORE }),
         Err(BackupError::Refused(
-            "the restore's audit records are not all replayed".into()
+            "the restore's replay has not ended".into()
         ))
     );
     assert!(marker.present);
@@ -877,7 +877,7 @@ fn finishing_is_refused_until_the_replay_ended() {
             .serving_restore(&mut marker)
             .finish(Finish { operation: RESTORE }),
         Err(BackupError::Refused(
-            "the restore's audit records are not all replayed".into()
+            "the restore's replay has not ended".into()
         ))
     );
     assert!(!marker.durable);
@@ -906,18 +906,54 @@ fn a_fresh_worker_answers_the_restore_in_progress_finished_once_its_marker_is_go
     let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
         .unwrap()
         .restoring();
-    let mut serving = worker.serving_restore(&mut marker);
 
     assert_eq!(
-        serving.finish(Finish {
+        worker.serving_restore(&mut marker).finish(Finish {
             operation: ELSEWHERE
         }),
         Err(BackupError::Refused(
             "the call names no restore in progress".into()
         ))
     );
-    assert_eq!(serving.finish(Finish { operation: RESTORE }), Ok(()));
+    assert!(!marker.durable);
+    assert_eq!(
+        worker
+            .serving_restore(&mut marker)
+            .finish(Finish { operation: RESTORE }),
+        Ok(())
+    );
     assert!(marker.durable);
+}
+
+#[test]
+fn finishing_whose_registry_read_fails_leaves_the_marker() {
+    let registry = restoring();
+    let failing = Rc::new(Cell::new(false));
+    let mut reader = Flaky {
+        reader: registry.reader(),
+        failing: Rc::clone(&failing),
+    };
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        .unwrap()
+        .restoring();
+    for present in [true, false] {
+        let mut marker = Marker {
+            present,
+            ..marked()
+        };
+        failing.set(true);
+        let finished = worker
+            .serving_restore(&mut marker)
+            .finish(Finish { operation: RESTORE });
+        assert!(
+            matches!(&finished, Err(BackupError::Storage(_))),
+            "{finished:?}"
+        );
+        assert_eq!((marker.present, marker.durable), (present, false));
+        failing.set(false);
+    }
 }
 
 #[test]

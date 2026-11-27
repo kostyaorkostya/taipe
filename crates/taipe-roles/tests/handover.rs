@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,7 +11,10 @@ use taipe_core::log::section::{self, Section};
 use taipe_core::log::{
     End, LogRead, LogWrite, Logs, Lsn, MemoryLog, MemoryLogs, ReadLimit, StorageError, TopicId,
 };
-use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
+use taipe_core::registry::{
+    Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry, RegistryRead,
+    RegistryWrite,
+};
 use taipe_core::search::MemoryReaders;
 use taipe_ipc::SystemClock;
 use taipe_proto::backup::v1::{Record, record};
@@ -756,21 +759,27 @@ fn a_restore_whose_replay_has_not_ended_is_refused_its_finish() {
         .take();
     assert_eq!(
         (taken.finished, taken.finish_refused),
-        (
-            false,
-            Some("the restore's audit records are not all replayed".into())
-        )
+        (false, Some("the restore's replay has not ended".into()))
     );
 }
 
-/// A handover that ends the restore's replay as it is first listed, as the
-/// admin CLI does just before it hands the finishing over.
-struct EndsTheReplay {
+/// A handover that runs `then` as it is first listed, after the worker's
+/// first read of the registry and before it finishes.
+struct OnFirstList {
     handover: MemoryHandover,
-    registry: std::cell::RefCell<Option<MemoryRegistry>>,
+    then: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
-impl Outcomes for EndsTheReplay {
+impl OnFirstList {
+    fn new(handover: MemoryHandover, then: impl FnOnce() + 'static) -> Self {
+        Self {
+            handover,
+            then: RefCell::new(Some(Box::new(then))),
+        }
+    }
+}
+
+impl Outcomes for OnFirstList {
     fn outcome(
         &self,
         operation: OperationId,
@@ -780,10 +789,10 @@ impl Outcomes for EndsTheReplay {
     }
 }
 
-impl Batches for EndsTheReplay {
+impl Batches for OnFirstList {
     fn list(&self) -> Result<Vec<Handed>, StorageError> {
-        if let Some(mut registry) = self.registry.borrow_mut().take() {
-            registry.end_replay()?;
+        if let Some(then) = self.then.borrow_mut().take() {
+            then();
         }
         self.handover.list()
     }
@@ -808,13 +817,12 @@ impl Batches for EndsTheReplay {
 
 #[test]
 fn a_finish_handed_over_just_after_the_replay_ended_is_taken() {
-    let registry = replaying();
+    let mut registry = replaying();
     let mut reader = registry.reader();
     let (handover, mut logs) = stored_to_their_start();
-    let mut batches = EndsTheReplay {
-        handover,
-        registry: std::cell::RefCell::new(Some(registry)),
-    };
+    let mut batches = OnFirstList::new(handover, move || {
+        registry.end_replay().unwrap();
+    });
     let taken = Worker::new(&mut logs, &mut reader, &mut batches, config())
         .unwrap()
         .restoring()
@@ -823,6 +831,64 @@ fn a_finish_handed_over_just_after_the_replay_ended_is_taken() {
     assert_eq!(
         Outcomes::outcome(&batches.handover, RESTORE, None).unwrap(),
         Some(Outcome::Finished)
+    );
+}
+
+#[test]
+fn a_finish_handed_over_as_the_restore_ended_is_refused() {
+    let mut registry = restoring();
+    let mut reader = registry.reader();
+    let (handover, mut logs) = stored_to_their_start();
+    let mut batches = OnFirstList::new(handover, move || {
+        registry.end_operation().unwrap();
+    });
+    let taken = Worker::new(&mut logs, &mut reader, &mut batches, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!(
+        (taken.finished, taken.finish_refused),
+        (false, Some("no restore is in progress".into()))
+    );
+}
+
+/// Reads `reader`, unless `failing` is set.
+struct Flaky {
+    reader: MemoryRegistryReader,
+    failing: Rc<Cell<bool>>,
+}
+
+impl RegistryRead for Flaky {
+    fn refresh(&mut self) -> Result<Option<Registry>, StorageError> {
+        if self.failing.get() {
+            return Err(StorageError::new("unreadable"));
+        }
+        self.reader.refresh()
+    }
+}
+
+#[test]
+fn a_finish_whose_registry_read_fails_records_no_outcome() {
+    let registry = restoring();
+    let failing = Rc::new(Cell::new(false));
+    let mut reader = Flaky {
+        reader: registry.reader(),
+        failing: Rc::clone(&failing),
+    };
+    let (handover, mut logs) = stored_to_their_start();
+    let mut batches = OnFirstList::new(handover, move || failing.set(true));
+    let taken = Worker::new(&mut logs, &mut reader, &mut batches, config())
+        .unwrap()
+        .restoring()
+        .take();
+    assert_eq!((taken.finished, &taken.finish_refused), (false, &None));
+    assert!(
+        matches!(taken.failed.as_slice(), [(None, error)] if error.to_string().contains("unreadable")),
+        "{taken:?}"
+    );
+    assert_eq!(
+        Outcomes::outcome(&batches.handover, RESTORE, None).unwrap(),
+        None
     );
 }
 

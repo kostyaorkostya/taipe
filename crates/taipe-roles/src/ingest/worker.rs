@@ -577,7 +577,7 @@ impl<'a> Worker<'a> {
 
     /// Finishes the restore `operation` if `asked` and no batch of it
     /// waits: checks, in the registry read after the handover was listed,
-    /// that its replay ended, then that every topic the registry marks live
+    /// that it is in progress with its replay ended, then that every topic the registry marks live
     /// has a log that ends at the end its section named, and records the
     /// outcome.
     /// Reports a restore finished before as finished again.
@@ -606,8 +606,10 @@ impl<'a> Worker<'a> {
         self.topics.refresh()?;
         let refusal = if !self.topics.restoring {
             Some("the server is not in restore mode".to_owned())
+        } else if self.topics.seen.operation() != Some(Operation::Restore { id: operation }) {
+            Some("no restore is in progress".to_owned())
         } else if !self.topics.replay_ended(operation) {
-            Some("the restore's audit records are not all replayed".to_owned())
+            Some("the restore's replay has not ended".to_owned())
         } else {
             self.unfinished(operation)?
         };
@@ -1529,7 +1531,7 @@ impl Worker<'_> {
         }
         if !self.topics.replay_ended(operation) {
             return Err(BackupError::Refused(
-                "the restore's audit records are not all replayed".into(),
+                "the restore's replay has not ended".into(),
             ));
         }
         if !marker.is_present()? {
