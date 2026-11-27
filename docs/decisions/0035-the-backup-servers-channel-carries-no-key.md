@@ -21,14 +21,15 @@ the ingest protocol, which has none of them.
   an unarchiving's topic and the section's end, which bounds a buggy or
   compromised backup server ([the threat model](../threat-model.md)); a
   key would not.
-- The decision rests on Landlock keeping each server process out of
-  `/proc`. Reopening another's socket through `/proc/<pid>/fd` fails with
-  `ENXIO`, Landlock or not. But where the kernel lacks Landlock, a server
-  process allowed to open files can reopen another's memfd there, which
-  exposes the group keys, and, unless Yama's `ptrace_scope` is 1 or more,
-  read and write another's memory through `/proc/<pid>/mem`, and so call
-  on the channel as the backup server. There the channel is held no
-  better than the group keys are
+- The decision rests on two things: reopening another's socket through
+  `/proc/<pid>/fd` fails with `ENXIO`, Landlock or not; and a server
+  process cannot write another's memory through `/proc/<pid>/mem`, which
+  Landlock prevents by keeping it out of `/proc`, and without Landlock
+  only Yama's `ptrace_scope` of 1 or more does
+  ([spec/processes.md](../spec/processes.md), Narrowing;
+  `crates/taipe-sys/src/sandbox.rs`). Where neither holds, a server
+  process allowed to open files can call on the channel as the backup
+  server, as it can reopen another's memfd and so reach the group keys
   ([the threat model](../threat-model.md)).
 
 ## Invariants

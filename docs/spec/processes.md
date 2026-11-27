@@ -288,7 +288,7 @@ sequence whose elements take no bytes. So the types of messages between
 processes are never recursive and never hold a sequence of zero-sized
 values. Workers, ACL servers and key holders decode what a front sends,
 and a front is the process an attacker reaches first. The ingest worker
-and the backup server decode what each other sends.
+and the backup server each decode what the other sends.
 
 ## The handshake
 

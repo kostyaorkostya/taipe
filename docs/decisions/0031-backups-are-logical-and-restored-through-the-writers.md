@@ -91,10 +91,14 @@ between the two
 ## Update, 2026-11-27
 
 The option rejected above, a channel of the backup server's own to the
-ingest worker, is taken, so that the worker gives the backup server a set
-share of its time, restored and unarchived logs are trained as live ones
-are, and what a restore or an unarchiving stores no longer passes through
-files. The backup server joins the ingest group: the ingest front, its
+ingest worker, is taken. Its aim is that the worker gives the backup
+server a set share of its time, that restored and unarchived logs are
+trained as live ones are, and that what a restore or an unarchiving
+stores passes over the channel rather than through files. The backup
+server makes no call on the channel yet: the handover still goes through
+`incoming/`
+([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+The backup server joins the ingest group: the ingest front, its
 worker, its ACL server, its key holder and the backup server restart
 together, and in restore mode the ingest worker and the backup server.
 The worker shares its time between the two channels by

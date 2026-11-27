@@ -450,9 +450,9 @@ chaos reports that it cannot slow down or squeeze.
 
 - A process that exits is restarted with its group: a front with its
   worker, its ACL server and its key holder, and the ingest front's group
-  also holds the backup server, when one runs. In restore mode the ingest worker and the backup
-  server restart together. The admin server, the indexer and the verifier
-  restart alone.
+  also holds the backup server, when one runs. In restore mode the ingest
+  worker and the backup server restart together. The admin server, the
+  indexer and the verifier restart alone.
 - A restart of the ingest group interrupts the backup, archiving,
   unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
   states what each leaves).

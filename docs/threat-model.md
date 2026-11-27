@@ -217,15 +217,16 @@ It holds a channel to the ingest worker, which decodes what it sends and
 serves it on the thread that serves the ingest front. It can hold that
 thread for as long as it runs, with no exit, restart or report: it sends
 part of a request once its channel is next, and the worker waits for the
-rest and runs nothing else, or it reads no answers until the worker's
+rest and runs no other request, or it reads no answers until the worker's
 write of one blocks. Ingest then stops until the operator acts, and
 collectors wait rather than reconnect, as appends carry no deadline.
 Short of that it takes up to `ingest.worker.backup_share` of the
 worker's time, and can make the worker train the logs its operation
 stored when they are due. It ranks just before the ingest worker for the
 out-of-memory killer, and the starter never kills it to relieve memory,
-so only its own limit caps its memory: `memory.max`, or without the
-memory controller `RLIMIT_DATA` on its private writable memory
+so only its own limit caps its memory: `memory.max`, which charges all
+of it, or without the memory controller `RLIMIT_DATA`, which caps its
+private writable memory but not memory it shares through a memfd
 ([operations.md](operations.md)). The ingest worker stores its batches
 only within an operation the admin server recorded: as a restore in
 restore mode, when no network listener runs, or as an unarchive of the
