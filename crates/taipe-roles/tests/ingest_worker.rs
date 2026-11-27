@@ -1365,6 +1365,96 @@ fn a_topic_unarchived_since_the_worker_last_read_the_registry_is_written() {
     );
 }
 
+/// Returns a registry where `topic` was archived and then unarchived
+/// without its log being put in place.
+fn stranded(topic: TopicId) -> MemoryRegistry {
+    let mut registry = registry(&[topic]);
+    let end = log::End {
+        lsn: Lsn(3),
+        topic_chain: topic.seed(),
+    };
+    registry
+        .apply(Change::ArchiveTopic { id: topic, end }, Timestamp(1))
+        .unwrap();
+    registry
+        .begin(Operation::Unarchiving {
+            id: OperationId([9; 16]),
+            topic,
+            end,
+        })
+        .unwrap();
+    registry
+        .apply(Change::UnarchiveTopic { id: topic }, Timestamp(2))
+        .unwrap();
+    registry
+}
+
+#[test]
+fn an_unarchived_topic_without_a_log_is_unavailable_reported_and_given_none() {
+    let mut logs = MemoryLogs::default();
+    let writer = stranded(TOPIC);
+    let mut registry = writer.reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let synced = worker.sync();
+    assert_eq!(synced.stranded, [TOPIC]);
+    assert_eq!(synced.created, []);
+    drop(worker);
+
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config()).unwrap();
+    let s = stream("a.jsonl");
+    let log = Log::start();
+    worker.tick_alone(Instant::now());
+    let logged = log.take();
+    assert!(
+        logged.contains("the unarchived topic has no log"),
+        "{logged}"
+    );
+    assert!(logged.contains("ERROR"), "{logged}");
+
+    let log = Log::start();
+    assert_eq!(worker.checked().head(head(TOPIC, &s)), Said::Unavailable);
+    let logged = log.take();
+    assert!(
+        logged.contains("the unarchived topic has no log"),
+        "{logged}"
+    );
+    assert!(logged.contains("ERROR"), "{logged}");
+
+    let log = Log::start();
+    let appended = appended(worker.checked().append(append(
+        TOPIC,
+        &s,
+        &after(log::Head::empty(0), &["one\n"]),
+    )));
+    let logged = log.take();
+    assert_eq!(appended, Said::Unavailable);
+    assert!(
+        logged.contains("the unarchived topic has no log"),
+        "{logged}"
+    );
+    assert!(logged.contains("ERROR"), "{logged}");
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
+#[test]
+fn a_restoring_worker_reports_no_unarchived_topic_without_a_log() {
+    let mut logs = MemoryLogs::default();
+    let mut registry = stranded(TOPIC).reader();
+    let mut handover = MemoryHandover::default();
+    let mut worker = Worker::new(&mut logs, &mut registry, &mut handover, config())
+        .unwrap()
+        .restoring();
+
+    let synced = worker.sync();
+    assert_eq!(synced.stranded, []);
+    assert_eq!(synced.created, []);
+    drop(worker);
+    assert!(logs.get(TOPIC).is_none());
+}
+
 #[test]
 fn an_archived_topics_log_that_ends_elsewhere_is_kept_and_reported() {
     let mut logs = memory(&[TOPIC]);

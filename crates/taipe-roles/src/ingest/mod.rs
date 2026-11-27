@@ -182,6 +182,8 @@ pub enum LogError {
     UnknownTopic,
     #[error("the topic's log is stopped for an archiving")]
     Stopped,
+    #[error("the unarchived topic has no log")]
+    Stranded,
     #[error("storage failed: {0}")]
     Storage(String),
 }

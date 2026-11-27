@@ -100,6 +100,9 @@ pub struct Synced {
     /// Topics with a log that the registry has never held, whose logs are
     /// kept.
     pub orphans: Vec<TopicId>,
+    /// Live topics with an end they were unarchived at and no log, for
+    /// which no log is created.
+    pub stranded: Vec<TopicId>,
     pub failed: Vec<(Option<TopicId>, StorageError)>,
 }
 
@@ -570,10 +573,14 @@ impl Topics<'_> {
         synced: &mut Synced,
     ) -> Result<(), StorageError> {
         match topic.state {
-            TopicState::Live { .. } => {
+            TopicState::Live { unarchived } => {
                 if !present && !restoring {
-                    logs.create(topic.id)?;
-                    synced.created.push(topic.id);
+                    if unarchived.is_some() {
+                        synced.stranded.push(topic.id);
+                    } else {
+                        logs.create(topic.id)?;
+                        synced.created.push(topic.id);
+                    }
                 }
                 Ok(())
             }
@@ -803,8 +810,9 @@ impl Topics<'_> {
     }
 
     /// Returns the log of `topic`, creating it if the registry lists the
-    /// topic live and it has none yet. A topic the registry marks deleted or
-    /// archived is refused, whether or not its log is still there. The
+    /// topic live, not unarchived, and it has none yet. A topic the registry
+    /// marks deleted or archived is refused, whether or not its log is still
+    /// there, and an unarchived one with no log fails as stranded. The
     /// registry is read again before a refusal, as a topic may have been
     /// unarchived since it was last read.
     fn log(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, LogError> {
@@ -816,6 +824,9 @@ impl Topics<'_> {
             return Err(LogError::UnknownTopic);
         }
         if !present {
+            if self.seen.topic(topic).and_then(Topic::unarchived).is_some() {
+                return Err(LogError::Stranded);
+            }
             self.logs.create(topic)?;
         }
         self.logs.log(topic)?.ok_or(LogError::UnknownTopic)
@@ -854,6 +865,9 @@ impl Synced {
         }
         for topic in &self.orphans {
             warn!(?topic, "the log belongs to no topic in the registry");
+        }
+        for topic in &self.stranded {
+            error!(?topic, "the unarchived topic has no log");
         }
         for (topic, error) in &self.failed {
             if let Some(topic) = topic {
@@ -925,7 +939,9 @@ impl Serving<'_, '_> {
         match answer {
             Ok(answer) => Answered::Authenticated(authenticate(*answer)),
             Err(LogError::UnknownTopic) => Answered::Denied(authenticate(Answer::Denied)),
-            Err(LogError::Stopped | LogError::Storage(_)) => Answered::Unavailable,
+            Err(LogError::Stopped | LogError::Stranded | LogError::Storage(_)) => {
+                Answered::Unavailable
+            }
         }
     }
 }
@@ -1093,6 +1109,7 @@ impl From<log::TrainError> for TrainError {
 fn report_refusal(topic: TopicId, method: &str, error: &LogError) {
     match error {
         LogError::Storage(_) => error!(?topic, method, %error, "request failed"),
+        LogError::Stranded => error!(?topic, method, "the unarchived topic has no log"),
         LogError::UnknownTopic | LogError::Stopped => {
             debug!(?topic, method, %error, "request refused");
         }

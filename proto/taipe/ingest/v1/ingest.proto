@@ -144,7 +144,9 @@ message Failure {
     // `REASON_DONE`.
     REASON_DENIED = 1;
     // Storage failed, the topic is being archived, or the request's voucher
-    // expired before it ran; the request may succeed if sent again.
+    // expired before it ran; the request may succeed if sent again. Also
+    // answers every request to a topic whose unarchiving completed without
+    // its log in place, which stays so until the operator recovers it.
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;
