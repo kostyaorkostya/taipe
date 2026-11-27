@@ -33,6 +33,7 @@ pub struct PollClient<P: Protocol> {
     stream: UnixStream,
     calls: Calls<P>,
     unsent: Vec<u8>,
+    sent: usize,
     chunk: Vec<u8>,
     writing: Writing,
     state: State,
@@ -75,6 +76,7 @@ impl<P: Protocol> PollClient<P> {
             stream,
             calls,
             unsent: Vec::new(),
+            sent: 0,
             chunk: vec![0; READ_CHUNK],
             writing: Writing::Open,
             state: State::Open,
@@ -144,6 +146,7 @@ impl<P: Protocol> PollClient<P> {
                 Ok(()) => {}
                 Err(error) if error.server_went_away() => {
                     self.unsent = Vec::new();
+                    self.sent = 0;
                     self.writing = Writing::Stopped;
                 }
                 Err(error) => {
@@ -162,7 +165,7 @@ impl<P: Protocol> PollClient<P> {
             self.state = State::Ended;
             return Ok(None);
         }
-        if self.writing == Writing::Open && !self.unsent.is_empty() {
+        if self.writing == Writing::Open && self.sent < self.unsent.len() {
             Ok(Some(PollFlags::IN | PollFlags::OUT))
         } else {
             Ok(Some(PollFlags::IN))
@@ -224,20 +227,25 @@ impl<P: Protocol> PollClient<P> {
 
     fn write(&mut self) -> Result<(), Error> {
         self.calls.take_output(&mut self.unsent);
-        let mut sent = 0;
         let written = loop {
-            if sent == self.unsent.len() {
+            if self.sent == self.unsent.len() {
                 break Ok(true);
             }
-            match (&self.stream).write(&self.unsent[sent..]) {
+            match (&self.stream).write(&self.unsent[self.sent..]) {
                 Ok(0) => break Err(io::Error::from(ErrorKind::WriteZero)),
-                Ok(wrote) => sent += wrote,
+                Ok(wrote) => self.sent += wrote,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break Ok(false),
                 Err(error) => break Err(error),
             }
         };
-        self.unsent.drain(..sent);
+        if self.sent == self.unsent.len() {
+            self.unsent.clear();
+            self.sent = 0;
+        } else if self.sent > self.unsent.len() / 2 {
+            self.unsent.drain(..self.sent);
+            self.sent = 0;
+        }
         if written? && self.calls.is_hung_up() {
             self.stream.shutdown(Shutdown::Write)?;
             self.writing = Writing::Shut;
@@ -282,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_reader_leaves_only_the_unwritten_bytes_buffered() {
+    fn a_slow_reader_leaves_at_most_twice_the_unwritten_bytes_buffered() {
         let (stream, mut theirs) = UnixStream::pair().unwrap();
         let mut hello = Vec::new();
         Hello {
@@ -319,12 +327,13 @@ mod tests {
             assert!(client.flush().unwrap().is_some());
             thread::sleep(Duration::from_millis(1));
             let unwritten = queued - read.load(Ordering::Relaxed);
+            let held = client.unsent.len();
             assert!(
-                client.unsent.len() <= unwritten,
-                "{} buffered, {unwritten} unwritten",
-                client.unsent.len()
+                held - client.sent <= unwritten,
+                "{held} held, {unwritten} unwritten"
             );
-            most = most.max(client.unsent.len());
+            assert!(held <= 2 * unwritten, "{held} held, {unwritten} unwritten");
+            most = most.max(held);
         }
         assert!(most > 0, "the reader kept up");
         done.store(true, Ordering::Relaxed);
