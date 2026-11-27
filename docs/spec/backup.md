@@ -260,32 +260,38 @@ mode ([operations.md](../operations.md),
    other than in restore mode while the marker is there, or cannot tell
    whether it is.
 2. The admin CLI begins a restore, which the admin server admits only in
-   restore mode and only while the audit log is empty. In restore mode
-   the admin server admits no other operation and no change.
+   restore mode and only if no restore has begun in the data directory.
+   It records the restore in the control database, and keeps that record
+   once the restore ends ([registry.md](registry.md#operations)). In
+   restore mode the admin server admits no other operation and no change.
 3. The admin CLI replays the backup's audit records through the admin
    socket, in order. The admin server applies a record as recorded, with
    its `seq`, time and user, if its `seq` is one past the last applied and
-   `check` admits its change, and only within a restore. The records of
-   one request are applied all or none.
+   `check` admits its change, and only within a restore whose replay has
+   not ended. The records of one request are applied all or none.
 4. The admin CLI sends each section through the backup socket. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first batch, if the registry marks the
    topic live, and stores the section's entries in order
    ([log.md](log.md)). A section that does not end at its end fails the
    restore.
-5. The admin CLI finishes the restore, which the backup server hands
-   over as a batch of its own. The ingest worker checks that every topic
-   the registry marks live has a log that ended at the end its section
-   named, and if so makes those logs durable. It records the outcome,
-   and on success removes the marker.
+5. The admin CLI ends the replay once it has replayed the last record.
+   From then on the admin server refuses every replay of the restore,
+   one of no records included.
+6. The admin CLI finishes the restore, which the backup server hands
+   over as a batch of its own. The ingest worker refuses it unless the
+   registry holds the restore as the operation in progress, with its
+   replay ended. It checks that every topic the registry marks live has
+   a log that ended at the end its section named, and if so makes those
+   logs durable. It records the outcome, and on success removes the
+   marker.
 
-- Removing the marker commits the restore, and a restore-mode run
-  commits at most one. Once the marker is gone, the ingest worker refuses
-  to store any section and refuses every finish but that of the restore
-  it committed itself, which it answers as finished, so that an admin CLI
-  that lost the answer can ask again. A worker started after the commit
-  refuses every finish, though the restore committed; the server starts
-  next outside restore mode
+- A data directory holds at most one restore. Removing the marker
+  finishes it, and nothing changes the restored state after that.
+- Finishing asked again while the restore is in progress and the marker
+  is gone is answered finished, so that an admin CLI that lost the answer
+  can ask again. It must ask on the restore's admin connection: the
+  restore ends with that connection
   ([ADR 0031](../decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - A restore that fails or is cut short leaves the data directory to be
   emptied and the restore run again from the start.

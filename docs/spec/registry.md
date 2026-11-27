@@ -93,7 +93,8 @@ refuse alike, and a refused change stores nothing. The changes and what
 - A restore replays a backup's audit records: each is applied with its
   own `seq`, time and user, if its `seq` is one past the last applied and
   `check` admits its change. The admin server takes a replay only within
-  a restore, and no other change in restore mode
+  a restore whose replay has not ended, and no other change in restore
+  mode
   ([backup.md](backup.md)).
 
 ## Operations
@@ -108,7 +109,8 @@ archiving or an unarchiving in progress is an operation
   most one is recorded.
 - Outside restore mode it begins a backup at any time, an archiving for
   a live topic and an unarchiving for an archived one. In restore mode
-  it begins only a restore, and only while the audit log is empty.
+  it begins only a restore, and only if no restore has begun in the data
+  directory.
 - `Registry::check_begin` decides every beginning for every store: it
   refuses one while another operation is in progress, an archiving of a
   topic that is not live, and an unarchiving of a topic that is not
@@ -120,6 +122,11 @@ archiving or an unarchiving in progress is an operation
   neither does a backup. A `Registry` value carries the operation in
   progress beside the topics and identities, so every reader of the
   control database reads it with the registry it belongs to.
+- Beginning a restore also records, in the same transaction, the
+  restore's id and whether its replay has ended. That record stays once
+  the restore ends, and `Registry::check_begin` refuses a restore while
+  it is there. Like the operation's, it is not a change, the audit log
+  and a backup do not hold it, and a `Registry` value carries it.
 - An operation ends when its connection ends, however it ends, and when
   the change that completes it commits, in that change's transaction.
   The admin server removes an operation it finds recorded when it
@@ -129,6 +136,10 @@ archiving or an unarchiving in progress is an operation
   `ArchiveTopic` for an archiving of that topic, `UnarchiveTopic` for an
   unarchiving of it, replays for a restore, none for a backup. It takes
   `ArchiveTopic`, `UnarchiveTopic` and replays in no other way.
+- Within a restore the admin server also takes the end of the replay,
+  which is not a change. It records the replay ended, and from then on
+  refuses every replay, in the replay's own transaction, one of no
+  records included.
 - That a change completes an operation is the admin server's rule and
   not `check`'s, so that a replayed `ArchiveTopic` is admitted by the
   topic's state alone.

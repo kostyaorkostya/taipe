@@ -678,9 +678,9 @@ The starter runs the server in restore mode when told to
   mode while an unarchiving is in progress ([backup.md](backup.md)). At
   each tick it reads the registry and `incoming/`, as it does between
   requests outside restore mode.
-- The admin server begins a restore and takes the replay of a backup's
-  audit log, both of which it refuses outside restore mode, and no other
-  operation or change.
+- The admin server begins a restore, takes the replay of a backup's audit
+  log and its end, all of which it refuses outside restore mode, and no
+  other operation or change.
 - The ingest worker stores a backup's sections, which it refuses outside
   restore mode.
 

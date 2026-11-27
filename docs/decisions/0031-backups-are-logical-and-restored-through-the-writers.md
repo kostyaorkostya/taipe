@@ -116,18 +116,28 @@ channel carries no key
 
 ## Update, 2026-11-27
 
-A restore-mode run commits at most one restore. The admin server admits a
-restore while the audit log is empty, and a restore of a backup without
-audit records leaves it empty after its commit, so a second restore could
-begin in the same run and its finish be answered finished with the marker
-already gone. Once the marker is gone, the ingest worker therefore stores
-no section and answers finished only a finish of the restore it committed
-itself, which it holds in memory; a worker started after the commit
-refuses every finish, and the operator, told the restore failed, finds
-the server starting outside restore mode
+A data directory holds at most one restore. The admin server admitted a
+restore while the audit log was empty, and a backup without audit records
+leaves it empty, so a second restore could begin in the same incarnation
+after the first removed the marker, and replay records that no restore
+finishes. Beginning a restore now records it in the control database, and
+the record outlives the restore, so the admin server refuses another in
+the transaction that would begin it, before anything changes. The admin
+CLI ends the replay before it finishes the restore, the admin server
+takes no replay after that, and the ingest worker finishes a restore only
+once its replay has ended. Once the marker is gone nothing changes the
+restored state, and any ingest worker answers finishing asked again
+finished while the restore is in progress
 ([spec/backup.md](../spec/backup.md)). Considered and rejected:
 
-- A durable record in the registry that a restore committed, which
-  `BeginRestore` would check. It changes the schema for the same effect.
-- Ending restore mode at the commit. It is a larger change to how the
-  processes behave.
+- The ingest worker alone refusing every store and every finishing but
+  that of the restore it removed the marker for, remembered in memory.
+  The second restore's replay still applies, leaving live topics with no
+  log once the server starts as usual, and a worker restarted after the
+  marker's removal cannot answer finishing asked again.
+- The ingest worker making the marker again when it sees a second
+  restore. It sees it only once the replay has applied, and a stop before
+  then gets past it.
+- Ending restore mode once the marker is removed. The admin server cannot
+  see the marker, so it admits restores and replays until the stop
+  lands, and it is a larger change to how the processes behave.

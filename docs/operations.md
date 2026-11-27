@@ -234,10 +234,14 @@ starter.
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket and the backup socket and no network listener.
-  A restore cut short leaves `logs/.restoring`, and the server starts in
-  no other mode until the data directory is emptied and the restore run
-  again. Once the restore finishes, stop the server and start it as
-  usual. Collectors then send again what their files hold past the
+  A data directory takes one restore: another `admin restore` is refused
+  until the data directory is emptied. A restore cut short leaves
+  `logs/.restoring`, and the server starts in no other mode until the
+  data directory is emptied and the restore run again. When the admin CLI
+  reports a restore failed, `logs/.restoring` tells the outcome: gone,
+  the restore finished; there, empty the data directory and run the
+  restore again. Once the restore finishes, stop the server and start it
+  as usual. Collectors then send again what their files hold past the
   backup.
 - Archiving writes the archive file to a path, not to standard output,
   since the topic's log is removed once the file is written and checked.

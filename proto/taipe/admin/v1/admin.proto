@@ -95,11 +95,12 @@ message BeginUnarchiving {
 // log. Answered with the topic.
 message CompleteUnarchiving {}
 
-// Begins a restore, in restore mode, while the audit log is empty.
+// Begins a restore, in restore mode, if no restore has begun in the data
+// directory.
 message BeginRestore {}
 
-// Applies audit records as recorded, in order, within a restore: all of
-// them, or none if one is refused.
+// Applies audit records as recorded, in order, within a restore whose
+// replay has not ended: all of them, or none if one is refused.
 message Replay {
   repeated AuditRecord records = 1;
 }
