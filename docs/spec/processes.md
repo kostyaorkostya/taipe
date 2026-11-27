@@ -27,7 +27,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query worker | the logs and the indexes, read-only, the query voucher key and connection-key root | the query front |
 | query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
-| admin server | the admin socket, the control database read-write, the outcomes under `logs/` read-only | admin CLIs |
+| admin server | the admin socket, the control database read-write | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
@@ -77,7 +77,7 @@ the files.
 | verifier | read | read | none | none |
 | ACL servers | none | none | read | none |
 | key holders | none | none | none | none |
-| admin server | read | none | read, write, create, truncate, remove | none |
+| admin server | none | none | read, write, create, truncate, remove | none |
 | backup server | read | none | read | read, write, create, truncate, remove |
 | fronts | none | none | none | none |
 

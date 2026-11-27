@@ -75,7 +75,9 @@ socket:
 - No log of a live topic is removed during a backup, since only a change
   to the registry removes one.
 - A live topic whose log does not exist when its end is read gets an
-  empty section.
+  empty section, unless it has an end it was unarchived at: then reading
+  its end fails as unavailable, and so does the backup
+  ([Unarchiving](#unarchiving)).
 - The backup links the topic chain over each section's entries as it
   reads them, and fails if it does not come to the section's end, or at
   an entry a restore would refuse ([log.md](log.md#stores)).
@@ -335,9 +337,11 @@ mode ([operations.md](../operations.md),
    staged log and records the refusal.
 3. Once the backup server answers that the log is in place, the admin CLI
    completes the unarchiving. The admin server applies `UnarchiveTopic`,
-   which marks the topic live, only if the outcome the ingest worker
-   recorded for the operation and topic is the section stored to the end
-   the registry recorded.
+   which marks the topic live and keeps the end it was unarchived at
+   ([registry.md](registry.md)). It does not check that the log is in
+   place: it trusts the admin CLI, as it does for the end
+   `CompleteArchiving` names
+   ([ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 
 - The topic is therefore archived until the commit of `UnarchiveTopic`,
   and live, read, searched and written from then on.
@@ -345,6 +349,14 @@ mode ([operations.md](../operations.md),
   log, only while the operation in progress unarchives that topic. An
   unarchiving that ends before step 3, for whatever reason, therefore
   leaves the topic archived with no log.
+- Outside restore mode, the ingest worker creates no log for a topic
+  with an end it was unarchived at. The log moved into place is the
+  topic's whatever it ends at, and takes appends past that end.
+- Such a topic with no log, which only an admin client that completes
+  the unarchiving before the log is in place leaves, stays without one.
+  An append or a head to it fails as unavailable and the ingest worker
+  reports it as an error; a backup's read of its end fails as
+  unavailable.
 - An unarchiving can begin before the ingest worker has removed the log
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.

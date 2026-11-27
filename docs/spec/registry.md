@@ -65,9 +65,12 @@ refuse alike, and a refused change stores nothing. The changes and what
   as one change.
 - `ArchiveTopic` marks a topic archived and records the LSN and topic
   chain it names, at which the topic's log ended. `UnarchiveTopic` marks
-  it live and drops the recorded end. Each completes an operation (see
-  Operations), and [backup.md](backup.md) states what each process does
-  before and after it.
+  it live and keeps the recorded end as the end it was unarchived at. Each
+  completes an operation (see Operations), and [backup.md](backup.md)
+  states what each process does before and after it.
+- A topic created live has no end it was unarchived at. A later
+  `ArchiveTopic` records its own end in place of it, and no change clears
+  it.
 - An id or a key that the registry ever held is refused, including those
   of deleted topics and revoked identities.
 - A public key of small order is refused whether the identity is issued
@@ -207,9 +210,10 @@ A topic exists when the registry holds it, and is deleted by the
   hold is an orphan: it is reported and kept.
 - Removal is asked of every deleted topic, so one cut short is finished
   later; it is idempotent.
-- The ingest worker creates a log only for a live topic the registry
-  holds, besides an unarchive's staged log, and in restore mode only for
-  a section it is sent ([backup.md](backup.md)). No request can make it
+- Outside restore mode, the ingest worker creates a log only for a live
+  topic the registry holds that has no end it was unarchived at, besides
+  an unarchive's staged log. In restore mode it creates one only for a
+  section it is sent ([backup.md](backup.md)). No request can make it
   create one for any other topic.
 - A log is also removed for a topic marked archived that no operation in
   progress unarchives, once the log ends at the recorded end; one that

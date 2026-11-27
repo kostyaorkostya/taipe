@@ -57,3 +57,29 @@ another end archives the topic at it: the ingest worker keeps the log and
 reports that it ends elsewhere, and an unarchive of the archive file is
 refused. Whoever opens the admin socket holds every capability over topics
 already ([threat-model.md](../threat-model.md)).
+
+## Update, 2026-11-27
+
+The admin server reads no outcome of the ingest worker, and no file under
+`logs/`: it applies `UnarchiveTopic` without checking that the unarchived
+log is in place. It trusts the admin CLI, which completes the unarchiving
+only once the backup server answers that the log is in place, as it
+trusts it for the end `CompleteArchiving` names. The outcomes it read go
+away once the backup server hands over to the ingest worker over a
+channel.
+
+What keeps the archive file's entries the topic's only log is that a live
+topic keeps the end it was unarchived at, and that outside restore mode
+the ingest worker creates no log for such a topic. The log moved into
+place is the topic's whatever it ends at, and takes appends past that end.
+A client of the admin socket that completes the unarchiving before the log
+is in place leaves the topic live with no log, and it stays so: its writes
+fail as unavailable, the ingest worker reports it as an error, and a
+backup fails on it. Recovering it is the operator's, by
+restoring an earlier backup or deleting the topic.
+
+- Creating an empty log for it, as for a topic created live, was rejected:
+  its entries would be lost without a word, and taking appends would hide
+  that.
+- Giving it an empty section in a backup was rejected for the same reason:
+  a restore would create an empty log from it.
