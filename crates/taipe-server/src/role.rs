@@ -138,7 +138,6 @@ impl Process {
             Self::IngestKeyHolder | Self::QueryKeyHolder => Sandbox::new(),
             Self::Admin => Sandbox::new()
                 .tree(trees.control, Tree::Write)
-                .tree(trees.logs, Tree::Read)
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
             Self::Backup => Sandbox::new()
@@ -197,6 +196,18 @@ mod tests {
                 Sandbox::new()
             );
         }
+    }
+
+    #[test]
+    fn the_admin_server_keeps_the_control_tree_alone() {
+        let data = Path::new("/data");
+        assert_eq!(
+            Process::Admin.sandbox(data, Sink::Stderr),
+            Sandbox::new()
+                .tree(Trees::of(data).control, Tree::Write)
+                .allow(Syscalls::Files)
+                .allow(Syscalls::Accept)
+        );
     }
 
     #[test]

@@ -88,8 +88,11 @@ message BeginUnarchiving {
   string name = 1;
 }
 
-// Completes the unarchiving this connection holds, once its log is in
-// place: the topic is marked live. Answered with the topic.
+// Completes the unarchiving this connection holds: the topic is marked
+// live, keeping the end it was archived at as the end it was unarchived at.
+// Sent once the backup socket answers that its log is in place. The server
+// does not check it: a topic completed without its log stays live with no
+// log. Answered with the topic.
 message CompleteUnarchiving {}
 
 // Begins a restore, in restore mode, while the audit log is empty.
@@ -368,9 +371,6 @@ enum OperationRefusal {
   OPERATION_REFUSAL_NOT_RESTORE_MODE = 5;
   // A restore needs an empty audit log.
   OPERATION_REFUSAL_AUDIT_NOT_EMPTY = 6;
-  // An unarchiving completes only once the ingest worker stored the
-  // archive file to the end the registry recorded.
-  OPERATION_REFUSAL_NOT_STORED = 7;
 }
 
 // Why the registry refuses a change. A value the client does not know is a

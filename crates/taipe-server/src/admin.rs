@@ -13,9 +13,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_roles::handover::Outcomes;
 
-use crate::handover::DirectoryHandover;
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::admin::{AdminServer, Reason};
 use tracing::{debug, info_span};
@@ -48,10 +46,8 @@ pub fn admin(
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
     registry.end_operation().map_err(io::Error::other)?;
-    let outcomes = DirectoryHandover::new(data);
     accept_each(listener, &stop, |stream| {
         let serving = Serving {
-            outcomes: &outcomes,
             server_key,
             mode,
             listener,
@@ -112,8 +108,6 @@ pub(crate) fn accept_each(
 
 /// What serving one connection takes besides it and the control database.
 struct Serving<'a> {
-    /// What the ingest worker stored of an unarchiving.
-    outcomes: &'a dyn Outcomes,
     server_key: [u8; 32],
     mode: Mode,
     /// The admin socket, whose other connections are ended as busy.
@@ -132,7 +126,7 @@ impl Serving<'_> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
         let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-        let mut admin = Admin::new(registry, self.outcomes, self.server_key, self.mode);
+        let mut admin = Admin::new(registry, self.server_key, self.mode);
         let mut connection = Connection {
             stream,
             server: AdminServer::new(),
@@ -284,7 +278,6 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use taipe_roles::handover::MemoryHandover;
     use taipe_wire::admin::{AdminClient, AdminRequest, Event};
 
     use super::*;
@@ -321,7 +314,6 @@ mod tests {
             let mut registry = SqliteRegistry::open(&path).unwrap();
             began.send(()).unwrap();
             let serving = Serving {
-                outcomes: &MemoryHandover::default(),
                 server_key: [9; 32],
                 mode: Mode::Serving,
                 listener: &listener,

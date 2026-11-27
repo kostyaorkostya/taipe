@@ -7,7 +7,6 @@ use taipe_core::registry::{
 };
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_roles::handover::{Batches, MemoryHandover, Outcome, Outcomes};
 use taipe_wire::admin::{
     AdminAnswer, AdminRequest, Begun, Failure, Listed, OperationRefusal, PAGE,
 };
@@ -18,21 +17,8 @@ const STAMP: Stamp = Stamp {
     at: Timestamp(1_700_000_000_000),
 };
 
-/// Outcomes of which the ingest worker recorded none.
-struct NoOutcomes;
-
-impl Outcomes for NoOutcomes {
-    fn outcome(
-        &self,
-        _: taipe_core::registry::OperationId,
-        _: Option<TopicId>,
-    ) -> Result<Option<Outcome>, taipe_core::log::StorageError> {
-        Ok(None)
-    }
-}
-
 fn answer(registry: &mut MemoryRegistry, request: AdminRequest) -> Result<AdminAnswer, Failure> {
-    Admin::new(registry, &NoOutcomes, SERVER_KEY, Mode::Serving).answer(request, STAMP)
+    Admin::new(registry, SERVER_KEY, Mode::Serving).answer(request, STAMP)
 }
 
 fn create(registry: &mut MemoryRegistry, name: &str) -> TopicId {
@@ -282,7 +268,7 @@ fn lists_come_a_page_at_a_time_in_id_order() {
 fn the_audit_log_records_who_made_each_change_and_when() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Serving)
+    Admin::new(&mut registry, SERVER_KEY, Mode::Serving)
         .answer(
             AdminRequest::RenameTopic {
                 name: "work".into(),
@@ -355,7 +341,7 @@ const END: End = End {
 fn a_backup_is_begun_once_per_connection_and_ends_with_it() {
     let mut registry = MemoryRegistry::new();
     let watched = registry.reader();
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
     assert!(!admin.holds_operation());
     let begun = begun(admin.answer(AdminRequest::BeginBackup, STAMP));
     assert!(admin.holds_operation());
@@ -387,7 +373,7 @@ fn a_backup_is_begun_once_per_connection_and_ends_with_it() {
 fn an_archiving_begins_for_a_live_topic_and_completes_with_its_end() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
     assert_eq!(
         admin.answer(
             AdminRequest::BeginArchiving {
@@ -432,12 +418,10 @@ fn an_archiving_begins_for_a_live_topic_and_completes_with_its_end() {
 }
 
 #[test]
-fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_once_stored() {
+fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_with_no_outcome() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    let outcomes = MemoryHandover::default();
-    let mut recording = outcomes.clone();
-    let mut admin = Admin::new(&mut registry, &outcomes, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
     assert_eq!(
         admin.answer(
             AdminRequest::BeginUnarchiving {
@@ -476,37 +460,28 @@ fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_once_s
         admin.answer(AdminRequest::CompleteArchiving { end: END }, STAMP),
         refused_as(OperationRefusal::NoOperation)
     );
-    let not_stored = refused_as(OperationRefusal::NotStored);
-    assert_eq!(
-        admin.answer(AdminRequest::CompleteUnarchiving, STAMP),
-        not_stored
-    );
-    let elsewhere = End {
-        lsn: Lsn(END.lsn.0 + 1),
-        ..END
+    let Ok(AdminAnswer::Topic(topic)) = admin.answer(AdminRequest::CompleteUnarchiving, STAMP)
+    else {
+        panic!("not completed");
     };
-    for (end, completes) in [(None, false), (Some(elsewhere), false), (Some(END), true)] {
-        let stored = Outcome::Stored { number: 0, end };
-        recording
-            .record(begun.operation, Some(id), &stored)
-            .unwrap();
-        let unarchived = admin.answer(AdminRequest::CompleteUnarchiving, STAMP);
-        if completes {
-            assert!(matches!(
-                unarchived,
-                Ok(AdminAnswer::Topic(topic)) if topic.state == TopicState::Live { unarchived: Some(END) }
-            ));
-        } else {
-            assert_eq!(unarchived, not_stored, "{end:?}");
+    assert_eq!(
+        topic.state,
+        TopicState::Live {
+            unarchived: Some(END)
         }
-    }
+    );
     assert!(!admin.holds_operation());
+    drop(admin);
+    assert_eq!(
+        registry.reader().refresh().unwrap().unwrap().topic(id),
+        Some(&topic)
+    );
 }
 
 #[test]
 fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused_as(OperationRefusal::NotRestoreMode)
@@ -533,7 +508,7 @@ fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() 
             },
         })
         .collect();
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
     for refused_in_restore_mode in [
         AdminRequest::BeginBackup,
         AdminRequest::BeginArchiving { name: "t1".into() },
@@ -585,7 +560,7 @@ fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() 
     drop(admin);
     assert_eq!(registry.audit(0, 10).unwrap(), records);
 
-    let mut admin = Admin::new(&mut registry, &NoOutcomes, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused_as(OperationRefusal::AuditNotEmpty)
