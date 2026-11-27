@@ -6,8 +6,7 @@ use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_core::search::MemoryReaders;
 use taipe_proto::backup::v1::{Record, record};
-use taipe_roles::backup::{Backup, Batching};
-use taipe_roles::handover::MemoryHandover;
+use taipe_roles::backup::Backup;
 use taipe_wire::backup::{BackupAnswer, BackupRequest, Failure};
 
 mod reported;
@@ -17,10 +16,6 @@ use reported::Log;
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
 const OPERATION: OperationId = OperationId([7; 16]);
-const BATCHING: Batching = Batching {
-    batch_bytes: 1 << 20,
-    incoming_bytes: 64 << 20,
-};
 
 fn registry(topics: &[TopicId]) -> MemoryRegistry {
     let mut registry = MemoryRegistry::new();
@@ -47,8 +42,7 @@ fn answer(
     request: &BackupRequest,
 ) -> (Vec<Record>, Result<BackupAnswer, Failure>) {
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(readers, &mut reader, &mut handover, BATCHING);
+    let mut backup = Backup::new(readers, &mut reader);
     let mut yielded = Vec::new();
     let answer = match *request {
         BackupRequest::ReadEnd { topic } => backup.read_end(operation, topic),
@@ -113,18 +107,17 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
     );
     {
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, BATCHING);
+        let mut backup = Backup::new(&mut readers, &mut reader);
         let section = taipe_core::log::section::Section {
             topic: TOPIC,
             end: End::start(TOPIC),
         };
         assert_eq!(
-            backup.begin_store(OPERATION, section),
+            backup.admit_store(OPERATION, section),
             Err(Failure::NoSuchOperation)
         );
         assert_eq!(
-            backup.begin_finish(OPERATION),
+            backup.admit_finish(OPERATION),
             Err(Failure::NoSuchOperation)
         );
     }
@@ -403,9 +396,17 @@ fn a_read_stops_after_the_entry_that_brings_it_past_its_bytes() {
 fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
     let mut readers = MemoryReaders::default();
     let mut unreadable = Unreadable;
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut unreadable, &mut handover, BATCHING);
+    let mut backup = Backup::new(&mut readers, &mut unreadable);
     assert_eq!(backup.read_end(OPERATION, TOPIC), Err(Failure::Unavailable));
+    let section = taipe_core::log::section::Section {
+        topic: TOPIC,
+        end: End::start(TOPIC),
+    };
+    assert_eq!(
+        backup.admit_store(OPERATION, section),
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(backup.admit_finish(OPERATION), Err(Failure::Unavailable));
 }
 
 struct Unopenable;
@@ -429,8 +430,7 @@ fn a_log_that_cannot_be_opened_fails_the_request_as_unavailable() {
     backup(&mut registry);
     let mut reader = registry.reader();
     let mut unopenable = Unopenable;
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut unopenable, &mut reader, &mut handover, BATCHING);
+    let mut backup = Backup::new(&mut unopenable, &mut reader);
     assert_eq!(backup.read_end(OPERATION, TOPIC), Err(Failure::Unavailable));
     assert_eq!(
         backup.read_section(OPERATION, TOPIC, Lsn(0), Lsn(1), &mut |_| {}),

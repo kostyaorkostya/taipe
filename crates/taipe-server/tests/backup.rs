@@ -10,7 +10,7 @@ use taipe_core::log::section::{self, Section};
 use taipe_core::log::{self, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Audited, RegistryWrite, TopicState};
 use taipe_proto::backup::v1::{Record, record};
-use taipe_sqlite::{SqliteReader, SqliteRegistry, index_path, log_path};
+use taipe_sqlite::{SqliteLog, SqliteReader, SqliteRegistry, index_path, log_path};
 use tempfile::TempDir;
 
 mod support;
@@ -784,4 +784,30 @@ async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
         .await;
     collector.finish().await;
     found(&mut dial, "port was taken");
+}
+
+/// Appends lines of transcripts to the topic until its trainable bytes pass
+/// the first training's threshold, and returns the head reached.
+async fn trainable(server: &Server) -> log::Head {
+    let mut collector = Collector::connect(server).await;
+    let mut head = log::Head::empty(0);
+    for line in taipe_core::log::conformance::records(0, 700) {
+        head = collector
+            .append(head, std::str::from_utf8(&line).unwrap())
+            .await;
+    }
+    collector.finish().await;
+    head
+}
+
+#[compio::test]
+async fn an_unarchived_log_has_a_dictionary_once_its_section_passes_the_training_threshold() {
+    let (dir, server) = serving();
+    trainable(&server).await;
+    let file = dir.path().join("topic.archive");
+    archived(dir.path(), &file);
+    succeeded(&unarchive(dir.path(), &file));
+    drop(server);
+    let log = SqliteLog::open(log_path(&dir.path().join("data"), TOPIC)).unwrap();
+    assert!(log::LogWrite::trainable(&log).unwrap().trained > 0);
 }

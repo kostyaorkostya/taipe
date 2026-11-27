@@ -7,6 +7,8 @@ mod schedule;
 mod train;
 mod worker;
 
+pub(crate) use train::Training;
+
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{TopicId, Trainable, Trained};
 use taipe_ipc::{Method, Protocol, Reply, Sent};

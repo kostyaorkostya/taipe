@@ -105,7 +105,7 @@ fn ingest_on(
 ) -> Result<(), RunError> {
     let channels = Channels {
         front,
-        backup: backup.map(|backup| backup as &mut dyn Stream),
+        backup: backup.map(|backup| (backup as &mut dyn Stream, MAX_FRAME)),
     };
     ingest(config, channels, keys, INCARNATION, MAX_FRAME, &SystemClock)
 }
@@ -343,7 +343,15 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
     let at = data.path().to_owned();
     let served = thread::spawn(move || {
         let worker = PollClient::<Backup>::new(theirs, None, INCARNATION, MAX_FRAME).unwrap();
-        taipe_server::backup(&at, &listener, worker, 1 << 20, Batching::default(), stop)
+        taipe_server::backup(
+            &at,
+            &listener,
+            worker,
+            1 << 20,
+            Batching::default(),
+            stop,
+            &SystemClock,
+        )
     });
 
     let mut expected = Vec::new();
@@ -478,7 +486,7 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
         };
         let channels = Channels {
             front: &mut front_theirs,
-            backup: Some(&mut backup_theirs),
+            backup: Some((&mut backup_theirs, MAX_FRAME)),
         };
         ingest(
             config,
@@ -1349,21 +1357,28 @@ fn a_line_ceiling_leaves_every_entry_room_in_a_backup() {
 }
 
 #[test]
-fn the_batches_waiting_for_the_ingest_worker_hold_one_at_least() {
-    let config = |batch: u64, incoming: u64| {
+fn the_calls_in_flight_to_the_ingest_worker_hold_two_batches_at_least() {
+    let config = |batch: u64, in_flight: u64| {
         server_config(&format!(
-            "{LEAST}[backup]\nbatch_bytes = {batch}\nincoming_bytes = {incoming}\n"
+            "{LEAST}[backup]\nbatch_bytes = {batch}\nin_flight_bytes = {in_flight}\n"
         ))
         .unwrap()
         .validate()
     };
-    assert!(config(1, 1).is_ok());
-    assert!(matches!(config(0, 1), Err(ConfigError::ZeroBatch)));
-    assert!(matches!(config(2, 1), Err(ConfigError::IncomingBelowBatch)));
+    assert!(config(1, 2).is_ok());
+    assert!(matches!(config(0, 2), Err(ConfigError::ZeroBatch)));
+    assert!(matches!(
+        config(2, 3),
+        Err(ConfigError::InFlightBelowTwoBatches)
+    ));
     let defaults = server_config(LEAST).unwrap().backup;
     assert_eq!(
-        (defaults.batch_bytes, defaults.incoming_bytes),
-        (1 << 20, 64 << 20)
+        (defaults.batch_bytes, defaults.in_flight_bytes),
+        (1 << 20, 4 << 20)
+    );
+    assert!(
+        server_config(&format!("{LEAST}[backup]\nincoming_bytes = 1\n")).is_err(),
+        "the key is gone"
     );
 }
 

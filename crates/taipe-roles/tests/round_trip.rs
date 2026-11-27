@@ -1,7 +1,7 @@
 //! A backup restored through the roles alone, over the in-memory stores,
 //! and backed up again.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use taipe_roles::Mode;
 
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
@@ -17,17 +17,37 @@ use taipe_core::registry::{Audited, MemoryRegistry, RegistryRead, Topic};
 use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_roles::backup::{Backup, Batching, Handing};
+use taipe_roles::backup::{Backup, Batching, Finishing, InFlight, Storing};
 use taipe_roles::handover::MemoryHandover;
-use taipe_roles::ingest::{BackupShare, Config, Worker};
+use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Worker};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun, Listed};
 use taipe_wire::backup::BackupAnswer;
 
 const SERVER_KEY: [u8; 32] = [3; 32];
+#[path = "backup_server/direct.rs"]
+mod direct;
+
+use direct::Direct;
+
 const BATCHING: Batching = Batching {
-    batch_bytes: 8,
-    incoming_bytes: 64,
+    batch_bytes: 200,
+    in_flight_bytes: 400,
 };
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The marker of a restore in progress, until it is removed.
+struct Marker(bool);
+
+impl RestoreMarker for Marker {
+    fn is_present(&self) -> Result<bool, StorageError> {
+        Ok(self.0)
+    }
+
+    fn remove(&mut self) -> Result<(), StorageError> {
+        self.0 = false;
+        Ok(())
+    }
+}
 
 fn stamp(at: i64) -> Stamp {
     Stamp {
@@ -106,8 +126,7 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
             .unwrap();
     }
     let mut readers = LogsOf(logs);
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, BATCHING);
+    let mut backup = Backup::new(&mut readers, &mut reader);
     for topic in topics.iter().filter(|topic| topic.is_live()) {
         let answered = backup.read_end(operation, topic.id);
         let Ok(BackupAnswer::End(end)) = answered else {
@@ -149,14 +168,14 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
 }
 
 /// Restores `file` into a fresh registry and logs, as the admin CLI does
-/// against a server in restore mode, and returns them.
+/// against a server in restore mode, through the backup server's calls to
+/// the ingest worker, and returns them.
 fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let mut registry = MemoryRegistry::new();
     let mut logs = MemoryLogs::default();
     let mut handover = MemoryHandover::default();
     let mut worker_reader = registry.reader();
     let mut backup_reader = registry.reader();
-    let mut taker = handover.clone();
     let config = Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
@@ -168,12 +187,17 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     else {
         panic!("not begun");
     };
-    let mut worker = Worker::new(&mut logs, &mut worker_reader, &mut taker, config)
+    let mut worker = Worker::new(&mut logs, &mut worker_reader, &mut handover, config)
         .unwrap()
         .restoring();
+    let mut marker = Marker(true);
+    let mut service = worker.serving_restore(&mut marker);
+    let mut channel = Direct::new(&mut service);
+    let mut in_flight = InFlight::new(BATCHING);
     let none = MemoryLogs::default();
     let mut readers = LogsOf(&none);
-    let mut backup = Backup::new(&mut readers, &mut backup_reader, &mut handover, BATCHING);
+    let mut backup = Backup::new(&mut readers, &mut backup_reader);
+    let now = Instant::now();
 
     let mut reader = Reader::new();
     reader.push(file);
@@ -183,7 +207,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     }
     reader.finish().unwrap();
     let mut audited = Vec::new();
-    let mut section = None;
+    let mut storing = None;
     for read in records {
         match read.body {
             Some(record::Body::AuditRecord(record)) => {
@@ -197,39 +221,51 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
                         .unwrap();
                 }
                 let start = Section::from_record(start).unwrap();
-                backup.begin_store(operation, start).unwrap();
-                section = Some(start);
+                let admitted = backup.admit_store(operation, start);
+                let id = in_flight.request_id();
+                storing = Some(Storing::new(
+                    id,
+                    operation,
+                    start,
+                    admitted,
+                    BATCHING.batch_bytes,
+                    TIMEOUT,
+                ));
             }
-            Some(record::Body::Entry(_)) => {
-                while backup.poll().unwrap() != Handing::Open {
-                    worker.take();
+            Some(record::Body::Entry(_) | record::Body::SectionEnd(_)) => {
+                let ends = matches!(read.body, Some(record::Body::SectionEnd(_)));
+                let taking = storing.as_mut().expect("a section is stored");
+                assert!(taking.wants_record(&in_flight));
+                taking.record(read, &mut in_flight, now);
+                in_flight.send(&mut channel).unwrap();
+                for (_, answer) in in_flight.take(&mut channel, now) {
+                    taking.answered(answer, &mut in_flight);
                 }
-                backup.store(read).unwrap();
-            }
-            Some(record::Body::SectionEnd(_)) => {
-                while backup.poll().unwrap() != Handing::Open {
-                    worker.take();
+                if ends {
+                    let stored = taking.outcome(&mut in_flight, now);
+                    assert_eq!(stored, Some(Ok(BackupAnswer::Stored)));
+                    storing = None;
                 }
-                backup.store(read).unwrap();
-                while backup.poll().unwrap() != Handing::Stored {
-                    worker.take();
-                }
-                section = None;
             }
             _ => {}
         }
     }
-    assert_eq!(section, None);
+    assert!(storing.is_none());
     admin.answer(AdminRequest::EndReplay, stamp(22)).unwrap();
-    backup.begin_finish(operation).unwrap();
-    let finished = loop {
-        if let Some(answer) = backup.finished(operation).unwrap() {
-            break answer;
-        }
-        worker.take();
-    };
-    assert_eq!(finished, BackupAnswer::Finished);
-    drop((backup, worker, admin));
+    backup.admit_finish(operation).unwrap();
+    let id = in_flight.request_id();
+    let mut finishing = Finishing::new(id, operation, &mut in_flight, now, TIMEOUT);
+    in_flight.send(&mut channel).unwrap();
+    for (_, answer) in in_flight.take(&mut channel, now) {
+        finishing.answered(answer);
+    }
+    assert_eq!(
+        finishing.outcome(&mut in_flight, now),
+        Some(Ok(BackupAnswer::Finished))
+    );
+    drop((backup, channel, admin));
+    assert!(!marker.0, "the marker is removed");
+    drop(worker);
     (registry, logs)
 }
 

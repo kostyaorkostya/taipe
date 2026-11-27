@@ -24,11 +24,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
-use taipe_ipc::{Cancels, Client, Clock, Handler, IncarnationId, Reply, Sent, Server, Share, Tick};
+use taipe_ipc::{Cancels, Client, Clock, IncarnationId, Server, Share};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
@@ -216,15 +216,14 @@ pub fn ingest(
 }
 
 /// Runs the ingest worker of restore mode on the logs under `config.data`,
-/// serving the backup server on `backup` until it closes it, and ticking
-/// every `config.ingest.sync` to store what the backup server hands over,
-/// measuring time with `clock`. It removes the marker of the restore the
-/// starter made once the restore is finished.
+/// serving the backup server on `backup` until it closes it, and syncing
+/// with the registry every `config.ingest.sync`, measuring time with
+/// `clock`. Finishing the restore removes the marker the starter made.
 ///
 /// # Errors
 ///
 /// Returns [`RunError`] if a redaction rule is refused, the checkpointer
-/// does not start, the channel fails, or the marker cannot be removed.
+/// does not start, or the channel fails.
 pub fn ingest_restoring(
     config: IngestConfig,
     backup: &mut UnixStream,
@@ -253,14 +252,11 @@ pub fn ingest_restoring(
     server
         .channel::<Backup>(backup, incarnation, Share::WHOLE, None, max_frame)
         .map_err(on_backup)?;
-    let mut restoring = RestoreServing {
-        worker: &mut worker,
-        marker: &mut marker,
-        finished: false,
-    };
-    server.serve(&mut restoring).map_err(|failed| {
-        ingest::ServeError::new(failed.channel.map(|_| ingest::Peer::Backup), *failed.error)
-    })?;
+    server
+        .serve(&mut worker.serving_restore(&mut marker))
+        .map_err(|failed| {
+            ingest::ServeError::new(failed.channel.map(|_| ingest::Peer::Backup), *failed.error)
+        })?;
     info!(
         peer = ingest::Peer::Backup.name(),
         "the peer closed its channel"
@@ -279,47 +275,6 @@ impl ingest::RestoreMarker for RestoringMarker {
 
     fn remove(&mut self) -> Result<(), StorageError> {
         taipe_sqlite::unmark_restoring(&self.data)
-    }
-}
-
-/// Serves the backup server in restore mode as [`ingest::Restoring`] does,
-/// and on each tick removes the marker once a restore handed over through
-/// `incoming/` is finished.
-struct RestoreServing<'w, 'a> {
-    worker: &'w mut ingest::Worker<'a>,
-    marker: &'w mut RestoringMarker,
-    finished: bool,
-}
-
-impl Handler<Backup> for RestoreServing<'_, '_> {
-    fn handle<'r>(
-        &mut self,
-        request: ingest::backup::Request,
-        reply: Reply<'r, Backup>,
-    ) -> Result<Sent<'r>, taipe_ipc::Error> {
-        self.worker
-            .serving_restore(self.marker)
-            .handle(request, reply)
-    }
-}
-
-impl Tick for RestoreServing<'_, '_> {
-    fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        let taken = self.worker.tick_alone(now);
-        if taken.finished && !self.finished {
-            ingest::RestoreMarker::remove(self.marker).map_err(|error| {
-                taipe_ipc::Error::Io(io::Error::other(format!(
-                    "cannot remove the marker of a restore: {error}"
-                )))
-            })?;
-            info!("restored");
-            self.finished = true;
-        }
-        Ok(())
-    }
-
-    fn next_tick(&self, now: Instant) -> Option<Duration> {
-        Some(self.worker.next_tick(now))
     }
 }
 

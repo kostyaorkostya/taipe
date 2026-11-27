@@ -20,7 +20,7 @@ use taipe_core::registry::{
     RegistryRead, RegistryWrite,
 };
 use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
-use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcome, Outcomes};
+use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcomes};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
     self, BackupShare, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
@@ -1423,7 +1423,7 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
 }
 
 #[test]
-fn a_restoring_worker_ticks_every_storing_tick_and_takes_the_batches_handed_over() {
+fn a_restoring_worker_syncs_at_its_ticks_and_takes_nothing_handed_over() {
     let source = source(10);
     let mut handover = MemoryHandover::default();
     handover
@@ -1448,7 +1448,11 @@ fn a_restoring_worker_ticks_every_storing_tick_and_takes_the_batches_handed_over
             reads: counted,
         };
         let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let often = Config {
+            sync: Duration::from_millis(10),
+            ..config()
+        };
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, often).unwrap();
         let mut server = Server::new(&SystemClock);
         server
             .channel::<Backup>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX_FRAME)
@@ -1456,31 +1460,20 @@ fn a_restoring_worker_ticks_every_storing_tick_and_takes_the_batches_handed_over
         drop(server.serve(&mut worker.serving_restore(&mut marker)));
     });
     let deadline = Instant::now() + WAIT;
-    let outcome = loop {
-        if let Some(outcome) = outcomes.outcome(RESTORE, Some(TOPIC)).unwrap() {
-            break outcome;
-        }
-        assert!(Instant::now() < deadline, "the batch is taken in time");
+    while reads.load(Ordering::Relaxed) < 5 {
+        assert!(Instant::now() < deadline, "the worker ticks in time");
         thread::sleep(Duration::from_millis(5));
-    };
-
-    assert_eq!(
-        outcome,
-        Outcome::Stored {
-            number: 0,
-            end: Some(end(&source)),
-        }
-    );
-    let before = reads.load(Ordering::Relaxed);
-    thread::sleep(Worker::STORING_TICK * 15);
-    let ticks = reads.load(Ordering::Relaxed) - before;
-    assert!(ticks <= 60, "{ticks} ticks in 15 periods");
-    while reads.load(Ordering::Relaxed) - before < 3 {
-        assert!(Instant::now() < deadline, "the worker ticks again in time");
-        thread::sleep(Worker::STORING_TICK);
     }
+    assert_eq!(outcomes.outcome(RESTORE, Some(TOPIC)).unwrap(), None);
+    assert_eq!(handed_batches(&outcomes), 1, "the batch waits untaken");
     drop(ours);
     served();
+}
+
+fn handed_batches(handover: &MemoryHandover) -> usize {
+    taipe_roles::handover::Batches::list(handover)
+        .unwrap()
+        .len()
 }
 
 /// Reads `reader`, counting each read.

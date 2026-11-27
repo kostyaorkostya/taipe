@@ -7,7 +7,7 @@ use taipe_core::registry::conformance::Unreadable;
 use taipe_backup::Convert;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{push, stream};
-use taipe_core::log::section::{self, Section};
+use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{
     End, LogRead, LogWrite, Logs, Lsn, MemoryLog, MemoryLogs, ReadLimit, StorageError, TopicId,
 };
@@ -15,10 +15,10 @@ use taipe_core::registry::{
     Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry, RegistryRead,
     RegistryWrite,
 };
-use taipe_core::search::MemoryReaders;
+use taipe_core::search::{MemoryReaders, Readers};
 use taipe_ipc::SystemClock;
 use taipe_proto::backup::v1::{Record, record};
-use taipe_roles::backup::{Backup, Batching, Handing};
+use taipe_roles::backup::Backup;
 use taipe_roles::handover::{Batch, Batches, Handed, Handover, MemoryHandover, Outcome, Outcomes};
 use taipe_roles::ingest::{BackupShare, Channels, Config, Peer, ServeError, Taken, Worker};
 use taipe_wire::backup::{BackupAnswer, Failure};
@@ -56,13 +56,7 @@ fn section() -> (Vec<Record>, Section) {
     create(&mut registry, TOPIC);
     registry.begin(Operation::Backup { id: BACKUP }).unwrap();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(
-        &mut readers,
-        &mut reader,
-        &mut handover,
-        Batching::default(),
-    );
+    let mut backup = Backup::new(&mut readers, &mut reader);
     let mut records = Vec::new();
     backup
         .read_section(BACKUP, TOPIC, Lsn(0), end.lsn, &mut |record| {
@@ -134,7 +128,7 @@ fn unarchiving(end: End) -> MemoryRegistry {
 /// Stores `records` through `backup`, letting `worker` take what is handed
 /// over whenever the backup server waits, and returns the answer.
 fn store(
-    backup: &mut Backup<'_>,
+    backup: &mut FileStore<'_>,
     worker: &mut Worker<'_>,
     section: Section,
     records: Vec<Record>,
@@ -145,7 +139,7 @@ fn store(
 /// Stores `records` for `operation` as [`store`] does.
 fn store_for(
     operation: OperationId,
-    backup: &mut Backup<'_>,
+    backup: &mut FileStore<'_>,
     worker: &mut Worker<'_>,
     section: Section,
     records: Vec<Record>,
@@ -157,7 +151,7 @@ fn store_for(
 /// Stores `records`, the rest of the section `backup` stores, as [`store`]
 /// does.
 fn store_rest(
-    backup: &mut Backup<'_>,
+    backup: &mut FileStore<'_>,
     worker: &mut Worker<'_>,
     records: Vec<Record>,
 ) -> Result<BackupAnswer, Failure> {
@@ -202,7 +196,7 @@ fn an_unarchived_section_ends_up_in_place_as_its_source_was() {
     let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config()).unwrap();
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
 
     assert_eq!(
         store(&mut backup, &mut worker, section, records),
@@ -228,142 +222,6 @@ fn handed(handover: &MemoryHandover) -> Vec<Batch> {
         .into_iter()
         .map(|handed| handover.read(handed).unwrap().unwrap())
         .collect()
-}
-
-#[test]
-fn a_batch_ends_after_the_entry_that_brings_it_to_its_bytes() {
-    let source = source();
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    for record in records {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record).unwrap();
-    }
-    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
-    drop(backup);
-
-    let batches = handed(&handover);
-    let shape: Vec<_> = batches
-        .iter()
-        .map(|batch| {
-            (
-                batch.number,
-                batch.after.lsn.0,
-                batch
-                    .entries
-                    .iter()
-                    .map(|entry| entry.len)
-                    .collect::<Vec<_>>(),
-                batch.end.map(|end| end.lsn.0),
-            )
-        })
-        .collect();
-    assert_eq!(
-        shape,
-        [
-            (0, 0, vec![1, 2], None),
-            (1, 2, vec![3, 4], None),
-            (2, 4, vec![5, 6], None),
-            (3, 6, vec![], Some(6)),
-        ]
-    );
-    let chain = source.topic_chain(Lsn(2)).unwrap().unwrap();
-    assert_eq!(batches[1].after.topic_chain, chain);
-    assert_eq!(batches[3].end, Some(section.end));
-}
-
-#[test]
-fn the_backup_server_waits_while_the_batches_handed_over_hold_its_bytes() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let one = Batching {
-        batch_bytes: 5,
-        incoming_bytes: 1,
-    };
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, one);
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    let mut records = records.into_iter();
-    while backup.poll().unwrap() == Handing::Open {
-        backup.store(records.next().unwrap()).unwrap();
-    }
-    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: None }));
-    drop(backup);
-    assert_eq!(handed(&handover).len(), 1);
-}
-
-#[test]
-fn the_backup_server_refuses_a_section_it_cannot_store() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
-
-    for refused in [
-        Section {
-            topic: OTHER,
-            ..section
-        },
-        Section {
-            topic: TOPIC,
-            end: End {
-                lsn: Lsn(5),
-                ..section.end
-            },
-        },
-    ] {
-        assert!(backup.begin_store(UNARCHIVING, refused).is_err());
-        assert_eq!(backup.store(records[1].clone()), Err(Failure::Unavailable));
-    }
-    assert_eq!(
-        backup.begin_store(BACKUP, section),
-        Err(Failure::NoSuchOperation)
-    );
-
-    let mut changed = records.clone();
-    let Some(record::Body::Entry(entry)) = &mut changed[2].body else {
-        panic!("{:?}", changed[2]);
-    };
-    entry.redacted = !entry.redacted;
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    let mut failed = None;
-    for record in changed {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        if let Err(failure) = backup.store(record) {
-            failed = Some(failure);
-            break;
-        }
-    }
-    assert!(matches!(failed, Some(Failure::Invalid(_))), "{failed:?}");
-
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    let out_of_place = Record {
-        body: Some(record::Body::SectionStart(section.into_record())),
-    };
-    assert!(matches!(
-        backup.store(out_of_place),
-        Err(Failure::Invalid(_))
-    ));
-    let wrong_end = Record {
-        body: Some(record::Body::SectionEnd(
-            Section {
-                topic: OTHER,
-                ..section
-            }
-            .into_record(),
-        )),
-    };
-    assert!(matches!(backup.store(wrong_end), Err(Failure::Invalid(_))));
-    assert_eq!(backup.poll(), Ok(Handing::Open));
 }
 
 /// Batches that fail to record an outcome once `fail` reaches 0, counting
@@ -420,7 +278,7 @@ fn hand_over(registry: &MemoryRegistry, handover: &mut MemoryHandover, records: 
     };
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, handover, wide());
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in records {
         assert_eq!(backup.poll(), Ok(Handing::Open));
@@ -623,7 +481,7 @@ fn a_refused_batch_fails_the_store_and_its_batches_are_removed() {
     let mut taker = handover.clone();
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
     backup.begin_store(UNARCHIVING, section).unwrap();
     for record in &records[..3] {
         assert_eq!(backup.poll(), Ok(Handing::Open));
@@ -673,41 +531,6 @@ fn outcomes_of_an_operation_no_longer_in_progress_are_removed() {
         Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC)).unwrap(),
         None
     );
-}
-
-#[test]
-fn records_no_log_would_store_are_refused() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
-
-    let mut keepless = records[1].clone();
-    let mut skipping = records[1].clone();
-    for (record, change) in [(&mut keepless, 0), (&mut skipping, 1)] {
-        let Some(record::Body::Entry(entry)) = &mut record.body else {
-            panic!("{record:?}");
-        };
-        if change == 0 {
-            entry.kept = None;
-        } else {
-            entry.generation = 5;
-        }
-    }
-    let mut unnamed = section.into_record();
-    unnamed.topic = vec![1; 3].into();
-    let unnamed = Record {
-        body: Some(record::Body::SectionEnd(unnamed)),
-    };
-    for refused in [keepless, skipping, unnamed] {
-        backup.begin_store(UNARCHIVING, section).unwrap();
-        assert!(matches!(
-            backup.store(refused.clone()),
-            Err(Failure::Invalid(_))
-        ));
-    }
 }
 
 const RESTORE: OperationId = OperationId([9; 16]);
@@ -903,7 +726,7 @@ fn empty_section() -> (Vec<Record>, Section) {
 
 /// Finishes the restore through `backup`, letting `worker` take what is
 /// handed over meanwhile.
-fn finish(backup: &mut Backup<'_>, worker: &mut Worker<'_>) -> Result<BackupAnswer, Failure> {
+fn finish(backup: &mut FileStore<'_>, worker: &mut Worker<'_>) -> Result<BackupAnswer, Failure> {
     backup.begin_finish(RESTORE)?;
     for _ in 0..100 {
         if let Some(answer) = backup.finished(RESTORE)? {
@@ -930,7 +753,7 @@ fn a_restore_stores_each_live_topics_section_and_finishes() {
     assert_eq!(worker.sync().created, []);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
 
     for (section, records) in [(section, records), (nothing, empty)] {
         assert_eq!(
@@ -972,7 +795,7 @@ fn a_restore_whose_log_fails_is_stored_and_finished_only_once_it_works() {
             .restoring();
         let mut readers = MemoryReaders::default();
         let mut reader = registry.reader();
-        let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+        let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
         backup.begin_store(RESTORE, section).unwrap();
         for record in records.clone() {
             assert_eq!(backup.poll(), Ok(Handing::Open));
@@ -1022,7 +845,7 @@ fn a_restore_without_a_live_topics_section_is_refused_its_finish() {
         .restoring();
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
     store_for(RESTORE, &mut backup, &mut worker, nothing, empty).unwrap();
     let refused = Err(Failure::Refused(format!(
         "topic {} has no section stored to its end",
@@ -1043,7 +866,7 @@ fn a_restore_outside_restore_mode_stores_and_finishes_nothing() {
     let mut worker = Worker::new(&mut logs, &mut reader, &mut taker, config()).unwrap();
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
     let refused = |reason: &str| Err(Failure::Refused(reason.to_owned()));
     assert_eq!(
         store_for(RESTORE, &mut backup, &mut worker, nothing, empty),
@@ -1137,7 +960,7 @@ fn a_restore_finishes_only_once_no_batch_waits_and_every_log_ends_as_its_section
     let mut registry = unarchiving(elsewhere);
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
     assert_eq!(
         backup.begin_finish(UNARCHIVING),
         Err(Failure::NoSuchOperation)
@@ -1157,7 +980,7 @@ fn a_restore_refuses_a_section_of_a_topic_not_live_or_not_from_its_start() {
     let mut readers = MemoryReaders::default();
     let mut reader = registry.reader();
     let mut handover = MemoryHandover::default();
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut handover, wide());
+    let mut backup = FileStore::new(&mut readers, &mut reader, &mut handover, wide());
     let (_, nothing) = empty_section();
     assert_eq!(
         backup.begin_store(RESTORE, nothing),
@@ -1315,139 +1138,6 @@ impl Batches for Failing {
         fail(&self.fails, "remove_outcomes")?;
         self.handover.remove_outcomes(keep)
     }
-}
-
-#[test]
-fn a_handover_that_fails_fails_the_store_as_unavailable_and_keeps_its_batch() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut memory = MemoryHandover::default();
-    let (mut failing, fails) = Failing::new(&memory);
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut failing, wide());
-    let unavailable = Failure::Unavailable;
-
-    fails.set("outcome");
-    assert_eq!(
-        backup.begin_store(UNARCHIVING, section),
-        Err(unavailable.clone())
-    );
-    fails.set("");
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    let mut records = records.into_iter();
-    for record in records.by_ref().take(2) {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record).unwrap();
-    }
-    for method in ["waiting", "put", "outcome"] {
-        fails.set(method);
-        assert_eq!(backup.poll(), Err(unavailable.clone()), "{method}");
-    }
-    fails.set("");
-    assert_eq!(backup.poll(), Ok(Handing::Open));
-    assert_eq!(handed(&memory).len(), 1);
-
-    memory
-        .record(
-            UNARCHIVING,
-            Some(TOPIC),
-            &Outcome::Stored {
-                number: 0,
-                end: None,
-            },
-        )
-        .unwrap();
-    for record in records.by_ref().take(2) {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record).unwrap();
-    }
-    fails.set("remove");
-    assert_eq!(backup.poll(), Err(unavailable.clone()));
-    fails.set("");
-    for record in records {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record).unwrap();
-    }
-    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: Some(0) }));
-    assert_eq!(
-        Batches::list(&memory).unwrap().len(),
-        3,
-        "batch 0 removed, as stored"
-    );
-    memory
-        .record(
-            UNARCHIVING,
-            Some(TOPIC),
-            &Outcome::Stored {
-                number: 1,
-                end: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(backup.poll(), Ok(Handing::Waiting { stored: Some(1) }));
-
-    memory
-        .record(
-            UNARCHIVING,
-            Some(TOPIC),
-            &Outcome::Stored {
-                number: 3,
-                end: Some(section.end),
-            },
-        )
-        .unwrap();
-    for method in ["outcome", "remove"] {
-        fails.set(method);
-        assert_eq!(backup.poll(), Err(unavailable.clone()), "{method}");
-    }
-    fails.set("");
-    assert_eq!(backup.poll(), Ok(Handing::Stored));
-    assert_eq!(Batches::list(&memory).unwrap(), []);
-    assert_eq!(backup.poll(), Err(unavailable.clone()));
-    assert_eq!(backup.store(section_end(section)), Err(unavailable));
-}
-
-#[test]
-fn a_store_abandoned_or_refused_holds_nothing_more() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let mut memory = MemoryHandover::default();
-    let (mut failing, fails) = Failing::new(&memory);
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut failing, wide());
-
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    fails.set("remove");
-    backup.abandon();
-    fails.set("");
-    assert_eq!(backup.store(records[0].clone()), Err(Failure::Unavailable));
-    assert_eq!(backup.poll(), Err(Failure::Unavailable));
-
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    for record in records.iter().take(4) {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record.clone()).unwrap();
-    }
-    for record in &records[4..6] {
-        assert_eq!(backup.poll(), Ok(Handing::Open));
-        backup.store(record.clone()).unwrap();
-    }
-    memory
-        .record(
-            UNARCHIVING,
-            Some(TOPIC),
-            &Outcome::Refused {
-                number: 0,
-                reason: "no room".into(),
-            },
-        )
-        .unwrap();
-    assert_eq!(backup.poll(), Err(Failure::Refused("no room".into())));
-    assert_eq!(backup.store(records[6].clone()), Err(Failure::Unavailable));
-    drop(backup);
-    assert_eq!(Batches::list(&memory).unwrap(), []);
 }
 
 #[test]
@@ -1906,7 +1596,7 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
                 .serve(
                     Channels {
                         front: &mut front_theirs,
-                        backup: Some(&mut backup_theirs),
+                        backup: Some((&mut backup_theirs, 1 << 20)),
                     },
                     &keys,
                     1 << 20,
@@ -1990,32 +1680,6 @@ fn a_worker_whose_tick_failed_waits_its_sync_before_the_next() {
 }
 
 #[test]
-fn a_store_neither_takes_a_record_while_a_batch_waits_nor_leaves_its_batches_behind() {
-    let (records, section) = section();
-    let registry = unarchiving(section.end);
-    let mut readers = MemoryReaders::default();
-    let mut reader = registry.reader();
-    let handover = MemoryHandover::default();
-    let mut lent = handover.clone();
-    let narrow = Batching {
-        batch_bytes: 5,
-        incoming_bytes: 1,
-    };
-    let mut backup = Backup::new(&mut readers, &mut reader, &mut lent, narrow);
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    let mut records = records.into_iter();
-    while backup.poll().unwrap() == Handing::Open {
-        backup.store(records.next().unwrap()).unwrap();
-    }
-    assert_eq!(
-        backup.store(records.next().unwrap()),
-        Err(Failure::Unavailable)
-    );
-    backup.begin_store(UNARCHIVING, section).unwrap();
-    assert_eq!(Batches::list(&handover).unwrap(), []);
-}
-
-#[test]
 fn an_unarchived_section_of_one_batch_replaces_the_archived_log_still_in_place() {
     let source = source();
     let (_, section) = section();
@@ -2035,4 +1699,227 @@ fn an_unarchived_section_of_one_batch_replaces_the_archived_log_still_in_place()
     let taken = take_from(&mut logs, &registry, &mut handover);
     assert_eq!((taken.stored, taken.moved), (vec![(TOPIC, 0)], vec![TOPIC]));
     assert_eq!(LogWrite::stopped(logs.get(TOPIC).unwrap()).unwrap(), None);
+}
+
+/// How [`FileStore`] cuts a section into batches, and how many it lets wait
+/// for the ingest worker.
+#[derive(Clone, Copy, Debug)]
+struct Batching {
+    batch_bytes: u64,
+    incoming_bytes: u64,
+}
+
+/// Where the section [`FileStore`] stores stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Handing {
+    Open,
+    Waiting { stored: Option<u64> },
+    Stored,
+}
+
+/// Hands what a section stores, and a restore's finish, to the ingest worker
+/// through a handover, as the backup server did before it called the worker
+/// on its channel; what the worker takes from `incoming/` until it goes.
+struct FileStore<'a> {
+    backup: Backup<'a>,
+    handover: &'a mut dyn Handover,
+    batching: Batching,
+    storing: Option<FileStoring>,
+}
+
+struct FileStoring {
+    section: Section,
+    fold: Fold,
+    batch: Batch,
+    bytes: u64,
+    pending: Option<Batch>,
+    last: Option<u64>,
+    stored: Option<u64>,
+}
+
+impl<'a> FileStore<'a> {
+    fn new(
+        readers: &'a mut dyn Readers,
+        registry: &'a mut dyn RegistryRead,
+        handover: &'a mut dyn Handover,
+        batching: Batching,
+    ) -> Self {
+        Self {
+            backup: Backup::new(readers, registry),
+            handover,
+            batching,
+            storing: None,
+        }
+    }
+
+    fn begin_store(&mut self, operation: OperationId, section: Section) -> Result<(), Failure> {
+        self.abandon();
+        self.backup.admit_store(operation, section)?;
+        if self
+            .handover
+            .outcome(operation, Some(section.topic))
+            .map_err(unavailable)?
+            .is_some()
+        {
+            return Err(Failure::Invalid(
+                "the operation stored the section before".into(),
+            ));
+        }
+        let start = End::start(section.topic);
+        self.storing = Some(FileStoring {
+            section,
+            fold: Fold::new(start),
+            batch: Batch {
+                operation,
+                topic: section.topic,
+                number: 0,
+                after: start,
+                entries: Vec::new(),
+                end: None,
+            },
+            bytes: 0,
+            pending: None,
+            last: None,
+            stored: None,
+        });
+        Ok(())
+    }
+
+    fn store(&mut self, record: Record) -> Result<(), Failure> {
+        let storing = self.storing.as_mut().ok_or(Failure::Unavailable)?;
+        if storing.pending.is_some() {
+            return Err(Failure::Unavailable);
+        }
+        let invalid = |error: &dyn std::fmt::Display| Failure::Invalid(error.to_string());
+        match record.body {
+            Some(record::Body::Entry(entry)) => {
+                let entry = section::Entry::from_record(entry).map_err(|error| invalid(&error))?;
+                storing
+                    .fold
+                    .check(&entry)
+                    .map_err(|error| invalid(&error))?;
+                let encoded = postcard::experimental::serialized_size(&entry).unwrap();
+                storing.bytes = storing.bytes.saturating_add(encoded as u64);
+                storing.batch.entries.push(entry);
+                if storing.bytes >= self.batching.batch_bytes {
+                    storing.end_batch(None);
+                }
+            }
+            Some(record::Body::SectionEnd(end)) => {
+                let end = Section::from_record(end).map_err(|error| invalid(&error))?;
+                if end != storing.section || storing.fold.end() != end.end {
+                    return Err(Failure::Invalid(
+                        "the section does not end at its end".into(),
+                    ));
+                }
+                storing.end_batch(Some(end.end));
+            }
+            _ => return Err(Failure::Invalid("a record out of place".into())),
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<Handing, Failure> {
+        let storing = self.storing.as_mut().ok_or(Failure::Unavailable)?;
+        if storing.pending.is_none() && storing.last.is_none() {
+            return Ok(Handing::Open);
+        }
+        let handing = storing.hand_over(&mut *self.handover, self.batching);
+        match &handing {
+            Ok(Handing::Stored) => self.storing = None,
+            Err(Failure::Refused(_)) => self.abandon(),
+            _ => {}
+        }
+        handing
+    }
+
+    fn begin_finish(&mut self, operation: OperationId) -> Result<(), Failure> {
+        self.abandon();
+        self.backup.admit_finish(operation)?;
+        self.handover.put_finish(operation).map_err(unavailable)
+    }
+
+    fn finished(&mut self, operation: OperationId) -> Result<Option<BackupAnswer>, Failure> {
+        let answer = match self
+            .handover
+            .outcome(operation, None)
+            .map_err(unavailable)?
+        {
+            Some(Outcome::Finished) => Ok(BackupAnswer::Finished),
+            Some(Outcome::FinishRefused { reason }) => Err(Failure::Refused(reason)),
+            _ => return Ok(None),
+        };
+        self.handover.clear().map_err(unavailable)?;
+        answer.map(Some)
+    }
+
+    fn abandon(&mut self) {
+        if let Some(storing) = self.storing.take() {
+            let _ = self
+                .handover
+                .remove(storing.batch.operation, storing.section.topic, u64::MAX);
+        }
+    }
+}
+
+fn unavailable(_: StorageError) -> Failure {
+    Failure::Unavailable
+}
+
+impl FileStoring {
+    fn hand_over(
+        &mut self,
+        handover: &mut dyn Handover,
+        batching: Batching,
+    ) -> Result<Handing, Failure> {
+        let (operation, topic) = (self.batch.operation, self.section.topic);
+        match handover
+            .outcome(operation, Some(topic))
+            .map_err(unavailable)?
+        {
+            Some(Outcome::Stored { number, .. }) => {
+                handover
+                    .remove(operation, topic, number)
+                    .map_err(unavailable)?;
+                self.stored = Some(number);
+            }
+            Some(Outcome::Refused { reason, .. }) => return Err(Failure::Refused(reason)),
+            _ => {}
+        }
+        if let Some(batch) = &self.pending {
+            let waiting = handover.waiting().map_err(unavailable)?;
+            if waiting >= batching.incoming_bytes {
+                return Ok(Handing::Waiting {
+                    stored: self.stored,
+                });
+            }
+            handover.put(batch).map_err(unavailable)?;
+            self.pending = None;
+        }
+        Ok(match self.last {
+            Some(last) if self.stored >= Some(last) => Handing::Stored,
+            Some(_) => Handing::Waiting {
+                stored: self.stored,
+            },
+            None => Handing::Open,
+        })
+    }
+
+    fn end_batch(&mut self, end: Option<End>) {
+        let next = Batch {
+            operation: self.batch.operation,
+            topic: self.batch.topic,
+            number: self.batch.number + 1,
+            after: self.fold.end(),
+            entries: Vec::new(),
+            end: None,
+        };
+        let mut ended = std::mem::replace(&mut self.batch, next);
+        if end.is_some() {
+            self.last = Some(ended.number);
+        }
+        ended.end = end;
+        self.bytes = 0;
+        self.pending = Some(ended);
+    }
 }

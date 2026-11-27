@@ -1,0 +1,37 @@
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use taipe_roles::backup::{Answer, Channel};
+use taipe_roles::ingest::backup::{Request, Service};
+
+/// A channel whose calls the ingest worker's `service` answers as they are
+/// made.
+pub struct Direct<'s> {
+    pub service: &'s mut dyn Service,
+    answers: VecDeque<Answer>,
+}
+
+impl<'s> Direct<'s> {
+    pub fn new(service: &'s mut dyn Service) -> Self {
+        Self {
+            service,
+            answers: VecDeque::new(),
+        }
+    }
+}
+
+impl Channel for Direct<'_> {
+    fn call(&mut self, request: Request) -> Result<(), taipe_ipc::Error> {
+        let answer = match request {
+            Request::Store(store) => Answer::Store(Ok(self.service.store(store))),
+            Request::Finish(finish) => Answer::Finish(Ok(self.service.finish(finish))),
+            Request::Train(train) => Answer::Train(Ok(self.service.train(train))),
+        };
+        self.answers.push_back(answer);
+        Ok(())
+    }
+
+    fn answer(&mut self, _: Instant) -> Option<Answer> {
+        self.answers.pop_front()
+    }
+}

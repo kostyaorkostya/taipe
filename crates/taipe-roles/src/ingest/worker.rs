@@ -113,10 +113,10 @@ pub struct Worker<'a> {
 }
 
 /// The channels the ingest worker serves outside restore mode: its front's,
-/// and the backup server's when one runs.
+/// and the backup server's when one runs, with the longest frame it carries.
 pub struct Channels<'s> {
     pub front: &'s mut dyn Stream,
-    pub backup: Option<&'s mut dyn Stream>,
+    pub backup: Option<(&'s mut dyn Stream, usize)>,
 }
 
 /// The peer at the other end of one of the ingest worker's channels.
@@ -359,9 +359,9 @@ impl<'a> Worker<'a> {
         let mut server = Server::new(clock);
         let on = |peer| move |error| ServeError::new(Some(peer), error);
         let (front_share, backup) = match channels.backup {
-            Some(backup) => {
+            Some((backup, frame)) => {
                 let (front, part) = self.backup_share.shares();
-                (front, Some((backup, part)))
+                (front, Some((backup, part, frame)))
             }
             None => (Share::WHOLE, None),
         };
@@ -369,8 +369,8 @@ impl<'a> Worker<'a> {
             .channel::<Ingest>(channels.front, incarnation, front_share, None, max_frame)
             .map_err(on(Peer::Front))?;
         let backup = backup
-            .map(|(backup, share)| {
-                server.channel::<Backup>(backup, incarnation, share, None, max_frame)
+            .map(|(backup, share, frame)| {
+                server.channel::<Backup>(backup, incarnation, share, None, frame)
             })
             .transpose()
             .map_err(on(Peer::Backup))?;
@@ -1153,7 +1153,9 @@ impl backup::Service for Restoring<'_, '_> {
 
 impl Tick for Restoring<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        self.worker.tick_alone(now);
+        if let Some(synced) = self.worker.sync_at(now) {
+            synced.report();
+        }
         Ok(())
     }
 

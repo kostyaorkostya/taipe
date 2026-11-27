@@ -1,0 +1,1192 @@
+use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use taipe_backup::Convert;
+use taipe_core::index::Timestamp;
+use taipe_core::log::conformance::{push, section_of, stream};
+use taipe_core::log::section::Section;
+use taipe_core::log::{LogWrite, MemoryLog, MemoryLogs, StorageError, TopicId, Trainable};
+use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
+use taipe_core::search::MemoryReaders;
+use taipe_ipc::{IncarnationId, PollClient};
+use taipe_proto::backup::v1::{Record, record};
+use taipe_roles::backup::{
+    Answer, Backup, Batching, Channel, Connection, Finishing, InFlight, Next, RequestId, Storing,
+};
+use taipe_roles::handover::MemoryHandover;
+use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Ended, Request, Store, Stored};
+use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Train, TrainError, Worker};
+use taipe_wire::admin::Reason;
+use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
+
+const TOPIC: TopicId = TopicId([1; 16]);
+const OTHER: TopicId = TopicId([2; 16]);
+const OPERATION: OperationId = OperationId([8; 16]);
+const TIMEOUT: Duration = Duration::from_secs(30);
+const KIB: u64 = 1 << 10;
+
+/// A channel that holds every call until the test answers it.
+#[derive(Default)]
+struct Fake {
+    calls: Vec<Request>,
+    answers: VecDeque<Answer>,
+    answered: usize,
+}
+
+impl Fake {
+    /// Answers the oldest call not yet answered with `answer`.
+    fn answer(&mut self, answer: Answer) {
+        assert!(self.answered < self.calls.len(), "no call to answer");
+        self.answered += 1;
+        self.answers.push_back(answer);
+    }
+
+    /// Answers the oldest call not yet answered as an honest worker would,
+    /// with `trainable` bytes for a store.
+    fn answer_next(&mut self, trainable: u64) {
+        let answer = match &self.calls[self.answered] {
+            Request::Store(store) => stored(trainable, store.ends.then_some(Ended::InPlace)),
+            Request::Finish(_) => Answer::Finish(Ok(Ok(()))),
+            Request::Train(_) => Answer::Train(Ok(Ok(None))),
+        };
+        self.answer(answer);
+    }
+
+    fn unanswered(&self) -> usize {
+        self.calls.len() - self.answered
+    }
+}
+
+impl Channel for Fake {
+    fn call(&mut self, request: Request) -> Result<(), taipe_ipc::Error> {
+        self.calls.push(request);
+        Ok(())
+    }
+
+    fn answer(&mut self, _: Instant) -> Option<Answer> {
+        self.answers.pop_front()
+    }
+}
+
+/// Returns the instant just before `at`.
+fn just_before(at: Instant) -> Instant {
+    at.checked_sub(Duration::from_nanos(1)).unwrap()
+}
+
+fn stored(trainable: u64, ended: Option<Ended>) -> Answer {
+    Answer::Store(Ok(Ok(Stored {
+        trainable: Some(Trainable {
+            bytes: trainable,
+            trained: 0,
+        }),
+        ended,
+    })))
+}
+
+/// Returns the records of a section of `topic` with `count` entries of
+/// `len` bytes, its end last, and the section.
+fn section(topic: TopicId, count: usize, len: usize) -> (Vec<Record>, Section) {
+    let mut log = MemoryLog::new(topic);
+    let lines: Vec<String> = (0..count)
+        .map(|n| format!("{n:08} {}\n", "x".repeat(len.saturating_sub(10))))
+        .collect();
+    if !lines.is_empty() {
+        push(&mut log, &stream(1, "a"), "h", &lines);
+    }
+    let section = Section {
+        topic,
+        end: LogWrite::end(&log).unwrap(),
+    };
+    let mut records: Vec<Record> = section_of(&log)
+        .into_iter()
+        .map(|entry| Record {
+            body: Some(record::Body::Entry(entry.into_record())),
+        })
+        .collect();
+    records.push(Record {
+        body: Some(record::Body::SectionEnd(section.into_record())),
+    });
+    (records, section)
+}
+
+/// A store and what it runs against.
+struct Run {
+    in_flight: InFlight,
+    channel: Fake,
+    storing: Storing,
+    records: VecDeque<Record>,
+    batching: Batching,
+}
+
+impl Run {
+    fn new(batching: Batching, records: Vec<Record>, section: Section, now: Instant) -> Self {
+        let mut in_flight = InFlight::new(batching);
+        let id = in_flight.request_id();
+        let storing = Storing::new(
+            id,
+            OPERATION,
+            section,
+            Ok(()),
+            batching.batch_bytes,
+            TIMEOUT,
+        );
+        let _ = now;
+        Self {
+            in_flight,
+            channel: Fake::default(),
+            storing,
+            records: records.into(),
+            batching,
+        }
+    }
+
+    /// Takes the answers that arrived and the records the store wants, as
+    /// the connection does, at `now`, checking the budget throughout.
+    fn step(&mut self, now: Instant) {
+        self.take(now);
+        while self.storing.wants_record(&self.in_flight)
+            && let Some(record) = self.records.pop_front()
+        {
+            self.storing.record(record, &mut self.in_flight, now);
+            self.in_flight.send(&mut self.channel).unwrap();
+            self.storing.notice(&self.in_flight, now);
+            self.check_budget();
+        }
+        self.storing.notice(&self.in_flight, now);
+    }
+
+    fn take(&mut self, now: Instant) {
+        for (id, answer) in self.in_flight.take(&mut self.channel, now) {
+            assert_eq!(id, self.storing.id());
+            self.storing.answered(answer, &mut self.in_flight);
+        }
+        self.in_flight.send(&mut self.channel).unwrap();
+        self.storing.notice(&self.in_flight, now);
+        self.check_budget();
+    }
+
+    fn check_budget(&self) {
+        let unanswered = self.in_flight.unanswered();
+        assert_eq!(unanswered, self.channel.unanswered());
+        assert!(
+            self.in_flight.bytes() <= self.batching.in_flight_bytes || unanswered == 1,
+            "{} bytes in {unanswered} calls",
+            self.in_flight.bytes()
+        );
+        assert!(unanswered <= self.batching.max_calls());
+    }
+
+    fn outcome(&mut self, now: Instant) -> Option<Result<BackupAnswer, Failure>> {
+        self.storing.outcome(&mut self.in_flight, now)
+    }
+}
+
+fn stores(channel: &Fake) -> Vec<&Store> {
+    channel
+        .calls
+        .iter()
+        .filter_map(|call| match call {
+            Request::Store(store) => Some(store),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_calls_length_is_its_frames_with_room_for_the_longest_id() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let mut run = Run::new(Batching::default(), records, section, Instant::now());
+    run.step(Instant::now());
+    let store = stores(&run.channel)[0].clone();
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let mut client =
+        PollClient::<Protocol>::new(ours, None, IncarnationId([0; 32]), 1 << 24).unwrap();
+    let request = Request::Store(store.clone());
+    let pending = client.call(store).unwrap();
+    assert_eq!(
+        InFlight::encoded_len(&request),
+        pending.frame_len() as u64 + 9,
+        "the first call's id takes one byte of the ten counted"
+    );
+}
+
+#[test]
+fn a_batch_ends_before_the_entry_that_would_take_its_call_past_batch_bytes() {
+    let (records, section) = section(TOPIC, 40, 300);
+    let batching = Batching {
+        batch_bytes: 2 * KIB,
+        in_flight_bytes: 1 << 30,
+    };
+    let now = Instant::now();
+    let mut run = Run::new(batching, records, section, now);
+    run.step(now);
+    let calls = stores(&run.channel);
+    assert!(calls.len() > 3, "{} calls", calls.len());
+    assert!(calls[0].opens == Some(section) && calls[1..].iter().all(|call| call.opens.is_none()));
+    assert!(calls.last().unwrap().ends && calls[..calls.len() - 1].iter().all(|call| !call.ends));
+    for pair in calls.windows(2) {
+        let len = InFlight::encoded_len(&Request::Store(pair[0].clone()));
+        assert!(len <= batching.batch_bytes, "{len}");
+        let mut longer = pair[0].clone();
+        longer.entries.push(pair[1].entries[0].clone());
+        let longer = InFlight::encoded_len(&Request::Store(longer));
+        assert!(longer > batching.batch_bytes, "{longer} would have fit");
+    }
+    let entries: usize = calls.iter().map(|call| call.entries.len()).sum();
+    assert_eq!(entries, 40);
+}
+
+#[test]
+fn an_entry_that_alone_passes_batch_bytes_is_a_call_of_its_own() {
+    let (records, section) = section(TOPIC, 3, 3000);
+    let batching = Batching {
+        batch_bytes: 2 * KIB,
+        in_flight_bytes: 1 << 30,
+    };
+    let now = Instant::now();
+    let mut run = Run::new(batching, records, section, now);
+    run.step(now);
+    let counts: Vec<usize> = stores(&run.channel)
+        .iter()
+        .map(|call| call.entries.len())
+        .collect();
+    assert_eq!(counts, [1, 1, 1]);
+}
+
+#[test]
+fn calls_in_flight_never_pass_the_budget_and_two_wait_while_the_worker_is_slower() {
+    let (records, section) = section(TOPIC, 200, 300);
+    let batching = Batching {
+        batch_bytes: 4 * KIB,
+        in_flight_bytes: 16 * KIB,
+    };
+    let mut now = Instant::now();
+    let mut run = Run::new(batching, records, section, now);
+    let mut most = 0;
+    loop {
+        run.step(now);
+        most = most.max(run.in_flight.unanswered());
+        if let Some(answer) = run.outcome(now) {
+            assert_eq!(answer, Ok(BackupAnswer::Stored));
+            break;
+        }
+        now += Duration::from_millis(10);
+        run.channel.answer_next(0);
+    }
+    assert!(most >= 2, "at most {most} calls waited");
+    assert!(run.channel.calls.len() > 10);
+}
+
+#[test]
+fn at_the_least_budget_two_calls_wait_while_each_fits_batch_bytes() {
+    let (records, section) = section(TOPIC, 60, 300);
+    let batching = Batching {
+        batch_bytes: 4 * KIB,
+        in_flight_bytes: 8 * KIB,
+    };
+    let now = Instant::now();
+    let mut run = Run::new(batching, records, section, now);
+    run.step(now);
+    assert_eq!(run.in_flight.unanswered(), 2);
+    assert!(
+        run.storing.deadline().is_some(),
+        "the third call waits for room"
+    );
+}
+
+const NARROW: Batching = Batching {
+    batch_bytes: 4 * KIB,
+    in_flight_bytes: 8 * KIB,
+};
+
+/// Returns how many entries of 300 bytes a call of [`NARROW`] holds.
+fn per_call() -> usize {
+    let (records, section) = section(TOPIC, 40, 300);
+    let wide = Batching {
+        in_flight_bytes: 1 << 30,
+        ..NARROW
+    };
+    let now = Instant::now();
+    let mut run = Run::new(wide, records, section, now);
+    run.step(now);
+    stores(&run.channel)[0].entries.len()
+}
+
+/// Returns a run of four full calls and a last of one entry, whose first two
+/// fill the budget, so that the third waits for room.
+fn filled(now: Instant) -> Run {
+    let (records, section) = section(TOPIC, 4 * per_call() + 1, 300);
+    Run::new(NARROW, records, section, now)
+}
+
+#[test]
+fn a_worker_that_answers_nothing_fails_a_store_waiting_for_room_30_s_after_the_wait_began() {
+    let start = Instant::now();
+    let mut run = filled(start);
+    run.step(start);
+    let held = start;
+    assert_eq!(run.storing.deadline(), Some(held + TIMEOUT));
+    let before = just_before(held + TIMEOUT);
+    run.step(before);
+    assert_eq!(run.outcome(before), None);
+    assert!(!run.storing.wants_record(&run.in_flight));
+    let at = held + TIMEOUT;
+    assert_eq!(run.outcome(at), None, "answered after the section end");
+    assert!(run.storing.wants_record(&run.in_flight), "drains");
+    let sent = run.channel.calls.len();
+    run.step(at);
+    assert_eq!(run.channel.calls.len(), sent, "no call after the failure");
+    assert_eq!(run.outcome(at), Some(Err(Failure::Unavailable)));
+}
+
+#[test]
+fn a_worker_that_answers_nothing_fails_a_store_30_s_after_its_section_end() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let start = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, start);
+    let ended = start + Duration::from_secs(7);
+    run.step(ended);
+    assert_eq!(run.storing.deadline(), Some(ended + TIMEOUT));
+    assert_eq!(run.outcome(just_before(ended + TIMEOUT)), None);
+    assert_eq!(
+        run.outcome(ended + TIMEOUT),
+        Some(Err(Failure::Unavailable))
+    );
+}
+
+#[test]
+fn a_store_ending_from_records_sent_during_a_hold_is_bounded_from_the_holds_start() {
+    for drained in [false, true] {
+        let start = Instant::now();
+        let mut run = filled(start);
+        run.step(start);
+        assert!(!run.storing.wants_record(&run.in_flight));
+        let freed = start + Duration::from_secs(20);
+        run.channel.answer_next(0);
+        run.channel.answer_next(0);
+        if drained {
+            run.take(freed);
+            run.storing.drained();
+        }
+        run.step(freed);
+        assert!(
+            !run.storing.wants_record(&run.in_flight),
+            "the end is taken"
+        );
+        let bound = if drained { freed } else { start } + TIMEOUT;
+        assert_eq!(run.storing.deadline(), Some(bound), "drained: {drained}");
+    }
+}
+
+#[test]
+fn a_hold_after_the_section_end_does_not_move_the_bound() {
+    let start = Instant::now();
+    let mut run = filled(start);
+    run.step(start);
+    assert!(run.storing.deadline().is_some(), "held");
+    let freed = start + Duration::from_secs(29);
+    run.channel.answer_next(0);
+    run.channel.answer_next(0);
+    run.step(freed);
+    assert!(
+        !run.storing.wants_record(&run.in_flight),
+        "the end is taken"
+    );
+    assert!(run.in_flight.holds(run.storing.id()), "the last call waits");
+    assert_eq!(run.storing.deadline(), Some(start + TIMEOUT));
+}
+
+#[test]
+fn a_store_is_stored_only_once_the_training_it_made_due_ends() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    run.channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
+    run.take(now);
+    assert!(
+        matches!(
+            &run.channel.calls[1],
+            Request::Train(Train {
+                topic: TOPIC,
+                trained: 0,
+                ..
+            })
+        ),
+        "{:?}",
+        run.channel.calls
+    );
+    assert!(run.in_flight.trains(TOPIC));
+    assert_eq!(run.outcome(now), None);
+    let later = just_before(now + TIMEOUT);
+    assert_eq!(run.outcome(later), None);
+    run.channel.answer(Answer::Train(Ok(Ok(None))));
+    run.take(later);
+    assert_eq!(run.outcome(later), Some(Ok(BackupAnswer::Stored)));
+}
+
+#[test]
+fn a_store_waiting_only_on_a_training_never_answered_fails_30_s_after_its_section_end() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    run.channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
+    run.take(now);
+    assert_eq!(run.outcome(just_before(now + TIMEOUT)), None);
+    assert_eq!(run.outcome(now + TIMEOUT), Some(Err(Failure::Unavailable)));
+}
+
+#[test]
+fn a_store_below_the_training_threshold_asks_for_none() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    run.channel.answer(stored(255 * KIB, Some(Ended::Restored)));
+    run.take(now);
+    assert_eq!(run.outcome(now), Some(Ok(BackupAnswer::Stored)));
+    assert_eq!(run.channel.calls.len(), 1);
+}
+
+#[test]
+fn a_store_answers_with_its_first_failure() {
+    let refused = Answer::Store(Ok(Err(BackupError::Refused("first".into()))));
+    let then = || {
+        Answer::Store(Ok(Err(BackupError::Refused(
+            "the call continues no section".into(),
+        ))))
+    };
+    let cases = [
+        (refused, Failure::Refused("first".into())),
+        (
+            Answer::Store(Ok(Err(BackupError::Storage("disk".into())))),
+            Failure::Unavailable,
+        ),
+        (
+            Answer::Store(Err(taipe_ipc::Error::Closed)),
+            Failure::Unavailable,
+        ),
+    ];
+    for (first, failure) in cases {
+        let now = Instant::now();
+        let mut run = filled(now);
+        run.step(now);
+        let sent = run.channel.calls.len();
+        assert!(sent >= 2 && run.in_flight.holds(run.storing.id()));
+        run.channel.answer(first);
+        run.channel.answer(then());
+        run.step(now);
+        assert_eq!(run.channel.calls.len(), sent, "nothing more is sent");
+        assert!(!stores(&run.channel).iter().any(|call| call.ends));
+        assert_eq!(run.outcome(now), Some(Err(failure)));
+    }
+}
+
+#[test]
+fn a_last_call_answered_without_an_end_fails_the_store() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    run.channel.answer(stored(0, None));
+    run.take(now);
+    assert_eq!(run.outcome(now), Some(Err(Failure::Unavailable)));
+}
+
+#[test]
+fn a_store_refused_before_its_records_takes_them_and_answers_its_refusal() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let mut in_flight = InFlight::new(Batching::default());
+    let id = in_flight.request_id();
+    let refused = Err(Failure::NoSuchOperation);
+    let mut storing = Storing::new(id, OPERATION, section, refused, 1 << 20, TIMEOUT);
+    let now = Instant::now();
+    for record in records {
+        assert_eq!(storing.outcome(&mut in_flight, now), None);
+        assert!(storing.wants_record(&in_flight));
+        storing.record(record, &mut in_flight, now);
+    }
+    assert!(!storing.wants_record(&in_flight));
+    assert_eq!(
+        storing.outcome(&mut in_flight, now),
+        Some(Err(Failure::NoSuchOperation))
+    );
+    assert_eq!(in_flight.unanswered(), 0);
+}
+
+#[test]
+fn records_no_log_would_store_fail_the_store_as_invalid() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut swapped = records.clone();
+    swapped.swap(0, 1);
+    let mut wrong_end = records.clone();
+    let (_, other) = self::section(TOPIC, 2, 100);
+    *wrong_end.last_mut().unwrap() = Record {
+        body: Some(record::Body::SectionEnd(other.into_record())),
+    };
+    for records in [swapped, wrong_end] {
+        let mut run = Run::new(Batching::default(), records, section, now);
+        run.step(now);
+        assert!(matches!(run.outcome(now), Some(Err(Failure::Invalid(_)))));
+        assert!(!stores(&run.channel).iter().any(|call| call.ends));
+    }
+}
+
+/// Returns a ledger of [`NARROW`] holding a one-entry store of `OTHER`,
+/// and a store of `TOPIC`, of `count` entries of `len` bytes, with the
+/// records it has yet to take.
+fn other_then_topic(
+    now: Instant,
+    count: usize,
+    len: usize,
+) -> (InFlight, Fake, Storing, std::vec::IntoIter<Record>) {
+    let mut in_flight = InFlight::new(NARROW);
+    let mut channel = Fake::default();
+    let (records, other) = section(OTHER, 1, 100);
+    let id = in_flight.request_id();
+    let mut first = Storing::new(id, OPERATION, other, Ok(()), NARROW.batch_bytes, TIMEOUT);
+    for record in records {
+        first.record(record, &mut in_flight, now);
+    }
+    in_flight.send(&mut channel).unwrap();
+    let (records, section) = section(TOPIC, count, len);
+    let id = in_flight.request_id();
+    let storing = Storing::new(id, OPERATION, section, Ok(()), NARROW.batch_bytes, TIMEOUT);
+    (in_flight, channel, storing, records.into_iter())
+}
+
+#[test]
+fn a_training_ready_after_a_held_batch_waits_behind_it() {
+    let now = Instant::now();
+    let (mut in_flight, mut channel, mut storing, mut records) = other_then_topic(now, 4, 5000);
+    while !in_flight.holds(storing.id()) {
+        storing.record(records.next().unwrap(), &mut in_flight, now);
+        in_flight.send(&mut channel).unwrap();
+    }
+    let held = channel.calls.len();
+    channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
+    in_flight.take(&mut channel, now);
+    in_flight.send(&mut channel).unwrap();
+    assert_eq!(channel.calls.len(), held, "the training does not overtake");
+    assert!(in_flight.holds_train(OTHER));
+    channel.answer_next(0);
+    in_flight.take(&mut channel, now);
+    in_flight.send(&mut channel).unwrap();
+    assert!(matches!(channel.calls[held], Request::Store(_)));
+    assert!(matches!(
+        channel.calls[held + 1],
+        Request::Train(Train { topic: OTHER, .. })
+    ));
+}
+
+#[test]
+fn a_training_ready_before_a_batch_goes_first() {
+    let now = Instant::now();
+    let (mut in_flight, mut channel, mut storing, mut records) =
+        other_then_topic(now, 4 * per_call() + 1, 300);
+    let sent = channel.calls.len();
+    channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
+    in_flight.take(&mut channel, now);
+    while channel.calls.len() < sent + 2 {
+        storing.record(records.next().unwrap(), &mut in_flight, now);
+        in_flight.send(&mut channel).unwrap();
+    }
+    assert!(matches!(
+        channel.calls[sent],
+        Request::Train(Train { topic: OTHER, .. })
+    ));
+    assert!(matches!(channel.calls[sent + 1], Request::Store(_)));
+}
+
+#[test]
+fn a_topic_that_failed_training_trains_again_at_the_first_threshold_once_a_section_opens() {
+    let now = Instant::now();
+    let mut in_flight = InFlight::new(Batching::default());
+    let mut channel = Fake::default();
+    let (records, section) = section(TOPIC, 3, 100);
+    let store = |in_flight: &mut InFlight, channel: &mut Fake, trainable: u64| {
+        let id = in_flight.request_id();
+        let mut storing = Storing::new(id, OPERATION, section, Ok(()), 1 << 20, TIMEOUT);
+        for record in records.clone() {
+            storing.record(record, in_flight, now);
+        }
+        in_flight.send(channel).unwrap();
+        channel.answer(stored(trainable, None));
+        in_flight.take(channel, now);
+        in_flight.send(channel).unwrap();
+    };
+    store(&mut in_flight, &mut channel, 300 * KIB);
+    assert!(matches!(channel.calls.last(), Some(Request::Train(_))));
+    channel.answer(Answer::Train(Ok(Err(TrainError::Refused(
+        "too alike".into(),
+    )))));
+    in_flight.take(&mut channel, now);
+    in_flight.send(&mut channel).unwrap();
+    assert!(!in_flight.trains(TOPIC));
+    store(&mut in_flight, &mut channel, 300 * KIB);
+    assert!(
+        matches!(channel.calls.last(), Some(Request::Train(_))),
+        "the failure was forgotten when the section opened"
+    );
+}
+
+#[test]
+fn unread_answers_never_pass_the_most_calls_with_small_sections_trainings_and_orphans() {
+    let batching = Batching {
+        batch_bytes: 4 * KIB,
+        in_flight_bytes: 16 * KIB,
+    };
+    let mut in_flight = InFlight::new(batching);
+    let mut channel = Fake::default();
+    let mut now = Instant::now();
+    for round in 0..40 {
+        let topic = TopicId([u8::try_from(round % 7).unwrap() + 1; 16]);
+        let (records, section) = section(topic, 2, 100);
+        let id = in_flight.request_id();
+        let mut storing = Storing::new(
+            id,
+            OPERATION,
+            section,
+            Ok(()),
+            batching.batch_bytes,
+            TIMEOUT,
+        );
+        for record in records {
+            if !storing.wants_record(&in_flight) {
+                break;
+            }
+            storing.record(record, &mut in_flight, now);
+            in_flight.send(&mut channel).unwrap();
+        }
+        if round < 10 && channel.unanswered() > 0 {
+            channel.answer_next(300 * KIB);
+        }
+        for (_, answer) in in_flight.take(&mut channel, now) {
+            storing.answered(answer, &mut in_flight);
+        }
+        now += TIMEOUT;
+        let _ = storing.outcome(&mut in_flight, now);
+        storing.abandon(&mut in_flight);
+        assert!(channel.unanswered() <= batching.max_calls());
+        assert_eq!(channel.unanswered(), in_flight.unanswered());
+    }
+    assert_eq!(channel.unanswered(), batching.max_calls());
+    assert!(
+        channel
+            .calls
+            .iter()
+            .any(|call| matches!(call, Request::Train(_)))
+    );
+}
+
+#[test]
+fn a_finish_is_answered_from_the_workers_answer_or_fails_30_s_after_it_was_asked() {
+    let now = Instant::now();
+    let answers = [
+        (Answer::Finish(Ok(Ok(()))), Ok(BackupAnswer::Finished)),
+        (
+            Answer::Finish(Ok(Err(BackupError::Refused("no".into())))),
+            Err(Failure::Refused("no".into())),
+        ),
+        (
+            Answer::Finish(Ok(Err(BackupError::Storage("disk".into())))),
+            Err(Failure::Unavailable),
+        ),
+        (
+            Answer::Finish(Err(taipe_ipc::Error::Closed)),
+            Err(Failure::Unavailable),
+        ),
+    ];
+    for (answer, expected) in answers {
+        let mut in_flight = InFlight::new(Batching::default());
+        let mut channel = Fake::default();
+        let id = in_flight.request_id();
+        let mut finishing = Finishing::new(id, OPERATION, &mut in_flight, now, TIMEOUT);
+        in_flight.send(&mut channel).unwrap();
+        assert_eq!(finishing.outcome(&mut in_flight, now), None);
+        channel.answer(answer);
+        for (_, answer) in in_flight.take(&mut channel, now) {
+            finishing.answered(answer);
+        }
+        assert_eq!(finishing.outcome(&mut in_flight, now), Some(expected));
+    }
+    let mut in_flight = InFlight::new(Batching::default());
+    let id = in_flight.request_id();
+    let mut finishing = Finishing::new(id, OPERATION, &mut in_flight, now, TIMEOUT);
+    in_flight.send(&mut Fake::default()).unwrap();
+    assert_eq!(finishing.deadline(), now + TIMEOUT);
+    assert_eq!(
+        finishing.outcome(&mut in_flight, just_before(now + TIMEOUT)),
+        None
+    );
+    assert_eq!(
+        finishing.outcome(&mut in_flight, now + TIMEOUT),
+        Some(Err(Failure::Unavailable))
+    );
+}
+
+#[test]
+fn a_training_readied_after_the_hang_up_ends_unsent() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    run.in_flight.hang_up();
+    run.channel.answer(stored(300 * KIB, Some(Ended::Restored)));
+    run.take(now);
+    assert_eq!(run.channel.calls.len(), 1);
+    assert!(!run.in_flight.trains(TOPIC));
+    assert_eq!(run.outcome(now), Some(Ok(BackupAnswer::Stored)));
+}
+
+#[test]
+fn request_ids_differ() {
+    let mut in_flight = InFlight::new(Batching::default());
+    let first: RequestId = in_flight.request_id();
+    assert_ne!(first, in_flight.request_id());
+}
+
+#[test]
+fn the_most_calls_are_the_budget_over_batch_bytes_rounded_down_plus_one() {
+    let batching = |batch_bytes, in_flight_bytes| Batching {
+        batch_bytes,
+        in_flight_bytes,
+    };
+    assert_eq!(Batching::default().max_calls(), 5);
+    assert_eq!(batching(3, 10).max_calls(), 4);
+    assert_eq!(batching(5, 10).max_calls(), 3);
+}
+
+#[test]
+fn the_longest_call_is_a_full_batch_or_one_entry_with_the_envelope() {
+    let batching = Batching {
+        batch_bytes: 1000,
+        in_flight_bytes: 2000,
+    };
+    assert_eq!(batching.longest_call(10), 1000);
+    let long = batching.longest_call(5000);
+    assert!(long > 5000 && long < 5000 + 100, "{long}");
+}
+
+/// A connection served over the registry of an unarchiving of `TOPIC` at
+/// the end of [`section`]`(TOPIC, count, len)`, with the admin CLI's end.
+struct Served {
+    connection: Connection,
+    client: BackupClient,
+    in_flight: InFlight,
+    channel: Fake,
+    registry: MemoryRegistry,
+    readers: MemoryReaders,
+    records: Vec<Record>,
+    section: Section,
+    stop: Option<Instant>,
+}
+
+impl Served {
+    fn new(batching: Batching, count: usize, len: usize, now: Instant) -> Self {
+        let (records, section) = section(TOPIC, count, len);
+        let mut registry = MemoryRegistry::new();
+        let created = Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+        let archived = Change::ArchiveTopic {
+            id: TOPIC,
+            end: section.end,
+        };
+        registry.apply(archived, Timestamp(1)).unwrap();
+        registry
+            .begin(Operation::Unarchiving {
+                id: OPERATION,
+                topic: TOPIC,
+                end: section.end,
+            })
+            .unwrap();
+        Self {
+            connection: Connection::new(1 << 20, batching.batch_bytes, TIMEOUT, now),
+            client: BackupClient::new(1 << 20),
+            in_flight: InFlight::new(batching),
+            channel: Fake::default(),
+            registry,
+            readers: MemoryReaders::default(),
+            records,
+            section,
+            stop: None,
+        }
+    }
+
+    /// Sends a store of the section, with its first `records` records.
+    fn send_store(&mut self, records: usize) {
+        let section = self.section;
+        self.client
+            .send(OPERATION, BackupRequest::StoreSection { section })
+            .unwrap();
+        self.send_records(0..records);
+    }
+
+    fn send_records(&mut self, range: std::ops::Range<usize>) {
+        for record in &self.records[range] {
+            self.client.send_record(record).unwrap();
+        }
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        let mut out = Vec::new();
+        self.client.drain_output(&mut out);
+        self.connection.push(&out);
+    }
+
+    /// Steps the connection at `now`, after taking the answers that arrived
+    /// and before handing over what has room, as the driver does.
+    fn step(&mut self, now: Instant) -> Next {
+        for (id, answer) in self.in_flight.take(&mut self.channel, now) {
+            self.connection.answered(id, answer, &mut self.in_flight);
+        }
+        self.in_flight.send(&mut self.channel).unwrap();
+        let mut reader = self.registry.reader();
+        let mut role = Backup::new(&mut self.readers, &mut reader);
+        let next = self
+            .connection
+            .step(&mut role, &mut self.in_flight, &mut self.channel, now)
+            .unwrap();
+        self.in_flight.send(&mut self.channel).unwrap();
+        next
+    }
+
+    fn stop(&mut self, now: Instant) {
+        let until = now + Duration::from_secs(5);
+        self.stop = Some(until);
+        self.connection.stop(&mut self.in_flight, until);
+        self.in_flight.hang_up();
+    }
+
+    /// Returns what the admin CLI has received.
+    fn events(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.connection.drain_output(&mut out);
+        self.client.push(&out);
+        let mut events = Vec::new();
+        while let Some(event) = self.client.next_event().unwrap() {
+            events.push(event);
+        }
+        events
+    }
+}
+
+fn answered(events: &[Event]) -> Vec<Result<BackupAnswer, Failure>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Answer { answer, .. } => Some(answer.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ended(events: &[Event]) -> Option<Reason> {
+    events.iter().find_map(|event| match event {
+        Event::End(reason) => Some(*reason),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_store_over_a_connection_is_answered_once_the_worker_stored_it() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let records = served.records.len();
+    served.send_store(records);
+    assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
+    assert_eq!(served.events(), []);
+    served.channel.answer_next(0);
+    assert!(matches!(served.step(now), Next::Wait { cli: true, .. }));
+    assert_eq!(answered(&served.events()), [Ok(BackupAnswer::Stored)]);
+}
+
+#[test]
+fn a_stop_while_a_store_ends_relays_an_answer_that_comes_within_the_hang_up() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    served.stop(now);
+    let Next::Wait { deadline, .. } = served.step(now) else {
+        panic!("ended before the answer");
+    };
+    assert_eq!(deadline, served.stop);
+    served.channel.answer_next(0);
+    assert!(matches!(
+        served.step(now + Duration::from_secs(4)),
+        Next::Ended
+    ));
+    let events = served.events();
+    assert_eq!(answered(&events), [Ok(BackupAnswer::Stored)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_stop_while_a_store_ends_answers_it_unavailable_at_the_hang_ups_end() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    served.stop(now);
+    let until = served.stop.unwrap();
+    assert!(matches!(served.step(just_before(until)), Next::Wait { .. }));
+    assert!(matches!(served.step(until), Next::Ended));
+    let events = served.events();
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_stop_while_a_store_takes_or_waits_for_room_answers_it_unavailable_at_once() {
+    for waiting in [false, true] {
+        let now = Instant::now();
+        let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+        let records = if waiting { served.records.len() } else { 2 };
+        served.send_store(records);
+        served.step(now);
+        served.stop(now);
+        assert!(
+            matches!(served.step(now), Next::Ended),
+            "waiting: {waiting}"
+        );
+        let events = served.events();
+        assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+        assert_eq!(ended(&events), Some(Reason::Shutdown));
+    }
+}
+
+#[test]
+fn a_connection_idle_between_requests_or_within_a_store_ends_30_s_after_it_was_last_heard() {
+    let now = Instant::now();
+    let mut idle = Served::new(Batching::default(), 3, 100, now);
+    assert!(matches!(
+        idle.step(just_before(now + TIMEOUT)),
+        Next::Wait { cli: true, .. }
+    ));
+    assert!(matches!(idle.step(now + TIMEOUT), Next::Ended));
+    assert_eq!(ended(&idle.events()), Some(Reason::Idle));
+
+    let mut storing = Served::new(Batching::default(), 3, 100, now);
+    storing.send_store(1);
+    let heard = now + Duration::from_secs(10);
+    storing.step(heard);
+    assert!(matches!(
+        storing.step(just_before(heard + TIMEOUT)),
+        Next::Wait { cli: true, .. }
+    ));
+    storing.step(heard + TIMEOUT);
+    let events = storing.events();
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Idle));
+}
+
+#[test]
+fn a_wait_for_room_does_not_count_as_the_admin_cli_idling() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    served.send_store(3 * per_call() + 1);
+    assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
+    let freed = now + Duration::from_secs(25);
+    served.channel.answer_next(0);
+    let Next::Wait {
+        cli: true,
+        deadline,
+    } = served.step(freed)
+    else {
+        panic!("takes records again");
+    };
+    assert_eq!(deadline, Some(freed + TIMEOUT));
+}
+
+#[test]
+fn an_answer_to_an_ended_requests_call_reaches_no_later_request() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let records = served.records.len();
+    served.send_store(records);
+    served.step(now);
+    assert_eq!(served.in_flight.unanswered(), 2);
+    served
+        .channel
+        .answer(Answer::Store(Ok(Err(BackupError::Refused("no".into())))));
+    served.step(now);
+    assert_eq!(
+        answered(&served.events()),
+        [Err(Failure::Refused("no".into()))]
+    );
+    served.send_store(records);
+    served.step(now);
+    let sent = served.channel.calls.len();
+    served.channel.answer(stored(0, Some(Ended::InPlace)));
+    served.step(now);
+    assert_eq!(
+        served.events(),
+        [],
+        "the orphan's answer is not the store's"
+    );
+    while served.channel.unanswered() > 0 {
+        assert_eq!(served.events(), []);
+        served.channel.answer_next(0);
+        served.step(now);
+    }
+    assert!(served.channel.calls.len() > sent);
+    assert_eq!(answered(&served.events()), [Ok(BackupAnswer::Stored)]);
+}
+
+#[test]
+fn a_finish_asked_before_a_stop_is_relayed_once_the_worker_answers() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.registry.end_operation().unwrap();
+    served
+        .registry
+        .begin(Operation::Restore { id: OPERATION })
+        .unwrap();
+    served
+        .client
+        .send(OPERATION, BackupRequest::FinishRestore)
+        .unwrap();
+    served.flush();
+    served.step(now);
+    assert!(matches!(served.channel.calls[..], [Request::Finish(_)]));
+    served.stop(now);
+    served.channel.answer_next(0);
+    assert!(matches!(served.step(now), Next::Ended));
+    let events = served.events();
+    assert_eq!(answered(&events), [Ok(BackupAnswer::Finished)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn a_connection_cut_short_in_a_store_ends_and_drops_its_waiting_calls() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    served.send_store(per_call() * 3 + 1);
+    served.step(now);
+    assert_eq!(served.in_flight.unanswered(), 2);
+    assert!(served.connection.eof().is_err());
+    assert!(matches!(served.step(now), Next::Ended));
+    served.channel.answer_next(0);
+    served.channel.answer_next(0);
+    for (_, answer) in served.in_flight.take(&mut served.channel, now) {
+        drop(answer);
+    }
+    served.in_flight.send(&mut served.channel).unwrap();
+    assert_eq!(served.channel.calls.len(), 2, "the waiting call is dropped");
+}
+
+#[path = "backup_server/direct.rs"]
+mod direct;
+
+/// The marker of a restore in progress, until it is removed.
+struct Marker(bool);
+
+impl RestoreMarker for Marker {
+    fn is_present(&self) -> Result<bool, StorageError> {
+        Ok(self.0)
+    }
+
+    fn remove(&mut self) -> Result<(), StorageError> {
+        self.0 = false;
+        Ok(())
+    }
+}
+
+fn worker_config() -> Config {
+    Config {
+        rules: Vec::new(),
+        sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
+    }
+}
+
+/// Stores `records` of `section` for the restore through `channel`, as
+/// the connection does, and returns the answer.
+fn restore_section(
+    channel: &mut dyn Channel,
+    records: Vec<Record>,
+    section: Section,
+    now: Instant,
+) -> Option<Result<BackupAnswer, Failure>> {
+    let mut in_flight = InFlight::new(Batching::default());
+    let id = in_flight.request_id();
+    let mut storing = Storing::new(id, OPERATION, section, Ok(()), 1 << 20, TIMEOUT);
+    for record in records {
+        storing.record(record, &mut in_flight, now);
+        in_flight.send(channel).unwrap();
+        for (_, answer) in in_flight.take(channel, now) {
+            storing.answered(answer, &mut in_flight);
+        }
+    }
+    storing.outcome(&mut in_flight, now)
+}
+
+/// Finishes the restore through `channel` and returns the answer.
+fn finish_restore(
+    channel: &mut dyn Channel,
+    now: Instant,
+) -> Option<Result<BackupAnswer, Failure>> {
+    let mut in_flight = InFlight::new(Batching::default());
+    let id = in_flight.request_id();
+    let mut finishing = Finishing::new(id, OPERATION, &mut in_flight, now, TIMEOUT);
+    in_flight.send(channel).unwrap();
+    for (_, answer) in in_flight.take(channel, now) {
+        finishing.answered(answer);
+    }
+    finishing.outcome(&mut in_flight, now)
+}
+
+#[test]
+fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let mut registry = MemoryRegistry::new();
+    let created = Change::CreateTopic {
+        id: TOPIC,
+        name: "topic".into(),
+    };
+    registry.apply(created, Timestamp(0)).unwrap();
+    registry
+        .begin(Operation::Restore { id: OPERATION })
+        .unwrap();
+    registry.end_replay().unwrap();
+    let mut logs = MemoryLogs::default();
+    let mut handover = MemoryHandover::default();
+    let mut marker = Marker(true);
+    let now = Instant::now();
+    {
+        let mut reader = registry.reader();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, worker_config())
+            .unwrap()
+            .restoring();
+        let mut service = worker.serving_restore(&mut marker);
+        let mut channel = direct::Direct::new(&mut service);
+        assert_eq!(
+            restore_section(&mut channel, records, section, now),
+            Some(Ok(BackupAnswer::Stored))
+        );
+    }
+    let mut reader = registry.reader();
+    let mut restarted = Worker::new(&mut logs, &mut reader, &mut handover, worker_config())
+        .unwrap()
+        .restoring();
+    let mut service = restarted.serving_restore(&mut marker);
+    let mut channel = direct::Direct::new(&mut service);
+    assert!(
+        matches!(
+            finish_restore(&mut channel, now),
+            Some(Err(Failure::Refused(_)))
+        ),
+        "finished by a worker that stored no section"
+    );
+    assert!(marker.0, "the marker stays");
+}

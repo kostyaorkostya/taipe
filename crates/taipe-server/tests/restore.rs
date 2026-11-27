@@ -11,7 +11,7 @@ use taipe_core::log::section::Section;
 use taipe_core::log::{self, IdentityId};
 use taipe_core::registry::{Audited, Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
-use taipe_sqlite::{SqliteRegistry, restoring_marker};
+use taipe_sqlite::{SqliteLog, SqliteRegistry, log_path, restoring_marker};
 use tempfile::TempDir;
 
 mod support;
@@ -360,4 +360,30 @@ async fn a_second_restore_after_one_of_an_empty_backup_is_refused_and_leaves_no_
         .filter(|name| !name.to_string_lossy().starts_with('.'))
         .collect();
     assert_eq!(logs, Vec::<std::ffi::OsString>::new());
+}
+
+#[compio::test]
+async fn a_restored_log_has_a_dictionary_once_its_section_passes_the_training_threshold() {
+    let source = TempDir::new().unwrap();
+    fs::create_dir(source.path().join("data")).unwrap();
+    register(source.path());
+    let server = Server::start_with_backup(source.path(), "");
+    ready(&server);
+    let mut collector = Collector::connect(&server).await;
+    let mut head = log::Head::empty(0);
+    for line in log::conformance::records(0, 700) {
+        head = collector
+            .append(head, std::str::from_utf8(&line).unwrap())
+            .await;
+    }
+    collector.finish().await;
+    let file = source.path().join("trainable.backup");
+    succeeded(&ran(admin(source.path()).arg("backup").arg(&file)));
+    drop(server);
+
+    let (dir, server) = restoring();
+    succeeded(&restore(dir.path(), &file));
+    drop(server);
+    let restored = SqliteLog::open(log_path(&dir.path().join("data"), support::TOPIC)).unwrap();
+    assert!(log::LogWrite::trainable(&restored).unwrap().trained > 0);
 }

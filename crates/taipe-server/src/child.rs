@@ -239,11 +239,12 @@ impl Child {
         let frame = self.config.ingest_frame();
         if self.mode == Mode::Restore {
             let mut backup = self.fds.take_stream(fds::BACKUP)?;
+            let backup_frame = self.config.backup_frame();
             crate::ingest_restoring(
                 self.config.into_ingest_worker(),
                 &mut backup,
                 self.incarnation,
-                frame,
+                backup_frame,
                 &SystemClock,
             )?;
             return Ok(());
@@ -257,7 +258,9 @@ impl Child {
         };
         let channels = ingest::Channels {
             front: &mut front,
-            backup: backup.as_mut().map(|backup| backup as &mut dyn Stream),
+            backup: backup
+                .as_mut()
+                .map(|backup| (backup as &mut dyn Stream, self.config.backup_frame())),
         };
         crate::ingest(
             self.config.into_ingest_worker(),
@@ -274,7 +277,7 @@ impl Child {
         let listener = self.fds.take_unix_listener(fds::LISTENER)?;
         let worker = self.fds.take_stream(fds::WORKER)?;
         let worker =
-            PollClient::<Backup>::new(worker, None, self.incarnation, self.config.ingest_frame())?;
+            PollClient::<Backup>::new(worker, None, self.incarnation, self.config.backup_frame())?;
         let ceiling = self.config.ingest.front.line_ceiling.get();
         crate::backup(
             &self.config.data,
@@ -283,6 +286,7 @@ impl Child {
             ceiling,
             self.config.backup,
             &self.control,
+            &SystemClock,
         )?;
         Ok(())
     }

@@ -60,6 +60,17 @@ impl Training {
         self.next()
     }
 
+    /// Returns whether `topic` waits to train or is training.
+    pub fn holds(&self, topic: TopicId) -> bool {
+        self.running == Some(topic) || self.waiting.contains(&topic)
+    }
+
+    /// Forgets `topic`'s failed trainings, as the worker does when it makes
+    /// or moves a log for it.
+    pub fn forget(&mut self, topic: TopicId) {
+        self.failed.remove(&topic);
+    }
+
     fn next(&mut self) -> Option<Train> {
         if self.running.is_some() {
             return None;
@@ -195,6 +206,24 @@ mod tests {
                 "{answer:?} backed off"
             );
         }
+    }
+
+    #[test]
+    fn a_topic_is_held_while_it_waits_or_trains() {
+        let mut training = Training::default();
+        assert!(!training.holds(A));
+        training.observe(A, trainable(MIB, 0));
+        training.observe(B, trainable(MIB, 0));
+        assert!(training.holds(A) && training.holds(B));
+        training.trained(A);
+        assert!(!training.holds(A) && training.holds(B));
+    }
+
+    #[test]
+    fn a_forgotten_failure_backs_off_no_more() {
+        let mut training = failed_once();
+        training.forget(A);
+        assert!(training.observe(A, trainable(300 * KIB, 0)).is_some());
     }
 
     #[test]

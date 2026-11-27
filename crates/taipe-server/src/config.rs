@@ -244,9 +244,10 @@ pub enum ConfigError {
     )]
     LineCeilingPastBackups,
     #[error(
-        "backup.incoming_bytes must be at least backup.batch_bytes, as a batch must fit what waits"
+        "backup.in_flight_bytes must be at least twice backup.batch_bytes, so that one call waits \
+         while the ingest worker runs another"
     )]
-    IncomingBelowBatch,
+    InFlightBelowTwoBatches,
     #[error(
         "ingest.front.max_connections_per_identity, or max_connections if lower, must be at most \
          {0}, so that an answer naming each connection a hello fences fits a frame of the ingest \
@@ -315,8 +316,8 @@ impl ServerConfig {
         if self.backup.batch_bytes == 0 {
             return Err(ConfigError::ZeroBatch);
         }
-        if self.backup.incoming_bytes < self.backup.batch_bytes {
-            return Err(ConfigError::IncomingBelowBatch);
+        if self.backup.in_flight_bytes < self.backup.batch_bytes.saturating_mul(2) {
+            return Err(ConfigError::InFlightBelowTwoBatches);
         }
         let front = &self.ingest.front;
         let most = acl::Admitted::most_fenced(self.ingest_frame().min(Self::CHANNEL_FRAME));
@@ -349,6 +350,13 @@ impl ServerConfig {
     pub fn ingest_frame(&self) -> usize {
         let ceiling = usize::try_from(self.ingest.front.line_ceiling.get()).unwrap_or(usize::MAX);
         ceiling.saturating_mul(2).saturating_add(64 << 10)
+    }
+
+    /// Returns the longest frame on the backup server's channel: that of
+    /// the longest store call, whose entry is at most a record.
+    pub fn backup_frame(&self) -> usize {
+        let entry = crate::backup::max_record(self.ingest.front.line_ceiling.get());
+        usize::try_from(self.backup.longest_call(entry)).unwrap_or(usize::MAX)
     }
 
     pub fn into_ingest_worker(self) -> IngestConfig {
@@ -540,6 +548,64 @@ mod tests {
             .unwrap()
             .min((MAX_MESSAGE - (8 << 10)) / 80);
         [vec![whole], vec![Line::Stub(stub); stubs]]
+    }
+
+    /// Returns the longest entry a section holds when lines take at most
+    /// `ceiling` bytes.
+    fn longest_entry(ceiling: u64) -> taipe_core::log::section::Entry {
+        let line = Bytes::from(vec![b'x'; usize::try_from(ceiling - LINE_COST).unwrap()]);
+        taipe_core::log::section::Entry {
+            stream: log::StreamId::new(IdentityId([u8::MAX; 16]), "p".repeat(MAX_PATH)),
+            harness: Harness("h".repeat(MAX_HARNESS)),
+            generation: u32::MAX,
+            len: u64::MAX,
+            digest: log::Digest::of(&line),
+            kept: log::Kept::Whole(line),
+            redacted: true,
+        }
+    }
+
+    #[test]
+    fn a_store_call_of_the_longest_entry_fits_the_backup_channels_frame() {
+        use taipe_roles::backup::InFlight;
+        use taipe_roles::ingest::backup::{Backup, Request, Store};
+
+        let largest = taipe_backup::Writer::MAX_RECORD - crate::backup::max_record(0);
+        for ceiling in [MIN_LINE_CEILING, 1 << 20, largest] {
+            let mut config = ServerConfig::for_test("");
+            config.ingest.front.line_ceiling = std::num::NonZeroU64::new(ceiling).unwrap();
+            let topic = TopicId([u8::MAX; 16]);
+            let store = |entries| Store {
+                operation: taipe_core::registry::OperationId([u8::MAX; 16]),
+                opens: Some(taipe_core::log::section::Section {
+                    topic,
+                    end: log::End {
+                        lsn: log::Lsn(u64::MAX),
+                        ..log::End::start(topic)
+                    },
+                }),
+                entries,
+                ends: true,
+            };
+            let entry = longest_entry(ceiling);
+            let alone = InFlight::encoded_len(&Request::Store(store(vec![entry.clone()])));
+            let empty = InFlight::encoded_len(&Request::Store(store(Vec::new())));
+            assert!(
+                alone - empty <= crate::backup::max_record(ceiling),
+                "{ceiling}"
+            );
+            let frame = config.backup_frame();
+            assert!(alone <= frame as u64, "{ceiling}: {alone} > {frame}");
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut client = taipe_ipc::PollClient::<Backup>::new(
+                ours,
+                None,
+                taipe_ipc::IncarnationId([0; 32]),
+                frame,
+            )
+            .unwrap();
+            assert!(client.call(store(vec![entry])).is_ok(), "{ceiling}");
+        }
     }
 
     #[test]
