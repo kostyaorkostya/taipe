@@ -1580,7 +1580,12 @@ fn a_batch_gone_or_not_the_one_its_name_says_is_not_stored() {
 fn a_served_worker_with_an_idle_front_takes_batches_before_its_sync() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
+    let mut built = MemoryHandover::default();
+    hand_over(&registry, &mut built, records);
+    let batches = handed(&built);
+    let (first, rest) = batches.split_first().unwrap();
     let mut handover = MemoryHandover::default();
+    handover.put(first).unwrap();
     let (mut front, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let incarnation = taipe_ipc::IncarnationId([5; 32]);
     let (done, served) = std::sync::mpsc::channel();
@@ -1614,21 +1619,27 @@ fn a_served_worker_with_an_idle_front_takes_batches_before_its_sync() {
     })
     .unwrap();
     std::io::Write::write_all(&mut front, &hello).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    let stored_up_to = |handover: &MemoryHandover, number: u64| {
+        let since = std::time::Instant::now();
+        loop {
+            match Outcomes::outcome(handover, UNARCHIVING, Some(TOPIC)).unwrap() {
+                Some(Outcome::Stored { number: stored, .. }) if stored >= number => return,
+                outcome => assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "batch {number} waits for the sync: {outcome:?}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    stored_up_to(&handover, first.number);
 
-    hand_over(&registry, &mut handover, records);
-    let handed = std::time::Instant::now();
-    while Outcomes::outcome(&handover, UNARCHIVING, Some(TOPIC))
-        .unwrap()
-        .is_none()
-    {
-        assert!(
-            handed.elapsed() < Duration::from_secs(5),
-            "the batches wait for the sync"
-        );
-        std::thread::sleep(Duration::from_millis(5));
+    handover.remove(UNARCHIVING, TOPIC, first.number).unwrap();
+    for batch in rest {
+        handover.put(batch).unwrap();
     }
 
+    stored_up_to(&handover, rest.last().unwrap().number);
     front.shutdown(std::net::Shutdown::Write).unwrap();
     let ended = served.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(ended, Ok(Peer::Front));
