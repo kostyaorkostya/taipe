@@ -13,14 +13,14 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Layout
 
-Everything is SQLite, under one data directory, but for the batches a
-restore or an unarchive stores:
+Everything is SQLite, under one data directory, but for `incoming/`,
+whose batches nothing writes:
 
 ```text
 control/registry/control.db      the control database
 logs/<topic id in hex>/log.db    one log per topic
 indexes/<topic id in hex>/index.db   one index per topic
-incoming/                        batches for the ingest worker to store
+incoming/                        batches the ingest worker stores, which nothing writes
 ```
 
 - Each topic has a log database and an index database of its own, and
@@ -68,8 +68,9 @@ each has exactly one writing process
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker
   stores the logs ([backup.md](backup.md)).
-- No writer calls another: the backup server holds a channel to the
-  ingest worker and makes no call on it ([processes.md](processes.md)).
+- No writer calls another but for the backup server, which calls the
+  ingest worker on its channel to store what a restore or an unarchive
+  stores ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
   Each polls the databases it depends on and brings what it owns in
   line. A late poll costs latency, never correctness.
 - The processes share a database through SQLite's WAL and its `-shm`

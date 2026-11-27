@@ -86,9 +86,9 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   server's channel. The indexer and the verifier parse hostile input.
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
-- The backup server: reads every log and the control database, writes
-  only `incoming/`, hands what the ingest worker is to store over its
-  channel to it, and is reached
+- The backup server: reads every log and the control database, may
+  write only `incoming/`, hands what the ingest worker is to store over
+  its channel to it, and is reached
   through the backup socket on the server host, whose file permissions
   are its access control, and through its channel to the ingest worker,
   which carries no key
@@ -219,8 +219,9 @@ Processes and storage:
   server: of the processes the starter runs, only the key holders do
   ([spec/processes.md](spec/processes.md),
   [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
-- Each tree has one writer, and no writer calls another: the backup
-  server holds a channel to the ingest worker and makes no call on it
+- Each tree has one writer, and no writer calls another but for the
+  backup server, which calls the ingest worker on its channel to store
+  what a restore or an unarchive stores
   ([spec/storage.md](spec/storage.md),
   [ADR 0015](decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 - A topic is a log database and an index database of its own; the control
