@@ -211,6 +211,11 @@ runs, or as an unarchive of the topic the operation names, where nothing
 but the archived entries end at the recorded topic chain. It cannot change the registry, and the network
 does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
+It can answer that an unarchived log is in place when it is not, and the
+admin CLI then completes the unarchiving: the topic is live with no log,
+and stays unavailable until the operator restores an earlier backup or
+deletes it
+([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 
 ### Compromised ACL server
 
@@ -272,10 +277,12 @@ every hit says what produced it.
 
 ### Tampered archive file
 
-An unarchive makes the topic live only if its entries end at the LSN and
-topic chain the registry recorded when the topic was archived, which
-commits to every entry. An archive file changed or swapped for another
-topic's is refused, and what it stored is removed
+The ingest worker moves an unarchived log into place only if its entries
+end at the LSN and topic chain the registry recorded when the topic was
+archived, which commits to every entry, and creates no other log for the
+topic. An archive file changed or swapped for another topic's is refused,
+and what it stored is removed. The admin CLI completes the unarchiving
+only once the backup server answers that the log is in place
 ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 
 ### Restore of an older control database

@@ -342,9 +342,9 @@ One topic's log in a backup or an archive file: its entries from the first
 up to an end the section names.
 
 **Unarchive**:
-To store an archive file's entries back as its topic's log, which makes
-the topic live again only if they end where the registry says the log
-ended.
+To store an archive file's entries back as its topic's log, which is moved
+into place only if they end where the registry says the log ended, and
+then to make the topic live again.
 _Avoid_: restore, import
 
 ### Transport

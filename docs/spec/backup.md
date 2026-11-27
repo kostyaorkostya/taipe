@@ -77,7 +77,8 @@ socket:
 - A live topic whose log does not exist when its end is read gets an
   empty section, unless it has an end it was unarchived at: then reading
   its end fails as unavailable, and so does the backup
-  ([Unarchiving](#unarchiving)).
+  ([Unarchiving](#unarchiving)). An archiving's read of such a topic's
+  end fails as unavailable too.
 - The backup links the topic chain over each section's entries as it
   reads them, and fails if it does not come to the section's end, or at
   an entry a restore would refuse ([log.md](log.md#stores)).
@@ -344,20 +345,23 @@ mode ([operations.md](../operations.md),
    ([ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 
 - The topic is therefore archived until the commit of `UnarchiveTopic`,
-  and live, read, searched and written from then on.
+  and live from then on. Once its log is in place, it is read, searched
+  and written.
 - The ingest worker keeps the log of an archived topic, and its staged
   log, only while the operation in progress unarchives that topic. An
   unarchiving that ends before step 3, for whatever reason, therefore
   leaves the topic archived with no log.
-- Outside restore mode, the ingest worker creates no log for a topic
-  with an end it was unarchived at. The log moved into place is the
-  topic's whatever it ends at, and takes appends past that end.
-- Such a topic with no log, which only an admin client that completes
-  the unarchiving before the log is in place leaves, stays without one.
-  An append or a head to it fails as unavailable and the ingest worker
-  reports it as an error; a search or a show of it fails as unavailable
-  ([search.md](search.md#refusals)); a backup's read of its end fails as
-  unavailable.
+- The log moved into place is the topic's whatever it ends at, and takes
+  appends past that end. The ingest worker creates no other log for the
+  topic ([registry.md](registry.md#deleting-a-topic)).
+- An unarchiving completed before its log is in place leaves the topic
+  live with no log, and it stays so. An admin client that does not wait
+  for the backup server's answer, or a backup server that answers
+  falsely, can complete it so.
+- An append or a head request to such a topic fails as unavailable, and
+  the ingest worker reports it as an error. A search or a show of it
+  fails as unavailable ([search.md](search.md#refusals)), and so does a
+  backup or an archiving of it ([Consistency](#consistency)).
 - An unarchiving can begin before the ingest worker has removed the log
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.

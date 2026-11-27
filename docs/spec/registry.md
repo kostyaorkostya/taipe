@@ -68,9 +68,10 @@ refuse alike, and a refused change stores nothing. The changes and what
   it live and keeps the recorded end as the end it was unarchived at. Each
   completes an operation (see Operations), and [backup.md](backup.md)
   states what each process does before and after it.
-- A topic created live has no end it was unarchived at. A later
-  `ArchiveTopic` records its own end in place of it, and no change clears
-  it.
+- A topic created live has no end it was unarchived at. A live topic
+  keeps the end it was unarchived at until `ArchiveTopic` replaces it
+  with the end that change records, or `DeleteTopic` deletes the topic.
+  No other change removes or alters it.
 - An id or a key that the registry ever held is refused, including those
   of deleted topics and revoked identities.
 - A public key of small order is refused whether the identity is issued

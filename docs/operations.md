@@ -246,7 +246,10 @@ starter.
 - Unarchiving runs while the server serves. The topic stays denied until
   the archive file's entries are stored and end where the registry says,
   and is then read, searched and written as before. An unarchiving that
-  is interrupted or fails leaves the topic archived.
+  is interrupted or fails leaves the topic archived. One completed without
+  its log in place leaves the topic live with no log, which the ingest
+  worker reports; restore an earlier backup or delete the topic
+  ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
   prints a line for it.
@@ -402,8 +405,10 @@ Events an operator acts on:
   kept because it does not end where the registry recorded; a staged log
   removed because no unarchiving stores it; a batch of a restore or an
   unarchiving it refused (`refused a batch`), with the reason, and one its
-  log held already; an unarchived log moved into place; and `restored` once
-  a restore finished;
+  log held already; an unarchived log moved into place; `restored` once
+  a restore finished; and, as an error, an append or a head request to a
+  live topic whose unarchiving completed without its log in place (`the
+  unarchived topic has no log`);
 - from a worker, `a forwarded request failed a check` for a voucher or a
   denial voucher whose tag does not verify, bytes that are not the
   voucher's request, or an ingest request that breaks a rule of its

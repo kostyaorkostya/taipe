@@ -72,10 +72,12 @@ What keeps the archive file's entries the topic's only log is that a live
 topic keeps the end it was unarchived at, and that outside restore mode
 the ingest worker creates no log for such a topic. The log moved into
 place is the topic's whatever it ends at, and takes appends past that end.
-A client of the admin socket that completes the unarchiving before the log
-is in place leaves the topic live with no log, and it stays so: its writes,
-searches and shows fail as unavailable, the ingest worker reports it as an
-error, and a backup fails on it. Recovering it is the operator's, by
+An unarchiving completed before the log is in place, by a client of the
+admin socket that does not wait for the backup server's answer or by an
+admin CLI that a compromised backup server answers falsely, leaves the
+topic live with no log, and it stays so: its writes, searches and shows
+fail as unavailable, the ingest worker reports it as an error, and a
+backup or an archiving of it fails. Recovering it is the operator's, by
 restoring an earlier backup or deleting the topic.
 
 - Creating an empty log for it, as for a topic created live, was rejected:
@@ -83,3 +85,10 @@ restoring an earlier backup or deleting the topic.
   that.
 - Giving it an empty section in a backup was rejected for the same reason:
   a restore would create an empty log from it.
+- Answering a search of it with nothing, or a show of it as stale, was
+  rejected for the same reason. The query worker does not read the
+  registry, so it cannot tell such a topic from a topic created live whose
+  log the ingest worker has not created yet; a search or a show of any
+  topic with no log therefore fails as unavailable. For a topic created
+  live that lasts until the ingest worker's next sync with the registry,
+  which creates its log.
