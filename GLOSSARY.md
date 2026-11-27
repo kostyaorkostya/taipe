@@ -512,7 +512,7 @@ database.
 **Backup server**:
 The process that serves the backup socket: it reads the logs and the
 control database, and hands what a restore or an unarchive stores to the
-ingest worker through a tree it alone writes.
+ingest worker over its channel.
 
 **Indexer**:
 The process that folds each topic's log into its index.

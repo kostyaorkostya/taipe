@@ -645,8 +645,10 @@ The ingest front:
 - asks the worker to train a topic's log once the topic is due, one topic
   at a time.
 
-The ingest worker trains a topic's log only when its front asks. It
-refuses, as not due, a training the topic is not due for; one the topic is
+The ingest worker trains a topic's log only when its front or the backup
+server asks; the backup server asks as the front does, for the logs its
+operation stores ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
+It refuses, as not due, a training the topic is not due for; one the topic is
 due for but asked at a trained total other than the log's does nothing
 ([log.md](log.md)). Whether a topic is due is `Trainable::is_due` in
 `crates/taipe-core/src/log/training.rs`, over the log's trainable bytes,
@@ -690,10 +692,9 @@ The starter runs the server in restore mode when told to
   while the logs are restored.
 - The ingest group is the ingest worker and the backup server. The
   worker has neither a voucher key nor a connection-key root, serves the
-  backup server's channel alone, and ticks as it does outside restore
-  mode while an unarchiving is in progress ([backup.md](backup.md)). At
-  each tick it reads the registry and `incoming/`, as it does between
-  requests outside restore mode.
+  backup server's channel alone, and between requests reads the registry
+  each `ingest.worker.sync`, as it does outside restore mode. It takes
+  nothing from `incoming/` ([backup.md](backup.md)).
 - The admin server begins a restore, takes the replay of a backup's audit
   log and its end, all of which it refuses outside restore mode, and no
   other operation or change.
