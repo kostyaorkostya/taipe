@@ -1,0 +1,334 @@
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
+
+use rustix::event::PollFlags;
+use zeroize::Zeroize;
+
+use super::READ_CHUNK;
+use super::core::{Calls, Pending};
+use crate::{Cancels, Error, IncarnationId, Method, Protocol};
+
+/// The calling end of a channel for a thread that waits on it in a `poll`
+/// of its own, together with its other descriptors. It never blocks and
+/// never waits.
+///
+/// The caller runs this loop until [`flush`](Self::flush) returns `None` or
+/// either step fails, then stops polling the client:
+///
+/// ```text
+/// make calls, cancel or drop them, hang up
+/// flags = client.flush()?
+/// poll the client's descriptor for flags, and the caller's own,
+///     until the earliest expires_at of the calls it holds, rounded up
+/// client.receive()?
+/// pending.answer(now) for each call it holds
+/// ```
+///
+/// Its calls take effect at the next `flush`, and answers arrive only in
+/// `receive`.
+pub struct PollClient<P: Protocol> {
+    stream: UnixStream,
+    calls: Calls<P>,
+    unsent: Vec<u8>,
+    chunk: Vec<u8>,
+    writing: Writing,
+    state: State,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Writing {
+    Open,
+    Shut,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Open,
+    Ended,
+    Failed,
+}
+
+impl<P: Protocol> PollClient<P> {
+    /// Makes `stream` non-blocking and returns the client. Our hello goes out
+    /// at the first [`flush`](Self::flush), and the server's is checked by
+    /// the [`receive`](Self::receive) that completes it.
+    ///
+    /// With `cancels`, the table the server reads too, a call dropped or
+    /// cancelled before its answer arrives is marked there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] if `max_frame` cannot hold our hello.
+    pub fn new(
+        stream: UnixStream,
+        cancels: Option<Cancels>,
+        incarnation: IncarnationId,
+        max_frame: usize,
+    ) -> Result<Self, Error> {
+        let calls = Calls::new(incarnation, max_frame, cancels)?;
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            calls,
+            unsent: Vec::new(),
+            chunk: vec![0; READ_CHUNK],
+            writing: Writing::Open,
+            state: State::Open,
+        })
+    }
+
+    /// Queues `request`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] after a hang-up or once the channel ended,
+    /// and [`Error::TooLarge`] or [`Error::Encode`] for a request that cannot
+    /// be sent, which fails alone.
+    pub fn call<M: Method<P>>(&mut self, request: M) -> Result<Pending<M::Response>, Error> {
+        self.calls.call(request, None, false)
+    }
+
+    /// Queues `request` as [`call`](Self::call) does, giving the server until
+    /// `deadline` to answer; the call gives
+    /// [`Error::Unanswered`]`(`[`Expired`](crate::Unanswered::Expired)`)`
+    /// once it passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`call`](Self::call) returns.
+    pub fn call_by<M: Method<P>>(
+        &mut self,
+        request: M,
+        deadline: Instant,
+    ) -> Result<Pending<M::Response>, Error> {
+        self.calls.call(request, Some(deadline), true)
+    }
+
+    /// Queues `request` as [`call`](Self::call) does; the server holds it to
+    /// `deadline`, but the call gives only the server's answer, however late.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`call`](Self::call) returns.
+    pub fn submit<M: Method<P>>(
+        &mut self,
+        request: M,
+        deadline: Option<Instant>,
+    ) -> Result<Pending<M::Response>, Error> {
+        self.calls.call(request, deadline, false)
+    }
+
+    /// Refuses later calls; the client ends once what was sent is answered.
+    pub fn hang_up(&mut self) {
+        self.calls.hang_up();
+    }
+
+    /// Writes what the socket takes of what is queued, and the end of the
+    /// stream once it is due, then returns what to poll the descriptor for,
+    /// or `None` once the client has ended with nothing pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream fails; the client has then failed every
+    /// pending call with [`Error::Closed`].
+    pub fn flush(&mut self) -> Result<Option<PollFlags>, Error> {
+        if self.state != State::Open {
+            return Ok(None);
+        }
+        if self.writing == Writing::Open {
+            match self.write() {
+                Ok(()) => {}
+                Err(error) if error.server_went_away() => {
+                    self.unsent = Vec::new();
+                    self.writing = Writing::Stopped;
+                }
+                Err(error) => {
+                    self.calls.close();
+                    self.state = State::Failed;
+                    return Err(error);
+                }
+            }
+        }
+        if self.calls.is_greeted()
+            && self.calls.is_hung_up()
+            && self.calls.in_flight() == 0
+            && self.writing != Writing::Open
+        {
+            self.calls.close();
+            self.state = State::Ended;
+            return Ok(None);
+        }
+        if self.writing == Writing::Open && !self.unsent.is_empty() {
+            Ok(Some(PollFlags::IN | PollFlags::OUT))
+        } else {
+            Ok(Some(PollFlags::IN))
+        }
+    }
+
+    /// Reads once from the stream, if it has anything, and resolves the
+    /// calls it answers. Safe to call whether or not the descriptor was
+    /// reported readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Mismatch`] for a server's hello that differs from
+    /// ours, and an error if the stream fails, ends while calls are pending,
+    /// or carries a frame that answers none in order; the client has then
+    /// failed every pending call with [`Error::Closed`].
+    pub fn receive(&mut self) -> Result<(), Error> {
+        if self.state != State::Open {
+            return Ok(());
+        }
+        let read = loop {
+            match (&self.stream).read(&mut self.chunk) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                read => break read,
+            }
+        };
+        let received = match read.map_err(Error::from) {
+            Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Ok(0) => self.calls.end_of_stream().map(|()| State::Ended),
+            Ok(read) => {
+                self.calls.push(&self.chunk[..read]);
+                if P::SECRET_RESPONSES {
+                    self.chunk[..read].zeroize();
+                }
+                self.calls.receive().map(|()| State::Open)
+            }
+            Err(error) if error.server_went_away() => Err(self.calls.went_away()),
+            Err(error) => {
+                self.calls.close();
+                Err(error)
+            }
+        };
+        match received {
+            Ok(state) => {
+                self.state = state;
+                Ok(())
+            }
+            Err(error) => {
+                self.state = State::Failed;
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns how many calls await their answer.
+    pub fn in_flight(&self) -> usize {
+        self.calls.in_flight()
+    }
+
+    fn write(&mut self) -> Result<(), Error> {
+        self.calls.take_output(&mut self.unsent);
+        let mut sent = 0;
+        let written = loop {
+            if sent == self.unsent.len() {
+                break Ok(true);
+            }
+            match (&self.stream).write(&self.unsent[sent..]) {
+                Ok(0) => break Err(io::Error::from(ErrorKind::WriteZero)),
+                Ok(wrote) => sent += wrote,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break Ok(false),
+                Err(error) => break Err(error),
+            }
+        };
+        self.unsent.drain(..sent);
+        if written? && self.calls.is_hung_up() {
+            self.stream.shutdown(Shutdown::Write)?;
+            self.writing = Writing::Shut;
+        }
+        Ok(())
+    }
+}
+
+impl<P: Protocol> AsFd for PollClient<P> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::Hello;
+
+    const INCARNATION: IncarnationId = IncarnationId([7; 32]);
+    const MAX: usize = 1 << 20;
+
+    struct Echo;
+
+    impl Protocol for Echo {
+        const NAME: &'static str = "echo";
+        type Request = Say;
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Say(Vec<u8>);
+
+    impl Method<Echo> for Say {
+        type Response = Vec<u8>;
+    }
+
+    #[test]
+    fn a_slow_reader_leaves_only_the_unwritten_bytes_buffered() {
+        let (stream, mut theirs) = UnixStream::pair().unwrap();
+        let mut hello = Vec::new();
+        Hello {
+            incarnation: INCARNATION,
+            protocol: Echo::NAME.to_owned(),
+        }
+        .write(&mut hello, MAX)
+        .unwrap();
+        let mut queued = hello.len();
+        let read = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let server = thread::spawn({
+            let read = Arc::clone(&read);
+            let done = Arc::clone(&done);
+            move || {
+                theirs.write_all(&hello).unwrap();
+                let mut chunk = [0; 4096];
+                while !done.load(Ordering::Relaxed) {
+                    let Ok(got @ 1..) = theirs.read(&mut chunk) else {
+                        break;
+                    };
+                    read.fetch_add(got, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut client = PollClient::<Echo>::new(stream, None, INCARNATION, MAX).unwrap();
+        let mut calls = Vec::new();
+        let mut most = 0;
+        for _ in 0..200 {
+            let call = client.call(Say(vec![1; 16 << 10])).unwrap();
+            queued += call.frame_len();
+            calls.push(call);
+            assert!(client.flush().unwrap().is_some());
+            thread::sleep(Duration::from_millis(1));
+            let unwritten = queued - read.load(Ordering::Relaxed);
+            assert!(
+                client.unsent.len() <= unwritten,
+                "{} buffered, {unwritten} unwritten",
+                client.unsent.len()
+            );
+            most = most.max(client.unsent.len());
+        }
+        assert!(most > 0, "the reader kept up");
+        done.store(true, Ordering::Relaxed);
+        drop(client);
+        server.join().unwrap();
+    }
+}

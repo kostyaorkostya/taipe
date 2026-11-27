@@ -877,3 +877,32 @@ async fn a_response_over_the_servers_limit_ends_the_server() {
     over::<Echo>().await;
     over::<Secret>().await;
 }
+
+#[compio::test]
+async fn an_answer_before_any_request_fails_the_driver_not_the_connect() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let mut out = hello_frame();
+        write_frame(&mut out, MAX, |out| {
+            out.push(0);
+            Ok(())
+        })
+        .unwrap();
+        theirs.write_all(&out).unwrap();
+        let mut received = Vec::new();
+        let _ = theirs.read_to_end(&mut received);
+    });
+    let stream = UnixStream::from_std(ours).unwrap();
+    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver.await,
+        Err(Error::UnexpectedResponse {
+            expected: None,
+            received: 0
+        })
+    ));
+    drop(client);
+    server.join().unwrap();
+}

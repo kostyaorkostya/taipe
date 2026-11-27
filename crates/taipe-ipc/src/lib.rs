@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use client::{Client, Submitted};
+pub use client::{Client, Pending, PollClient, Submitted};
 pub use deadline::Monotonic;
 pub use hello::{Hello, IncarnationId};
 pub use serve::{Handler, Reply, Sent, serve, serve_with};
