@@ -259,6 +259,19 @@ rules below state.
   request keeps its lead until the others catch up.
 - The process's own work between requests, such as the ingest worker's
   ticks, is charged to no channel.
+- Of two channels, let the busy one have a request waiting at every
+  choice. A request that arrives on the other with none before it waiting
+  runs once the process has run at most: the busy channel's request
+  running when it arrives, if any; requests of the busy channel whose run
+  times sum to less than the other's last run time, zero if it has not
+  run, times the busy channel's share over the other's; and one more of
+  them. The wait also holds the process's own work after each of these,
+  and the rest of the message of each that was still arriving when it was
+  chosen. The same bounds the wait between two runs on the other channel
+  while it has a request waiting throughout, the first of the two being
+  its last run. For the ingest worker, this bounds the wait the backup
+  server's requests add to a collector's request on the front's channel
+  ([What a front keeps toward its worker](#what-a-front-keeps-toward-its-worker)).
 - Serving ends when any channel ends or fails. Requests read on the other
   channels are left unanswered.
 
