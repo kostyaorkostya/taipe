@@ -390,7 +390,7 @@ impl taipe_ipc::Clock for AnsweredOrder {
         let mut frames = self.frames.borrow_mut();
         let mut greeted = self.greeted.get();
         for peer in 0..2 {
-            let mut chunk = [0; 1 << 16];
+            let mut chunk = [0; 4096];
             while let Ok(read) = (&self.peers[peer]).read(&mut chunk) {
                 if read == 0 {
                     break;
