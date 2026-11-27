@@ -37,14 +37,14 @@ and how to turn each on.
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. | unset |
-| `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds one entry that does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. | 1 MiB |
-| `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. | 4 MiB |
+| `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds a single entry that, with the call's envelope, does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. | 1 MiB |
+| `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, rounded down, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. Keep this over `backup.batch_bytes` well below 1000: the ingest worker writes its answers blocking, and that many small answers must fit its socket's buffer. | 4 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
 | `log.level` | Least severe level reported: `error`, `warn`, `info`, `debug`, `trace`. | `info` |
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
-| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and, outside restore mode, of `incoming/` for what an unarchive stores; each check stores every batch there. An unarchiving in progress is checked for more often. | `1s` |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and, outside restore mode, of `incoming/`; each check stores every batch there. An unarchiving in progress is checked for more often. | `1s` |
 | `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
@@ -413,9 +413,9 @@ Events an operator acts on:
   archived`); a log removed for a deleted or an archived topic, and one
   kept because it does not end where the registry recorded; a staged log
   removed because no unarchiving stores it; a store of a restore or an
-  unarchiving it refused (`refused a store`), with the reason, and a
-  batch it refused (`refused a batch`) or found its log held already; an unarchived log moved into place; `restored` once
-  a restore finished; and, as an error, a stranded topic (`the unarchived
+  unarchiving it refused (`refused a store`), with the reason, and a batch
+  it refused (`refused a batch`) or found its log held already; an
+  unarchived log moved into place; `restored` once a restore finished; and, as an error, a stranded topic (`the unarchived
   topic has no log`), at each sync with the registry (as it starts, and
   each time the registry changes) and on each append or head request to
   it;

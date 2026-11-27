@@ -73,7 +73,7 @@ It makes no call on the channel: each still reads what the other writes.
 
 The backup server now hands what a restore or an unarchiving stores to the
 ingest worker by calls on that channel, and answers from the worker's
-answers rather than from outcomes; it no longer writes `incoming/`. The
-ingest worker and the backup server are the one pair that coordinates by
-messages, which their restarting together allows
+answers rather than from outcomes; it no longer writes `incoming/`. It
+is the one process that calls a writer, the ingest worker, which their
+restarting together allows
 ([spec/backup.md](../spec/backup.md)).
