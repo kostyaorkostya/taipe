@@ -634,8 +634,8 @@ fn four_sockets_handed_over_unnamed_are_ingest_query_admin_and_backup() {
 fn each_process_holds_only_what_it_was_handed() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
-    let server = Server::start(dir.path(), "");
-    server.reported("spawned", 11);
+    let server = Server::start_with_backup(dir.path(), "");
+    server.reported("spawned", 12);
     let key = dir.path().join("server.key").display().to_string();
     let ingest = listener_inode(server.address("ingest"));
     let query = listener_inode(server.address("query"));
@@ -652,6 +652,7 @@ fn each_process_holds_only_what_it_was_handed() {
         "indexer",
         "verifier",
         "admin",
+        "backup",
     ] {
         let pid = server.pid_of(role);
         loop {
@@ -666,8 +667,14 @@ fn each_process_holds_only_what_it_was_handed() {
             let sockets = held
                 .iter()
                 .filter(|held| held.starts_with("socket:"))
-                .count();
-            let channels = !role.ends_with("key-holder") || sockets == 2;
+                .collect::<BTreeSet<_>>()
+                .len();
+            let channels = match role {
+                "ingest-key-holder" | "query-key-holder" => sockets == 2,
+                "ingest-front" => sockets == 5,
+                "ingest-worker" | "backup" => sockets == 3,
+                _ => true,
+            };
             if !holds_key && listening == expected && channels {
                 break;
             }
@@ -1637,54 +1644,84 @@ fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.into_iter().map(str::to_owned).collect()
 }
 
+/// The names of the descriptors the starter hands each process outside
+/// restore mode, with a backup socket.
+const HANDED: [(&str, &[&str]); 12] = [
+    (
+        "ingest-worker",
+        &["front", "voucher-key", "connection-key-root", "backup"],
+    ),
+    ("backup", &["listener", "worker"]),
+    ("ingest-acl", &["front", "ticket-key", "voucher-key"]),
+    (
+        "ingest-key-holder",
+        &["key", "front", "ticket-key", "connection-key-root"],
+    ),
+    (
+        "ingest-front",
+        &["public-keys", "listener", "worker", "acl", "key-holder"],
+    ),
+    (
+        "query-worker",
+        &[
+            "front-0",
+            "cancels-0",
+            "front-1",
+            "cancels-1",
+            "voucher-key",
+            "connection-key-root",
+        ],
+    ),
+    ("query-acl", &["front", "ticket-key", "voucher-key"]),
+    (
+        "query-key-holder",
+        &["key", "front", "ticket-key", "connection-key-root"],
+    ),
+    (
+        "query-front",
+        &[
+            "public-keys",
+            "worker-0",
+            "cancels-0",
+            "worker-1",
+            "cancels-1",
+            "listener",
+            "acl",
+            "key-holder",
+        ],
+    ),
+    ("indexer", &["heartbeat"]),
+    ("verifier", &["heartbeat"]),
+    ("admin", &["listener"]),
+];
+
+/// Asserts that the roles `server` spawned are those of `expected`, and
+/// that each was handed its control channel, its configuration and exactly
+/// the descriptors `expected` names for it.
+fn each_was_handed(server: &Server, expected: &[(&str, &[&str])]) {
+    let spawned: BTreeSet<String> = server
+        .reported("spawned", expected.len())
+        .iter()
+        .map(|line| line["fields"]["role"].as_str().unwrap().to_owned())
+        .collect();
+    let roles: BTreeSet<String> = expected
+        .iter()
+        .map(|(role, _)| (*role).to_owned())
+        .collect();
+    assert_eq!(spawned, roles);
+    for (role, named) in expected {
+        let mut all = names(["control", "config"]);
+        all.extend(named.iter().map(|&name| name.to_owned()));
+        assert_eq!(handed(server, role), all, "{role}");
+    }
+}
+
 #[test]
-fn the_ingest_group_holds_the_backup_server_and_each_its_named_descriptors() {
+fn each_process_is_handed_exactly_its_named_descriptors() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start_with_backup(dir.path(), "");
-    server.reported("spawned", 12);
-    assert_eq!(
-        handed(&server, "ingest-worker"),
-        names([
-            "control",
-            "config",
-            "front",
-            "voucher-key",
-            "connection-key-root",
-            "backup"
-        ])
-    );
-    assert_eq!(
-        handed(&server, "backup"),
-        names(["control", "config", "listener", "worker"])
-    );
-    assert_eq!(
-        handed(&server, "ingest-front"),
-        names([
-            "control",
-            "config",
-            "public-keys",
-            "listener",
-            "worker",
-            "acl",
-            "key-holder"
-        ])
-    );
-    assert_eq!(
-        handed(&server, "ingest-acl"),
-        names(["control", "config", "front", "ticket-key", "voucher-key"])
-    );
-    assert_eq!(
-        handed(&server, "ingest-key-holder"),
-        names([
-            "control",
-            "config",
-            "key",
-            "front",
-            "ticket-key",
-            "connection-key-root"
-        ])
-    );
+    each_was_handed(&server, &HANDED);
     succeeded(&ran(support::admin(dir.path())
         .arg("backup")
         .arg(dir.path().join("backup"))));
@@ -1695,31 +1732,27 @@ fn without_a_backup_socket_the_ingest_worker_has_no_backup_channel() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
-    server.reported("spawned", 11);
-    assert_eq!(
-        handed(&server, "ingest-worker"),
-        names([
-            "control",
-            "config",
-            "front",
-            "voucher-key",
-            "connection-key-root"
-        ])
-    );
+    let mut expected: Vec<(&str, &[&str])> = HANDED
+        .into_iter()
+        .filter(|&(role, _)| role != "backup")
+        .collect();
+    expected[0].1 = &["front", "voucher-key", "connection-key-root"];
+    each_was_handed(&server, &expected);
 }
 
 #[test]
-fn in_restore_mode_the_ingest_worker_holds_the_backup_channel_alone() {
+fn in_restore_mode_each_process_is_handed_exactly_its_named_descriptors() {
     let dir = TempDir::new().unwrap();
     let server = Server::start_restoring(dir.path(), "");
-    server.reported("spawned", 5);
-    assert_eq!(
-        handed(&server, "ingest-worker"),
-        names(["control", "config", "backup"])
-    );
-    assert_eq!(
-        handed(&server, "backup"),
-        names(["control", "config", "listener", "worker"])
+    each_was_handed(
+        &server,
+        &[
+            ("ingest-worker", &["backup"]),
+            ("backup", &["listener", "worker"]),
+            ("indexer", &["heartbeat"]),
+            ("verifier", &["heartbeat"]),
+            ("admin", &["listener"]),
+        ],
     );
 }
 
