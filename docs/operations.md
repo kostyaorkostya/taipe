@@ -422,7 +422,10 @@ Events an operator acts on:
   server causes;
 - from the backup server: a section of which the ingest worker stored
   nothing more for 30 s, and a restore the ingest worker did not finish
-  within 30 s of being asked to; either fails the command;
+  within 30 s of being asked to; either fails the command; and, as an
+  error, a read for a backup or an archiving of a live topic whose
+  unarchiving completed without its log in place (`the unarchived topic
+  has no log`), which fails the command;
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 
