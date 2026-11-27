@@ -261,7 +261,7 @@ mode ([operations.md](../operations.md),
    whether it is.
 2. The admin CLI begins a restore, which the admin server admits only in
    restore mode and only if no restore has begun in the data directory.
-   It records the restore in the control database, and keeps that record
+   The admin server records the restore in the control database, and keeps that record
    once the restore ends ([registry.md](registry.md#operations)). In
    restore mode the admin server admits no other operation and no change.
 3. The admin CLI replays the backup's audit records through the admin
@@ -287,11 +287,12 @@ mode ([operations.md](../operations.md),
    marker.
 
 - A data directory holds at most one restore. Removing the marker
-  finishes it, and nothing changes the restored state after that.
+  finishes it: after that no replay and no store changes what it
+  restored.
 - Finishing asked again while the restore is in progress and the marker
   is gone is answered finished, so that an admin CLI that lost the answer
-  can ask again. It must ask on the restore's admin connection: the
-  restore ends with that connection
+  can ask again. It must ask again while the restore's admin connection
+  is still open: the restore ends with that connection
   ([ADR 0031](../decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - A restore that fails or is cut short leaves the data directory to be
   emptied and the restore run again from the start.

@@ -179,7 +179,8 @@ each has exactly one writing process
   backup while the server runs is read and written at once.
 - A reader tells a change by `PRAGMA data_version`.
 - The operation in progress is a row of its own, outside the tables the
-  audit log folds into ([registry.md](registry.md)).
+  audit log folds into, and so is the record of a restore, which outlives
+  its operation ([registry.md](registry.md#operations)).
 
 ## Index database
 

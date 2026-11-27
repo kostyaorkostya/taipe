@@ -125,10 +125,15 @@ the record outlives the restore, so the admin server refuses another in
 the transaction that would begin it, before anything changes. The admin
 CLI ends the replay before it finishes the restore, the admin server
 takes no replay after that, and the ingest worker finishes a restore only
-once its replay has ended. Once the marker is gone nothing changes the
-restored state, and any ingest worker answers finishing asked again
-finished while the restore is in progress
-([spec/backup.md](../spec/backup.md)). Considered and rejected:
+once its replay has ended. Once the marker is gone, no replay and no
+store changes what the restore restored, and finishing asked again while
+the restore is in progress is answered finished by any ingest worker, a
+restarted one included ([spec/backup.md](../spec/backup.md)). The costs
+are accepted: a restore that fails, is cut short or replays nothing
+leaves the data directory to be emptied before another, even within one
+incarnation, and when the answer to finishing is lost after the
+restore's admin connection ended, the operator learns the outcome from
+the marker ([operations.md](../operations.md)). Considered and rejected:
 
 - The ingest worker alone refusing every store and every finishing but
   that of the restore it removed the marker for, remembered in memory.

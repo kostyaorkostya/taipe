@@ -112,9 +112,10 @@ archiving or an unarchiving in progress is an operation
   it begins only a restore, and only if no restore has begun in the data
   directory.
 - `Registry::check_begin` decides every beginning for every store: it
-  refuses one while another operation is in progress, an archiving of a
-  topic that is not live, and an unarchiving of a topic that is not
-  archived at the end the unarchiving names. With `check`, it keeps an
+  refuses one while another operation is in progress, a restore once a
+  restore has begun in the data directory, an archiving of a topic that
+  is not live, and an unarchiving of a topic that is not archived at the
+  end the unarchiving names. With `check`, it keeps an
   archiving's topic live, and an unarchiving's archived at that end,
   until the change that completes the operation. The record does not
   hold the end: a store reads it from the topic.
@@ -124,8 +125,7 @@ archiving or an unarchiving in progress is an operation
   control database reads it with the registry it belongs to.
 - Beginning a restore also records, in the same transaction, the
   restore's id and whether its replay has ended. That record stays once
-  the restore ends, and `Registry::check_begin` refuses a restore while
-  it is there. Like the operation's, it is not a change, the audit log
+  the restore ends. Like the operation's, it is not a change, the audit log
   and a backup do not hold it, and a `Registry` value carries it.
 - An operation ends when its connection ends, however it ends, and when
   the change that completes it commits, in that change's transaction.

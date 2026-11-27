@@ -238,9 +238,10 @@ starter.
   until the data directory is emptied. A restore cut short leaves
   `logs/.restoring`, and the server starts in no other mode until the
   data directory is emptied and the restore run again. When the admin CLI
-  reports a restore failed, `logs/.restoring` tells the outcome: gone,
-  the restore finished; there, empty the data directory and run the
-  restore again. Once the restore finishes, stop the server and start it
+  reports a restore failed after the admin server began it,
+  `logs/.restoring` tells the outcome: gone, the restore finished; there,
+  empty the data directory and run the restore again. A restore refused
+  because one has begun leaves the earlier restore's outcome as it was. Once the restore finishes, stop the server and start it
   as usual. Collectors then send again what their files hold past the
   backup.
 - Archiving writes the archive file to a path, not to standard output,
