@@ -87,3 +87,20 @@ The backup server sees the batches stored in the outcomes the ingest
 worker records under `logs/.outcomes/`, not in the logs; no message passes
 between the two
 ([ADR 0015](0015-one-writer-per-tree-coordinating-through-the-databases.md)).
+
+## Update, 2026-11-27
+
+The option rejected above, a channel of the backup server's own to the
+ingest worker, is taken, so that the worker can give the backup server a
+set share of its time, which a handover by files does not. The backup
+server joins the ingest group: the
+ingest front, its worker, its ACL server, its key holder and the backup
+server restart together, and in restore mode the ingest worker and the
+backup server. The worker shares its time between the two channels by
+`ingest.worker.backup_share` ([operations.md](../operations.md)). The
+costs are accepted: an ingest front that exits interrupts a backup, an
+archiving or an unarchiving, and a backup server that exits ends every
+collector connection. Under memory pressure the backup server ranks just
+before the ingest worker, and the starter never kills it to relieve
+memory, as that would restart the ingest group. The channel carries no
+key ([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)).

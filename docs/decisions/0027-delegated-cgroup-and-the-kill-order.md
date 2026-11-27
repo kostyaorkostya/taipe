@@ -92,3 +92,11 @@ is also its `memory.low`, so that reclaim takes from the others first.
 The key holders ([ADR 0034](0034-a-key-holder-per-group.md)) rank with
 the ACL servers and the admin server: after the ingest front, before the
 ingest worker.
+
+## Update, 2026-11-27
+
+The backup server is in the ingest group
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)),
+so killing it restarts the ingest group. It ranks after the admin server,
+just before the ingest worker, and the starter never kills it under
+memory pressure.

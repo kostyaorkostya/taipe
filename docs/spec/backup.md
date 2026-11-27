@@ -199,8 +199,8 @@ The records, in order:
 
 ### Handing over to the ingest worker
 
-No message passes between the backup server and the ingest worker: each
-reads what the other writes
+The backup server makes no call to the ingest worker on its channel
+([processes.md](processes.md)): each reads what the other writes
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 
 - The backup server checks what a request stores as a section and writes

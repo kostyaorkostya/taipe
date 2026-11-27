@@ -45,6 +45,7 @@ and how to turn each on.
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
 | `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and of `incoming/` for what a restore or an unarchive stores; each check stores every batch there. A restore or an unarchiving in progress is checked for more often. | `1s` |
+| `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest requests, `2 × max_in_flight` of them: the line ceiling plus 4,160 bytes for the longest path and harness name. | 256 MiB |
@@ -330,9 +331,9 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills in this order:
-  the verifier first, then the backup server, the indexer, the query
-  worker, the query front, the ingest front, the ACL servers, the key
-  holders and the admin server, and the ingest worker last, each before
+  the verifier first, then the indexer, the query worker, the query
+  front, the ingest front, the ACL servers, the key holders, the admin
+  server and the backup server, and the ingest worker last, each before
   the starter. The starter ranks the processes in the range above its own
   `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
   it cannot rank a process below its own value, and at 1000 the ranks
@@ -340,7 +341,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - Where the kernel has pressure stall information, the starter acts before
   the out-of-memory killer: when the server stalls on memory it kills the
   first process in that order that holds more than its floor, never the
-  ingest worker, and reports the kill.
+  backup server or the ingest worker, and reports the kill. Killing the
+  backup server would restart the ingest group.
 
 `scripts/cgroup-check.sh`, run as root, starts the server as the example
 unit does and checks its cgroups, limits and out-of-memory report on the
@@ -445,8 +447,13 @@ chaos reports that it cannot slow down or squeeze.
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
-  worker, its ACL server and its key holder. The admin server, the backup
-  server, the indexer and the verifier restart alone.
+  worker, its ACL server and its key holder, and the ingest front's with
+  the backup server too. In restore mode the ingest worker and the backup
+  server restart together. The admin server, the indexer and the verifier
+  restart alone.
+- A restart of the ingest group interrupts the backup, archiving,
+  unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
+  states what each leaves).
 - A group restarts after 1 s, doubled for each failure that follows within
   a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not

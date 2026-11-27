@@ -300,3 +300,11 @@ a client acts on and the connection's lifetime, and
   https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/receive.c,
   https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/cookie.c,
   https://github.com/WireGuard/wireguard-linux/blob/6d02c757940afc798e0eb294108262c3e55b1c5d/drivers/net/wireguard/ratelimiter.c
+
+## Update, 2026-11-27
+
+The ingest group also holds the backup server, which has a channel to
+the ingest worker and no key
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md),
+[ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)): outside
+restore mode it is five processes when a backup server runs.

@@ -93,3 +93,16 @@ answer under the connection's response key, which no front holds, and
 the front passes it on unchanged; a denial and a fencing reach the
 client through the worker too. A compromised front still reads every
 answer ([ADR 0034](0034-a-key-holder-per-group.md)).
+
+## Update, 2026-11-27
+
+The ingest worker serves a second channel, the backup server's, which
+joins the ingest group, so the ingest front, its worker, its ACL server,
+its key holder and the backup server restart together
+([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
+The worker binds the front's channel to the ingest protocol and the
+backup server's to a protocol of its own, so a compromised front cannot
+make the backup server's requests
+([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)). The
+invariants above cover the worker's decoder of the backup server's
+channel too.

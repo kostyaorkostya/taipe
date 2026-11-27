@@ -20,7 +20,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
-| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only, the ingest voucher key and connection-key root | the ingest front |
+| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
 | ingest key holder | the server's private keys, the ingest ticket key and connection-key root | the ingest front |
 | query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
@@ -28,7 +28,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
-| backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs |
+| backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs, the ingest worker |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
@@ -56,6 +56,9 @@ command line, in the `resources` section and in reports (`Process` in
 - The admin server serves the admin socket and alone writes the control
   database. It has no channel to any other process. Without an admin
   socket, no admin server runs.
+- The backup server serves the backup socket. Its one channel but its
+  control channel is to the ingest worker, which serves it beside its
+  front's. Without a backup socket, no backup server runs.
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
 - The query worker has one or more lanes, each a thread with a channel, a
@@ -133,6 +136,11 @@ of a run is the starter's own build, with a fresh address space
   processes and to no other process it runs: the ticket key to the key
   holder and the ACL server, the voucher key to the ACL server and the
   worker, and the connection-key root to the key holder and the worker.
+- Each time the ingest group starts with a backup server, the starter
+  makes the channel between the ingest worker and the backup server. It
+  hands neither end a key for it: holding the other end is what lets the
+  backup server call on it
+  ([ADR 0035](../decisions/0035-the-backup-servers-channel-carries-no-key.md)).
 - Every process has a control channel to the starter. It carries the start
   signal and the request to stop, one byte each
   (`crates/taipe-server/src/control.rs`).
@@ -596,6 +604,12 @@ the order they arrive on it, for every topic. A worker that serves several
 channels on one thread shares its time between them as
 [Serving several channels](#serving-several-channels) states.
 
+The ingest worker serves its front's channel and, when a backup server
+runs, the backup server's, bound in that order. The backup server's share
+is `ingest.worker.backup_share` and the front's the rest
+([operations.md](../operations.md)). The front's channel decodes as the
+ingest protocol, whose requests do not include the backup server's.
+
 The ingest front:
 
 - asks its ACL server about each request in the order it read them, and
@@ -656,12 +670,12 @@ The starter runs the server in restore mode when told to
   indexer and the verifier. It runs no query service, and none of the
   ingest front, its ACL server and its key holder, so no collector writes
   while the logs are restored.
-- The ingest worker runs as a group of its own, with no channel but its
-  control channel and neither a voucher key nor a connection-key root, and
-  ticks as it does outside restore mode while an
-  unarchiving is in progress ([backup.md](backup.md)). At each tick it
-  reads the registry and `incoming/`, as it does between requests
-  outside restore mode.
+- The ingest group is the ingest worker and the backup server. The
+  worker has neither a voucher key nor a connection-key root, serves the
+  backup server's channel alone, and ticks as it does outside restore
+  mode while an unarchiving is in progress ([backup.md](backup.md)). At
+  each tick it reads the registry and `incoming/`, as it does between
+  requests outside restore mode.
 - The admin server begins a restore and takes the replay of a backup's
   audit log, both of which it refuses outside restore mode, and no other
   operation or change.
@@ -747,8 +761,10 @@ reading them and writing nothing
 - A process that exits is restarted, after a backoff, together with its
   group: every process holding the other end of one of its channels, which
   needs a fresh socketpair. A front, its worker, its ACL server and its key
-  holder are a group. The admin server, the backup server, the indexer and
-  the verifier are each alone.
+  holder are a group, and the backup server is in the ingest group, as it
+  holds a channel to the ingest worker. In restore mode the ingest group
+  is the ingest worker and the backup server. The admin server, the
+  indexer and the verifier are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -799,14 +815,16 @@ learns that one was injected.
 
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
-- The starter tells the fronts, the admin server, the backup server and
-  the verifier to stop, and in restore mode the ingest worker, which has
-  no front. A front stops
+- The starter tells the fronts, the admin server and the verifier to
+  stop, and the backup server once the ingest front is down, at once in
+  restore mode, which has no ingest front. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
-  closes its channels. The workers, the ACL servers and the key holders
-  end as their fronts close the channels. The starter tells the indexer to
-  stop once every other process but the verifier is down; the verifier
-  only reads.
+  closes its channels. The backup server ends its backup socket's
+  connection and closes its channel. The workers, the ACL servers and the
+  key holders end as their fronts close the channels, and in restore mode
+  the ingest worker as the backup server closes its channel. The starter
+  tells the indexer to stop once every other process but the verifier is
+  down; the verifier only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.
 - The starter kills what remains a margin past the fronts' drain timeout,

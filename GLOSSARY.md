@@ -507,7 +507,8 @@ database.
 **Backup server**:
 The process that serves the backup socket: it reads the logs and the
 control database, and hands what a restore or an unarchive stores to the
-ingest worker through a tree it alone writes.
+ingest worker through a tree it alone writes. It is in the ingest
+**Group**.
 
 **Indexer**:
 The process that folds each topic's log into its index.
@@ -534,7 +535,8 @@ _Avoid_: cancel map, cancellation token
 
 **Group**:
 The processes joined by channels, which restart together: a front with its
-worker, its ACL server and its key holder.
+worker, its ACL server and its key holder, and in the ingest group the
+backup server too.
 _Avoid_: service
 
 **Narrow**:
@@ -608,7 +610,8 @@ _Avoid_: ingestion for the ingest service
   server** alone writes it, and each **ACL server** reads it.
 - The **Server** is a **Starter** and the **Processes** it runs. A
   **Service** is one **Front**, one **Worker**, one **ACL server** and
-  one **Key holder**, which form a **Group**.
+  one **Key holder**, which form a **Group**; the ingest group also holds
+  the **Backup server**.
 - A **Front** answers one **Listener**; the **Admin server** answers the
   **Admin socket**, and the **Backup server** the **Backup socket**.
 - An **Operation** begins and ends on the **Admin socket**; the **Backup

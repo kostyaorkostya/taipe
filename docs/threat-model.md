@@ -202,14 +202,26 @@ the failures: once per restart of its group it can repeat the failing
 training of each topic that the log's numbers alone make due
 ([spec/processes.md](spec/processes.md)).
 
+The ingest worker decodes the ingest front's channel as the ingest
+protocol, which has no request to store a restore's or an unarchiving's
+entries, to finish a restore or to train for the backup server; those
+come only on the backup server's channel, which the starter hands the
+backup server alone. A compromised ingest front therefore can make none
+of them, whatever protocol it names in its channel hello
+([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+By exiting it restarts the ingest group, which interrupts a backup, an
+archiving or an unarchiving in progress.
+
 ### Compromised backup server
 
 Reads every log and the control database, and writes only `incoming/`.
-The ingest worker stores its batches only within an operation the admin
-server recorded: as a restore in restore mode, when no network listener
-runs, or as an unarchive of the topic the operation names, where nothing
-but the archived entries end at the recorded topic chain. It cannot change the registry, and the network
-does not reach it
+It holds a channel to the ingest worker, which decodes what it sends,
+and by exiting it restarts the ingest group, ending every collector
+connection. The ingest worker stores its batches only within an
+operation the admin server recorded: as a restore in restore mode, when
+no network listener runs, or as an unarchive of the topic the operation
+names, where nothing but the archived entries end at the recorded topic
+chain. It cannot change the registry, and the network does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 It can answer that an unarchived log is in place when it is not, and the
 admin CLI then completes the unarchiving: the topic is live with no log,
@@ -323,6 +335,10 @@ collide with one whose streams the logs still hold
   of a mask stream; curve25519-dalek takes private keys, and snow's split
   returns the transport keys, by value, so copies stay on the stack. The
   X25519 private keys and the transport keys taipe itself holds are wiped.
+- The backup server is in the ingest group, so an ingest front that
+  exits interrupts a backup, an archiving or an unarchiving in progress,
+  and a backup server that exits ends every collector connection
+  ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)).

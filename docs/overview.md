@@ -238,9 +238,11 @@ Processes and storage:
 
 ## Policies
 
-- A worker is shared fairly: the ingest worker by bytes, between topics,
-  then identities, then streams; the query worker by its time, between
-  topics, then identities. A search is never preempted
+- A worker is shared fairly: the ingest worker between its front and the
+  backup server by a configured share, and within its front's part by
+  bytes, between topics, then identities, then streams; the query worker
+  by its time, between topics, then identities. A search is never
+  preempted
   ([spec/processes.md](spec/processes.md)).
 - A key holder is shared by the keys each call to it lists, between the
   prefixes of the calls' sources, then between sources, with sources
@@ -249,11 +251,11 @@ Processes and storage:
   refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
-- A front restarts with its worker, ACL server and key holder; the admin
-  server, the backup server, the indexer and the verifier restart alone.
-  Clients reconnect ([spec/processes.md](spec/processes.md)).
-- Under memory pressure the verifier goes first, then the backup server,
-  then the indexer, and the ingest worker last
+- A front restarts with its worker, ACL server and key holder, and the
+  ingest front with the backup server too; the admin server, the indexer
+  and the verifier restart alone. Clients reconnect ([spec/processes.md](spec/processes.md)).
+- Under memory pressure the verifier goes first, then the indexer, and
+  the backup server just before the ingest worker, which goes last
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that
