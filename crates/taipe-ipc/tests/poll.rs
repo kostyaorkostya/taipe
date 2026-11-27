@@ -1,6 +1,8 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::os::fd::OwnedFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -225,6 +227,27 @@ fn a_server_that_reads_nothing_never_blocks_the_caller() {
 }
 
 #[test]
+fn a_receive_with_nothing_arrived_returns_at_once() {
+    let (stream, mut theirs) = UnixStream::pair().unwrap();
+    let (returned, has_returned) = mpsc::channel::<()>();
+    let rescue = Bounded::spawn(move || {
+        let waited = has_returned.recv_timeout(PATIENCE).is_err();
+        if waited {
+            theirs.write_all(&hello_frame()).unwrap();
+        }
+        waited
+    });
+    let mut client = client(stream, None);
+    let call = client.call(Say(vec![1])).unwrap();
+
+    client.receive().unwrap();
+    let _ = returned.send(());
+    assert!(!rescue.join(), "the receive waited for the peer");
+    assert_eq!(client.in_flight(), 1);
+    drop(call);
+}
+
+#[test]
 fn hanging_up_after_everything_was_answered_ends_at_the_next_flush() {
     let (stream, server) = start(None, |bytes, _| bytes);
     let mut client = client(stream, None);
@@ -415,16 +438,50 @@ fn a_peer_that_closes_with_a_call_unread_fails_the_calls() {
     sent.send(()).unwrap();
     server.join();
 
-    let started = Instant::now();
-    let ended = loop {
-        assert!(started.elapsed() < PATIENCE);
-        if let Err(error) = client.receive() {
-            break error;
-        }
-    };
+    client.receive().unwrap();
+    let ended = client.receive().unwrap_err();
     assert!(matches!(ended, Error::Closed), "{ended:?}");
     assert!(matches!(
         call.answer(Instant::now()),
         Ok(Err(Error::Closed))
     ));
+}
+
+#[test]
+fn a_read_error_other_than_the_peer_going_away_fails_the_client_with_it() {
+    let name = format!("taipe-ipc-poll-{}", std::process::id());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).unwrap()).unwrap();
+    let mut client = client(UnixStream::from(OwnedFd::from(listener)), None);
+    let call = client.call(Say(vec![1])).unwrap();
+
+    let failed = client.receive().unwrap_err();
+    assert!(
+        matches!(&failed, Error::Io(error) if error.kind() == ErrorKind::InvalidInput),
+        "{failed:?}"
+    );
+    assert!(matches!(
+        call.answer(Instant::now()),
+        Ok(Err(Error::Closed))
+    ));
+    assert_eq!(client.flush().unwrap(), None);
+}
+
+#[test]
+fn a_write_error_other_than_the_peer_going_away_fails_the_client_with_it() {
+    let (ours, theirs) = UnixDatagram::pair().unwrap();
+    drop(theirs);
+    let mut client = client(UnixStream::from(OwnedFd::from(ours)), None);
+    let call = client.call(Say(vec![1])).unwrap();
+
+    let failed = client.flush().unwrap_err();
+    assert!(
+        matches!(&failed, Error::Io(error) if error.kind() == ErrorKind::ConnectionRefused),
+        "{failed:?}"
+    );
+    assert!(matches!(
+        call.answer(Instant::now()),
+        Ok(Err(Error::Closed))
+    ));
+    assert_eq!(client.flush().unwrap(), None);
+    client.receive().unwrap();
 }
