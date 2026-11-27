@@ -343,6 +343,22 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_the_limit_is_read_and_one_byte_longer_is_refused() {
+        let bytes = frames(&[vec![7; 9]], 1024);
+        let mut reader = FrameReader::new(10);
+        reader.push(&bytes);
+        let payload = reader.next_frame().unwrap().unwrap();
+        assert_eq!(read_message::<Vec<u8>>(payload).unwrap(), [7; 9]);
+
+        let mut reader = FrameReader::new(9);
+        reader.push(&bytes);
+        assert!(matches!(
+            reader.next_frame(),
+            Err(Error::TooLarge { len: 10, max: 9 })
+        ));
+    }
+
+    #[test]
     fn a_message_over_the_limit_leaves_the_output_as_it_was() {
         let mut out = frames(&[vec![1, 2, 3]], 1024);
         let before = out.clone();
