@@ -67,15 +67,15 @@ pub fn backup(
         timeout: TIMEOUT,
         batching,
     };
-    accept_each(listener, &stop, |stream| {
+    let served = accept_each(listener, &stop, |stream| {
         if let Err(error) = serving.serve(stream, &mut readers, &mut registry, &mut handover) {
             debug!(%error, "backup connection failed");
         }
-    })?;
+    });
     if let Err(error) = hang_up(&mut worker, Instant::now() + HANG_UP) {
         debug!(%error, "the ingest worker's channel failed as it closed");
     }
-    Ok(())
+    served
 }
 
 /// How long the backup server waits for the ingest worker's channel to end
