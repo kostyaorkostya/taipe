@@ -733,7 +733,7 @@ mod tests {
             self.client.write_all(&out).unwrap();
         }
 
-        /// Reads what the server sends until its next answer or its end.
+        /// Reads what the backup server sends until its next answer or its end.
         fn next(&mut self) -> Event {
             let mut chunk = [0; 4096];
             loop {
@@ -741,7 +741,7 @@ mod tests {
                     return event;
                 }
                 let read = self.client.read(&mut chunk).unwrap();
-                assert_ne!(read, 0, "the server hung up without an end");
+                assert_ne!(read, 0, "the backup server hung up without an end");
                 self.sent.push(&chunk[..read]);
             }
         }

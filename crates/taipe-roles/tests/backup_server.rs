@@ -20,6 +20,10 @@ use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Train, TrainError,
 use taipe_wire::admin::Reason;
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
 
+mod reported;
+
+use reported::Log;
+
 #[path = "backup_server/direct.rs"]
 mod direct;
 
@@ -35,6 +39,8 @@ struct Fake {
     calls: Vec<Request>,
     answers: VecDeque<Answer>,
     answered: usize,
+    /// How many calls to come the channel refuses, as closed.
+    refusing: usize,
 }
 
 impl Fake {
@@ -63,6 +69,10 @@ impl Fake {
 
 impl Channel for Fake {
     fn call(&mut self, request: Request) -> Result<(), taipe_ipc::Error> {
+        if self.refusing > 0 {
+            self.refusing -= 1;
+            return Err(taipe_ipc::Error::Closed);
+        }
         self.calls.push(request);
         Ok(())
     }
@@ -72,7 +82,6 @@ impl Channel for Fake {
     }
 }
 
-/// Returns the instant just before `at`.
 fn just_before(at: Instant) -> Instant {
     at.checked_sub(Duration::from_nanos(1)).unwrap()
 }
@@ -145,7 +154,7 @@ impl Run {
     }
 
     /// Takes the answers that arrived and the records the store wants, as
-    /// the connection does, at `now`, checking the budget throughout.
+    /// the connection does, at `now`, checking `in_flight_bytes` throughout.
     fn step(&mut self, now: Instant) {
         self.take(now);
         while self.storing.wants_record(&self.in_flight)
@@ -154,7 +163,7 @@ impl Run {
             self.storing.record(record, &mut self.in_flight, now);
             self.in_flight.send(&mut self.channel).unwrap();
             self.storing.notice(&self.in_flight, now);
-            self.check_budget();
+            self.check_in_flight();
         }
         self.storing.notice(&self.in_flight, now);
     }
@@ -167,10 +176,10 @@ impl Run {
         }
         self.in_flight.send(&mut self.channel).unwrap();
         self.storing.notice(&self.in_flight, now);
-        self.check_budget();
+        self.check_in_flight();
     }
 
-    fn check_budget(&self) {
+    fn check_in_flight(&self) {
         let unanswered = self.in_flight.unanswered();
         assert_eq!(unanswered, self.channel.unanswered());
         assert!(
@@ -259,7 +268,7 @@ fn an_entry_that_alone_passes_batch_bytes_is_a_call_of_its_own() {
 }
 
 #[test]
-fn calls_in_flight_never_pass_the_budget_and_two_wait_while_the_worker_is_slower() {
+fn calls_in_flight_never_pass_in_flight_bytes_and_two_wait_while_the_worker_is_slower() {
     let (records, section) = section(TOPIC, 200, 300);
     let batching = Batching {
         batch_bytes: 4 * KIB,
@@ -283,7 +292,7 @@ fn calls_in_flight_never_pass_the_budget_and_two_wait_while_the_worker_is_slower
 }
 
 #[test]
-fn at_the_least_budget_two_calls_wait_while_each_fits_batch_bytes() {
+fn at_the_least_in_flight_bytes_two_calls_wait_while_each_fits_batch_bytes() {
     let (records, section) = section(TOPIC, 60, 300);
     let batching = Batching {
         batch_bytes: 4 * KIB,
@@ -318,7 +327,7 @@ fn per_call() -> usize {
 }
 
 /// Returns a run of four full calls and a last of one entry, whose first two
-/// fill the budget, so that the third waits for room.
+/// fill `in_flight_bytes`, so that the third waits for room.
 fn filled(now: Instant) -> Run {
     let (records, section) = section(TOPIC, 4 * per_call() + 1, 300);
     Run::new(NARROW, records, section, now)
@@ -539,7 +548,7 @@ fn records_no_log_would_store_fail_the_store_as_invalid() {
     }
 }
 
-/// Returns a ledger of [`NARROW`] holding a one-entry store of `OTHER`,
+/// Returns an `InFlight` of [`NARROW`] holding a one-entry store of `OTHER`,
 /// and a store of `TOPIC`, of `count` entries of `len` bytes, with the
 /// records it has yet to take.
 fn other_then_topic(
@@ -754,7 +763,7 @@ fn request_ids_differ() {
 }
 
 #[test]
-fn the_most_calls_are_the_budget_over_batch_bytes_rounded_down_plus_one() {
+fn the_most_calls_are_in_flight_bytes_over_batch_bytes_rounded_down_plus_one() {
     let batching = |batch_bytes, in_flight_bytes| Batching {
         batch_bytes,
         in_flight_bytes,
@@ -1377,4 +1386,209 @@ fn a_stop_while_a_finish_is_unanswered_answers_it_unavailable_at_the_hang_ups_en
     let events = served.events();
     assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
     assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+/// Returns an `InFlight` and a channel on which a store of `TOPIC` and one
+/// of `OTHER` were answered, both making their topic due to train:
+/// `TOPIC`'s training is ready to be handed over and `OTHER`'s waits.
+fn both_due(now: Instant) -> (InFlight, Fake) {
+    let mut in_flight = InFlight::new(Batching::default());
+    let mut channel = Fake::default();
+    for topic in [TOPIC, OTHER] {
+        let (records, section) = section(topic, 1, 100);
+        let id = in_flight.request_id();
+        let mut storing = Storing::new(id, OPERATION, section, Ok(()), 1 << 20, TIMEOUT);
+        for record in records {
+            storing.record(record, &mut in_flight, now);
+        }
+    }
+    in_flight.send(&mut channel).unwrap();
+    channel.answer(stored(300 * KIB, None));
+    channel.answer(stored(300 * KIB, None));
+    in_flight.take(&mut channel, now);
+    assert!(in_flight.trains(TOPIC) && in_flight.trains(OTHER));
+    (in_flight, channel)
+}
+
+fn trains_sent(channel: &Fake) -> Vec<TopicId> {
+    channel
+        .calls
+        .iter()
+        .filter_map(|call| match call {
+            Request::Train(train) => Some(train.topic),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_training_the_channel_refuses_ends_unsent_and_the_next_topics_is_sent() {
+    let now = Instant::now();
+    let (mut in_flight, mut channel) = both_due(now);
+    channel.refusing = 1;
+    in_flight.send(&mut channel).unwrap();
+    assert!(!in_flight.trains(TOPIC) && in_flight.lost_training(TOPIC));
+    assert_eq!(trains_sent(&channel), [OTHER]);
+}
+
+#[test]
+fn a_training_answered_with_a_channel_error_ends_and_the_next_topics_is_sent() {
+    let now = Instant::now();
+    let (mut in_flight, mut channel) = both_due(now);
+    in_flight.send(&mut channel).unwrap();
+    assert_eq!(trains_sent(&channel), [TOPIC]);
+    channel.answer(Answer::Train(Err(taipe_ipc::Error::Closed)));
+    in_flight.take(&mut channel, now);
+    in_flight.send(&mut channel).unwrap();
+    assert!(!in_flight.trains(TOPIC));
+    assert_eq!(trains_sent(&channel), [TOPIC, OTHER]);
+}
+
+#[test]
+fn a_hang_up_ends_every_training_not_handed_over() {
+    let now = Instant::now();
+    let (mut in_flight, mut channel) = both_due(now);
+    in_flight.hang_up();
+    in_flight.send(&mut channel).unwrap();
+    for topic in [TOPIC, OTHER] {
+        assert!(!in_flight.trains(topic) && in_flight.lost_training(topic));
+    }
+    assert_eq!(trains_sent(&channel), []);
+}
+
+#[test]
+fn a_store_call_the_channel_refuses_fails_the_send() {
+    let now = Instant::now();
+    let (records, section) = section(TOPIC, 3, 100);
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.channel.refusing = 1;
+    while run.storing.wants_record(&run.in_flight)
+        && let Some(record) = run.records.pop_front()
+    {
+        run.storing.record(record, &mut run.in_flight, now);
+    }
+    assert!(matches!(
+        run.in_flight.send(&mut run.channel),
+        Err(taipe_ipc::Error::Closed)
+    ));
+}
+
+/// Returns the record of `entry`'s entry with `change` made to it.
+fn changed(record: &Record, change: impl FnOnce(&mut taipe_proto::backup::v1::Entry)) -> Record {
+    let Some(record::Body::Entry(mut entry)) = record.body.clone() else {
+        panic!("not an entry");
+    };
+    change(&mut entry);
+    Record {
+        body: Some(record::Body::Entry(entry)),
+    }
+}
+
+#[test]
+fn a_store_fails_as_invalid_at_its_first_record_no_log_would_store() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let malformed = changed(&records[0], |entry| entry.identity = vec![1; 3].into());
+    let out_of_line = changed(&records[0], |entry| entry.generation = 7);
+    let mut bad_end = records.clone();
+    let Some(record::Body::SectionEnd(mut end)) = bad_end.last().unwrap().body.clone() else {
+        panic!("not an end");
+    };
+    end.topic = vec![1; 3].into();
+    *bad_end.last_mut().unwrap() = Record {
+        body: Some(record::Body::SectionEnd(end)),
+    };
+    let mut first_bad = vec![malformed];
+    first_bad.extend(records[1..].iter().cloned());
+    let mut second_bad = vec![out_of_line];
+    second_bad.extend(records[1..].iter().cloned());
+    for records in [first_bad, second_bad, bad_end] {
+        let mut run = Run::new(Batching::default(), records, section, now);
+        run.step(now);
+        assert!(matches!(run.outcome(now), Some(Err(Failure::Invalid(_)))));
+        assert!(!stores(&run.channel).iter().any(|call| call.ends));
+    }
+}
+
+#[test]
+fn the_bound_reports_that_the_ingest_worker_did_not_answer_in_time() {
+    let (records, section) = section(TOPIC, 3, 100);
+    let now = Instant::now();
+    let mut run = Run::new(Batching::default(), records, section, now);
+    run.step(now);
+    let log = Log::start();
+    assert_eq!(run.outcome(now + TIMEOUT), Some(Err(Failure::Unavailable)));
+    let logged = log.take();
+    assert!(
+        logged.contains("the ingest worker did not answer in time") && logged.contains("WARN"),
+        "{logged}"
+    );
+}
+
+#[test]
+fn an_admin_cli_found_with_nothing_more_to_send_bounds_the_store_from_its_section_end() {
+    let now = Instant::now();
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    served.send_store(3 * per_call() + 1);
+    served.step(now);
+    let freed = now + Duration::from_secs(20);
+    served.channel.answer_next(0);
+    served.step(freed);
+    served.connection.drained();
+    let ended = freed + Duration::from_secs(5);
+    let records = served.records.len();
+    served.send_records(3 * per_call() + 1..records);
+    served.channel.answer_next(0);
+    let Next::Wait { deadline, .. } = served.step(ended) else {
+        panic!("waits for the worker");
+    };
+    assert_eq!(deadline, Some(ended + TIMEOUT));
+}
+
+#[test]
+fn a_record_that_does_not_decode_within_a_store_ends_the_connection() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.send_store(1);
+    served.connection.push(&[0xff; 16]);
+    assert!(matches!(served.step(now), Next::Ended));
+    assert!(matches!(
+        served.events().last(),
+        Some(Event::End(Reason::Protocol))
+    ));
+}
+
+#[test]
+fn a_request_that_does_not_decode_ends_the_connection() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.connection.push(&[0xff; 16]);
+    assert!(matches!(served.step(now), Next::Ended));
+    assert!(matches!(
+        served.events().last(),
+        Some(Event::End(Reason::Protocol))
+    ));
+}
+
+#[test]
+fn an_admin_cli_that_ends_within_a_store_has_it_answered_unavailable() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.send_store(1);
+    served.client.finish();
+    served.flush();
+    served.step(now);
+    let events = served.events();
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Done));
+}
+
+#[test]
+fn a_finish_of_no_restore_in_progress_is_refused_at_once() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.send_finish();
+    served.step(now);
+    assert_eq!(served.channel.calls.len(), 0);
+    assert_eq!(answered(&served.events()), [Err(Failure::NoSuchOperation)]);
 }

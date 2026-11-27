@@ -166,6 +166,69 @@ fn a_request_naming_no_operation_in_progress_or_one_that_does_not_admit_it_is_re
 }
 
 #[test]
+fn a_store_is_admitted_only_for_the_unarchiving_of_its_topic_at_its_end_or_a_restore_of_a_live_topic()
+ {
+    let mut readers = MemoryReaders::default();
+    let mut registry = registry(&[TOPIC, OTHER]);
+    let archived = End {
+        lsn: Lsn(3),
+        ..End::start(TOPIC)
+    };
+    registry
+        .apply(
+            Change::ArchiveTopic {
+                id: TOPIC,
+                end: archived,
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+    registry
+        .begin(Operation::Unarchiving {
+            id: OPERATION,
+            topic: TOPIC,
+            end: archived,
+        })
+        .unwrap();
+    let section = |topic, end| taipe_core::log::section::Section { topic, end };
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader);
+    assert_eq!(
+        backup.admit_store(OPERATION, section(TOPIC, archived)),
+        Ok(())
+    );
+    assert!(matches!(
+        backup.admit_store(OPERATION, section(TOPIC, End::start(TOPIC))),
+        Err(Failure::Invalid(_))
+    ));
+    assert_eq!(
+        backup.admit_store(OPERATION, section(OTHER, End::start(OTHER))),
+        Err(Failure::NoSuchOperation)
+    );
+    assert_eq!(
+        backup.admit_finish(OPERATION),
+        Err(Failure::NoSuchOperation)
+    );
+    drop(backup);
+    registry.end_operation().unwrap();
+    registry
+        .begin(Operation::Restore { id: OPERATION })
+        .unwrap();
+    let mut reader = registry.reader();
+    let mut backup = Backup::new(&mut readers, &mut reader);
+    assert_eq!(
+        backup.admit_store(OPERATION, section(OTHER, End::start(OTHER))),
+        Ok(())
+    );
+    assert_eq!(
+        backup.admit_store(OPERATION, section(TOPIC, archived)),
+        Err(Failure::NoSuchOperation),
+        "an archived topic"
+    );
+    assert_eq!(backup.admit_finish(OPERATION), Ok(()));
+}
+
+#[test]
 fn a_backup_reads_where_each_live_topic_ends() {
     let mut readers = MemoryReaders::default();
     let mut log = MemoryLog::new(TOPIC);

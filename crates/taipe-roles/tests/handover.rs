@@ -1718,8 +1718,7 @@ enum Handing {
 }
 
 /// Hands what a section stores, and a restore's finish, to the ingest worker
-/// through a handover, as the backup server did before it called the worker
-/// on its channel; what the worker takes from `incoming/` until it goes.
+/// through a handover.
 struct FileStore<'a> {
     backup: Backup<'a>,
     handover: &'a mut dyn Handover,
