@@ -70,7 +70,7 @@ pub struct Worker<'a> {
     moved: Option<Open>,
 }
 
-/// A section that the backup channel's calls store into, until its last.
+/// A section of an operation that the backup channel's calls store into.
 #[derive(Clone, Copy)]
 struct Open {
     operation: OperationId,
@@ -1444,9 +1444,9 @@ impl Worker<'_> {
 }
 
 impl Topics<'_> {
-    /// Returns the log of `topic` that the backup channel's calls of the
-    /// operation in progress stored into, which alone the backup server
-    /// may train: in an unarchiving of `topic`, the staged log of `open`,
+    /// Returns the log of `topic` the backup server may train, one that the
+    /// backup channel's calls of the operation in progress stored into: in
+    /// an unarchiving of `topic`, the staged log of `open`,
     /// its section open, or else the log of `moved`, the section it moved
     /// into place; in a restore, in restore mode, the log of a live topic.
     /// Any other is [`LogError::UnknownTopic`].
