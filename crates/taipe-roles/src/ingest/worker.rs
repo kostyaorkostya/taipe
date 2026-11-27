@@ -1298,6 +1298,7 @@ impl Worker<'_> {
                 if end == open.section.end && end == archived =>
             {
                 self.topics.logs.move_staged(topic)?;
+                self.failed_trainings.remove(&topic);
                 self.moved = Some(open);
                 info!(?topic, "moved the unarchived log into place");
                 Ended::InPlace
@@ -1336,6 +1337,7 @@ impl Worker<'_> {
         match in_progress {
             Operation::Unarchiving { topic: of, .. } if of == topic => {
                 self.topics.logs.remove_staged(topic)?;
+                self.failed_trainings.remove(&topic);
             }
             Operation::Unarchiving { .. } => {
                 return Err(BackupError::Refused(

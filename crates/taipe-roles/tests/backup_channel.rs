@@ -988,6 +988,56 @@ fn a_backup_train_trains_the_unarchived_log_in_place_until_the_commit() {
 }
 
 #[test]
+fn a_failed_training_of_a_staged_log_holds_back_neither_its_next_staged_log_nor_the_log_in_place() {
+    let source = source(800);
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    for ends in [false, true] {
+        let registry = unarchiving(end(&source));
+        let mut logs = MemoryLogs::default();
+        let mut reader = registry.reader();
+        let mut handover = MemoryHandover::default();
+        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut serving = worker.serving(&KEYS, CEILING);
+        let staged = Store {
+            operation: UNARCHIVING,
+            opens: Some(section),
+            entries: entries(&source),
+            ends: false,
+        };
+        serving.store(staged.clone()).unwrap();
+        let tiny = Train {
+            sample: 1,
+            ..train(0)
+        };
+        assert!(matches!(
+            Service::train(&mut serving, tiny),
+            Err(TrainError::Refused(_))
+        ));
+        assert_eq!(
+            Service::train(&mut serving, train(0)),
+            Err(TrainError::NotDue)
+        );
+
+        let next = if ends {
+            Store {
+                opens: None,
+                entries: Vec::new(),
+                ends: true,
+                ..staged
+            }
+        } else {
+            staged
+        };
+        serving.store(next).unwrap();
+
+        assert!(Service::train(&mut serving, train(0)).unwrap().is_some());
+    }
+}
+
+#[test]
 fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
     let mut deleted = restoring();
     deleted
