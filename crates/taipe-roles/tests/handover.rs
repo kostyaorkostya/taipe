@@ -1686,6 +1686,63 @@ fn a_served_worker_fails_with_its_channel() {
 }
 
 #[test]
+fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() {
+    let hello = |protocol: &[u8]| {
+        let mut hello = Vec::new();
+        taipe_ipc::frame::write_frame(&mut hello, 1 << 20, |out| {
+            out.extend_from_slice(&[5; 32]);
+            out.extend_from_slice(protocol);
+            Ok(())
+        })
+        .unwrap();
+        hello
+    };
+    let serve = |backup_hello: Vec<u8>| {
+        let (done, served) = std::sync::mpsc::channel();
+        let front_hello = hello(b"ingest");
+        std::thread::spawn(move || {
+            let registry = MemoryRegistry::new();
+            let mut reader = registry.reader();
+            let mut handover = MemoryHandover::default();
+            let mut logs = MemoryLogs::default();
+            let (mut front, mut front_theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut backup, mut backup_theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::io::Write::write_all(&mut front, &front_hello).unwrap();
+            std::io::Write::write_all(&mut backup, &backup_hello).unwrap();
+            backup.shutdown(std::net::Shutdown::Write).unwrap();
+            let keys = taipe_wire::auth::WorkerKeys::new(
+                taipe_wire::auth::VoucherKey::new([4; 32].into()),
+                taipe_wire::auth::ConnectionKeyRoot::new([6; 32].into()),
+            );
+            let ended = Worker::new(&mut logs, &mut reader, &mut handover, config())
+                .unwrap()
+                .serve(
+                    Channels {
+                        front: &mut front_theirs,
+                        backup: Some(&mut backup_theirs),
+                    },
+                    &keys,
+                    1 << 20,
+                    taipe_ipc::IncarnationId([5; 32]),
+                    1 << 20,
+                    &SystemClock,
+                );
+            done.send(ended).unwrap();
+            drop(front);
+        });
+        served.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    assert!(matches!(serve(hello(b"backup")), Ok(Peer::Backup)));
+    assert!(matches!(
+        serve(hello(b"ingest")),
+        Err(ServeError {
+            peer: Some(Peer::Backup),
+            error: taipe_ipc::Error::Mismatch { .. }
+        })
+    ));
+}
+
+#[test]
 fn a_worker_ticks_at_once_after_taking_a_batch_and_often_while_batches_may_come() {
     let (records, section) = section();
     let registry = unarchiving(section.end);
