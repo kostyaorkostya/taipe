@@ -166,8 +166,6 @@ pub enum RunError {
     #[error("cannot start the checkpointer: {0}")]
     Checkpointer(io::Error),
     #[error(transparent)]
-    Channel(#[from] taipe_ipc::Error),
-    #[error(transparent)]
     Serve(#[from] ingest::ServeError),
 }
 
