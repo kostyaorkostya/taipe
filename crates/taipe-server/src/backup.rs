@@ -56,14 +56,13 @@ pub fn backup(
         batching,
         timeout: TIMEOUT,
     };
-    serve(
+    Serving::new(
         Backup::new(&mut readers, &mut registry),
-        listener,
         worker,
         limits,
-        stop.as_fd(),
         clock,
     )
+    .run(listener, stop.as_fd())
 }
 
 /// What bounds the backup server's connections and calls.
@@ -76,37 +75,6 @@ struct Limits {
     timeout: Duration,
 }
 
-/// Serves `listener` as [`backup`] does, answering from `role`.
-fn serve(
-    role: Backup<'_>,
-    listener: &UnixListener,
-    worker: PollClient<Protocol>,
-    limits: Limits,
-    stop: BorrowedFd<'_>,
-    clock: &dyn Clock,
-) -> io::Result<()> {
-    let mut serving = Serving {
-        channel: PollChannel {
-            client: worker,
-            waiting: VecDeque::new(),
-        },
-        in_flight: InFlight::new(limits.batching),
-        role,
-        connection: None,
-        limits,
-        until: None,
-        clock,
-    };
-    let served = serving.serve(listener, stop);
-    let until = serving
-        .until
-        .unwrap_or_else(|| serving.clock.now() + HANG_UP);
-    if let Err(error) = hang_up(&mut serving.channel.client, until) {
-        debug!(%error, "the ingest worker's channel failed as it closed");
-    }
-    served
-}
-
 /// How long the backup server waits for the ingest worker's channel to end
 /// as it hangs up: less than the starter's stop margin, so that it ends on
 /// its own rather than be killed.
@@ -116,10 +84,14 @@ const HANG_UP: Duration = Duration::from_secs(5);
 /// channel hello included, until the channel has ended or `deadline`
 /// passes. A Unix socket closed with bytes unread resets its peer, which
 /// the ingest worker would report as its channel failing.
-fn hang_up(worker: &mut PollClient<Protocol>, deadline: Instant) -> Result<(), taipe_ipc::Error> {
+fn hang_up(
+    worker: &mut PollClient<Protocol>,
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> Result<(), taipe_ipc::Error> {
     worker.hang_up();
     while let Some(interest) = worker.flush()? {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(clock.now());
         if left.is_zero() {
             break;
         }
@@ -205,12 +177,45 @@ struct Held {
     deadline: Option<Instant>,
 }
 
-impl Serving<'_, '_> {
+impl<'r, 'c> Serving<'r, 'c> {
+    fn new(
+        role: Backup<'r>,
+        worker: PollClient<Protocol>,
+        limits: Limits,
+        clock: &'c dyn Clock,
+    ) -> Self {
+        Self {
+            channel: PollChannel {
+                client: worker,
+                waiting: VecDeque::new(),
+            },
+            in_flight: InFlight::new(limits.batching),
+            role,
+            connection: None,
+            limits,
+            until: None,
+            clock,
+        }
+    }
+
+    /// Serves `listener` as [`backup`] does until `stop` turns readable,
+    /// then hangs up the channel.
+    fn run(mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
+        let served = self.serve(listener, stop);
+        let until = self.until.unwrap_or_else(|| self.clock.now() + HANG_UP);
+        if let Err(error) = hang_up(&mut self.channel.client, until, self.clock) {
+            debug!(%error, "the ingest worker's channel failed as it closed");
+        }
+        served
+    }
+
     fn serve(&mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         loop {
-            let Some(interest) = self.channel.client.flush().map_err(io::Error::other)? else {
-                return self.worker_gone(taipe_ipc::Error::Closed, stop);
+            let interest = match self.channel.client.flush() {
+                Ok(Some(interest)) => interest,
+                Ok(None) => return self.worker_gone(taipe_ipc::Error::Closed, stop),
+                Err(error) => return self.worker_gone(error, stop),
             };
             let stopping = self.until.is_some();
             let (cli, deadline) = self
@@ -248,13 +253,17 @@ impl Serving<'_, '_> {
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
                 })
                 .transpose()?;
-            match poll(&mut fds, timeout.as_ref()) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            let polled = match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) => true,
+                Err(rustix::io::Errno::INTR) => false,
                 Err(error) => return Err(error.into()),
-            }
-            let stopped = !fds[1].revents().is_empty();
-            let arrived = !fds[2].revents().is_empty();
-            let readable = fds.get(3).map(|fd| !fd.revents().is_empty());
+            };
+            let stopped = polled && !stopping && !fds[1].revents().is_empty();
+            let arrived = polled && !stopped && !fds[2].revents().is_empty();
+            let readable = fds
+                .get(3)
+                .filter(|_| polled)
+                .map(|fd| !fd.revents().is_empty());
             drop(fds);
             if let Err(error) = self.channel.client.receive() {
                 return self.worker_gone(error, stop);
@@ -266,9 +275,9 @@ impl Serving<'_, '_> {
                     held.connection.answered(id, answer, &mut self.in_flight);
                 }
             }
-            self.in_flight
-                .send(&mut self.channel)
-                .map_err(io::Error::other)?;
+            if let Err(error) = self.in_flight.send(&mut self.channel) {
+                return self.worker_gone(error, stop);
+            }
             match readable {
                 Some(true) => self.read_cli(),
                 Some(false) => {
@@ -290,10 +299,12 @@ impl Serving<'_, '_> {
             if arrived {
                 self.accept(listener, now)?;
             }
-            self.step(now).map_err(io::Error::other)?;
-            self.in_flight
-                .send(&mut self.channel)
-                .map_err(io::Error::other)?;
+            if let Err(error) = self
+                .step(now)
+                .and_then(|()| self.in_flight.send(&mut self.channel))
+            {
+                return self.worker_gone(error, stop);
+            }
             if self.until.is_some() && self.connection.is_none() {
                 return Ok(());
             }
@@ -438,8 +449,8 @@ impl Serving<'_, '_> {
 
     /// Answers the request in progress as unavailable and ends the
     /// connection, as the ingest worker's channel ended with `error`. A
-    /// channel the ingest worker closed leaves the backup server to wait for
-    /// `stop`.
+    /// channel the ingest worker closed or reset leaves the backup server to
+    /// wait for `stop`; any other error is returned.
     fn worker_gone(&mut self, error: taipe_ipc::Error, stop: BorrowedFd<'_>) -> io::Result<()> {
         if let Some(mut held) = self.connection.take() {
             held.connection.abort(&mut self.in_flight);
@@ -455,7 +466,7 @@ impl Serving<'_, '_> {
         if !matches!(error, taipe_ipc::Error::Closed) {
             return Err(io::Error::other(error));
         }
-        info!(peer = "ingest-worker", "the peer closed its channel");
+        info!(peer = "ingest worker", "the peer closed its channel");
         loop {
             match poll(&mut [PollFd::new(&stop, PollFlags::IN)], None) {
                 Ok(_) => return Ok(()),
@@ -507,7 +518,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
             let mut worker = PollClient::<Protocol>::new(ours, None, INCARNATION, 1 << 10).unwrap();
-            let hung = hang_up(&mut worker, Instant::now() + deadline);
+            let hung = hang_up(&mut worker, Instant::now() + deadline, &SystemClock);
             done.send((hung.map_err(|error| error.to_string()), Instant::now()))
                 .unwrap();
         });
@@ -560,7 +571,38 @@ mod tests {
 
     /// Serves `theirs` as the ingest worker of restore mode does, over
     /// `registry` and logs of its own.
-    fn restoring_worker(registry: &MemoryRegistry, mut theirs: UnixStream) {
+    fn restoring_worker(registry: &MemoryRegistry, theirs: UnixStream) {
+        gated_worker(registry, theirs, None);
+    }
+
+    /// Runs each request as [`restoring_worker`] does, once it has said so
+    /// on the first of `gate` and been let go on the second.
+    struct Gated<'w, 'a> {
+        restoring: taipe_roles::ingest::Restoring<'w, 'a>,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl taipe_ipc::Handler<Protocol> for Gated<'_, '_> {
+        fn handle<'r>(
+            &mut self,
+            request: Request,
+            reply: taipe_ipc::Reply<'r, Protocol>,
+        ) -> Result<taipe_ipc::Sent<'r>, taipe_ipc::Error> {
+            if let Some((arrived, go)) = &self.gate {
+                arrived.send(()).unwrap();
+                go.recv_timeout(WITHIN).unwrap();
+            }
+            taipe_ipc::Handler::handle(&mut self.restoring, request, reply)
+        }
+    }
+
+    impl taipe_ipc::Tick for Gated<'_, '_> {}
+
+    fn gated_worker(
+        registry: &MemoryRegistry,
+        mut theirs: UnixStream,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    ) {
         let mut reader = registry.reader();
         thread::spawn(move || {
             let mut logs = MemoryLogs::default();
@@ -577,7 +619,12 @@ mod tests {
             server
                 .channel::<Protocol>(&mut theirs, INCARNATION, Share::WHOLE, None, FRAME)
                 .unwrap();
-            let _ = server.serve(&mut worker.serving_restore(&mut Marker));
+            let mut marker = Marker;
+            let mut gated = Gated {
+                restoring: worker.serving_restore(&mut marker),
+                gate,
+            };
+            let _ = server.serve(&mut gated);
         });
     }
 
@@ -607,6 +654,24 @@ mod tests {
 
     fn silent_worker(theirs: UnixStream) {
         greeting_worker(theirs, false);
+    }
+
+    /// Greets the backup server on `theirs` and then sends a frame longer
+    /// than any the channel takes.
+    fn garbling_worker(mut theirs: UnixStream) {
+        thread::spawn(move || {
+            let mut hello = Vec::new();
+            taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
+                out.extend_from_slice(&INCARNATION.0);
+                out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
+                Ok(())
+            })
+            .unwrap();
+            hello.extend_from_slice(&u32::MAX.to_le_bytes());
+            theirs.write_all(&hello).unwrap();
+            let mut buffer = vec![0; 64 << 10];
+            while let Ok(1..) = theirs.read(&mut buffer) {}
+        });
     }
 
     struct Served {
@@ -642,7 +707,8 @@ mod tests {
                 timeout,
             };
             let role = Backup::new(&mut readers, &mut reader);
-            let served = serve(role, &listener, client, limits, stop.as_fd(), &SystemClock);
+            let served =
+                Serving::new(role, client, limits, &SystemClock).run(&listener, stop.as_fd());
             let _ = done.send(served);
         });
         let client = UnixStream::connect(&path).unwrap();
@@ -765,5 +831,63 @@ mod tests {
         let mut served = served(&registry, SHORT, silent_worker);
         assert_eq!(served.next(), Event::End(Reason::Idle));
         assert!(served.stop().is_ok());
+    }
+
+    #[test]
+    fn a_channel_that_fails_other_than_by_closing_ends_serving_with_its_error() {
+        let registry = restoring();
+        let served = served(&registry, LONG, garbling_worker);
+        assert!(served.ended.recv_timeout(WITHIN).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_stop_while_a_store_waits_on_the_worker_relays_its_answer_then_ends() {
+        let registry = restoring();
+        let (arrived, arrivals) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let mut served = served(&registry, LONG, |theirs| {
+            gated_worker(&registry, theirs, Some((arrived, gate)));
+        });
+        let (records, section) = section();
+        served.send(BackupRequest::StoreSection { section }, &records);
+        arrivals.recv_timeout(WITHIN).unwrap();
+        served.stopper.write_all(&[0]).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(served.answer(), Ok(BackupAnswer::Stored));
+        assert_eq!(served.next(), Event::End(Reason::Shutdown));
+        assert!(served.ended.recv_timeout(WITHIN).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_connection_arriving_with_the_stop_is_not_served() {
+        let registry = restoring();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        stopper.write_all(&[0]).unwrap();
+        let mut reader = registry.reader();
+        let mut readers = MemoryReaders::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+        };
+        let role = Backup::new(&mut readers, &mut reader);
+        let began = Instant::now();
+        let served = Serving::new(role, worker, limits, &SystemClock).run(&listener, stop.as_fd());
+        assert!(served.is_ok());
+        assert!(began.elapsed() < WITHIN, "{:?}", began.elapsed());
+        drop(listener);
+        let mut client = client;
+        client.set_read_timeout(Some(WITHIN)).unwrap();
+        let mut sent = [0; 64];
+        if let Ok(read) = client.read(&mut sent) {
+            assert_eq!(read, 0, "the connection was served");
+        }
     }
 }
