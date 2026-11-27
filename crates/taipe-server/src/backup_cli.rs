@@ -174,7 +174,8 @@ impl TryFrom<AdminAnswer> for Replayed {
 }
 
 /// Restores the backup `input` in one pass: begins a restore, replays the
-/// backup's audit records, stores each section, and finishes the restore.
+/// backup's audit records, stores each section, ends the replay and finishes
+/// the restore.
 pub(crate) fn restore(
     mut admin: Connection,
     backup_socket: &Path,
@@ -216,6 +217,7 @@ pub(crate) fn restore(
         return Err(not_backup());
     }
     file.reader.finish()?;
+    let Replayed = admin.ask(AdminRequest::EndReplay)?;
     match backup.ask(operation, BackupRequest::FinishRestore, &mut |_| Ok(()))?? {
         BackupAnswer::Finished => {}
         _ => return Err(Failure::Unspecified.into()),

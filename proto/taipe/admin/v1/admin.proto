@@ -43,6 +43,7 @@ message AdminRequest {
     CompleteUnarchiving complete_unarchiving = 16;
     BeginRestore begin_restore = 17;
     Replay replay = 18;
+    EndReplay end_replay = 19;
   }
 }
 
@@ -104,6 +105,11 @@ message BeginRestore {}
 message Replay {
   repeated AuditRecord records = 1;
 }
+
+// Ends the replay of the restore this connection holds, once its last
+// record is replayed; the restore finishes only after it. Answered with
+// `replayed`.
+message EndReplay {}
 
 message Begun {
   // The operation's id, 16 bytes.
@@ -370,12 +376,10 @@ enum OperationRefusal {
   OPERATION_REFUSAL_RESTORE_MODE = 4;
   // A restore needs the server in restore mode.
   OPERATION_REFUSAL_NOT_RESTORE_MODE = 5;
-  // A restore needs an empty audit log.
-  OPERATION_REFUSAL_AUDIT_NOT_EMPTY = 6;
 }
 
-// Why the registry refuses a change. A value the client does not know is a
-// refusal of unknown cause.
+// Why the registry refuses a change or the beginning of an operation. A
+// value the client does not know is a refusal of unknown cause.
 enum Refusal {
   REFUSAL_UNSPECIFIED = 0;
   REFUSAL_EMPTY_NAME = 1;
@@ -403,6 +407,10 @@ enum Refusal {
   REFUSAL_OUT_OF_ORDER = 18;
   // The operation in progress archives or unarchives the topic.
   REFUSAL_TOPIC_IN_OPERATION = 19;
+  // A restore has begun in the data directory.
+  REFUSAL_RESTORE_BEGUN = 20;
+  // The restore's replay has ended.
+  REFUSAL_REPLAY_ENDED = 21;
 }
 
 // Last message from either side; a connection that stops without one was

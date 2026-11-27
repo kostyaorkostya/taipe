@@ -190,6 +190,7 @@ fn requests() -> Vec<AdminRequest> {
         AdminRequest::Replay {
             records: (0..100).map(audited).collect(),
         },
+        AdminRequest::EndReplay,
     ]
 }
 
@@ -221,7 +222,9 @@ fn answer_to(request: &AdminRequest) -> AdminAnswer {
                 topic_chain: Digest::from_bytes([5; 32]),
             }),
         }),
-        AdminRequest::Replay { .. } => AdminAnswer::Replayed { last: u64::MAX },
+        AdminRequest::Replay { .. } | AdminRequest::EndReplay => {
+            AdminAnswer::Replayed { last: u64::MAX }
+        }
         AdminRequest::ListTopics { .. } => AdminAnswer::Topics(Listed {
             items: page(PAGE).map(topic).collect(),
             more: true,
@@ -289,6 +292,8 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::IdentityRevoked,
         Refusal::NoCapabilities,
         Refusal::OutOfOrder,
+        Refusal::RestoreBegun,
+        Refusal::ReplayEnded,
     ];
     let failures = refusals
         .into_iter()
@@ -304,7 +309,6 @@ fn every_refusal_and_failure_arrives_as_sent() {
             Failure::Operation(Some(OperationRefusal::ChangeInOperation)),
             Failure::Operation(Some(OperationRefusal::RestoreMode)),
             Failure::Operation(Some(OperationRefusal::NotRestoreMode)),
-            Failure::Operation(Some(OperationRefusal::AuditNotEmpty)),
         ]);
     let mut client = AdminClient::new();
     let mut server = AdminServer::new();

@@ -479,7 +479,7 @@ fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_with_n
 }
 
 #[test]
-fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() {
+fn a_restore_and_replays_are_taken_only_in_restore_mode() {
     let mut registry = MemoryRegistry::new();
     let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
     assert_eq!(
@@ -563,6 +563,114 @@ fn a_restore_and_replays_are_taken_only_in_restore_mode_on_an_empty_audit_log() 
     let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
-        refused_as(OperationRefusal::AuditNotEmpty)
+        refused(Refusal::RestoreBegun)
     );
+}
+
+fn replay(admin: &mut Admin<'_>, records: Vec<Audited>) -> Result<AdminAnswer, Failure> {
+    admin.answer(AdminRequest::Replay { records }, STAMP)
+}
+
+fn created(seq: u8) -> Audited {
+    Audited {
+        seq: u64::from(seq),
+        at: Timestamp(i64::from(seq)),
+        uid: None,
+        change: Change::CreateTopic {
+            id: TopicId([seq; 16]),
+            name: format!("t{seq}"),
+        },
+    }
+}
+
+#[test]
+fn a_second_restore_is_refused_after_one_that_replayed_nothing_and_ended() {
+    let mut registry = MemoryRegistry::new();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    begun(admin.answer(AdminRequest::BeginRestore, STAMP));
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        Ok(AdminAnswer::Replayed { last: 0 })
+    );
+    drop(admin);
+    let before = registry.registry().unwrap();
+    assert_eq!(before.operation(), None);
+
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    assert_eq!(
+        admin.answer(AdminRequest::BeginRestore, STAMP),
+        refused(Refusal::RestoreBegun)
+    );
+    assert!(!admin.holds_operation());
+    assert_eq!(
+        replay(&mut admin, vec![created(1)]),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    drop(admin);
+    assert_eq!(registry.registry().unwrap(), before);
+    assert_eq!(registry.audit(0, 10).unwrap(), []);
+}
+
+#[test]
+fn a_restore_cut_short_before_its_replay_ended_still_refuses_another() {
+    let mut registry = MemoryRegistry::new();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    begun(admin.answer(AdminRequest::BeginRestore, STAMP));
+    drop(admin);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    assert_eq!(
+        admin.answer(AdminRequest::BeginRestore, STAMP),
+        refused(Refusal::RestoreBegun)
+    );
+}
+
+#[test]
+fn no_replay_is_taken_once_the_replay_ended() {
+    let mut registry = MemoryRegistry::new();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    begun(admin.answer(AdminRequest::BeginRestore, STAMP));
+    assert_eq!(
+        replay(&mut admin, vec![created(1)]),
+        Ok(AdminAnswer::Replayed { last: 1 })
+    );
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        Ok(AdminAnswer::Replayed { last: 1 })
+    );
+    assert_eq!(
+        replay(&mut admin, vec![created(2)]),
+        refused(Refusal::ReplayEnded)
+    );
+    assert_eq!(
+        replay(&mut admin, Vec::new()),
+        refused(Refusal::ReplayEnded)
+    );
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        Ok(AdminAnswer::Replayed { last: 1 })
+    );
+    assert!(admin.holds_operation());
+    drop(admin);
+    assert_eq!(registry.audit(0, 10).unwrap(), [created(1)]);
+}
+
+#[test]
+fn the_replay_is_not_ended_outside_a_restore() {
+    let mut registry = MemoryRegistry::new();
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    begun(admin.answer(AdminRequest::BeginBackup, STAMP));
+    assert_eq!(
+        admin.answer(AdminRequest::EndReplay, STAMP),
+        refused_as(OperationRefusal::NoOperation)
+    );
+    drop(admin);
+    assert_eq!(registry.registry().unwrap().restore(), None);
 }

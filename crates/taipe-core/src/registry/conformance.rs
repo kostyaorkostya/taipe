@@ -9,7 +9,7 @@
 use super::{
     Access, Audited, BeginError, Capabilities, Change, ChangeError, Denied, Identity,
     MAX_NAME_BYTES, Operation, OperationId, PublicKey, Refusal, Registry, RegistryRead,
-    RegistryWrite, Topic, TopicState,
+    RegistryWrite, RestoreRecord, Topic, TopicState,
 };
 use crate::index::Timestamp;
 use crate::log::{Digest, End, IdentityId, Lsn, TopicId};
@@ -72,6 +72,9 @@ macro_rules! registry_conformance {
             replay_out_of_order_is_refused,
             replay_refused_by_check_changes_nothing,
             replay_leaves_the_operation,
+            a_restore_is_recorded_beside_its_operation_and_outlives_it,
+            a_second_restore_is_refused_once_one_has_begun,
+            no_replay_is_applied_once_the_replay_ended,
             authorize_denies_writing_a_topic_being_archived,
             authorize_denies_every_access_to_an_archived_topic,
         );
@@ -1330,4 +1333,96 @@ pub fn authorize_denies_every_access_to_an_archived_topic(registries: &mut dyn R
     for access in [Access::Read, Access::Search, Access::Write] {
         assert_eq!(authorized(registries, access), Ok(topic_id(1)));
     }
+}
+
+pub fn a_restore_is_recorded_beside_its_operation_and_outlives_it(registries: &mut dyn Registries) {
+    read(registries);
+    let restore = Operation::Restore {
+        id: operation_id(1),
+    };
+    begin(registries, restore);
+    let begun = Some(RestoreRecord {
+        id: operation_id(1),
+        replay_ended: false,
+    });
+    assert_eq!(registry(registries).restore(), begun);
+    let seen = read(registries).expect("changed");
+    assert_eq!((seen.operation(), seen.restore()), (Some(restore), begun));
+    assert_eq!(registries.writer().audit(0, 10).expect("audit"), []);
+
+    registries.writer().end_operation().expect("end_operation");
+    let seen = read(registries).expect("changed");
+    assert_eq!((seen.operation(), seen.restore()), (None, begun));
+    assert_eq!(registry(registries).restore(), begun);
+}
+
+pub fn a_second_restore_is_refused_once_one_has_begun(registries: &mut dyn Registries) {
+    begin(
+        registries,
+        Operation::Backup {
+            id: operation_id(1),
+        },
+    );
+    registries.writer().end_operation().expect("end_operation");
+    assert_eq!(registry(registries).restore(), None);
+    begin(
+        registries,
+        Operation::Restore {
+            id: operation_id(2),
+        },
+    );
+    registries.writer().end_operation().expect("end_operation");
+    let before = registry(registries);
+    assert_eq!(
+        refused_begin(
+            registries,
+            Operation::Restore {
+                id: operation_id(3),
+            }
+        ),
+        Refusal::RestoreBegun
+    );
+    assert_eq!(registry(registries), before);
+    begin(
+        registries,
+        Operation::Backup {
+            id: operation_id(4),
+        },
+    );
+}
+
+pub fn no_replay_is_applied_once_the_replay_ended(registries: &mut dyn Registries) {
+    begin(
+        registries,
+        Operation::Restore {
+            id: operation_id(1),
+        },
+    );
+    replay(registries, audited(1, create_topic(1, "a"))).expect("replayed");
+    read(registries);
+    assert_eq!(registries.writer().end_replay().expect("end_replay"), 1);
+    let ended = Some(RestoreRecord {
+        id: operation_id(1),
+        replay_ended: true,
+    });
+    assert_eq!(read(registries).expect("changed").restore(), ended);
+    let before = registry(registries);
+
+    assert_eq!(
+        replay(registries, audited(2, create_topic(2, "b"))),
+        Err(Refusal::ReplayEnded)
+    );
+    assert!(matches!(
+        registries.writer().replay(&[]),
+        Err(ChangeError::Refused(Refusal::ReplayEnded))
+    ));
+    assert_eq!(registries.writer().end_replay().expect("end_replay"), 1);
+    assert_eq!(registry(registries), before);
+    assert_eq!(registries.writer().audit(0, 10).expect("audit").len(), 1);
+
+    registries.writer().end_operation().expect("end_operation");
+    assert_eq!(
+        replay(registries, audited(2, create_topic(2, "b"))),
+        Err(Refusal::ReplayEnded)
+    );
 }

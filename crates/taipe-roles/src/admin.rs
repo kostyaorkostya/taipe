@@ -71,6 +71,7 @@ impl<'a> Admin<'a> {
             AdminRequest::CompleteUnarchiving => self.complete_unarchiving(stamp),
             AdminRequest::BeginRestore => self.begin_restore(),
             AdminRequest::Replay { records } => self.replay(&records),
+            AdminRequest::EndReplay => self.end_replay(),
             AdminRequest::CreateTopic { name } => self.create_topic(name, stamp),
             AdminRequest::RenameTopic { name, new_name } => {
                 self.rename_topic(&name, new_name, stamp)
@@ -165,13 +166,6 @@ impl<'a> Admin<'a> {
 
     fn begin_restore(&mut self) -> Result<AdminAnswer, Failure> {
         self.check_begin(true)?;
-        let audited = self.registry.audit(0, 1).map_err(|error| {
-            error!(%error, "cannot read the audit log");
-            Failure::Unavailable
-        })?;
-        if !audited.is_empty() {
-            return Err(Failure::Operation(Some(OperationRefusal::AuditNotEmpty)));
-        }
         let id = OperationId(random()?);
         self.begin(Operation::Restore { id }, None, None)
     }
@@ -247,6 +241,18 @@ impl<'a> Admin<'a> {
                 Failure::Unavailable
             }
         })?;
+        Ok(AdminAnswer::Replayed { last })
+    }
+
+    fn end_replay(&mut self) -> Result<AdminAnswer, Failure> {
+        let Some(Operation::Restore { .. }) = self.operation else {
+            return Err(Failure::Operation(Some(OperationRefusal::NoOperation)));
+        };
+        let last = self.registry.end_replay().map_err(|error| {
+            error!(%error, "cannot record the end of the replay");
+            Failure::Unavailable
+        })?;
+        info!(last, "ended the replay");
         Ok(AdminAnswer::Replayed { last })
     }
 

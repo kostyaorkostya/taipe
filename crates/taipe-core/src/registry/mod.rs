@@ -52,20 +52,28 @@ pub trait RegistryWrite {
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError>;
 
     /// Applies each of `records` in order, as recorded, with its `seq`, time
-    /// and user, if its `seq` is one past the last applied and
-    /// [`Registry::check`] admits its change, all in one transaction, and
-    /// returns the `seq` of the last change applied, 0 if none ever was. It
-    /// leaves the operation in progress as it is.
+    /// and user, if [`Registry::check_replay`] admits a replay, its `seq` is
+    /// one past the last applied and [`Registry::check`] admits its change,
+    /// all in one transaction, and returns the `seq` of the last change
+    /// applied, 0 if none ever was. It leaves the operation in progress as it
+    /// is.
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal::OutOfOrder`] if a record does not follow the one
-    /// before, the refusal of a record's change, and [`ChangeError::Storage`]
-    /// if the store fails. In every case nothing is changed or recorded.
+    /// Returns [`Refusal::ReplayEnded`] if the restore's replay has ended,
+    /// even for no records, [`Refusal::OutOfOrder`] if a record does not
+    /// follow the one before, the refusal of a record's change, and
+    /// [`ChangeError::Storage`] if the store fails. In every case nothing is
+    /// changed or recorded.
     fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError>;
 
-    /// Records `operation` as the one in progress. The audit log does not
-    /// hold it.
+    /// Records the replay of the restore begun in the data directory ended,
+    /// and returns the `seq` of the last change applied. Asked again, it
+    /// changes nothing.
+    fn end_replay(&mut self) -> Result<u64, StorageError>;
+
+    /// Records `operation` as the one in progress, and a restore's
+    /// [`RestoreRecord`] with it. The audit log holds neither.
     ///
     /// # Errors
     ///
@@ -165,6 +173,15 @@ impl Operation {
             _ => false,
         }
     }
+}
+
+/// The restore begun in the data directory, which outlives its operation, so
+/// that no other restore begins there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RestoreRecord {
+    pub id: OperationId,
+    pub replay_ended: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -415,6 +432,10 @@ pub enum Refusal {
     NoCapabilities,
     #[error("the record does not follow the last change applied")]
     OutOfOrder,
+    #[error("a restore has begun in the data directory")]
+    RestoreBegun,
+    #[error("the restore's replay has ended")]
+    ReplayEnded,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -444,13 +465,15 @@ pub enum Denied {
 }
 
 /// The registry at one point: every topic and identity it ever held, those
-/// deleted or revoked included, and the operation in progress.
+/// deleted or revoked included, the operation in progress and the restore
+/// begun in the data directory.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Registry {
     topics: BTreeMap<TopicId, Topic>,
     identities: BTreeMap<IdentityId, Identity>,
     keys: HashMap<PublicKey, IdentityId>,
     operation: Option<Operation>,
+    restore: Option<RestoreRecord>,
 }
 
 impl Registry {
@@ -459,9 +482,11 @@ impl Registry {
         topics: impl IntoIterator<Item = Topic>,
         identities: impl IntoIterator<Item = Identity>,
         operation: Option<Operation>,
+        restore: Option<RestoreRecord>,
     ) -> Self {
         let mut registry = Self {
             operation,
+            restore,
             ..Self::default()
         };
         for topic in topics {
@@ -481,6 +506,28 @@ impl Registry {
 
     pub(crate) fn set_operation(&mut self, operation: Option<Operation>) {
         self.operation = operation;
+    }
+
+    #[must_use]
+    pub fn restore(&self) -> Option<RestoreRecord> {
+        self.restore
+    }
+
+    pub(crate) fn set_restore(&mut self, restore: Option<RestoreRecord>) {
+        self.restore = restore;
+    }
+
+    /// Decides whether a replay may apply records to this registry. Every
+    /// store decides through this, so they refuse alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::ReplayEnded`] once the restore's replay has ended.
+    pub fn check_replay(&self) -> Result<(), Refusal> {
+        if self.restore.is_some_and(|restore| restore.replay_ended) {
+            return Err(Refusal::ReplayEnded);
+        }
+        Ok(())
     }
 
     pub fn topics(&self) -> impl Iterator<Item = &Topic> {
@@ -623,13 +670,17 @@ impl Registry {
     /// # Errors
     ///
     /// Returns [`BeginError::Busy`] if another operation is in progress, and
-    /// [`BeginError::Refused`] for an archiving of a topic that is not live
-    /// or an unarchiving of one that is not archived at its end.
+    /// [`BeginError::Refused`] for a restore once one has begun, an archiving
+    /// of a topic that is not live or an unarchiving of one that is not
+    /// archived at its end.
     pub fn check_begin(&self, operation: Operation) -> Result<(), BeginError> {
         if let Some(busy) = self.operation {
             return Err(BeginError::Busy(busy));
         }
         match operation {
+            Operation::Restore { .. } if self.restore.is_some() => {
+                Err(Refusal::RestoreBegun.into())
+            }
             Operation::Backup { .. } | Operation::Restore { .. } => Ok(()),
             Operation::Archiving { topic, .. } => match self.undeleted_topic_of(topic)?.state {
                 TopicState::Live { .. } => Ok(()),

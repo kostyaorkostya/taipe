@@ -220,6 +220,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         }
     }
     assert_eq!(section, None);
+    admin.answer(AdminRequest::EndReplay, stamp(22)).unwrap();
     backup.begin_finish(operation).unwrap();
     let finished = loop {
         if let Some(answer) = backup.finished(operation).unwrap() {

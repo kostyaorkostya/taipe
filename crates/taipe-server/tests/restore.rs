@@ -283,6 +283,16 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert!(stderr.contains(said), "{said}: {stderr}");
         let marker = restoring_marker(&dir.path().join("data"));
         assert!(marker.exists(), "{said}");
+        if path != &archive && path != &cut {
+            let again = restore(dir.path(), &file);
+            assert_eq!(again.status.code(), Some(1), "{said}");
+            let stderr = String::from_utf8_lossy(&again.stderr);
+            assert!(
+                stderr.contains("a restore has begun in the data directory"),
+                "{said}: {stderr}"
+            );
+            assert!(marker.exists(), "{said}");
+        }
         assert!(
             !server
                 .lines
@@ -299,4 +309,51 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert!(error.contains("was not finished"), "{said}: {error}");
         assert!(!serving.wait().success());
     }
+}
+
+#[compio::test]
+async fn a_second_restore_after_one_of_an_empty_backup_is_refused_and_leaves_no_trace() {
+    let source = TempDir::new().unwrap();
+    let full = source.path().join("full.backup");
+    backed_up(&full, false).await;
+    let empty = source.path().join("empty.backup");
+    {
+        let dir = TempDir::new().unwrap();
+        let server = Server::start_with_backup(dir.path(), "");
+        ready(&server);
+        succeeded(&ran(admin(dir.path()).arg("backup").arg(&empty)));
+    }
+
+    let (dir, server) = restoring();
+    let data = dir.path().join("data");
+    let marker = restoring_marker(&data);
+    wait_for(|| marker.exists(), "the marker of a restore");
+    let restored = restore(dir.path(), &empty);
+    succeeded(&restored);
+    let printed: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(
+        (&printed["audit_records"], &printed["sections"]),
+        (&0.into(), &0.into())
+    );
+    wait_for(|| !marker.exists(), "the marker's removal");
+
+    let second = restore(dir.path(), &full);
+    assert_eq!(second.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("a restore has begun in the data directory"),
+        "{stderr}"
+    );
+    drop(server);
+
+    let server = Server::start_with_backup(dir.path(), "");
+    ready(&server);
+    let listed = ran(admin(dir.path()).args(["topic", "list"]));
+    succeeded(&listed);
+    let topics: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(topics, serde_json::json!([]), "{topics}");
+    drop(server);
+    let registry = SqliteRegistry::open(&data).unwrap();
+    assert_eq!(registry.audit(0, 10).unwrap(), []);
+    assert_eq!(registry.registry().unwrap().topics().count(), 0);
 }

@@ -83,6 +83,8 @@ pub enum AdminRequest {
     Replay {
         records: Vec<Audited>,
     },
+    /// Ends the replay of the restore the connection holds.
+    EndReplay,
 }
 
 impl AdminRequest {
@@ -113,7 +115,8 @@ pub enum AdminAnswer {
     Identities(Listed<Identity>),
     Audit(Listed<Audited>),
     Begun(Begun),
-    /// The `seq` of the last record a replay applied.
+    /// The `seq` of the last record a replay applied, or of the last change
+    /// applied when the replay ends.
     Replayed {
         last: u64,
     },
@@ -220,8 +223,6 @@ pub enum OperationRefusal {
     RestoreMode,
     #[error("a restore needs the server in restore mode")]
     NotRestoreMode,
-    #[error("a restore needs an empty audit log")]
-    AuditNotEmpty,
 }
 
 impl OperationRefusal {
@@ -232,7 +233,6 @@ impl OperationRefusal {
             Self::ChangeInOperation => v1::OperationRefusal::ChangeInOperation,
             Self::RestoreMode => v1::OperationRefusal::RestoreMode,
             Self::NotRestoreMode => v1::OperationRefusal::NotRestoreMode,
-            Self::AuditNotEmpty => v1::OperationRefusal::AuditNotEmpty,
         }
     }
 
@@ -243,7 +243,6 @@ impl OperationRefusal {
             Ok(v1::OperationRefusal::ChangeInOperation) => Self::ChangeInOperation,
             Ok(v1::OperationRefusal::RestoreMode) => Self::RestoreMode,
             Ok(v1::OperationRefusal::NotRestoreMode) => Self::NotRestoreMode,
-            Ok(v1::OperationRefusal::AuditNotEmpty) => Self::AuditNotEmpty,
             Ok(v1::OperationRefusal::Unspecified) | Err(_) => return None,
         })
     }

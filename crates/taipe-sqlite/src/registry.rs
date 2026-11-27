@@ -8,7 +8,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
 use taipe_core::registry::{
     Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
-    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, Topic, TopicState,
+    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, RestoreRecord, Topic, TopicState,
 };
 
 use crate::Checkpointer;
@@ -55,6 +55,12 @@ CREATE TABLE operation (
     kind INTEGER NOT NULL CHECK (kind IN (0, 1, 2, 3)),
     topic BLOB CHECK (length(topic) = 16),
     CHECK ((kind IN (2, 3)) = (topic IS NOT NULL))
+) STRICT;
+
+CREATE TABLE restore (
+    only INTEGER PRIMARY KEY CHECK (only = 0),
+    id BLOB NOT NULL CHECK (length(id) = 16),
+    replay_ended INTEGER NOT NULL CHECK (replay_ended IN (0, 1))
 ) STRICT;
 
 CREATE TABLE audit (
@@ -199,11 +205,12 @@ impl RegistryWrite for SqliteRegistry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
+        let mut registry = tables.load()?;
+        registry.check_replay()?;
         let mut last = tables.last_seq()?;
         if records.is_empty() {
             return Ok(last);
         }
-        let mut registry = tables.load()?;
         for audited in records {
             if audited.seq != last + 1 {
                 return Err(Refusal::OutOfOrder.into());
@@ -233,6 +240,19 @@ impl RegistryWrite for SqliteRegistry {
 
     fn end_operation(&mut self) -> Result<(), StorageError> {
         Ok(Tables(&self.current()?.conn).end_operation()?)
+    }
+
+    fn end_replay(&mut self) -> Result<u64, StorageError> {
+        let mut opened = self.current()?;
+        let tx = opened
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::from)?;
+        let tables = Tables(&tx);
+        tables.end_replay()?;
+        let last = tables.last_seq()?;
+        tx.commit().map_err(Error::from)?;
+        Ok(last)
     }
 }
 
@@ -340,7 +360,12 @@ impl Tables<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Registry::new(topics, identities, self.operation()?))
+        Ok(Registry::new(
+            topics,
+            identities,
+            self.operation()?,
+            self.restore()?,
+        ))
     }
 
     const BACKUP: i64 = 0;
@@ -384,6 +409,26 @@ impl Tables<'_> {
             .optional()?)
     }
 
+    fn restore(self) -> Result<Option<RestoreRecord>> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT id, replay_ended FROM restore")?
+            .query_row([], |row| {
+                Ok(RestoreRecord {
+                    id: OperationId(row.get("id")?),
+                    replay_ended: row.get("replay_ended")?,
+                })
+            })
+            .optional()?)
+    }
+
+    fn end_replay(self) -> Result<()> {
+        self.0
+            .prepare_cached("UPDATE restore SET replay_ended = 1")?
+            .execute([])?;
+        Ok(())
+    }
+
     fn begin(self, operation: Operation) -> Result<()> {
         let (kind, topic) = match operation {
             Operation::Backup { .. } => (Self::BACKUP, None),
@@ -400,6 +445,11 @@ impl Tables<'_> {
                 ":kind": kind,
                 ":topic": topic,
             })?;
+        if let Operation::Restore { id } = operation {
+            self.0
+                .prepare_cached("INSERT INTO restore (only, id, replay_ended) VALUES (0, :id, 0)")?
+                .execute(named_params! { ":id": id.0 })?;
+        }
         Ok(())
     }
 
@@ -734,7 +784,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use taipe_core::registry::conformance::{Registries, create_topic};
-    use taipe_core::registry::{Registry, RegistryRead, RegistryWrite};
+    use taipe_core::registry::{
+        BeginError, Operation, OperationId, Refusal, Registry, RegistryRead, RegistryWrite,
+        RestoreRecord,
+    };
     use tempfile::TempDir;
 
     use super::{SqliteRegistry, SqliteRegistryReader};
@@ -794,6 +847,34 @@ mod tests {
         let writer = SqliteRegistry::open(dir.path()).unwrap();
         assert_eq!(writer.registry().unwrap(), registry);
         assert_eq!(writer.audit(0, 10).unwrap(), audit);
+    }
+
+    #[test]
+    fn reopened_database_keeps_the_restore_begun() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
+        let restore = Operation::Restore {
+            id: OperationId([1; 16]),
+        };
+        writer.begin(restore).unwrap();
+        writer.end_replay().unwrap();
+        writer.end_operation().unwrap();
+        drop(writer);
+
+        let mut writer = SqliteRegistry::open(dir.path()).unwrap();
+        assert_eq!(
+            writer.registry().unwrap().restore(),
+            Some(RestoreRecord {
+                id: OperationId([1; 16]),
+                replay_ended: true,
+            })
+        );
+        assert!(matches!(
+            writer.begin(Operation::Restore {
+                id: OperationId([2; 16]),
+            }),
+            Err(BeginError::Refused(Refusal::RestoreBegun))
+        ));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{
     Audited, BeginError, Change, ChangeError, Operation, Refusal, Registry, RegistryRead,
-    RegistryWrite,
+    RegistryWrite, RestoreRecord,
 };
 use crate::index::Timestamp;
 use crate::log::StorageError;
@@ -87,6 +87,7 @@ impl RegistryWrite for MemoryRegistry {
 
     fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
         let mut shared = self.shared();
+        shared.registry.check_replay()?;
         let mut registry = shared.registry.clone();
         let mut last = shared.audit.len() as u64;
         for audited in records {
@@ -109,8 +110,28 @@ impl RegistryWrite for MemoryRegistry {
         let mut shared = self.shared();
         shared.registry.check_begin(operation)?;
         shared.registry.set_operation(Some(operation));
+        if let Operation::Restore { id } = operation {
+            shared.registry.set_restore(Some(RestoreRecord {
+                id,
+                replay_ended: false,
+            }));
+        }
         shared.version += 1;
         Ok(())
+    }
+
+    fn end_replay(&mut self) -> Result<u64, StorageError> {
+        let mut shared = self.shared();
+        if let Some(restore) = shared.registry.restore()
+            && !restore.replay_ended
+        {
+            shared.registry.set_restore(Some(RestoreRecord {
+                replay_ended: true,
+                ..restore
+            }));
+            shared.version += 1;
+        }
+        Ok(shared.audit.len() as u64)
     }
 
     fn end_operation(&mut self) -> Result<(), StorageError> {

@@ -351,6 +351,8 @@ impl Wire for Refusal {
             Self::IdentityRevoked => v1::Refusal::IdentityRevoked,
             Self::NoCapabilities => v1::Refusal::NoCapabilities,
             Self::OutOfOrder => v1::Refusal::OutOfOrder,
+            Self::RestoreBegun => v1::Refusal::RestoreBegun,
+            Self::ReplayEnded => v1::Refusal::ReplayEnded,
         };
         refusal.into()
     }
@@ -372,6 +374,8 @@ impl Wire for Refusal {
             Ok(v1::Refusal::IdentityRevoked) => Self::IdentityRevoked,
             Ok(v1::Refusal::NoCapabilities) => Self::NoCapabilities,
             Ok(v1::Refusal::OutOfOrder) => Self::OutOfOrder,
+            Ok(v1::Refusal::RestoreBegun) => Self::RestoreBegun,
+            Ok(v1::Refusal::ReplayEnded) => Self::ReplayEnded,
             Ok(v1::Refusal::TopicExists) => Self::TopicExists,
             Ok(v1::Refusal::IdentityExists) => Self::IdentityExists,
             Ok(v1::Refusal::Unspecified) | Err(_) => return Err(Violation::Missing("refusal")),
@@ -482,6 +486,7 @@ impl AdminRequest {
             Self::Replay { records } => admin_request::Body::Replay(v1::Replay {
                 records: records.into_iter().map(Wire::into_wire).collect(),
             }),
+            Self::EndReplay => admin_request::Body::EndReplay(v1::EndReplay {}),
         }
     }
 
@@ -537,6 +542,7 @@ impl AdminRequest {
                     .map(Wire::from_wire)
                     .collect::<Result<_, _>>()?,
             },
+            admin_request::Body::EndReplay(v1::EndReplay {}) => Self::EndReplay,
         })
     }
 }

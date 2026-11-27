@@ -120,7 +120,7 @@ impl AdminClient {
             AdminRequest::CompleteArchiving { .. } | AdminRequest::CompleteUnarchiving => {
                 Expected::Topic
             }
-            AdminRequest::Replay { .. } => Expected::Replayed,
+            AdminRequest::Replay { .. } | AdminRequest::EndReplay => Expected::Replayed,
         };
         let id = self.next_id;
         let message = AdminClientMessage {
