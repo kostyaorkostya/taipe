@@ -1741,6 +1741,34 @@ mod tests {
     }
 
     #[test]
+    fn a_process_is_asked_to_stop_at_most_once_and_never_once_it_exited() {
+        let asked = |exited: bool| {
+            let mut child = Command::new("true").spawn().unwrap();
+            let pidfd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
+            let status = child.wait().unwrap();
+            let (control, mut process) = UnixStream::pair().unwrap();
+            let mut member = Member {
+                role: Process::Backup,
+                child,
+                pidfd,
+                control,
+                status: exited.then_some(status),
+                killed: false,
+                asked: false,
+                oom_kills_at_spawn: 0,
+            };
+            member.send_stop();
+            member.send_stop();
+            drop(member);
+            let mut sent = Vec::new();
+            io::Read::read_to_end(&mut process, &mut sent).unwrap();
+            sent
+        };
+        assert_eq!(asked(false), [Control::Stop as u8]);
+        assert_eq!(asked(true), [0_u8; 0]);
+    }
+
+    #[test]
     fn without_cgroups_chaos_neither_slows_nor_squeezes() {
         let text =
             "[chaos]\nmode = \"on\"\n[chaos.slow]\nindexer = 1\n[chaos.squeeze]\nadmin = 1\n";
