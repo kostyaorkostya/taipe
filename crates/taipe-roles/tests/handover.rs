@@ -1853,13 +1853,16 @@ fn a_served_worker_fails_with_its_channel() {
         Ok(())
     })
     .unwrap();
+    let mismatched = serve(&hello, 1 << 20);
     assert!(matches!(
-        serve(&hello, 1 << 20),
+        mismatched,
         Err(ServeError {
             peer: Some(Peer::Front),
             error: taipe_ipc::Error::Mismatch { .. }
         })
     ));
+    let report = mismatched.unwrap_err().to_string();
+    assert!(report.starts_with("the front's channel: "), "{report}");
     assert!(matches!(
         serve(&hello, 10),
         Err(ServeError {
@@ -1917,13 +1920,19 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
         served.recv_timeout(Duration::from_secs(10)).unwrap()
     };
     assert!(matches!(serve(hello(b"backup")), Ok(Peer::Backup)));
+    let mismatched = serve(hello(b"ingest"));
     assert!(matches!(
-        serve(hello(b"ingest")),
+        mismatched,
         Err(ServeError {
             peer: Some(Peer::Backup),
             error: taipe_ipc::Error::Mismatch { .. }
         })
     ));
+    let report = mismatched.unwrap_err().to_string();
+    assert!(
+        report.starts_with("the backup server's channel: "),
+        "{report}"
+    );
 }
 
 #[test]
