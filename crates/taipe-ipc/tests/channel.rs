@@ -75,6 +75,25 @@ fn dispatch<P: Protocol<Request = Request>>(
 
 type Server = thread::JoinHandle<Result<(), Error>>;
 
+const BOUND: Duration = Duration::from_secs(10);
+
+/// Runs `test` to its end, failing if that takes longer than [`BOUND`].
+async fn within<T>(test: impl Future<Output = T>) -> T {
+    compio::time::timeout(BOUND, test)
+        .await
+        .expect("the test ended in time")
+}
+
+/// Joins `server`, failing if its thread runs longer than [`BOUND`].
+fn joined<T>(server: thread::JoinHandle<T>) -> thread::Result<T> {
+    let started = Instant::now();
+    while !server.is_finished() {
+        assert!(started.elapsed() < BOUND, "the server ended in time");
+        thread::sleep(Duration::from_millis(1));
+    }
+    server.join()
+}
+
 fn start<P: Protocol<Request = Request>>(
     incarnation: IncarnationId,
     max: usize,
@@ -92,52 +111,58 @@ fn echo(bytes: Vec<u8>) -> Vec<u8> {
 
 #[compio::test]
 async fn each_method_gets_its_own_response() {
-    let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let said = client.call(Say(vec![1, 2]));
-    let counted = client.call(Count(vec![0; 5]));
-    assert_eq!(said.await.unwrap(), vec![1, 2]);
-    assert_eq!(counted.await.unwrap(), 5);
+        let said = client.call(Say(vec![1, 2]));
+        let counted = client.call(Count(vec![0; 5]));
+        assert_eq!(said.await.unwrap(), vec![1, 2]);
+        assert_eq!(counted.await.unwrap(), 5);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn pipelined_requests_are_answered_in_the_order_called() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (stream, server) = start::<Echo>(INCARNATION, MAX, {
-        let seen = Arc::clone(&seen);
-        move |bytes: Vec<u8>| {
-            seen.lock().unwrap().push(bytes.clone());
-            bytes
+    within(async {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (stream, server) = start::<Echo>(INCARNATION, MAX, {
+            let seen = Arc::clone(&seen);
+            move |bytes: Vec<u8>| {
+                seen.lock().unwrap().push(bytes.clone());
+                bytes
+            }
+        });
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
+
+        let sent: Vec<Vec<u8>> = (0..100_u8).map(|n| vec![n; usize::from(n)]).collect();
+        let replies: Vec<_> = sent
+            .iter()
+            .map(|body| client.call(Say(body.clone())))
+            .collect();
+        assert_eq!(client.in_flight(), 100);
+        for (reply, body) in replies.into_iter().zip(&sent) {
+            assert_eq!(&reply.await.unwrap(), body);
         }
-    });
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+        assert_eq!(client.in_flight(), 0);
 
-    let sent: Vec<Vec<u8>> = (0..100_u8).map(|n| vec![n; usize::from(n)]).collect();
-    let replies: Vec<_> = sent
-        .iter()
-        .map(|body| client.call(Say(body.clone())))
-        .collect();
-    assert_eq!(client.in_flight(), 100);
-    for (reply, body) in replies.into_iter().zip(&sent) {
-        assert_eq!(&reply.await.unwrap(), body);
-    }
-    assert_eq!(client.in_flight(), 0);
-
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(*seen.lock().unwrap(), sent);
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(*seen.lock().unwrap(), sent);
+    })
+    .await;
 }
 
 /// Serves `Echo` on `stream` alone with `handler`, ticking it, until the
@@ -184,27 +209,30 @@ impl Tick for Ticking {
 
 #[compio::test]
 async fn ticks_come_when_due_and_after_requests_in_time_order() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let mut ticking = Ticking::default();
-        serve_ticking(&mut theirs, &mut ticking).map(|()| ticking)
-    });
-    let (client, driver) =
-        Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut ticking = Ticking::default();
+            serve_ticking(&mut theirs, &mut ticking).map(|()| ticking)
+        });
+        let (client, driver) =
+            Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    compio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+        compio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    let ticking = server.join().unwrap().unwrap();
-    let before = ticking.before_request.unwrap();
-    assert!(before > 0, "no tick while idle");
-    assert!(ticking.ticks.len() > before, "no tick after the request");
-    assert!(ticking.ticks.is_sorted());
+        drop(client);
+        driver.await.unwrap().unwrap();
+        let ticking = joined(server).unwrap().unwrap();
+        let before = ticking.before_request.unwrap();
+        assert!(before > 0, "no tick while idle");
+        assert!(ticking.ticks.len() > before, "no tick after the request");
+        assert!(ticking.ticks.is_sorted());
+    })
+    .await;
 }
 
 /// A handler that counts its ticks, and those before its first request.
@@ -230,23 +258,26 @@ impl Tick for Counting {
 
 #[compio::test]
 async fn a_handler_without_a_next_tick_ticks_only_after_requests() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let mut counting = Counting::default();
-        serve_ticking(&mut theirs, &mut counting).map(|()| counting)
-    });
-    let (client, driver) =
-        Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut counting = Counting::default();
+            serve_ticking(&mut theirs, &mut counting).map(|()| counting)
+        });
+        let (client, driver) =
+            Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    compio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
-    drop(client);
-    driver.await.unwrap().unwrap();
-    let counting = server.join().unwrap().unwrap();
-    assert_eq!((counting.before_request, counting.ticks), (Some(0), 1));
+        compio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+        drop(client);
+        driver.await.unwrap().unwrap();
+        let counting = joined(server).unwrap().unwrap();
+        assert_eq!((counting.before_request, counting.ticks), (Some(0), 1));
+    })
+    .await;
 }
 
 /// A handler busy for its first `working_ticks` ticks, which counts its ticks
@@ -277,120 +308,138 @@ impl Tick for Busy {
 
 #[compio::test]
 async fn a_busy_handler_ticks_again_at_once_and_still_answers_what_waits() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let mut busy = Busy {
-            working_ticks: usize::MAX,
-            ticks: 0,
-            before_request: None,
-        };
-        let started = Instant::now();
-        let served = serve_ticking(&mut theirs, &mut busy);
-        served.map(|()| (busy, started.elapsed()))
-    });
-    let (client, driver) =
-        Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
-            .await
-            .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut busy = Busy {
+                working_ticks: usize::MAX,
+                ticks: 0,
+                before_request: None,
+            };
+            let started = Instant::now();
+            let served = serve_ticking(&mut theirs, &mut busy);
+            served.map(|()| (busy, started.elapsed()))
+        });
+        let (client, driver) =
+            Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    compio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
-    drop(client);
-    driver.await.unwrap().unwrap();
-    let (busy, took) = server.join().unwrap().unwrap();
-    assert!(took < Duration::from_secs(30), "{took:?}");
-    assert!(busy.before_request.unwrap() > 1, "no tick again at once");
-    assert!(busy.ticks > busy.before_request.unwrap());
+        compio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+        drop(client);
+        driver.await.unwrap().unwrap();
+        let (busy, took) = joined(server).unwrap().unwrap();
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        assert!(busy.before_request.unwrap() > 1, "no tick again at once");
+        assert!(busy.ticks > busy.before_request.unwrap());
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_channel_runs_over_any_splittable_stream() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        serve::<Echo>(&mut stream, None, INCARNATION, MAX, dispatch(echo))
-    });
-    let stream = compio::net::TcpStream::connect(address).await.unwrap();
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            serve::<Echo>(&mut stream, None, INCARNATION, MAX, dispatch(echo))
+        });
+        let stream = compio::net::TcpStream::connect(address).await.unwrap();
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let first = client.call(Say(vec![1]));
-    let second = client.call(Say(vec![2, 2]));
-    assert_eq!(first.await.unwrap(), vec![1]);
-    assert_eq!(second.await.unwrap(), vec![2, 2]);
+        let first = client.call(Say(vec![1]));
+        let second = client.call(Say(vec![2, 2]));
+        assert_eq!(first.await.unwrap(), vec![1]);
+        assert_eq!(second.await.unwrap(), vec![2, 2]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn another_protocol_is_refused_at_hello() {
-    let (stream, server) = start::<Other>(INCARNATION, MAX, echo);
-    let refused = Client::<Echo>::connect(stream, INCARNATION, MAX).await;
-    assert!(matches!(refused, Err(Error::Mismatch { .. })));
-    assert!(matches!(
-        server.join().unwrap(),
-        Err(Error::Mismatch { .. })
-    ));
+    within(async {
+        let (stream, server) = start::<Other>(INCARNATION, MAX, echo);
+        let refused = Client::<Echo>::connect(stream, INCARNATION, MAX).await;
+        assert!(matches!(refused, Err(Error::Mismatch { .. })));
+        assert!(matches!(
+            joined(server).unwrap(),
+            Err(Error::Mismatch { .. })
+        ));
+    })
+    .await;
 }
 
 #[compio::test]
 async fn another_build_is_refused_at_hello() {
-    let (stream, server) = start::<Echo>(IncarnationId([8; 32]), MAX, echo);
-    let refused = Client::<Echo>::connect(stream, INCARNATION, MAX).await;
-    assert!(matches!(refused, Err(Error::Mismatch { .. })));
-    assert!(matches!(
-        server.join().unwrap(),
-        Err(Error::Mismatch { .. })
-    ));
+    within(async {
+        let (stream, server) = start::<Echo>(IncarnationId([8; 32]), MAX, echo);
+        let refused = Client::<Echo>::connect(stream, INCARNATION, MAX).await;
+        assert!(matches!(refused, Err(Error::Mismatch { .. })));
+        assert!(matches!(
+            joined(server).unwrap(),
+            Err(Error::Mismatch { .. })
+        ));
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_request_over_the_limit_fails_alone() {
-    let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let refused = client.call(Say(vec![0; MAX])).await;
-    assert!(matches!(refused, Err(Error::TooLarge { .. })));
-    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+        let refused = client.call(Say(vec![0; MAX])).await;
+        assert!(matches!(refused, Err(Error::TooLarge { .. })));
+        assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_server_that_stops_fails_every_call() {
-    let (stream, server) = start::<Echo>(INCARNATION, 100, echo);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, 100, echo);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let first = client.call(Say(vec![0; 10]));
-    let second = client.call(Say(vec![0; 200]));
-    let third = client.call(Say(vec![0; 10]));
-    assert_eq!(first.await.unwrap(), vec![0; 10]);
-    assert!(matches!(second.await, Err(Error::Closed)));
-    assert!(matches!(third.await, Err(Error::Closed)));
-    assert!(matches!(
-        client.call(Say(vec![1])).await,
-        Err(Error::Closed)
-    ));
+        let first = client.call(Say(vec![0; 10]));
+        let second = client.call(Say(vec![0; 200]));
+        let third = client.call(Say(vec![0; 10]));
+        assert_eq!(first.await.unwrap(), vec![0; 10]);
+        assert!(matches!(second.await, Err(Error::Closed)));
+        assert!(matches!(third.await, Err(Error::Closed)));
+        assert!(matches!(
+            client.call(Say(vec![1])).await,
+            Err(Error::Closed)
+        ));
 
-    assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
-    assert!(matches!(
-        server.join().unwrap(),
-        Err(Error::TooLarge { max: 100, .. })
-    ));
+        assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+        assert!(matches!(
+            joined(server).unwrap(),
+            Err(Error::TooLarge { max: 100, .. })
+        ));
+    })
+    .await;
 }
 
 #[test]
@@ -404,151 +453,172 @@ fn a_client_that_stops_inside_a_frame_is_truncated() {
     ours.write_all(&out).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
 
-    assert!(matches!(server.join().unwrap(), Err(Error::Truncated)));
+    assert!(matches!(joined(server).unwrap(), Err(Error::Truncated)));
 }
 
 #[compio::test]
 async fn a_server_that_exits_with_requests_unread_fails_every_call() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let hello = hello_frame();
-        theirs.write_all(&hello).unwrap();
-        let mut received = vec![0; hello.len() + 1];
-        theirs.read_exact(&mut received).unwrap();
-    });
-    let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let hello = hello_frame();
+            theirs.write_all(&hello).unwrap();
+            let mut received = vec![0; hello.len() + 1];
+            theirs.read_exact(&mut received).unwrap();
+        });
+        let stream = UnixStream::from_std(ours).unwrap();
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    assert!(matches!(
-        client.call(Say(vec![1, 2, 3])).await,
-        Err(Error::Closed)
-    ));
-    server.join().unwrap();
-    assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+        assert!(matches!(
+            client.call(Say(vec![1, 2, 3])).await,
+            Err(Error::Closed)
+        ));
+        joined(server).unwrap();
+        assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+    })
+    .await;
 }
 
 #[compio::test]
 async fn responses_that_arrived_survive_a_failed_write() {
-    let (stream, server) = start::<Echo>(INCARNATION, 2 << 20, |_| vec![7; 1 << 20]);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, 16 << 20)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, 2 << 20, |_| vec![7; 1 << 20]);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, 16 << 20)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let first = client.call(Say(vec![1]));
-    let second = client.call(Say(vec![0; 8 << 20]));
-    assert_eq!(first.await.unwrap(), vec![7; 1 << 20]);
-    assert!(matches!(second.await, Err(Error::Closed)));
-    assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
-    assert!(matches!(
-        server.join().unwrap(),
-        Err(Error::TooLarge { .. })
-    ));
+        let first = client.call(Say(vec![1]));
+        let second = client.call(Say(vec![0; 8 << 20]));
+        assert_eq!(first.await.unwrap(), vec![7; 1 << 20]);
+        assert!(matches!(second.await, Err(Error::Closed)));
+        assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+        assert!(matches!(
+            joined(server).unwrap(),
+            Err(Error::TooLarge { .. })
+        ));
+    })
+    .await;
 }
 
 #[compio::test]
 async fn hanging_up_while_requests_are_written_answers_them_all() {
-    let (stream, server) = start::<Echo>(INCARNATION, 2 << 20, echo);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, 2 << 20)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, 2 << 20, echo);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, 2 << 20)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let calls: Vec<_> = (0..64_u8)
-        .map(|n| client.call(Say(vec![n; 1 << 16])))
-        .collect();
-    drop(client);
-    for (n, call) in (0..64_u8).zip(calls) {
-        assert_eq!(call.await.unwrap(), vec![n; 1 << 16]);
-    }
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        let calls: Vec<_> = (0..64_u8)
+            .map(|n| client.call(Say(vec![n; 1 << 16])))
+            .collect();
+        drop(client);
+        for (n, call) in (0..64_u8).zip(calls) {
+            assert_eq!(call.await.unwrap(), vec![n; 1 << 16]);
+        }
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn hanging_up_ends_the_driver_while_the_server_end_stays_open() {
-    let (ours, theirs) = net::UnixStream::pair().unwrap();
-    let held = theirs.try_clone().unwrap();
-    let server = thread::spawn(move || {
-        let mut theirs = theirs;
-        serve::<Echo>(&mut theirs, None, INCARNATION, MAX, dispatch(echo))
-    });
-    let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (ours, theirs) = net::UnixStream::pair().unwrap();
+        let held = theirs.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let mut theirs = theirs;
+            serve::<Echo>(&mut theirs, None, INCARNATION, MAX, dispatch(echo))
+        });
+        let stream = UnixStream::from_std(ours).unwrap();
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
-    drop(client);
-    compio::time::timeout(Duration::from_secs(10), driver)
-        .await
-        .expect("driver waits for the server's end to close")
-        .unwrap()
-        .unwrap();
-    server.join().unwrap().unwrap();
-    drop(held);
+        assert_eq!(client.call(Say(vec![1])).await.unwrap(), vec![1]);
+        drop(client);
+        compio::time::timeout(Duration::from_secs(10), driver)
+            .await
+            .expect("driver waits for the server's end to close")
+            .unwrap()
+            .unwrap();
+        joined(server).unwrap().unwrap();
+        drop(held);
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_failed_read_ends_the_driver_while_a_write_is_blocked() {
-    let (stream, server) = start::<Echo>(INCARNATION, 8 << 20, |_| vec![0; 4 << 20]);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, 8 << 20, |_| vec![0; 4 << 20]);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let calls = Vec::from_fn(2000, |_| client.call(Say(vec![0; 4000])));
-    let ended = compio::time::timeout(Duration::from_secs(10), driver)
-        .await
-        .expect("driver hangs");
-    assert!(matches!(ended.unwrap(), Err(Error::TooLarge { .. })));
-    for call in calls {
-        assert!(matches!(call.await, Err(Error::Closed)));
-    }
-    assert!(matches!(server.join().unwrap(), Err(Error::Io(_))));
+        let calls = Vec::from_fn(2000, |_| client.call(Say(vec![0; 4000])));
+        let ended = compio::time::timeout(Duration::from_secs(10), driver)
+            .await
+            .expect("driver hangs");
+        assert!(matches!(ended.unwrap(), Err(Error::TooLarge { .. })));
+        for call in calls {
+            assert!(matches!(call.await, Err(Error::Closed)));
+        }
+        assert!(matches!(joined(server).unwrap(), Err(Error::Io(_))));
+    })
+    .await;
 }
 
 #[compio::test]
 async fn dropping_the_driver_fails_every_call() {
-    let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
+    within(async {
+        let (stream, server) = start::<Echo>(INCARNATION, MAX, echo);
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
 
-    let pending = client.call(Say(vec![1]));
-    drop(driver);
-    let ended = compio::time::timeout(Duration::from_secs(10), pending)
-        .await
-        .expect("call hangs");
-    assert!(matches!(ended, Err(Error::Closed)));
-    assert!(matches!(
-        client.call(Say(vec![2])).await,
-        Err(Error::Closed)
-    ));
-    server.join().unwrap().unwrap();
+        let pending = client.call(Say(vec![1]));
+        drop(driver);
+        let ended = compio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .expect("call hangs");
+        assert!(matches!(ended, Err(Error::Closed)));
+        assert!(matches!(
+            client.call(Say(vec![2])).await,
+            Err(Error::Closed)
+        ));
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_server_that_ends_while_clients_remain_fails_the_driver() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let hello = hello_frame();
-        theirs.write_all(&hello).unwrap();
-        let mut received = vec![0; hello.len()];
-        theirs.read_exact(&mut received).unwrap();
-    });
-    let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    server.join().unwrap();
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let hello = hello_frame();
+            theirs.write_all(&hello).unwrap();
+            let mut received = vec![0; hello.len()];
+            theirs.read_exact(&mut received).unwrap();
+        });
+        let stream = UnixStream::from_std(ours).unwrap();
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        joined(server).unwrap();
 
-    assert!(matches!(driver.await, Err(Error::Closed)));
-    drop(client);
+        assert!(matches!(driver.await, Err(Error::Closed)));
+        drop(client);
+    })
+    .await;
 }
 
 #[test]
@@ -573,7 +643,7 @@ fn a_hello_shorter_than_an_incarnation_id_is_refused() {
     ours.write_all(&out).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
 
-    let refused = server.join().unwrap();
+    let refused = joined(server).unwrap();
     assert!(
         matches!(&refused, Err(Error::Mismatch { received: None, .. })),
         "{refused:?}"
@@ -660,181 +730,208 @@ async fn eventually(flag: &AtomicBool) {
 
 #[compio::test]
 async fn a_call_whose_deadline_passed_does_not_run() {
-    let (stream, cancels, server, seen, _) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, cancels, server, seen, _) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let passed = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .unwrap();
-    assert!(matches!(
-        client.call_by(Say(vec![1]), passed).await,
-        Err(Error::Unanswered(Unanswered::Expired))
-    ));
-    assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
+        let passed = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert!(matches!(
+            client.call_by(Say(vec![1]), passed).await,
+            Err(Error::Unanswered(Unanswered::Expired))
+        ));
+        assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(*seen.lock().unwrap(), [(vec![2], None)]);
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(vec![2], None)]);
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_call_that_outlives_its_deadline_stops_and_the_next_is_answered() {
-    let (stream, cancels, server, seen, _) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, cancels, server, seen, _) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let deadline = Instant::now() + Duration::from_millis(50);
-    let slow = client.call_by(Say(vec![0]), deadline);
-    let next = client.call(Say(vec![3]));
-    assert!(matches!(
-        slow.await,
-        Err(Error::Unanswered(Unanswered::Expired))
-    ));
-    assert_eq!(next.await.unwrap(), vec![3]);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let slow = client.call_by(Say(vec![0]), deadline);
+        let next = client.call(Say(vec![3]));
+        assert!(matches!(
+            slow.await,
+            Err(Error::Unanswered(Unanswered::Expired))
+        ));
+        assert_eq!(next.await.unwrap(), vec![3]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(vec![0], Some(Unanswered::Expired)), (vec![3], None)]
-    );
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![0], Some(Unanswered::Expired)), (vec![3], None)]
+        );
+    })
+    .await;
 }
 
 #[compio::test]
 async fn dropping_calls_stops_the_running_one_and_skips_the_queued_one() {
-    let (stream, cancels, server, seen, waiting) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, cancels, server, seen, waiting) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let running = client.call(Say(vec![0]));
-    let queued = client.call(Say(vec![1]));
-    eventually(&waiting).await;
-    drop(queued);
-    drop(running);
-    assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
+        let running = client.call(Say(vec![0]));
+        let queued = client.call(Say(vec![1]));
+        eventually(&waiting).await;
+        drop(queued);
+        drop(running);
+        assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
-    );
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
+        );
+    })
+    .await;
 }
 
 #[compio::test]
 async fn without_cancels_a_dropped_call_still_runs() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (stream, server) = start::<Echo>(INCARNATION, MAX, {
-        let seen = Arc::clone(&seen);
-        move |bytes: Vec<u8>| {
-            seen.lock().unwrap().push(bytes.clone());
-            bytes
-        }
-    });
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (stream, server) = start::<Echo>(INCARNATION, MAX, {
+            let seen = Arc::clone(&seen);
+            move |bytes: Vec<u8>| {
+                seen.lock().unwrap().push(bytes.clone());
+                bytes
+            }
+        });
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    drop(client.call(Say(vec![1])));
-    assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
+        drop(client.call(Say(vec![1])));
+        assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(*seen.lock().unwrap(), [vec![1], vec![2]]);
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(*seen.lock().unwrap(), [vec![1], vec![2]]);
+    })
+    .await;
 }
 
 #[compio::test]
 async fn closing_answers_the_calls_made_and_refuses_later_ones() {
-    let (stream, cancels, server, seen, _) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
-    let clone = client.clone();
+    within(async {
+        let (stream, cancels, server, seen, _) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
+        let clone = client.clone();
 
-    let made = client.call(Say(vec![1]));
-    clone.close();
-    assert!(matches!(
-        client.call(Say(vec![2])).await,
-        Err(Error::Closed)
-    ));
-    assert_eq!(made.await.unwrap(), vec![1]);
-    compio::time::timeout(Duration::from_secs(10), driver)
-        .await
-        .expect("driver waits for every clone")
-        .unwrap()
-        .unwrap();
-    server.join().unwrap().unwrap();
-    drop((client, clone));
-    assert_eq!(*seen.lock().unwrap(), [(vec![1], None)]);
+        let made = client.call(Say(vec![1]));
+        clone.close();
+        assert!(matches!(
+            client.call(Say(vec![2])).await,
+            Err(Error::Closed)
+        ));
+        assert_eq!(made.await.unwrap(), vec![1]);
+        compio::time::timeout(Duration::from_secs(10), driver)
+            .await
+            .expect("driver waits for every clone")
+            .unwrap()
+            .unwrap();
+        joined(server).unwrap().unwrap();
+        drop((client, clone));
+        assert_eq!(*seen.lock().unwrap(), [(vec![1], None)]);
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_submitted_call_resolves_only_once_the_server_lets_go_of_it() {
-    let (stream, cancels, server, seen, _) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, cancels, server, seen, _) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let deadline = Instant::now() + Duration::from_millis(50);
-    let slow = client.submit(Say(vec![0]), Some(deadline));
-    assert!(matches!(
-        slow.await,
-        Err(Error::Unanswered(Unanswered::Expired))
-    ));
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(vec![0], Some(Unanswered::Expired))]
-    );
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let slow = client.submit(Say(vec![0]), Some(deadline));
+        assert!(matches!(
+            slow.await,
+            Err(Error::Unanswered(Unanswered::Expired))
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![0], Some(Unanswered::Expired))]
+        );
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn cancelling_a_submitted_call_stops_it_and_waits_for_its_answer() {
-    let (stream, cancels, server, seen, waiting) = start_cancellable();
-    let (client, driver) = Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, cancels, server, seen, waiting) = start_cancellable();
+        let (client, driver) =
+            Client::<Echo>::connect_cancellable(stream, cancels, INCARNATION, MAX)
+                .await
+                .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    let running = client.submit(Say(vec![0]), None);
-    let queued = client.submit(Say(vec![1]), None);
-    eventually(&waiting).await;
-    queued.cancel();
-    running.cancel();
-    assert!(matches!(
-        running.await,
-        Err(Error::Unanswered(Unanswered::Cancelled))
-    ));
-    assert!(matches!(
-        queued.await,
-        Err(Error::Unanswered(Unanswered::Cancelled))
-    ));
-    assert_eq!(client.submit(Say(vec![2]), None).await.unwrap(), vec![2]);
+        let running = client.submit(Say(vec![0]), None);
+        let queued = client.submit(Say(vec![1]), None);
+        eventually(&waiting).await;
+        queued.cancel();
+        running.cancel();
+        assert!(matches!(
+            running.await,
+            Err(Error::Unanswered(Unanswered::Cancelled))
+        ));
+        assert!(matches!(
+            queued.await,
+            Err(Error::Unanswered(Unanswered::Cancelled))
+        ));
+        assert_eq!(client.submit(Say(vec![2]), None).await.unwrap(), vec![2]);
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
-    );
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![0], Some(Unanswered::Cancelled)), (vec![2], None)]
+        );
+    })
+    .await;
 }
 
 /// A protocol whose responses carry secrets.
@@ -848,111 +945,126 @@ impl Protocol for Secret {
 
 #[compio::test]
 async fn secret_responses_arrive_as_any_responses_do() {
-    let (stream, server) = start::<Secret>(INCARNATION, 1 << 20, |bytes| {
-        let mut said = bytes.clone();
-        said.extend(bytes.iter().rev());
-        said
-    });
-    let (client, driver) = Client::<Secret>::connect(stream, INCARNATION, 1 << 20)
-        .await
-        .unwrap();
-    let driver = compio::runtime::spawn(driver);
+    within(async {
+        let (stream, server) = start::<Secret>(INCARNATION, 1 << 20, |bytes| {
+            let mut said = bytes.clone();
+            said.extend(bytes.iter().rev());
+            said
+        });
+        let (client, driver) = Client::<Secret>::connect(stream, INCARNATION, 1 << 20)
+            .await
+            .unwrap();
+        let driver = compio::runtime::spawn(driver);
 
-    for len in [1, 10, 5000, 3, 100_000, 7] {
-        let bytes = Vec::from_fn(len, |at| u8::try_from(at % 251).unwrap());
-        let said = client.call(Say(bytes.clone())).await.unwrap();
-        assert_eq!(said[..len], bytes);
-        assert!(said[len..].iter().eq(bytes.iter().rev()));
-    }
-    let pipelined: Vec<_> = (0..8_u8)
-        .map(|n| client.call(Count(vec![n; usize::from(n)])))
-        .collect();
-    for (n, counted) in (0..8_u64).zip(pipelined) {
-        assert_eq!(counted.await.unwrap(), n);
-    }
+        for len in [1, 10, 5000, 3, 100_000, 7] {
+            let bytes = Vec::from_fn(len, |at| u8::try_from(at % 251).unwrap());
+            let said = client.call(Say(bytes.clone())).await.unwrap();
+            assert_eq!(said[..len], bytes);
+            assert!(said[len..].iter().eq(bytes.iter().rev()));
+        }
+        let pipelined: Vec<_> = (0..8_u8)
+            .map(|n| client.call(Count(vec![n; usize::from(n)])))
+            .collect();
+        for (n, counted) in (0..8_u64).zip(pipelined) {
+            assert_eq!(counted.await.unwrap(), n);
+        }
 
-    drop(client);
-    driver.await.unwrap().unwrap();
-    server.join().unwrap().unwrap();
+        drop(client);
+        driver.await.unwrap().unwrap();
+        joined(server).unwrap().unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_response_over_the_servers_limit_ends_the_server() {
-    async fn over<P: Protocol<Request = Request>>() {
-        let (stream, server) = start::<P>(INCARNATION, 100, |_| vec![0; 200]);
-        let (client, driver) = Client::<P>::connect(stream, INCARNATION, MAX)
-            .await
-            .unwrap();
-        let driver = compio::runtime::spawn(driver);
-        assert!(matches!(
-            client.call(Say(vec![1])).await,
-            Err(Error::Closed)
-        ));
-        assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
-        assert!(matches!(
-            server.join().unwrap(),
-            Err(Error::TooLarge { max: 100, .. })
-        ));
-    }
-    over::<Echo>().await;
-    over::<Secret>().await;
+    within(async {
+        async fn over<P: Protocol<Request = Request>>() {
+            let (stream, server) = start::<P>(INCARNATION, 100, |_| vec![0; 200]);
+            let (client, driver) = Client::<P>::connect(stream, INCARNATION, MAX)
+                .await
+                .unwrap();
+            let driver = compio::runtime::spawn(driver);
+            assert!(matches!(
+                client.call(Say(vec![1])).await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(driver.await.unwrap(), Err(Error::Closed)));
+            assert!(matches!(
+                joined(server).unwrap(),
+                Err(Error::TooLarge { max: 100, .. })
+            ));
+        }
+        over::<Echo>().await;
+        over::<Secret>().await;
+    })
+    .await;
 }
 
 #[compio::test]
 async fn an_answer_before_any_request_fails_the_driver_not_the_connect() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let mut out = hello_frame();
-        write_frame(&mut out, MAX, |out| {
-            out.push(0);
-            Ok(())
-        })
-        .unwrap();
-        theirs.write_all(&out).unwrap();
-        let mut received = Vec::new();
-        let _ = theirs.read_to_end(&mut received);
-    });
-    let stream = UnixStream::from_std(ours).unwrap();
-    let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
-        .await
-        .unwrap();
-    assert!(matches!(
-        driver.await,
-        Err(Error::UnexpectedResponse {
-            expected: None,
-            received: 0
-        })
-    ));
-    drop(client);
-    server.join().unwrap();
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut out = hello_frame();
+            write_frame(&mut out, MAX, |out| {
+                out.push(0);
+                Ok(())
+            })
+            .unwrap();
+            theirs.write_all(&out).unwrap();
+            let mut received = Vec::new();
+            let _ = theirs.read_to_end(&mut received);
+        });
+        let stream = UnixStream::from_std(ours).unwrap();
+        let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.await,
+            Err(Error::UnexpectedResponse {
+                expected: None,
+                received: 0
+            })
+        ));
+        drop(client);
+        joined(server).unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
 async fn a_limit_under_the_channel_hello_is_too_large() {
-    let (ours, _theirs) = net::UnixStream::pair().unwrap();
-    let payload = hello_frame().len() - 4;
-    let refused = Client::<Echo>::connect(
-        UnixStream::from_std(ours).unwrap(),
-        INCARNATION,
-        payload - 1,
-    )
+    within(async {
+        let (ours, _theirs) = net::UnixStream::pair().unwrap();
+        let payload = hello_frame().len() - 4;
+        let refused = Client::<Echo>::connect(
+            UnixStream::from_std(ours).unwrap(),
+            INCARNATION,
+            payload - 1,
+        )
+        .await;
+        assert!(matches!(refused, Err(Error::TooLarge { .. })));
+    })
     .await;
-    assert!(matches!(refused, Err(Error::TooLarge { .. })));
 }
 
 #[compio::test]
 async fn a_server_that_ends_before_its_hello_closes_the_connect() {
-    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        let mut received = vec![0; hello_frame().len()];
-        theirs.read_exact(&mut received).unwrap();
-    });
-    let refused = compio::time::timeout(
-        Duration::from_secs(10),
-        Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX),
-    )
-    .await
-    .expect("connect hangs");
-    assert!(matches!(refused, Err(Error::Closed)));
-    server.join().unwrap();
+    within(async {
+        let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut received = vec![0; hello_frame().len()];
+            theirs.read_exact(&mut received).unwrap();
+        });
+        let refused = compio::time::timeout(
+            Duration::from_secs(10),
+            Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX),
+        )
+        .await
+        .expect("connect hangs");
+        assert!(matches!(refused, Err(Error::Closed)));
+        joined(server).unwrap();
+    })
+    .await;
 }
