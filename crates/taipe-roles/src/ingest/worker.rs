@@ -810,9 +810,10 @@ impl Topics<'_> {
     }
 
     /// Returns the log of `topic`, creating it if the registry lists the
-    /// topic live, not unarchived, and it has none yet. A topic the registry
-    /// marks deleted or archived is refused, whether or not its log is still
-    /// there, and an unarchived one with no log fails as stranded. The
+    /// topic live with no end it was unarchived at, and it has none yet. A
+    /// topic the registry marks deleted or archived is refused, whether or
+    /// not its log is still there, and a live one with such an end and no
+    /// log fails as stranded. The
     /// registry is read again before a refusal, as a topic may have been
     /// unarchived since it was last read.
     fn log(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, LogError> {

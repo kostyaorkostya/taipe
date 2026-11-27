@@ -406,9 +406,10 @@ Events an operator acts on:
   removed because no unarchiving stores it; a batch of a restore or an
   unarchiving it refused (`refused a batch`), with the reason, and one its
   log held already; an unarchived log moved into place; `restored` once
-  a restore finished; and, as an error, an append or a head request to a
-  live topic whose unarchiving completed without its log in place (`the
-  unarchived topic has no log`);
+  a restore finished; and, as an error, a live topic whose unarchiving
+  completed without its log in place (`the unarchived topic has no log`),
+  at each sync with the registry (as it starts, and each time the
+  registry changes) and on each append or head request to it;
 - from a worker, `a forwarded request failed a check` for a voucher or a
   denial voucher whose tag does not verify, bytes that are not the
   voucher's request, or an ingest request that breaks a rule of its

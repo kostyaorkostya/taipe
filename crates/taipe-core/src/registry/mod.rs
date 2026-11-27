@@ -197,7 +197,7 @@ impl Topic {
     }
 
     /// Returns the end a live topic was unarchived at, `None` for a topic
-    /// created live or not live.
+    /// never archived, or one that is not live.
     #[must_use]
     pub fn unarchived(&self) -> Option<End> {
         match self.state {
@@ -211,9 +211,10 @@ impl Topic {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TopicState {
-    /// Live, with the end it was unarchived at, which only an
-    /// [`ArchiveTopic`](Change::ArchiveTopic) replaces. The ingest worker
-    /// creates no log of its own for a topic that has one.
+    /// Live, with the end it was unarchived at, if it was:
+    /// [`ArchiveTopic`](Change::ArchiveTopic) replaces it and
+    /// [`DeleteTopic`](Change::DeleteTopic) removes it, and no other change
+    /// alters it.
     Live {
         unarchived: Option<End>,
     },
