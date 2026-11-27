@@ -906,3 +906,33 @@ async fn an_answer_before_any_request_fails_the_driver_not_the_connect() {
     drop(client);
     server.join().unwrap();
 }
+
+#[compio::test]
+async fn a_limit_under_the_channel_hello_is_too_large() {
+    let (ours, _theirs) = net::UnixStream::pair().unwrap();
+    let payload = hello_frame().len() - 4;
+    let refused = Client::<Echo>::connect(
+        UnixStream::from_std(ours).unwrap(),
+        INCARNATION,
+        payload - 1,
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::TooLarge { .. })));
+}
+
+#[compio::test]
+async fn a_server_that_ends_before_its_hello_closes_the_connect() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let mut received = vec![0; hello_frame().len()];
+        theirs.read_exact(&mut received).unwrap();
+    });
+    let refused = compio::time::timeout(
+        Duration::from_secs(10),
+        Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX),
+    )
+    .await
+    .expect("connect hangs");
+    assert!(matches!(refused, Err(Error::Closed)));
+    server.join().unwrap();
+}

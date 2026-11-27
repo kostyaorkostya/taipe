@@ -31,7 +31,24 @@ impl Method<Echo> for Say {
     type Response = Vec<u8>;
 }
 
-type Server = thread::JoinHandle<Result<(), Error>>;
+/// A thread whose result is waited for at most `PATIENCE`.
+struct Bounded<T>(mpsc::Receiver<T>);
+
+impl<T: Send + 'static> Bounded<T> {
+    fn spawn(run: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (result, done) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = result.send(run());
+        });
+        Self(done)
+    }
+
+    fn join(self) -> T {
+        self.0.recv_timeout(PATIENCE).expect("thread never ended")
+    }
+}
+
+type Server = Bounded<Result<(), Error>>;
 
 /// Serves `Echo` on a thread, answering each request with `answer` of it.
 fn start(
@@ -39,7 +56,7 @@ fn start(
     mut answer: impl FnMut(Vec<u8>, &taipe_ipc::Stop) -> Vec<u8> + Send + 'static,
 ) -> (UnixStream, Server) {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
+    let server = Bounded::spawn(move || {
         serve::<Echo>(
             &mut theirs,
             cancels.as_ref(),
@@ -170,7 +187,7 @@ fn calls_stay_in_flight_while_another_descriptor_is_served() {
     }
     client.hang_up();
     until_ended(&mut client);
-    server.join().unwrap().unwrap();
+    server.join().unwrap();
     other.shutdown(Shutdown::Both).unwrap();
 }
 
@@ -178,7 +195,7 @@ fn calls_stay_in_flight_while_another_descriptor_is_served() {
 fn a_server_that_reads_nothing_never_blocks_the_caller() {
     let (stream, mut theirs) = UnixStream::pair().unwrap();
     let (done, finished) = mpsc::channel::<()>();
-    let server = thread::spawn(move || {
+    let server = Bounded::spawn(move || {
         theirs.write_all(&hello_frame()).unwrap();
         finished.recv().unwrap();
     });
@@ -204,7 +221,7 @@ fn a_server_that_reads_nothing_never_blocks_the_caller() {
     drop(calls);
     drop(client);
     done.send(()).unwrap();
-    server.join().unwrap();
+    server.join();
 }
 
 #[test]
@@ -217,7 +234,7 @@ fn hanging_up_after_everything_was_answered_ends_at_the_next_flush() {
     client.hang_up();
     assert_eq!(client.flush().unwrap(), None);
     assert!(matches!(client.call(Say(vec![2])), Err(Error::Closed)));
-    server.join().unwrap().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -234,7 +251,7 @@ fn hanging_up_with_answers_pending_ends_after_the_last() {
     assert_eq!(said[0].as_ref().unwrap(), &[1]);
     assert_eq!(said[1].as_ref().unwrap(), &[2]);
     assert_eq!(client.flush().unwrap(), None);
-    server.join().unwrap().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -244,7 +261,7 @@ fn hanging_up_before_the_servers_hello_waits_for_it() {
     client.hang_up();
     assert_eq!(client.flush().unwrap(), Some(PollFlags::IN));
     until_ended(&mut client);
-    server.join().unwrap().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -252,7 +269,7 @@ fn a_peer_that_stops_reading_closes_the_calls_once_it_ends() {
     let (stream, mut theirs) = UnixStream::pair().unwrap();
     let (shut, has_shut) = mpsc::channel::<()>();
     let (close, closing) = mpsc::channel::<()>();
-    let server = thread::spawn(move || {
+    let server = Bounded::spawn(move || {
         let hello = hello_frame();
         theirs.write_all(&hello).unwrap();
         let mut received = vec![0; hello.len()];
@@ -263,7 +280,7 @@ fn a_peer_that_stops_reading_closes_the_calls_once_it_ends() {
     });
     let mut client = client(stream, None);
     assert_eq!(client.flush().unwrap(), Some(PollFlags::IN));
-    has_shut.recv().unwrap();
+    has_shut.recv_timeout(PATIENCE).unwrap();
 
     let first = client.call(Say(vec![1])).unwrap();
     assert_eq!(client.flush().unwrap(), Some(PollFlags::IN));
@@ -272,7 +289,7 @@ fn a_peer_that_stops_reading_closes_the_calls_once_it_ends() {
     assert_eq!(client.in_flight(), 2);
 
     close.send(()).unwrap();
-    server.join().unwrap();
+    server.join();
     let started = Instant::now();
     let ended = loop {
         assert!(started.elapsed() < PATIENCE);
@@ -285,6 +302,7 @@ fn a_peer_that_stops_reading_closes_the_calls_once_it_ends() {
     assert!(matches!(first.answer(now), Ok(Err(Error::Closed))));
     assert!(matches!(second.answer(now), Ok(Err(Error::Closed))));
     assert_eq!(client.flush().unwrap(), None);
+    client.receive().unwrap();
 }
 
 #[test]
@@ -319,7 +337,7 @@ fn a_call_by_expires_while_the_server_runs_it_and_the_next_is_answered() {
 
     client.hang_up();
     until_ended(&mut client);
-    server.join().unwrap().unwrap();
+    server.join().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         [(vec![0], Some(Unanswered::Expired)), (vec![3], None)]
@@ -337,5 +355,76 @@ fn dropping_the_client_fails_every_call() {
         call.answer(Instant::now()),
         Ok(Err(Error::Closed))
     ));
-    let _ = server.join().unwrap();
+    let _ = server.join();
+}
+
+#[test]
+fn a_limit_under_the_channel_hello_is_too_large() {
+    let (stream, _theirs) = UnixStream::pair().unwrap();
+    let payload = hello_frame().len() - 4;
+    assert!(matches!(
+        PollClient::<Echo>::new(stream, None, INCARNATION, payload - 1),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_submitted_call_whose_deadline_passed_gives_the_servers_answer() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let (stream, server) = start(None, {
+        let ran = Arc::clone(&ran);
+        move |bytes, _| {
+            ran.store(true, Ordering::Relaxed);
+            bytes
+        }
+    });
+    let mut client = client(stream, None);
+    let passed = Instant::now();
+    let submitted = client.submit(Say(vec![1]), Some(passed)).unwrap();
+    assert_eq!(submitted.expires_at(), None);
+    let submitted = submitted
+        .answer(passed + PATIENCE)
+        .expect_err("expired by the client");
+    let [answer] = <[_; 1]>::try_from(outcomes(&mut client, vec![submitted]))
+        .ok()
+        .unwrap();
+    assert!(matches!(
+        answer,
+        Err(Error::Unanswered(Unanswered::Expired))
+    ));
+    client.hang_up();
+    until_ended(&mut client);
+    server.join().unwrap();
+    assert!(!ran.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_peer_that_closes_with_a_call_unread_fails_the_calls() {
+    let (stream, mut theirs) = UnixStream::pair().unwrap();
+    let (sent, has_sent) = mpsc::channel::<()>();
+    let server = Bounded::spawn(move || {
+        let hello = hello_frame();
+        theirs.write_all(&hello).unwrap();
+        let mut received = vec![0; hello.len()];
+        theirs.read_exact(&mut received).unwrap();
+        has_sent.recv_timeout(PATIENCE).unwrap();
+    });
+    let mut client = client(stream, None);
+    let call = client.call(Say(vec![1])).unwrap();
+    assert!(client.flush().unwrap().is_some());
+    sent.send(()).unwrap();
+    server.join();
+
+    let started = Instant::now();
+    let ended = loop {
+        assert!(started.elapsed() < PATIENCE);
+        if let Err(error) = client.receive() {
+            break error;
+        }
+    };
+    assert!(matches!(ended, Error::Closed), "{ended:?}");
+    assert!(matches!(
+        call.answer(Instant::now()),
+        Ok(Err(Error::Closed))
+    ));
 }

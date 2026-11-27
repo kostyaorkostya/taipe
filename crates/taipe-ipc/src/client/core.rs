@@ -671,6 +671,41 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_core_closes_every_call_and_stops_marking() {
+        let cancels = Cancels::local();
+        let mut calls = calls(Some(cancels.clone()));
+        let pending = say(&mut calls, &[1]);
+        drop(calls);
+        pending.cancel();
+        assert!(!cancelled(&cancels, 0));
+        assert!(matches!(outcome(pending), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn a_frame_over_the_limit_before_the_hello_is_too_large() {
+        let mut calls = calls(None);
+        let pending = say(&mut calls, &[1]);
+        calls.push(&[0xff; 4]);
+        assert!(matches!(calls.greet(), Err(Error::TooLarge { .. })));
+        assert!(matches!(outcome(pending), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn an_answer_shorter_than_its_id_is_malformed() {
+        let mut calls = calls(None);
+        let pending = say(&mut calls, &[1]);
+        let mut bytes = hello(Echo::NAME);
+        write_frame(&mut bytes, MAX, |out| {
+            out.push(0xff);
+            Ok(())
+        })
+        .unwrap();
+        calls.push(&bytes);
+        assert!(matches!(calls.receive(), Err(Error::Decode(_))));
+        assert!(matches!(outcome(pending), Err(Error::Closed)));
+    }
+
+    #[test]
     fn a_read_that_went_away_closes_every_call() {
         let mut calls = calls(None);
         let pending = say(&mut calls, &[1]);

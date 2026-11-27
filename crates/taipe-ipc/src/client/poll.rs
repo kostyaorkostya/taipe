@@ -291,6 +291,49 @@ mod tests {
         type Response = Vec<u8>;
     }
 
+    struct Secret;
+
+    impl Protocol for Secret {
+        const NAME: &'static str = "secret";
+        const SECRET_RESPONSES: bool = true;
+        type Request = Say;
+    }
+
+    impl Method<Secret> for Say {
+        type Response = Vec<u8>;
+    }
+
+    #[test]
+    fn a_secret_answer_leaves_no_byte_in_the_read_chunk() {
+        let (stream, mut theirs) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            crate::serve::<Secret>(&mut theirs, None, INCARNATION, MAX, |Say(bytes), reply| {
+                reply.answer(Say(bytes), |Say(bytes)| bytes)
+            })
+        });
+        let mut client = PollClient::<Secret>::new(stream, None, INCARNATION, MAX).unwrap();
+        let mut pending = client.call(Say(vec![7; 100])).unwrap();
+        client.hang_up();
+        let started = Instant::now();
+        let answer = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "never answered"
+            );
+            client.flush().unwrap();
+            client.receive().unwrap();
+            match pending.answer(Instant::now()) {
+                Ok(answer) => break answer,
+                Err(still) => pending = still,
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(answer.unwrap(), [7; 100]);
+        assert!(client.chunk.iter().all(|&byte| byte == 0));
+        assert_eq!(client.flush().unwrap(), None);
+        server.join().unwrap().unwrap();
+    }
+
     #[test]
     fn a_slow_reader_leaves_at_most_twice_the_unwritten_bytes_buffered() {
         let (stream, mut theirs) = UnixStream::pair().unwrap();
