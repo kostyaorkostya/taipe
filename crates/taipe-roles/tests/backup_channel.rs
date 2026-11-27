@@ -53,7 +53,6 @@ fn config() -> Config {
     }
 }
 
-/// The marker of a restore, held in memory.
 struct Marker {
     present: bool,
 }
@@ -142,14 +141,8 @@ fn create(registry: &mut MemoryRegistry, topic: TopicId) {
         .unwrap();
 }
 
-/// Returns a registry where `TOPIC` and `OTHER` are live, and a restore is
-/// in progress.
 fn restoring() -> MemoryRegistry {
-    let mut registry = MemoryRegistry::new();
-    create(&mut registry, TOPIC);
-    create(&mut registry, OTHER);
-    registry.begin(Operation::Restore { id: RESTORE }).unwrap();
-    registry
+    restoring_with(false)
 }
 
 /// Returns a registry where `TOPIC` is archived at `end` and being
@@ -328,7 +321,6 @@ fn an_unarchiving_section_ending_elsewhere_is_refused_and_its_staged_log_dropped
     }
 }
 
-/// Returns a log of `TOPIC` holding `entries`.
 fn source_of(entries: &[section::Entry]) -> MemoryLog {
     let mut log = MemoryLog::new(TOPIC);
     log.restore(End::start(TOPIC), entries.to_vec()).unwrap();

@@ -71,7 +71,7 @@ pub struct Worker<'a> {
 }
 
 /// A section that the backup channel's calls store into, until its last.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct Open {
     operation: OperationId,
     section: Section,
@@ -1210,6 +1210,8 @@ impl Worker<'_> {
 /// The marker of a restore in progress, `logs/.restoring`, whose removal
 /// commits the restore.
 pub trait RestoreMarker {
+    /// Returns whether the marker is there.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if it cannot be told whether the marker is
@@ -1227,7 +1229,7 @@ pub trait RestoreMarker {
 impl Worker<'_> {
     /// Stores the entries of a backup channel's call in the log of the
     /// section it opens or continues: the topic's log in a restore, its staged
-    /// log in an unarchiving. A call refused or failed ends its section.
+    /// log in an unarchiving.
     fn store(&mut self, store: Store) -> Result<backup::Stored, BackupError> {
         let operation = store.operation;
         let topic = store
@@ -1268,7 +1270,7 @@ impl Worker<'_> {
             ));
         };
         if let Some(section) = opens {
-            self.open(in_progress, section)?;
+            self.open_section(in_progress, section)?;
         }
         let Some(open) = self.open.filter(|open| open.operation == operation) else {
             return Err(BackupError::Refused("the call continues no section".into()));
@@ -1341,7 +1343,11 @@ impl Worker<'_> {
     /// Opens `section` for `in_progress`, the operation in progress, with a
     /// log of its own: a staged log made anew for an unarchiving of its
     /// topic, or a new log for a restore of a live topic that has none.
-    fn open(&mut self, in_progress: Operation, section: Section) -> Result<(), BackupError> {
+    fn open_section(
+        &mut self,
+        in_progress: Operation,
+        section: Section,
+    ) -> Result<(), BackupError> {
         self.open = None;
         let topic = section.topic;
         match in_progress {

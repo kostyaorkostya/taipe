@@ -26,12 +26,14 @@ pub enum Request {
 }
 
 /// Stores entries of a section for `operation`, after those of the call
-/// before it on the channel.
+/// before it on the channel. A store that fails ends the section it
+/// continues.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Store {
     pub operation: OperationId,
     /// The section's topic and end, as its start record names them, in the
-    /// section's first call, which starts its log afresh.
+    /// section's first call. That call makes an unarchiving's staged log
+    /// anew, and creates a restore's log, refused if the topic has one.
     pub opens: Option<Section>,
     pub entries: Vec<section::Entry>,
     /// Whether the call is the section's last, after which the log must end
@@ -64,8 +66,7 @@ pub enum Ended {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum BackupError {
-    /// The call failed a check of the worker's, for the reason given. A
-    /// store refused ends the section it continues.
+    /// The call failed a check of the worker's, for the reason given.
     #[error("{0}")]
     Refused(String),
     #[error("storage failed: {0}")]
