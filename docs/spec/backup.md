@@ -217,12 +217,16 @@ answers each call in the order it was sent
   store call, encoded, past `backup.batch_bytes`, unless the batch holds
   no entry yet. The section's end ends the last batch, which may be
   empty.
-- Calls carry no deadline. The backup server hands the channel a call
-  only while the calls sent and not yet answered, its own and those of
-  requests that have ended, with it hold no more than
-  `backup.in_flight_bytes` of encoded messages and number no more than
+- Calls carry no deadline. A call's size is its encoded length as the
+  channel sends it, and both the end of a batch and the room for a call
+  count it. The backup server hands the channel a call only while every
+  call sent and not yet answered, with it, holds no more than
+  `backup.in_flight_bytes` of encoded calls and numbers no more than
   `backup.in_flight_bytes` over `backup.batch_bytes`, rounded down, plus
-  one; it hands a call over whenever none is unanswered ([operations.md](../operations.md)). It hands calls over in
+  one: the request's own calls, trains, and the calls of requests that
+  have failed or ended, or whose connection has ended, each counted until
+  the worker answers it. It hands a call over whenever none is
+  unanswered ([operations.md](../operations.md)). It hands calls over in
   the order they became ready to send.
 - The ingest worker stores a call's entries only while the operation in
   progress has the id the call names: for an unarchiving, a section of its
@@ -245,68 +249,45 @@ answers each call in the order it was sent
   topic is due, one topic at a time
   ([processes.md](processes.md#what-a-front-keeps-toward-its-worker)).
   It forgets a topic's failed trainings when a section of the topic opens
-  and when its unarchived log is moved into place, as the worker does.
-  The worker trains only a log that a store of the operation in progress
-  stored into: an unarchiving's staged log, or the log moved into place,
-  or in restore mode a live topic's log.
+  and when its unarchived log is moved into place. The worker trains only
+  a log that a store of the operation in progress stored into: an
+  unarchiving's staged log, or the log moved into place, or in restore
+  mode a live topic's log.
 - A store is answered stored once the worker has answered every call of
   its section, the last as stored to its end or moved into place, and no
   training of its topic is waiting or running.
-- The backup server waits no more than 30 s for the worker on each wait.
-  A request whose call waits for room to be sent fails as unavailable 30 s
-  after it began to wait. A store whose section's end has been taken
-  fails as unavailable 30 s after the backup server stopped taking its
-  records: the start of its latest wait for room begun before it took
-  the section's end, if it has not found the admin CLI's socket empty
-  since, and otherwise when it took the section's end. A finish fails as
-  unavailable 30 s after it was asked. The calls already sent may still
-  be stored, but the section never ends: an unarchiving leaves no log in
-  place ([Unarchiving](#unarchiving)), and a restore is cut short.
-- A call sent for a request that has failed or ended, or whose
-  connection has ended, is still counted against
-  `backup.in_flight_bytes` until the worker answers it.
-- Told to stop, the backup server takes no further request. A store
-  whose calls, and the training it waits on, have all been sent, and a
-  finish whose call has been sent, it answers once the worker has
-  answered them, if that comes within 5 s, and otherwise as unavailable.
-  Any other store or finish in progress it answers as unavailable at
-  once. It
-  then ends the connection with `SHUTDOWN` and closes its channel.
+- The backup server waits for the worker no more than 30 s on each wait,
+  give or take less than a millisecond of rounding. A store that has not
+  taken its section's end and whose call waits for room to be sent fails
+  as unavailable 30 s after it began to wait. A store that has taken its
+  section's end fails as unavailable 30 s after the backup server stopped
+  taking its records: the start of its latest wait for room begun before
+  it took the section's end, if it has not found the admin CLI's socket
+  empty since, and otherwise when it took the section's end. A finish
+  fails as unavailable 30 s after it was asked.
+- The calls a failed request already sent may still be stored. If it
+  failed before its section's last call was sent, the section never ends:
+  an unarchiving leaves no log in place ([Unarchiving](#unarchiving)), and
+  a restore is cut short. If the last call, or the finish, was sent, the
+  worker may still complete it: an unarchived log then in place is
+  removed once the admin CLI ends the operation
+  ([Unarchiving](#unarchiving)), and `logs/.restoring` tells a restore's
+  outcome ([operations.md](../operations.md)).
+- Told to stop, the backup server takes no further request. A store that
+  has taken its section's end, with no call it waits on still to be
+  sent, and a finish whose call has been sent, it answers from the
+  worker's answers until its outcome, its own bound or 5 s from the
+  stop, whichever comes first, and then as unavailable. Any other store
+  or finish in progress it answers as unavailable at once. It then ends
+  the connection with `SHUTDOWN` and closes its channel.
 - When the worker's end of the channel closes or fails, the backup
   server answers the request in progress as unavailable, ends the
   connection with `SHUTDOWN` and exits, which restarts the ingest group
   ([processes.md](processes.md)).
 
-Outside restore mode the ingest worker still takes batches from
-`incoming/`, which the backup server no longer writes:
-
-- The ingest worker reads `incoming/` at each of its ticks, which come
-  sooner than `ingest.worker.sync` while an unarchiving is in progress,
-  and at once after one that stored a batch, after any request that
-  waits. It stores every batch there of the operation in progress, each
-  topic's in the order of their numbers, in the topic's log. It stores a
-  batch where the log ends at the LSN and topic chain it continues,
-  counts one stored where the log already ends that batch's entries past
-  them, and refuses any other. It ignores a batch of any other operation,
-  and checks every batch itself.
-- A batch names its operation, its topic, its number from 0 in the
-  section's order, and the LSN and topic chain it continues. It holds
-  entries as a backup holds them, and the last batch of a section names
-  the section's end. Finishing a restore is a batch of a kind of its own,
-  which names its operation and nothing else.
-- For each operation and topic, the ingest worker records the outcome
-  under `logs/.outcomes/`: the last batch stored, with the section's end
-  once that batch is its last, or the batch it refused and why.
-- A batch is the file `incoming/<operation>-<topic>-<number>`, and
-  finishing is `incoming/<operation>-finish`; an outcome is
-  `logs/.outcomes/<operation>-<topic>` or
-  `logs/.outcomes/<operation>-finish`. Ids are in hex, and a number is 16
-  hex digits. Each is one value encoded as a channel's messages are, under
-  the same rules for its types ([processes.md](processes.md)), and is
-  written whole under a name that starts with `.` and renamed into
-  place.
-- The ingest worker removes an operation's outcomes once it reads a
-  registry without that operation.
+Outside restore mode the ingest worker still stores the batches it finds
+in `incoming/` and records their outcomes under `logs/.outcomes/`;
+nothing writes them.
 
 ## Restore
 
@@ -345,9 +326,9 @@ mode ([operations.md](../operations.md),
    replay ended. It checks that every topic the registry marks live has
    a log that ended at the end its section named, as the worker itself
    stored it since it started, and if so makes those logs durable and
-   removes the marker, durably, before it answers. A worker that
-   restarted during the restore holds no such end, and refuses to finish
-   it.
+   removes the marker, durably, before it answers. While the marker is
+   there, a worker that restarted during the restore holds no such end,
+   and refuses to finish it.
 
 - A data directory holds at most one restore. Removing the marker
   finishes it: after that no replay and no store changes what it
