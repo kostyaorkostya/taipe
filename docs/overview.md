@@ -82,14 +82,16 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - A key holder: holds the server's private keys and decrypts hellos,
   opens no file and has no network; only its front reaches it.
 - A worker, the indexer and the verifier: hold databases and are not
-  reachable from the network. The indexer and the verifier parse hostile
-  input.
+  reachable from the network. The ingest worker also serves the backup
+  server's channel. The indexer and the verifier parse hostile input.
 - The admin server: the only writer of the control database, reached only
   through the admin socket. Host access is the root of trust.
 - The backup server: reads every log and the control database, writes
-  only `incoming/`, what the ingest worker is to store, and is reached only
+  only `incoming/`, what the ingest worker is to store, and is reached
   through the backup socket on the server host, whose file permissions
-  are its access control.
+  are its access control, and through its channel to the ingest worker,
+  which carries no key
+  ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
 - Content: session logs hold untrusted text, so every hit says what
   produced it.
 

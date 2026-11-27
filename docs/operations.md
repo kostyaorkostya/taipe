@@ -35,8 +35,8 @@ and how to turn each on.
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
-| `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs. | unset |
-| `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving. | unset |
+| `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. | unset |
+| `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. | unset |
 | `backup.batch_bytes` | Bytes of encoded entries past which the backup server ends a batch of a restore or an unarchiving. A batch passes it by at most its last entry, at the line ceiling; the ingest worker holds one batch in memory. | 1 MiB |
 | `backup.incoming_bytes` | Bytes of batches the backup server lets wait in `incoming/` for the ingest worker, on disk. At least `backup.batch_bytes`. | 64 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
@@ -196,8 +196,10 @@ starter.
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
   `drain_timeout`, and the admin server stops with them; the workers,
-  the ACL servers and the key holders follow, and the indexer once every
-  other process but the verifier is down. The starter kills what remains
+  the ACL servers and the key holders follow, the backup server once the
+  ingest front is down, and the indexer once every other process but the
+  verifier is down. In restore mode the backup server stops at once and
+  the ingest worker follows it. The starter kills what remains
   10 s past the longer drain timeout, and at once on a second stop
   signal. systemd kills what remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/`, `control/` and

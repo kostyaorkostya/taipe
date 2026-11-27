@@ -666,6 +666,7 @@ The starter runs the server in restore mode when told to
 ([operations.md](../operations.md)), for a restore
 ([backup.md](backup.md)):
 
+- It refuses to start without an admin socket and a backup socket.
 - It runs the admin server, the backup server, the ingest worker, the
   indexer and the verifier. It runs no query service, and none of the
   ingest front, its ACL server and its key holder, so no collector writes
