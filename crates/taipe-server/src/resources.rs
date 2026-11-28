@@ -3,6 +3,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 
 use serde::Deserialize;
 use strum::VariantArray;
+use taipe_roles::backup::Backup;
 use taipe_wire::message::MAX_MESSAGE;
 
 use crate::{Process, ServerConfig};
@@ -154,8 +155,12 @@ impl ServerConfig {
 }
 
 impl Process {
-    /// Over twice the 13 MiB the largest idle process was measured at.
-    const IDLE_MEMORY: u64 = 32 << 20;
+    /// The 13 MiB the largest idle process was measured at, rounded up.
+    const IDLE_MEMORY: u64 = 16 << 20;
+    /// The least a floor allows past what it counts, for what it does not:
+    /// what the allocator keeps, buffers kept at their largest, and the
+    /// like.
+    const MIN_MARGIN: u64 = 16 << 20;
     const LANE_MEMORY: u64 = 8 << 20;
     /// One message read and one kept.
     const INGEST_MESSAGES_PER_CONNECTION: u64 = 2;
@@ -165,6 +170,16 @@ impl Process {
     /// See `max_connections` in the query front's `Config`.
     const QUERY_MESSAGES_PER_REQUEST: u64 = 4;
     const QUERY_MESSAGES_PER_CONNECTION: u64 = 7;
+    /// An entry of a backup read and its record at their largest, decoded:
+    /// measured at 4.8 KiB, with a path of `MAX_PATH` bytes.
+    const BACKUP_READ_ENTRY: u64 = 5 << 10;
+    /// What the backup server's two buffers of calls to the ingest worker
+    /// take at most, in calls unanswered: each holds up to twice those, in a
+    /// `Vec` whose room grows to up to twice what it holds.
+    const BACKUP_CALL_BUFFERS: u64 = 8;
+    /// What a store's batch takes decoded at most, in its encoded bytes:
+    /// measured at 8 for entries of one byte, an empty path and harness.
+    const BACKUP_BATCH_DECODED: u64 = 8;
     const DEFAULT_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(100).unwrap();
     const INDEXER_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(50).unwrap();
 
@@ -200,9 +215,16 @@ impl Process {
                 let line = config.ingest.front.line_ceiling.get();
                 let record = crate::backup::max_record(line);
                 let call = config.backup.longest_call(record);
-                let unread = config.backup.in_flight_bytes.max(call).saturating_mul(2);
-                let read = taipe_roles::backup::Backup::READ_BYTES.saturating_add(line);
-                let store = call.saturating_mul(2).saturating_add(record);
+                let unread = config
+                    .backup
+                    .in_flight_bytes
+                    .max(call)
+                    .saturating_mul(Self::BACKUP_CALL_BUFFERS);
+                let entries = Backup::READ_ENTRIES as u64 * Self::BACKUP_READ_ENTRY;
+                let read = (Backup::READ_BYTES + entries).saturating_add(line);
+                let store = call
+                    .saturating_mul(Self::BACKUP_BATCH_DECODED)
+                    .saturating_add(record);
                 unread.saturating_add(read.max(store))
             }
             Self::IngestWorker
@@ -212,7 +234,10 @@ impl Process {
             | Self::QueryKeyHolder
             | Self::Admin => 0,
         };
-        Self::IDLE_MEMORY.saturating_add(held)
+        let margin = (held / 10).max(Self::MIN_MARGIN);
+        Self::IDLE_MEMORY
+            .saturating_add(held)
+            .saturating_add(margin)
     }
 
     fn memory_share(self) -> Option<f64> {
@@ -307,47 +332,66 @@ mod tests {
         ServerConfig::for_test(extra)
     }
 
+    /// Returns the floor of a process that holds `held`.
+    fn floor_of(held: u64) -> u64 {
+        16 * MIB + held + (held / 10).max(16 * MIB)
+    }
+
     #[test]
     fn a_floor_is_what_a_process_holds_idle_and_what_its_configuration_lets_it() {
         let config = config("");
         let floor = |process: Process| process.memory_floor(&config);
         assert_eq!(
             floor(Process::IngestFront),
-            32 * MIB + 256 * MIB + 2 * 4096 * 2 * MESSAGE
+            floor_of(256 * MIB + 2 * 4096 * 2 * MESSAGE)
         );
         assert_eq!(
             floor(Process::QueryFront),
-            32 * MIB + 128 * (4 * 2 + 7) * MESSAGE
+            floor_of(128 * (4 * 2 + 7) * MESSAGE)
         );
-        assert_eq!(floor(Process::Indexer), 32 * MIB + 8 * MIB + MIB);
-        assert_eq!(floor(Process::QueryWorker), 32 * MIB + 16 * MIB);
+        assert_eq!(floor(Process::Indexer), floor_of(8 * MIB + MIB));
+        assert_eq!(floor(Process::QueryWorker), floor_of(16 * MIB));
         assert_eq!(floor(Process::Admin), 32 * MIB);
         assert_eq!(floor(Process::IngestKeyHolder), 32 * MIB);
         assert_eq!(floor(Process::QueryKeyHolder), 32 * MIB);
         let small = self::config("[ingest.front]\nmemory_budget = 4194304\nmax_connections = 16\n");
         assert_eq!(
             Process::IngestFront.memory_floor(&small),
-            32 * MIB + 4 * MIB + 2 * 16 * 2 * MESSAGE
+            floor_of(4 * MIB + 2 * 16 * 2 * MESSAGE)
         );
+    }
+
+    #[test]
+    fn a_floor_allows_16_mib_past_what_it_counts_up_to_160_mib_and_a_tenth_past_that() {
+        let indexer = |batch: u64| {
+            Process::Indexer.memory_floor(&config(&format!("[indexer]\nbatch_bytes = {batch}\n")))
+        };
+        assert_eq!(indexer(9 * MIB), 16 * MIB + 10 * MIB + 16 * MIB);
+        assert_eq!(indexer(159 * MIB), 16 * MIB + 160 * MIB + 16 * MIB);
+        assert_eq!(indexer(169 * MIB), 16 * MIB + 170 * MIB + 17 * MIB);
+        assert_eq!(indexer(1023 * MIB), 16 * MIB + 1024 * MIB + 1024 * MIB / 10);
     }
 
     #[test]
     fn the_backup_servers_floor_grows_with_its_calls_in_flight_and_its_batches() {
         let record = MIB + 8 * KIB;
+        let read = 4 * MIB + 8192 * 5 * KIB + MIB;
         let floor = |extra: &str| Process::Backup.memory_floor(&config(extra));
-        assert_eq!(floor(""), 32 * MIB + 2 * 4 * MIB + 4 * MIB + MIB);
+        let call = config("").backup_frame() as u64;
+        assert!(8 * call + record < read, "{call}");
+        assert_eq!(floor(""), floor_of(8 * 4 * MIB + read));
         assert_eq!(
             floor("[backup]\nin_flight_bytes = 67108864\n"),
-            32 * MIB + 2 * 64 * MIB + 4 * MIB + MIB
+            floor_of(8 * 64 * MIB + read)
         );
         assert_eq!(
             floor("[backup]\nbatch_bytes = 8388608\nin_flight_bytes = 67108864\n"),
-            32 * MIB + 2 * 64 * MIB + 2 * 8 * MIB + record
+            floor_of(8 * 64 * MIB + 8 * 8 * MIB + record)
         );
         let small = "[backup]\nbatch_bytes = 1\nin_flight_bytes = 2\n";
         let call = config(small).backup_frame() as u64;
         assert!(call > record, "{call}");
-        assert_eq!(floor(small), 32 * MIB + 2 * call + 4 * MIB + MIB);
+        assert_eq!(floor(small), floor_of(8 * call + read));
     }
 
     #[test]
