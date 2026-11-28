@@ -221,14 +221,14 @@ answers each call in the order it was sent
   channel sends it, counting the longest call id, and both the end of a
   batch and the room for a call count it. The backup server hands the
   channel a call only while every call sent and not yet answered, with
-  it, holds no more than
-  `backup.in_flight_bytes` of encoded calls and numbers no more than
-  `backup.in_flight_bytes` over `backup.batch_bytes`, rounded down, plus
-  one: the request's own calls, trains, and the calls of requests that
-  have failed or ended, or whose connection has ended, each counted until
-  the worker answers it. It hands a call over whenever none is
-  unanswered ([operations.md](../operations.md)). It hands calls over in
-  the order they became ready to send.
+  it, holds no more than `backup.in_flight_bytes` of encoded calls and
+  numbers no more than `backup.in_flight_bytes` over
+  `backup.batch_bytes`, rounded down, plus one: the request's own calls,
+  trains, and the calls of requests that have failed or ended, or whose
+  connection has ended, each counted until the worker answers it. It
+  hands a call over whenever none is unanswered
+  ([operations.md](../operations.md)). It hands calls over in the order
+  they became ready to send.
 - The ingest worker stores a call's entries only while the operation in
   progress has the id the call names: for an unarchiving, a section of its
   topic, in the topic's staged log, which the section's first call makes
