@@ -244,22 +244,19 @@ impl<'r, 'c> Serving<'r, 'c> {
                 return self.end(stop);
             }
             let listen = self.connection.is_none() && !self.stopped && self.gone.is_none();
-            let mut fds = vec![
-                PollFd::new(&stop, Self::events(!self.stopped, PollFlags::IN)),
-                PollFd::new(listener, Self::events(listen, PollFlags::IN)),
-            ];
+            let mut fds = Vec::new();
+            let stop_at = (!self.stopped).then(|| Self::poll_for(&mut fds, &stop, PollFlags::IN));
+            let listener_at = listen.then(|| Self::poll_for(&mut fds, listener, PollFlags::IN));
             if let Some(interest) = interest {
-                fds.push(PollFd::new(&self.channel.client, interest));
+                Self::poll_for(&mut fds, &self.channel.client, interest);
             }
-            let mut cli = None;
+            let mut cli_at = None;
             if let Some(held) = &self.connection {
-                let events = if held.connection.output().is_empty() {
-                    Self::events(held.cli, PollFlags::IN)
-                } else {
-                    PollFlags::OUT
-                };
-                cli = Some(fds.len());
-                fds.push(PollFd::new(&held.stream, events));
+                if !held.connection.output().is_empty() {
+                    Self::poll_for(&mut fds, &held.stream, PollFlags::OUT);
+                } else if held.cli {
+                    cli_at = Some(Self::poll_for(&mut fds, &held.stream, PollFlags::IN));
+                }
             }
             let deadline = [
                 self.connection.as_ref().and_then(|held| held.deadline),
@@ -284,12 +281,13 @@ impl<'r, 'c> Serving<'r, 'c> {
                 Err(rustix::io::Errno::INTR) => false,
                 Err(error) => return Err(error.into()),
             };
-            let stopped = polled && !self.stopped && !fds[0].revents().is_empty();
-            let arrived = polled && !stopped && !fds[1].revents().is_empty();
-            let readable = cli
-                .filter(|_| polled)
-                .filter(|_| self.connection.as_ref().is_some_and(|held| held.cli))
-                .map(|at| fds[at].revents().contains(PollFlags::IN));
+            let ready = |at: Option<usize>| {
+                at.filter(|_| polled)
+                    .map(|at| !fds[at].revents().is_empty())
+            };
+            let stopped = ready(stop_at) == Some(true);
+            let arrived = !stopped && ready(listener_at) == Some(true);
+            let readable = ready(cli_at);
             drop(fds);
             let now = self.clock.now();
             if self.channel_open
@@ -336,8 +334,12 @@ impl<'r, 'c> Serving<'r, 'c> {
         }
     }
 
-    fn events(wanted: bool, events: PollFlags) -> PollFlags {
-        if wanted { events } else { PollFlags::empty() }
+    /// Adds `fd`, polled for `events`, to `fds`, and returns where. Add only
+    /// a descriptor with events: `ppoll` reports a hang-up on one whatever
+    /// it was asked for, and the loop would spin on it.
+    fn poll_for<'f>(fds: &mut Vec<PollFd<'f>>, fd: &'f impl AsFd, events: PollFlags) -> usize {
+        fds.push(PollFd::new(fd, events));
+        fds.len() - 1
     }
 
     /// Writes what is queued for the ingest worker, and returns what to poll
@@ -740,7 +742,7 @@ mod tests {
     /// Greets the backup server on `theirs` and then reads what it sends,
     /// answering nothing, until it hangs up, or once a call arrived if
     /// `vanishing`.
-    fn greeting_worker(mut theirs: UnixStream, vanishing: bool) {
+    fn greeting_worker(mut theirs: UnixStream, vanishing: bool, arrived: Option<mpsc::Sender<()>>) {
         thread::spawn(move || {
             let mut buffer = vec![0; 64 << 10];
             let mut hello = Vec::new();
@@ -754,15 +756,20 @@ mod tests {
             let mut taken = 0;
             while let Ok(read @ 1..) = theirs.read(&mut buffer) {
                 taken += read;
-                if vanishing && taken > hello.len() {
-                    return;
+                if taken > hello.len() {
+                    if let Some(arrived) = &arrived {
+                        let _ = arrived.send(());
+                    }
+                    if vanishing {
+                        return;
+                    }
                 }
             }
         });
     }
 
     fn silent_worker(theirs: UnixStream) {
-        greeting_worker(theirs, false);
+        greeting_worker(theirs, false, None);
     }
 
     /// Greets the backup server on `theirs` and then sends a frame longer
@@ -934,7 +941,9 @@ mod tests {
     #[test]
     fn a_store_whose_ingest_worker_goes_away_fails_as_unavailable_and_serving_waits_for_the_stop() {
         let registry = restoring();
-        let mut served = served(&registry, LONG, |theirs| greeting_worker(theirs, true));
+        let mut served = served(&registry, LONG, |theirs| {
+            greeting_worker(theirs, true, None);
+        });
         let (records, section) = section();
         served.send(BackupRequest::StoreSection { section }, &records);
         assert_eq!(served.answer(), Err(Failure::Unavailable));
@@ -1072,5 +1081,64 @@ mod tests {
         served.sent = BackupClient::new(1 << 20);
         served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
         assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
+    }
+
+    /// The system's clock, counting how often it is read.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl Clock for Counted {
+        fn now(&self) -> Instant {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Instant::now()
+        }
+    }
+
+    impl Counted {
+        fn reads(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn an_admin_cli_that_goes_away_while_a_finish_waits_leaves_the_driver_blocked() {
+        let registry = restoring();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (arrived, arrivals) = mpsc::channel();
+        greeting_worker(theirs, false, Some(arrived));
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let clock = std::sync::Arc::new(Counted::default());
+        let counted = std::sync::Arc::clone(&clock);
+        let mut reader = registry.reader();
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let mut readers = MemoryReaders::default();
+            let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            let limits = Limits {
+                max_record: 1 << 20,
+                batching: Batching::default(),
+                timeout: Duration::from_secs(1),
+            };
+            let role = Backup::new(&mut readers, &mut reader);
+            let served = Serving::new(role, worker, limits, &*counted).run(&listener, stop.as_fd());
+            let _ = done.send(served);
+        });
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut sent = BackupClient::new(1 << 20);
+        sent.send(RESTORE, BackupRequest::FinishRestore).unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        arrivals.recv_timeout(WITHIN).unwrap();
+        drop(client);
+        let before = clock.reads();
+        thread::sleep(Duration::from_millis(200));
+        let turns = clock.reads() - before;
+        assert!(turns < 50, "{turns} reads of the clock in 200 ms");
+        stopper.write_all(&[0]).unwrap();
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
     }
 }
