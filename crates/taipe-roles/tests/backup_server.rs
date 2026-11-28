@@ -1860,3 +1860,39 @@ fn a_store_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
     assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
     assert_eq!(ended(&events), Some(Reason::Shutdown));
 }
+
+#[test]
+fn a_store_failed_past_its_end_is_not_stopped_at_once_for_a_training_not_yet_sent() {
+    let now = Instant::now();
+    let mut in_flight = InFlight::new(NARROW);
+    let mut channel = Fake::default();
+    let (records, other) = section(OTHER, 1, 100);
+    let id = in_flight.request_id();
+    let mut first = Storing::new(id, OPERATION, other, Ok(()), NARROW.batch_bytes, TIMEOUT);
+    for record in records {
+        first.record(record, &mut in_flight, now);
+    }
+    let (records, section) = section(TOPIC, per_call() + 1, 300);
+    let id = in_flight.request_id();
+    let mut storing = Storing::new(id, OPERATION, section, Ok(()), NARROW.batch_bytes, TIMEOUT);
+    for record in records {
+        storing.record(record, &mut in_flight, now);
+    }
+    in_flight.send(&mut channel).unwrap();
+    assert_eq!(channel.calls.len(), 3);
+    channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
+    channel.answer(stored(300 * KIB, None));
+    channel.answer(Answer::Store(Ok(Err(BackupError::Refused("no".into())))));
+    for (owner, answer) in in_flight.take(&mut channel, now) {
+        if owner == storing.id() {
+            storing.answered(direct::of_store(answer), &mut in_flight);
+        }
+    }
+    in_flight.send(&mut channel).unwrap();
+    assert!(in_flight.trains_unsent(TOPIC), "TOPIC waits behind OTHER");
+    assert!(!storing.stops_at_once(&in_flight));
+    assert_eq!(
+        storing.outcome(&mut in_flight, now),
+        Some(Err(Failure::Refused("no".into())))
+    );
+}

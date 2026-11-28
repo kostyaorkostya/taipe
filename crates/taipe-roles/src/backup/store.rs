@@ -271,11 +271,14 @@ impl Storing {
     }
 
     /// Returns whether the store, told to stop, must be answered as
-    /// unavailable at once: it has not taken the section's end, or a call it
-    /// waits on, its topic's training included, is not handed over.
+    /// unavailable at once: it has not taken the section's end, or, unless it
+    /// has failed and so has its answer, a call it waits on, its topic's
+    /// training included, is not handed over.
     #[must_use]
     pub fn stops_at_once(&self, in_flight: &InFlight) -> bool {
-        !self.end_taken || in_flight.holds(self.id) || in_flight.trains_unsent(self.section.topic)
+        !self.end_taken
+            || (self.failed.is_none()
+                && (in_flight.holds(self.id) || in_flight.trains_unsent(self.section.topic)))
     }
 
     /// Gives the store up, dropping its calls not yet handed over.
