@@ -63,7 +63,7 @@ impl Encoder {
 
     pub fn new() -> io::Result<Self> {
         let mut compressor = Compressor::new(Self::LEVEL)?;
-        compressor.set_parameter(CParameter::ContentSizeFlag(false))?;
+        compressor.set_parameter(CParameter::ContentSizeFlag(true))?;
         compressor.set_parameter(CParameter::DictIdFlag(false))?;
         Ok(Self {
             compressor,
@@ -174,10 +174,10 @@ mod tests {
             };
             assert_eq!(written.codec, expected);
             if written.codec != Codec::Raw {
-                assert!(matches!(
-                    zstd::zstd_safe::get_frame_content_size(&written.bytes),
-                    Ok(None)
-                ));
+                assert_eq!(
+                    zstd::zstd_safe::get_frame_content_size(&written.bytes).ok(),
+                    Some(Some(line.len() as u64))
+                );
             }
             let read = decoder
                 .decode(

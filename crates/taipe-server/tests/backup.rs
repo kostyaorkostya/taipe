@@ -881,3 +881,21 @@ fn a_backup_of_one_byte_lines_of_the_longest_path_and_harness_stays_within_the_b
     let _server = serving_at_the_floor(dir.path());
     backed_up(dir.path(), Lsn(u64::try_from(count).unwrap()));
 }
+
+#[test]
+fn a_backup_of_a_stub_of_a_line_longer_than_the_backup_servers_limit_stays_within_it() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let line = vec![b'x'; (256 << 20) + 1];
+    let stub = log::stub::Stub::of(&line, 64 << 10, 1).unwrap();
+    drop(line);
+    written(
+        dir.path(),
+        "/s.jsonl",
+        "claude-code",
+        vec![log::Line::Stub(stub)],
+    );
+    let _server = serving_at_the_floor(dir.path());
+    backed_up(dir.path(), Lsn(1));
+}
