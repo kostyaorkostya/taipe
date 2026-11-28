@@ -268,7 +268,8 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// Returns the channel's error when a call cannot be handed over.
+    /// Returns the channel's error when a call cannot be handed over; the
+    /// request that made it stays in progress, to be given up.
     pub fn step(
         &mut self,
         role: &mut Backup<'_>,
@@ -352,7 +353,10 @@ impl Connection {
                 Ok(Some(record)) => {
                     self.heard = now;
                     storing.record(record, in_flight, now);
-                    in_flight.send(channel)?;
+                    if let Err(error) = in_flight.send(channel) {
+                        self.doing = Some(Doing::Store(storing, reply));
+                        return Err(error);
+                    }
                     storing.notice(in_flight, now);
                 }
                 Ok(None) => break,
@@ -495,8 +499,8 @@ impl Connection {
                 Ok(()) => {
                     let id = in_flight.request_id();
                     let finishing = Finishing::new(id, operation, in_flight, now, self.timeout);
-                    in_flight.send(channel)?;
                     self.doing = Some(Doing::Finish(finishing, reply));
+                    in_flight.send(channel)?;
                 }
                 Err(failure) => self.answer(reply, Err(failure)),
             },
