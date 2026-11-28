@@ -75,37 +75,6 @@ struct Limits {
     turn_bytes: usize,
 }
 
-/// How long the backup server waits for the ingest worker's channel to end
-/// as it hangs up: less than the starter's stop margin, so that it ends on
-/// its own rather than be killed.
-const HANG_UP: Duration = Duration::from_secs(5);
-
-/// Hangs up `worker` and reads what the ingest worker sent on it, its
-/// channel hello included, until the channel has ended or `deadline`
-/// passes. A Unix socket closed with bytes unread resets its peer, which
-/// the ingest worker would report as its channel failing.
-fn hang_up(
-    worker: &mut PollClient<Protocol>,
-    deadline: Instant,
-    clock: &dyn Clock,
-) -> Result<(), taipe_ipc::Error> {
-    worker.hang_up();
-    while let Some(interest) = worker.flush()? {
-        let left = deadline.saturating_duration_since(clock.now());
-        if left.is_zero() {
-            break;
-        }
-        let wait =
-            Timespec::try_from(left).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        match poll(&mut [PollFd::new(worker, interest)], Some(&wait)) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(io::Error::from(error).into()),
-        }
-        worker.receive()?;
-    }
-    Ok(())
-}
-
 /// Returns the bytes a record may take encoded, of an entry that keeps at
 /// most `line_ceiling` bytes.
 pub(crate) fn max_record(line_ceiling: u64) -> u64 {
@@ -202,6 +171,12 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// write.
     const TURN_BYTES: usize = 212_992 + Self::WRITE_MAX;
 
+    /// How long the backup server's connection has to end after a stop or
+    /// the ingest worker's going, and its channel to the worker to end as it
+    /// hangs up: less than the starter's stop margin, so that it ends on its
+    /// own rather than be killed.
+    const HANG_UP: Duration = Duration::from_secs(5);
+
     fn new(
         role: Backup<'r>,
         worker: PollClient<Protocol>,
@@ -229,11 +204,39 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// then hangs up the channel.
     fn run(mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
         let served = self.serve(listener, stop);
-        let until = self.until.unwrap_or_else(|| self.clock.now() + HANG_UP);
-        if let Err(error) = hang_up(&mut self.channel.client, until, self.clock) {
+        let until = self
+            .until
+            .unwrap_or_else(|| self.clock.now() + Self::HANG_UP);
+        if let Err(error) = Self::hang_up(&mut self.channel.client, until, self.clock) {
             debug!(%error, "the ingest worker's channel failed as it closed");
         }
         served
+    }
+
+    /// Hangs up `worker` and reads what the ingest worker sent on it, its
+    /// channel hello included, until the channel has ended or `deadline`
+    /// passes. A Unix socket closed with bytes unread resets its peer, which
+    /// the ingest worker would report as its channel failing.
+    fn hang_up(
+        worker: &mut PollClient<Protocol>,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<(), taipe_ipc::Error> {
+        worker.hang_up();
+        while let Some(interest) = worker.flush()? {
+            let left = deadline.saturating_duration_since(clock.now());
+            if left.is_zero() {
+                break;
+            }
+            let wait = Timespec::try_from(left)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            match poll(&mut [PollFd::new(worker, interest)], Some(&wait)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+            worker.receive()?;
+        }
+        Ok(())
     }
 
     fn serve(&mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
@@ -314,7 +317,7 @@ impl<'r, 'c> Serving<'r, 'c> {
             }
             if stopped {
                 self.stopped = true;
-                let until = *self.until.get_or_insert(now + HANG_UP);
+                let until = *self.until.get_or_insert(now + Self::HANG_UP);
                 if let Some(held) = &mut self.connection {
                     held.connection.stop(&mut self.in_flight, until);
                 }
@@ -376,7 +379,7 @@ impl<'r, 'c> Serving<'r, 'c> {
         if self.stopped {
             return;
         }
-        let until = *self.until.get_or_insert(now + HANG_UP);
+        let until = *self.until.get_or_insert(now + Self::HANG_UP);
         if let Some(held) = &mut self.connection {
             held.connection.lose_worker(&mut self.in_flight, until);
         }
@@ -597,7 +600,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
             let mut worker = PollClient::<Protocol>::new(ours, None, INCARNATION, 1 << 10).unwrap();
-            let hung = hang_up(&mut worker, Instant::now() + deadline, &SystemClock);
+            let hung = Serving::hang_up(&mut worker, Instant::now() + deadline, &SystemClock);
             done.send((hung.map_err(|error| error.to_string()), Instant::now()))
                 .unwrap();
         });
@@ -1044,10 +1047,20 @@ mod tests {
         let stopped = Instant::now();
         served.stopper.write_all(&[0]).unwrap();
         channel_ended.recv_timeout(WITHIN).unwrap();
-        assert!(stopped.elapsed() < HANG_UP, "{:?}", stopped.elapsed());
-        assert!(served.ended.recv_timeout(HANG_UP + WITHIN).unwrap().is_ok());
         assert!(
-            stopped.elapsed() < HANG_UP + Duration::from_secs(1),
+            stopped.elapsed() < Serving::HANG_UP,
+            "{:?}",
+            stopped.elapsed()
+        );
+        assert!(
+            served
+                .ended
+                .recv_timeout(Serving::HANG_UP + WITHIN)
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            stopped.elapsed() < Serving::HANG_UP + Duration::from_secs(1),
             "{:?}",
             stopped.elapsed()
         );
@@ -1347,12 +1360,16 @@ mod tests {
         let now = clock.now();
         let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
         assert!(serving.step(now).unwrap(), "the turn's bytes are spent");
-        let until = now + HANG_UP;
+        let until = now + Serving::HANG_UP;
         serving.stopped = true;
         serving.until = Some(until);
         let held = serving.connection.as_mut().unwrap();
         held.connection.stop(&mut serving.in_flight, until);
-        clock.advance(HANG_UP.checked_sub(Duration::from_millis(500)).unwrap());
+        clock.advance(
+            Serving::HANG_UP
+                .checked_sub(Duration::from_millis(500))
+                .unwrap(),
+        );
         while serving.connection.is_some() {
             drain(&mut client, &mut sent);
             assert!(serving.step(clock.now()).unwrap() || serving.connection.is_none());
@@ -1406,7 +1423,11 @@ mod tests {
         serving.lose_channel(taipe_ipc::Error::Closed, now);
         drain(&mut client, &mut sent);
         assert!(serving.step(clock.now()).unwrap(), "the read goes on");
-        clock.advance(HANG_UP.checked_sub(Duration::from_millis(500)).unwrap());
+        clock.advance(
+            Serving::HANG_UP
+                .checked_sub(Duration::from_millis(500))
+                .unwrap(),
+        );
         while serving.connection.is_some() {
             drain(&mut client, &mut sent);
             assert!(serving.step(clock.now()).unwrap() || serving.connection.is_none());
