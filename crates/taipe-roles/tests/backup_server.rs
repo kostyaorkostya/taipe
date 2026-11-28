@@ -1680,6 +1680,21 @@ fn an_admin_cli_whose_writes_make_no_progress_is_ended_at_30_s_and_not_before() 
 }
 
 #[test]
+fn a_write_of_no_bytes_is_no_progress() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(10, 100, now);
+    served.send_read(10);
+    served.step(now);
+    let wrote_nothing = now + Duration::from_secs(20);
+    served.write(0, wrote_nothing);
+    let Next::Wait { deadline, .. } = served.step(wrote_nothing) else {
+        panic!("writes");
+    };
+    assert_eq!(deadline, Some(now + TIMEOUT));
+    assert!(matches!(served.step(now + TIMEOUT), Next::Ended));
+}
+
+#[test]
 fn an_admin_cli_whose_writes_progress_within_every_30_s_is_served_however_slowly() {
     let now = Instant::now();
     let mut served = Served::backing_up(300, 1000, now);
