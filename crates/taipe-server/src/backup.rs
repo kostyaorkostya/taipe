@@ -1031,8 +1031,9 @@ mod tests {
         let mut client = client;
         client.set_read_timeout(Some(WITHIN)).unwrap();
         let mut sent = [0; 64];
-        if let Ok(read) = client.read(&mut sent) {
-            assert_eq!(read, 0, "the connection was served");
+        match client.read(&mut sent) {
+            Ok(read) => assert_eq!(read, 0, "the connection was served"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
         }
     }
 
