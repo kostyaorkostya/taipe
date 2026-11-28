@@ -77,3 +77,11 @@ answers rather than from outcomes; it no longer writes `incoming/`. It
 is the one writer that calls another, which their restarting together
 allows
 ([spec/backup.md](../spec/backup.md)).
+
+## Update, 2026-11-28
+
+`incoming/` and `logs/.outcomes/` are gone, and the data directory holds
+three trees. The backup server writes no tree, so no writer calls
+another; it reads the logs and the control database and calls the ingest
+worker on its channel
+([spec/storage.md](../spec/storage.md)).

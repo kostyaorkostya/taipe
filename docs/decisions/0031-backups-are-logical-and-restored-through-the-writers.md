@@ -168,3 +168,9 @@ worker holds each section's end in memory, so while the marker is there
 a worker restarted during a restore refuses to finish it, and the
 restore is run again
 ([spec/backup.md](../spec/backup.md)).
+
+## Update, 2026-11-28
+
+`incoming/` and `logs/.outcomes/` are gone: the ingest worker takes
+nothing from files, and the backup server writes no tree
+([spec/storage.md](../spec/storage.md)).

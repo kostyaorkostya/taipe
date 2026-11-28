@@ -92,3 +92,9 @@ restoring an earlier backup or deleting the topic.
   topic with no log therefore fails as unavailable. For a topic created
   live, this lasts until the ingest worker's next sync with the registry,
   which creates its log.
+
+## Update, 2026-11-28
+
+The outcomes are gone: the backup server hands over to the ingest worker
+over its channel alone, and the ingest worker records nothing under
+`logs/.outcomes/` ([spec/backup.md](../spec/backup.md)).
