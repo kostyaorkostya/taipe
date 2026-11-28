@@ -1189,12 +1189,10 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         .restoring();
     let mut service = restarted.serving_restore(&mut marker);
     let mut channel = direct::Direct::new(&mut service);
+    let finished = finish_restore(&mut channel, now);
     assert!(
-        matches!(
-            finish_restore(&mut channel, now),
-            Some(Err(Failure::Refused(_)))
-        ),
-        "finished by a worker that stored no section"
+        matches!(&finished, Some(Err(Failure::Refused(reason))) if reason.contains("no section stored to its end")),
+        "{finished:?}"
     );
     assert!(marker.0, "the marker stays");
 }
