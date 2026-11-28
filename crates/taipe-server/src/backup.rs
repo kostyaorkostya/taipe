@@ -480,7 +480,6 @@ impl<'r, 'c> Serving<'r, 'c> {
                     self.drop_connection();
                     return Ok(false);
                 }
-                Ok(Written::Capped) => return Ok(true),
                 Ok(_) => now = self.clock.now(),
             }
         }
@@ -1208,5 +1207,93 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// The system's clock, moved ahead by what the test adds.
+    #[derive(Default)]
+    struct Ahead(std::sync::atomic::AtomicU64);
+
+    impl Clock for Ahead {
+        fn now(&self) -> Instant {
+            Instant::now() + Duration::from_nanos(self.0.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn a_stop_cuts_a_read_the_admin_cli_keeps_up_with_at_a_record() {
+        let (registry, mut readers) = backing_up(200, 20_000);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (hung_up, hang_ups) = mpsc::channel();
+        watched_worker(theirs, hung_up);
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let clock = std::sync::Arc::new(Ahead::default());
+        let ahead = std::sync::Arc::clone(&clock);
+        let mut reader = registry.reader();
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            let limits = Limits {
+                max_record: 1 << 20,
+                batching: Batching::default(),
+                timeout: LONG,
+            };
+            let role = Backup::new(&mut readers, &mut reader);
+            let served = Serving::new(role, worker, limits, &*ahead).run(&listener, stop.as_fd());
+            let _ = done.send(served);
+        });
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.set_read_timeout(Some(WITHIN)).unwrap();
+        let mut sent = BackupClient::new(1 << 20);
+        sent.send(OPERATION, read(200)).unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        let mut first = [0; 1];
+        client.read_exact(&mut first).unwrap();
+        stopper.write_all(&[0]).unwrap();
+        hang_ups.recv_timeout(WITHIN).unwrap();
+        clock.0.store(
+            u64::try_from(
+                HANG_UP
+                    .checked_sub(Duration::from_millis(500))
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut chunk = vec![0; 64 << 10];
+        sent.push(&first);
+        loop {
+            let read = client.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            sent.push(&chunk[..read]);
+        }
+        let events: Vec<Event> = std::iter::from_fn(|| sent.next_event().unwrap()).collect();
+        let records = events
+            .iter()
+            .filter(|event| matches!(event, Event::Record { .. }))
+            .count();
+        assert!(records < 200, "{records} records");
+        assert!(
+            matches!(
+                &events[records..],
+                [
+                    Event::Answer {
+                        answer: Err(Failure::Unavailable),
+                        ..
+                    },
+                    Event::End(Reason::Shutdown)
+                ]
+            ),
+            "{:?}",
+            &events[records..]
+        );
+        assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
     }
 }
