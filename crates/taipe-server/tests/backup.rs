@@ -813,35 +813,29 @@ async fn an_unarchived_log_has_a_dictionary_once_its_section_passes_the_training
     assert!(log::LogWrite::trainable(&log).unwrap().trained > 0);
 }
 
-/// Writes `count` lines of one byte to the topic's log, before the server
-/// starts.
-fn short_lines(dir: &Path, count: usize) {
-    let path = log_path(&dir.join("data"), TOPIC);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut log = SqliteLog::create(path, TOPIC).unwrap();
-    let stream = log::StreamId::new(support::WRITER, "/s.jsonl");
+/// Writes `lines` to the topic's log as a stream of `path` in `harness`.
+fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>) {
+    let at = log_path(&dir.join("data"), TOPIC);
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let mut log = SqliteLog::create(at, TOPIC).unwrap();
+    let stream = log::StreamId::new(support::WRITER, path);
     let mut head = log::Head::empty(0);
-    for _ in 0..count.div_ceil(4096) {
-        let lines = vec![log::Line::Whole(bytes::Bytes::from_static(b"\n")); 4096];
-        let next = head.extended(&lines);
-        let append = log::Append::continuing(head, log::Harness::from("claude-code"), lines);
+    let mut lines = lines.into_iter().peekable();
+    while lines.peek().is_some() {
+        let append: Vec<log::Line> = lines.by_ref().take(4096).collect();
+        let next = head.extended(&append);
+        let append = log::Append::continuing(head, log::Harness::from(harness), append);
         let appended = log::LogWrite::append(&mut log, &stream, append, &log::Unredacted);
         assert_eq!(appended.unwrap(), log::Appended::Committed(next));
         head = next;
     }
 }
 
-#[test]
-fn a_backup_of_a_topic_of_one_byte_lines_stays_within_the_backup_servers_limit() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir(dir.path().join("data")).unwrap();
-    register(dir.path());
-    short_lines(dir.path(), 1 << 17);
-    let server = Server::start_with_backup(dir.path(), "[starter]\ncgroups = \"off\"\n");
-    wait_for(
-        || dir.path().join("backup.sock").exists(),
-        "a backup socket",
-    );
+/// Starts a server with a backup server, outside any cgroup, and checks
+/// that the backup server's `RLIMIT_DATA` is its floor.
+fn serving_at_the_floor(dir: &Path) -> Server {
+    let server = Server::start_with_backup(dir, "[starter]\ncgroups = \"off\"\n");
+    wait_for(|| dir.join("backup.sock").exists(), "a backup socket");
     let limits = server.reported("limits", Process::VARIANTS.len());
     let backup = Process::Backup.name();
     let floor = limits
@@ -860,10 +854,30 @@ fn a_backup_of_a_topic_of_one_byte_lines_stays_within_the_backup_servers_limit()
         data.split_whitespace().collect::<Vec<_>>(),
         ["Max", "data", "size", &floor, &floor, "bytes"]
     );
+    server
+}
 
-    let file = dir.path().join("backup");
-    succeeded(&ran(admin(dir.path()).arg("backup").arg(&file)));
+/// Backs the topic up and checks that the file holds each of its entries,
+/// up to `end`.
+fn backed_up(dir: &Path, end: Lsn) {
+    let file = dir.join("backup");
+    succeeded(&ran(admin(dir).arg("backup").arg(&file)));
     let (section, entries) = sections(&records(&file)).remove(0);
-    assert_eq!(section.end.lsn, Lsn(1 << 17));
-    assert_eq!(entries, logged(dir.path(), TOPIC, section.end.lsn));
+    assert_eq!(section.end.lsn, end);
+    assert_eq!(entries, logged(dir, TOPIC, end));
+}
+
+#[test]
+fn a_backup_of_one_byte_lines_of_the_longest_path_and_harness_stays_within_the_backup_servers_limit()
+ {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let count = 2 * taipe_roles::backup::Backup::READ_ENTRIES + 1;
+    let path = format!("/{}", "p".repeat(taipe_wire::ingest::MAX_PATH - 1));
+    let harness = "h".repeat(taipe_wire::ingest::MAX_HARNESS);
+    let line = log::Line::Whole(bytes::Bytes::from_static(b"\n"));
+    written(dir.path(), &path, &harness, vec![line; count]);
+    let _server = serving_at_the_floor(dir.path());
+    backed_up(dir.path(), Lsn(u64::try_from(count).unwrap()));
 }

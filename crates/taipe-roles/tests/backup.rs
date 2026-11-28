@@ -473,6 +473,7 @@ fn a_read_of_one_byte_lines_stops_at_its_entries_and_reads_after_it_take_the_res
         let Ok(BackupAnswer::Read { stopped }) = answered else {
             panic!("{answered:?}");
         };
+        assert!(stopped.0 > after, "{stopped:?}");
         assert_eq!(stopped.0 - after, u64::try_from(yielded.len()).unwrap());
         read_in.push(yielded.len());
         after = stopped.0;
