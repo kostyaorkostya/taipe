@@ -1379,6 +1379,61 @@ mod tests {
             &events[records..]
         );
     }
+
+    #[test]
+    fn a_read_when_the_ingest_worker_goes_goes_on_and_is_cut_as_at_a_stop() {
+        let (registry, mut readers) = backing_up(200, 20_000);
+        let mut reader = registry.reader();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
+        let clock = Ahead::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes: Serving::WRITE_MAX,
+        };
+        let role = Backup::new(&mut readers, &mut reader);
+        let mut serving = Serving::new(role, worker, limits, &clock);
+        let now = clock.now();
+        let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
+        assert!(serving.step(now).unwrap(), "the turn's bytes are spent");
+        serving.lose_channel(taipe_ipc::Error::Closed, now);
+        drain(&mut client, &mut sent);
+        assert!(serving.step(clock.now()).unwrap(), "the read goes on");
+        clock.advance(HANG_UP.checked_sub(Duration::from_millis(500)).unwrap());
+        while serving.connection.is_some() {
+            drain(&mut client, &mut sent);
+            assert!(serving.step(clock.now()).unwrap() || serving.connection.is_none());
+        }
+        drain(&mut client, &mut sent);
+        let events: Vec<Event> = std::iter::from_fn(|| sent.next_event().unwrap()).collect();
+        let records = events
+            .iter()
+            .filter(|event| matches!(event, Event::Record { .. }))
+            .count();
+        assert!(records < 200, "{records} records: the read was not cut");
+        assert!(
+            matches!(
+                &events[records..],
+                [
+                    Event::Answer {
+                        answer: Err(Failure::Unavailable),
+                        ..
+                    },
+                    Event::End(Reason::Shutdown)
+                ]
+            ),
+            "{:?}",
+            &events[records..]
+        );
+    }
+
     #[test]
     fn a_turn_writes_until_its_bytes_are_spent_and_one_write_more_at_most() {
         let (registry, mut readers) = backing_up(200, 20_000);
