@@ -753,7 +753,8 @@ mod tests {
 
     /// Greets the backup server on `theirs` and then reads what it sends,
     /// answering nothing, until it hangs up, or once a call arrived if
-    /// `vanishing`.
+    /// `vanishing`. Says on `arrived`, if given, each time it reads past the
+    /// backup server's hello.
     fn greeting_worker(mut theirs: UnixStream, vanishing: bool, arrived: Option<mpsc::Sender<()>>) {
         thread::spawn(move || {
             let mut buffer = vec![0; 64 << 10];
