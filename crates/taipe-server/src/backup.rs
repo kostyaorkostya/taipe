@@ -584,7 +584,7 @@ mod tests {
     const WITHIN: Duration = Duration::from_secs(5);
     const INCARNATION: IncarnationId = IncarnationId([5; 32]);
     const TOPIC: TopicId = TopicId([1; 16]);
-    const RESTORE: OperationId = OperationId([9; 16]);
+    const OPERATION: OperationId = OperationId([9; 16]);
     const FRAME: usize = 1 << 24;
 
     /// Hangs up a client of a fresh pair on a thread, by `deadline`, once
@@ -635,8 +635,6 @@ mod tests {
         }
     }
 
-    /// Returns a registry where `TOPIC` is live and a restore whose replay
-    /// ended is in progress.
     /// Returns a registry where a backup is in progress and readers whose
     /// log of `TOPIC` holds `count` entries of `len` bytes.
     fn backing_up(count: usize, len: usize) -> (MemoryRegistry, MemoryReaders) {
@@ -646,7 +644,7 @@ mod tests {
             name: "topic".into(),
         };
         registry.apply(created, Timestamp(0)).unwrap();
-        registry.begin(Operation::Backup { id: RESTORE }).unwrap();
+        registry.begin(Operation::Backup { id: OPERATION }).unwrap();
         let mut log = MemoryLog::new(TOPIC);
         let lines: Vec<String> = (0..count)
             .map(|n| format!("{n:08} {}\n", "x".repeat(len - 10)))
@@ -669,13 +667,7 @@ mod tests {
     /// `ended` when the channel ends.
     fn watched_worker(mut theirs: UnixStream, ended: mpsc::Sender<()>) {
         thread::spawn(move || {
-            let mut hello = Vec::new();
-            taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
-                out.extend_from_slice(&INCARNATION.0);
-                out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
-                Ok(())
-            })
-            .unwrap();
+            let hello = hello();
             theirs.write_all(&hello).unwrap();
             let mut buffer = vec![0; 64 << 10];
             while let Ok(1..) = theirs.read(&mut buffer) {}
@@ -683,6 +675,8 @@ mod tests {
         });
     }
 
+    /// Returns a registry where `TOPIC` is live and a restore whose replay
+    /// ended is in progress.
     fn restoring() -> MemoryRegistry {
         let mut registry = MemoryRegistry::new();
         let created = Change::CreateTopic {
@@ -690,7 +684,9 @@ mod tests {
             name: "topic".into(),
         };
         registry.apply(created, Timestamp(0)).unwrap();
-        registry.begin(Operation::Restore { id: RESTORE }).unwrap();
+        registry
+            .begin(Operation::Restore { id: OPERATION })
+            .unwrap();
         registry.end_replay().unwrap();
         registry
     }
@@ -760,13 +756,7 @@ mod tests {
     fn greeting_worker(mut theirs: UnixStream, vanishing: bool, arrived: Option<mpsc::Sender<()>>) {
         thread::spawn(move || {
             let mut buffer = vec![0; 64 << 10];
-            let mut hello = Vec::new();
-            taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
-                out.extend_from_slice(&INCARNATION.0);
-                out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
-                Ok(())
-            })
-            .unwrap();
+            let hello = hello();
             theirs.write_all(&hello).unwrap();
             let mut taken = 0;
             while let Ok(read @ 1..) = theirs.read(&mut buffer) {
@@ -783,6 +773,18 @@ mod tests {
         });
     }
 
+    /// Returns the ingest worker's channel hello.
+    fn hello() -> Vec<u8> {
+        let mut hello = Vec::new();
+        taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
+            out.extend_from_slice(&INCARNATION.0);
+            out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        hello
+    }
+
     fn silent_worker(theirs: UnixStream) {
         greeting_worker(theirs, false, None);
     }
@@ -791,13 +793,7 @@ mod tests {
     /// than any the channel takes.
     fn garbling_worker(mut theirs: UnixStream) {
         thread::spawn(move || {
-            let mut hello = Vec::new();
-            taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
-                out.extend_from_slice(&INCARNATION.0);
-                out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
-                Ok(())
-            })
-            .unwrap();
+            let mut hello = hello();
             hello.extend_from_slice(&u32::MAX.to_le_bytes());
             theirs.write_all(&hello).unwrap();
             let mut buffer = vec![0; 64 << 10];
@@ -864,7 +860,7 @@ mod tests {
 
     impl Served {
         fn send(&mut self, request: BackupRequest, records: &[Record]) {
-            self.sent.send(RESTORE, request).unwrap();
+            self.sent.send(OPERATION, request).unwrap();
             for record in records {
                 self.sent.send_record(record).unwrap();
             }
@@ -1143,7 +1139,7 @@ mod tests {
         });
         let mut client = UnixStream::connect(&path).unwrap();
         let mut sent = BackupClient::new(1 << 20);
-        sent.send(RESTORE, BackupRequest::FinishRestore).unwrap();
+        sent.send(OPERATION, BackupRequest::FinishRestore).unwrap();
         let mut out = Vec::new();
         sent.drain_output(&mut out);
         client.write_all(&out).unwrap();

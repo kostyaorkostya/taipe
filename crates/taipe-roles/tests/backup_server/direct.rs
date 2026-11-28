@@ -36,7 +36,8 @@ impl Channel for Direct<'_> {
     }
 }
 
-/// Returns a store's answer from `answer`.
+/// Returns a store's answer from `answer`; panics if `answer` is not a
+/// store's.
 pub fn of_store(answer: Answer) -> Result<Result<Stored, BackupError>, taipe_ipc::Error> {
     match answer {
         Answer::Store(answer) => answer,
@@ -44,7 +45,8 @@ pub fn of_store(answer: Answer) -> Result<Result<Stored, BackupError>, taipe_ipc
     }
 }
 
-/// Returns a finish's answer from `answer`.
+/// Returns a finish's answer from `answer`; panics if `answer` is not a
+/// finish's.
 pub fn of_finish(answer: Answer) -> Result<Result<(), BackupError>, taipe_ipc::Error> {
     match answer {
         Answer::Finish(answer) => answer,
