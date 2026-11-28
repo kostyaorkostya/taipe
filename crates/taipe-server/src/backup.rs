@@ -335,9 +335,8 @@ impl<'r, 'c> Serving<'r, 'c> {
         }
     }
 
-    /// Adds `fd`, polled for `events`, to `fds`, and returns where. `events`
-    /// is never empty: `ppoll` reports a hang-up on a descriptor whatever it
-    /// was asked for, and the loop would spin on it.
+    /// `events` is never empty: `ppoll` reports a hang-up on a descriptor
+    /// whatever it was asked for, and the loop would spin on it.
     fn poll_for<'f>(fds: &mut Vec<PollFd<'f>>, fd: &'f impl AsFd, events: PollFlags) -> usize {
         debug_assert!(!events.is_empty());
         fds.push(PollFd::new(fd, events));
