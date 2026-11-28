@@ -796,6 +796,8 @@ struct Served {
     records: Vec<Record>,
     section: Section,
     stop: Option<Instant>,
+    /// When the connection was last stepped.
+    last: Instant,
 }
 
 impl Served {
@@ -829,6 +831,7 @@ impl Served {
             records,
             section,
             stop: None,
+            last: now,
         }
     }
 
@@ -857,6 +860,7 @@ impl Served {
     /// Steps the connection at `now`, after taking the answers that arrived
     /// and before handing over what has room, as the driver does.
     fn step(&mut self, now: Instant) -> Next {
+        self.last = now;
         for (id, answer) in self.in_flight.take(&mut self.channel, now) {
             self.connection.answered(id, answer, &mut self.in_flight);
         }
@@ -880,9 +884,14 @@ impl Served {
 
     /// Returns what the admin CLI has received.
     fn events(&mut self) -> Vec<Event> {
-        let mut out = Vec::new();
-        self.connection.drain_output(&mut out);
-        self.client.push(&out);
+        loop {
+            let out = self.connection.output().to_vec();
+            if out.is_empty() {
+                break;
+            }
+            self.client.push(&out);
+            self.connection.wrote(out.len(), self.last);
+        }
         let mut events = Vec::new();
         while let Some(event) = self.client.next_event().unwrap() {
             events.push(event);
@@ -917,8 +926,9 @@ fn a_store_over_a_connection_is_answered_once_the_worker_stored_it() {
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
     assert_eq!(served.events(), []);
     served.channel.answer_next(0);
-    assert!(matches!(served.step(now), Next::Wait { cli: true, .. }));
+    assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
     assert_eq!(answered(&served.events()), [Ok(BackupAnswer::Stored)]);
+    assert!(matches!(served.step(now), Next::Wait { cli: true, .. }));
 }
 
 #[test]
@@ -934,11 +944,7 @@ fn a_stop_while_a_store_ends_relays_an_answer_that_comes_within_the_hang_up() {
     };
     assert_eq!(deadline, served.stop);
     served.channel.answer_next(0);
-    assert!(matches!(
-        served.step(now + Duration::from_secs(4)),
-        Next::Ended
-    ));
-    let events = served.events();
+    let events = served.ended_after_writing(now + Duration::from_secs(4));
     assert_eq!(answered(&events), [Ok(BackupAnswer::Stored)]);
     assert_eq!(ended(&events), Some(Reason::Shutdown));
 }
@@ -967,12 +973,7 @@ fn a_stop_while_a_store_takes_or_waits_for_room_answers_it_unavailable_at_once()
         let records = if waiting { served.records.len() } else { 2 };
         served.send_store(records);
         served.step(now);
-        served.stop(now);
-        assert!(
-            matches!(served.step(now), Next::Ended),
-            "waiting: {waiting}"
-        );
-        let events = served.events();
+        let events = served.stopped_at_once(now);
         assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
         assert_eq!(ended(&events), Some(Reason::Shutdown));
     }
@@ -1074,8 +1075,7 @@ fn a_finish_asked_before_a_stop_is_relayed_once_the_worker_answers() {
     assert!(matches!(served.channel.calls[..], [Request::Finish(_)]));
     served.stop(now);
     served.channel.answer_next(0);
-    assert!(matches!(served.step(now), Next::Ended));
-    let events = served.events();
+    let events = served.ended_after_writing(now);
     assert_eq!(answered(&events), [Ok(BackupAnswer::Finished)]);
     assert_eq!(ended(&events), Some(Reason::Shutdown));
 }
@@ -1235,11 +1235,22 @@ impl Served {
     }
 
     /// Stops the connection at `now` and returns what the admin CLI got,
-    /// once the connection ended at once.
+    /// once the connection answered at once and ended.
     fn stopped_at_once(&mut self, now: Instant) -> Vec<Event> {
         self.stop(now);
-        assert!(matches!(self.step(now), Next::Ended), "ended at once");
-        self.events()
+        self.ended_after_writing(now)
+    }
+
+    /// Steps the connection at `now`, which has output to write and then
+    /// ends, and returns what the admin CLI got.
+    fn ended_after_writing(&mut self, now: Instant) -> Vec<Event> {
+        assert!(
+            matches!(self.step(now), Next::Wait { cli: false, .. }),
+            "writes"
+        );
+        let events = self.events();
+        assert!(matches!(self.step(now), Next::Ended), "then ends");
+        events
     }
 }
 
@@ -1591,4 +1602,239 @@ fn a_finish_of_no_restore_in_progress_is_refused_at_once() {
     served.step(now);
     assert_eq!(served.channel.calls.len(), 0);
     assert_eq!(answered(&served.events()), [Err(Failure::NoSuchOperation)]);
+}
+
+impl Served {
+    /// Serves a backup of `TOPIC`, whose log holds `count` entries of `len`
+    /// bytes.
+    fn backing_up(count: usize, len: usize, now: Instant) -> Self {
+        let mut served = Self::new(Batching::default(), 0, 0, now);
+        let mut log = MemoryLog::new(TOPIC);
+        let lines: Vec<String> = (0..count)
+            .map(|n| format!("{n:08} {}\n", "x".repeat(len.saturating_sub(10))))
+            .collect();
+        push(&mut log, &stream(1, "a"), "h", &lines);
+        served.readers.insert(TOPIC, log, None);
+        served.registry.end_operation().unwrap();
+        let unarchived = Change::UnarchiveTopic { id: TOPIC };
+        served.registry.apply(unarchived, Timestamp(2)).unwrap();
+        served
+            .registry
+            .begin(Operation::Backup { id: OPERATION })
+            .unwrap();
+        served
+    }
+
+    fn send_read(&mut self, upto: u64) {
+        self.client
+            .send(
+                OPERATION,
+                BackupRequest::ReadSection {
+                    topic: TOPIC,
+                    after: taipe_core::log::Lsn(0),
+                    upto: taipe_core::log::Lsn(upto),
+                },
+            )
+            .unwrap();
+        self.flush();
+    }
+
+    /// Writes at most `len` bytes of the output to the admin CLI at `now`.
+    fn write(&mut self, len: usize, now: Instant) {
+        let out = self.connection.output();
+        let len = len.min(out.len());
+        let out = out[..len].to_vec();
+        self.client.push(&out);
+        self.connection.wrote(len, now);
+    }
+
+    /// Returns what the admin CLI decoded of what was written to it.
+    fn received(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.client.next_event().unwrap()).collect()
+    }
+}
+
+fn records_of(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::Record { .. }))
+        .count()
+}
+
+#[test]
+fn an_admin_cli_whose_writes_make_no_progress_is_ended_at_30_s_and_not_before() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(10, 100, now);
+    served.send_read(10);
+    assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
+    let written = now + Duration::from_secs(3);
+    served.write(10, written);
+    let Next::Wait { deadline, .. } = served.step(written) else {
+        panic!("writes");
+    };
+    assert_eq!(deadline, Some(written + TIMEOUT));
+    assert!(matches!(
+        served.step(just_before(written + TIMEOUT)),
+        Next::Wait { .. }
+    ));
+    assert!(matches!(served.step(written + TIMEOUT), Next::Ended));
+    assert!(served.connection.output().is_empty(), "no End is written");
+}
+
+#[test]
+fn an_admin_cli_whose_writes_progress_within_every_30_s_is_served_however_slowly() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(300, 1000, now);
+    served.send_read(300);
+    let mut at = now;
+    served.step(at);
+    while !served.connection.output().is_empty() {
+        at += Duration::from_secs(29);
+        assert!(matches!(served.step(at), Next::Wait { .. }), "served");
+        served.write(4096, at);
+    }
+    let events = served.received();
+    assert_eq!(records_of(&events), 300);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Answer {
+            answer: Ok(BackupAnswer::Read { .. }),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_reads_answer_is_encoded_only_after_its_last_record_is_written() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(300, 1000, now);
+    served.send_read(300);
+    served.step(now);
+    assert!(
+        served.connection.output().len() <= (64 << 10) + 2000,
+        "refilled"
+    );
+    let mut records = 0;
+    let mut answered = false;
+    while !served.connection.output().is_empty() {
+        assert!(!answered, "nothing follows the answer");
+        served.write(4096, now);
+        for event in served.received() {
+            match event {
+                Event::Record { .. } => records += 1,
+                Event::Answer { .. } => {
+                    assert_eq!(records, 300, "the answer follows every record");
+                    answered = true;
+                }
+                Event::End(_) => panic!("{event:?}"),
+            }
+        }
+    }
+    assert!(answered);
+}
+
+#[test]
+fn the_idle_clock_restarts_when_the_last_byte_of_an_answer_is_written() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.send_finish();
+    served.step(now);
+    let written = now + Duration::from_secs(20);
+    assert!(
+        matches!(served.step(written), Next::Wait { cli: false, .. }),
+        "not idle while unwritten"
+    );
+    served.write(usize::MAX, written);
+    let Next::Wait {
+        cli: true,
+        deadline,
+    } = served.step(written)
+    else {
+        panic!("takes the next request");
+    };
+    assert_eq!(deadline, Some(written + TIMEOUT));
+    assert!(matches!(served.step(written + TIMEOUT), Next::Ended));
+    assert_eq!(ended(&served.events()), Some(Reason::Idle));
+}
+
+#[test]
+fn a_stop_cuts_a_read_still_written_at_a_record_and_answers_it_unavailable() {
+    for mid_record in [false, true] {
+        let now = Instant::now();
+        let mut served = Served::backing_up(300, 1000, now);
+        served.send_read(300);
+        served.step(now);
+        served.write(if mid_record { 5000 } else { 0 }, now);
+        served.stop(now);
+        let until = served.stop.unwrap();
+        let Next::Wait { deadline, .. } = served.step(now) else {
+            panic!("goes on");
+        };
+        let cut_at = until.checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(deadline, Some(cut_at));
+        assert!(matches!(served.step(cut_at), Next::Wait { .. }));
+        let events = served.ended_after_writing(cut_at);
+        let mut all = served.received();
+        all.extend(events);
+        let records = records_of(&all);
+        assert!(records > 0 && records < 300, "{records} records");
+        assert_eq!(
+            answered(&all),
+            [Err(Failure::Unavailable)],
+            "mid record: {mid_record}"
+        );
+        assert_eq!(ended(&all), Some(Reason::Shutdown));
+    }
+}
+
+#[test]
+fn a_read_that_finishes_before_the_cut_completes_after_a_stop() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(300, 1000, now);
+    served.send_read(300);
+    served.step(now);
+    served.stop(now);
+    let before_cut = now + Duration::from_secs(3);
+    let events = served.ended_after_writing(before_cut);
+    assert_eq!(records_of(&events), 300);
+    assert!(matches!(
+        answered(&events)[..],
+        [Ok(BackupAnswer::Read { .. })]
+    ));
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
+
+#[test]
+fn pipelined_refusals_are_answered_one_a_step() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    let mut bytes = Vec::new();
+    for id in 0..2 {
+        taipe_wire::message::write_message(
+            &mut bytes,
+            &taipe_proto::backup::v1::BackupClientMessage {
+                body: Some(
+                    taipe_proto::backup::v1::backup_client_message::Body::Request(
+                        taipe_proto::backup::v1::BackupRequest {
+                            id,
+                            operation: OPERATION.0.to_vec().into(),
+                            body: None,
+                        },
+                    ),
+                ),
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        served
+            .client
+            .send(OPERATION, BackupRequest::FinishRestore)
+            .unwrap();
+    }
+    served.connection.push(&bytes);
+    served.step(now);
+    assert_eq!(answered(&served.events()).len(), 1);
+    served.step(now);
+    assert_eq!(answered(&served.events()).len(), 1);
 }

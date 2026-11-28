@@ -17,7 +17,7 @@ use tracing::error;
 
 use crate::ingest::backup::{Request, Store};
 
-pub use connection::{Connection, Next, Read};
+pub use connection::{Connection, Next};
 pub use in_flight::{Answer, Channel, InFlight, RequestId};
 pub use store::{Finishing, Storing};
 

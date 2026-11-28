@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use taipe_core::log::Trained;
 use taipe_ipc::{Clock, Pending, PollClient};
-use taipe_roles::backup::{
-    Answer, Backup, Batching, Channel, Connection, InFlight, Next, Read as ReadSection,
-};
+use taipe_roles::backup::{Answer, Backup, Batching, Channel, Connection, InFlight, Next};
 use taipe_roles::ingest::TrainError;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stored};
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
@@ -24,8 +22,6 @@ use crate::admin::TIMEOUT;
 
 /// Bytes read from a connection at once.
 const READ_CHUNK: usize = 64 << 10;
-/// Bytes of a read's records the server gathers before it writes them.
-const SEND_CHUNK: usize = 64 << 10;
 /// Bytes a record holds beside what an entry keeps: its path, harness,
 /// digest and the rest, each within its cap.
 const RECORD_OVERHEAD: u64 = 8 << 10;
@@ -160,11 +156,18 @@ impl Channel for PollChannel {
 /// What the backup server holds as it serves.
 struct Serving<'r, 'c> {
     channel: PollChannel,
+    /// Whether the channel is still polled: not once it has ended or failed.
+    channel_open: bool,
     in_flight: InFlight,
     role: Backup<'r>,
     connection: Option<Held>,
     limits: Limits,
-    /// When a stop that arrived must have ended the connection.
+    /// Whether the stop has been read.
+    stopped: bool,
+    /// How the ingest worker's channel ended before a stop.
+    gone: Option<taipe_ipc::Error>,
+    /// When the connection must have ended, once a stop has been read or the
+    /// worker has gone.
     until: Option<Instant>,
     clock: &'c dyn Clock,
 }
@@ -177,7 +180,27 @@ struct Held {
     deadline: Option<Instant>,
 }
 
+/// How writing a connection's output ended.
+enum Written {
+    /// There was nothing to write.
+    Nothing,
+    /// Everything was written.
+    Emptied,
+    /// The socket took no more.
+    Blocked,
+    /// The turn's bytes were all spent with output left.
+    Capped,
+}
+
 impl<'r, 'c> Serving<'r, 'c> {
+    /// Bytes one write to the admin CLI takes at most.
+    const WRITE_MAX: usize = 32 << 10;
+
+    /// Bytes one turn writes to the admin CLI at most, past which the
+    /// channel is served before more is written: the socket's default buffer
+    /// and one write.
+    const TURN_BYTES: usize = 212_992 + Self::WRITE_MAX;
+
     fn new(
         role: Backup<'r>,
         worker: PollClient<Protocol>,
@@ -189,10 +212,13 @@ impl<'r, 'c> Serving<'r, 'c> {
                 client: worker,
                 waiting: VecDeque::new(),
             },
+            channel_open: true,
             in_flight: InFlight::new(limits.batching),
             role,
             connection: None,
             limits,
+            stopped: false,
+            gone: None,
             until: None,
             clock,
         }
@@ -211,44 +237,44 @@ impl<'r, 'c> Serving<'r, 'c> {
 
     fn serve(&mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
         listener.set_nonblocking(true)?;
+        let mut capped = false;
         loop {
-            let interest = match self.channel.client.flush() {
-                Ok(Some(interest)) => interest,
-                Ok(None) => return self.worker_gone(taipe_ipc::Error::Closed, stop),
-                Err(error) => return self.worker_gone(error, stop),
-            };
-            let stopping = self.until.is_some();
-            let (cli, deadline) = self
-                .connection
-                .as_ref()
-                .map_or((false, None), |held| (held.cli, held.deadline));
-            let deadline = [deadline, self.until].into_iter().flatten().min();
-            let listen = self.connection.is_none() && !stopping;
-            let mut fds = vec![
-                PollFd::new(&self.channel.client, interest),
-                PollFd::new(
-                    &stop,
-                    if stopping {
-                        PollFlags::empty()
-                    } else {
-                        PollFlags::IN
-                    },
-                ),
-                PollFd::new(
-                    listener,
-                    if listen {
-                        PollFlags::IN
-                    } else {
-                        PollFlags::empty()
-                    },
-                ),
-            ];
-            if let Some(held) = self.connection.as_ref().filter(|_| cli) {
-                fds.push(PollFd::new(&held.stream, PollFlags::IN));
+            let interest = self.flush();
+            if self.connection.is_none() && (self.stopped || self.gone.is_some()) {
+                return self.end(stop);
             }
-            let timeout = deadline
-                .map(|deadline| {
-                    let left = deadline.saturating_duration_since(self.clock.now());
+            let listen = self.connection.is_none() && !self.stopped && self.gone.is_none();
+            let mut fds = vec![
+                PollFd::new(&stop, Self::events(!self.stopped, PollFlags::IN)),
+                PollFd::new(listener, Self::events(listen, PollFlags::IN)),
+            ];
+            if let Some(interest) = interest {
+                fds.push(PollFd::new(&self.channel.client, interest));
+            }
+            let mut cli = None;
+            if let Some(held) = &self.connection {
+                let events = if held.connection.output().is_empty() {
+                    Self::events(held.cli, PollFlags::IN)
+                } else {
+                    PollFlags::OUT
+                };
+                cli = Some(fds.len());
+                fds.push(PollFd::new(&held.stream, events));
+            }
+            let deadline = [
+                self.connection.as_ref().and_then(|held| held.deadline),
+                self.until,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let timeout = if capped {
+                Some(Duration::ZERO)
+            } else {
+                deadline.map(|deadline| deadline.saturating_duration_since(self.clock.now()))
+            };
+            let timeout = timeout
+                .map(|left| {
                     Timespec::try_from(left)
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
                 })
@@ -258,26 +284,26 @@ impl<'r, 'c> Serving<'r, 'c> {
                 Err(rustix::io::Errno::INTR) => false,
                 Err(error) => return Err(error.into()),
             };
-            let stopped = polled && !stopping && !fds[1].revents().is_empty();
-            let arrived = polled && !stopped && !fds[2].revents().is_empty();
-            let readable = fds
-                .get(3)
+            let stopped = polled && !self.stopped && !fds[0].revents().is_empty();
+            let arrived = polled && !stopped && !fds[1].revents().is_empty();
+            let readable = cli
                 .filter(|_| polled)
-                .map(|fd| !fd.revents().is_empty());
+                .filter(|_| self.connection.as_ref().is_some_and(|held| held.cli))
+                .map(|at| fds[at].revents().contains(PollFlags::IN));
             drop(fds);
-            if let Err(error) = self.channel.client.receive() {
-                return self.worker_gone(error, stop);
-            }
             let now = self.clock.now();
+            if self.channel_open
+                && let Err(error) = self.channel.client.receive()
+            {
+                self.lose_channel(error, now);
+            }
             let answers = self.in_flight.take(&mut self.channel, now);
             if let Some(held) = &mut self.connection {
                 for (id, answer) in answers {
                     held.connection.answered(id, answer, &mut self.in_flight);
                 }
             }
-            if let Err(error) = self.in_flight.send(&mut self.channel) {
-                return self.worker_gone(error, stop);
-            }
+            self.send(now);
             match readable {
                 Some(true) => self.read_cli(),
                 Some(false) => {
@@ -288,25 +314,93 @@ impl<'r, 'c> Serving<'r, 'c> {
                 None => {}
             }
             if stopped {
-                let until = now + HANG_UP;
-                self.until = Some(until);
+                self.stopped = true;
+                let until = *self.until.get_or_insert(now + HANG_UP);
                 if let Some(held) = &mut self.connection {
                     held.connection.stop(&mut self.in_flight, until);
                 }
                 self.in_flight.hang_up();
                 self.channel.client.hang_up();
             }
-            if arrived {
+            if arrived && self.gone.is_none() && !self.stopped {
                 self.accept(listener, now)?;
             }
-            if let Err(error) = self
-                .step(now)
-                .and_then(|()| self.in_flight.send(&mut self.channel))
-            {
-                return self.worker_gone(error, stop);
+            capped = match self.step(now) {
+                Ok(capped) => capped,
+                Err(error) => {
+                    self.lose_channel(error, now);
+                    false
+                }
+            };
+            self.send(now);
+        }
+    }
+
+    fn events(wanted: bool, events: PollFlags) -> PollFlags {
+        if wanted { events } else { PollFlags::empty() }
+    }
+
+    /// Writes what is queued for the ingest worker, and returns what to poll
+    /// its channel for while it is open.
+    fn flush(&mut self) -> Option<PollFlags> {
+        if !self.channel_open {
+            return None;
+        }
+        let now = self.clock.now();
+        match self.channel.client.flush() {
+            Ok(Some(interest)) => Some(interest),
+            Ok(None) => {
+                self.lose_channel(taipe_ipc::Error::Closed, now);
+                None
             }
-            if self.until.is_some() && self.connection.is_none() {
-                return Ok(());
+            Err(error) => {
+                self.lose_channel(error, now);
+                None
+            }
+        }
+    }
+
+    fn send(&mut self, now: Instant) {
+        if let Err(error) = self.in_flight.send(&mut self.channel) {
+            self.lose_channel(error, now);
+        }
+    }
+
+    /// Takes the channel out of the `ppoll`. Before a stop that means the
+    /// ingest worker has gone: the connection then ends as at a stop.
+    fn lose_channel(&mut self, error: taipe_ipc::Error, now: Instant) {
+        if !self.channel_open {
+            return;
+        }
+        self.channel_open = false;
+        if self.stopped {
+            return;
+        }
+        let until = *self.until.get_or_insert(now + HANG_UP);
+        if let Some(held) = &mut self.connection {
+            held.connection.lose_worker(&mut self.in_flight, until);
+        }
+        self.in_flight.hang_up();
+        self.gone = Some(error);
+    }
+
+    /// Ends serving once no connection is held after a stop or the
+    /// worker's going: a channel the ingest worker closed or reset leaves
+    /// the backup server to wait for `stop`; any other error is returned.
+    fn end(&mut self, stop: BorrowedFd<'_>) -> io::Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        match self.gone.take() {
+            Some(taipe_ipc::Error::Closed) | None => {}
+            Some(error) => return Err(io::Error::other(error)),
+        }
+        info!(peer = "ingest worker", "the peer closed its channel");
+        loop {
+            match poll(&mut [PollFd::new(&stop, PollFlags::IN)], None) {
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -326,8 +420,7 @@ impl<'r, 'c> Serving<'r, 'c> {
             }
             Err(error) => return Err(error),
         };
-        stream.set_nonblocking(false)?;
-        stream.set_write_timeout(Some(self.limits.timeout))?;
+        stream.set_nonblocking(true)?;
         let limits = self.limits;
         self.connection = Some(Held {
             stream,
@@ -356,123 +449,93 @@ impl<'r, 'c> Serving<'r, 'c> {
                 }
             }
             Ok(read) => held.connection.push(&chunk[..read]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
             Err(error) => {
                 debug!(%error, "backup connection failed");
-                held.connection.abort(&mut self.in_flight);
-                self.connection = None;
+                self.drop_connection();
             }
         }
     }
 
-    /// Serves the connection held as far as it goes at `now`, and writes
-    /// what it has to send.
-    fn step(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        let Some(held) = &mut self.connection else {
-            return Ok(());
-        };
-        let ended = loop {
-            match held.connection.step(
+    /// Serves the connection held as far as it goes at `now`, writing its
+    /// output as the socket takes it, and returns whether the turn's bytes
+    /// ran out with output left.
+    fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
+        let mut budget = Self::TURN_BYTES;
+        let mut now = now;
+        loop {
+            let Some(held) = &mut self.connection else {
+                return Ok(false);
+            };
+            let next = held.connection.step(
                 &mut self.role,
                 &mut self.in_flight,
                 &mut self.channel,
                 now,
-            )? {
-                Next::Read(read) => {
-                    if let Err(error) = Self::read_section(&mut self.role, held, read, self.clock) {
-                        debug!(%error, "backup connection failed");
-                        break true;
-                    }
-                }
-                Next::Wait { cli, deadline } => {
-                    held.cli = cli;
-                    held.deadline = deadline;
-                    break false;
-                }
-                Next::Ended => break true,
+            )?;
+            if let Next::Wait { cli, deadline } = next {
+                held.cli = cli;
+                held.deadline = deadline;
             }
-        };
-        let mut out = Vec::new();
-        held.connection.drain_output(&mut out);
-        let written = held.stream.write_all(&out);
-        if let Err(error) = &written {
-            debug!(%error, "backup connection failed");
+            let written = Self::write(held, &mut budget, self.clock);
+            match (next, written) {
+                (_, Err(error)) => {
+                    debug!(%error, "backup connection failed");
+                    self.drop_connection();
+                    return Ok(false);
+                }
+                (Next::Ended, Ok(_)) => {
+                    self.connection = None;
+                    return Ok(false);
+                }
+                (_, Ok(Written::Emptied)) => now = self.clock.now(),
+                (_, Ok(Written::Capped)) => return Ok(true),
+                (_, Ok(Written::Nothing | Written::Blocked)) => return Ok(false),
+            }
         }
-        if (ended || written.is_err())
-            && let Some(mut held) = self.connection.take()
-        {
-            held.connection.abort(&mut self.in_flight);
-        }
-        Ok(())
     }
 
-    /// Reads a topic's entries for `read`, writing the records as they
-    /// come, [`SEND_CHUNK`] bytes at a time, so that a read is held once.
-    fn read_section(
-        role: &mut Backup<'_>,
-        held: &mut Held,
-        read: ReadSection,
-        clock: &dyn Clock,
-    ) -> io::Result<()> {
-        let mut unsent = None;
-        let mut out = Vec::new();
-        let (connection, stream) = (&mut held.connection, &mut held.stream);
-        let answer = role.read_section(
-            read.operation,
-            read.topic,
-            read.after,
-            read.upto,
-            &mut |record| {
-                if unsent.is_some() {
-                    return;
+    /// Writes `held`'s output while the socket takes it, in writes of at most
+    /// [`Self::WRITE_MAX`], spending `budget`.
+    fn write(held: &mut Held, budget: &mut usize, clock: &dyn Clock) -> io::Result<Written> {
+        let mut wrote = false;
+        loop {
+            let output = held.connection.output();
+            if output.is_empty() {
+                return Ok(if wrote {
+                    Written::Emptied
+                } else {
+                    Written::Nothing
+                });
+            }
+            if *budget == 0 {
+                return Ok(Written::Capped);
+            }
+            let len = output.len().min(Self::WRITE_MAX);
+            match held.stream.write(&output[..len]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    *budget = budget.saturating_sub(written);
+                    held.connection.wrote(written, clock.now());
+                    wrote = true;
                 }
-                if let Err(error) = connection.send_record(&record) {
-                    unsent = Some(io::Error::other(error));
-                    return;
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(Written::Blocked);
                 }
-                connection.drain_output(&mut out);
-                if out.len() >= SEND_CHUNK {
-                    if let Err(error) = stream.write_all(&out) {
-                        unsent = Some(error);
-                    }
-                    out.clear();
-                }
-            },
-        );
-        if let Some(error) = unsent {
-            return Err(error);
+                Err(error) => return Err(error),
+            }
         }
-        stream.write_all(&out)?;
-        connection.answer_read(read.reply, answer, clock.now());
-        Ok(())
     }
 
-    /// Answers the request in progress as unavailable and ends the
-    /// connection, as the ingest worker's channel ended with `error`. A
-    /// channel the ingest worker closed or reset leaves the backup server to
-    /// wait for `stop`; any other error is returned.
-    fn worker_gone(&mut self, error: taipe_ipc::Error, stop: BorrowedFd<'_>) -> io::Result<()> {
+    /// Drops the connection held, giving up its request.
+    fn drop_connection(&mut self) {
         if let Some(mut held) = self.connection.take() {
             held.connection.abort(&mut self.in_flight);
-            let mut out = Vec::new();
-            held.connection.drain_output(&mut out);
-            if let Err(error) = held.stream.write_all(&out) {
-                debug!(%error, "backup connection failed");
-            }
-        }
-        if self.until.is_some() {
-            return Ok(());
-        }
-        if !matches!(error, taipe_ipc::Error::Closed) {
-            return Err(io::Error::other(error));
-        }
-        info!(peer = "ingest worker", "the peer closed its channel");
-        loop {
-            match poll(&mut [PollFd::new(&stop, PollFlags::IN)], None) {
-                Ok(_) => return Ok(()),
-                Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
         }
     }
 }
@@ -557,6 +620,52 @@ mod tests {
 
     /// Returns a registry where `TOPIC` is live and a restore whose replay
     /// ended is in progress.
+    /// Returns a registry where a backup is in progress and readers whose
+    /// log of `TOPIC` holds `count` entries of `len` bytes.
+    fn backing_up(count: usize, len: usize) -> (MemoryRegistry, MemoryReaders) {
+        let mut registry = MemoryRegistry::new();
+        let created = Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+        registry.begin(Operation::Backup { id: RESTORE }).unwrap();
+        let mut log = MemoryLog::new(TOPIC);
+        let lines: Vec<String> = (0..count)
+            .map(|n| format!("{n:08} {}\n", "x".repeat(len - 10)))
+            .collect();
+        push(&mut log, &stream(1, "a"), "h", &lines);
+        let mut readers = MemoryReaders::default();
+        readers.insert(TOPIC, log, None);
+        (registry, readers)
+    }
+
+    fn read(upto: u64) -> BackupRequest {
+        BackupRequest::ReadSection {
+            topic: TOPIC,
+            after: taipe_core::log::Lsn(0),
+            upto: taipe_core::log::Lsn(upto),
+        }
+    }
+
+    /// Greets the backup server on `theirs`, answers nothing, and says on
+    /// `ended` when the channel ends.
+    fn watched_worker(mut theirs: UnixStream, ended: mpsc::Sender<()>) {
+        thread::spawn(move || {
+            let mut hello = Vec::new();
+            taipe_ipc::frame::write_frame(&mut hello, FRAME, |out| {
+                out.extend_from_slice(&INCARNATION.0);
+                out.extend_from_slice(<Protocol as taipe_ipc::Protocol>::NAME.as_bytes());
+                Ok(())
+            })
+            .unwrap();
+            theirs.write_all(&hello).unwrap();
+            let mut buffer = vec![0; 64 << 10];
+            while let Ok(1..) = theirs.read(&mut buffer) {}
+            let _ = ended.send(());
+        });
+    }
+
     fn restoring() -> MemoryRegistry {
         let mut registry = MemoryRegistry::new();
         let created = Change::CreateTopic {
@@ -675,7 +784,7 @@ mod tests {
     }
 
     struct Served {
-        _dir: TempDir,
+        dir: TempDir,
         client: UnixStream,
         stopper: UnixStream,
         ended: mpsc::Receiver<io::Result<()>>,
@@ -690,6 +799,16 @@ mod tests {
         timeout: Duration,
         worker: impl FnOnce(UnixStream),
     ) -> Served {
+        served_with(registry, MemoryReaders::default(), timeout, worker)
+    }
+
+    /// Serves as [`served`] does, reading the logs of `readers`.
+    fn served_with(
+        registry: &MemoryRegistry,
+        mut readers: MemoryReaders,
+        timeout: Duration,
+        worker: impl FnOnce(UnixStream),
+    ) -> Served {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("backup.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -699,7 +818,6 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let mut reader = registry.reader();
         thread::spawn(move || {
-            let mut readers = MemoryReaders::default();
             let client = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
             let limits = Limits {
                 max_record: 1 << 20,
@@ -714,7 +832,7 @@ mod tests {
         let client = UnixStream::connect(&path).unwrap();
         client.set_read_timeout(Some(WITHIN)).unwrap();
         Served {
-            _dir: dir,
+            dir,
             client,
             stopper,
             ended,
@@ -889,5 +1007,70 @@ mod tests {
         if let Ok(read) = client.read(&mut sent) {
             assert_eq!(read, 0, "the connection was served");
         }
+    }
+
+    #[test]
+    fn a_stop_while_the_admin_cli_reads_nothing_hangs_up_the_channel_and_ends_by_the_hang_up() {
+        let (registry, readers) = backing_up(200, 20_000);
+        let (ended, channel_ended) = mpsc::channel();
+        let mut served = served_with(&registry, readers, LONG, |theirs| {
+            watched_worker(theirs, ended);
+        });
+        served.send(read(200), &[]);
+        let mut first = [0; 1];
+        served.client.read_exact(&mut first).unwrap();
+        let stopped = Instant::now();
+        served.stopper.write_all(&[0]).unwrap();
+        channel_ended.recv_timeout(WITHIN).unwrap();
+        assert!(stopped.elapsed() < HANG_UP, "{:?}", stopped.elapsed());
+        assert!(served.ended.recv_timeout(HANG_UP + WITHIN).unwrap().is_ok());
+        assert!(
+            stopped.elapsed() < HANG_UP + Duration::from_secs(1),
+            "{:?}",
+            stopped.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_fast_admin_cli_gets_a_whole_read_past_a_turns_bytes() {
+        let (registry, readers) = backing_up(300, 5000);
+        let mut served = served_with(&registry, readers, LONG, silent_worker);
+        served.send(read(300), &[]);
+        let mut records = 0;
+        loop {
+            match served.next() {
+                Event::Record { .. } => records += 1,
+                Event::Answer { answer, .. } => {
+                    assert_eq!(
+                        answer,
+                        Ok(BackupAnswer::Read {
+                            stopped: taipe_core::log::Lsn(300)
+                        })
+                    );
+                    break;
+                }
+                Event::End(reason) => panic!("{reason:?}"),
+            }
+        }
+        assert_eq!(records, 300);
+        const { assert!(300 * 5000 > Serving::TURN_BYTES) };
+    }
+
+    #[test]
+    fn an_admin_cli_that_goes_away_mid_read_frees_the_socket_for_the_next() {
+        let (registry, readers) = backing_up(200, 20_000);
+        let mut served = served_with(&registry, readers, LONG, silent_worker);
+        served.send(read(200), &[]);
+        let mut first = [0; 1];
+        served.client.read_exact(&mut first).unwrap();
+        let path = served.dir.path().join("backup.sock");
+        drop(std::mem::replace(
+            &mut served.client,
+            UnixStream::connect(&path).unwrap(),
+        ));
+        served.client.set_read_timeout(Some(WITHIN)).unwrap();
+        served.sent = BackupClient::new(1 << 20);
+        served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
+        assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
     }
 }

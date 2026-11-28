@@ -460,7 +460,7 @@ fn a_request_id_that_does_not_increase_breaks_the_protocol() {
 }
 
 #[test]
-fn a_malformed_or_unknown_request_is_answered_without_being_handed_out() {
+fn a_malformed_or_unknown_request_is_answered_without_being_handed_out_one_a_call() {
     let mut server = BackupServer::new(BOUND);
     let short = backup_client_message::Body::Request(v1::BackupRequest {
         id: 0,
@@ -478,6 +478,14 @@ fn a_malformed_or_unknown_request_is_answered_without_being_handed_out() {
     assert!(server.next_request().unwrap().is_none());
     let mut out = Vec::new();
     server.drain_output(&mut out);
+    let first = out.len();
+    assert!(first > 0);
+    assert!(server.next_request().unwrap().is_none());
+    server.drain_output(&mut out);
+    assert!(
+        out.len() > first,
+        "the second refusal waits for the next call"
+    );
     let mut client = BackupClient::new(BOUND);
     client
         .send(OPERATION, BackupRequest::FinishRestore)
@@ -750,9 +758,11 @@ fn a_server_answers_requests_naming_no_valid_topic_or_section_as_invalid() {
             v1::backup_request::Body::StoreSection(v1::StoreSection { section: None }),
         ),
     ]));
-    assert!(server.next_request().unwrap().is_none());
     let mut out = Vec::new();
-    server.drain_output(&mut out);
+    for _ in 0..3 {
+        assert!(server.next_request().unwrap().is_none());
+        server.drain_output(&mut out);
+    }
     let mut client = BackupClient::new(BOUND);
     for _ in 0..3 {
         client

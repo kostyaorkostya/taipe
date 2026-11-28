@@ -100,35 +100,33 @@ impl BackupServer {
     }
 
     /// Returns the next request that has arrived, with the operation it
-    /// names, once the one before is answered.
+    /// names, once the one before is answered. It returns `None` as soon as
+    /// it has answered a request it cannot read, so that each call answers
+    /// one request at most.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Message`] or [`Error::Violation`] if the client broke
     /// the protocol; the server has then queued its `End`.
     pub fn next_request(&mut self) -> Result<Option<(OperationId, BackupRequest, Reply)>, Error> {
-        while self.wants_input() && self.pending.is_none() {
-            let Some(message) = self.next_message()? else {
-                return Ok(None);
-            };
-            let handed = match message {
-                backup_client_message::Body::Request(request) => self.request(request),
-                backup_client_message::Body::End(_) => {
-                    self.client_ended = true;
-                    self.close(Reason::Done);
-                    Ok(None)
-                }
-                backup_client_message::Body::Record(_) | backup_client_message::Body::Data(_) => {
-                    Err(Violation::RecordOutOfPlace)
-                }
-            };
-            match handed {
-                Ok(Some(handed)) => return Ok(Some(handed)),
-                Ok(None) => {}
-                Err(violation) => return Err(self.violated(violation.into())),
-            }
+        if !self.wants_input() || self.pending.is_some() {
+            return Ok(None);
         }
-        Ok(None)
+        let Some(message) = self.next_message()? else {
+            return Ok(None);
+        };
+        let handed = match message {
+            backup_client_message::Body::Request(request) => self.request(request),
+            backup_client_message::Body::End(_) => {
+                self.client_ended = true;
+                self.close(Reason::Done);
+                Ok(None)
+            }
+            backup_client_message::Body::Record(_) | backup_client_message::Body::Data(_) => {
+                Err(Violation::RecordOutOfPlace)
+            }
+        };
+        handed.map_err(|violation| self.violated(violation.into()))
     }
 
     /// Returns the next record of the store waiting for its answer: an

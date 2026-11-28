@@ -5,7 +5,7 @@ use taipe_wire::backup::{BackupServer, Failure};
 
 // Pushes the input, split at a point it chooses, and answers each request
 // as it comes, so that the server reads every store's records and every
-// request after them.
+// request after them, a refusal included.
 fuzz_target!(|data: &[u8]| {
     let Some((&split, data)) = data.split_first() else {
         return;
@@ -16,15 +16,20 @@ fuzz_target!(|data: &[u8]| {
     for piece in [first, second] {
         server.push(piece);
         loop {
+            let answered = out.len();
             match server.next_request() {
                 Ok(Some((_, _, reply))) => {
                     while let Ok(Some(_)) = server.next_record() {}
                     server.answer(reply, Err(Failure::Unavailable));
                 }
-                Ok(None) => match server.next_record() {
-                    Ok(Some(_)) => {}
-                    _ => break,
-                },
+                Ok(None) => {
+                    server.drain_output(&mut out);
+                    match server.next_record() {
+                        Ok(Some(_)) => {}
+                        _ if out.len() > answered => {}
+                        _ => break,
+                    }
+                }
                 Err(_) => break,
             }
         }

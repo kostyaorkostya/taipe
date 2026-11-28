@@ -1,18 +1,17 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use taipe_core::log::{Lsn, TopicId};
-use taipe_core::registry::OperationId;
 use taipe_proto::backup::v1::Record;
 use taipe_wire::admin::{self, Reason};
 use taipe_wire::backup::{BackupAnswer, BackupRequest, BackupServer, Failure, Reply};
-use taipe_wire::message;
 
 use super::Backup;
 use super::in_flight::{Answer, Channel, InFlight, RequestId};
 use super::store::{Finishing, Storing};
 
 /// One connection on the backup socket, without its I/O: the admin CLI's
-/// bytes in, the request in progress, and the bytes to send back.
+/// bytes in, the request in progress, and the bytes to send back, which the
+/// driver writes as the socket takes them.
 pub struct Connection {
     server: BackupServer,
     doing: Option<Doing>,
@@ -20,6 +19,21 @@ pub struct Connection {
     timeout: Duration,
     batch_bytes: u64,
     stopping: Option<Instant>,
+    out: Vec<u8>,
+    written: usize,
+    /// Where each record of the read in progress ends in `out`.
+    ends: VecDeque<usize>,
+    reading: Option<Reading>,
+    /// When a write last made progress, while output is unwritten.
+    progress_at: Option<Instant>,
+}
+
+/// A read whose records are being written, and its answer, which follows
+/// them.
+struct Reading {
+    records: std::vec::IntoIter<Record>,
+    answer: Result<BackupAnswer, Failure>,
+    reply: Reply,
 }
 
 enum Doing {
@@ -30,29 +44,24 @@ enum Doing {
 /// What the driver does next for a connection.
 #[derive(Debug)]
 pub enum Next {
-    /// Runs the read, then answers it with [`Connection::answer_read`].
-    Read(Read),
-    /// Waits until the admin CLI sends more, if `cli`, an answer arrives on
+    /// Writes [`Connection::output`], if any, and waits until the admin CLI sends more, if `cli`, an answer arrives on
     /// the channel, or `deadline` passes.
     Wait {
         cli: bool,
         deadline: Option<Instant>,
     },
-    /// The connection is over once its output is written.
+    /// The connection is over: the driver writes what the socket takes of
+    /// [`Connection::output`] at once, and closes it.
     Ended,
 }
 
-/// A read of a topic's entries for the operation in progress.
-#[derive(Debug)]
-pub struct Read {
-    pub operation: OperationId,
-    pub topic: TopicId,
-    pub after: Lsn,
-    pub upto: Lsn,
-    pub reply: Reply,
-}
-
 impl Connection {
+    /// Bytes of a read's records kept encoded and not yet written.
+    const REFILL: usize = 64 << 10;
+
+    /// How long before the end of a stop a read still being written is cut.
+    const CUT: Duration = Duration::from_secs(1);
+
     /// Serves a connection opened at `now`, whose records are at most
     /// `max_record` bytes, cutting a store's batches at `batch_bytes` as
     /// [`Batching`](super::Batching) says, and ending a wait on the admin
@@ -66,7 +75,105 @@ impl Connection {
             timeout,
             batch_bytes,
             stopping: None,
+            out: Vec::new(),
+            written: 0,
+            ends: VecDeque::new(),
+            reading: None,
+            progress_at: None,
         }
+    }
+
+    /// Returns the bytes to write to the admin CLI next.
+    #[must_use]
+    pub fn output(&self) -> &[u8] {
+        &self.out[self.written..]
+    }
+
+    /// Takes that a write at `now` put `written` bytes of
+    /// [`output`](Self::output) in the socket.
+    pub fn wrote(&mut self, written: usize, now: Instant) {
+        self.written += written;
+        if written > 0 {
+            self.progress_at = Some(now);
+        }
+        self.fill();
+        self.settle(now);
+    }
+
+    /// Encodes the read's records while less than [`Self::REFILL`] of them
+    /// is unwritten, and its answer once all of them are written.
+    fn fill(&mut self) {
+        while self.out.len() - self.written < Self::REFILL {
+            let Some(reading) = &mut self.reading else {
+                return;
+            };
+            if let Some(record) = reading.records.next() {
+                self.server
+                    .send_record(&record)
+                    .expect("a log's entry fits the messages of a record");
+                self.server.drain_output(&mut self.out);
+                self.ends.push_back(self.out.len());
+            } else if self.written == self.out.len() {
+                let Some(Reading { answer, reply, .. }) = self.reading.take() else {
+                    return;
+                };
+                self.server.answer(reply, answer);
+                self.server.drain_output(&mut self.out);
+                self.ends.clear();
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Takes what the server queued into the output, and notes at `now`
+    /// when output starts, or has all been written, which restarts the idle
+    /// clock.
+    fn settle(&mut self, now: Instant) {
+        self.server.drain_output(&mut self.out);
+        if self.written == self.out.len() {
+            self.out.clear();
+            self.written = 0;
+            self.ends.clear();
+            if self.progress_at.take().is_some() {
+                self.heard = now;
+            }
+        } else {
+            self.progress_at.get_or_insert(now);
+            if self.written > self.out.len() / 2 {
+                let written = self.written;
+                self.out.drain(..written);
+                self.ends.retain_mut(|end| {
+                    *end = end.saturating_sub(written);
+                    *end > 0
+                });
+                self.written = 0;
+            }
+        }
+    }
+
+    /// Drops the records not yet encoded and the output after the record
+    /// being written, and answers the read as unavailable.
+    fn cut(&mut self) {
+        let Some(Reading { reply, .. }) = self.reading.take() else {
+            return;
+        };
+        let keep = self
+            .ends
+            .iter()
+            .copied()
+            .find(|&end| end >= self.written)
+            .unwrap_or(self.out.len());
+        self.out.truncate(keep);
+        self.ends.clear();
+        self.server.answer(reply, Err(Failure::Unavailable));
+    }
+
+    fn drop_output(&mut self) {
+        self.reading = None;
+        self.out.clear();
+        self.written = 0;
+        self.ends.clear();
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -135,6 +242,14 @@ impl Connection {
         self.server.close(Reason::Shutdown);
     }
 
+    /// Ends the connection as [`stop`](Self::stop) does, but answers a store
+    /// or a finish in progress as unavailable at once, as the ingest worker
+    /// is gone.
+    pub fn lose_worker(&mut self, in_flight: &mut InFlight, until: Instant) {
+        self.give_up(in_flight);
+        self.stop(in_flight, until);
+    }
+
     fn give_up(&mut self, in_flight: &mut InFlight) {
         match self.doing.take() {
             Some(Doing::Store(mut storing, reply)) => {
@@ -162,6 +277,10 @@ impl Connection {
         now: Instant,
     ) -> Result<Next, taipe_ipc::Error> {
         loop {
+            self.settle(now);
+            if self.reading.is_some() || !self.output().is_empty() {
+                return Ok(self.writing(now));
+            }
             let next = match self.doing.take() {
                 Some(Doing::Store(storing, reply)) => {
                     self.store(storing, reply, in_flight, channel, now)?
@@ -172,8 +291,48 @@ impl Connection {
                 None => self.next_request(role, in_flight, channel, now)?,
             };
             if let Some(next) = next {
-                return Ok(next);
+                self.settle(now);
+                if matches!(next, Next::Ended) || self.output().is_empty() {
+                    return Ok(next);
+                }
             }
+        }
+    }
+
+    /// Returns what the driver does while output is unwritten: no request is
+    /// taken meanwhile.
+    fn writing(&mut self, now: Instant) -> Next {
+        if let Some(until) = self.stopping {
+            if now >= until {
+                return Next::Ended;
+            }
+            if self.reading.is_some() && now + Self::CUT >= until {
+                self.cut();
+                self.settle(now);
+            }
+        }
+        if self.server.is_finished() && self.stopping.is_none() {
+            return Next::Ended;
+        }
+        if self.progress_at.is_some_and(|at| now >= at + self.timeout) {
+            self.drop_output();
+            return Next::Ended;
+        }
+        let cut = self
+            .stopping
+            .filter(|_| self.reading.is_some())
+            .and_then(|until| until.checked_sub(Self::CUT));
+        let deadline = [
+            self.progress_at.map(|at| at + self.timeout),
+            cut,
+            self.stopping,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        Next::Wait {
+            cli: false,
+            deadline,
         }
     }
 
@@ -231,7 +390,7 @@ impl Connection {
             None
         };
         if let Some(answer) = answer {
-            self.answer(reply, answer, now);
+            self.answer(reply, answer);
             return Ok(None);
         }
         let cli = storing.wants_record(in_flight);
@@ -261,7 +420,7 @@ impl Connection {
         });
         if let Some(answer) = answer {
             finishing.abandon(in_flight);
-            self.answer(reply, answer, now);
+            self.answer(reply, answer);
             return None;
         }
         let deadline = [Some(finishing.deadline()), self.stopping]
@@ -301,16 +460,23 @@ impl Connection {
         match request {
             BackupRequest::ReadEnd { topic } => {
                 let answer = role.read_end(operation, topic);
-                self.answer(reply, answer, now);
+                self.answer(reply, answer);
             }
             BackupRequest::ReadSection { topic, after, upto } => {
-                return Ok(Some(Next::Read(Read {
-                    operation,
-                    topic,
-                    after,
-                    upto,
-                    reply,
-                })));
+                let mut records = Vec::new();
+                let answer = role.read_section(operation, topic, after, upto, &mut |record| {
+                    records.push(record);
+                });
+                if answer.is_err() {
+                    self.answer(reply, answer);
+                } else {
+                    self.reading = Some(Reading {
+                        records: records.into_iter(),
+                        answer,
+                        reply,
+                    });
+                    self.fill();
+                }
             }
             BackupRequest::StoreSection { section } => {
                 self.heard = now;
@@ -332,39 +498,13 @@ impl Connection {
                     in_flight.send(channel)?;
                     self.doing = Some(Doing::Finish(finishing, reply));
                 }
-                Err(failure) => self.answer(reply, Err(failure), now),
+                Err(failure) => self.answer(reply, Err(failure)),
             },
         }
         Ok(None)
     }
 
-    fn answer(&mut self, reply: Reply, answer: Result<BackupAnswer, Failure>, now: Instant) {
+    fn answer(&mut self, reply: Reply, answer: Result<BackupAnswer, Failure>) {
         self.server.answer(reply, answer);
-        self.heard = now;
-    }
-
-    /// Sends `record` as one the read in progress yields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`message::Error::TooLarge`] if `record` does not fit the
-    /// messages that carry it, and sends nothing then.
-    pub fn send_record(&mut self, record: &Record) -> Result<(), message::Error> {
-        self.server.send_record(record)
-    }
-
-    /// Answers the read that [`Next::Read`] handed out, at `now`.
-    pub fn answer_read(
-        &mut self,
-        reply: Reply,
-        answer: Result<BackupAnswer, Failure>,
-        now: Instant,
-    ) {
-        self.answer(reply, answer, now);
-    }
-
-    /// Moves what is to be sent to the admin CLI to the end of `out`.
-    pub fn drain_output(&mut self, out: &mut Vec<u8>) {
-        self.server.drain_output(out);
     }
 }
