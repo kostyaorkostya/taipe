@@ -171,6 +171,6 @@ restore is run again
 
 ## Update, 2026-11-28
 
-`incoming/` and `logs/.outcomes/` are gone: the ingest worker takes
-nothing from files, and the backup server writes no tree
+`incoming/` and `logs/.outcomes/` are gone: the ingest worker is handed
+nothing through files, and the backup server writes no tree
 ([spec/storage.md](../spec/storage.md)).
