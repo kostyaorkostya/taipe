@@ -2118,3 +2118,25 @@ fn no_answer_is_encoded_until_the_last_byte_of_the_records_is_written() {
     assert_eq!(answered(&all), [Err(Failure::Unavailable)]);
     assert_eq!(ended(&all), Some(Reason::Shutdown));
 }
+
+#[test]
+fn a_finish_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.restoring();
+    served.send_finish();
+    served.channel.refusing = 1;
+    let mut reader = served.registry.reader();
+    let mut role = Backup::new(&mut served.readers, &mut reader);
+    let stepped =
+        served
+            .connection
+            .step(&mut role, &mut served.in_flight, &mut served.channel, now);
+    assert!(matches!(stepped, Err(taipe_ipc::Error::Closed)));
+    served
+        .connection
+        .lose_worker(&mut served.in_flight, now + Duration::from_secs(5));
+    let events = served.ended_after_writing(now);
+    assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&events), Some(Reason::Shutdown));
+}
