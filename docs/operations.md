@@ -307,25 +307,27 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - By default the indexer and the query worker take a share of 0.4 each and
   the ingest worker 0.2, as their memory grows with the topics. The others
   take their floor.
-- A process's limit is never below its floor. Each floor but the backup
-  server's is 32 MiB plus what its configuration lets it hold. That is,
-  for the ingest front, the memory budget and two messages for each of
-  `max_connections` connections served and as many fenced ones finishing
-  what their ACL server answered before the fencing, but not the fenced
-  ones it cuts short, which it holds for at most 200 ms each; its
-  connections' buffers for the query front; a batch and a line for the
-  indexer and the verifier; and 8 MiB a lane for the query worker.
-- The backup server's floor is 32 MiB plus twice `backup.in_flight_bytes`
-  (or twice the longest store call if that is more) for the calls the
-  ingest worker has not read, plus the larger of a read (4 MiB of the
-  bytes its entries keep, and a line) and a store (two calls of
-  `backup.batch_bytes`, or of one entry that passes it alone, and the
-  record being decoded). It counts the calls and the batches at their
-  encoded size, and a read by the bytes its entries keep. It does not
-  count what each entry of a read or a batch takes beyond that once
-  decoded, nor buffers that keep their largest size, so a topic of very
-  short lines, or a large `backup.in_flight_bytes`, can need
-  `resources.backup.memory` set above the floor.
+- A process's limit is never below its floor. A floor is an estimate, not
+  a bound: 16 MiB for the process idle, plus what its configuration lets
+  it hold, counting its large buffers only, plus a margin of a tenth of
+  that, or 16 MiB if more, for the rest, such as what the allocator keeps
+  and buffers kept at their largest.
+- What each floor counts: for the ingest front, the memory budget and two
+  messages for each of `max_connections` connections served and as many
+  fenced ones finishing what their ACL server answered before the fencing,
+  but not the fenced ones it cuts short, which it holds for at most 200 ms
+  each; its connections' buffers for the query front; a batch and a line
+  for the indexer and the verifier; 8 MiB a lane for the query worker;
+  nothing for the others but the backup server.
+- The backup server's floor counts eight times `backup.in_flight_bytes`
+  (or the longest store call if that is more) for the calls the ingest
+  worker has not answered, in two buffers that each hold up to twice those
+  calls with room for twice that, plus the larger of a read and a store. A
+  read is at most 8192 entries and 4 MiB of the bytes they keep, and a
+  line; each entry counts 5 KiB decoded, as with a path of the longest
+  length. A store counts its batch decoded at eight times
+  `backup.batch_bytes` (or one entry that passes it alone), as for entries
+  of one byte, and the record being decoded.
 - A limit set below a floor, or floors past the server's limit, stop the
   starter. Floors past the host's memory are reported.
 - The ingest worker's floor is also protected from reclaim
