@@ -481,8 +481,12 @@ An `End` with `FENCED` answers no request, and its tag is over:
   as unavailable if it has done neither 30 s after being asked
   ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
 - The server serves one connection at a time, and ends one that is idle
-  as the admin server does. A second connection waits until the first
-  ends.
+  as the admin server does, its idle time counted from when the last byte
+  of its last answer was written. A second connection waits until the
+  first ends.
+- The server never waits on the client to read. It ends, without `End`,
+  a connection with output not yet written once no write to it has made
+  progress for 30 s, and reads no request while output is unwritten.
 
 ## Versions
 
