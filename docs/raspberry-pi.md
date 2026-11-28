@@ -57,10 +57,10 @@ None holds a whole log or file:
   about 11 MiB more.
 - The backup server answers a read with at most 8192 entries, and 4 MiB of
   what they keep and the entry that passes them. Storing, it holds one
-  batch, decoded at up to eight times `backup.batch_bytes` (or one entry
-  that passes it alone), and the entry that starts the next, one head for
-  each stream of the section, and the calls the ingest worker has not
-  answered, up to `backup.in_flight_bytes` or one call that alone passes
-  it, in two buffers of up to twice that. Those calls outlive a store that
-  fails, so a read can run beside them.
+  batch of `backup.batch_bytes` (or one entry that passes it alone),
+  decoded, and the record being decoded, one head for each stream of the
+  section, and the calls the ingest worker has not answered, up to
+  `backup.in_flight_bytes` or one call that alone passes it, in two
+  buffers of up to twice that. Those calls outlive a store that fails, so
+  a read can run beside them.
 - The ingest worker holds one batch.

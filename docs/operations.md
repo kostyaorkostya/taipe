@@ -319,7 +319,14 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   each; its connections' buffers for the query front; a batch and a line
   for the indexer and the verifier; 8 MiB a lane for the query worker; and
   the backup server's below. The ingest worker, the ACL servers, the key
-  holders and the admin server count nothing past idle.
+  holders and the admin server count nothing but idle and the margin.
+- The verifier's, the ACL servers' and the admin server's estimates leave
+  out what grows with the data: for the verifier, its batch's stored
+  documents and parsed text beside its entries, and a topic's streams
+  while it scrubs; for the ACL servers and the admin server, the registry,
+  which keeps every identity ever issued, and the ACL servers' recent
+  hellos. A large deployment sets their `resources.<process>.memory` above
+  the floor.
 - The backup server's floor counts the two buffers of calls the ingest
   worker has not answered, at eight times the larger of
   `backup.in_flight_bytes` and the longest store call, plus the larger of
