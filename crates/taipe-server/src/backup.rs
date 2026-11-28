@@ -287,7 +287,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                     .map(|at| !fds[at].revents().is_empty())
             };
             let stopped = ready(stop_at) == Some(true);
-            let arrived = !stopped && ready(listener_at) == Some(true);
+            let arrived = ready(listener_at) == Some(true);
             let readable = ready(cli_at);
             drop(fds);
             let now = self.clock.now();
