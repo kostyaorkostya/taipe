@@ -467,10 +467,25 @@ impl<'r, 'c> Serving<'r, 'c> {
 
     /// Serves the connection held as far as it goes at `now`, writing its
     /// output as the socket takes it, and returns whether the turn's bytes
-    /// ran out with output left.
+    /// ran out with output left. Output left from an earlier turn is
+    /// written first, as `ppoll` reports the socket writable only once most
+    /// of its buffer is free, so that a slow reader is judged by a write.
     fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
         let mut budget = Self::TURN_BYTES;
         let mut now = now;
+        if let Some(held) = &mut self.connection
+            && !held.connection.output().is_empty()
+        {
+            match Self::write(held, &mut budget, self.clock) {
+                Err(error) => {
+                    debug!(%error, "backup connection failed");
+                    self.drop_connection();
+                    return Ok(false);
+                }
+                Ok(Written::Capped) => return Ok(true),
+                Ok(_) => now = self.clock.now(),
+            }
+        }
         loop {
             let Some(held) = &mut self.connection else {
                 return Ok(false);
@@ -1166,6 +1181,38 @@ mod tests {
             serving.lose_channel(gone, Instant::now());
             serving.stopped = true;
             assert_eq!(serving.end(stop.as_fd()).is_err(), failed);
+        }
+    }
+
+    #[test]
+    fn an_admin_cli_that_reads_a_little_within_every_timeout_is_served() {
+        let (registry, readers) = backing_up(100, 5000);
+        let mut served = served_with(&registry, readers, SHORT, silent_worker);
+        served.send(read(100), &[]);
+        let mut chunk = vec![0; 64 << 10];
+        let began = Instant::now();
+        loop {
+            assert!(began.elapsed() < 4 * WITHIN, "served in time");
+            thread::sleep(SHORT * 5 / 6);
+            let read = served.client.read(&mut chunk).unwrap();
+            assert_ne!(read, 0, "the backup server ended the connection");
+            served.sent.push(&chunk[..read]);
+            let events: Vec<Event> =
+                std::iter::from_fn(|| served.sent.next_event().unwrap()).collect();
+            match events
+                .iter()
+                .find(|event| !matches!(event, Event::Record { .. }))
+            {
+                Some(Event::Answer { answer, .. }) => {
+                    assert!(
+                        matches!(answer, Ok(BackupAnswer::Read { .. })),
+                        "{answer:?}"
+                    );
+                    break;
+                }
+                Some(Event::End(reason)) => panic!("ended with {reason:?}"),
+                _ => {}
+            }
         }
     }
 }
