@@ -210,7 +210,8 @@ backup server alone. A compromised ingest front therefore can make none
 of them, whatever protocol it names in its channel hello
 ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
 It can still hold the ingest worker's thread, which serves both channels,
-with no exit, restart or report: it sends part of a request once its
+with no exit or restart, reported only as the ingest worker not
+answering the backup server in time: it sends part of a request once its
 channel is next, and the worker waits for the rest and runs no other
 request, or it reads no answers until the worker's write of one blocks.
 For as long as it holds it, the backup server's calls, trainings
