@@ -123,7 +123,7 @@ impl Storing {
                 self.ready(true, in_flight);
                 Ok(())
             }
-            _ => unreachable!("the backup socket's server yields only entries and section ends"),
+            _ => unreachable!("`BackupServer` yields only entries and section ends"),
         }
     }
 

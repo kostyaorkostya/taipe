@@ -24,7 +24,8 @@ pub struct Connection {
     /// Where each record of the read in progress ends in `out`.
     ends: VecDeque<usize>,
     reading: Option<Reading>,
-    /// When a write last made progress, while output is unwritten.
+    /// When output started or a write last made progress, while output is
+    /// unwritten.
     progress_at: Option<Instant>,
 }
 
@@ -44,8 +45,9 @@ enum Doing {
 /// What the driver does next for a connection.
 #[derive(Debug)]
 pub enum Next {
-    /// Writes [`Connection::output`], if any, and waits until the admin CLI sends more, if `cli`, an answer arrives on
-    /// the channel, or `deadline` passes.
+    /// Writes [`Connection::output`], if any, and waits until the admin CLI
+    /// sends more, if `cli`, an answer arrives on the channel, or `deadline`
+    /// passes.
     Wait {
         cli: bool,
         deadline: Option<Instant>,
@@ -56,7 +58,8 @@ pub enum Next {
 }
 
 impl Connection {
-    /// Bytes of a read's records kept encoded and not yet written.
+    /// A read's records are encoded while fewer than this many bytes of
+    /// output are unwritten.
     const REFILL: usize = 64 << 10;
 
     /// How long before the end of a stop a read still being written is cut.
@@ -110,7 +113,7 @@ impl Connection {
             if let Some(record) = reading.records.next() {
                 self.server
                     .send_record(&record)
-                    .expect("a log's entry fits the messages of a record");
+                    .expect("a record is cut into data messages, whatever its length");
                 self.server.drain_output(&mut self.out);
                 self.ends.push_back(self.out.len());
             } else if self.written == self.out.len() {
@@ -126,7 +129,7 @@ impl Connection {
         }
     }
 
-    /// Takes what the server queued into the output, and notes at `now`
+    /// Takes what `BackupServer` queued into the output, and notes at `now`
     /// when output starts, or has all been written, which restarts the idle
     /// clock.
     fn settle(&mut self, now: Instant) {
@@ -235,13 +238,6 @@ impl Connection {
         self.server.close(Reason::Shutdown);
     }
 
-    /// Answers the request in progress as unavailable and ends the
-    /// connection with `SHUTDOWN`.
-    pub fn abort(&mut self, in_flight: &mut InFlight) {
-        self.give_up(in_flight);
-        self.server.close(Reason::Shutdown);
-    }
-
     /// Ends the connection as [`stop`](Self::stop) does, but answers a store
     /// or a finish in progress as unavailable at once, as the ingest worker
     /// is gone.
@@ -250,7 +246,9 @@ impl Connection {
         self.stop(in_flight, until);
     }
 
-    fn give_up(&mut self, in_flight: &mut InFlight) {
+    /// Answers a store or a finish in progress as unavailable, dropping its
+    /// calls not yet handed over.
+    pub fn give_up(&mut self, in_flight: &mut InFlight) {
         match self.doing.take() {
             Some(Doing::Store(mut storing, reply)) => {
                 storing.abandon(in_flight);

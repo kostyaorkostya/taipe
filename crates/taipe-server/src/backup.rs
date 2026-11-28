@@ -182,12 +182,10 @@ struct Held {
 
 /// How writing a connection's output ended.
 enum Written {
-    /// There was nothing to write.
-    Nothing,
-    /// Everything was written.
+    /// There was output, and all of it was written.
     Emptied,
-    /// The socket took no more.
-    Blocked,
+    /// There was nothing to write, or the socket took no more.
+    Stopped,
     /// The turn's bytes were all spent with output left.
     Capped,
 }
@@ -471,12 +469,12 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// written first, as `ppoll` reports the socket writable only once most
     /// of its buffer is free, so that a slow reader is judged by a write.
     fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
-        let mut budget = Self::TURN_BYTES;
+        let mut left = Self::TURN_BYTES;
         let mut now = now;
         if let Some(held) = &mut self.connection
             && !held.connection.output().is_empty()
         {
-            match Self::write(held, &mut budget, self.clock) {
+            match Self::write(held, &mut left, self.clock) {
                 Err(error) => {
                     debug!(%error, "backup connection failed");
                     self.drop_connection();
@@ -500,7 +498,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                 held.cli = cli;
                 held.deadline = deadline;
             }
-            let written = Self::write(held, &mut budget, self.clock);
+            let written = Self::write(held, &mut left, self.clock);
             match (next, written) {
                 (_, Err(error)) => {
                     debug!(%error, "backup connection failed");
@@ -513,14 +511,14 @@ impl<'r, 'c> Serving<'r, 'c> {
                 }
                 (_, Ok(Written::Emptied)) => now = self.clock.now(),
                 (_, Ok(Written::Capped)) => return Ok(true),
-                (_, Ok(Written::Nothing | Written::Blocked)) => return Ok(false),
+                (_, Ok(Written::Stopped)) => return Ok(false),
             }
         }
     }
 
     /// Writes `held`'s output while the socket takes it, in writes of at most
-    /// [`Self::WRITE_MAX`], spending `budget`.
-    fn write(held: &mut Held, budget: &mut usize, clock: &dyn Clock) -> io::Result<Written> {
+    /// [`Self::WRITE_MAX`], spending the turn's bytes `left`.
+    fn write(held: &mut Held, left: &mut usize, clock: &dyn Clock) -> io::Result<Written> {
         let mut wrote = false;
         loop {
             let output = held.connection.output();
@@ -528,23 +526,23 @@ impl<'r, 'c> Serving<'r, 'c> {
                 return Ok(if wrote {
                     Written::Emptied
                 } else {
-                    Written::Nothing
+                    Written::Stopped
                 });
             }
-            if *budget == 0 {
+            if *left == 0 {
                 return Ok(Written::Capped);
             }
             let len = output.len().min(Self::WRITE_MAX);
             match held.stream.write(&output[..len]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
-                    *budget = budget.saturating_sub(written);
+                    *left = left.saturating_sub(written);
                     held.connection.wrote(written, clock.now());
                     wrote = true;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(Written::Blocked);
+                    return Ok(Written::Stopped);
                 }
                 Err(error) => return Err(error),
             }
@@ -554,7 +552,7 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// Drops the connection held, giving up its request.
     fn drop_connection(&mut self) {
         if let Some(mut held) = self.connection.take() {
-            held.connection.abort(&mut self.in_flight);
+            held.connection.give_up(&mut self.in_flight);
         }
     }
 }
