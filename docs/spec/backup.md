@@ -295,10 +295,6 @@ answers each call in the order it was sent
   ends with the ingest worker, and on any other failure it exits
   ([processes.md](processes.md)).
 
-Outside restore mode the ingest worker still stores the batches it finds
-in `incoming/` and records their outcomes under `logs/.outcomes/`;
-nothing writes the batches.
-
 ## Restore
 
 A restore runs on an empty data directory, with the server in restore

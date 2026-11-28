@@ -31,7 +31,7 @@ and how to turn each on.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `data` | Directory holding `logs/`, `indexes/`, `control/` and `incoming/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
+| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
@@ -44,7 +44,7 @@ and how to turn each on.
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
-| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted, and, outside restore mode, of `incoming/`; each check stores every batch there. An unarchiving in progress is checked for more often. | `1s` |
+| `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
 | `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
@@ -202,8 +202,7 @@ starter.
   the ingest worker follows it. The starter kills what remains
   10 s past the longer drain timeout, and at once on a second stop
   signal. systemd kills what remains after `TimeoutStopSec=`.
-- Data. The starter creates `logs/`, `indexes/`, `control/` and
-  `incoming/` under
+- Data. The starter creates `logs/`, `indexes/` and `control/` under
   `data`. The databases need one host and a local file system.
 
 ## Backups, restores and archiving
@@ -413,8 +412,7 @@ Events an operator acts on:
   archived`); a log removed for a deleted or an archived topic, and one
   kept because it does not end where the registry recorded; a staged log
   removed because no unarchiving stores it; a store of a restore or an
-  unarchiving it refused (`refused a store`), with the reason, and a batch
-  it refused (`refused a batch`) or found its log held already; an
+  unarchiving it refused (`refused a store`), with the reason; an
   unarchived log moved into place; `restored` once a restore finished;
   and, as an error, a stranded topic (`the unarchived topic has no
   log`), at each sync with the registry (as it starts, and
