@@ -96,9 +96,12 @@ impl Default for Batching {
 }
 
 impl<'a> Backup<'a> {
-    /// Bytes of entries one read answers with at most, beyond the entry that
+    /// Bytes the entries of one read keep at most, beyond the entry that
     /// passes them.
     pub const READ_BYTES: u64 = 4 << 20;
+
+    /// Entries one read answers with at most.
+    pub const READ_ENTRIES: usize = 8 << 10;
 
     pub fn new(readers: &'a mut dyn Readers, registry: &'a mut dyn RegistryRead) -> Self {
         Self {
@@ -246,7 +249,8 @@ impl<'a> Backup<'a> {
     }
 
     /// Hands `record` the entries of `topic` after `after` up to `upto`, at
-    /// most [`Self::READ_BYTES`] of them.
+    /// most [`Self::READ_ENTRIES`] of them and [`Self::READ_BYTES`] of what
+    /// they keep.
     fn read(
         &mut self,
         topic: TopicId,
@@ -259,7 +263,7 @@ impl<'a> Backup<'a> {
         };
         let wanted = usize::try_from(upto.0.saturating_sub(after.0)).unwrap_or(usize::MAX);
         let limit = ReadLimit {
-            entries: wanted,
+            entries: wanted.min(Self::READ_ENTRIES),
             bytes: Self::READ_BYTES,
         };
         let entries = log.read(after.next(), limit).map_err(Self::unavailable)?;

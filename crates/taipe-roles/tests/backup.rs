@@ -456,6 +456,31 @@ fn a_read_stops_after_the_entry_that_brings_it_past_its_bytes() {
 }
 
 #[test]
+fn a_read_of_one_byte_lines_stops_at_its_entries_and_reads_after_it_take_the_rest() {
+    let total = 2 * Backup::READ_ENTRIES + 1;
+    let mut log = MemoryLog::new(TOPIC);
+    push(&mut log, &stream(1, "a"), "h", &vec!["\n"; total]);
+    let mut readers = MemoryReaders::default();
+    readers.insert(TOPIC, log, None);
+    let mut registry = registry(&[TOPIC]);
+    backup(&mut registry);
+    let end = u64::try_from(total).unwrap();
+    let mut read_in = Vec::new();
+    let mut after = 0;
+    while after < end {
+        let (yielded, answered) =
+            answer(&mut readers, &registry, OPERATION, &read(TOPIC, after, end));
+        let Ok(BackupAnswer::Read { stopped }) = answered else {
+            panic!("{answered:?}");
+        };
+        assert_eq!(stopped.0 - after, u64::try_from(yielded.len()).unwrap());
+        read_in.push(yielded.len());
+        after = stopped.0;
+    }
+    assert_eq!(read_in, [Backup::READ_ENTRIES, Backup::READ_ENTRIES, 1]);
+}
+
+#[test]
 fn a_registry_that_cannot_be_read_fails_the_request_as_unavailable() {
     let mut readers = MemoryReaders::default();
     let mut unreadable = Unreadable;
