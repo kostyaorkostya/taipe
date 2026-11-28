@@ -1102,6 +1102,29 @@ mod tests {
         assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
     }
 
+    #[test]
+    fn an_admin_cli_that_closes_with_its_answer_unread_frees_the_socket_for_the_next() {
+        let (registry, readers) = backing_up(1, 100);
+        let mut served = served_with(&registry, readers, LONG, silent_worker);
+        served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
+        let wait = Timespec::try_from(WITHIN).unwrap();
+        let mut readable = [PollFd::new(&served.client, PollFlags::IN)];
+        assert_eq!(
+            poll(&mut readable, Some(&wait)).unwrap(),
+            1,
+            "the answer arrived"
+        );
+        let path = served.dir.path().join("backup.sock");
+        drop(std::mem::replace(
+            &mut served.client,
+            UnixStream::connect(&path).unwrap(),
+        ));
+        served.client.set_read_timeout(Some(WITHIN)).unwrap();
+        served.sent = BackupClient::new(1 << 20);
+        served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
+        assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
+    }
+
     /// The system's clock, counting how often it is read.
     #[derive(Default)]
     struct Counted(std::sync::atomic::AtomicUsize);
