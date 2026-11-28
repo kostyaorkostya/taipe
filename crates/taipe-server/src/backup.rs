@@ -1119,6 +1119,38 @@ mod tests {
         assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
     }
 
+    #[test]
+    fn a_second_connection_is_served_only_once_the_first_ends() {
+        let (registry, readers) = backing_up(1, 100);
+        let mut served = served_with(&registry, readers, LONG, silent_worker);
+        served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
+        assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
+        let path = served.dir.path().join("backup.sock");
+        let mut second = UnixStream::connect(&path).unwrap();
+        let mut sent = BackupClient::new(1 << 20);
+        sent.send(OPERATION, BackupRequest::ReadEnd { topic: TOPIC })
+            .unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        second.write_all(&out).unwrap();
+        served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
+        assert!(
+            matches!(served.answer(), Ok(BackupAnswer::End(_))),
+            "the first is served on"
+        );
+        second.set_read_timeout(Some(SHORT)).unwrap();
+        let waiting = second.read(&mut [0; 64]).unwrap_err();
+        assert_eq!(
+            waiting.kind(),
+            io::ErrorKind::WouldBlock,
+            "the second waits"
+        );
+        second.set_read_timeout(Some(WITHIN)).unwrap();
+        drop(std::mem::replace(&mut served.client, second));
+        served.sent = sent;
+        assert!(matches!(served.answer(), Ok(BackupAnswer::End(_))));
+    }
+
     /// The system's clock, counting how often it is read.
     #[derive(Default)]
     struct Counted(std::sync::atomic::AtomicUsize);
