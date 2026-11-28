@@ -469,7 +469,7 @@ impl<'r, 'c> Serving<'r, 'c> {
     fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
         let mut left = self.limits.turn_bytes;
         let mut now = now;
-        // ppoll reports the stream writable only once most of its buffer is
+        // `ppoll` reports the stream writable only once most of its buffer is
         // free (`unix_writable` in net/unix/af_unix.c), so a CLI that reads
         // less than that would be judged stalled without a write tried.
         if let Some(held) = &mut self.connection
