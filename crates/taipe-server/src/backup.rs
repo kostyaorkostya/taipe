@@ -185,7 +185,7 @@ enum Written {
     /// There was output, and all of it was written.
     Emptied,
     /// There was nothing to write, or the socket took no more.
-    Stopped,
+    Waits,
     /// The turn's bytes were all spent with output left.
     Capped,
 }
@@ -511,7 +511,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                 }
                 (_, Ok(Written::Emptied)) => now = self.clock.now(),
                 (_, Ok(Written::Capped)) => return Ok(true),
-                (_, Ok(Written::Stopped)) => return Ok(false),
+                (_, Ok(Written::Waits)) => return Ok(false),
             }
         }
     }
@@ -526,7 +526,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                 return Ok(if wrote {
                     Written::Emptied
                 } else {
-                    Written::Stopped
+                    Written::Waits
                 });
             }
             if *left == 0 {
@@ -542,7 +542,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(Written::Stopped);
+                    return Ok(Written::Waits);
                 }
                 Err(error) => return Err(error),
             }
