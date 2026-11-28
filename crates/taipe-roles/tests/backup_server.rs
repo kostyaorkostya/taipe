@@ -2082,3 +2082,39 @@ fn the_longest_call_covers_one_opening_a_section_at_the_last_lsn() {
     };
     assert_eq!(batching.longest_call(entry_bytes), call);
 }
+
+#[test]
+fn no_answer_is_encoded_until_the_last_byte_of_the_records_is_written() {
+    let now = Instant::now();
+    let mut served = Served::backing_up(300, 1000, now);
+    served.send_read(300);
+    served.step(now);
+    loop {
+        let unwritten = served.connection.output().len();
+        if unwritten <= 1 {
+            break;
+        }
+        served.write(unwritten - 1, now);
+    }
+    let events = served.received();
+    assert_eq!(
+        records_of(&events),
+        299,
+        "the last record waits for its last byte"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Answer { .. })),
+        "{events:?}"
+    );
+    served.stop(now);
+    let until = served.stop.unwrap();
+    let cut_at = until.checked_sub(Duration::from_secs(1)).unwrap();
+    let events = served.ended_after_writing(cut_at);
+    let mut all = served.received();
+    all.extend(events);
+    assert_eq!(records_of(&all), 1);
+    assert_eq!(answered(&all), [Err(Failure::Unavailable)]);
+    assert_eq!(ended(&all), Some(Reason::Shutdown));
+}
