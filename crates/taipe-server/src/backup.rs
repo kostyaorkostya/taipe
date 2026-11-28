@@ -390,12 +390,14 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// worker's going: a channel the ingest worker closed or reset leaves
     /// the backup server to wait for `stop`; any other error is returned.
     fn end(&mut self, stop: BorrowedFd<'_>) -> io::Result<()> {
+        let Some(gone) = self.gone.take() else {
+            return Ok(());
+        };
+        if !matches!(gone, taipe_ipc::Error::Closed) {
+            return Err(io::Error::other(gone));
+        }
         if self.stopped {
             return Ok(());
-        }
-        match self.gone.take() {
-            Some(taipe_ipc::Error::Closed) | None => {}
-            Some(error) => return Err(io::Error::other(error)),
         }
         info!(peer = "ingest worker", "the peer closed its channel");
         loop {
@@ -1140,5 +1142,30 @@ mod tests {
         assert!(turns < 50, "{turns} reads of the clock in 200 ms");
         stopper.write_all(&[0]).unwrap();
         assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_channel_error_before_a_stop_ends_serving_with_it_and_a_close_does_not() {
+        for (gone, failed) in [
+            (taipe_ipc::Error::Truncated, true),
+            (taipe_ipc::Error::Closed, false),
+        ] {
+            let registry = restoring();
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let (_stopper, stop) = UnixStream::pair().unwrap();
+            let mut reader = registry.reader();
+            let mut readers = MemoryReaders::default();
+            let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            let limits = Limits {
+                max_record: 1 << 20,
+                batching: Batching::default(),
+                timeout: LONG,
+            };
+            let role = Backup::new(&mut readers, &mut reader);
+            let mut serving = Serving::new(role, worker, limits, &SystemClock);
+            serving.lose_channel(gone, Instant::now());
+            serving.stopped = true;
+            assert_eq!(serving.end(stop.as_fd()).is_err(), failed);
+        }
     }
 }
