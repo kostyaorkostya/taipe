@@ -51,6 +51,7 @@ pub fn backup(
         max_record: max_record(line_ceiling),
         batching,
         timeout: TIMEOUT,
+        turn_bytes: Serving::TURN_BYTES,
     };
     Serving::new(
         Backup::new(&mut readers, &mut registry),
@@ -69,6 +70,9 @@ struct Limits {
     /// How long a connection may idle, and a request wait on the ingest
     /// worker.
     timeout: Duration,
+    /// Bytes one turn writes to the admin CLI at most, past which the
+    /// channel is served before more is written.
+    turn_bytes: usize,
 }
 
 /// How long the backup server waits for the ingest worker's channel to end
@@ -194,9 +198,8 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// Bytes one write to the admin CLI takes at most.
     const WRITE_MAX: usize = 32 << 10;
 
-    /// Bytes one turn writes to the admin CLI at most, past which the
-    /// channel is served before more is written: the socket's default buffer
-    /// and one write.
+    /// The turn's bytes outside tests: the socket's default buffer and one
+    /// write.
     const TURN_BYTES: usize = 212_992 + Self::WRITE_MAX;
 
     fn new(
@@ -468,7 +471,7 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// output as the socket takes it, and returns whether the turn's bytes
     /// ran out with output left.
     fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
-        let mut left = Self::TURN_BYTES;
+        let mut left = self.limits.turn_bytes;
         let mut now = now;
         // ppoll reports the stream writable only once most of its buffer is
         // free (`unix_writable` in net/unix/af_unix.c), so a CLI that reads
@@ -843,6 +846,7 @@ mod tests {
                 max_record: 1 << 20,
                 batching: Batching::default(),
                 timeout,
+                turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
             let served =
@@ -1016,6 +1020,7 @@ mod tests {
             max_record: 1 << 20,
             batching: Batching::default(),
             timeout: LONG,
+            turn_bytes: Serving::TURN_BYTES,
         };
         let role = Backup::new(&mut readers, &mut reader);
         let began = Instant::now();
@@ -1134,6 +1139,7 @@ mod tests {
                 max_record: 1 << 20,
                 batching: Batching::default(),
                 timeout: Duration::from_secs(1),
+                turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
             let served = Serving::new(role, worker, limits, &*counted).run(&listener, stop.as_fd());
@@ -1171,6 +1177,7 @@ mod tests {
                 max_record: 1 << 20,
                 batching: Batching::default(),
                 timeout: LONG,
+                turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
             let mut serving = Serving::new(role, worker, limits, &SystemClock);
@@ -1242,6 +1249,7 @@ mod tests {
                 max_record: 1 << 20,
                 batching: Batching::default(),
                 timeout: LONG,
+                turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
             let served = Serving::new(role, worker, limits, &*ahead).run(&listener, stop.as_fd());
