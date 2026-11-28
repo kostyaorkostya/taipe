@@ -1329,4 +1329,45 @@ mod tests {
             &events[records..]
         );
     }
+    #[test]
+    fn a_turn_writes_until_its_bytes_are_spent_and_one_write_more_at_most() {
+        let (registry, mut readers) = backing_up(200, 20_000);
+        let mut reader = registry.reader();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let turn_bytes = 2 * Serving::WRITE_MAX + 100;
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes,
+        };
+        let role = Backup::new(&mut readers, &mut reader);
+        let mut serving = Serving::new(role, worker, limits, &SystemClock);
+        let now = Instant::now();
+        let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
+        assert!(
+            serving.step(now).unwrap(),
+            "the turn's bytes are spent with output left"
+        );
+        let taken = drain(&mut client, &mut sent);
+        assert!(
+            (turn_bytes..=turn_bytes + Serving::WRITE_MAX).contains(&taken),
+            "{taken} bytes in a turn of {turn_bytes}"
+        );
+        let held = serving.connection.as_mut().unwrap();
+        let mut left = 50_000;
+        let written = Serving::write(held, &mut left, &SystemClock).unwrap();
+        assert!(matches!(written, Written::Capped));
+        let taken = drain(&mut client, &mut sent);
+        assert!(
+            (50_000..=50_000 + Serving::WRITE_MAX).contains(&taken),
+            "{taken} bytes for 50000"
+        );
+    }
 }
