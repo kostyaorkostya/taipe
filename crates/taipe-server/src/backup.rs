@@ -465,12 +465,13 @@ impl<'r, 'c> Serving<'r, 'c> {
 
     /// Serves the connection held as far as it goes at `now`, writing its
     /// output as the socket takes it, and returns whether the turn's bytes
-    /// ran out with output left. Output left from an earlier turn is
-    /// written first, as `ppoll` reports the socket writable only once most
-    /// of its buffer is free, so that a slow reader is judged by a write.
+    /// ran out with output left.
     fn step(&mut self, now: Instant) -> Result<bool, taipe_ipc::Error> {
         let mut left = Self::TURN_BYTES;
         let mut now = now;
+        // ppoll reports the stream writable only once most of its buffer is
+        // free (`unix_writable` in net/unix/af_unix.c), so a CLI that reads
+        // less than that would be judged stalled without a write tried.
         if let Some(held) = &mut self.connection
             && !held.connection.output().is_empty()
         {
