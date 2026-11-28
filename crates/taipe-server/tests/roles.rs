@@ -1365,6 +1365,10 @@ fn the_calls_in_flight_to_the_ingest_worker_hold_two_batches_at_least() {
     assert!(config(1, 2).is_ok());
     assert!(matches!(config(0, 2), Err(ConfigError::ZeroBatch)));
     assert!(matches!(
+        config(1 << 32, 1 << 33),
+        Err(ConfigError::BatchPastFrame)
+    ));
+    assert!(matches!(
         config(2, 3),
         Err(ConfigError::InFlightBelowTwoBatches)
     ));
