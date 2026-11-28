@@ -122,7 +122,6 @@ impl Process {
             Self::IngestWorker => Sandbox::new()
                 .tree(trees.logs, Tree::Write)
                 .tree(trees.control, Tree::Read)
-                .tree(trees.incoming, Tree::Read)
                 .allow(Syscalls::Files),
             Self::Indexer => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
@@ -143,7 +142,6 @@ impl Process {
             Self::Backup => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
                 .tree(trees.control, Tree::Read)
-                .tree(trees.incoming, Tree::Write)
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
         };
@@ -206,6 +204,33 @@ mod tests {
             Process::Admin.sandbox(data, Sink::Stderr),
             Sandbox::new()
                 .tree(Trees::of(data).control, Tree::Write)
+                .allow(Syscalls::Files)
+                .allow(Syscalls::Accept)
+        );
+    }
+
+    #[test]
+    fn the_ingest_worker_writes_the_logs_and_reads_the_control_tree_alone() {
+        let data = Path::new("/data");
+        let trees = Trees::of(data);
+        assert_eq!(
+            Process::IngestWorker.sandbox(data, Sink::Stderr),
+            Sandbox::new()
+                .tree(trees.logs, Tree::Write)
+                .tree(trees.control, Tree::Read)
+                .allow(Syscalls::Files)
+        );
+    }
+
+    #[test]
+    fn the_backup_server_reads_the_logs_and_the_control_tree_alone() {
+        let data = Path::new("/data");
+        let trees = Trees::of(data);
+        assert_eq!(
+            Process::Backup.sandbox(data, Sink::Stderr),
+            Sandbox::new()
+                .tree(trees.logs, Tree::Read)
+                .tree(trees.control, Tree::Read)
                 .allow(Syscalls::Files)
                 .allow(Syscalls::Accept)
         );

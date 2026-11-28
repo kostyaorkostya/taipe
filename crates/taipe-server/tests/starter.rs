@@ -402,6 +402,20 @@ async fn a_verifier_chaos_kills_blames_no_entry() {
 }
 
 #[test]
+fn the_starter_makes_the_logs_indexes_and_control_trees_alone() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    server.reported("sandboxed", 11);
+    let mut trees: Vec<_> = std::fs::read_dir(dir.path().join("data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    trees.sort();
+    assert_eq!(trees, ["control", "indexes", "logs"]);
+}
+
+#[test]
 fn a_server_told_not_to_verify_runs_no_verifier() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
