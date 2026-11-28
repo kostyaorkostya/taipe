@@ -213,12 +213,9 @@ impl InFlight {
         self.queue.iter().any(|ready| ready.owner == Some(owner))
     }
 
-    /// Drops the calls `owner` made that wait to be handed over, and returns
-    /// how many.
-    pub fn drop_ready(&mut self, owner: RequestId) -> usize {
-        let before = self.queue.len();
+    /// Drops the calls `owner` made that wait to be handed over.
+    pub fn drop_ready(&mut self, owner: RequestId) {
         self.queue.retain(|ready| ready.owner != Some(owner));
-        before - self.queue.len()
     }
 
     /// Returns whether `topic`'s log waits to train or is training.

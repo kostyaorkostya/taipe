@@ -24,6 +24,7 @@ pub struct Storing {
     opened: bool,
     batch_bytes: u64,
     timeout: Duration,
+    /// Calls made and not yet answered, while the store has not failed.
     outstanding: usize,
     end_taken: bool,
     held_at: Option<Instant>,
@@ -288,7 +289,7 @@ impl Storing {
 
     fn fail(&mut self, failure: Failure, in_flight: &mut InFlight) {
         self.failed.get_or_insert(failure);
-        self.outstanding -= in_flight.drop_ready(self.id);
+        in_flight.drop_ready(self.id);
         self.batch.clear();
     }
 }
