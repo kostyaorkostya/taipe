@@ -209,6 +209,15 @@ come only on the backup server's channel, which the starter hands the
 backup server alone. A compromised ingest front therefore can make none
 of them, whatever protocol it names in its channel hello
 ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+It can still hold the ingest worker's thread, which serves both channels,
+with no exit, restart or report: it sends part of a request once its
+channel is next, and the worker waits for the rest and runs no other
+request, or it reads no answers until the worker's write of one blocks.
+For as long as it holds it, the backup server's calls, trainings
+included, wait, and every unarchiving fails as unavailable at the backup
+server's bound on its wait. Restore mode runs no front, and
+backups and archivings make no call on the worker
+([spec/processes.md](spec/processes.md#serving-several-channels)).
 
 ### Compromised backup server
 
@@ -348,9 +357,10 @@ collide with one whose streams the logs still hold
   X25519 private keys and the transport keys taipe itself holds are wiped.
 - The backup server is in the ingest group, so an ingest front that
   exits interrupts a backup, an archiving or an unarchiving in progress,
-  a backup server that exits ends every collector connection, and a
-  compromised backup server can stop ingest by holding the ingest worker
-  (see Compromised backup server)
+  a backup server that exits ends every collector connection, a
+  compromised ingest front can stall every unarchiving by holding the
+  ingest worker (see Compromised front), and a compromised backup server
+  can stop ingest the same way (see Compromised backup server)
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
