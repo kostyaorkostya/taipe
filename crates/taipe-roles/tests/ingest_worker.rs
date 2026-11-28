@@ -1237,13 +1237,13 @@ fn a_served_worker_fails_with_its_channel() {
                 },
                 &KEYS,
                 1 << 20,
-                IncarnationId([5; 32]),
+                INCARNATION,
                 max_frame,
                 &SystemClock,
             )
     };
     let hello = hello(b"backup");
-    let mismatched = serve(&hello, 1 << 20);
+    let mismatched = serve(&hello, MAX_FRAME);
     assert!(matches!(
         mismatched,
         Err(ServeError {
@@ -1262,11 +1262,10 @@ fn a_served_worker_fails_with_its_channel() {
     ));
 }
 
-/// Returns a channel hello of incarnation `[5; 32]` naming `protocol`.
 fn hello(protocol: &[u8]) -> Vec<u8> {
     let mut hello = Vec::new();
-    taipe_ipc::frame::write_frame(&mut hello, 1 << 20, |out| {
-        out.extend_from_slice(&[5; 32]);
+    taipe_ipc::frame::write_frame(&mut hello, MAX_FRAME, |out| {
+        out.extend_from_slice(&INCARNATION.0);
         out.extend_from_slice(protocol);
         Ok(())
     })
@@ -1293,12 +1292,12 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
                 .serve(
                     Channels {
                         front: &mut front_theirs,
-                        backup: Some((&mut backup_theirs, 1 << 20)),
+                        backup: Some((&mut backup_theirs, MAX_FRAME)),
                     },
                     &KEYS,
                     1 << 20,
-                    IncarnationId([5; 32]),
-                    1 << 20,
+                    INCARNATION,
+                    MAX_FRAME,
                     &SystemClock,
                 );
             done.send(ended).unwrap();
