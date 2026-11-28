@@ -60,5 +60,6 @@ None holds a whole log or file:
   waiting to be sent, each of `backup.batch_bytes` but for one entry that
   passes it alone, one head for each stream of the section, and the calls
   the ingest worker has not yet read, up to `backup.in_flight_bytes` or
-  one call that alone passes it, in a buffer of up to twice that.
+  one call that alone passes it, in a buffer of up to twice that. Those
+  calls outlive a store that fails, so a read can run beside them.
 - The ingest worker holds one batch.
