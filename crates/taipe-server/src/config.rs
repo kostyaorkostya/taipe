@@ -321,7 +321,8 @@ impl ServerConfig {
         if self.backup.batch_bytes == 0 {
             return Err(ConfigError::ZeroBatch);
         }
-        if u32::try_from(self.backup_frame()).is_err() {
+        let entry = crate::backup::max_record(self.ingest.front.line_ceiling.get());
+        if self.backup.longest_call(entry) > u64::from(u32::MAX) {
             return Err(ConfigError::BatchPastFrame);
         }
         if self.backup.in_flight_bytes < self.backup.batch_bytes.saturating_mul(2) {
