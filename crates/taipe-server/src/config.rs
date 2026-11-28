@@ -239,6 +239,11 @@ pub enum ConfigError {
     #[error("backup.batch_bytes must be more than zero")]
     ZeroBatch,
     #[error(
+        "backup.batch_bytes must be at most {}, the longest frame of the backup server's channel",
+        u32::MAX
+    )]
+    BatchPastFrame,
+    #[error(
         "ingest.front.line_ceiling must leave an entry room in a backup's record, of {} bytes",
         taipe_backup::Writer::MAX_RECORD
     )]
@@ -315,6 +320,9 @@ impl ServerConfig {
         }
         if self.backup.batch_bytes == 0 {
             return Err(ConfigError::ZeroBatch);
+        }
+        if u32::try_from(self.backup_frame()).is_err() {
+            return Err(ConfigError::BatchPastFrame);
         }
         if self.backup.in_flight_bytes < self.backup.batch_bytes.saturating_mul(2) {
             return Err(ConfigError::InFlightBelowTwoBatches);
@@ -606,6 +614,20 @@ mod tests {
             .unwrap();
             assert!(client.call(store(vec![entry])).is_ok(), "{ceiling}");
         }
+    }
+
+    #[test]
+    fn a_batch_whose_store_call_passes_a_frames_length_is_refused() {
+        let config = |batch: u64| {
+            ServerConfig::for_test(&format!(
+                "[backup]\nbatch_bytes = {batch}\nin_flight_bytes = {}\n",
+                batch * 2
+            ))
+            .validate()
+        };
+        let most = u64::from(u32::MAX);
+        assert!(config(most).is_ok());
+        assert!(matches!(config(most + 1), Err(ConfigError::BatchPastFrame)));
     }
 
     #[test]
