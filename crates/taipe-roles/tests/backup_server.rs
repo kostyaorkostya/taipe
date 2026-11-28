@@ -2140,3 +2140,19 @@ fn a_finish_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
     assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
     assert_eq!(ended(&events), Some(Reason::Shutdown));
 }
+
+#[test]
+fn a_read_the_role_refuses_is_answered_and_the_next_request_is_taken() {
+    let now = Instant::now();
+    let mut served = Served::new(Batching::default(), 3, 100, now);
+    served.send_read(3);
+    served.step(now);
+    assert_eq!(answered(&served.events()), [Err(Failure::NoSuchOperation)]);
+    served.send_finish();
+    served.step(now);
+    assert_eq!(
+        answered(&served.events()),
+        [Err(Failure::NoSuchOperation)],
+        "the next request is answered"
+    );
+}
