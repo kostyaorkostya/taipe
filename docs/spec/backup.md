@@ -281,13 +281,13 @@ answers each call in the order it was sent
   stop, whichever comes first, and then as unavailable. A store that
   failed after taking its section's end it answers with its failure, at
   once. Any other store or finish in progress it answers as unavailable
-  at once. A read whose
-  records are still being written goes on until its answer is written, or
-  until 1 s before 5 s from the stop; then the records after the one
-  being written are dropped and the read is answered as unavailable. It
-  then ends the connection with `SHUTDOWN` and closes its channel. Output
-  still unwritten 5 s after the stop is offered to the socket once more,
-  then dropped, and the connection closed.
+  at once. A read whose records are still being written goes on until
+  its answer is written, or until 1 s before 5 s from the stop; then the
+  records after the one being written are dropped and the read is
+  answered as unavailable. It then ends the connection with `SHUTDOWN`
+  and closes its channel. Output still unwritten 5 s after the stop is
+  offered to the socket once more, then dropped, and the connection
+  closed.
 - When the worker's end of the channel closes or fails, the backup
   server answers a store or finish in progress as unavailable and ends
   the connection as at a stop. It then takes no connection: on a channel
