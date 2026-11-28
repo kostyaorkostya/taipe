@@ -219,8 +219,9 @@ answers each call in the order it was sent
   empty.
 - Calls carry no deadline. A call's size is its encoded length as the
   channel sends it, counting the longest call id, and both the end of a
-  batch and the room for a call count it. The backup server hands the channel a call only while every
-  call sent and not yet answered, with it, holds no more than
+  batch and the room for a call count it. The backup server hands the
+  channel a call only while every call sent and not yet answered, with
+  it, holds no more than
   `backup.in_flight_bytes` of encoded calls and numbers no more than
   `backup.in_flight_bytes` over `backup.batch_bytes`, rounded down, plus
   one: the request's own calls, trains, and the calls of requests that
@@ -283,8 +284,8 @@ answers each call in the order it was sent
   until 1 s before 5 s from the stop; then the records after the one
   being written are dropped and the read is answered as unavailable. It
   then ends the connection with `SHUTDOWN` and closes its channel. Output
-  still unwritten 5 s after the stop is dropped and the connection
-  closed.
+  still unwritten 5 s after the stop is offered in one last write, then
+  dropped, and the connection closed.
 - When the worker's end of the channel closes or fails, the backup
   server answers a store or finish in progress as unavailable and ends
   the connection as at a stop. It then takes no connection: on a channel
