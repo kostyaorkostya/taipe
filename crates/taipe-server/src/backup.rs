@@ -372,9 +372,6 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// Takes the channel out of the `ppoll`. Before a stop that means the
     /// ingest worker has gone: the connection then ends as at a stop.
     fn lose_channel(&mut self, error: taipe_ipc::Error, now: Instant) {
-        if !self.channel_open {
-            return;
-        }
         self.channel_open = false;
         if self.stopped {
             return;
