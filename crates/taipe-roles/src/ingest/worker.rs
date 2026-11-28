@@ -87,17 +87,18 @@ pub struct Worker<'a> {
     topics: Topics<'a>,
     rules: RedactionRules,
     /// The trainable bytes at each topic's latest failed training, so that
-    /// no front has it retried before it is due.
+    /// neither the front nor the backup server has it retried before it is
+    /// due.
     failed_trainings: HashMap<TopicId, u64>,
     every: Duration,
     synced: Option<Instant>,
-    /// The section the backup channel's calls store into.
+    /// The section the backup server's calls store into.
     open: Option<Open>,
     /// Where each section of a restore that this worker stored to its end
     /// ended, which finishing the restore checks each live topic's log
     /// against.
     restored: HashMap<(OperationId, TopicId), End>,
-    /// The section whose log the backup channel's calls last moved into
+    /// The section whose log the backup server's calls last moved into
     /// place.
     moved: Option<Open>,
     backup_share: BackupShare,
@@ -141,7 +142,7 @@ impl ServeError {
     }
 }
 
-/// A section of an operation that the backup channel's calls store into.
+/// A section of an operation that the backup server's calls store into.
 #[derive(Clone, Copy)]
 struct Open {
     operation: OperationId,
@@ -301,10 +302,10 @@ impl<'a> Worker<'a> {
             .map_err(|failed| ServeError::new(failed.channel.map(peer), *failed.error))
     }
 
-    /// Returns the worker as it serves its front: it runs a request the
-    /// front forwards only once it checked it with `keys`, as a request its
-    /// client sent and its ACL server vouched for, and its lines against
-    /// `line_ceiling`.
+    /// Returns the worker as it serves its front, and the backup server's
+    /// calls outside restore mode: it runs a request the front forwards only
+    /// once it checked it with `keys`, as a request its client sent and its
+    /// ACL server vouched for, and its lines against `line_ceiling`.
     pub fn serving<'w>(&'w mut self, keys: &'w WorkerKeys, line_ceiling: u64) -> Serving<'w, 'a> {
         Serving {
             worker: self,
@@ -909,9 +910,9 @@ pub trait RestoreMarker {
 }
 
 impl Worker<'_> {
-    /// Stores the entries of a backup channel's call in the log of the
-    /// section it opens or continues: the topic's log in a restore, its staged
-    /// log in an unarchiving.
+    /// Stores the entries of the backup server's call in the log of the
+    /// section it opens or continues: the topic's log in a restore, its
+    /// staged log in an unarchiving.
     fn store(&mut self, store: Store) -> Result<backup::Stored, BackupError> {
         let operation = store.operation;
         let topic = store
@@ -1134,11 +1135,11 @@ impl Worker<'_> {
 }
 
 impl Topics<'_> {
-    /// Returns the log of `topic` the backup server may train, one that the
-    /// backup channel's calls of the operation in progress stored into: in
-    /// an unarchiving of `topic`, the staged log of `open`,
-    /// its section open, or else the log of `moved`, the section it moved
-    /// into place; in a restore, in restore mode, the log of a live topic.
+    /// Returns the log of `topic` the backup server may train, one that its
+    /// calls of the operation in progress stored into: in an unarchiving of
+    /// `topic`, the staged log of `open`, its section open, or else the log
+    /// of `moved`, the section it moved into place; in a restore, in restore
+    /// mode, the log of a live topic.
     /// Any other is [`LogError::UnknownTopic`].
     fn log_to_train(
         &mut self,

@@ -1,4 +1,4 @@
-//! The backup channel: the backup server's calls to the ingest worker, which
+//! The backup server's channel: its calls to the ingest worker, which
 //! store the sections of a restore or an unarchiving, finish a restore and
 //! train the logs they store.
 
