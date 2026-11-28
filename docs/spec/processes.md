@@ -20,7 +20,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 |---|---|---|
 | starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
-| ingest worker | the logs read-write, the control database read-only, `incoming/` read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
+| ingest worker | the logs read-write, the control database read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
 | ingest key holder | the server's private keys, the ingest ticket key and connection-key root | the ingest front |
 | query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
@@ -28,7 +28,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
-| backup server | the backup socket, the logs and the control database read-only, `incoming/` read-write | admin CLIs, the ingest worker |
+| backup server | the backup socket, the logs and the control database read-only | admin CLIs, the ingest worker |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
@@ -66,29 +66,28 @@ command line, in the `resources` section and in reports (`Process` in
 
 ## Trees
 
-The data directory holds four trees, `logs/`, `indexes/`, `control/` and
-`incoming/`, each with one writer
+The data directory holds three trees, `logs/`, `indexes/` and
+`control/`, each with one writer
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)).
 [storage.md](storage.md) states what a reader and a writer may assume of
 the files.
 
-| Process | `logs/` | `indexes/` | `control/` | `incoming/` |
-|---|---|---|---|---|
-| ingest worker | read, write, create, truncate, remove | none | read | read |
-| indexer | read | read, write, create, truncate, remove | none | none |
-| query worker | read | read | none | none |
-| verifier | read | read | none | none |
-| ACL servers | none | none | read | none |
-| key holders | none | none | none | none |
-| admin server | none | none | read, write, create, truncate, remove | none |
-| backup server | read | none | read | read, write, create, truncate, remove |
-| fronts | none | none | none | none |
+| Process | `logs/` | `indexes/` | `control/` |
+|---|---|---|---|
+| ingest worker | read, write, create, truncate, remove | none | read |
+| indexer | read | read, write, create, truncate, remove | none |
+| query worker | read | read | none |
+| verifier | read | read | none |
+| ACL servers | none | none | read |
+| key holders | none | none | none |
+| admin server | none | none | read, write, create, truncate, remove |
+| backup server | read | none | read |
+| fronts | none | none | none |
 
-- The starter makes the four trees before it starts any process.
+- The starter makes the three trees before it starts any process.
 - The process that writes a tree checkpoints its databases.
-- The ingest worker makes the logs follow the registry and the batches in
-  `incoming/`, and the indexer makes the indexes follow the logs
-  ([registry.md](registry.md), [backup.md](backup.md)).
+- The ingest worker makes the logs follow the registry, and the indexer
+  makes the indexes follow the logs ([registry.md](registry.md)).
 
 ## Starting a process
 
@@ -693,8 +692,7 @@ The starter runs the server in restore mode when told to
 - The ingest group is the ingest worker and the backup server. The
   worker has neither a voucher key nor a connection-key root, serves the
   backup server's channel alone, and between requests reads the registry
-  each `ingest.worker.sync`, as it does outside restore mode. It takes
-  nothing from `incoming/` ([backup.md](backup.md)).
+  each `ingest.worker.sync`, as it does outside restore mode.
 - The admin server begins a restore, takes the replay of a backup's audit
   log and its end, all of which it refuses outside restore mode, and no
   other operation or change.

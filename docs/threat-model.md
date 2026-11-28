@@ -212,7 +212,7 @@ of them, whatever protocol it names in its channel hello
 
 ### Compromised backup server
 
-Reads every log and the control database, and writes only `incoming/`.
+Reads every log and the control database, and writes no tree.
 It holds a channel to the ingest worker, which decodes what it sends and
 serves it on the thread that serves the ingest front. It can hold that
 thread for as long as it runs, with no exit, restart or report: it sends

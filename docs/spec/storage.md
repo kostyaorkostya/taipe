@@ -13,14 +13,12 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Layout
 
-Everything is SQLite, under one data directory, but for `incoming/`,
-whose batches nothing writes:
+Everything is SQLite, under one data directory:
 
 ```text
 control/registry/control.db      the control database
 logs/<topic id in hex>/log.db    one log per topic
 indexes/<topic id in hex>/index.db   one index per topic
-incoming/                        batches the ingest worker stores, which nothing writes
 ```
 
 - Each topic has a log database and an index database of its own, and
@@ -41,8 +39,6 @@ incoming/                        batches the ingest worker stores, which nothing
   the starter makes:
   - `logs/.unarchive-<topic id in hex>/`, where an unarchive builds its
     log before moving it into place;
-  - `logs/.outcomes/`, where the ingest worker records what it did with
-    the batches in `incoming/`;
   - `logs/.restoring`, which marks a data directory that a restore has
     not finished. The starter starts the server in no mode but restore
     mode while it is there.
@@ -52,8 +48,8 @@ incoming/                        batches the ingest worker stores, which nothing
 
 ## One writer per tree
 
-`logs/`, `indexes/`, `control/` and `incoming/` are separate trees so that
-each has exactly one writing process
+`logs/`, `indexes/` and `control/` are separate trees so that each has
+exactly one writing process
 ([ADR 0015](../decisions/0015-one-writer-per-tree-coordinating-through-the-databases.md)):
 
 | Tree | Writer | Readers |
@@ -61,19 +57,18 @@ each has exactly one writing process
 | `logs/` | ingest worker | indexer, query worker, verifier, backup server |
 | `indexes/` | indexer | query worker |
 | `control/` | admin server | ACL servers, ingest worker, backup server |
-| `incoming/` | backup server | ingest worker |
 
 - Every other access is read-only. A reader needs no write access to the
   directory a database lives in.
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker
   stores the logs ([backup.md](backup.md)).
-- No writer calls another but for the backup server, which calls the
-  ingest worker on its channel to store what a restore or an unarchive
-  stores, to finish a restore and to train the logs it stores
-  ([backup.md](backup.md#handing-over-to-the-ingest-worker)). Each polls
-  the databases it depends on and brings what it owns in line. A late
-  poll costs latency, never correctness.
+- No writer calls another. Each polls the databases it depends on and
+  brings what it owns in line. A late poll costs latency, never
+  correctness. The backup server, which writes no tree, calls the ingest
+  worker on its channel to store what a restore or an unarchive stores,
+  to finish a restore and to train the logs it stores
+  ([backup.md](backup.md#handing-over-to-the-ingest-worker)).
 - The processes share a database through SQLite's WAL and its `-shm`
   file, which needs one host and a local filesystem.
 - A reader opens a database read-only and maps its `-shm` read-only
@@ -148,8 +143,6 @@ each has exactly one writing process
   While the log holds that record the writer stores nothing and trains no
   dictionary, and it removes the record once no operation archives the
   topic ([backup.md](backup.md)).
-- An outcome in `logs/.outcomes/` is written whole under a staging name
-  and renamed into place.
 - The line ceiling must stay below SQLite's limit on the size of a row,
   1,000,000,000 bytes by default. Nothing checks this: it is a
   requirement on the configuration ([operations.md](../operations.md)).
