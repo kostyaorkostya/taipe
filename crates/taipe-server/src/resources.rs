@@ -158,8 +158,7 @@ impl Process {
     /// The 13 MiB the largest idle process was measured at, rounded up.
     const IDLE_MEMORY: u64 = 16 << 20;
     /// The least a floor allows past what it counts, for what it does not:
-    /// what the allocator keeps, buffers kept at their largest, and the
-    /// like.
+    /// what the allocator keeps and buffers kept at their largest.
     const MIN_MARGIN: u64 = 16 << 20;
     const LANE_MEMORY: u64 = 8 << 20;
     /// One message read and one kept.
@@ -171,11 +170,13 @@ impl Process {
     const QUERY_MESSAGES_PER_REQUEST: u64 = 4;
     const QUERY_MESSAGES_PER_CONNECTION: u64 = 7;
     /// An entry of a backup read and its record at their largest, decoded:
-    /// measured at 4.8 KiB, with a path of `MAX_PATH` bytes.
+    /// measured at 4.8 KiB, with a path of `MAX_PATH` bytes and a harness
+    /// of `MAX_HARNESS`.
     const BACKUP_READ_ENTRY: u64 = 5 << 10;
-    /// What the backup server's two buffers of calls to the ingest worker
-    /// take at most, in calls unanswered: each holds up to twice those, in a
-    /// `Vec` whose room grows to up to twice what it holds.
+    /// Factor on the bytes of unanswered calls (at most `in_flight_bytes`)
+    /// that the backup server's two buffers of calls take: the one written
+    /// from holds up to twice those in a `Vec` of up to twice that capacity,
+    /// which the other takes over when they swap.
     const BACKUP_CALL_BUFFERS: u64 = 8;
     /// What a store's batch takes decoded at most, in its encoded bytes:
     /// measured at 8 for entries of one byte, an empty path and harness.
@@ -215,7 +216,7 @@ impl Process {
                 let line = config.ingest.front.line_ceiling.get();
                 let record = crate::backup::max_record(line);
                 let call = config.backup.longest_call(record);
-                let unread = config
+                let unanswered = config
                     .backup
                     .in_flight_bytes
                     .max(call)
@@ -225,7 +226,7 @@ impl Process {
                 let store = call
                     .saturating_mul(Self::BACKUP_BATCH_DECODED)
                     .saturating_add(record);
-                unread.saturating_add(read.max(store))
+                unanswered.saturating_add(read.max(store))
             }
             Self::IngestWorker
             | Self::IngestAcl
@@ -332,7 +333,6 @@ mod tests {
         ServerConfig::for_test(extra)
     }
 
-    /// Returns the floor of a process that holds `held`.
     fn floor_of(held: u64) -> u64 {
         16 * MIB + held + (held / 10).max(16 * MIB)
     }
