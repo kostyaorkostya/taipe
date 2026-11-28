@@ -16,7 +16,6 @@ getrandom.workspace = true
 hex.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
-postcard.workspace = true
 prost.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "system", "termios", "thread", "time"] }
 serde.workspace = true

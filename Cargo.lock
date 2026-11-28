@@ -2457,7 +2457,6 @@ dependencies = [
  "hex",
  "jiff",
  "mimalloc",
- "postcard",
  "prost",
  "rustix",
  "serde",
