@@ -118,7 +118,7 @@ pub fn is_restoring(data: &Path) -> Result<bool, StorageError> {
 }
 
 /// Returns `error`, met at `path`, as a storage error naming the path.
-pub fn failed_at(path: &Path, error: &dyn std::fmt::Display) -> StorageError {
+fn failed_at(path: &Path, error: &dyn std::fmt::Display) -> StorageError {
     StorageError::new(format!("{}: {error}", path.display()))
 }
 
@@ -259,7 +259,7 @@ pub(crate) fn create_in_place(
 
 /// Syncs the entries of the directory at `path`: a file's own sync does
 /// not make its name in a directory, or a rename, durable (fsync(2)).
-pub fn sync_dir(path: &Path) -> Result<(), StorageError> {
+fn sync_dir(path: &Path) -> Result<(), StorageError> {
     fs::File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(|error| failed_at(path, &error))

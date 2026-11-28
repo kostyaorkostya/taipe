@@ -22,8 +22,8 @@ pub use checkpoint::{CheckpointMode, Checkpointer, WalCheckpoint};
 pub use index::{SqliteIndex, SqliteIndexReader};
 pub use indexes::SqliteIndexes;
 pub use layout::{
-    Trees, control_path, create_index, failed_at, index_path, is_restoring, log_path,
-    mark_restoring, restoring_marker, sync_dir, unmark_restoring,
+    Trees, control_path, create_index, index_path, is_restoring, log_path, mark_restoring,
+    restoring_marker, unmark_restoring,
 };
 pub use log::SqliteLog;
 pub use logs::SqliteLogs;
