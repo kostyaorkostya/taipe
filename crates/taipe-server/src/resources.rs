@@ -196,8 +196,15 @@ impl Process {
             Self::QueryWorker => {
                 (config.query.worker.lanes.get() as u64).saturating_mul(Self::LANE_MEMORY)
             }
-            Self::Backup => taipe_roles::backup::Backup::READ_BYTES
-                .saturating_add(config.ingest.front.line_ceiling.get()),
+            Self::Backup => {
+                let line = config.ingest.front.line_ceiling.get();
+                let record = crate::backup::max_record(line);
+                let call = config.backup.longest_call(record);
+                let unread = config.backup.in_flight_bytes.max(call).saturating_mul(2);
+                let read = taipe_roles::backup::Backup::READ_BYTES.saturating_add(line);
+                let store = call.saturating_mul(2).saturating_add(record);
+                unread.saturating_add(read.max(store))
+            }
             Self::IngestWorker
             | Self::IngestAcl
             | Self::QueryAcl
@@ -291,6 +298,7 @@ impl Limits {
 mod tests {
     use super::*;
 
+    const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     const MESSAGE: u64 = 64 << 10;
@@ -321,6 +329,25 @@ mod tests {
             Process::IngestFront.memory_floor(&small),
             32 * MIB + 4 * MIB + 2 * 16 * 2 * MESSAGE
         );
+    }
+
+    #[test]
+    fn the_backup_servers_floor_grows_with_its_calls_in_flight_and_its_batches() {
+        let record = MIB + 8 * KIB;
+        let floor = |extra: &str| Process::Backup.memory_floor(&config(extra));
+        assert_eq!(floor(""), 32 * MIB + 2 * 4 * MIB + 4 * MIB + MIB);
+        assert_eq!(
+            floor("[backup]\nin_flight_bytes = 67108864\n"),
+            32 * MIB + 2 * 64 * MIB + 4 * MIB + MIB
+        );
+        assert_eq!(
+            floor("[backup]\nbatch_bytes = 8388608\nin_flight_bytes = 67108864\n"),
+            32 * MIB + 2 * 64 * MIB + 2 * 8 * MIB + record
+        );
+        let small = "[backup]\nbatch_bytes = 1\nin_flight_bytes = 2\n";
+        let call = config(small).backup_frame() as u64;
+        assert!(call > record, "{call}");
+        assert_eq!(floor(small), 32 * MIB + 2 * call + 4 * MIB + MIB);
     }
 
     #[test]
