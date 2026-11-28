@@ -278,8 +278,10 @@ answers each call in the order it was sent
   has taken its section's end, with no call it waits on still to be
   sent, and a finish whose call has been sent, it answers from the
   worker's answers until its outcome, its own bound or 5 s from the
-  stop, whichever comes first, and then as unavailable. Any other store
-  or finish in progress it answers as unavailable at once. A read whose
+  stop, whichever comes first, and then as unavailable. A store that
+  failed after taking its section's end it answers with its failure, at
+  once. Any other store or finish in progress it answers as unavailable
+  at once. A read whose
   records are still being written goes on until its answer is written, or
   until 1 s before 5 s from the stop; then the records after the one
   being written are dropped and the read is answered as unavailable. It
