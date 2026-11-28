@@ -2156,3 +2156,14 @@ fn a_read_the_role_refuses_is_answered_and_the_next_request_is_taken() {
         "the next request is answered"
     );
 }
+
+#[test]
+fn a_store_whose_first_entry_no_log_would_store_hands_over_no_call() {
+    let now = Instant::now();
+    let (mut records, section) = section(TOPIC, 4 * per_call() + 1, 300);
+    records[0] = changed(&records[0], |entry| entry.generation = 7);
+    let mut run = Run::new(NARROW, records, section, now);
+    run.step(now);
+    assert_eq!(run.channel.calls.len(), 0);
+    assert!(matches!(run.outcome(now), Some(Err(Failure::Invalid(_)))));
+}
