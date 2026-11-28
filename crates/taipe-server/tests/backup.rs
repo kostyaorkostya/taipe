@@ -831,9 +831,9 @@ fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>) {
     }
 }
 
-/// Starts a server with a backup server, outside any cgroup, and checks
-/// that the backup server's `RLIMIT_DATA` is its floor.
-fn serving_at_the_floor(dir: &Path) -> Server {
+/// Starts a server with a backup server, outside any cgroup, checks that
+/// the backup server's `RLIMIT_DATA` is its floor, and returns the floor.
+fn serving_at_the_floor(dir: &Path) -> (Server, u64) {
     let server = Server::start_with_backup(dir, "[starter]\ncgroups = \"off\"\n");
     wait_for(|| dir.join("backup.sock").exists(), "a backup socket");
     let limits = server.reported("limits", Process::VARIANTS.len());
@@ -849,12 +849,12 @@ fn serving_at_the_floor(dir: &Path) -> Server {
         .lines()
         .find(|line| line.starts_with("Max data size"))
         .unwrap();
-    let floor = floor.to_string();
+    let limit = floor.to_string();
     assert_eq!(
         data.split_whitespace().collect::<Vec<_>>(),
-        ["Max", "data", "size", &floor, &floor, "bytes"]
+        ["Max", "data", "size", &limit, &limit, "bytes"]
     );
-    server
+    (server, floor)
 }
 
 /// Backs the topic up and checks that the file holds each of its entries,
@@ -878,7 +878,7 @@ fn a_backup_of_one_byte_lines_of_the_longest_path_and_harness_stays_within_the_b
     let harness = "h".repeat(taipe_wire::ingest::MAX_HARNESS);
     let line = log::Line::Whole(bytes::Bytes::from_static(b"\n"));
     written(dir.path(), &path, &harness, vec![line; count]);
-    let _server = serving_at_the_floor(dir.path());
+    let (_server, _) = serving_at_the_floor(dir.path());
     backed_up(dir.path(), Lsn(u64::try_from(count).unwrap()));
 }
 
@@ -888,6 +888,7 @@ fn a_backup_of_a_stub_of_a_line_longer_than_the_backup_servers_limit_stays_withi
     fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
     let line = vec![b'x'; (256 << 20) + 1];
+    let len = line.len() as u64;
     let stub = log::stub::Stub::of(&line, 64 << 10, 1).unwrap();
     drop(line);
     written(
@@ -896,6 +897,7 @@ fn a_backup_of_a_stub_of_a_line_longer_than_the_backup_servers_limit_stays_withi
         "claude-code",
         vec![log::Line::Stub(stub)],
     );
-    let _server = serving_at_the_floor(dir.path());
+    let (_server, floor) = serving_at_the_floor(dir.path());
+    assert!(len > floor, "{len} {floor}");
     backed_up(dir.path(), Lsn(1));
 }

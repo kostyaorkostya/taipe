@@ -157,8 +157,8 @@ impl ServerConfig {
 impl Process {
     /// The 13 MiB the largest idle process was measured at, rounded up.
     const IDLE_MEMORY: u64 = 16 << 20;
-    /// The least a floor allows past what it counts, for what it does not:
-    /// what the allocator keeps and buffers kept at their largest.
+    /// The least a floor allows past what it counts: what the allocator
+    /// keeps and the buffers a floor does not count.
     const MIN_MARGIN: u64 = 16 << 20;
     const LANE_MEMORY: u64 = 8 << 20;
     /// One message read and one kept.
@@ -173,7 +173,8 @@ impl Process {
     /// measured at 4.8 KiB, with a path of `MAX_PATH` bytes and a harness
     /// of `MAX_HARNESS`.
     const BACKUP_READ_ENTRY: u64 = 5 << 10;
-    /// Factor on the bytes of unanswered calls (at most `in_flight_bytes`)
+    /// Factor on the bytes of unanswered calls (at most the larger of
+    /// `in_flight_bytes` and the longest store call)
     /// that the backup server's two buffers of calls take: the one written
     /// from holds up to twice those in a `Vec` of up to twice that capacity,
     /// which the other takes over when they swap.
