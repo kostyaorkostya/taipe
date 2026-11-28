@@ -24,7 +24,8 @@ pub struct Storing {
     opened: bool,
     batch_bytes: u64,
     timeout: Duration,
-    /// Calls made and not yet answered, while the store has not failed.
+    /// Calls made and not yet answered; after a failure it still counts the
+    /// calls the failure dropped, and is no longer read.
     outstanding: usize,
     end_taken: bool,
     held_at: Option<Instant>,
