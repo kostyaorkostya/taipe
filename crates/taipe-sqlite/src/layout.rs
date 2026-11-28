@@ -391,3 +391,24 @@ pub(crate) fn topic_of(name: &std::ffi::OsStr) -> Option<TopicId> {
 fn hex(topic: TopicId) -> String {
     hex::encode(topic.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn making_the_trees_under_a_regular_file_fails_naming_the_tree() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        fs::write(&data, b"").unwrap();
+
+        let error = Trees::of(&data).create().unwrap_err().to_string();
+
+        assert!(
+            error.starts_with(&format!("{}: ", logs(&data).display())),
+            "{error}"
+        );
+    }
+}
