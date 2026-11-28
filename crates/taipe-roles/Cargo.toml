@@ -6,9 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-conformance = []
-
 [dependencies]
 compio = { workspace = true, features = ["io", "net", "time"] }
 futures-channel.workspace = true

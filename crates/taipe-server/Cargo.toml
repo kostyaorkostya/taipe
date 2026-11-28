@@ -46,7 +46,6 @@ curve25519-dalek.workspace = true
 taipe.workspace = true
 taipe-client.workspace = true
 taipe-collector.workspace = true
-taipe-roles = { workspace = true, features = ["conformance"] }
 taipe-core = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true
 
