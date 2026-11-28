@@ -571,7 +571,6 @@ mod tests {
     use taipe_core::search::MemoryReaders;
     use taipe_ipc::{IncarnationId, Server, Share, SystemClock};
     use taipe_proto::backup::v1::{Record, record};
-    use taipe_roles::handover::MemoryHandover;
     use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Worker};
     use taipe_wire::admin::Reason;
     use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
@@ -728,13 +727,12 @@ mod tests {
         let mut reader = registry.reader();
         thread::spawn(move || {
             let mut logs = MemoryLogs::default();
-            let mut handover = MemoryHandover::default();
             let config = Config {
                 rules: Vec::new(),
                 sync: Duration::from_secs(1),
                 backup_share: BackupShare::default(),
             };
-            let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config)
+            let mut worker = Worker::new(&mut logs, &mut reader, config)
                 .unwrap()
                 .restoring();
             let mut server = Server::new(&SystemClock);

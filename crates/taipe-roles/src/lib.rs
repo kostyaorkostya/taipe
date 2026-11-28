@@ -9,7 +9,6 @@ pub mod backup;
 mod fair;
 mod forwarded;
 mod front;
-pub mod handover;
 pub mod indexer;
 pub mod ingest;
 pub mod key_holder;

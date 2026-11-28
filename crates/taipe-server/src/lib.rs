@@ -10,7 +10,6 @@ mod chaos;
 pub mod child;
 mod config;
 mod control;
-mod handover;
 mod pressure;
 mod print;
 mod resources;
@@ -193,7 +192,6 @@ pub fn ingest(
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
-    let mut handover = handover::DirectoryHandover::new(&config.data);
     let mut logs = SqliteLogs::new(config.data);
     let _checkpointer = logs
         .checkpointer(
@@ -202,15 +200,14 @@ pub fn ingest(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    let closed = ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?
-        .serve(
-            channels,
-            keys,
-            config.line_ceiling,
-            incarnation,
-            max_frame,
-            clock,
-        )?;
+    let closed = ingest::Worker::new(&mut logs, &mut registry, config.ingest)?.serve(
+        channels,
+        keys,
+        config.line_ceiling,
+        incarnation,
+        max_frame,
+        clock,
+    )?;
     info!(peer = closed.name(), "the peer closed its channel");
     Ok(())
 }
@@ -233,7 +230,6 @@ pub fn ingest_restoring(
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
-    let mut handover = handover::DirectoryHandover::new(&config.data);
     let mut marker = RestoringMarker {
         data: config.data.clone(),
     };
@@ -245,8 +241,7 @@ pub fn ingest_restoring(
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
-    let mut worker =
-        ingest::Worker::new(&mut logs, &mut registry, &mut handover, config.ingest)?.restoring();
+    let mut worker = ingest::Worker::new(&mut logs, &mut registry, config.ingest)?.restoring();
     let on_backup = |error| ingest::ServeError::new(Some(ingest::Peer::Backup), error);
     let mut server = Server::new(clock);
     server

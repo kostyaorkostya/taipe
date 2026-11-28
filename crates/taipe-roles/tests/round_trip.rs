@@ -18,7 +18,6 @@ use taipe_core::search::{Readers, SearchIndex};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_roles::backup::{Backup, Batching, Finishing, InFlight, Storing};
-use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Worker};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun, Listed};
 use taipe_wire::backup::BackupAnswer;
@@ -173,7 +172,6 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
 fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let mut registry = MemoryRegistry::new();
     let mut logs = MemoryLogs::default();
-    let mut handover = MemoryHandover::default();
     let mut worker_reader = registry.reader();
     let mut backup_reader = registry.reader();
     let config = Config {
@@ -187,7 +185,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     else {
         panic!("not begun");
     };
-    let mut worker = Worker::new(&mut logs, &mut worker_reader, &mut handover, config)
+    let mut worker = Worker::new(&mut logs, &mut worker_reader, config)
         .unwrap()
         .restoring();
     let mut marker = Marker(true);
@@ -382,13 +380,12 @@ fn written_after(
         Some(unarchived)
     );
     let mut reader = restored.reader();
-    let mut handover = MemoryHandover::default();
     let config = Config {
         rules: Vec::new(),
         sync: Duration::from_secs(1),
         backup_share: BackupShare::default(),
     };
-    let mut worker = Worker::new(restored_logs, &mut reader, &mut handover, config).unwrap();
+    let mut worker = Worker::new(restored_logs, &mut reader, config).unwrap();
     let synced = worker.sync();
     assert_eq!((synced.created, synced.stranded), (vec![], vec![]));
     drop(worker);

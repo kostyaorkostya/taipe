@@ -32,7 +32,6 @@ use taipe_ipc::{
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::backup::Batching;
-use taipe_roles::handover::MemoryHandover;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
 use taipe_roles::ingest::backup::{Backup, Finish};
 use taipe_roles::ingest::front::{self, Listener, Source};
@@ -926,10 +925,8 @@ fn a_log_removal_cut_short_is_finished_by_the_next_sync() {
     let staged = interrupt_removal(&log_path(data.path(), TOPIC));
 
     let mut reader = SqliteRegistryReader::new(data.path());
-    let mut handover = MemoryHandover::default();
     let mut worker =
-        taipe_roles::ingest::Worker::new(&mut logs, &mut reader, &mut handover, ingest_config())
-            .unwrap();
+        taipe_roles::ingest::Worker::new(&mut logs, &mut reader, ingest_config()).unwrap();
     let synced = worker.sync();
     assert!(synced.failed.is_empty(), "{:?}", synced.failed);
     assert!(!staged.exists());

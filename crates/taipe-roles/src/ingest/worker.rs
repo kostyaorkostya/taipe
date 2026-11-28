@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use taipe_core::log::{
     self, Appended, Corrupt, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trainable,
-    Trained,
-    section::{self, Section},
+    Trained, section::Section,
 };
 use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
@@ -24,7 +23,6 @@ use super::{
     TrainError, dispatch,
 };
 use crate::Unchecked;
-use crate::handover::{Batch, Batches, Handed, Outcome};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,22 +82,15 @@ pub struct BackupShareError(f64);
 
 /// Appends to every topic's log in `logs`, one request at a time, redacting
 /// each line with its rules, keeps the logs in line with the topic
-/// registry, and stores the batches handed over in `batches`.
+/// registry, and stores what the backup server's calls hand it.
 pub struct Worker<'a> {
     topics: Topics<'a>,
-    batches: &'a mut dyn Batches,
-    outcomes: Outcomes,
     rules: RedactionRules,
     /// The trainable bytes at each topic's latest failed training, so that
     /// no front has it retried before it is due.
     failed_trainings: HashMap<TopicId, u64>,
     every: Duration,
     synced: Option<Instant>,
-    /// Whether the last tick stored or found a batch, so that more may wait.
-    busy: bool,
-    /// When the last tick ran, if it read a registry with a restore or an
-    /// unarchiving in progress, whose batches may come at any time.
-    storing: Option<Instant>,
     /// The section the backup channel's calls store into.
     open: Option<Open>,
     /// Where each section of a restore that this worker stored to its end
@@ -164,7 +155,7 @@ struct Topics<'a> {
     seen: Registry,
     unsynced: bool,
     /// Whether the server runs in restore mode, where a log is created
-    /// only with the first batch of its section.
+    /// only by the call that opens its section.
     restoring: bool,
     stops: Stops,
 }
@@ -204,53 +195,6 @@ pub struct Synced {
     pub failed: Vec<(Option<TopicId>, StorageError)>,
 }
 
-/// What a [`Worker::take`] did with the batches handed over.
-#[derive(Debug, Default)]
-pub struct Taken {
-    /// Batches stored, by topic and number.
-    pub stored: Vec<(TopicId, u64)>,
-    /// Batches the log held already, as a worker restarted before it
-    /// recorded their outcome finds them.
-    pub held: Vec<(TopicId, u64)>,
-    pub refused: Vec<(TopicId, u64, String)>,
-    /// Topics whose staged log was moved into place.
-    pub moved: Vec<TopicId>,
-    /// Whether a restore was finished, now or before.
-    pub finished: bool,
-    /// Why finishing a restore was refused.
-    pub finish_refused: Option<String>,
-    pub failed: Vec<(Option<TopicId>, StorageError)>,
-}
-
-/// Whose outcomes the handover holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcomes {
-    Unknown,
-    /// Those of this operation alone, or none.
-    Of(Option<OperationId>),
-}
-
-/// How a batch was taken: stored, or found held already, and the end of
-/// its section if the batch reached it.
-struct Took {
-    held: bool,
-    ended: Option<log::End>,
-    /// Whether a staged log was moved into place.
-    moved: bool,
-}
-
-/// Why a batch was not taken.
-enum NotTaken {
-    Refused(String),
-    Storage(StorageError),
-}
-
-impl From<StorageError> for NotTaken {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
 impl<'a> Worker<'a> {
     const MAX_SAMPLE: u64 = 8 << 20;
 
@@ -260,7 +204,6 @@ impl<'a> Worker<'a> {
     pub fn new(
         logs: &'a mut dyn Logs,
         registry: &'a mut dyn RegistryRead,
-        batches: &'a mut dyn Batches,
         config: Config,
     ) -> Result<Self, RuleError> {
         Ok(Self {
@@ -272,15 +215,11 @@ impl<'a> Worker<'a> {
                 restoring: false,
                 stops: Stops::Unchecked,
             },
-            batches,
-            outcomes: Outcomes::Unknown,
             rules: RedactionRules::new(config.rules)?,
             failed_trainings: HashMap::new(),
             every: config.sync,
             backup_share: config.backup_share,
             synced: None,
-            busy: false,
-            storing: None,
             open: None,
             restored: HashMap::new(),
             moved: None,
@@ -288,44 +227,19 @@ impl<'a> Worker<'a> {
     }
 
     /// Does what the worker does between requests, at `now`: syncs if due,
-    /// and takes what is handed over, reporting both. Returns what it took,
-    /// for a worker that serves no front.
-    pub fn tick_alone(&mut self, now: Instant) -> Taken {
+    /// reporting what the sync did.
+    pub fn tick(&mut self, now: Instant) {
         if let Some(synced) = self.sync_at(now) {
             synced.report();
         }
-        let taken = self.take();
-        taken.report();
-        self.busy = !taken.stored.is_empty() || !taken.held.is_empty();
-        self.storing = (taken.failed.is_empty()
-            && matches!(
-                self.topics.seen.operation(),
-                Some(Operation::Unarchiving { .. } | Operation::Restore { .. })
-            ))
-        .then_some(now);
-        taken
     }
 
-    /// How often the worker looks for batches while a restore or an
-    /// unarchiving is in progress.
-    pub const STORING_TICK: Duration = Duration::from_millis(20);
-
-    /// Returns how soon after `now` the worker ticks again: when its next
-    /// sync is due, at once after a tick that stored or found a batch, and
-    /// [`STORING_TICK`](Self::STORING_TICK) after its last tick while a
-    /// restore or an unarchiving is in progress, unless the last tick failed.
+    /// Returns how soon after `now` the worker's next sync is due.
     #[must_use]
     pub fn next_tick(&self, now: Instant) -> Duration {
-        let sync = self.synced.map_or(Duration::ZERO, |synced| {
+        self.synced.map_or(Duration::ZERO, |synced| {
             (synced + self.every).saturating_duration_since(now)
-        });
-        if self.busy {
-            Duration::ZERO
-        } else if let Some(ticked) = self.storing {
-            sync.min((ticked + Self::STORING_TICK).saturating_duration_since(now))
-        } else {
-            sync
-        }
+        })
     }
 
     /// Runs the worker as the server's restore mode needs it: it creates no
@@ -434,229 +348,6 @@ impl<'a> Worker<'a> {
         }
         self.synced = Some(now);
         Some(self.sync())
-    }
-
-    /// Stores the batches handed over for the unarchiving or the restore in
-    /// progress, each topic's in order after the last one stored, records
-    /// each outcome, and finishes a restore once nothing else of it waits.
-    /// Removes the outcomes of every operation but the one in progress.
-    pub fn take(&mut self) -> Taken {
-        let mut taken = Taken::default();
-        if let Err(error) = self.topics.refresh() {
-            taken.failed.push((None, error));
-            return taken;
-        }
-        let operation = self.topics.seen.operation();
-        let keep = operation.map(Operation::id);
-        if self.outcomes != Outcomes::Of(keep) {
-            match self.batches.remove_outcomes(keep) {
-                Ok(()) => self.outcomes = Outcomes::Of(keep),
-                Err(error) => taken.failed.push((None, error)),
-            }
-        }
-        let Some(operation @ (Operation::Unarchiving { .. } | Operation::Restore { .. })) =
-            operation
-        else {
-            return taken;
-        };
-        let handed = match self.batches.list() {
-            Ok(handed) => handed,
-            Err(error) => {
-                taken.failed.push((None, error));
-                return taken;
-            }
-        };
-        let mut topics: Vec<TopicId> = handed
-            .iter()
-            .filter_map(|handed| match *handed {
-                Handed::Batch {
-                    operation: of,
-                    topic,
-                    ..
-                } if of == operation.id() => Some(topic),
-                _ => None,
-            })
-            .collect();
-        topics.dedup();
-        if let Operation::Unarchiving { topic, .. } = operation {
-            topics.retain(|&of| of == topic);
-        }
-        for topic in topics {
-            if let Err(error) = self.take_topic(operation, topic, &handed, &mut taken) {
-                taken.failed.push((Some(topic), error));
-            }
-        }
-        if let Operation::Restore { id } = operation
-            && let Err(error) = self.finish(
-                id,
-                handed.contains(&Handed::Finish { operation: id }),
-                &mut taken,
-            )
-        {
-            taken.failed.push((None, error));
-        }
-        taken
-    }
-
-    /// Takes the batches of `topic` among `handed` for `operation`.
-    fn take_topic(
-        &mut self,
-        operation: Operation,
-        topic: TopicId,
-        handed: &[Handed],
-        taken: &mut Taken,
-    ) -> Result<(), StorageError> {
-        let id = operation.id();
-        let mut next = match self.batches.outcome(id, Some(topic))? {
-            None => 0,
-            Some(Outcome::Stored { number, .. }) => number + 1,
-            Some(_) => return Ok(()),
-        };
-        for &handed in handed {
-            let Handed::Batch {
-                operation: of,
-                topic: from,
-                number,
-            } = handed
-            else {
-                continue;
-            };
-            if of != id || from != topic || number < next {
-                continue;
-            }
-            if number > next {
-                break;
-            }
-            let Some(batch) = self.batches.read(handed)? else {
-                break;
-            };
-            let outcome = if batch.operation != id || batch.topic != topic || batch.number != number
-            {
-                Err(NotTaken::Refused(
-                    "the batch is not the one its name says".into(),
-                ))
-            } else if let Operation::Unarchiving { end, .. } = operation {
-                self.topics.unarchive(batch, end)
-            } else {
-                self.topics.restore(batch)
-            };
-            match outcome {
-                Ok(took) => {
-                    if took.moved {
-                        taken.moved.push(topic);
-                    }
-                    let stored = Outcome::Stored {
-                        number,
-                        end: took.ended,
-                    };
-                    self.batches.record(id, Some(topic), &stored)?;
-                    if took.held {
-                        taken.held.push((topic, number));
-                    } else {
-                        taken.stored.push((topic, number));
-                    }
-                    next = number + 1;
-                }
-                Err(NotTaken::Refused(reason)) => {
-                    self.batches.record(
-                        id,
-                        Some(topic),
-                        &Outcome::Refused {
-                            number,
-                            reason: reason.clone(),
-                        },
-                    )?;
-                    taken.refused.push((topic, number, reason));
-                    break;
-                }
-                Err(NotTaken::Storage(error)) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    /// Finishes the restore `operation` if `asked` and no batch of it
-    /// waits: checks, in the registry read after the handover was listed,
-    /// that it is in progress with its replay ended, then that every topic the registry marks live
-    /// has a log that ends at the end its section named, and records the
-    /// outcome.
-    /// Reports a restore finished before as finished again.
-    fn finish(
-        &mut self,
-        operation: OperationId,
-        asked: bool,
-        taken: &mut Taken,
-    ) -> Result<(), StorageError> {
-        match self.batches.outcome(operation, None)? {
-            Some(Outcome::Finished) => {
-                taken.finished = true;
-                return Ok(());
-            }
-            Some(_) => return Ok(()),
-            None if !asked => return Ok(()),
-            None => {}
-        }
-        let waiting =
-            self.batches.list()?.into_iter().any(
-                |handed| matches!(handed, Handed::Batch { operation: of, .. } if of == operation),
-            );
-        if waiting {
-            return Ok(());
-        }
-        self.topics.refresh()?;
-        let refusal = if !self.topics.restoring {
-            Some("the server is not in restore mode".to_owned())
-        } else if self.topics.seen.operation() != Some(Operation::Restore { id: operation }) {
-            Some("no restore is in progress".to_owned())
-        } else if !self.topics.replay_ended(operation) {
-            Some("the restore's replay has not ended".to_owned())
-        } else {
-            self.unfinished(operation)?
-        };
-        let outcome = match refusal {
-            None => Outcome::Finished,
-            Some(reason) => Outcome::FinishRefused { reason },
-        };
-        self.batches.record(operation, None, &outcome)?;
-        match outcome {
-            Outcome::FinishRefused { reason } => taken.finish_refused = Some(reason),
-            _ => taken.finished = true,
-        }
-        Ok(())
-    }
-
-    /// Returns why the restore `operation` is not done, if it is not: a live
-    /// topic without a section stored to its end. Makes the log of each live
-    /// topic durable once it finds it done.
-    fn unfinished(&mut self, operation: OperationId) -> Result<Option<String>, StorageError> {
-        let live: Vec<TopicId> = self
-            .topics
-            .seen
-            .topics()
-            .filter(|topic| topic.is_live())
-            .map(|topic| topic.id)
-            .collect();
-        for topic in live {
-            let Some(Outcome::Stored { end: Some(end), .. }) =
-                self.batches.outcome(operation, Some(topic))?
-            else {
-                return Ok(Some(format!(
-                    "topic {} has no section stored to its end",
-                    hex::encode(topic.0)
-                )));
-            };
-            let done = match self.topics.logs.log(topic)? {
-                Some(log) if log.end()? == end => log,
-                _ => {
-                    return Ok(Some(format!(
-                        "the log of topic {} does not end where its section did",
-                        hex::encode(topic.0)
-                    )));
-                }
-            };
-            done.sync()?;
-        }
-        Ok(None)
     }
 }
 
@@ -855,117 +546,6 @@ impl Topics<'_> {
             })
     }
 
-    /// Stores `batch` of an unarchiving into its topic's staged log, made
-    /// anew for the section's first batch, and at the section's end moves
-    /// that log into place if it ends at `archived`, or removes it. A last
-    /// batch whose log is in place already, at that end and not stopped,
-    /// was moved before its outcome was recorded; an archived log left in
-    /// place is stopped, and is replaced.
-    fn unarchive(&mut self, batch: Batch, archived: End) -> Result<Took, NotTaken> {
-        let topic = batch.topic;
-        if batch.end.is_some_and(|end| end == archived)
-            && self.logs.staged_topics()?.binary_search(&topic).is_err()
-            && let Some(log) = self.logs.log(topic)?
-            && log.end()? == archived
-            && log.stopped()?.is_none()
-        {
-            return Ok(Took {
-                held: true,
-                ended: Some(archived),
-                moved: false,
-            });
-        }
-        let end = batch.end;
-        if batch.number == 0 {
-            self.logs.remove_staged(topic)?;
-        }
-        let (held, ended) = Self::store(self.logs.staged(topic)?, batch)?;
-        let Some(end) = end else {
-            return Ok(Took {
-                held,
-                ended: None,
-                moved: false,
-            });
-        };
-        if ended == end && end == archived {
-            self.logs.move_staged(topic)?;
-            Ok(Took {
-                held,
-                ended: Some(end),
-                moved: true,
-            })
-        } else {
-            self.logs.remove_staged(topic)?;
-            Err(NotTaken::Refused(format!(
-                "the section ends at LSN {}, not at the LSN and topic chain the topic was \
-                 archived at, LSN {}",
-                ended.lsn.0, archived.lsn.0
-            )))
-        }
-    }
-
-    /// Stores `batch` of a restore into its topic's log, creating the log
-    /// with the section's first batch.
-    fn restore(&mut self, batch: Batch) -> Result<Took, NotTaken> {
-        if !self.restoring {
-            return Err(NotTaken::Refused(
-                "the server is not in restore mode".into(),
-            ));
-        }
-        let topic = batch.topic;
-        if !self.seen.topic(topic).is_some_and(Topic::is_live) {
-            return Err(NotTaken::Refused("the topic is not live".into()));
-        }
-        let end = batch.end;
-        let (held, ended) = match self.logs.log(topic)? {
-            Some(log) => Self::store(log, batch)?,
-            None if batch.number == 0 => Self::store(self.logs.create(topic)?, batch)?,
-            None => {
-                return Err(NotTaken::Refused(
-                    "the topic has no log for the batch to continue".into(),
-                ));
-            }
-        };
-        match end {
-            Some(end) if end != ended => Err(NotTaken::Refused(format!(
-                "the section ends at LSN {}, not at the LSN and topic chain it names, LSN {}",
-                ended.lsn.0, end.lsn.0
-            ))),
-            end => Ok(Took {
-                held,
-                ended: end,
-                moved: false,
-            }),
-        }
-    }
-
-    /// Stores `batch` in `log` if the log ends where the batch continues,
-    /// takes it as held if the log ends its entries past that, and refuses
-    /// it otherwise. Returns whether it was held, and where the log ends.
-    fn store(log: &mut dyn LogWrite, batch: Batch) -> Result<(bool, log::End), NotTaken> {
-        let ended = log.end()?;
-        let (held, ended) = if ended == batch.after {
-            let ended = if batch.entries.is_empty() {
-                ended
-            } else {
-                log.restore(batch.after, batch.entries)
-                    .map_err(|error| match error {
-                        section::RestoreError::Storage(error) => NotTaken::Storage(error),
-                        refused => NotTaken::Refused(refused.to_string()),
-                    })?
-            };
-            (false, ended)
-        } else if ended.lsn.0.checked_sub(batch.after.lsn.0) == Some(batch.entries.len() as u64) {
-            (true, ended)
-        } else {
-            return Err(NotTaken::Refused(format!(
-                "the log ends at LSN {}, not at LSN {} that the batch continues",
-                ended.lsn.0, batch.after.lsn.0
-            )));
-        };
-        Ok((held, ended))
-    }
-
     fn not_live(&self, topic: TopicId) -> bool {
         self.seen.topic(topic).is_some_and(|topic| !topic.is_live())
     }
@@ -1041,30 +621,6 @@ impl Synced {
     }
 }
 
-impl Taken {
-    fn report(&self) {
-        for (topic, number) in &self.stored {
-            debug!(?topic, number, "stored a batch");
-        }
-        for (topic, number) in &self.held {
-            info!(?topic, number, "the log held a batch already");
-        }
-        for (topic, number, reason) in &self.refused {
-            warn!(?topic, number, reason, "refused a batch");
-        }
-        for topic in &self.moved {
-            info!(?topic, "moved the unarchived log into place");
-        }
-        for (topic, error) in &self.failed {
-            if let Some(topic) = topic {
-                warn!(?topic, %error, "storing a batch failed");
-            } else {
-                warn!(%error, "taking the batches failed");
-            }
-        }
-    }
-}
-
 /// A worker serving its front, and the backup server outside restore mode,
 /// as [`Worker::serving`] returns it.
 pub struct Serving<'w, 'a> {
@@ -1111,7 +667,7 @@ impl backup::Service for Serving<'_, '_> {
 
 impl Tick for Serving<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        self.worker.tick_alone(now);
+        self.worker.tick(now);
         Ok(())
     }
 
@@ -1153,9 +709,7 @@ impl backup::Service for Restoring<'_, '_> {
 
 impl Tick for Restoring<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        if let Some(synced) = self.worker.sync_at(now) {
-            synced.report();
-        }
+        self.worker.tick(now);
         Ok(())
     }
 

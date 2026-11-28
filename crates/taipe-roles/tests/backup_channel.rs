@@ -20,7 +20,6 @@ use taipe_core::registry::{
     RegistryRead, RegistryWrite,
 };
 use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
-use taipe_roles::handover::{Batch, Handover, MemoryHandover, Outcomes};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
     self, BackupShare, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
@@ -196,9 +195,8 @@ fn a_restore_section_stored_in_several_calls_ends_at_its_end_with_the_trainable_
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let section = Section {
@@ -233,8 +231,7 @@ fn an_unarchiving_section_stored_in_several_calls_is_moved_into_place() {
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -260,9 +257,8 @@ fn a_restore_section_ending_elsewhere_is_refused_and_holds_no_end() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let all = entries(&source);
@@ -307,8 +303,7 @@ fn an_unarchiving_section_ending_elsewhere_is_refused_and_its_staged_log_dropped
         let registry = unarchiving(end(&source));
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
         let section = Section {
             topic: TOPIC,
             end: named,
@@ -350,9 +345,8 @@ fn a_call_naming_an_operation_not_in_progress_is_refused_and_stores_nothing() {
     for registry in [restoring(), MemoryRegistry::new()] {
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
         let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
         let mut serving = worker.serving_restore(&mut marker);
@@ -371,9 +365,8 @@ fn a_continuing_call_naming_another_operation_is_refused_and_ends_the_section() 
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let section = Section {
@@ -401,9 +394,8 @@ fn a_call_that_opens_no_section_and_continues_none_is_refused() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
 
@@ -425,8 +417,7 @@ fn an_unarchivings_call_for_another_topic_is_refused() {
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let stored = worker
         .serving(&KEYS, CEILING)
@@ -455,8 +446,7 @@ fn a_backup_or_an_archiving_stores_no_section() {
         registry.begin(operation).unwrap();
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
         let stored = worker
             .serving(&KEYS, CEILING)
@@ -477,9 +467,8 @@ fn a_restore_section_opens_no_log_for_a_topic_that_is_not_live() {
         .unwrap();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let log = Log::start();
 
     let stored = worker
@@ -503,9 +492,8 @@ fn a_restore_section_sent_twice_leaves_the_first_in_the_log_and_to_finish() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let mut serving = worker.serving_restore(&mut marker);
     for call in [
         calls(
@@ -550,8 +538,7 @@ fn a_worker_serving_its_front_stores_no_restore_section() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let stored = worker
         .serving(&KEYS, CEILING)
@@ -568,8 +555,7 @@ fn a_sections_first_call_starts_its_staged_log_afresh() {
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -639,9 +625,8 @@ fn finishing_is_refused_while_a_live_topic_has_no_section_stored() {
         );
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
         let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
         let mut serving = worker.serving_restore(&mut marker);
@@ -672,9 +657,8 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let mut serving = worker.serving_restore(&mut marker);
@@ -717,12 +701,11 @@ fn finishing_answers_finished_once_the_markers_removal_is_durable() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = Marker {
         failing_syncs: 2,
         ..marked()
     };
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let mut serving = worker.serving_restore(&mut marker);
@@ -754,6 +737,57 @@ fn finishing_answers_finished_once_the_markers_removal_is_durable() {
     assert!(marker.durable);
 }
 
+/// Logs that restore `more` into the next log looked up once it is set.
+struct Extended {
+    logs: MemoryLogs,
+    more: Rc<Cell<Option<Vec<section::Entry>>>>,
+}
+
+impl Logs for Extended {
+    fn log(&mut self, topic: TopicId) -> Result<Option<&mut dyn LogWrite>, StorageError> {
+        let Some(log) = Logs::log(&mut self.logs, topic)? else {
+            return Ok(None);
+        };
+        if let Some(more) = self.more.take() {
+            let after = log.end()?;
+            log.restore(after, more).unwrap();
+        }
+        Ok(Some(log))
+    }
+
+    fn create(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        Logs::create(&mut self.logs, topic)
+    }
+
+    fn close(&mut self, topic: TopicId) {
+        self.logs.close(topic);
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove(topic)
+    }
+
+    fn topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.topics()
+    }
+
+    fn staged(&mut self, topic: TopicId) -> Result<&mut dyn LogWrite, StorageError> {
+        self.logs.staged(topic)
+    }
+
+    fn move_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.move_staged(topic)
+    }
+
+    fn remove_staged(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.logs.remove_staged(topic)
+    }
+
+    fn staged_topics(&self) -> Result<Vec<TopicId>, StorageError> {
+        self.logs.staged_topics()
+    }
+}
+
 #[test]
 fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
     let source = source(20);
@@ -764,12 +798,14 @@ fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
         end: end(&stored),
     };
     let registry = restoring();
-    let mut logs = MemoryLogs::default();
+    let more = Rc::new(Cell::new(None));
+    let mut logs = Extended {
+        logs: MemoryLogs::default(),
+        more: Rc::clone(&more),
+    };
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut putting = handover.clone();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let mut serving = worker.serving_restore(&mut marker);
     for call in [
         calls(RESTORE, section, &all[..10], 4),
@@ -779,17 +815,7 @@ fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
     {
         serving.store(call).unwrap();
     }
-    putting
-        .put(&Batch {
-            operation: RESTORE,
-            topic: TOPIC,
-            number: 0,
-            after: section.end,
-            entries: all[10..].to_vec(),
-            end: None,
-        })
-        .unwrap();
-    assert_eq!(worker.tick_alone(Instant::now()).stored, [(TOPIC, 0)]);
+    more.set(Some(all[10..].to_vec()));
 
     let finished = worker
         .serving_restore(&mut marker)
@@ -814,11 +840,10 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
     };
     let registry = restoring();
     let mut logs = MemoryLogs::default();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
     {
         let mut reader = registry.reader();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
         let mut serving = worker.serving_restore(&mut marker);
@@ -832,7 +857,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         }
     }
     let mut reader = registry.reader();
-    let mut restarted = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut restarted = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
 
@@ -854,9 +879,8 @@ fn finishing_is_refused_until_the_replay_ended() {
     registry.begin(Operation::Restore { id: RESTORE }).unwrap();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let mut serving = worker.serving_restore(&mut marker);
@@ -898,12 +922,11 @@ fn a_fresh_worker_answers_the_restore_in_progress_finished_once_its_marker_is_go
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = Marker {
         present: false,
         ..marked()
     };
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
 
@@ -934,8 +957,7 @@ fn finishing_whose_registry_read_fails_leaves_the_marker() {
         failing: Rc::clone(&failing),
     };
     let mut logs = MemoryLogs::default();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     for present in [true, false] {
@@ -968,9 +990,8 @@ fn no_store_changes_a_log_once_the_restore_finished() {
     registry.begin(Operation::Restore { id: RESTORE }).unwrap();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let third = Section {
@@ -1019,8 +1040,7 @@ fn a_worker_outside_restore_mode_answers_a_restore_finished() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let finished = worker
         .serving(&KEYS, CEILING)
@@ -1043,8 +1063,7 @@ fn a_staged_log_trains_and_keeps_its_dictionary_in_place() {
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -1090,9 +1109,8 @@ fn a_restored_log_trains_and_a_training_of_no_stored_log_is_refused() {
     let registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
     let mut serving = worker.serving_restore(&mut marker);
@@ -1141,8 +1159,7 @@ fn a_training_outside_a_restore_or_an_unarchiving_of_its_topic_is_refused() {
         let mut logs = MemoryLogs::default();
         logs.create(TOPIC);
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
         let trained = Service::train(&mut worker.serving(&KEYS, CEILING), train(0));
 
@@ -1192,9 +1209,8 @@ async fn a_restore_is_stored_and_finished_over_the_backup_channel() {
         let registry = restoring();
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
         let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config())
+        let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
         let mut server = Server::new(&SystemClock);
@@ -1268,8 +1284,7 @@ async fn a_serving_worker_stores_over_the_backup_channel_bound_beside_the_fronts
         let registry = unarchiving(archived);
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
         let (front_share, backup_share) = Share::split(0.5).unwrap();
         let mut server = Server::new(&SystemClock);
         server
@@ -1313,8 +1328,7 @@ fn a_backup_train_trains_the_unarchived_log_in_place_until_the_commit() {
     let mut registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -1347,8 +1361,7 @@ fn a_failed_training_of_a_staged_log_holds_back_neither_its_next_staged_log_nor_
         let registry = unarchiving(end(&source));
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
         let mut serving = worker.serving(&KEYS, CEILING);
         let staged = Store {
             operation: UNARCHIVING,
@@ -1400,9 +1413,8 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
         let mut logs = MemoryLogs::default();
         push(logs.create(TOPIC), &stream(1, "a"), "h", &records(0, 800));
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
         let mut marker = marked();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
         let trained = if restoring {
             worker = worker.restoring();
@@ -1423,20 +1435,7 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
 }
 
 #[test]
-fn a_restoring_worker_syncs_at_its_ticks_and_takes_nothing_handed_over() {
-    let source = source(10);
-    let mut handover = MemoryHandover::default();
-    handover
-        .put(&Batch {
-            operation: RESTORE,
-            topic: TOPIC,
-            number: 0,
-            after: End::start(TOPIC),
-            entries: entries(&source),
-            end: Some(end(&source)),
-        })
-        .unwrap();
-    let outcomes = handover.clone();
+fn a_restoring_worker_syncs_at_its_ticks() {
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -1452,7 +1451,7 @@ fn a_restoring_worker_syncs_at_its_ticks_and_takes_nothing_handed_over() {
             sync: Duration::from_millis(10),
             ..config()
         };
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, often).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, often).unwrap();
         let mut server = Server::new(&SystemClock);
         server
             .channel::<Backup>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX_FRAME)
@@ -1464,16 +1463,8 @@ fn a_restoring_worker_syncs_at_its_ticks_and_takes_nothing_handed_over() {
         assert!(Instant::now() < deadline, "the worker ticks in time");
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(outcomes.outcome(RESTORE, Some(TOPIC)).unwrap(), None);
-    assert_eq!(handed_batches(&outcomes), 1, "the batch waits untaken");
     drop(ours);
     served();
-}
-
-fn handed_batches(handover: &MemoryHandover) -> usize {
-    taipe_roles::handover::Batches::list(handover)
-        .unwrap()
-        .len()
 }
 
 /// Reads `reader`, counting each read.
@@ -1500,8 +1491,7 @@ fn a_backup_train_trains_no_log_of_another_unarchiving_of_its_topic() {
         let mut registry = unarchiving(end(&source));
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
-        let mut handover = MemoryHandover::default();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+        let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
         let mut serving = worker.serving(&KEYS, CEILING);
         serving
             .store(Store {
@@ -1537,8 +1527,7 @@ fn a_call_with_an_entry_its_log_refuses_ends_its_section_and_a_new_opening_is_ta
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -1577,9 +1566,8 @@ fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
     let mut registry = restoring();
     let mut logs = MemoryLogs::default();
     let mut reader = registry.reader();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let section = Section {
         topic: TOPIC,
         end: end(&source),
@@ -1592,7 +1580,7 @@ fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
     registry
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
-    assert_eq!(worker.tick_alone(Instant::now()).failed.len(), 0);
+    assert_eq!(worker.sync().removed, [TOPIC]);
 
     let stored = worker.serving_restore(&mut marker).store(cut.remove(0));
 
@@ -1624,9 +1612,8 @@ fn a_store_failed_mid_section_leaves_the_section_unended_and_the_restore_unfinis
         failing: Rc::clone(&failing),
     };
     let mut logs = MemoryLogs::default();
-    let mut handover = MemoryHandover::default();
     let mut marker = marked();
-    let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, config()).unwrap();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let mut serving = worker.serving_restore(&mut marker);
     serving
         .store(calls(RESTORE, whole(OTHER), &[], 1).remove(0))

@@ -18,7 +18,7 @@ use crate::Unchecked;
 
 pub use worker::{
     BackupShare, BackupShareError, Channels, Config, Peer, RestoreMarker, Restoring, ServeError,
-    Serving, Synced, Taken, Worker,
+    Serving, Synced, Worker,
 };
 
 /// The channel between the ingest front and the ingest worker.

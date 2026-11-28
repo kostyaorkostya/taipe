@@ -14,7 +14,6 @@ use taipe_proto::backup::v1::{Record, record};
 use taipe_roles::backup::{
     Answer, Backup, Batching, Channel, Connection, Finishing, InFlight, Next, RequestId, Storing,
 };
-use taipe_roles::handover::MemoryHandover;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Ended, Request, Store, Stored};
 use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Train, TrainError, Worker};
 use taipe_wire::admin::Reason;
@@ -1170,12 +1169,11 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         .unwrap();
     registry.end_replay().unwrap();
     let mut logs = MemoryLogs::default();
-    let mut handover = MemoryHandover::default();
     let mut marker = Marker(true);
     let now = Instant::now();
     {
         let mut reader = registry.reader();
-        let mut worker = Worker::new(&mut logs, &mut reader, &mut handover, worker_config())
+        let mut worker = Worker::new(&mut logs, &mut reader, worker_config())
             .unwrap()
             .restoring();
         let mut service = worker.serving_restore(&mut marker);
@@ -1186,7 +1184,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         );
     }
     let mut reader = registry.reader();
-    let mut restarted = Worker::new(&mut logs, &mut reader, &mut handover, worker_config())
+    let mut restarted = Worker::new(&mut logs, &mut reader, worker_config())
         .unwrap()
         .restoring();
     let mut service = restarted.serving_restore(&mut marker);

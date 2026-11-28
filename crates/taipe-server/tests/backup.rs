@@ -539,7 +539,6 @@ fn still_archived(dir: &Path) {
         fs::read_dir(data.join("logs"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name != ".outcomes")
             .collect()
     };
     wait_for(|| left().is_empty(), "no log left");
