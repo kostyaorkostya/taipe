@@ -313,8 +313,13 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   and as many fenced ones finishing what their ACL server answered before
   the fencing, but not the fenced ones it cuts short, which it holds for
   at most 200 ms each; its connections' buffers for the query front; a
-  batch and a line for the indexer and the verifier; and 8 MiB a lane for
-  the query worker.
+  batch and a line for the indexer and the verifier; 8 MiB a lane for
+  the query worker; and for the backup server, twice
+  `backup.in_flight_bytes`, or twice the longest store call if that is
+  more, for the calls the ingest worker has not read, and beside them the
+  larger of a read, 4 MiB of entries and a line, and a store, two calls of
+  `backup.batch_bytes`, or of one entry that passes it alone, and a
+  record.
 - A limit set below a floor, or floors past the server's limit, stop the
   starter. Floors past the host's memory are reported.
 - The ingest worker's floor is also protected from reclaim
