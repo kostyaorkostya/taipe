@@ -1896,3 +1896,189 @@ fn a_store_failed_past_its_end_is_not_stopped_at_once_for_a_training_not_yet_sen
         Some(Err(Failure::Refused("no".into())))
     );
 }
+
+/// Returns the number of entries in each call of a section of `entries`,
+/// cut as the batch rule says: before the entry that would take the call
+/// past `batch_bytes`, unless the call holds no entry yet.
+fn cut_as_the_rule_says(
+    entries: &[taipe_core::log::section::Entry],
+    section: Section,
+    batch_bytes: u64,
+) -> Vec<usize> {
+    let call = |opens: bool, entries: &[taipe_core::log::section::Entry]| {
+        InFlight::encoded_len(&Request::Store(Store {
+            operation: OPERATION,
+            opens: opens.then_some(section),
+            entries: entries.to_vec(),
+            ends: false,
+        }))
+    };
+    let mut counts = Vec::new();
+    let mut start = 0;
+    for end in 1..=entries.len() {
+        if end - 1 > start && call(counts.is_empty(), &entries[start..end]) > batch_bytes {
+            counts.push(end - 1 - start);
+            start = end - 1;
+        }
+    }
+    counts.push(entries.len() - start);
+    counts
+}
+
+#[test]
+fn a_batch_is_cut_exactly_where_its_encoded_call_would_pass_batch_bytes() {
+    let (records, section) = section(TOPIC, 200, 12);
+    let entries: Vec<taipe_core::log::section::Entry> = records[..200]
+        .iter()
+        .map(|record| match &record.body {
+            Some(record::Body::Entry(entry)) => {
+                taipe_core::log::section::Entry::from_record(entry.clone()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let exactly = |count: usize| {
+        InFlight::encoded_len(&Request::Store(Store {
+            operation: OPERATION,
+            opens: Some(section),
+            entries: entries[..count].to_vec(),
+            ends: false,
+        }))
+    };
+    let now = Instant::now();
+    for count in [3, 127, 128, 129, 150] {
+        for batch_bytes in [exactly(count) - 1, exactly(count), exactly(count) + 1] {
+            let batching = Batching {
+                batch_bytes,
+                in_flight_bytes: 1 << 30,
+            };
+            let mut run = Run::new(batching, records.clone(), section, now);
+            run.step(now);
+            let calls = stores(&run.channel);
+            let counts: Vec<usize> = calls.iter().map(|call| call.entries.len()).collect();
+            assert_eq!(
+                counts,
+                cut_as_the_rule_says(&entries, section, batch_bytes),
+                "{count} entries, {batch_bytes} bytes"
+            );
+            if batch_bytes == exactly(count) {
+                assert_eq!(counts[0], count, "a call of exactly batch_bytes is kept");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bytes_in_flight_are_those_of_the_calls_handed_over_and_not_answered() {
+    let now = Instant::now();
+    let mut run = filled(now);
+    run.step(now);
+    let sent: Vec<u64> = run
+        .channel
+        .calls
+        .iter()
+        .map(InFlight::encoded_len)
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(run.in_flight.bytes(), sent.iter().sum::<u64>());
+    run.channel.answer_next(0);
+    run.in_flight.take(&mut run.channel, now);
+    assert_eq!(run.in_flight.bytes(), sent[1]);
+}
+
+/// Readies, hands over and answers a store of `TOPIC` that opens no
+/// section, answered with `trainable` bytes and `ended`.
+fn answer_a_store(
+    in_flight: &mut InFlight,
+    channel: &mut Fake,
+    trainable: u64,
+    ended: Option<Ended>,
+    now: Instant,
+) {
+    let id = in_flight.request_id();
+    let store = Store {
+        operation: OPERATION,
+        opens: None,
+        entries: Vec::new(),
+        ends: ended.is_some(),
+    };
+    in_flight.ready(Request::Store(store), Some(id), Some(TOPIC));
+    in_flight.send(channel).unwrap();
+    channel.answer(stored(trainable, ended));
+    in_flight.take(channel, now);
+    in_flight.send(channel).unwrap();
+}
+
+#[test]
+fn a_log_moved_into_place_forgets_its_failed_training_and_a_restored_one_does_not() {
+    for (ended, trains) in [(Ended::InPlace, true), (Ended::Restored, false)] {
+        let now = Instant::now();
+        let mut in_flight = InFlight::new(Batching::default());
+        let mut channel = Fake::default();
+        answer_a_store(&mut in_flight, &mut channel, 300 * KIB, None, now);
+        assert_eq!(trains_sent(&channel), [TOPIC]);
+        channel.answer(Answer::Train(Ok(Err(TrainError::Refused(
+            "too alike".into(),
+        )))));
+        in_flight.take(&mut channel, now);
+        answer_a_store(&mut in_flight, &mut channel, 300 * KIB, Some(ended), now);
+        let expected = if trains {
+            vec![TOPIC, TOPIC]
+        } else {
+            vec![TOPIC]
+        };
+        assert_eq!(trains_sent(&channel), expected, "{ended:?}");
+    }
+}
+
+#[test]
+fn a_finish_given_up_before_its_call_is_handed_over_sends_no_call() {
+    let now = Instant::now();
+    let mut run = filled(now);
+    run.step(now);
+    assert!(run.in_flight.holds(run.storing.id()));
+    let id = run.in_flight.request_id();
+    let finishing = Finishing::new(id, OPERATION, &mut run.in_flight, now, TIMEOUT);
+    run.storing.abandon(&mut run.in_flight);
+    finishing.abandon(&mut run.in_flight);
+    run.channel.answer_next(0);
+    run.channel.answer_next(0);
+    run.in_flight.take(&mut run.channel, now);
+    run.in_flight.send(&mut run.channel).unwrap();
+    assert!(
+        !run.channel
+            .calls
+            .iter()
+            .any(|call| matches!(call, Request::Finish(_))),
+        "{:?}",
+        run.channel.calls
+    );
+}
+
+#[test]
+fn the_longest_call_covers_one_opening_a_section_at_the_last_lsn() {
+    let (records, _) = section(TOPIC, 1, 5000);
+    let Some(record::Body::Entry(entry)) = records[0].body.clone() else {
+        panic!("not an entry");
+    };
+    let entry = taipe_core::log::section::Entry::from_record(entry).unwrap();
+    let entry_bytes = postcard::experimental::serialized_size(&entry).unwrap() as u64;
+    let topic = TopicId([u8::MAX; 16]);
+    let call = InFlight::encoded_len(&Request::Store(Store {
+        operation: OperationId([u8::MAX; 16]),
+        opens: Some(Section {
+            topic,
+            end: taipe_core::log::End {
+                lsn: taipe_core::log::Lsn(u64::MAX),
+                ..taipe_core::log::End::start(topic)
+            },
+        }),
+        entries: vec![entry],
+        ends: true,
+    }));
+    let batching = Batching {
+        batch_bytes: 1024,
+        in_flight_bytes: 2048,
+    };
+    assert_eq!(batching.longest_call(entry_bytes), call);
+}
