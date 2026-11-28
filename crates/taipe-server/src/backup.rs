@@ -953,6 +953,77 @@ mod tests {
     }
 
     #[test]
+    fn the_backup_server_fails_a_store_the_ingest_worker_does_not_answer_at_30_s() {
+        let data = TempDir::new().unwrap();
+        let mut registry = taipe_sqlite::SqliteRegistry::open(data.path()).unwrap();
+        let created = Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+        registry
+            .begin(Operation::Restore { id: OPERATION })
+            .unwrap();
+        registry.end_replay().unwrap();
+        let path = data.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (arrived, called) = mpsc::channel();
+        let (wake, woken) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let hello = hello();
+            let mut buffer = vec![0; 64 << 10];
+            let mut taken = 0;
+            while taken <= hello.len() {
+                taken += theirs.read(&mut buffer).unwrap();
+            }
+            arrived.send(()).unwrap();
+            woken.recv().unwrap();
+            theirs.write_all(&hello[..hello.len() / 2]).unwrap();
+            while let Ok(1..) = theirs.read(&mut buffer) {}
+        });
+        let clock = std::sync::Arc::new(Ahead::default());
+        let (_stopper, stop) = UnixStream::pair().unwrap();
+        let at = data.path().to_owned();
+        let serving = clock.clone();
+        thread::spawn(move || {
+            let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            let batching = Batching::default();
+            backup(&at, &listener, worker, 1 << 20, batching, stop, &*serving)
+        });
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut sent = BackupClient::new(1 << 20);
+        let (records, section) = section();
+        sent.send(OPERATION, BackupRequest::StoreSection { section })
+            .unwrap();
+        for record in &records {
+            sent.send_record(record).unwrap();
+        }
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        called.recv_timeout(WITHIN).unwrap();
+
+        clock.advance(TIMEOUT.checked_sub(2 * SHORT).unwrap());
+        wake.send(()).unwrap();
+        client.set_read_timeout(Some(SHORT)).unwrap();
+        let early = client.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(early.kind(), io::ErrorKind::WouldBlock, "{early}");
+
+        client.set_read_timeout(Some(WITHIN)).unwrap();
+        let mut chunk = [0; 4096];
+        let answer = loop {
+            if let Some(Event::Answer { answer, .. }) = sent.next_event().unwrap() {
+                break answer;
+            }
+            let read = client.read(&mut chunk).unwrap();
+            assert_ne!(read, 0);
+            sent.push(&chunk[..read]);
+        };
+        assert_eq!(answer, Err(Failure::Unavailable));
+    }
+
+    #[test]
     fn a_store_whose_ingest_worker_goes_away_fails_as_unavailable_and_serving_waits_for_the_stop() {
         let registry = restoring();
         let mut served = served(&registry, LONG, |theirs| {
