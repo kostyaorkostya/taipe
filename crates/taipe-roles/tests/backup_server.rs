@@ -1391,6 +1391,7 @@ fn a_stop_while_a_finish_is_unanswered_answers_it_unavailable_at_the_hang_ups_en
     served.stop(now);
     let until = served.stop.unwrap();
     assert!(matches!(served.step(just_before(until)), Next::Wait { .. }));
+    assert_eq!(served.events(), [], "not answered before the hang-up's end");
     assert!(matches!(served.step(until), Next::Ended));
     let events = served.events();
     assert_eq!(answered(&events), [Err(Failure::Unavailable)]);
