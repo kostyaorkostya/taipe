@@ -13,7 +13,7 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Layout
 
-Everything is SQLite, under one data directory:
+Every database is SQLite, under one data directory:
 
 ```text
 control/registry/control.db      the control database
