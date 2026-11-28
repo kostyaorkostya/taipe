@@ -96,5 +96,4 @@ restoring an earlier backup or deleting the topic.
 ## Update, 2026-11-28
 
 The outcomes are gone: the backup server hands over to the ingest worker
-over its channel alone, and the ingest worker records nothing under
-`logs/.outcomes/` ([spec/backup.md](../spec/backup.md)).
+over its channel alone ([spec/backup.md](../spec/backup.md)).
