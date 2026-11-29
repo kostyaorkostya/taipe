@@ -32,8 +32,10 @@ A power loss or kernel crash can roll back the newest commits
 alone therefore does not identify an entry outside the log's database.
 
 - Every reference held outside the log's database (an index's checkpoint,
-  a hit, a cursor) carries the topic chain at its LSN and is checked on
-  use. A mismatch means the log no longer agrees with what the holder saw.
+  a cursor) carries the topic chain at its LSN and is checked on use. A
+  mismatch means the log no longer agrees with what the holder saw. An
+  entry reference holds only the beginning of a topic chain, and the
+  checkpoint it resolves to is checked so.
 - Agreement at LSN k implies agreement at every earlier LSN, so a holder
   with its own record of the topic chain at the LSNs it saw finds the last
   agreeing LSN by binary search.
@@ -329,6 +331,9 @@ this contract, except for training:
   seq, without the bytes they keep.
 - `topic` returns the id of the topic the log was made for, whose seed
   `topic_chain` gives at LSN 0.
+- `chains_after` returns the topic chains of the entries after an LSN, in
+  LSN order, at most a given count, from one state of the log, as `read`
+  gives them for those entries.
 - `topic_chain` is described under [Topic chain](#topic-chain).
 
 ## Scrub
