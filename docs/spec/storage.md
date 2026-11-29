@@ -179,9 +179,14 @@ exactly one writing process
 ## Index database
 
 - An index can be dropped and rebuilt from its log at any time. Its
-  header holds the topic's seed and the parsers' version; a difference in
+  header holds the topic's id and the parsers' version; a difference in
   either empties it ([index.md](index.md)).
 - It keeps one checkpoint per entry applied.
+- A doc names its session and subagent by their rows' integer ids, and a
+  row holds its handle, unique in its table. A rewind checks each session
+  and subagent its deleted docs named for a doc left naming it, by an
+  index of `docs` that leads with that column, so its work follows the
+  docs it deletes.
 - A doc is unique by `(key_kind, key, n)`, which is what deduplicates
   copies: the first doc with a given doc key wins.
 - Docs are applied in `DocId` order and only the newest are ever removed,

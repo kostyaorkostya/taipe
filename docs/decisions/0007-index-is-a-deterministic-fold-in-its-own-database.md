@@ -26,3 +26,11 @@ the log's writer lock.
 
 [spec/index.md](../spec/index.md) states the fold and the parser contract;
 [ADR 0008](0008-a-database-pair-per-topic.md) covers the files.
+
+## Update, 2026-11-29
+
+An index's header holds its topic's id in place of the topic's seed, since
+the index derives session and subagent handles from the topic's id
+([ADR 0036](0036-sessions-and-subagents-named-by-derived-handles.md)). An
+index whose header holds another topic's id is emptied and built again,
+as one holding another topic's seed was.

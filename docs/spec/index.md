@@ -40,8 +40,10 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   tool result names only its invocation, so applying a `ToolOutput` without
   a tool takes the tool of the first stored `ToolCall` with the same
   `call`. If none is stored yet, the tool stays unknown.
-- `session` is the session the doc belongs to. A subagent's docs carry its
-  parent's session, and name the subagent in `agent`.
+- `session` is the session handle of the session the doc belongs to, and
+  `subagent` the subagent handle of the subagent that wrote it. A
+  subagent's docs carry its parent's session. A doc without a session has
+  no subagent, even when its record names one.
 - `ts` is when the event happened, in Unix milliseconds, when the record
   says.
 - `text` is what a search matches. It is not capped beyond the line
@@ -49,7 +51,41 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   its line.
 - A session, subagent, tool or call id longer than 128 bytes
   (`MAX_ID_BYTES`) is cut at a character boundary, for every harness
-  alike, so that a hit stays small whatever a record claims.
+  alike, so that a hit stays small whatever a record claims. Handles are
+  derived from the ids as cut.
+
+### Session and subagent handles
+
+A parser gives each doc the ids its harness gave the doc's session and
+subagent, with the entry's harness (`DocRef`). No field of a doc the index
+returns holds those ids: the index derives handles from them when it
+applies a batch, over the topic's id in its header. Log text that holds
+them, such as the raw text of a line that does not parse, is a doc's text
+like any other.
+
+- A session handle is the first 16 bytes of BLAKE3 key derivation with the
+  context `taipe session handle v1`, and a subagent handle the same with
+  the context `taipe subagent handle v1`, over these fields, in this
+  order, each prefixed with its length in bytes as a little-endian u32:
+
+  | Field | Encoding |
+  |---|---|
+  | topic | the topic's id, 16 bytes |
+  | harness | UTF-8 |
+  | session | the session's id, UTF-8 |
+  | subagent | the subagent's id, UTF-8; for a subagent handle only |
+
+- Equal fields give the same handle in every index of the topic, also
+  after a reset and a rebuild. The same ids under another topic or another
+  harness give another handle.
+- The known-answer test in `crates/taipe-core/src/index/handle.rs` fixes
+  both derivations with values computed outside this code; a change to the
+  encoding must fail it.
+- The index holds one row for each session handle and each subagent
+  handle that a doc it holds names, with the harness and the ids the
+  handle was derived from, and no other row. A doc skipped as a copy makes
+  no row. A rewind removes the rows that the docs it removes leave
+  unnamed, and a reset removes every row.
 
 ### Copies
 
@@ -102,25 +138,26 @@ the position.
 
 ### Header and recovery
 
-An index's header holds its topic's seed and the parsers'
-version (`VERSION` in `crates/taipe-parsers/src/lib.rs`). An index without
-a header has position LSN 0.
+An index's header holds its topic's id and the parsers' version
+(`VERSION` in `crates/taipe-parsers/src/lib.rs`); its checkpoint at LSN 0
+is the seed derived from that id. An index without a header has position
+LSN 0.
 
 The index is a database of its own, so a power loss can leave it ahead of
 the log. Before its first step on a topic, and again once another log
 took the place of the one it read, as an unarchive's does
 ([backup.md](backup.md)), the indexer recovers the index against the log:
 
-1. A missing header, another seed (another topic's log) or another
-   parsers' version empties the index and starts it over at LSN 0 under the
-   log's header.
+1. A missing header, another topic's id (another topic's log) or another
+   parsers' version empties the index and starts it over at LSN 0, under a
+   header with the log's topic and the parsers' version.
 2. If the log holds the index's position, with that topic chain at that
    LSN, indexing resumes there.
 3. Otherwise the indexer binary-searches the checkpoints for the last one
    the log agrees with and rewinds the index to it, dropping every
-   checkpoint and doc past it. Agreement at an LSN implies agreement at
-   every earlier one, so the search is sound. The rewind can land inside
-   what was one batch.
+   checkpoint and doc past it and the rows those docs alone named.
+   Agreement at an LSN implies agreement at every earlier one, so the
+   search is sound. The rewind can land inside what was one batch.
 
 A change to what any parser produces bumps the parsers' version, which
 rebuilds every index. Parsers never change the log, so an index can always

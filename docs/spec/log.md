@@ -327,6 +327,8 @@ this contract, except for training:
   exists.
 - `read_stream` returns the entries of one generation of one stream by
   seq, without the bytes they keep.
+- `topic` returns the id of the topic the log was made for, whose seed
+  `topic_chain` gives at LSN 0.
 - `topic_chain` is described under [Topic chain](#topic-chain).
 
 ## Scrub
