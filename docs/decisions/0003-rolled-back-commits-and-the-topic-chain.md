@@ -52,7 +52,7 @@ against the log's topic chain at the LSN it resolves to
 So `show` answers a reference with an error or with an entry whose topic
 chain begins with the reference, never with one whose chain does not.
 After a rollback, a reference to a rolled-back entry is refused as stale
-unless an entry stored after the rollback begins with the same letters,
-in which case it names that entry once the index has folded it; before
-that the answer is stale, while the index is ahead of the log, or not
-indexed.
+unless the topic chain of an entry stored after the rollback begins with
+the same letters, in which case it names that entry once the index has
+folded it; before that the answer is stale, while the index is ahead of
+the log, or not indexed.

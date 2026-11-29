@@ -173,10 +173,10 @@ docs are never named, and never make another entry's reference longer.
   with a topic chain that begins with the reference
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
   After a rollback, a reference to a rolled-back entry is refused as stale
-  unless an entry stored after the rollback begins with the same letters,
-  in which case it names that entry once the index has folded it; before
-  that it is refused as stale, while the index is ahead of the log, or as
-  not indexed.
+  unless the topic chain of an entry stored after the rollback begins with
+  the same letters, in which case it names that entry once the index has
+  folded it; before that it is refused as stale, while the index is ahead
+  of the log, or as not indexed.
 
 ## Hits
 

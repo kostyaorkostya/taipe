@@ -54,6 +54,6 @@ than a checked LSN
 The service still keeps nothing between requests. It still refuses a
 stale reference, and never answers with an entry whose topic chain does
 not begin with the reference; but after a rollback, a reference to a
-rolled-back entry names an entry stored after the rollback that begins
-with the same letters, once the index has folded it
+rolled-back entry names an entry stored after the rollback whose topic
+chain begins with the same letters, once the index has folded it
 ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)).

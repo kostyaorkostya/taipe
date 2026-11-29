@@ -34,9 +34,10 @@ what the index keeps for it.
   becomes a bound
   ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)): `show`
   answers only with an entry the log holds with a topic chain that begins
-  with the reference; after a rollback, a reference to a rolled-back entry is stale
-  unless an entry stored after the rollback begins with the same letters,
-  which it then names once the index has folded it.
+  with the reference; after a rollback, a reference to a rolled-back entry
+  is stale unless the topic chain of an entry stored after the rollback
+  begins with the same letters, and then names that entry once the index
+  has folded it.
 - The seed and the entries without docs never match a reference: there is
   nothing of them to show, and counting them would make a reference
   ambiguous for no reason an agent could see.
