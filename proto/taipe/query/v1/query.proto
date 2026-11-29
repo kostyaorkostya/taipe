@@ -174,7 +174,7 @@ message Snippet {
   repeated uint32 matches = 3;
 }
 
-// Asks for an entry a hit named, with entries of its stream's generation
+// Asks for the entry an entry reference names, with entries of its stream's generation
 // around it, each with the docs the index holds for it. Entries without
 // docs, such as metadata records and copies of records indexed under
 // another stream, are passed over and not counted; the context stops at an
@@ -277,13 +277,15 @@ message Failure {
     // The request breaks a rule that `detail` states, such as a cap, an
     // unknown enum value, or terms all too short to search for.
     REASON_INVALID = 4;
-    // The topic is not indexed yet. Also answers a search of a topic nothing
-    // was written to.
+    // The topic is not indexed yet, or its index has not reached an entry
+    // whose topic chain the entry reference is a prefix of, or is too far
+    // behind the log to tell. Also answers a search or a show of a topic
+    // nothing was written to.
     REASON_NOT_INDEXED = 5;
-    // The log or index no longer holds what the cursor or entry reference
-    // saw, after a rollback or a rebuild, or the log changed while the
-    // server read it. Also answers a cursor from a search of another order,
-    // an entry reference into a topic nothing was written to, and an item of
+    // The log or index no longer holds what the cursor saw, or no entry they
+    // both hold has a topic chain the entry reference is a prefix of, after
+    // a rollback or a rebuild, or the log changed while the server read it.
+    // Also answers a cursor from a search of another order, and an item of
     // `sessions` or `exclude_sessions` that no session the index holds starts
     // with.
     REASON_STALE = 6;
@@ -295,7 +297,9 @@ message Failure {
     // client waits `retry_after_ms`, then sends it again.
     REASON_BUSY = 8;
     // More than one session the index holds starts with an item of
-    // `sessions` or `exclude_sessions`, which `input` names.
+    // `sessions` or `exclude_sessions`, or more than one entry it holds docs
+    // for has a topic chain the entry reference is a prefix of; `input`
+    // names which.
     REASON_AMBIGUOUS = 9;
   }
   Reason reason = 1;
@@ -308,11 +312,12 @@ message Failure {
   // the failure is no one input's. A field the client does not know names no
   // input.
   Input input = 4;
-  // With `REASON_AMBIGUOUS`, up to 5 of the sessions whose handles start
-  // with the input, the first in the order of their handles.
+  // With `REASON_AMBIGUOUS`, up to 5 of the sessions or entries the input
+  // could name, the first in the index's order: by handle for sessions; by
+  // the first 4 bytes of the topic chain, then LSN, for entries.
   repeated Candidate candidates = 5;
-  // With `REASON_AMBIGUOUS`, more sessions than `candidates` start with the
-  // input.
+  // With `REASON_AMBIGUOUS`, the input could name more sessions or entries
+  // than `candidates` holds.
   bool more = 6;
 }
 
@@ -332,10 +337,11 @@ message Input {
   uint32 index = 2;
 }
 
-// A session an ambiguous input could name, by its newest doc.
+// A session or an entry an ambiguous input could name: a session by its
+// newest doc, an entry by its first doc.
 message Candidate {
-  // The session's handle as the server prints it, to send in place of the
-  // input.
+  // The session's handle or the entry's reference as the server prints it,
+  // to send in place of the input.
   string handle = 1;
   optional int64 ts_ms = 2;
   Kind kind = 3;
