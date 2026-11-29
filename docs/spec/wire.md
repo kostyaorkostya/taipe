@@ -430,12 +430,9 @@ An `End` with `FENCED` answers no request, and its tag is over:
   The server reads it as any other input.
 - A `Failure` leaves the connection open, since `search` and `read` are
   separate capabilities.
-- A failure that refuses one input names it: the cursor, or an item of
-  the sessions kept or excluded, by its place in its list. A client reads
-  an input it does not know as none.
-- `AMBIGUOUS` answers an input that more than one session starts with
-  ([search](search.md#sessions)). It carries up to 5 of them and whether
-  there are more.
+- A search refused as stale or ambiguous names the input it refuses
+  ([search](search.md#sessions)). A client reads an input it does not know
+  as none.
 - [search](search.md) states when a search budget starts counting.
 - Query connections are not fenced: several query CLIs share an identity.
 - A CLI past the cap on connections, in all or for its identity,

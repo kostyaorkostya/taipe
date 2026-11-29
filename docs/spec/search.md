@@ -88,27 +88,32 @@ their derivation is in [index.md](index.md)) are printed as hex digits,
 and a session is taken back as the start of its handle.
 
 - The server prints a handle in lowercase hex: the shortest start that no
-  other session's handle, or no other subagent's for a subagent handle,
-  begins with, never under 8 digits nor over the handle's 32. It is
-  computed in the read that fetches the doc or session it is printed for,
-  so a handle may print longer later than earlier.
-- A session in a search is the start of its handle: 1 to 32 hex digits,
-  upper case read as lower. Any other value is refused as invalid.
+  other handle of its table the index holds in that read begins with,
+  whatever the page's position, never under 8 digits nor over the
+  handle's 32. A session handle's table is the sessions, a subagent
+  handle's the subagents. It is computed in the read that fetches the doc
+  or session it is printed for, so a handle may print longer later than
+  earlier.
+- A search names a session by the start of its handle, in the form the
+  proto's `SearchRequest.sessions` states; any other value is refused as
+  invalid.
 - Each start resolves inside the search's read transaction, against the
-  sessions the index holds then, to the one session whose handle begins
-  with it. If none does, the search is refused as stale; if more than one
-  does, as ambiguous, with up to 5 of those sessions (`MAX_CANDIDATES`), in
-  the order of their handles, and whether more than 5 begin with it. At
-  most 6 sessions are read for a start.
+  sessions the index holds then, whatever the page's position, to the one
+  session whose handle begins with it. If none does, the search is
+  refused as stale; if more than one does, as ambiguous, offering the
+  first of those sessions in the order of their handles, as many as
+  `MAX_CANDIDATES`, and saying whether there are more. It reads at most
+  one session more than it offers.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
-- Each session offered for an ambiguous start is given as `sessions` lists
-  it, by its newest doc: its printed handle, that doc's time and kind, the
-  start of its text, at most `SNIPPET_BYTES` cut at a character boundary,
-  and the length of its text. The answer fits one wire message.
-- A refusal names the one input it refuses, the first that fails, in this
-  order: the sessions kept, each in order, then those excluded, then the
-  cursor.
+- Each session offered for an ambiguous start is given by its newest doc:
+  its printed handle, that doc's time and kind, the start of its text, at
+  most `SNIPPET_BYTES` cut at a character boundary, and the length of its
+  text. The answer fits one wire message.
+- A search refused as stale or ambiguous names the one input it refuses,
+  the first that fails, in this order: the sessions kept, each in order,
+  then those excluded, then the cursor. A search refused as invalid is
+  refused before any of them resolves, and names none.
 
 ## Pages and cursors
 
@@ -243,11 +248,10 @@ What it promises beyond the help text:
   cursor, with bytes in unpadded base64url (RFC 4648 §5). A session is its
   handle as the server printed it, or any start of it.
 - A session value that is empty, not hex digits, such as Claude Code's own
-  session id or an entry reference, or longer than 32 digits is refused
-  before sending, saying that `taipe sessions` lists sessions. A value of
-  hex digits alone given to `show` is refused before sending, saying that
-  it is not an entry reference and that a session handle goes to `taipe
-  session`.
+  session id or an entry reference, or longer than 32 digits is a command
+  line it refuses, saying that `taipe sessions` lists sessions. So is a
+  value of hex digits alone given to `show`, saying that it is not an
+  entry reference and that a session handle goes to `taipe session`.
 - The printed cursor wraps the server's bytes with a fingerprint of the
   search and the time range its first page resolved. A relative `--since`
   then means the same on every page, and a cursor passed to another search
@@ -271,15 +275,17 @@ What it promises beyond the help text:
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after a second. Every other
-  failure is a line on standard error saying what to do, such as
-  narrowing a search that ran past its search budget, which it does not
-  send again. The line is the CLI's own for the failure's reason, with
+  failure is reported on standard error by a line saying what to do, such
+  as narrowing a search that ran past its search budget, which it does
+  not send again. The line is the CLI's own for the failure's reason, with
   text from the server only from a failure whose `Mac` verified
   ([wire.md](wire.md)).
-- A session start refused as stale is named, with `taipe sessions` to
-  list sessions and that an index being rebuilt may not hold it yet. One
-  refused as ambiguous is named, and the sessions offered follow on
-  standard error, one a line, their text escaped as hit text is.
+- A session start refused as stale is named in that line, with `taipe
+  sessions` to list sessions and that an index being rebuilt may not hold
+  it yet. One refused as ambiguous is named in it, and each session
+  offered follows on standard error: its printed handle and its doc's
+  header on a line of their own, then its text indented beneath, escaped
+  as hit text is, so no line of log text starts where a header does.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
