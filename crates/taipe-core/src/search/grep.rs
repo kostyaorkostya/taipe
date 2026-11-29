@@ -134,4 +134,10 @@ mod tests {
     use crate::index::MemoryIndex;
 
     crate::search_conformance!(|| GrepSearch::new(MemoryIndex::new()));
+
+    mod index {
+        use super::{GrepSearch, MemoryIndex};
+
+        crate::index_conformance!(|| GrepSearch::new(MemoryIndex::new()));
+    }
 }

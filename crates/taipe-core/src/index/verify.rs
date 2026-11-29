@@ -671,6 +671,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_while_reading_rows_fails_the_check() {
+        let log = log_of(&SESSIONS);
+        let index = built(&log, &Skips::NONE);
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        let mut failed = 0;
+        for fail in 0.. {
+            let flaky = FlakyIndex::new(&index, fail, false);
+            match verifier.check(&log, &flaky, Lsn(0), Lsn(3), &()) {
+                Err(_) => failed += 1,
+                Ok(checked) => {
+                    assert_eq!(checked, Checked::at(Lsn(3)));
+                    break;
+                }
+            }
+        }
+        assert!(failed > 10, "{failed}");
+        assert!(verifier.rows(&FlakyIndex::new(&index, 0, false)).is_err());
+    }
+
+    #[test]
     fn a_failed_check_names_no_entry_on_the_heartbeat() {
         let log = log_of(&LINES);
         let index = built(&log, &Skips::NONE);

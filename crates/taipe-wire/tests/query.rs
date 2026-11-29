@@ -427,6 +427,35 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
 }
 
 #[test]
+fn every_failure_reads_back_as_it_was_sent() {
+    for failure in [
+        Failure::Unspecified,
+        Failure::Denied,
+        Failure::Unavailable,
+        Failure::Unsupported,
+        Failure::Invalid("why".to_owned()),
+        Failure::NotIndexed,
+        Failure::Stale(None),
+        Failure::Stale(Some(Input::After)),
+        Failure::Ambiguous {
+            input: Some(Input::Session(1)),
+            candidates: vec![Candidate {
+                handle: Printed("0d54d8fc".to_owned()),
+                ts: None,
+                kind: Kind::Thinking,
+                text: "t".to_owned(),
+                len: 1,
+            }],
+            more: true,
+        },
+        Failure::Deadline,
+        Failure::Busy { retry_after_ms: 7 },
+    ] {
+        assert_eq!(Failure::from(v1::Failure::from(failure.clone())), failure);
+    }
+}
+
+#[test]
 fn a_refused_input_this_build_does_not_know_names_no_input() {
     let failure = |reason: v1::failure::Reason, input| {
         Failure::from(v1::Failure {
