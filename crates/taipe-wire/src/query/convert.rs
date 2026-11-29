@@ -11,9 +11,9 @@ use taipe_core::search::{
     Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query,
     Shown, ShownDoc, ShownEntry, Snippet, TextPosition,
 };
-use taipe_proto::query::v1;
+use taipe_proto::query::v1::{self, failure};
 
-use super::{CursorBytes, SearchArgs, ShowArgs, Violation};
+use super::{CursorBytes, Failure, SearchArgs, ShowArgs, Violation};
 
 /// Converts a core type to the message the query protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -372,8 +372,41 @@ impl Wire for ShownDoc {
     }
 }
 
-/// The input a failure refuses; one of a field this build does not know is
-/// none.
+impl Wire for Failure {
+    type Message = v1::Failure;
+
+    fn into_wire(self) -> v1::Failure {
+        self.into()
+    }
+
+    fn from_wire(failure: v1::Failure) -> Result<Self, Violation> {
+        Ok(match failure::Reason::try_from(failure.reason) {
+            Ok(failure::Reason::Denied) => Self::Denied,
+            Ok(failure::Reason::Unavailable) => Self::Unavailable,
+            Ok(failure::Reason::Unsupported) => Self::Unsupported,
+            Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
+            Ok(failure::Reason::NotIndexed) => Self::NotIndexed,
+            Ok(failure::Reason::Stale) => Self::Stale(Option::<Input>::from_wire(failure.input)?),
+            Ok(failure::Reason::Ambiguous) => Self::Ambiguous {
+                input: Option::<Input>::from_wire(failure.input)?,
+                candidates: failure
+                    .candidates
+                    .into_iter()
+                    .map(Candidate::from_wire)
+                    .collect::<Result<_, _>>()?,
+                more: failure.more,
+            },
+            Ok(failure::Reason::Deadline) => Self::Deadline,
+            Ok(failure::Reason::Busy) => Self::Busy {
+                retry_after_ms: failure.retry_after_ms,
+            },
+            Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
+        })
+    }
+}
+
+/// The input a failure refuses, if any; an input naming a field this build
+/// does not know decodes as none.
 impl Wire for Option<Input> {
     type Message = Option<v1::Input>;
 
@@ -505,5 +538,79 @@ impl Wire for Kind {
             Ok(v1::Kind::Other) => Ok(Self::Other),
             Ok(v1::Kind::Unspecified) | Err(_) => Err(Violation::Kind(kind)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use taipe_core::index::{Kind, Printed};
+    use taipe_core::search::{Candidate, Input};
+    use taipe_proto::query::v1;
+
+    use super::Wire;
+    use crate::query::Failure;
+
+    #[test]
+    fn every_failure_reads_back_as_it_was_sent() {
+        for failure in [
+            Failure::Unspecified,
+            Failure::Denied,
+            Failure::Unavailable,
+            Failure::Unsupported,
+            Failure::Invalid("why".to_owned()),
+            Failure::NotIndexed,
+            Failure::Stale(None),
+            Failure::Stale(Some(Input::After)),
+            Failure::Ambiguous {
+                input: Some(Input::Session(1)),
+                candidates: vec![Candidate {
+                    handle: Printed("0d54d8fc".to_owned()),
+                    ts: None,
+                    kind: Kind::Thinking,
+                    text: "t".to_owned(),
+                    len: 1,
+                }],
+                more: true,
+            },
+            Failure::Deadline,
+            Failure::Busy { retry_after_ms: 7 },
+        ] {
+            assert_eq!(
+                Failure::from_wire(failure.clone().into_wire()).unwrap(),
+                failure
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_input_this_build_does_not_know_names_no_input() {
+        let failure = |reason: v1::failure::Reason, input| {
+            Failure::from_wire(v1::Failure {
+                reason: reason.into(),
+                input,
+                ..v1::Failure::default()
+            })
+            .unwrap()
+        };
+        let input = |field: i32, index| Some(v1::Input { field, index });
+        for reason in [v1::failure::Reason::Stale, v1::failure::Reason::Ambiguous] {
+            for unknown in [None, input(0, 0), input(4, 1), input(-1, 0)] {
+                let read = failure(reason, unknown);
+                assert!(
+                    matches!(
+                        read,
+                        Failure::Stale(None) | Failure::Ambiguous { input: None, .. }
+                    ),
+                    "{unknown:?}: {read:?}"
+                );
+            }
+        }
+        assert_eq!(
+            failure(
+                v1::failure::Reason::Stale,
+                input(v1::input::Field::Sessions.into(), u32::MAX)
+            ),
+            Failure::Stale(Some(Input::Session(u32::MAX as usize)))
+        );
     }
 }

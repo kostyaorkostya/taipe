@@ -211,35 +211,6 @@ impl From<Failure> for v1::Failure {
     }
 }
 
-impl From<v1::Failure> for Failure {
-    fn from(failure: v1::Failure) -> Self {
-        match failure::Reason::try_from(failure.reason) {
-            Ok(failure::Reason::Denied) => Self::Denied,
-            Ok(failure::Reason::Unavailable) => Self::Unavailable,
-            Ok(failure::Reason::Unsupported) => Self::Unsupported,
-            Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
-            Ok(failure::Reason::NotIndexed) => Self::NotIndexed,
-            Ok(failure::Reason::Stale) => {
-                Self::Stale(Option::<Input>::from_wire(failure.input).ok().flatten())
-            }
-            Ok(failure::Reason::Ambiguous) => Self::Ambiguous {
-                input: Option::<Input>::from_wire(failure.input).ok().flatten(),
-                candidates: failure
-                    .candidates
-                    .into_iter()
-                    .flat_map(Candidate::from_wire)
-                    .collect(),
-                more: failure.more,
-            },
-            Ok(failure::Reason::Deadline) => Self::Deadline,
-            Ok(failure::Reason::Busy) => Self::Busy {
-                retry_after_ms: failure.retry_after_ms,
-            },
-            Ok(failure::Reason::Unspecified) | Err(_) => Self::Unspecified,
-        }
-    }
-}
-
 impl From<Reason> for v1::End {
     fn from(reason: Reason) -> Self {
         let (reason, retry_after_ms) = match reason {

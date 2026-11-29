@@ -427,66 +427,6 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
 }
 
 #[test]
-fn every_failure_reads_back_as_it_was_sent() {
-    for failure in [
-        Failure::Unspecified,
-        Failure::Denied,
-        Failure::Unavailable,
-        Failure::Unsupported,
-        Failure::Invalid("why".to_owned()),
-        Failure::NotIndexed,
-        Failure::Stale(None),
-        Failure::Stale(Some(Input::After)),
-        Failure::Ambiguous {
-            input: Some(Input::Session(1)),
-            candidates: vec![Candidate {
-                handle: Printed("0d54d8fc".to_owned()),
-                ts: None,
-                kind: Kind::Thinking,
-                text: "t".to_owned(),
-                len: 1,
-            }],
-            more: true,
-        },
-        Failure::Deadline,
-        Failure::Busy { retry_after_ms: 7 },
-    ] {
-        assert_eq!(Failure::from(v1::Failure::from(failure.clone())), failure);
-    }
-}
-
-#[test]
-fn a_refused_input_this_build_does_not_know_names_no_input() {
-    let failure = |reason: v1::failure::Reason, input| {
-        Failure::from(v1::Failure {
-            reason: reason.into(),
-            input,
-            ..v1::Failure::default()
-        })
-    };
-    let input = |field: i32, index| Some(v1::Input { field, index });
-    for reason in [v1::failure::Reason::Stale, v1::failure::Reason::Ambiguous] {
-        for unknown in [None, input(0, 0), input(4, 1), input(-1, 0)] {
-            let read = failure(reason, unknown);
-            assert!(
-                matches!(
-                    read,
-                    Failure::Stale(None) | Failure::Ambiguous { input: None, .. }
-                ),
-                "{unknown:?}: {read:?}"
-            );
-        }
-    }
-    assert_eq!(
-        failure(
-            v1::failure::Reason::Stale,
-            input(v1::input::Field::Sessions.into(), u32::MAX)
-        ),
-        Failure::Stale(Some(Input::Session(u32::MAX as usize)))
-    );
-}
-
-#[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
     let first = client.search(&args(full_query())).unwrap();

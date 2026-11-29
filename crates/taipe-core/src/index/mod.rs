@@ -22,7 +22,6 @@ pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
-use crate::search::TimeKey;
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
 /// ones are cut at a character boundary.
@@ -383,6 +382,28 @@ impl UnknownName {
                 name: name.to_owned(),
                 known: variants.iter().copied().map(name_of).collect(),
             })
+    }
+}
+
+/// A doc's place in the time orders: its time, then its [`DocId`]. A doc
+/// without a time sorts as the earliest possible one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimeKey {
+    pub ts: Timestamp,
+    pub doc: DocId,
+}
+
+impl TimeKey {
+    /// The time of a doc that has none.
+    pub const UNDATED: Timestamp = Timestamp(i64::MIN);
+
+    #[must_use]
+    pub fn new(ts: Option<Timestamp>, doc: DocId) -> Self {
+        Self {
+            ts: ts.unwrap_or(Self::UNDATED),
+            doc,
+        }
     }
 }
 

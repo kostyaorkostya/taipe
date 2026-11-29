@@ -22,6 +22,7 @@ pub use show::{
     ShownEntry, TextPosition,
 };
 
+pub use crate::index::TimeKey;
 use crate::index::{
     Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp,
     UnknownName, VariantArray,
@@ -307,28 +308,6 @@ pub enum After {
     Rank(usize),
     Newest(TimeKey),
     Oldest(TimeKey),
-}
-
-/// A doc's place in the time orders: its time, then its [`DocId`]. A doc
-/// without a time sorts as the earliest possible one.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TimeKey {
-    pub ts: Timestamp,
-    pub doc: DocId,
-}
-
-impl TimeKey {
-    /// The time of a doc that has none.
-    pub const UNDATED: Timestamp = Timestamp(i64::MIN);
-
-    #[must_use]
-    pub fn new(ts: Option<Timestamp>, doc: DocId) -> Self {
-        Self {
-            ts: ts.unwrap_or(Self::UNDATED),
-            doc,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

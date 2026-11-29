@@ -291,7 +291,7 @@ impl QueryClient {
             },
             (Kind::Search, Some(query_response::Body::Failure(failure))) => Event::Search {
                 id,
-                answer: Err(failure.into()),
+                answer: Err(Failure::from_wire(failure)?),
             },
             (Kind::Show, Some(query_response::Body::Show(shown))) => Event::Show {
                 id,
@@ -299,7 +299,7 @@ impl QueryClient {
             },
             (Kind::Show, Some(query_response::Body::Failure(failure))) => Event::Show {
                 id,
-                answer: Err(failure.into()),
+                answer: Err(Failure::from_wire(failure)?),
             },
             _ => return Err(Violation::WrongKind { id }),
         };
