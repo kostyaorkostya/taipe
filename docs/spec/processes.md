@@ -767,6 +767,12 @@ reading them and writing nothing
   must have its first copy held earlier; a tool output's tool must be its
   own or that of the first tool call with its call held before it. The
   index's full-text rows are not checked.
+- The verifier derives a doc's session and subagent handles from the
+  log's topic, not from the index's header, and the index's rows for them
+  must hold that doc's harness and ids ([index.md](index.md)).
+- Once its check of an index reaches the index's position without a
+  checkpoint ending it, the verifier reads the session and subagent rows
+  that no doc names, and reports those it reads again in a second read.
 - An entry whose docs the index holds as a skip's placeholder is not
   parsed, nor one that holds nothing because its placeholder is a copy of
   an earlier skip's, as when a skipped line comes back in a rewritten
