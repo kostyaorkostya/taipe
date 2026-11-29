@@ -74,10 +74,6 @@ impl SqliteLog {
         Ok(log)
     }
 
-    pub fn topic(&self) -> TopicId {
-        self.db.topic()
-    }
-
     fn new(conn: Connection) -> Result<Self> {
         let db = LogDb::new(conn)?;
         let mut encoder = Encoder::new()?;

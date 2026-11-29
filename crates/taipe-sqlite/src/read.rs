@@ -50,10 +50,6 @@ impl LogDb {
         })
     }
 
-    pub fn topic(&self) -> TopicId {
-        self.topic
-    }
-
     pub fn conn(&self) -> &Connection {
         &self.conn
     }

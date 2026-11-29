@@ -50,10 +50,6 @@ impl SqliteReader {
         })
     }
 
-    pub fn topic(&self) -> TopicId {
-        self.db.topic()
-    }
-
     /// Returns a number that changes whenever another connection commits to
     /// the log.
     ///
