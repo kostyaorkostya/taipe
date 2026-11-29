@@ -5,10 +5,11 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use taipe_core::index::conformance::Parsed;
+use taipe_core::index::conformance::{Parsed, letters};
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, HandlePrefix, Header, IndexRead, IndexWrite,
-    Kind, MemoryIndex, Printed, SessionHandle, SessionRow, SubagentHandle, SubagentRow, Unnamed,
+    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, EntryResolution, HandlePrefix, Header,
+    IndexRead, IndexWrite, Kind, MemoryIndex, Printed, SessionHandle, SessionRow, SubagentHandle,
+    SubagentRow, Unnamed,
 };
 use taipe_core::log::conformance::RedactSecret;
 use taipe_core::log::section::{self, RestoreError};
@@ -432,10 +433,16 @@ fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Parsed {
     }
 }
 
+/// Returns a checkpoint at `lsn` whose topic chain shares its first 4 bytes
+/// with those of every third LSN, and its first 5 with those of every sixth,
+/// so that references print longer than 8 letters.
 fn checkpoint(lsn: u64) -> Checkpoint {
+    let mut chain = *Digest::of(&lsn.to_le_bytes()).as_bytes();
+    chain[..4].copy_from_slice(&[0, 0, 0, (lsn % 3) as u8]);
+    chain[4] = (lsn % 6) as u8;
     Checkpoint {
         lsn: Lsn(lsn),
-        topic_chain: Digest::of(&lsn.to_le_bytes()),
+        topic_chain: Digest::from_bytes(chain),
     }
 }
 
@@ -496,6 +503,10 @@ type Handles = (
     Vec<(SubagentHandle, Option<SubagentRow>, Option<Printed>)>,
 );
 
+/// What an index answers about the entries up to its position: each one's
+/// printed reference, and what prefixes of their references resolve to.
+type References = (Vec<Printed>, Vec<EntryResolution>);
+
 #[allow(clippy::type_complexity, reason = "a tuple of what to compare")]
 fn index_state(
     index: &dyn IndexWrite,
@@ -507,6 +518,7 @@ fn index_state(
     Unnamed,
     Vec<Vec<SessionHandle>>,
     Vec<Option<Vec<DocMeta>>>,
+    References,
 ) {
     let header = index.header().unwrap();
     let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
@@ -540,6 +552,20 @@ fn index_state(
         .collect();
     let position = index.position().unwrap();
     let entries: Vec<Checkpoint> = (1..=position.lsn.0).map(checkpoint).collect();
+    let printed = entries
+        .iter()
+        .map(|&entry| index.printed_entry(entry).unwrap())
+        .collect();
+    let mut prefixes: Vec<String> = "zyxwvutsrqponmlk".chars().map(String::from).collect();
+    prefixes.push("zzzzzzz".to_owned());
+    for entry in &entries {
+        let spelled = letters(&entry.topic_chain);
+        prefixes.extend([8, 9, 10, 64].map(|len| spelled[..len].to_owned()));
+    }
+    let resolved = prefixes
+        .iter()
+        .map(|prefix| index.resolve_entry(&prefix.parse().unwrap()).unwrap())
+        .collect();
     (
         header,
         position,
@@ -548,6 +574,7 @@ fn index_state(
         index.unnamed().unwrap(),
         starting,
         index.docs_of(&entries).unwrap(),
+        (printed, resolved),
     )
 }
 

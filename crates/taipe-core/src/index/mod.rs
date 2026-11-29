@@ -24,6 +24,7 @@ pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
+use crate::search::{Candidate, MAX_CANDIDATES};
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
 /// ones are cut at a character boundary.
@@ -127,6 +128,40 @@ pub trait IndexRead {
         ))
     }
 
+    /// Returns up to `limit` of the entries the index holds docs for whose
+    /// topic chain starts with `prefix`, in the order of their topic chains'
+    /// first 4 bytes, then of their LSN.
+    fn entries_starting(
+        &self,
+        prefix: &RefPrefix,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, StorageError> {
+        let mut entries: Vec<Checkpoint> = with_docs(self)?
+            .into_iter()
+            .filter(|entry| prefix.matches(&entry.topic_chain))
+            .collect();
+        entries.sort_by(|a, b| {
+            (&a.topic_chain.as_bytes()[..4], a.lsn).cmp(&(&b.topic_chain.as_bytes()[..4], b.lsn))
+        });
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
+    /// Returns the reference of `entry` as printed among the entries the
+    /// index holds docs for.
+    fn printed_entry(&self, entry: Checkpoint) -> Result<Printed, StorageError> {
+        Ok(Printed::reference(
+            &entry.topic_chain,
+            with_docs(self)?.into_iter().map(|other| other.topic_chain),
+        ))
+    }
+
+    /// Resolves `prefix` against the entries the index holds docs for, as
+    /// of one state of the index.
+    fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
+        resolve_entry(self, prefix)
+    }
+
     /// Returns the newest doc of `session` in the time orders.
     ///
     /// # Errors
@@ -152,6 +187,59 @@ fn named<I: IndexRead + ?Sized>(
         docs.iter().filter_map(|doc| doc.session).collect(),
         docs.iter().filter_map(|doc| doc.subagent).collect(),
     ))
+}
+
+/// Returns the checkpoints of the entries `index` holds docs for, in LSN
+/// order.
+fn with_docs<I: IndexRead + ?Sized>(index: &I) -> Result<Vec<Checkpoint>, StorageError> {
+    let docs = index.scan(None, Lsn::MAX, usize::MAX)?;
+    let lsns: BTreeSet<Lsn> = docs.iter().map(|doc| doc.id.lsn).collect();
+    lsns.into_iter()
+        .map(|lsn| index.checkpoint_at_or_before(lsn))
+        .collect()
+}
+
+/// Reads what [`IndexRead::resolve_entry`] returns through `index`'s other
+/// methods, which must read one state of the index.
+///
+/// # Errors
+///
+/// Returns the first error `index` does.
+pub fn resolve_entry<I: IndexRead + ?Sized>(
+    index: &I,
+    prefix: &RefPrefix,
+) -> Result<EntryResolution, StorageError> {
+    let entries = index.entries_starting(prefix, MAX_CANDIDATES + 1)?;
+    Ok(match entries[..] {
+        [] => EntryResolution::None {
+            position: index.position()?,
+        },
+        [only] => EntryResolution::One(only),
+        ref several => EntryResolution::Many {
+            candidates: several
+                .iter()
+                .take(MAX_CANDIDATES)
+                .map(|&entry| Candidate::of_entry(index, entry))
+                .collect::<Result<_, _>>()?,
+            more: several.len() > MAX_CANDIDATES,
+        },
+    })
+}
+
+/// What an entry reference's prefix names among the entries an index holds
+/// docs for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EntryResolution {
+    /// The one entry whose topic chain starts with the prefix.
+    One(Checkpoint),
+    /// None, with the index's position as of the same read.
+    None { position: Checkpoint },
+    /// More than one: the first [`MAX_CANDIDATES`] of them, in the order of
+    /// [`IndexRead::entries_starting`], and whether there are more.
+    Many {
+        candidates: Vec<Candidate>,
+        more: bool,
+    },
 }
 
 /// Reads what [`IndexRead::docs_of`] returns through `index`'s other

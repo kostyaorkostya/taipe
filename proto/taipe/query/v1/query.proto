@@ -350,6 +350,11 @@ message Candidate {
   string text = 4;
   // Length in bytes of the doc's whole text.
   uint64 len = 5;
+  // An entry's doc's tool; unset for a session.
+  optional string tool = 6;
+  // An entry's doc's session handle as the server prints it; unset for a
+  // session.
+  optional string session = 7;
 }
 
 // Last message from either side; a connection that stops without one was

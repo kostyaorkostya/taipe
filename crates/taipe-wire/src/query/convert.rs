@@ -446,6 +446,8 @@ impl Wire for Candidate {
             kind: self.kind.into_wire(),
             text: self.text,
             len: self.len,
+            tool: self.tool,
+            session: self.session.map(|session| session.0),
         }
     }
 
@@ -456,6 +458,8 @@ impl Wire for Candidate {
             kind: Kind::from_wire(candidate.kind).unwrap_or(Kind::Other),
             text: candidate.text,
             len: candidate.len,
+            tool: candidate.tool,
+            session: candidate.session.map(Printed),
         })
     }
 }
@@ -543,7 +547,7 @@ impl Wire for Kind {
 
 #[cfg(test)]
 mod tests {
-    use taipe_core::index::{Kind, Printed};
+    use taipe_core::index::{Kind, Printed, Timestamp};
     use taipe_core::search::{Candidate, Input};
     use taipe_proto::query::v1;
 
@@ -569,8 +573,23 @@ mod tests {
                     kind: Kind::Thinking,
                     text: "t".to_owned(),
                     len: 1,
+                    tool: None,
+                    session: None,
                 }],
                 more: true,
+            },
+            Failure::Ambiguous {
+                input: None,
+                candidates: vec![Candidate {
+                    handle: Printed("zyxwvuts".to_owned()),
+                    ts: Some(Timestamp(5)),
+                    kind: Kind::ToolCall,
+                    text: "call".to_owned(),
+                    len: 4,
+                    tool: Some("Bash".to_owned()),
+                    session: Some(Printed("0d54d8fc".to_owned())),
+                }],
+                more: false,
             },
             Failure::Deadline,
             Failure::Busy { retry_after_ms: 7 },

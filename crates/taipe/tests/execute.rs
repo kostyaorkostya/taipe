@@ -599,6 +599,8 @@ fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
         kind: Kind::Prompt,
         text: text.to_owned(),
         len,
+        tool: None,
+        session: None,
     };
     let ambiguous = |more| Failure::Ambiguous {
         input: Some(Input::ExcludedSession(0)),

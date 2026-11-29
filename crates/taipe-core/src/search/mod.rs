@@ -62,7 +62,7 @@ pub const MAX_LIMIT: u16 = 40;
 pub const RELEVANCE_CAP: usize = 2_000;
 /// Longest [`Snippet::text`], in bytes.
 pub const SNIPPET_BYTES: usize = 240;
-/// Most sessions an [`Ambiguous`] prefix offers.
+/// Most sessions or entries an ambiguous prefix offers.
 pub const MAX_CANDIDATES: usize = 5;
 
 /// A search. `C` is its cursor: [`Cursor`] on the server, and the bytes
@@ -279,9 +279,11 @@ pub struct Ambiguous {
     pub more: bool,
 }
 
-/// A session an ambiguous prefix could name, by its newest doc.
+/// A session or an entry an ambiguous prefix could name: a session by its
+/// newest doc, an entry by its first doc.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Candidate {
+    /// The session's handle or the entry's reference, as printed.
     pub handle: Printed,
     pub ts: Option<Timestamp>,
     pub kind: Kind,
@@ -290,6 +292,10 @@ pub struct Candidate {
     pub text: String,
     /// Length in bytes of the doc's whole text.
     pub len: u64,
+    /// The doc's tool; for an entry only.
+    pub tool: Option<String>,
+    /// The doc's session, as printed; for an entry only.
+    pub session: Option<Printed>,
 }
 
 /// Where a page ends: the index position it was computed at, so later pages

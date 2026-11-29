@@ -7,15 +7,16 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, Indexer,
-    KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery, SessionHandle, SessionRow,
-    Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, EntryResolution, Header, IndexRead,
+    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery,
+    SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use crate::log::conformance::{push, stream};
 use crate::log::{
     Digest, Entry, Harness, IdentityId, Kept, LogRead, Lsn, MemoryLog, ReadLimit, StorageError,
     StreamId, TopicId,
 };
+use crate::search::{Candidate, MAX_CANDIDATES};
 
 #[macro_export]
 macro_rules! index_conformance {
@@ -53,6 +54,11 @@ macro_rules! index_conformance {
             sessions_starting_a_prefix_come_in_handle_order,
             a_handle_prints_one_digit_past_what_it_shares,
             the_newest_doc_of_a_session_is_last_in_time_order,
+            entries_starting_a_prefix_come_in_the_order_of_their_keys,
+            an_entry_reference_prints_one_letter_past_what_it_shares,
+            an_entry_prefix_resolves_to_one_none_or_candidates,
+            a_prefix_of_six_entries_has_more_and_of_five_has_not,
+            a_rolled_back_entry_s_prefix_names_only_an_entry_stored_since,
         );
         $crate::index_conformance!(@panics $new;
             apply_before_reset_panics => "apply before reset",
@@ -912,6 +918,303 @@ pub fn the_newest_doc_of_a_session_is_last_in_time_order(index: &mut dyn IndexWr
     apply(index, 6, [dated(6, None, "u")]);
     assert_eq!(newest(index, "u").id, id(6, 0));
     assert!(index.newest_of(session_handle("v")).is_err());
+}
+
+/// Applies `docs` with a checkpoint at each of `chains`, one for each LSN
+/// past the position.
+///
+/// # Panics
+///
+/// Panics if the index fails.
+pub fn apply_chains(index: &mut dyn IndexWrite, chains: &[Digest], docs: impl AsRef<[Parsed]>) {
+    index
+        .apply(Batch {
+            docs: docs.as_ref().iter().map(Parsed::view).collect(),
+            chains: chains.to_vec(),
+        })
+        .expect("apply");
+}
+
+/// Returns a topic chain whose hex digits are `start`, then `fill` to the
+/// end.
+#[must_use]
+pub fn chain_of(start: &str, fill: char) -> Digest {
+    let digits: String = start
+        .chars()
+        .chain(std::iter::repeat(fill))
+        .take(64)
+        .collect();
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(digits, &mut bytes).expect("hex digits");
+    Digest::from_bytes(bytes)
+}
+
+/// Returns `chain` in the letters of an entry reference.
+#[must_use]
+pub fn letters(chain: &Digest) -> String {
+    hex::encode(chain.as_bytes())
+        .chars()
+        .map(|digit| {
+            let at = digit.to_digit(16).expect("hex") as usize;
+            char::from(b"zyxwvutsrqponmlk"[at])
+        })
+        .collect()
+}
+
+/// Topic chains crafted to share starts, at LSNs 1 to 10. The entry at
+/// LSN 4 gets no docs.
+fn crafted() -> [Digest; 10] {
+    [
+        chain_of("0d54d8fca1", '3'),
+        chain_of("0d54d8fca2", '3'),
+        chain_of("0d54d8fd", '3'),
+        chain_of("0d54d8fca1", '4'),
+        chain_of("", 'f'),
+        chain_of("", '0'),
+        chain_of(&"ab".repeat(31), 'c'),
+        chain_of(&format!("{}c", "ab".repeat(31)), 'd'),
+        chain_of("7700", '1'),
+        chain_of("7710", '1'),
+    ]
+}
+
+/// Applies [`crafted`] chains, each entry but the fourth with one doc, the
+/// first with two.
+fn apply_crafted(index: &mut dyn IndexWrite) -> [Digest; 10] {
+    reset(index);
+    let chains = crafted();
+    let mut docs = vec![
+        Parsed {
+            tool: Some("Bash".to_owned()),
+            ..doc(1, 0, "a0", &format!("a{}", "é".repeat(150))).of("s", None)
+        },
+        doc(1, 1, "a1", "second"),
+    ];
+    for lsn in (2..=10).filter(|&lsn| lsn != 4) {
+        docs.push(doc(lsn, 0, &format!("r{lsn}"), &format!("text {lsn}")));
+    }
+    apply_chains(index, &chains, docs);
+    chains
+}
+
+pub fn entries_starting_a_prefix_come_in_the_order_of_their_keys(index: &mut dyn IndexWrite) {
+    let chains = apply_crafted(index);
+    let with_docs: Vec<Checkpoint> = (1..)
+        .zip(chains)
+        .filter(|&(lsn, _)| lsn != 4)
+        .map(|(lsn, topic_chain)| Checkpoint {
+            lsn: Lsn(lsn),
+            topic_chain,
+        })
+        .collect();
+    let expected = |prefix: &str, limit| -> Vec<Checkpoint> {
+        let prefix = prefix.to_ascii_lowercase();
+        let mut entries: Vec<Checkpoint> = with_docs
+            .iter()
+            .filter(|entry| letters(&entry.topic_chain).starts_with(&prefix))
+            .copied()
+            .collect();
+        entries.sort_by_key(|entry| (entry.topic_chain.as_bytes()[..4].to_vec(), entry.lsn));
+        entries.truncate(limit);
+        entries
+    };
+    let seed = letters(&HEADER.topic.seed());
+    let mut prefixes = vec![seed[..8].to_owned(), seed.clone(), "s".to_owned()];
+    for chain in chains {
+        let spelled = letters(&chain);
+        for len in [1, 2, 3, 7, 8, 9, 10, 63, 64] {
+            prefixes.push(spelled[..len].to_owned());
+        }
+        prefixes.push(spelled[..9].to_ascii_uppercase());
+    }
+    for prefix in &prefixes {
+        for limit in [0, 1, 2, 6] {
+            assert_eq!(
+                index
+                    .entries_starting(&prefix.parse().unwrap(), limit)
+                    .unwrap(),
+                expected(prefix, limit),
+                "{prefix} {limit}"
+            );
+        }
+    }
+    for letter in "zyxwvutsrqponmlk".chars() {
+        let prefix = letter.to_string();
+        assert_eq!(
+            index.entries_starting(&prefix.parse().unwrap(), 9).unwrap(),
+            expected(&prefix, 9),
+            "{prefix}"
+        );
+    }
+    assert_eq!(
+        index.entries_starting(&seed.parse().unwrap(), 6).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        index
+            .entries_starting(&letters(&chains[3]).parse().unwrap(), 6)
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+pub fn an_entry_reference_prints_one_letter_past_what_it_shares(index: &mut dyn IndexWrite) {
+    let chains = apply_crafted(index);
+    let printed = |lsn: usize| {
+        index
+            .printed_entry(Checkpoint {
+                lsn: Lsn(lsn as u64),
+                topic_chain: chains[lsn - 1],
+            })
+            .unwrap()
+            .0
+    };
+    let spelled = |lsn: usize, len: usize| letters(&chains[lsn - 1])[..len].to_owned();
+    assert_eq!(printed(1), spelled(1, 10));
+    assert_eq!(printed(2), spelled(2, 10));
+    assert_eq!(printed(3), spelled(3, 8));
+    assert_eq!(printed(4), spelled(4, 11));
+    for lsn in [5, 6, 9, 10] {
+        assert_eq!(printed(lsn), spelled(lsn, 8), "{lsn}");
+    }
+    assert_eq!(printed(7), spelled(7, 64));
+    assert_eq!(printed(8), spelled(8, 64));
+}
+
+pub fn an_entry_prefix_resolves_to_one_none_or_candidates(index: &mut dyn IndexWrite) {
+    let chains = apply_crafted(index);
+    let resolve = |prefix: &str| index.resolve_entry(&prefix.parse().unwrap()).unwrap();
+    let at = |lsn: usize| Checkpoint {
+        lsn: Lsn(lsn as u64),
+        topic_chain: chains[lsn - 1],
+    };
+    let spelled = |lsn: usize| letters(&chains[lsn - 1]);
+    assert_eq!(resolve("kkk"), EntryResolution::One(at(5)));
+    assert_eq!(resolve(&spelled(3)[..8]), EntryResolution::One(at(3)));
+    assert_eq!(
+        resolve(&spelled(1)[..10].to_ascii_uppercase()),
+        EntryResolution::One(at(1))
+    );
+    let none = EntryResolution::None {
+        position: checkpoint_at(index, 10),
+    };
+    assert_eq!(resolve(&spelled(4)), none);
+    assert_eq!(resolve("ywwwwwwww"), none);
+    assert_eq!(resolve(&letters(&HEADER.topic.seed())), none);
+    let session = SessionHandle::derive(HEADER.topic, &harness(), "s");
+    let first = Candidate {
+        handle: Printed(spelled(1)[..10].to_owned()),
+        ts: None,
+        kind: Kind::Other,
+        text: format!("a{}", "é".repeat(119)),
+        len: 301,
+        tool: Some("Bash".to_owned()),
+        session: Some(Printed(hex::encode(session.0)[..8].to_owned())),
+    };
+    let second = Candidate {
+        handle: Printed(spelled(2)[..10].to_owned()),
+        ts: None,
+        kind: Kind::Other,
+        text: "text 2".to_owned(),
+        len: 6,
+        tool: None,
+        session: None,
+    };
+    assert_eq!(
+        resolve(&spelled(1)[..9]),
+        EntryResolution::Many {
+            candidates: vec![first, second],
+            more: false,
+        }
+    );
+    match resolve("z") {
+        EntryResolution::Many { candidates, more } => {
+            let handles: Vec<String> = candidates.into_iter().map(|c| c.handle.0).collect();
+            assert_eq!(
+                handles,
+                [6, 1, 2, 3].map(
+                    |lsn| spelled(lsn)[..if lsn == 6 || lsn == 3 { 8 } else { 10 }].to_owned()
+                )
+            );
+            assert!(!more);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn a_prefix_of_six_entries_has_more_and_of_five_has_not(index: &mut dyn IndexWrite) {
+    reset(index);
+    let chains: Vec<Digest> = (0..6).map(|i| chain_of(&format!("770{i}"), '1')).collect();
+    let docs: Vec<Parsed> = (1..=6)
+        .map(|lsn| doc(lsn, 0, &format!("r{lsn}"), "text"))
+        .collect();
+    apply_chains(index, &chains, docs);
+    let EntryResolution::Many { candidates, more } = resolved(index, "ss") else {
+        panic!("six entries start with ss");
+    };
+    assert_eq!(candidates.len(), MAX_CANDIDATES);
+    assert!(more);
+    let EntryResolution::Many { candidates, more } = resolved(index, &letters(&chains[0])[..3])
+    else {
+        panic!("six entries start with ssz");
+    };
+    assert_eq!(candidates.len(), MAX_CANDIDATES);
+    assert!(more);
+    apply_chains(index, &[chain_of("7800", '1')], []);
+    index.rewind(Lsn(5)).unwrap();
+    let EntryResolution::Many { candidates, more } = resolved(index, "ss") else {
+        panic!("five entries start with ss");
+    };
+    assert_eq!(candidates.len(), 5);
+    assert!(!more);
+}
+
+pub fn a_rolled_back_entry_s_prefix_names_only_an_entry_stored_since(index: &mut dyn IndexWrite) {
+    reset(index);
+    let old = chain_of("0d54d8fc01", '3');
+    let new = chain_of("0d54d8fc02", '3');
+    apply_chains(index, &[old], [doc(1, 0, "a", "old")]);
+    let short = letters(&old)[..8].to_owned();
+    let at = |topic_chain| Checkpoint {
+        lsn: Lsn(1),
+        topic_chain,
+    };
+    assert_eq!(
+        index.resolve_entry(&short.parse().unwrap()).unwrap(),
+        EntryResolution::One(at(old))
+    );
+    index.rewind(Lsn(0)).unwrap();
+    let none = EntryResolution::None {
+        position: checkpoint_at(index, 0),
+    };
+    assert_eq!(index.resolve_entry(&short.parse().unwrap()).unwrap(), none);
+    apply_chains(index, &[new], [doc(1, 0, "b", "new")]);
+    assert_eq!(
+        index.resolve_entry(&short.parse().unwrap()).unwrap(),
+        EntryResolution::One(at(new))
+    );
+    assert_eq!(
+        index
+            .resolve_entry(&letters(&old)[..10].parse().unwrap())
+            .unwrap(),
+        none_at(index, 1)
+    );
+}
+
+fn resolved(index: &dyn IndexWrite, prefix: &str) -> EntryResolution {
+    index
+        .resolve_entry(&prefix.parse().expect("a prefix"))
+        .expect("resolve")
+}
+
+fn checkpoint_at(index: &dyn IndexWrite, lsn: u64) -> Checkpoint {
+    index.checkpoint_at_or_before(Lsn(lsn)).expect("checkpoint")
+}
+
+fn none_at(index: &dyn IndexWrite, lsn: u64) -> EntryResolution {
+    EntryResolution::None {
+        position: checkpoint_at(index, lsn),
+    }
 }
 
 pub fn apply_before_reset_panics(index: &mut dyn IndexWrite) {

@@ -11,9 +11,9 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, HandlePrefix, Header, IndexRead,
-    IndexWrite, KeyRef, Kind, Printed, SessionHandle, SessionRow, SubagentHandle, SubagentRow,
-    Timestamp, Unnamed,
+    self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryResolution, HandlePrefix,
+    Header, IndexRead, IndexWrite, KeyRef, Kind, Printed, RefPrefix, SessionHandle, SessionRow,
+    SubagentHandle, SubagentRow, Timestamp, Unnamed,
 };
 use taipe_core::log::Harness;
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId, TopicId};
@@ -61,8 +61,29 @@ macro_rules! handles {
 }
 pub(crate) use handles;
 
+/// The first 4 bytes of a checkpoint's topic chain, the 8 letters an entry
+/// reference prints at least, which `checkpoints_refs` indexes. Queries must
+/// spell it exactly as the index does for SQLite to use it, naming the
+/// table as the index cannot.
+macro_rules! chain_key {
+    () => {
+        "substr(topic_chain, 1, 4)"
+    };
+    ($table:literal) => {
+        concat!("substr(", $table, ".topic_chain, 1, 4)")
+    };
+}
+
 /// Sorts past every handle, as the end of the range of a prefix of `f`s.
 const PAST_EVERY_HANDLE: [u8; 17] = [0xff; 17];
+
+/// Sorts past the first 4 bytes of every topic chain, as the end of the
+/// range of a prefix of `k`s.
+const PAST_EVERY_KEY: [u8; 5] = [0xff; 5];
+
+/// Sorts past every topic chain, as the end of the range of a prefix of
+/// `k`s.
+const PAST_EVERY_CHAIN: [u8; 33] = [0xff; 33];
 
 const SCHEMA: Schema = Schema::new(
     "index",
@@ -79,6 +100,10 @@ CREATE TABLE checkpoints (
     lsn INTEGER PRIMARY KEY,
     topic_chain BLOB NOT NULL
 ) STRICT;
+
+CREATE INDEX checkpoints_refs ON checkpoints (",
+        chain_key!(),
+        ");
 
 CREATE TABLE sessions (
     id INTEGER PRIMARY KEY,
@@ -265,6 +290,22 @@ impl IndexRead for SqliteIndexReader {
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
         retry_recovery(|| self.db.newest_of(session))
     }
+
+    fn entries_starting(
+        &self,
+        prefix: &RefPrefix,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, StorageError> {
+        retry_recovery(|| self.db.entries_starting(prefix, limit))
+    }
+
+    fn printed_entry(&self, entry: Checkpoint) -> Result<Printed, StorageError> {
+        retry_recovery(|| self.db.printed_entry(entry))
+    }
+
+    fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
+        retry_recovery(|| self.db.resolve_entry(prefix))
+    }
 }
 
 impl Search for SqliteIndexReader {
@@ -388,6 +429,47 @@ impl IndexDb {
             |row| row.get(0).map(SessionHandle),
         )?;
         Ok(handles.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn checkpoints_starting(&self, prefix: &RefPrefix, limit: usize) -> Result<Vec<Checkpoint>> {
+        let (key_lo, key_hi) = prefix.first(2 * KEY_BYTES).range();
+        let key_hi = key_hi.unwrap_or_else(|| PAST_EVERY_KEY.to_vec());
+        let (lo, hi) = prefix.range();
+        let hi = hi.unwrap_or_else(|| PAST_EVERY_CHAIN.to_vec());
+        let mut stmt = self.conn.prepare_cached(ENTRIES_STARTING)?;
+        let entries = stmt.query_map(
+            named_params! {
+                ":key_lo": key_lo,
+                ":key_hi": key_hi,
+                ":lo": lo,
+                ":hi": hi,
+                ":limit": bound(limit),
+            },
+            |row| {
+                Ok(Checkpoint {
+                    lsn: Lsn(row.get("lsn")?),
+                    topic_chain: row.digest("topic_chain")?,
+                })
+            },
+        )?;
+        Ok(entries.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Returns the reference of `entry` as printed among the entries with
+    /// docs: against those whose topic chains share its first 4 bytes.
+    fn printed_ref(&self, entry: Checkpoint) -> Result<Printed> {
+        let mut stmt = self.conn.prepare_cached(PRINTED_ENTRY)?;
+        let neighbours = stmt.query_map(
+            named_params! {
+                ":key": &entry.topic_chain.as_bytes()[..KEY_BYTES],
+                ":lsn": bound(entry.lsn.0),
+            },
+            |row| row.digest("topic_chain"),
+        )?;
+        Ok(Printed::reference(
+            &entry.topic_chain,
+            neighbours.collect::<rusqlite::Result<Vec<_>>>()?,
+        ))
     }
 
     fn newest_doc(&self, session: SessionHandle) -> Result<Doc> {
@@ -551,6 +633,22 @@ impl IndexRead for IndexDb {
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
         Ok(self.newest_doc(session)?)
     }
+
+    fn entries_starting(
+        &self,
+        prefix: &RefPrefix,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, StorageError> {
+        Ok(self.checkpoints_starting(prefix, limit)?)
+    }
+
+    fn printed_entry(&self, entry: Checkpoint) -> Result<Printed, StorageError> {
+        Ok(self.printed_ref(entry)?)
+    }
+
+    fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
+        Ok(self.in_one_read(|| Ok(index::resolve_entry(self, prefix)?))?)
+    }
 }
 
 /// A table of handles.
@@ -594,6 +692,37 @@ const SESSION_ROW: &str = "SELECT harness, harness_id FROM sessions WHERE handle
 const SUBAGENT_ROW: &str = "SELECT sessions.handle AS session, subagents.harness_id
      FROM subagents JOIN sessions ON sessions.id = subagents.session
      WHERE subagents.handle = :handle";
+
+/// Bytes of a topic chain that `checkpoints_refs` keys it by.
+const KEY_BYTES: usize = 4;
+
+/// The checkpoints of the entries with docs whose topic chains lie in
+/// `[:lo, :hi)`, found by their keys in `[:key_lo, :key_hi)`, in the index's
+/// order.
+const ENTRIES_STARTING: &str = concat!(
+    "SELECT c.lsn, c.topic_chain FROM checkpoints c
+     WHERE ",
+    chain_key!("c"),
+    " >= :key_lo AND ",
+    chain_key!("c"),
+    " < :key_hi
+       AND c.topic_chain >= :lo AND c.topic_chain < :hi
+       AND EXISTS (SELECT 1 FROM docs WHERE docs.lsn = c.lsn)
+     ORDER BY ",
+    chain_key!("c"),
+    ", c.lsn
+     LIMIT :limit"
+);
+
+/// The topic chains of the entries with docs other than `:lsn` whose key is
+/// `:key`.
+const PRINTED_ENTRY: &str = concat!(
+    "SELECT c.topic_chain FROM checkpoints c
+     WHERE ",
+    chain_key!("c"),
+    " = :key AND c.lsn != :lsn
+       AND EXISTS (SELECT 1 FROM docs WHERE docs.lsn = c.lsn)"
+);
 
 const SESSIONS_STARTING: &str = "SELECT handle FROM sessions
      WHERE handle >= :lo AND handle < :hi
@@ -718,6 +847,22 @@ macro_rules! read_through_db {
 
             fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
                 self.db.newest_of(session)
+            }
+
+            fn entries_starting(
+                &self,
+                prefix: &RefPrefix,
+                limit: usize,
+            ) -> Result<Vec<Checkpoint>, StorageError> {
+                self.db.entries_starting(prefix, limit)
+            }
+
+            fn printed_entry(&self, entry: Checkpoint) -> Result<Printed, StorageError> {
+                self.db.printed_entry(entry)
+            }
+
+            fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
+                self.db.resolve_entry(prefix)
             }
         }
 
@@ -1157,8 +1302,9 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, NEWEST_OF, SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW,
-        SqliteIndex, SqliteIndexReader, Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
+        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, NEWEST_OF, PRINTED_ENTRY, SESSION_ROW,
+        SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex, SqliteIndexReader, Table, UNNAMED_SESSIONS,
+        UNNAMED_SUBAGENTS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
@@ -1391,6 +1537,25 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_statements_seek_the_key_of_the_topic_chain() {
+        let index = in_memory();
+        let refs = "SEARCH c USING INDEX checkpoints_refs";
+        for (sql, seek) in [
+            (ENTRIES_STARTING, format!("{refs} (<expr>>? AND <expr><?)")),
+            (PRINTED_ENTRY, format!("{refs} (<expr>=?)")),
+        ] {
+            let plan = plan(&index, sql);
+            assert!(plan.contains(&seek), "{sql}: {plan}");
+            assert!(
+                plan.contains("sqlite_autoindex_docs_1 (lsn=?)"),
+                "{sql}: {plan}"
+            );
+            assert!(!plan.contains("SCAN"), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
+    }
+
+    #[test]
     fn a_row_no_doc_names_is_unnamed() {
         let mut index = in_memory();
         index.reset(HEADER).unwrap();
@@ -1462,6 +1627,22 @@ mod tests {
                 reader.scan(None, Lsn::MAX, usize::MAX).unwrap(),
                 index.scan(None, Lsn::MAX, usize::MAX).unwrap()
             );
+            let entry = index.checkpoint_at_or_before(Lsn(1)).unwrap();
+            assert_eq!(
+                reader.printed_entry(entry).unwrap(),
+                index.printed_entry(entry).unwrap()
+            );
+            for prefix in ["z", "k", "zz"] {
+                let prefix = prefix.parse().unwrap();
+                assert_eq!(
+                    reader.entries_starting(&prefix, 6).unwrap(),
+                    index.entries_starting(&prefix, 6).unwrap()
+                );
+                assert_eq!(
+                    reader.resolve_entry(&prefix).unwrap(),
+                    index.resolve_entry(&prefix).unwrap()
+                );
+            }
         };
         same(&reader, &index);
 

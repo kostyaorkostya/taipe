@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use taipe_core::index::{
-    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, Timestamp, VariantArray,
+    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp,
+    VariantArray,
 };
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
@@ -387,6 +388,8 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
         kind: Kind::ToolOutput,
         text: "naïve\ntext".to_owned(),
         len: 99,
+        tool: ts.map(|_| "Bash".to_owned()),
+        session: ts.map(|_| Printed("0d54d8fc".to_owned())),
     };
     for answer in [
         Answer::Stale(None),
@@ -874,11 +877,13 @@ fn the_largest_query_and_page_each_fit_one_message() {
     client.search(&args(largest)).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let candidate = Candidate {
-        handle: Printed("f".repeat(HandlePrefix::MAX_DIGITS)),
+        handle: Printed("k".repeat(RefPrefix::MAX_LETTERS)),
         ts: Some(Timestamp(i64::MIN)),
         kind: Kind::ToolOutput,
         text: snippet,
         len: u64::MAX,
+        tool: Some(id),
+        session: Some(Printed("f".repeat(HandlePrefix::MAX_DIGITS))),
     };
     let ambiguous = Answer::Ambiguous(Ambiguous {
         input: Input::ExcludedSession(MAX_LISTED - 1),

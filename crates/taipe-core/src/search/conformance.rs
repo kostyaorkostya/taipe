@@ -645,6 +645,8 @@ pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchab
                 kind: Kind::Other,
                 text,
                 len: len as u64,
+                tool: None,
+                session: None,
             }
         );
     }

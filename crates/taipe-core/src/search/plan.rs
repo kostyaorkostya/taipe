@@ -13,7 +13,7 @@ use super::{
 use crate::index::{
     Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, SessionHandle, Timestamp,
 };
-use crate::log::{Digest, Lsn};
+use crate::log::{Digest, Lsn, StorageError};
 
 /// A query checked against the index it searches: where it reads the index,
 /// and how it decides doc by doc. Implementations of [`Search`] feed it docs
@@ -326,14 +326,49 @@ impl Candidate {
     /// doc.
     fn of(index: &dyn IndexRead, session: SessionHandle) -> Result<Self, SearchError> {
         let newest = index.newest_of(session)?;
-        let start = &newest.text[..newest.text.floor_char_boundary(SNIPPET_BYTES)];
         Ok(Self {
             handle: index.printed_session(session)?,
             ts: newest.ts,
             kind: newest.kind,
-            text: start.to_owned(),
+            text: Self::opening(&newest.text),
             len: newest.text.len() as u64,
+            tool: None,
+            session: None,
         })
+    }
+
+    /// Returns `entry`, which `index` holds docs for, as an ambiguous
+    /// reference offers it, by its first doc.
+    pub(crate) fn of_entry<I: IndexRead + ?Sized>(
+        index: &I,
+        entry: Checkpoint,
+    ) -> Result<Self, StorageError> {
+        let before = DocId {
+            lsn: Lsn(entry.lsn.0 - 1),
+            n: u32::MAX,
+        };
+        let first = index
+            .scan(Some(before), entry.lsn, 1)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StorageError::new("no doc of the entry"))?;
+        Ok(Self {
+            handle: index.printed_entry(entry)?,
+            ts: first.ts,
+            kind: first.kind,
+            text: Self::opening(&first.text),
+            len: first.text.len() as u64,
+            tool: first.tool,
+            session: first
+                .session
+                .map(|session| index.printed_session(session))
+                .transpose()?,
+        })
+    }
+
+    /// Returns the start of `text` a candidate carries.
+    fn opening(text: &str) -> String {
+        text[..text.floor_char_boundary(SNIPPET_BYTES)].to_owned()
     }
 }
 
