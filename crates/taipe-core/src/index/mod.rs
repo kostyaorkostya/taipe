@@ -21,7 +21,7 @@ pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
-use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId};
+use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
 
 /// Longest session, agent, tool or call id a doc holds, in bytes; longer
 /// ones are cut at a character boundary.
@@ -169,11 +169,10 @@ pub trait IndexWrite: IndexRead {
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError>;
 }
 
-/// What an index was built from: the topic, by the seed of its chain, and
-/// the version of the parsers.
+/// What an index was built from: the topic, and the version of the parsers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
-    pub seed: Digest,
+    pub topic: TopicId,
     pub parsers: u32,
 }
 

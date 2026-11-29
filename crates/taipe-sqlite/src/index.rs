@@ -13,7 +13,7 @@ use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, Header, IndexRead, IndexWrite, KeyRef,
     Kind, SessionId, Timestamp,
 };
-use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId};
+use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId, TopicId};
 use taipe_core::search::{Interrupt, Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -51,7 +51,7 @@ const SCHEMA: Schema = Schema::new(
     concat!(
         "
 CREATE TABLE header (
-    seed BLOB NOT NULL CHECK (length(seed) = 32),
+    topic BLOB NOT NULL CHECK (length(topic) = 16),
     parsers INTEGER NOT NULL
 ) STRICT;
 
@@ -213,9 +213,9 @@ impl IndexDb {
     fn header(&self) -> Result<Option<Header>> {
         Ok(self
             .conn
-            .query_row("SELECT seed, parsers FROM header", [], |row| {
+            .query_row("SELECT topic, parsers FROM header", [], |row| {
                 Ok(Header {
-                    seed: row.digest("seed")?,
+                    topic: TopicId(row.get("topic")?),
                     parsers: row.get("parsers")?,
                 })
             })
@@ -518,12 +518,12 @@ impl<'c> IndexTx<'c> {
              DELETE FROM header;",
         )?;
         self.0.execute(
-            "INSERT INTO header (seed, parsers) VALUES (:seed, :parsers)",
-            named_params! { ":seed": header.seed.as_bytes(), ":parsers": header.parsers },
+            "INSERT INTO header (topic, parsers) VALUES (:topic, :parsers)",
+            named_params! { ":topic": header.topic.0, ":parsers": header.parsers },
         )?;
         self.0.execute(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, :seed)",
-            named_params! { ":seed": header.seed.as_bytes() },
+            named_params! { ":seed": header.topic.seed().as_bytes() },
         )?;
         Ok(())
     }

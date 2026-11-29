@@ -45,7 +45,7 @@ pub fn started<I: IndexRead + ?Sized>(
 ) -> Result<Option<&I>, StorageError> {
     match index.header()? {
         None => Ok(None),
-        Some(header) if header.seed == topic.seed() => Ok(Some(index)),
+        Some(header) if header.topic == topic => Ok(Some(index)),
         Some(_) => Err(StorageError::new("the index belongs to another topic")),
     }
 }

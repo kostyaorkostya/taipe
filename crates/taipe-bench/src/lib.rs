@@ -163,10 +163,9 @@ pub fn parse_all(parsers: &Parsers, entries: &[Entry]) -> usize {
 
 /// Empties `index` for `log`'s topic.
 pub fn reset(log: &SqliteReader, index: &mut SqliteIndex) {
-    let seed = log.topic_chain(Lsn(0)).unwrap().unwrap();
     index
         .reset(Header {
-            seed,
+            topic: log.topic(),
             parsers: taipe_parsers::VERSION,
         })
         .unwrap();

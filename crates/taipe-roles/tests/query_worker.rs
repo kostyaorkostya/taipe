@@ -764,7 +764,7 @@ fn an_index_of_another_topic_refuses_search_and_show() {
     let mut index = MemoryIndex::new();
     index
         .reset(Header {
-            seed: OTHER.seed(),
+            topic: OTHER,
             parsers: 1,
         })
         .unwrap();

@@ -68,7 +68,7 @@ impl IndexWrite for MemoryIndex {
     fn reset(&mut self, header: Header) -> Result<(), StorageError> {
         *self = Self {
             header: Some(header),
-            checkpoints: BTreeMap::from([(Lsn(0), header.seed)]),
+            checkpoints: BTreeMap::from([(Lsn(0), header.topic.seed())]),
             ..Self::default()
         };
         Ok(())

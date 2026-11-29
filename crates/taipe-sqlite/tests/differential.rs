@@ -425,7 +425,7 @@ fn checkpoint(lsn: u64) -> Checkpoint {
 
 fn header(parsers: u32) -> Header {
     Header {
-        seed: Digest::of(b"seed"),
+        topic: TopicId([5; 16]),
         parsers,
     }
 }

@@ -615,7 +615,7 @@ mod tests {
         let mut rebuilt = built(&log, &Skips::NONE);
         rebuilt
             .reset(Header {
-                seed: TOPIC.seed(),
+                topic: TOPIC,
                 parsers: 2,
             })
             .unwrap();
@@ -658,7 +658,7 @@ mod tests {
         let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
         let mut off = MemoryIndex::new();
         off.reset(Header {
-            seed: TOPIC.seed(),
+            topic: TOPIC,
             parsers: 1,
         })
         .unwrap();
@@ -685,7 +685,7 @@ mod tests {
         let mut other = built(&log, &Skips::NONE);
         other
             .reset(Header {
-                seed: TOPIC.seed(),
+                topic: TOPIC,
                 parsers: 2,
             })
             .unwrap();
@@ -703,7 +703,7 @@ mod tests {
         let log = log_of(&["k1 other - - one", "k2 other - - two"]);
         let mut off = MemoryIndex::new();
         off.reset(Header {
-            seed: TOPIC.seed(),
+            topic: TOPIC,
             parsers: 1,
         })
         .unwrap();

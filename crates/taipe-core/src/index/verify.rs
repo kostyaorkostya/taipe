@@ -371,7 +371,7 @@ mod tests {
         let mut index = MemoryIndex::new();
         index
             .reset(Header {
-                seed: TOPIC.seed(),
+                topic: TOPIC,
                 parsers: 1,
             })
             .unwrap();

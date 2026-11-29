@@ -74,7 +74,7 @@ macro_rules! index_conformance {
 }
 
 pub const HEADER: Header = Header {
-    seed: Digest::from_bytes([7; 32]),
+    topic: TopicId([7; 16]),
     parsers: 1,
 };
 
@@ -185,7 +185,7 @@ pub fn reset_starts_at_the_seed(index: &mut dyn IndexWrite) {
     assert_eq!(index.header().unwrap(), Some(HEADER));
     let start = Checkpoint {
         lsn: Lsn(0),
-        topic_chain: HEADER.seed,
+        topic_chain: HEADER.topic.seed(),
     };
     assert_eq!(position(index), start);
     assert_eq!(index.checkpoint_at_or_before(Lsn(0)).unwrap(), start);
@@ -215,7 +215,7 @@ pub fn every_entry_is_a_checkpoint(index: &mut dyn IndexWrite) {
     apply(index, 2, Vec::new());
     apply(index, 5, vec![doc(4, 0, "a", "four")]);
     let at = |lsn| index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
-    assert_eq!(at(0).topic_chain, HEADER.seed);
+    assert_eq!(at(0).topic_chain, HEADER.topic.seed());
     for lsn in 1..=5 {
         assert_eq!(at(lsn), checkpoint(lsn));
     }
@@ -521,7 +521,7 @@ pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
     reset(index);
     apply(index, 1, vec![doc(1, 0, "a", "one")]);
     let header = Header {
-        seed: Digest::from_bytes([8; 32]),
+        topic: TopicId([8; 16]),
         parsers: 2,
     };
     index.reset(header).unwrap();
@@ -800,7 +800,7 @@ pub fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
     let mut index = MemoryIndex::new();
     index
         .reset(Header {
-            seed: WORDS_TOPIC.seed(),
+            topic: WORDS_TOPIC,
             parsers: 1,
         })
         .unwrap();

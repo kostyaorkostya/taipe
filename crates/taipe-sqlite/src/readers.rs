@@ -365,7 +365,7 @@ mod tests {
         create_index(data.path(), TOPIC)
             .unwrap()
             .reset(Header {
-                seed: TopicId([2; 16]).seed(),
+                topic: TopicId([2; 16]),
                 parsers: 1,
             })
             .unwrap();

@@ -62,9 +62,7 @@ impl Indexer {
         index: &mut dyn IndexWrite,
     ) -> Result<Recovery, IndexError> {
         let header = Header {
-            seed: log
-                .topic_chain(Lsn(0))?
-                .ok_or_else(|| StorageError::new("log has no topic chain at LSN 0"))?,
+            topic: log.topic(),
             parsers: self.parsers.version(),
         };
         let reset = |index: &mut dyn IndexWrite| {
