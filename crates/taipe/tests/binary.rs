@@ -46,6 +46,7 @@ fn page(text: &str) -> Page {
             lsn: Lsn(4),
             topic_chain: Digest::of(b"four"),
         },
+        reference: Printed("zyxwvuts".to_owned()),
         text: Digest::of(text.as_bytes()),
         len: text.len() as u64,
         truncated: false,

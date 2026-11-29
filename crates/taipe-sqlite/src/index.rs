@@ -74,6 +74,8 @@ macro_rules! chain_key {
     };
 }
 
+pub(crate) use chain_key;
+
 /// Sorts past every handle, as the end of the range of a prefix of `f`s.
 const PAST_EVERY_HANDLE: [u8; 17] = [0xff; 17];
 
@@ -457,7 +459,7 @@ impl IndexDb {
 
     /// Returns the reference of `entry` as printed among the entries with
     /// docs: against those whose topic chains share its first 4 bytes.
-    fn printed_ref(&self, entry: Checkpoint) -> Result<Printed> {
+    pub(crate) fn printed_ref(&self, entry: Checkpoint) -> Result<Printed> {
         let mut stmt = self.conn.prepare_cached(PRINTED_ENTRY)?;
         let neighbours = stmt.query_map(
             named_params! {

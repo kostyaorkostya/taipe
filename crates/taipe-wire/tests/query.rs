@@ -212,6 +212,7 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
             n: 1,
         },
         entry: entry(lsn),
+        reference: Printed("k".repeat(RefPrefix::MAX_LETTERS)),
         text: Digest::of(snippet.as_bytes()),
         len: 1 << 20,
         truncated: true,

@@ -11,7 +11,7 @@ use super::{
     Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SearchError, TimeKey,
 };
 use crate::index::{
-    Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, SessionHandle, Timestamp,
+    Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
 };
 use crate::log::{Digest, Lsn, StorageError};
 
@@ -203,9 +203,9 @@ impl<'q> Plan<'q> {
         }
     }
 
-    /// Returns the page of `chosen`, reading each doc and the topic chain at
-    /// its entry with `read`, and printing its handles among those of the
-    /// plan's index.
+    /// Returns the page of `chosen`, reading each doc, the topic chain at its
+    /// entry and the entry's printed reference with `read`, and printing its
+    /// handles among those of the plan's index.
     ///
     /// # Errors
     ///
@@ -214,14 +214,14 @@ impl<'q> Plan<'q> {
     pub fn page(
         &self,
         chosen: Chosen,
-        mut read: impl FnMut(DocId) -> Result<(Doc, Digest), SearchError>,
+        mut read: impl FnMut(DocId) -> Result<(Doc, Digest, Printed), SearchError>,
     ) -> Result<Page, SearchError> {
         let hits = chosen
             .hits
             .into_iter()
             .map(|(id, score)| {
                 self.interrupt.check()?;
-                let (doc, topic_chain) = read(id)?;
+                let (doc, topic_chain, reference) = read(id)?;
                 let session = doc
                     .session
                     .map(|session| self.index.printed_session(session))
@@ -236,6 +236,7 @@ impl<'q> Plan<'q> {
                         lsn: doc.id.lsn,
                         topic_chain,
                     },
+                    reference,
                     text: Digest::of(doc.text.as_bytes()),
                     len: doc.text.len() as u64,
                     truncated: doc.truncated,

@@ -108,6 +108,7 @@ fn pages_survive_a_round_trip() {
         hits: vec![Hit {
             doc: DocId { lsn: Lsn(3), n: 0 },
             entry,
+            reference: Printed("zyxwvutsr".to_owned()),
             text: Digest::of(b"text"),
             len: 4,
             truncated: true,

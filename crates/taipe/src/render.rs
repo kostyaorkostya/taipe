@@ -396,6 +396,7 @@ mod tests {
         Hit {
             doc: DocId { lsn: Lsn(4), n: 0 },
             entry: entry(4),
+            reference: Printed("zyxwvuts".to_owned()),
             text: Digest::of(text.as_bytes()),
             len: 1000,
             truncated: false,

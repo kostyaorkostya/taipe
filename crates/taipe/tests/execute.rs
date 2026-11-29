@@ -297,6 +297,7 @@ fn hit(lsn: u64, text: &str) -> Hit {
             n: 0,
         },
         entry: entry(lsn),
+        reference: Printed("zyxwvuts".to_owned()),
         text: Digest::of(text.as_bytes()),
         len: text.len() as u64,
         truncated: false,

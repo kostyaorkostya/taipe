@@ -162,6 +162,9 @@ message Hit {
   // Set under `ORDER_RELEVANCE` with terms only.
   optional float score = 12;
   Snippet snippet = 13;
+  // The entry's reference as the server prints it, 8 to 64 of the letters
+  // `z` to `k`, to send in `ShowRequest.entry`.
+  string reference = 14;
 }
 
 // At most 240 bytes of a doc's text, cut at character boundaries.

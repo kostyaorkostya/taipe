@@ -73,8 +73,9 @@ impl<I: IndexRead> Search for GrepSearch<I> {
             let at = docs
                 .binary_search_by_key(&id, |doc| doc.id)
                 .expect("chosen docs were scanned");
-            let topic_chain = self.index.checkpoint_at_or_before(id.lsn)?.topic_chain;
-            Ok((docs[at].clone(), topic_chain))
+            let entry = self.index.checkpoint_at_or_before(id.lsn)?;
+            let reference = self.index.printed_entry(entry)?;
+            Ok((docs[at].clone(), entry.topic_chain, reference))
         })
     }
 }

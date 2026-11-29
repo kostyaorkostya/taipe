@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
-use taipe_core::index::{Bump, Doc, DocId, SessionHandle, Timestamp, match_expression};
+use taipe_core::index::{
+    Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, Timestamp, match_expression,
+};
 use taipe_core::log::{Digest, Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
 use taipe_core::search::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
 use crate::error::Error;
-use crate::index::{IndexDb, KindCode, doc, doc_columns, handles, time_key};
+use crate::index::{IndexDb, KindCode, chain_key, doc, doc_columns, handles, time_key};
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
@@ -41,10 +43,18 @@ const BY_ID: &str = concat!(
     "WHERE docs.id = :id"
 );
 
+/// A doc with the topic chain at its entry, and whether another entry's
+/// topic chain shares its first 4 bytes, the only case in which its
+/// reference prints longer than 8 letters.
 const HIT: &str = concat!(
     "SELECT ",
     doc_columns!(),
-    ", topic_chain FROM docs JOIN checkpoints ON checkpoints.lsn = docs.lsn",
+    ", topic_chain, EXISTS (SELECT 1 FROM checkpoints o WHERE ",
+    chain_key!("o"),
+    " = ",
+    chain_key!("checkpoints"),
+    " AND o.lsn != checkpoints.lsn) AS crowded
+     FROM docs JOIN checkpoints ON checkpoints.lsn = docs.lsn",
     handles!(),
     "WHERE docs.lsn = :lsn AND docs.n = :n"
 );
@@ -130,16 +140,33 @@ impl IndexDb {
         ranked.finish()
     }
 
-    fn hit(&self, id: DocId) -> Result<(Doc, Digest), SearchError> {
-        self.conn
+    fn hit(&self, id: DocId) -> Result<(Doc, Digest, Printed), SearchError> {
+        let (doc, topic_chain, crowded) = self
+            .conn
             .prepare_cached(HIT)
             .and_then(|mut stmt| {
                 stmt.query_row(
                     named_params! { ":lsn": bound(id.lsn.0), ":n": id.n },
-                    |row| Ok((doc(row)?, row.digest("topic_chain")?)),
+                    |row| {
+                        Ok((
+                            doc(row)?,
+                            row.digest("topic_chain")?,
+                            row.get::<_, bool>("crowded")?,
+                        ))
+                    },
                 )
             })
-            .map_err(storage)
+            .map_err(storage)?;
+        let reference = if crowded {
+            self.printed_ref(Checkpoint {
+                lsn: id.lsn,
+                topic_chain,
+            })
+            .map_err(storage)?
+        } else {
+            Printed::reference(&topic_chain, [])
+        };
+        Ok((doc, topic_chain, reference))
     }
 }
 
@@ -459,6 +486,7 @@ mod tests {
                     "sqlite_autoindex_docs_1 (lsn=? AND n=?)",
                     "SEARCH sessions USING INTEGER PRIMARY KEY",
                     "SEARCH subagents USING INTEGER PRIMARY KEY",
+                    "SEARCH o USING COVERING INDEX checkpoints_refs (<expr>=?)",
                 ],
             ),
             (SESSION_ID, &["sqlite_autoindex_sessions_1 (handle=?)"]),

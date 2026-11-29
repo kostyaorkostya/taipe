@@ -230,6 +230,8 @@ pub struct Page<C = Cursor> {
 pub struct Hit {
     pub doc: DocId,
     pub entry: EntryRef,
+    /// The entry's reference, as printed.
+    pub reference: Printed,
     /// Digest of the doc's text.
     pub text: Digest,
     /// Length in bytes of the doc's text.

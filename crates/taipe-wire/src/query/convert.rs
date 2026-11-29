@@ -210,6 +210,7 @@ impl Wire for Hit {
     fn into_wire(self) -> v1::Hit {
         v1::Hit {
             entry: Some(self.entry.into_wire()),
+            reference: self.reference.0,
             doc: self.doc.n,
             text: self.text.into_wire(),
             len: self.len,
@@ -248,6 +249,7 @@ impl Wire for Hit {
                 n: hit.doc,
             },
             entry,
+            reference: Printed(hit.reference),
             text: Digest::from_wire(hit.text)?,
             len: hit.len,
             truncated: hit.truncated,

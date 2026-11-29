@@ -14,8 +14,12 @@ use super::{
     After, Ambiguous, Candidate, Collapse, Cursor, Filter, Input, Interrupt, MAX_CANDIDATES, Order,
     Page, Query, SNIPPET_BYTES, Search, SearchError,
 };
-use crate::index::conformance::{HEADER, Parsed, apply, checkpoint, doc, harness};
-use crate::index::{HandlePrefix, IndexWrite, Kind, Printed, SessionHandle, Timestamp};
+use crate::index::conformance::{
+    HEADER, Parsed, apply, apply_chains, chain_of, checkpoint, doc, harness, letters,
+};
+use crate::index::{
+    Checkpoint, EntryResolution, HandlePrefix, IndexWrite, Kind, Printed, SessionHandle, Timestamp,
+};
 use crate::log::{Digest, Lsn};
 
 /// An index that searches itself.
@@ -46,6 +50,7 @@ macro_rules! search_conformance {
             the_first_input_that_fails_is_named,
             hits_carry_their_doc_and_entry,
             hits_carry_their_handles_as_printed,
+            crowded_references_print_one_letter_past_what_they_share,
             later_pages_see_the_index_as_the_first,
             cursors_go_stale_with_the_index,
             cursors_belong_to_their_order,
@@ -856,6 +861,62 @@ pub fn hits_carry_their_handles_as_printed(index: &mut dyn Searchable) {
     );
 }
 
+pub fn crowded_references_print_one_letter_past_what_they_share(index: &mut dyn Searchable) {
+    index.reset(HEADER).unwrap();
+    let chains = [
+        chain_of("0d54d8fca1", '3'),
+        chain_of("0d54d8fca2", '3'),
+        chain_of("0d54d8fd", '3'),
+        chain_of("0d54d8fca1", '4'),
+        chain_of("0e00000001", '3'),
+        chain_of("0e00000002", '3'),
+        chain_of("", 'f'),
+    ];
+    let docs: Vec<Parsed> = [1, 2, 3, 5, 7]
+        .into_iter()
+        .map(|lsn| text(lsn, "text"))
+        .collect();
+    apply_chains(index, &chains, docs);
+    let page = index
+        .search(
+            &Query {
+                order: Order::Oldest,
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    let references: Vec<(u64, String)> = page
+        .hits
+        .iter()
+        .map(|hit| (hit.doc.lsn.0, hit.reference.0.clone()))
+        .collect();
+    let spelled = |lsn: usize, len: usize| letters(&chains[lsn - 1])[..len].to_owned();
+    assert_eq!(
+        references,
+        [
+            (1, spelled(1, 10)),
+            (2, spelled(2, 10)),
+            (3, spelled(3, 8)),
+            (5, spelled(5, 8)),
+            (7, spelled(7, 8)),
+        ]
+    );
+    for hit in &page.hits {
+        assert_eq!(
+            index
+                .resolve_entry(&hit.reference.0.parse().unwrap())
+                .unwrap(),
+            EntryResolution::One(Checkpoint {
+                lsn: hit.entry.lsn,
+                topic_chain: hit.entry.topic_chain,
+            }),
+            "{}",
+            hit.reference.0
+        );
+    }
+}
+
 pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     index.reset(HEADER).unwrap();
     let call = Parsed {
@@ -886,6 +947,10 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     };
     assert_eq!(first.entry.lsn, Lsn(2));
     assert_eq!(first.entry.topic_chain, checkpoint(2).topic_chain);
+    assert_eq!(
+        first.reference,
+        Printed(letters(&checkpoint(2).topic_chain)[..8].to_owned())
+    );
     assert_eq!(first.text, Digest::of(b"run the tests"));
     assert_eq!(first.ts, Some(Timestamp(7)));
     assert_eq!(
