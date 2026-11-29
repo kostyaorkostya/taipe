@@ -1,0 +1,46 @@
+# Sessions and subagents are named by handles derived over the topic
+
+The query CLI named a session by the id its harness gave it, and agents
+build on whatever the CLI prints, so every agent came to depend on one
+harness's id format. taipe names a session by a session handle of its own
+instead, and a subagent by a subagent handle: 16 bytes of BLAKE3 key
+derivation over the topic's id, the harness and the harness's ids. The
+server prints the shortest start of a handle that names one session or
+subagent, at least 8 hex digits, and takes any start back.
+[spec/index.md](../spec/index.md) states the derivation and the tables,
+and [spec/search.md](../spec/search.md) how a start resolves.
+
+## Considered options
+
+- The harness's ids as they are. Not done: an agent would depend on each
+  harness's own format, and a session would not be named the same way
+  whatever its harness.
+- Docs holding the 16-byte handle itself, with tables keyed by it. Not
+  done: the operator chose tables with an integer row id and a unique
+  handle, which docs name by row, so a doc's session takes a few bytes on
+  disk where a harness's UUID took 36.
+
+## Consequences
+
+- A handle is a function of the log, so the index stays one
+  ([ADR 0007](0007-index-is-a-deterministic-fold-in-its-own-database.md)):
+  a rebuild gives the same handles, and only their printed length may
+  change as sessions are added. For that the index's header holds the
+  topic's id, from which its seed is derived.
+- The index keeps a row for each handle a doc names, and only while one
+  does; a rewind deletes the rows its deleted docs leave unnamed. The
+  verifier checks the rows in both directions, as it checks docs
+  ([ADR 0029](0029-the-verifier-reads-and-writes-nothing.md)).
+- A session start that names no session is refused as stale, where a
+  session filter by harness id that matched nothing gave no hits. A
+  start that names more than one is refused as ambiguous, with some of
+  the sessions it names. The CLI refuses a value that is not hex digits,
+  such as Claude Code's own session id, before sending it.
+- A start is resolved against the index alone, so a session the log holds
+  but the index has not yet folded, as during a rebuild, is refused as
+  stale: only parsing an entry finds the session it belongs to.
+- Handles are about dependence, not secrecy: what a handle is derived
+  from is not kept from a reader of its topic, whose log text can hold
+  the harness's ids.
+- The same session id under two harnesses is two sessions, and collapsing
+  by session keeps one hit for each.
