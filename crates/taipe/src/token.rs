@@ -1,6 +1,6 @@
-//! What the CLI prints for an agent to pass back: entry references, text
-//! digests, places in an entry's text, and page cursors, each as one word in
-//! unpadded base64url (RFC 4648 §5) where it holds bytes.
+//! What the CLI prints as one word each: entry references, places in an
+//! entry's text and page cursors, which an agent passes back, and text
+//! digests, in unpadded base64url (RFC 4648 §5) where it holds bytes.
 
 use std::fmt;
 use std::ops::Range;

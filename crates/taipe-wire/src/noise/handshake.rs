@@ -59,7 +59,8 @@ pub struct Lifetime(Duration);
 
 impl Lifetime {
     /// How long before the end of its connection's lifetime a client starts
-    /// no more requests: a search budget and time for its answer to arrive.
+    /// no more requests: the default search budget and time for its answer
+    /// to arrive.
     pub const MARGIN: Duration = Duration::from_secs(10);
     /// Bytes it takes in the reply's payload: milliseconds, big-endian.
     const LEN: usize = size_of::<u64>();
