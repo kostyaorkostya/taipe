@@ -143,9 +143,9 @@ docs are never named, and never make another entry's reference longer.
   chain's 64. It is computed in the read that fetches the hit, the entry
   `show` shows or the entry offered for an ambiguous reference it is
   printed for, so a reference may print longer later than earlier.
-- `show` takes a reference back as printed or as any prefix of it, in
-  the form the proto's `ShowRequest.entry` states; any other value is
-  refused as invalid.
+- `show` takes a reference back as printed or as any prefix of it: 1 to
+  64 of those letters, upper case read as lower. An empty value, a longer
+  one, or one with any other character is refused as invalid.
 - A reference resolves in one read transaction of the index, to the one
   entry the index holds docs for whose topic chain begins with it. If more
   than one does, it is refused as ambiguous, offering the first of those
@@ -300,8 +300,9 @@ What it promises beyond the help text:
   (`crates/taipe/src/token.rs`): an entry reference as the server printed
   it, a place in an entry's text as `<doc>:<offset>`, and a page's cursor,
   with bytes in unpadded base64url (RFC 4648 §5). An entry reference is
-  taken back as printed or as any prefix of it, and a session as its
-  handle as printed or any start of it; the CLI never decodes either.
+  taken back as printed or as any prefix of it, in either case, and a
+  session as its handle as printed or any start of it; the CLI never
+  decodes either.
 - A session value that is empty, in neither alphabet, such as Claude
   Code's own session id, or longer than 32 digits is a command line it
   refuses, saying that `taipe sessions` lists sessions. So is a value of
