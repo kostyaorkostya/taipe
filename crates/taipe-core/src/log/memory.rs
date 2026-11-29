@@ -91,6 +91,7 @@ impl Logs for MemoryLogs {
 /// Reference implementation of [`LogWrite`] and [`LogRead`].
 #[derive(Debug)]
 pub struct MemoryLog {
+    topic: TopicId,
     seed: Digest,
     entries: Entries,
     streams: HashMap<StreamId, Vec<Generation>>,
@@ -110,6 +111,7 @@ impl MemoryLog {
     #[must_use]
     pub fn new(topic: TopicId) -> Self {
         Self {
+            topic,
             seed: topic.seed(),
             entries: Entries::default(),
             streams: HashMap::new(),
@@ -275,6 +277,10 @@ impl LogWrite for MemoryLog {
 }
 
 impl LogRead for MemoryLog {
+    fn topic(&self) -> TopicId {
+        self.topic
+    }
+
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         limit.take(self.entries.from(from).iter().cloned().map(Ok))
     }

@@ -206,6 +206,9 @@ pub trait Logs {
 }
 
 pub trait LogRead {
+    /// Returns the topic the log was made for.
+    fn topic(&self) -> TopicId;
+
     /// Returns the entries from `from` on in LSN order, as many as `limit`
     /// admits.
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError>;

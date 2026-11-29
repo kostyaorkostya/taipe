@@ -306,6 +306,10 @@ mod tests {
     }
 
     impl LogRead for Scrubbed<'_> {
+        fn topic(&self) -> TopicId {
+            self.log.topic()
+        }
+
         fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
             self.log.read(from, limit)
         }

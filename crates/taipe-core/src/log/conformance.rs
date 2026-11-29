@@ -64,7 +64,7 @@ macro_rules! log_conformance {
             redacted_line_resent_is_duplicate,
             stub_is_redacted_at_both_ends_and_keeps_no_chaining_values,
             scrub_accepts_redacted_entries,
-            topic_chain_starts_at_a_fixed_seed,
+            topic_chain_starts_at_its_topics_seed,
             topic_chain_links_entries_in_lsn_order,
             identical_lines_in_two_streams_chain_differently,
             rejected_appends_leave_the_topic_chain_alone,
@@ -955,9 +955,9 @@ fn topic_chain_at(log: &dyn Log, lsn: Lsn) -> Option<Digest> {
     log.topic_chain(lsn).expect("topic_chain")
 }
 
-pub fn topic_chain_starts_at_a_fixed_seed(log: &mut dyn Log) {
+pub fn topic_chain_starts_at_its_topics_seed(log: &mut dyn Log) {
     let seed = topic_chain_at(log, Lsn(0)).expect("seed");
-    assert_ne!(seed, Digest::EMPTY_CHAIN);
+    assert_eq!(seed, log.topic().seed());
     assert_eq!(topic_chain_at(log, Lsn(1)), None);
     seed_stream(log);
     assert_eq!(topic_chain_at(log, Lsn(0)), Some(seed));

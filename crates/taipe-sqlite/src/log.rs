@@ -293,6 +293,10 @@ impl LogWrite for SqliteLog {
 }
 
 impl LogRead for SqliteLog {
+    fn topic(&self) -> TopicId {
+        self.db.topic()
+    }
+
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         self.db.read(from, limit)
     }

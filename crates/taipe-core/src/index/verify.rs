@@ -494,6 +494,10 @@ mod tests {
     struct FailingLog;
 
     impl LogRead for FailingLog {
+        fn topic(&self) -> TopicId {
+            TopicId([0; 16])
+        }
+
         fn read(&self, _: Lsn, _: ReadLimit) -> Result<Vec<Entry>, StorageError> {
             Err(StorageError::new("failing"))
         }

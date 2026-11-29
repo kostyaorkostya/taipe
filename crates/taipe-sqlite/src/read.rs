@@ -449,6 +449,10 @@ impl LogDb {
 }
 
 impl LogRead for LogDb {
+    fn topic(&self) -> TopicId {
+        self.topic
+    }
+
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         Ok(self.entries(from, limit)?)
     }

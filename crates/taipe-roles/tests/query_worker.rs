@@ -792,6 +792,10 @@ struct RolledBack {
 }
 
 impl LogRead for RolledBack {
+    fn topic(&self) -> TopicId {
+        self.before.topic()
+    }
+
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         self.before.read(from, limit)
     }

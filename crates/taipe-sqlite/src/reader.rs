@@ -72,6 +72,10 @@ impl SqliteReader {
 }
 
 impl LogRead for SqliteReader {
+    fn topic(&self) -> TopicId {
+        self.db.topic()
+    }
+
     fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
         retry_recovery(|| self.db.read(from, limit))
     }
@@ -178,6 +182,10 @@ mod tests {
     }
 
     impl LogRead for WriterAndReader {
+        fn topic(&self) -> TopicId {
+            self.reader.topic()
+        }
+
         fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
             self.reader.read(from, limit)
         }
