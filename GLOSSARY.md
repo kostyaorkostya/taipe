@@ -182,10 +182,8 @@ _Avoid_: conversation, transcript, session for a connection
 
 **Session handle**:
 taipe's name for a session, derived from its topic, its harness and the
-id the harness gave it, so it is the same however often the index is
-built again. The query CLI prints its start and takes any start that
-names one session.
-_Avoid_: session id (that is the harness's id for it)
+id the agent gave it.
+_Avoid_: session id (the id the agent gave it)
 
 **Subagent**:
 An agent started by another within a session. A doc names the subagent
@@ -195,7 +193,7 @@ _Avoid_: agent for the doc field
 **Subagent handle**:
 taipe's name for a subagent, derived as a session handle is, from its
 session's id as well as its own.
-_Avoid_: agent id (that is the harness's id for it)
+_Avoid_: agent id (the id the agent gave it)
 
 **Position**:
 The last LSN an index has applied.
@@ -234,7 +232,7 @@ _Avoid_: page token, offset
 
 **Stale**:
 Said of an entry reference or a cursor whose topic chain the log or the
-index no longer holds at its LSN, and of a session handle's start that
+index no longer holds at its LSN, and of a session given as a start that
 no session the index holds begins with.
 _Avoid_: expired, invalid
 
@@ -625,8 +623,7 @@ _Avoid_: ingestion for the ingest service
   reference.
 - A **Doc** belongs to at most one **Session**, and may name one
   **Subagent** of it. A doc names them by their **Session handle** and
-  **Subagent handle**, which the **Index** derives from the **Topic**,
-  the **Harness** and the harness's ids.
+  **Subagent handle**.
 - The **Registry** is stored in the **Control database**; the **Admin
   server** alone writes it, and each **ACL server** reads it.
 - The **Server** is a **Starter** and the **Processes** it runs. A

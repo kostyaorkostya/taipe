@@ -184,9 +184,9 @@ exactly one writing process
 - It keeps one checkpoint per entry applied.
 - A doc names its session and subagent by their rows' integer ids, and a
   row holds its handle, unique in its table. A rewind checks each session
-  and subagent its deleted docs named for a doc left naming it, by an
-  index of `docs` that leads with that column, so its work follows the
-  docs it deletes.
+  and subagent its deleted docs named for a doc left naming it, by a
+  SQLite index on `docs` that leads with that column, so its work follows
+  the docs it deletes.
 - A doc is unique by `(key_kind, key, n)`, which is what deduplicates
   copies: the first doc with a given doc key wins.
 - Docs are applied in `DocId` order and only the newest are ever removed,

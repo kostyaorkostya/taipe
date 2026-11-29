@@ -56,7 +56,7 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
 
 ### Session and subagent handles
 
-A parser gives each doc the ids its harness gave the doc's session and
+A parser gives each doc the ids the agent gave the doc's session and
 subagent, with the entry's harness (`DocRef`). No field of a doc the index
 returns holds those ids: the index derives handles from them when it
 applies a batch, over the topic's id in its header. Log text that holds
