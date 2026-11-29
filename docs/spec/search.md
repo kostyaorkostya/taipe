@@ -47,7 +47,9 @@ Matching is `grep -F -i` per term
 
 - Filters narrow by time, session, kind and tool. A time filter is
   half-open and admits no doc without a time.
-- Exclusions narrow further by leaving out whole sessions.
+- Excluded sessions narrow further: a doc of one is left out. The agent
+  keeps its exclusions itself
+  ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 - Every list is capped, so that the largest query and the largest page
   each fit one wire message, and a page fits an agent's context while
   paging gives the rest. The caps are the `MAX_*` constants in
