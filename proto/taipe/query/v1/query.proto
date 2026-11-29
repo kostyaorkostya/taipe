@@ -62,9 +62,11 @@ message SearchRequest {
   repeated string exclude = 2;
   // Unset for no time filter. A time filter admits no doc without a time.
   TimeRange time = 3;
-  // At most 32, each at most 128 bytes.
+  // At most 32, each the start of a session handle: 1 to 32 hex digits,
+  // upper case read as lower. One that starts no session the index holds
+  // refuses the search as `REASON_STALE`.
   repeated string sessions = 4;
-  // At most 32, each at most 128 bytes.
+  // At most 32, each as in `sessions`.
   repeated string exclude_sessions = 5;
   // At most 6, none repeated.
   repeated Kind kinds = 6;
@@ -146,8 +148,11 @@ message Hit {
   // The text comes from a stub and lacks the line's middle.
   bool truncated = 5;
   optional int64 ts_ms = 6;
+  // The session's handle as the server prints it, 8 to 32 lowercase hex
+  // digits.
   optional string session = 7;
-  // The subagent that wrote it; its session is its parent's.
+  // The handle of the subagent that wrote it, printed as `session` is; its
+  // session is its parent's.
   optional string agent = 8;
   Kind kind = 9;
   optional string tool = 10;
@@ -235,8 +240,11 @@ message Doc {
   // Digest of the doc's whole text, 32 bytes, as `Hit.text` gives it.
   bytes digest = 3;
   optional int64 ts_ms = 4;
+  // The session's handle as the server prints it, 8 to 32 lowercase hex
+  // digits.
   optional string session = 5;
-  // The subagent that wrote it; its session is its parent's.
+  // The handle of the subagent that wrote it, printed as `session` is; its
+  // session is its parent's.
   optional string agent = 6;
   optional string tool = 7;
   // The tool invocation it makes or answers.
@@ -274,7 +282,8 @@ message Failure {
     // The log or index no longer holds what the cursor or entry reference
     // saw, after a rollback or a rebuild, or the log changed while the
     // server read it. Also answers a cursor from a search of another order,
-    // and an entry reference into a topic nothing was written to.
+    // an entry reference into a topic nothing was written to, and a session
+    // that no session the index holds starts with.
     REASON_STALE = 6;
     // The request ran and did not finish within its budget; a narrower
     // search may.

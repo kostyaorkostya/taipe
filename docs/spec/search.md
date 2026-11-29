@@ -50,6 +50,8 @@ Matching is `grep -F -i` per term
 - Excluded sessions narrow further: a doc of one is left out. The agent
   keeps its exclusions itself
   ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
+- A search names each session it keeps or excludes by the start of its
+  session handle, which resolves as [Sessions](#sessions) states.
 - Every list is capped, so that the largest query and the largest page
   each fit one wire message, and a page fits an agent's context while
   paging gives the rest. The caps are the `MAX_*` constants in
@@ -78,6 +80,36 @@ Matching is `grep -F -i` per term
   `Relevance`, the first one under a time order. Docs without a session
   are each kept.
 
+## Sessions
+
+A session handle and a subagent handle
+([ADR 0036](../decisions/0036-sessions-and-subagents-named-by-derived-handles.md);
+their derivation is in [index.md](index.md)) are printed as hex digits,
+and a session is taken back as the start of its handle.
+
+- The server prints a handle in lowercase hex: the shortest start that no
+  other session's handle, or no other subagent's for a subagent handle,
+  begins with, never under 8 digits nor over the handle's 32. It is
+  computed in the read that fetches the doc or session it is printed for,
+  so a handle may print longer later than earlier.
+- A session in a search is the start of its handle: 1 to 32 hex digits,
+  upper case read as lower. Any other value is refused as invalid.
+- Each start resolves inside the search's read transaction, against the
+  sessions the index holds then, to the one session whose handle begins
+  with it. If none does, the search is refused as stale; if more than one
+  does, as ambiguous, with up to 5 of those sessions (`MAX_CANDIDATES`), in
+  the order of their handles, and whether more than 5 begin with it. At
+  most 6 sessions are read for a start.
+- A session the log holds but the index has not folded yet, as while it is
+  rebuilt, is refused as stale too: only a parse of its entries finds it.
+- Each session offered for an ambiguous start is given as `sessions` lists
+  it, by its newest doc: its printed handle, that doc's time and kind, the
+  start of its text, at most `SNIPPET_BYTES` cut at a character boundary,
+  and the length of its text. The answer fits one wire message.
+- A refusal names the one input it refuses, the first that fails, in this
+  order: the sessions kept, each in order, then those excluded, then the
+  cursor.
+
 ## Pages and cursors
 
 - A search reads one state of the index, in one read transaction, so an
@@ -100,7 +132,8 @@ Matching is `grep -F -i` per term
   different entry
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
 - A hit carries its kind and tool, which is how it says what produced it,
-  and the digest and length of its doc's text.
+  its session and subagent as their printed handles, and the digest and
+  length of its doc's text. So do `show`'s docs.
 - A hit's snippet is a window of the doc's text around the first place a
   term matched, cut at character boundaries, with the byte ranges that
   matched. One
@@ -207,7 +240,14 @@ What it promises beyond the help text:
 - What an agent passes back is printed as one word
   (`crates/taipe/src/token.rs`): an entry reference as `<lsn>.<topic
   chain>`, a place in an entry's text as `<doc>:<offset>`, and a page's
-  cursor, with bytes in unpadded base64url (RFC 4648 §5).
+  cursor, with bytes in unpadded base64url (RFC 4648 §5). A session is its
+  handle as the server printed it, or any start of it.
+- A session value that is empty, not hex digits, such as Claude Code's own
+  session id or an entry reference, or longer than 32 digits is refused
+  before sending, saying that `taipe sessions` lists sessions. A value of
+  hex digits alone given to `show` is refused before sending, saying that
+  it is not an entry reference and that a session handle goes to `taipe
+  session`.
 - The printed cursor wraps the server's bytes with a fingerprint of the
   search and the time range its first page resolved. A relative `--since`
   then means the same on every page, and a cursor passed to another search
@@ -236,6 +276,10 @@ What it promises beyond the help text:
   send again. The line is the CLI's own for the failure's reason, with
   text from the server only from a failure whose `Mac` verified
   ([wire.md](wire.md)).
+- A session start refused as stale is named, with `taipe sessions` to
+  list sessions and that an index being rebuilt may not hold it yet. One
+  refused as ambiguous is named, and the sessions offered follow on
+  standard error, one a line, their text escaped as hit text is.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
