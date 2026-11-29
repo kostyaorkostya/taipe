@@ -771,11 +771,11 @@ pub fn a_reset_empties_the_rows(index: &mut dyn IndexWrite) {
 
 /// Two sessions whose handles share their first 8 digits, `08af2042`, under
 /// [`HEADER`] and [`harness`]: found by search outside this code.
-const CROWDED: [&str; 2] = ["s42794", "s57407"];
+pub const CROWDED: [&str; 2] = ["s42794", "s57407"];
 
 /// Two subagents of session `s` whose handles share their first 8 digits,
 /// `c67efd92`.
-const CROWDED_AGENTS: [&str; 2] = ["s22160", "s46722"];
+pub const CROWDED_AGENTS: [&str; 2] = ["s22160", "s46722"];
 
 pub fn sessions_starting_a_prefix_come_in_handle_order(index: &mut dyn IndexWrite) {
     reset(index);

@@ -40,6 +40,8 @@ macro_rules! search_conformance {
             collapse_keeps_one_hit_per_session,
             a_session_prefix_of_any_length_resolves,
             an_ambiguous_prefix_offers_at_most_five_sessions,
+            a_prefix_of_six_sessions_has_more_and_of_five_has_not,
+            crowded_handles_print_one_digit_past_what_they_share,
             an_unknown_prefix_is_stale,
             the_first_input_that_fails_is_named,
             hits_carry_their_doc_and_entry,
@@ -512,7 +514,8 @@ fn starting_with(digit: char, count: usize, taken: &[String]) -> Vec<String> {
 
 /// Loads two docs for each of seven sessions whose handles start with `0`
 /// and two that start with `1`, the later doc of each its newest, and
-/// returns the sessions' names.
+/// returns the sessions' names. The newest doc of a session starting with
+/// `0` has a character across byte [`SNIPPET_BYTES`].
 fn crowded(index: &mut dyn Searchable) -> (Vec<String>, Vec<String>) {
     let zeros = starting_with('0', 7, &[]);
     let ones = starting_with('1', 2, &[]);
@@ -524,8 +527,8 @@ fn crowded(index: &mut dyn Searchable) -> (Vec<String>, Vec<String>) {
             Some(session),
             "old",
         ));
-        let newest = if i == 0 {
-            "é".repeat(SNIPPET_BYTES)
+        let newest = if zeros.contains(session) {
+            format!("a{}{session}", "é".repeat(SNIPPET_BYTES))
         } else {
             format!("newest of {session}")
         };
@@ -619,19 +622,20 @@ pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchab
             .find(|candidate| candidate.handle == printed(name));
         candidate.cloned()
     };
-    for (i, name) in (0..).zip(zeros.iter().chain(&ones)) {
+    let mut cut = 0;
+    for name in zeros.iter().chain(&ones) {
         let Some(candidate) = newest(name) else {
             continue;
         };
-        let text = if i == 0 {
-            "é".repeat(SNIPPET_BYTES / 2)
+        let (text, len) = if zeros.contains(name) {
+            cut += 1;
+            let text = format!("a{}", "é".repeat(SNIPPET_BYTES / 2 - 1));
+            assert_eq!(text.len(), SNIPPET_BYTES - 1);
+            (text, 1 + 2 * SNIPPET_BYTES + name.len())
         } else {
-            format!("newest of {name}")
-        };
-        let len = if i == 0 {
-            2 * SNIPPET_BYTES
-        } else {
-            text.len()
+            let text = format!("newest of {name}");
+            let len = text.len();
+            (text, len)
         };
         assert_eq!(
             candidate,
@@ -644,6 +648,80 @@ pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchab
             }
         );
     }
+    assert_eq!(cut, MAX_CANDIDATES);
+}
+
+pub fn a_prefix_of_six_sessions_has_more_and_of_five_has_not(index: &mut dyn Searchable) {
+    let six = starting_with('0', 6, &[]);
+    for count in [5, 6] {
+        let docs: Vec<Parsed> = (1..)
+            .zip(&six[..count])
+            .map(|(lsn, session)| dated(lsn, Some(1), Some(session), "text"))
+            .collect();
+        load(index, &docs);
+        let query = sessions_query(vec!["0".parse().unwrap()], Vec::new());
+        let Err(SearchError::Ambiguous(ambiguous)) = index.search(&query, &Interrupt::NEVER) else {
+            panic!("{count} sessions start with 0");
+        };
+        assert_eq!(ambiguous.candidates.len(), MAX_CANDIDATES, "{count}");
+        assert_eq!(ambiguous.more, count > MAX_CANDIDATES, "{count}");
+    }
+}
+
+pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Searchable) {
+    let [first, second] = crate::index::conformance::CROWDED;
+    let [agent, other] = crate::index::conformance::CROWDED_AGENTS;
+    load(
+        index,
+        &[
+            dated(1, Some(1), Some(first), "text").of(first, Some(agent)),
+            dated(2, Some(2), Some(second), "text").of(second, None),
+            dated(3, Some(3), Some("s"), "text").of("s", Some(agent)),
+            dated(4, Some(4), Some("s"), "text").of("s", Some(other)),
+        ],
+    );
+    let printed =
+        |digits: [u8; 16], len: usize| Some(Printed(hex::encode(digits)[..len].to_owned()));
+    let subagent = |session, agent| {
+        crate::index::SubagentHandle::derive(HEADER.topic, &harness(), session, agent).0
+    };
+    let expected = [
+        (
+            printed(handle(first).0, 9),
+            printed(subagent(first, agent), 8),
+        ),
+        (printed(handle(second).0, 9), None),
+        (printed(handle("s").0, 8), printed(subagent("s", agent), 9)),
+        (printed(handle("s").0, 8), printed(subagent("s", other), 9)),
+    ];
+    let page = index
+        .search(
+            &Query {
+                order: Order::Oldest,
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    let hits: Vec<_> = page
+        .hits
+        .iter()
+        .map(|hit| (hit.session.clone(), hit.subagent.clone()))
+        .collect();
+    assert_eq!(hits, expected);
+    let entries: Vec<_> = (1..=4).map(checkpoint).collect();
+    let metas: Vec<_> = index
+        .docs_of(&entries)
+        .unwrap()
+        .into_iter()
+        .map(|docs| {
+            let [meta] = &docs.expect("held")[..] else {
+                panic!("one doc an entry");
+            };
+            (meta.session.clone(), meta.subagent.clone())
+        })
+        .collect();
+    assert_eq!(metas, expected);
 }
 
 pub fn an_unknown_prefix_is_stale(index: &mut dyn Searchable) {
