@@ -63,8 +63,9 @@ message SearchRequest {
   // Unset for no time filter. A time filter admits no doc without a time.
   TimeRange time = 3;
   // At most 32, each the start of a session handle: 1 to 32 hex digits,
-  // upper case read as lower. One that starts no session the index holds
-  // refuses the search as `REASON_STALE`.
+  // upper case read as lower. An item that no session the index holds starts
+  // with refuses the search as `REASON_STALE`, and one that more than one
+  // starts with as `REASON_AMBIGUOUS`.
   repeated string sessions = 4;
   // At most 32, each as in `sessions`.
   repeated string exclude_sessions = 5;
@@ -282,8 +283,9 @@ message Failure {
     // The log or index no longer holds what the cursor or entry reference
     // saw, after a rollback or a rebuild, or the log changed while the
     // server read it. Also answers a cursor from a search of another order,
-    // an entry reference into a topic nothing was written to, and a session
-    // that no session the index holds starts with.
+    // an entry reference into a topic nothing was written to, and an item of
+    // `sessions` or `exclude_sessions` that no session the index holds starts
+    // with.
     REASON_STALE = 6;
     // The request ran and did not finish within its budget; a narrower
     // search may.
