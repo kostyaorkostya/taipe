@@ -139,8 +139,8 @@ docs are never named, and never make another entry's reference longer.
 
 - The server prints a reference as the shortest prefix of the entry's
   topic chain that no other entry the index holds docs for in that read
-  has, whatever the page's position, never under 8 letters nor over the
-  chain's 64. It is computed in the read that fetches the hit, the entry
+  has, whatever the request's position, never under 8 letters nor over
+  the chain's 64. It is computed in the read that fetches the hit, the entry
   `show` shows or the entry offered for an ambiguous reference it is
   printed for, so a reference may print longer later than earlier.
 - `show` takes a reference back as printed or as any prefix of it: 1 to
