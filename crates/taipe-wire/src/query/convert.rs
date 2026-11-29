@@ -8,8 +8,8 @@ use bytes::Bytes;
 use taipe_core::index::{DocId, HandlePrefix, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::search::{
-    Collapse, Cursor, EntryRef, Filter, Hit, MAX_LIMIT, Order, Page, Query, Shown, ShownDoc,
-    ShownEntry, Snippet, TextPosition,
+    Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query,
+    Shown, ShownDoc, ShownEntry, Snippet, TextPosition,
 };
 use taipe_proto::query::v1;
 
@@ -368,6 +368,61 @@ impl Wire for ShownDoc {
             text: doc.text,
             start: doc.start,
             len: doc.len,
+        })
+    }
+}
+
+/// The input a failure refuses; one of a field this build does not know is
+/// none.
+impl Wire for Option<Input> {
+    type Message = Option<v1::Input>;
+
+    fn into_wire(self) -> Option<v1::Input> {
+        let (field, index) = match self? {
+            Input::After => (v1::input::Field::After, 0),
+            Input::Session(index) => (v1::input::Field::Sessions, index),
+            Input::ExcludedSession(index) => (v1::input::Field::ExcludeSessions, index),
+        };
+        Some(v1::Input {
+            field: field.into(),
+            index: u32::try_from(index).expect("an item's place is below `MAX_LISTED`"),
+        })
+    }
+
+    fn from_wire(input: Option<v1::Input>) -> Result<Self, Violation> {
+        let Some(input) = input else {
+            return Ok(None);
+        };
+        let index = usize::try_from(input.index).expect("a `u32` fits a `usize`");
+        Ok(match v1::input::Field::try_from(input.field) {
+            Ok(v1::input::Field::After) => Some(Input::After),
+            Ok(v1::input::Field::Sessions) => Some(Input::Session(index)),
+            Ok(v1::input::Field::ExcludeSessions) => Some(Input::ExcludedSession(index)),
+            Ok(v1::input::Field::Unspecified) | Err(_) => None,
+        })
+    }
+}
+
+impl Wire for Candidate {
+    type Message = v1::Candidate;
+
+    fn into_wire(self) -> v1::Candidate {
+        v1::Candidate {
+            handle: self.handle.0,
+            ts_ms: self.ts.map(|ts| ts.0),
+            kind: self.kind.into_wire(),
+            text: self.text,
+            len: self.len,
+        }
+    }
+
+    fn from_wire(candidate: v1::Candidate) -> Result<Self, Violation> {
+        Ok(Self {
+            handle: Printed(candidate.handle),
+            ts: candidate.ts_ms.map(Timestamp),
+            kind: Kind::from_wire(candidate.kind).unwrap_or(Kind::Other),
+            text: candidate.text,
+            len: candidate.len,
         })
     }
 }

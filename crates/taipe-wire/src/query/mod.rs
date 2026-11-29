@@ -7,7 +7,6 @@ mod cursor;
 mod forwarded;
 mod server;
 
-use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::search::{Ambiguous, Candidate, Cursor, EntryRef, Input, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
@@ -188,7 +187,7 @@ impl From<Failure> for v1::Failure {
             }
             Failure::NotIndexed => failure::Reason::NotIndexed,
             Failure::Stale(input) => {
-                message.input = input.map(input_to_wire);
+                message.input = input.into_wire();
                 failure::Reason::Stale
             }
             Failure::Ambiguous {
@@ -196,8 +195,8 @@ impl From<Failure> for v1::Failure {
                 candidates,
                 more,
             } => {
-                message.input = input.map(input_to_wire);
-                message.candidates = candidates.into_iter().map(candidate_to_wire).collect();
+                message.input = input.into_wire();
+                message.candidates = candidates.into_iter().map(Wire::into_wire).collect();
                 message.more = more;
                 failure::Reason::Ambiguous
             }
@@ -212,49 +211,6 @@ impl From<Failure> for v1::Failure {
     }
 }
 
-fn input_to_wire(input: Input) -> v1::Input {
-    let (field, index) = match input {
-        Input::After => (v1::input::Field::After, 0),
-        Input::Session(index) => (v1::input::Field::Sessions, index),
-        Input::ExcludedSession(index) => (v1::input::Field::ExcludeSessions, index),
-    };
-    v1::Input {
-        field: field.into(),
-        index: u32::try_from(index).unwrap_or(u32::MAX),
-    }
-}
-
-fn input_from_wire(input: Option<v1::Input>) -> Option<Input> {
-    let input = input?;
-    let index = usize::try_from(input.index).unwrap_or(usize::MAX);
-    match v1::input::Field::try_from(input.field) {
-        Ok(v1::input::Field::After) => Some(Input::After),
-        Ok(v1::input::Field::Sessions) => Some(Input::Session(index)),
-        Ok(v1::input::Field::ExcludeSessions) => Some(Input::ExcludedSession(index)),
-        Ok(v1::input::Field::Unspecified) | Err(_) => None,
-    }
-}
-
-fn candidate_to_wire(candidate: Candidate) -> v1::Candidate {
-    v1::Candidate {
-        handle: candidate.handle.0,
-        ts_ms: candidate.ts.map(|ts| ts.0),
-        kind: candidate.kind.into_wire(),
-        text: candidate.text,
-        len: candidate.len,
-    }
-}
-
-fn candidate_from_wire(candidate: v1::Candidate) -> Candidate {
-    Candidate {
-        handle: Printed(candidate.handle),
-        ts: candidate.ts_ms.map(Timestamp),
-        kind: Kind::from_wire(candidate.kind).unwrap_or(Kind::Other),
-        text: candidate.text,
-        len: candidate.len,
-    }
-}
-
 impl From<v1::Failure> for Failure {
     fn from(failure: v1::Failure) -> Self {
         match failure::Reason::try_from(failure.reason) {
@@ -263,13 +219,15 @@ impl From<v1::Failure> for Failure {
             Ok(failure::Reason::Unsupported) => Self::Unsupported,
             Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
             Ok(failure::Reason::NotIndexed) => Self::NotIndexed,
-            Ok(failure::Reason::Stale) => Self::Stale(input_from_wire(failure.input)),
+            Ok(failure::Reason::Stale) => {
+                Self::Stale(Option::<Input>::from_wire(failure.input).ok().flatten())
+            }
             Ok(failure::Reason::Ambiguous) => Self::Ambiguous {
-                input: input_from_wire(failure.input),
+                input: Option::<Input>::from_wire(failure.input).ok().flatten(),
                 candidates: failure
                     .candidates
                     .into_iter()
-                    .map(candidate_from_wire)
+                    .flat_map(Candidate::from_wire)
                     .collect(),
                 more: failure.more,
             },
