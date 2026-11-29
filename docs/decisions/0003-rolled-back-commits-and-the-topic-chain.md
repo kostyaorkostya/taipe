@@ -48,7 +48,7 @@ no longer agrees with what the holder saw.
 An entry reference no longer carries an LSN: it is a prefix of the topic
 chain at its entry, which the server resolves in the index and checks
 against the log's topic chain at the LSN it resolves to
-([ADR 0037](0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
+([ADR 0037](0037-entry-references-are-prefixes-of-the-topic-chain.md)).
 So a client holding a stale entry reference gets an error or an entry whose
 topic chain begins with the reference, never another. After a rollback, a
 reference to a rolled-back entry is refused as stale unless an entry

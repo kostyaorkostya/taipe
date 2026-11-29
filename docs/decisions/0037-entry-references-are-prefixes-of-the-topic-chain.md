@@ -1,4 +1,4 @@
-# Entry references are the beginning of the topic chain, resolved in the index
+# An entry reference is a prefix of the topic chain at its entry
 
 The query CLI named an entry by its LSN and the topic chain at it, 64 hex
 digits, and agents build on whatever the CLI prints, so every agent could

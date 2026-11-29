@@ -133,7 +133,7 @@ and a session is taken back as the start of its handle.
 An entry reference is a prefix of the topic chain at its entry,
 written with the letters `z y x w v u t s r q p o n m l k` for the hex
 digits 0 to f, high nibble first
-([ADR 0037](../decisions/0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
+([ADR 0037](../decisions/0037-entry-references-are-prefixes-of-the-topic-chain.md)).
 It names an entry the index holds docs for: the seed and an entry without
 docs are never named, and never make another entry's reference longer.
 

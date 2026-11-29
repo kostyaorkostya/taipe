@@ -50,7 +50,7 @@ whole sessions, and it still carries that list itself.
 A hit's entry reference is a prefix of the topic chain at its entry,
 which the server resolves in the index, inside the request's read, rather
 than a checked LSN
-([ADR 0037](0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
+([ADR 0037](0037-entry-references-are-prefixes-of-the-topic-chain.md)).
 The service still keeps nothing between requests. It still refuses a
 stale reference, and never answers with an entry whose topic chain does
 not begin with the reference; but after a rollback, a reference to a
