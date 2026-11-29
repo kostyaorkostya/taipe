@@ -1361,6 +1361,36 @@ fn the_starter_watches_the_hosts_memory_pressure_without_cgroups() {
 }
 
 #[test]
+fn a_temporary_directory_that_cannot_be_made_stops_the_starter() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let server = Server::start(
+        dir.path(),
+        &format!("[temp]\npath = \"{}\"\n", file.display()),
+    );
+    let error = server.error_of("the server did not start");
+    assert!(error.contains("not-a-directory"), "{error}");
+    assert!(!server.wait().success());
+}
+
+#[test]
+fn temporary_directories_removed_from_under_the_starter_are_reported_as_it_stops() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    server.reported("sandboxed", 11);
+    let temp = dir.path().join("data/tmp");
+    for running in incarnations(&temp) {
+        std::fs::remove_dir_all(temp.join(running)).unwrap();
+    }
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    let error = server.error_of("cannot remove the temporary directories");
+    assert!(error.contains("No such file"), "{error}");
+    assert!(server.wait().success());
+}
+
+#[test]
 fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(

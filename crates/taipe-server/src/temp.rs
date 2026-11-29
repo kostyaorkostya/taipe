@@ -105,6 +105,22 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_directory_that_cannot_be_made_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        let error = TempDirs::create(file.clone(), IncarnationId([4; 32]))
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{}: ", file.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_missing_temp_directory_is_made() {
         let dir = tempfile::tempdir().unwrap();
         let temp = dir.path().join("a/b");
