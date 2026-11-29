@@ -460,22 +460,113 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
     assert_eq!(answer.tag(), invalid.tag());
 }
 
-#[test]
-fn a_search_runs_until_its_voucher_expires() {
-    let mut readers = readers(STREAMS, true);
-    let mut search = Search::from(search(&["alpha5"]));
-    let expiry = Monotonic::now().0 + 1_000_000_000;
+/// Returns a search for `terms` whose voucher expires `after` from now.
+fn expiring(terms: &[&str], after: Duration) -> Search {
+    let mut search = Search::from(search(terms));
+    let expiry = Monotonic::now().0 + u64::try_from(after.as_nanos()).unwrap();
     search.forwarded.voucher = voucher_key().issue(taipe_wire::auth::Authorized {
         expiry,
         ..search.forwarded.voucher.authorized
     });
+    search
+}
+
+#[test]
+fn a_search_whose_voucher_holds_runs_to_its_end() {
+    let mut readers = readers(STREAMS, true);
     let page = searched(
         Worker::new(&mut readers).serving(&KEYS),
-        search,
+        expiring(&["alpha5"], Duration::from_secs(1)),
         &Interrupt::NEVER,
     )
     .unwrap();
     assert_eq!(page.hits.len(), 1);
+}
+
+/// An index that searches as its index does, but only after `stall` unless
+/// its interrupt stops it first.
+struct Stalling {
+    log: MemoryLog,
+    index: GrepSearch<MemoryIndex>,
+    stall: Duration,
+}
+
+impl IndexRead for Stalling {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.index.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.index.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.index.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.index.scan(after, upto, limit)
+    }
+
+    fn texts_of(
+        &self,
+        at: Checkpoint,
+        docs: Range<u32>,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        self.index.texts_of(at, docs)
+    }
+}
+
+impl taipe_core::search::Search for Stalling {
+    fn search(
+        &self,
+        query: &Query,
+        interrupt: &Interrupt,
+    ) -> Result<Page, taipe_core::search::SearchError> {
+        let started = Instant::now();
+        while started.elapsed() < self.stall {
+            interrupt.check()?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        taipe_core::search::Search::search(&self.index, query, interrupt)
+    }
+}
+
+impl Readers for Stalling {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(&self.log))
+    }
+
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok(Some(self))
+    }
+}
+
+#[test]
+fn a_search_stops_once_its_voucher_expires() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let index = GrepSearch::new(index_of(&log, Lsn::MAX));
+    let mut stalling = Stalling {
+        log,
+        index,
+        stall: Duration::from_secs(5),
+    };
+    let started = Instant::now();
+    assert_eq!(
+        searched(
+            Worker::new(&mut stalling).serving(&KEYS),
+            expiring(&["alpha5"], Duration::from_millis(100)),
+            &Interrupt::NEVER,
+        ),
+        Err(Failure::Deadline)
+    );
+    assert!(started.elapsed() < Duration::from_millis(2500));
 }
 
 /// Asserts that `logged` reports a failed check at `level` alone.
