@@ -1172,6 +1172,17 @@ fn a_search_budget_has_a_floor_and_no_ceiling() {
     assert!(budgeted(Duration::from_secs(60)).validate().is_ok());
 }
 
+#[test]
+fn budgets_of_exactly_twice_min_run_are_enough() {
+    let least = config().least_budget();
+    let config = Config {
+        search_budget: least,
+        show_budget: least,
+        ..config()
+    };
+    assert!(config.validate().is_ok());
+}
+
 #[compio::test]
 async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
     let front = front_with(config(), 1).await;
