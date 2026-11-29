@@ -88,12 +88,11 @@ their derivation is in [index.md](index.md)) are printed as hex digits,
 and a session is taken back as the start of its handle.
 
 - The server prints a handle in lowercase hex: the shortest start that no
-  other handle of its table the index holds in that read begins with,
-  whatever the page's position, never under 8 digits nor over the
-  handle's 32. A session handle's table is the sessions, a subagent
-  handle's the subagents. It is computed in the read that fetches the doc
-  or session it is printed for, so a handle may print longer later than
-  earlier.
+  other session handle the index holds in that read begins with, or no
+  other subagent handle for a subagent handle, whatever the page's
+  position, never under 8 digits nor over the handle's 32. It is computed
+  in the read that fetches the doc or session it is printed for, so a
+  handle may print longer later than earlier.
 - A search names a session by the start of its handle, in the form the
   proto's `SearchRequest.sessions` states; any other value is refused as
   invalid.
@@ -283,9 +282,10 @@ What it promises beyond the help text:
 - A session start refused as stale is named in that line, with `taipe
   sessions` to list sessions and that an index being rebuilt may not hold
   it yet. One refused as ambiguous is named in it, and each session
-  offered follows on standard error: its printed handle and its doc's
-  header on a line of their own, then its text indented beneath, escaped
-  as hit text is, so no line of log text starts where a header does.
+  offered follows on standard error: its printed handle and what produced
+  its doc, as a hit's first line gives them, on a line of their own, then
+  its text indented beneath, escaped as hit text is, so no line of log
+  text starts where such a line does.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken

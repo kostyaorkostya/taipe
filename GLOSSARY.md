@@ -232,8 +232,8 @@ _Avoid_: page token, offset
 
 **Stale**:
 Said of an entry reference or a cursor whose topic chain the log or the
-index no longer holds at its LSN, and of a session given as a start that
-no session the index holds begins with.
+index no longer holds at its LSN, and of a start of a session handle,
+given for a session, that no session the index holds begins with.
 _Avoid_: expired, invalid
 
 **Search budget**:

@@ -18,7 +18,7 @@ and [spec/search.md](../spec/search.md) how a start resolves.
   whatever its harness.
 - Docs holding the 16-byte handle itself, with tables keyed by it. Not
   done: the operator chose tables with an integer row id and a unique
-  handle, which docs name by row, so a doc's session takes 1 to 3 bytes on
+  handle, which docs name by row, so a doc's session takes a few bytes on
   disk where the handle would take 16.
 
 ## Consequences
