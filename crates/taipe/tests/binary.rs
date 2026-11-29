@@ -118,6 +118,30 @@ fn a_usage_error_exits_2_before_reading_any_configuration() {
 }
 
 #[test]
+fn a_value_of_the_wrong_kind_exits_2_before_reading_any_configuration() {
+    let xdg = tempfile::tempdir().unwrap();
+    for (words, says) in [
+        (
+            &["session", "5f0e1c2a-8b3d-4e5f-9a6b-7c8d9e0f1a2b"][..],
+            "is not a session handle; `taipe sessions` lists them",
+        ),
+        (
+            &["search", "refused", "--not-session", &"0".repeat(33)],
+            "is longer than a session handle",
+        ),
+        (
+            &["show", "0d54d8fc"],
+            "a session handle goes to `taipe session 0d54d8fc`",
+        ),
+    ] {
+        let output = taipe(xdg.path(), words);
+        assert_eq!(output.status.code(), Some(2), "{words:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(says), "{words:?}: {err}");
+    }
+}
+
+#[test]
 fn help_goes_to_standard_output() {
     let xdg = tempfile::tempdir().unwrap();
     let output = taipe(xdg.path(), &["search", "--help"]);

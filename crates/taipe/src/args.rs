@@ -717,6 +717,67 @@ mod tests {
     }
 
     #[test]
+    fn a_session_in_neither_form_is_refused_saying_what_it_takes() {
+        let reference = format!("12.{}", "A".repeat(43));
+        let uuid = "5f0e1c2a-8b3d-4e5f-9a6b-7c8d9e0f1a2b";
+        let long = "0".repeat(33);
+        let cases = [
+            (
+                "",
+                "a session prefix cannot be empty; `taipe sessions` lists sessions".to_owned(),
+            ),
+            (
+                uuid,
+                format!("`{uuid}` is not a session handle; `taipe sessions` lists them"),
+            ),
+            (
+                &reference,
+                format!("`{reference}` is not a session handle; `taipe sessions` lists them"),
+            ),
+            (
+                "0d5\u{1b}",
+                "`0d5\\u{1b}` is not a session handle; `taipe sessions` lists them".to_owned(),
+            ),
+            (
+                &long,
+                format!(
+                    "`{long}` is longer than a session handle, 32 hex digits; \
+                     `taipe sessions` lists them"
+                ),
+            ),
+        ];
+        for (value, said) in &cases {
+            for words in [
+                &["session", value][..],
+                &["search", "error", "--session", value],
+                &["search", "error", "--session", "0d", "--not-session", value],
+            ] {
+                assert_eq!(request(words), Err(Usage(said.clone())), "{words:?}");
+            }
+        }
+        assert_eq!(
+            query(&["search", "error", "--session", &"F".repeat(32)])
+                .filter
+                .sessions,
+            [prefix(&"f".repeat(32))]
+        );
+    }
+
+    #[test]
+    fn a_session_handle_given_to_show_names_the_session_command() {
+        let refused = parse("taipe", &["show", "0d54d8fc"]).unwrap_err();
+        assert!(refused.status.is_err());
+        assert!(
+            refused.output.contains(
+                "`0d54d8fc` is not an entry reference; a session handle goes to \
+                 `taipe session 0d54d8fc`"
+            ),
+            "{}",
+            refused.output
+        );
+    }
+
+    #[test]
     fn session_and_sessions_are_searches() {
         let session = query(&["session", "0d54d8fc"]);
         assert_eq!(session.terms, Vec::<String>::new());

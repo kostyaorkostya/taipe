@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use taipe_core::index::Timestamp;
+use taipe_core::index::{HandlePrefix, Timestamp};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::search::{EntryRef, TextPosition};
 use taipe_wire::query::CursorBytes;
@@ -33,6 +33,11 @@ impl FromStr for Ref {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
+        if text.parse::<HandlePrefix>().is_ok() {
+            return Err(format!(
+                "`{text}` is not an entry reference; a session handle goes to `taipe session {text}`"
+            ));
+        }
         let invalid = || format!("{text:?} is not an entry reference such as a hit gives");
         let (lsn, chain) = text.split_once('.').ok_or_else(invalid)?;
         Ok(Self(EntryRef {
@@ -183,6 +188,25 @@ mod tests {
         let unused_bit_set = alphabet.as_bytes()[alphabet.find(last).unwrap() | 1];
         let other = format!("{}{}", &text[..text.len() - 1], char::from(unused_bit_set));
         assert!(other.parse::<Ref>().is_err(), "{other}");
+    }
+
+    #[test]
+    fn hex_digits_are_no_entry_reference_but_a_session_handle_s() {
+        for value in ["0d54d8fc", "0D54", "42", &"f".repeat(32)] {
+            assert_eq!(
+                value.parse::<Ref>(),
+                Err(format!(
+                    "`{value}` is not an entry reference; a session handle goes to \
+                     `taipe session {value}`"
+                ))
+            );
+        }
+        assert!(
+            "x0d54"
+                .parse::<Ref>()
+                .unwrap_err()
+                .contains("not an entry reference such as a hit gives")
+        );
     }
 
     #[test]
