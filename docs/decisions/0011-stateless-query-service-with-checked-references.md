@@ -47,13 +47,13 @@ whole sessions, and it still carries that list itself.
 
 ## Update, 2026-11-29
 
-A hit's entry reference is the beginning of the topic chain at its entry,
+A hit's entry reference is a prefix of the topic chain at its entry,
 which the server resolves in the index, inside the request's read, rather
 than a checked LSN
 ([ADR 0037](0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
 The service still keeps nothing between requests. It still refuses a
-stale reference, and never answers with an entry whose topic chain the
-reference does not begin; but after a rollback, a reference to a
+stale reference, and never answers with an entry whose topic chain does
+not begin with the reference; but after a rollback, a reference to a
 rolled-back entry names an entry stored after the rollback that begins
 with the same letters, once the index has folded it
 ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)).

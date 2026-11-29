@@ -130,25 +130,25 @@ and a session is taken back as the start of its handle.
 
 ## Entry references
 
-An entry reference is the beginning of the topic chain at its entry,
+An entry reference is a prefix of the topic chain at its entry,
 written with the letters `z y x w v u t s r q p o n m l k` for the hex
 digits 0 to f, high nibble first
 ([ADR 0037](../decisions/0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
 It names an entry the index holds docs for: the seed and an entry without
 docs are never named, and never make another entry's reference longer.
 
-- The server prints a reference as the shortest beginning of the entry's
+- The server prints a reference as the shortest prefix of the entry's
   topic chain that no other entry the index holds docs for in that read
   has, whatever the page's position, never under 8 letters nor over the
   chain's 64. It is computed in the read that fetches the hit, the entry
   `show` shows or the entry offered for an ambiguous reference it is
   printed for, so a reference may print longer later than earlier.
-- `show` takes a reference back as printed or as any beginning of it, in
+- `show` takes a reference back as printed or as any prefix of it, in
   the form the proto's `ShowRequest.entry` states; any other value is
   refused as invalid.
 - A reference resolves in one read transaction of the index, to the one
-  entry the index holds docs for whose topic chain it begins. If more than
-  one does, it is refused as ambiguous, offering the first of those
+  entry the index holds docs for whose topic chain begins with it. If more
+  than one does, it is refused as ambiguous, offering the first of those
   entries in the order of their topic chains' first 4 bytes, then of their
   LSN, as many as `MAX_CANDIDATES`, and saying whether there are more. It
   reads at most one matching entry more than it offers. The entries it
@@ -161,16 +161,16 @@ docs are never named, and never make another entry's reference longer.
   wire message.
 - If no entry does, the log is read past the index's position, as read in
   the same transaction, by at most `MAX_READ_PAST + 1` entries
-  (`crates/taipe-core/src/search/show.rs`). The reference is refused as not
-  indexed if the log holds more than `MAX_READ_PAST` entries past the
-  position, or if one of them has a topic chain it begins; otherwise it is
-  refused as stale. A reference to an entry past the position that will
-  have no docs once indexed is thus not indexed until the indexer reaches
-  that entry, and stale after.
-- A reference is a name for the present: a beginning that names one entry
+  (`crates/taipe-core/src/search/show.rs`). The reference is refused as
+  not indexed if the log holds more than `MAX_READ_PAST` entries past the
+  position, or if one of them has a topic chain that begins with it;
+  otherwise it is refused as stale. A reference to an entry past the
+  position that will have no docs once indexed is thus not indexed until
+  the indexer reaches that entry, and stale after.
+- A reference is a name for the present: a prefix that names one entry
   can come to name more as the topic grows, and is then refused as
   ambiguous. `show` answers only with an entry the log holds at its LSN
-  with a topic chain the reference begins
+  with a topic chain that begins with the reference
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
   After a rollback, a reference to a rolled-back entry is refused as stale
   unless an entry stored after the rollback begins with the same letters,
@@ -300,7 +300,7 @@ What it promises beyond the help text:
   (`crates/taipe/src/token.rs`): an entry reference as the server printed
   it, a place in an entry's text as `<doc>:<offset>`, and a page's cursor,
   with bytes in unpadded base64url (RFC 4648 §5). An entry reference is
-  taken back as printed or as any beginning of it, and a session as its
+  taken back as printed or as any prefix of it, and a session as its
   handle as printed or any start of it; the CLI never decodes either.
 - A session value that is empty, in neither alphabet, such as Claude
   Code's own session id, or longer than 32 digits is a command line it

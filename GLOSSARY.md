@@ -222,7 +222,7 @@ A doc that a search returned, with a reference to its entry.
 _Avoid_: result, match as a noun
 
 **Entry reference**:
-The beginning of the topic chain at an entry, written in letters, which a
+A prefix of the topic chain at an entry, written in letters, which a
 client holds to name the entry.
 _Avoid_: a bare LSN for anything held outside the log
 
@@ -232,10 +232,10 @@ _Avoid_: page token, offset
 
 **Stale**:
 Said of a cursor whose topic chain the log or the index no longer holds at
-its LSN, of an entry reference that begins the topic chain of no entry
-the index holds docs for or that resolves to an entry the log no longer
-holds with that topic chain, and of a value given for a session that no
-session the index holds has a handle starting with.
+its LSN, of an entry reference that is a prefix of the topic chain of no
+entry the index holds docs for or that resolves to an entry the log no
+longer holds with that topic chain, and of a value given for a session
+that no session the index holds has a handle starting with.
 _Avoid_: expired, invalid
 
 **Search budget**:
@@ -620,8 +620,8 @@ _Avoid_: ingestion for the ingest service
 - A **Generation chain** covers one generation; a **Topic chain** covers
   the whole log. The **Seed** is the topic chain's start.
 - A **Checkpoint** is an LSN with the topic chain at it, kept by an
-  index; an **Entry reference** is the beginning of a checkpoint's topic
-  chain, held by a client. A **Cursor** carries a checkpoint; a **Hit**
+  index; an **Entry reference** is a prefix of a checkpoint's topic chain,
+  held by a client. A **Cursor** carries a checkpoint; a **Hit**
   carries an entry reference.
 - A **Doc** belongs to at most one **Session**, and may name one
   **Subagent** of it. A doc names them by their **Session handle** and
