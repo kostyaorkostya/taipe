@@ -14,9 +14,9 @@ pub struct SessionHandle(pub [u8; 16]);
 pub struct SubagentHandle(pub [u8; 16]);
 
 impl SessionHandle {
-    /// Derives the handle of the session that `harness` named `session` in
-    /// `topic`. The encoding is docs/spec/index.md's and fixed by
-    /// known-answer tests.
+    /// Derives the handle of the session the agent named `session`, under
+    /// `harness` in `topic`. The encoding is docs/spec/index.md's and fixed
+    /// by known-answer tests.
     #[must_use]
     pub fn derive(topic: TopicId, harness: &Harness, session: &str) -> Self {
         Self(derive(
@@ -27,8 +27,8 @@ impl SessionHandle {
 }
 
 impl SubagentHandle {
-    /// Derives the handle of the subagent that `harness` named `agent` in
-    /// its `session` in `topic`.
+    /// Derives the handle of the subagent the agent named `agent` in its
+    /// `session`, under `harness` in `topic`.
     #[must_use]
     pub fn derive(topic: TopicId, harness: &Harness, session: &str, agent: &str) -> Self {
         Self(derive(

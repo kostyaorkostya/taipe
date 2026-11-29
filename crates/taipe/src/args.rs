@@ -124,7 +124,7 @@ pub struct Session {
     /// the session's handle, or its start, as a hit or `taipe sessions`
     /// prints it
     #[argh(positional)]
-    pub id: String,
+    pub handle: String,
     /// only this kind, as search takes it
     #[argh(option)]
     pub kind: Vec<Kind>,
@@ -201,7 +201,7 @@ impl Command {
                 let words = session.words();
                 Search {
                     kind: session.kind,
-                    session: vec![session.id],
+                    session: vec![session.handle],
                     order: Order::Oldest,
                     limit: session.limit,
                     cursor: session.cursor,
@@ -423,7 +423,7 @@ fn usage(error: SearchError) -> Usage {
 
 impl Session {
     fn words(&self) -> Vec<String> {
-        let mut words = vec!["session".to_owned(), self.id.clone()];
+        let mut words = vec!["session".to_owned(), self.handle.clone()];
         let mut kinds = self.kind.clone();
         kinds.sort();
         kinds.dedup();
