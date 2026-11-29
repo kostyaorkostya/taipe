@@ -577,4 +577,85 @@ mod tests {
         )));
         assert!(!text.contains("-- later"));
     }
+
+    #[test]
+    fn a_subagents_hit_and_doc_print_both_handles() {
+        let subagent = Some(Printed("e9adc223".to_owned()));
+        let page = Page {
+            hits: vec![Hit {
+                subagent: subagent.clone(),
+                ..hit("the error")
+            }],
+            at: Lsn(9),
+            next: None,
+        };
+        let results = |json| {
+            rendered(|out| {
+                let results = Results {
+                    page: &page,
+                    next: None,
+                    next_command: None,
+                };
+                if json {
+                    results.json(out)
+                } else {
+                    results.text(out)
+                }
+            })
+        };
+        assert!(
+            results(false)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("session 0d54d8fc  agent e9adc223"),
+            "{}",
+            results(false)
+        );
+        let json: Value = serde_json::from_str(&results(true)).unwrap();
+        assert_eq!(json["hits"][0]["session"], "0d54d8fc");
+        assert_eq!(json["hits"][0]["agent"], "e9adc223");
+
+        let shown = Shown {
+            stream: StreamId::new(IdentityId([1; 16]), "a.jsonl"),
+            generation: 0,
+            entries: vec![shown_entry(
+                4,
+                vec![ShownDoc {
+                    session: Some(Printed("0d54d8fc".to_owned())),
+                    subagent,
+                    ..doc(0, "done", 0, 4)
+                }],
+                None,
+            )],
+            more_before: false,
+            more_after: false,
+        };
+        let entries = |json| {
+            rendered(|out| {
+                let entries = Entries {
+                    shown: &shown,
+                    named: entry(4),
+                    invocation: &Invocation {
+                        program: "taipe".to_owned(),
+                        config: None,
+                    },
+                };
+                if json {
+                    entries.json(out)
+                } else {
+                    entries.text(out)
+                }
+            })
+        };
+        assert!(
+            entries(false).contains("session 0d54d8fc  agent e9adc223"),
+            "{}",
+            entries(false)
+        );
+        let json: Value = serde_json::from_str(&entries(true)).unwrap();
+        let doc = &json["entries"][0]["docs"][0];
+        assert_eq!(doc["session"], "0d54d8fc");
+        assert_eq!(doc["agent"], "e9adc223");
+    }
 }

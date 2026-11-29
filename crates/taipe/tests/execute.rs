@@ -535,7 +535,7 @@ fn each_failure_says_what_to_do() {
 }
 
 #[test]
-fn a_refused_session_is_named_as_the_agent_gave_it() {
+fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
     let refused = |input, words: &[&str]| {
         let mut fake = Fake::new([Script::Search(Err(Failure::Stale(input)))]);
         let ran = run(&mut fake, words);
@@ -549,7 +549,7 @@ fn a_refused_session_is_named_as_the_agent_gave_it() {
         "--session",
         "aa",
         "--session",
-        "bb",
+        "BB",
         "--not-session",
         "cc",
     ];
@@ -570,6 +570,25 @@ fn a_refused_session_is_named_as_the_agent_gave_it() {
         assert!(err.contains("search again"), "{input:?}: {err}");
         assert!(!err.contains("no session"), "{input:?}: {err}");
     }
+}
+
+#[test]
+fn a_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Session(3)),
+        candidates: Vec::new(),
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
+    let ran = run(&mut fake, &["search", "refused", "--session", "0d"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(ran.err, "a session prefix starts more than one session:\n");
+
+    let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
+    let ran = run(&mut fake, &["show", &Ref(entry(4)).to_string()]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(ran.err.contains("search again"), "{}", ran.err);
+    assert!(!ran.err.contains("no session"), "{}", ran.err);
 }
 
 #[test]
