@@ -598,6 +598,59 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_not_read_past_a_chain_broken_at_the_last_entry_nor_once_stopped() {
+        let log = log_of(&["k1@s other - - one", "k2@t other - - two"]);
+        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
+        let mut off = MemoryIndex::new();
+        off.reset(Header {
+            topic: TOPIC,
+            parsers: 1,
+        })
+        .unwrap();
+        let docs = [
+            doc(1, 0, "k1", "one").of("s", None),
+            doc(2, 0, "k2", "two").of("t", None),
+        ];
+        off.apply(Batch {
+            docs: docs.iter().map(Parsed::view).collect(),
+            chains: vec![entries[0].topic_chain, entries[0].topic_chain],
+        })
+        .unwrap();
+        let unnaming = Unnaming {
+            index: off,
+            reads: Cell::new(2),
+        };
+        assert_eq!(unnamed_checked(&unnaming, &log), Some((Lsn(1), 1)));
+        assert_eq!(unnaming.reads.get(), 2);
+
+        let unnaming = Unnaming {
+            index: built(&log, &Skips::NONE),
+            reads: Cell::new(2),
+        };
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let mut stopping = Pass {
+            verifier: Verifier::new(parsers(), ReadLimit::entries(2)),
+            crashed: None,
+            stop: &stop,
+        };
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        assert_eq!(
+            stopping.index(TOPIC, &log, &unnaming, &beat).unwrap(),
+            Some((Lsn(2), 0))
+        );
+        assert_eq!(asked.get(), 2);
+        assert_eq!(unnaming.reads.get(), 2);
+    }
+
+    #[test]
     fn a_doc_whose_session_row_differs_is_reported() {
         let log = log_of(&["k1@s other - - one"]);
         let held = holding(&log, &[doc(1, 0, "k1", "one").of("t", None)]);
@@ -608,6 +661,20 @@ mod tests {
             reports.contains("the index holds a doc's session other than its entry parses to"),
             "{reports}"
         );
+    }
+
+    #[test]
+    fn a_doc_whose_subagent_row_differs_is_reported() {
+        let log = log_of(&["k1@s/a other - - one"]);
+        let held = holding(&log, &[doc(1, 0, "k1", "one").of("s", Some("b"))]);
+        let mut found = None;
+        let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
+        assert_eq!(found, Some((Lsn(1), 2)));
+        assert!(
+            reports.contains("the index holds a doc's subagent other than its entry parses to"),
+            "{reports}"
+        );
+        assert!(!reports.contains("doc's session"), "{reports}");
     }
 
     #[test]
