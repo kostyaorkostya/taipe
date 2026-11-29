@@ -227,7 +227,7 @@ fn query(requests: u8, steps: &[Step<'_>]) {
                 let answer = match step {
                     Step::Deny => Some(query::Answer::Denied),
                     Step::Plain => None,
-                    _ => Some(query::Answer::Stale),
+                    _ => Some(query::Answer::Stale(None)),
                 };
                 match answer {
                     Some(answer) => {

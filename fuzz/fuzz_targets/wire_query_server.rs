@@ -106,7 +106,7 @@ impl Reply {
     fn fail(self, server: &mut QueryServer) {
         match self.method {
             Method::Search => server.fail(self.reply, Unauthenticated::Deadline),
-            _ => self.authenticated(server, Answer::Stale),
+            _ => self.authenticated(server, Answer::Stale(None)),
         }
     }
 

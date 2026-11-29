@@ -15,11 +15,11 @@ use taipe::token::Ref;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
-use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
+use taipe_core::index::{Checkpoint, DocId, Kind, Printed, SessionId, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
-    After, Cursor, EntryRef, Hit, Page, Shown, ShownDoc, ShownEntry, Snippet,
+    After, Candidate, Cursor, EntryRef, Hit, Input, Page, Shown, ShownDoc, ShownEntry, Snippet,
 };
 use taipe_proto::query::v1::{
     self, QueryServerMessage, failure, query_response, query_server_message,
@@ -520,7 +520,7 @@ fn each_failure_says_what_to_do() {
         (Failure::Deadline, "--since"),
         (Failure::NotIndexed, "not indexed"),
         (Failure::Denied, "denied"),
-        (Failure::Stale, "search again"),
+        (Failure::Stale(None), "search again"),
         (
             Failure::Invalid("terms too short".to_owned()),
             "terms too short",
@@ -532,6 +532,80 @@ fn each_failure_says_what_to_do() {
         assert!(ran.err.contains(says), "{says}: {}", ran.err);
         assert_eq!(ran.out, "");
     }
+}
+
+#[test]
+fn a_refused_session_is_named_as_the_agent_gave_it() {
+    let refused = |input, words: &[&str]| {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Stale(input)))]);
+        let ran = run(&mut fake, words);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert_eq!(ran.out, "");
+        ran.err
+    };
+    let words = [
+        "search",
+        "refused",
+        "--session",
+        "aa",
+        "--session",
+        "bb",
+        "--not-session",
+        "cc",
+    ];
+    for (input, named) in [
+        (Input::Session(1), "`bb`"),
+        (Input::ExcludedSession(0), "`cc`"),
+    ] {
+        let err = refused(Some(input), &words);
+        assert!(
+            err.contains(&format!("no session starts with {named}")),
+            "{err}"
+        );
+        assert!(err.contains("`taipe sessions` lists them"), "{err}");
+        assert!(err.contains("being rebuilt"), "{err}");
+    }
+    for input in [None, Some(Input::After), Some(Input::Session(2))] {
+        let err = refused(input, &words);
+        assert!(err.contains("search again"), "{input:?}: {err}");
+        assert!(!err.contains("no session"), "{input:?}: {err}");
+    }
+}
+
+#[test]
+fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
+    let candidate = |handle: &str, text: &str, len| Candidate {
+        handle: Printed(handle.to_owned()),
+        ts: Some(Timestamp(1_700_000_000_000)),
+        kind: Kind::Prompt,
+        text: text.to_owned(),
+        len,
+    };
+    let ambiguous = |more| Failure::Ambiguous {
+        input: Some(Input::ExcludedSession(0)),
+        candidates: vec![
+            candidate("0d54d8fc", "first\n\u{1b}[31mred", 100),
+            candidate("0d54d8fd", "whole", 5),
+        ],
+        more,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(true)))]);
+    let ran = run(&mut fake, &["search", "refused", "--not-session", "0D"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(ran.out, "");
+    assert_eq!(
+        ran.err,
+        "`0D` starts more than one session:\n\
+         0d54d8fc  prompt  2023-11-14T22:13:20Z\n\
+         \x20   first\n\
+         \x20   \\u{1b}[31mred…\n\
+         0d54d8fd  prompt  2023-11-14T22:13:20Z\n\
+         \x20   whole\n\
+         and more\n"
+    );
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(false)))]);
+    let ran = run(&mut fake, &["search", "refused", "--not-session", "0d"]);
+    assert!(ran.err.ends_with("    whole\n"), "{}", ran.err);
 }
 
 #[test]

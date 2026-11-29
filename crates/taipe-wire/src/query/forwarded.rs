@@ -4,7 +4,7 @@
 //! the client.
 
 use prost::Message;
-use taipe_core::search::{Page, Shown};
+use taipe_core::search::{Ambiguous, Input, Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
@@ -28,7 +28,8 @@ pub enum Answer {
     /// The request breaks the rule the text states.
     Invalid(String),
     NotIndexed,
-    Stale,
+    Stale(Option<Input>),
+    Ambiguous(Ambiguous),
 }
 
 impl Answer {
@@ -53,7 +54,8 @@ impl Answer {
             Self::Denied => failure(Failure::Denied),
             Self::Invalid(detail) => failure(Failure::Invalid(detail)),
             Self::NotIndexed => failure(Failure::NotIndexed),
-            Self::Stale => failure(Failure::Stale),
+            Self::Stale(input) => failure(Failure::Stale(input)),
+            Self::Ambiguous(ambiguous) => failure(ambiguous.into()),
         };
         let message = QueryServerMessage {
             body: Some(query_server_message::Body::Response(v1::QueryResponse {

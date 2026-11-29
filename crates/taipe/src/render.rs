@@ -9,7 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde_json::{Value, json};
 use taipe_core::index::{Kind, SessionId, Timestamp};
-use taipe_core::search::{EntryRef, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
+use taipe_core::search::{
+    Candidate, EntryRef, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry,
+};
 use taipe_wire::query::CursorBytes;
 
 use crate::Invocation;
@@ -117,6 +119,32 @@ impl fmt::Display for Source<'_> {
         }
         Ok(())
     }
+}
+
+/// Writes the sessions an ambiguous session prefix offers, each as its handle
+/// and what its newest doc is, then that doc's text, and says if there are
+/// more.
+pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) -> io::Result<()> {
+    for candidate in candidates {
+        let mut header = format!(
+            "{}  {}",
+            escape(&candidate.handle.0, false),
+            candidate.kind.name()
+        );
+        if let Some(ts) = candidate.ts {
+            let _ = write!(header, "  {}", time(ts));
+        }
+        writeln!(out, "{header}")?;
+        let mut text = candidate.text.clone();
+        if (text.len() as u64) < candidate.len {
+            text.push('…');
+        }
+        block(out, "    ", &text)?;
+    }
+    if more {
+        writeln!(out, "and more")?;
+    }
+    Ok(())
 }
 
 /// A page of a search, with the command that gives the next one.

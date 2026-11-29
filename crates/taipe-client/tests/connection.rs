@@ -342,7 +342,7 @@ fn a_response_without_its_mac_fails_the_connection() {
         };
         let (mut transport, reply) = handshake.into_parts();
         stream.write_all(&reply).unwrap();
-        let stale = query::Answer::Stale
+        let stale = query::Answer::Stale(None)
             .authenticate(&ResponseKey::new([0; ResponseKey::LEN].into()), 0, &[0; 32])
             .unwrap();
         let mut plain = Vec::new();

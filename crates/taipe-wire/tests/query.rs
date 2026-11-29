@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use taipe_core::index::{
-    Checkpoint, DocId, Kind, MAX_ID_BYTES, SessionId, Timestamp, VariantArray,
+    Checkpoint, DocId, Kind, MAX_ID_BYTES, Printed, SessionId, Timestamp, VariantArray,
 };
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
-    After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES,
-    MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry, Snippet,
-    TextPosition, TimeKey,
+    After, Ambiguous, Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_LIMIT,
+    MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc,
+    ShownEntry, Snippet, TextPosition, TimeKey,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -380,6 +380,84 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
 }
 
 #[test]
+fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
+    let candidate = |handle: &str, ts| Candidate {
+        handle: Printed(handle.to_owned()),
+        ts,
+        kind: Kind::ToolOutput,
+        text: "naïve\ntext".to_owned(),
+        len: 99,
+    };
+    for answer in [
+        Answer::Stale(None),
+        Answer::Stale(Some(Input::After)),
+        Answer::Stale(Some(Input::Session(3))),
+        Answer::Stale(Some(Input::ExcludedSession(31))),
+        Answer::Ambiguous(Ambiguous {
+            input: Input::ExcludedSession(2),
+            candidates: vec![
+                candidate("0d54d8fc", Some(Timestamp(-7))),
+                candidate("0d54d8fd01", None),
+            ],
+            more: true,
+        }),
+        Answer::Ambiguous(Ambiguous {
+            input: Input::Session(0),
+            candidates: Vec::new(),
+            more: false,
+        }),
+    ] {
+        let (mut client, mut server) = connected();
+        let id = client.search(&args(full_query())).unwrap();
+        let (mut requests, _) = pump(&mut client, &mut server);
+        answering(requests.pop().unwrap()).give(&mut server, answer.clone());
+        let failure = match answer {
+            Answer::Stale(input) => Failure::Stale(input),
+            Answer::Ambiguous(ambiguous) => ambiguous.into(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            pump(&mut client, &mut server).1,
+            [Event::Search {
+                id,
+                answer: Err(failure)
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_refused_input_this_build_does_not_know_names_no_input() {
+    let failure = |reason: v1::failure::Reason, input| {
+        Failure::from(v1::Failure {
+            reason: reason.into(),
+            input,
+            ..v1::Failure::default()
+        })
+    };
+    let input = |field: i32, index| Some(v1::Input { field, index });
+    for reason in [v1::failure::Reason::Stale, v1::failure::Reason::Ambiguous] {
+        for unknown in [None, input(0, 0), input(4, 1), input(-1, 0)] {
+            let read = failure(reason, unknown);
+            assert!(
+                matches!(
+                    read,
+                    Failure::Stale(None) | Failure::Ambiguous { input: None, .. }
+                ),
+                "{unknown:?}: {read:?}"
+            );
+        }
+    }
+    assert_eq!(
+        failure(
+            v1::failure::Reason::Stale,
+            input(v1::input::Field::Sessions.into(), u32::MAX)
+        ),
+        Failure::Stale(Some(Input::Session(u32::MAX as usize)))
+    );
+}
+
+#[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
     let first = client.search(&args(full_query())).unwrap();
@@ -398,7 +476,7 @@ fn answers_leave_in_the_order_of_their_requests() {
     let Some(Request::Search { reply: search, .. }) = requests.pop() else {
         panic!("no search");
     };
-    answering(show).give(&mut server, Answer::Stale);
+    answering(show).give(&mut server, Answer::Stale(None));
     assert_eq!(pump(&mut client, &mut server).1, []);
     server.fail(search, Unauthenticated::Busy { retry_after_ms: 9 });
     assert_eq!(
@@ -410,7 +488,7 @@ fn answers_leave_in_the_order_of_their_requests() {
             },
             Event::Show {
                 id: second,
-                answer: Err(Failure::Stale)
+                answer: Err(Failure::Stale(None))
             },
         ]
     );
@@ -910,16 +988,16 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
     else {
         panic!("not search, show, search");
     };
-    answering(r3).give(&mut server, Answer::Stale);
+    answering(r3).give(&mut server, Answer::Stale(None));
     server.abandon(r2);
     assert_eq!(pump(&mut client, &mut server).1, []);
-    answering(r1).give(&mut server, Answer::Stale);
+    answering(r1).give(&mut server, Answer::Stale(None));
     assert_eq!(
         pump(&mut client, &mut server).1,
         [
             Event::Search {
                 id: first,
-                answer: Err(Failure::Stale)
+                answer: Err(Failure::Stale(None))
             },
             Event::End(Reason::Protocol)
         ]
@@ -1006,8 +1084,8 @@ fn plain_failure(id: u64, reason: v1::failure::Reason) -> Vec<u8> {
                     id,
                     body: Some(v1::query_response::Body::Failure(v1::Failure {
                         reason: reason.into(),
-                        detail: String::new(),
                         retry_after_ms: 7,
+                        ..v1::Failure::default()
                     })),
                 },
             )),
@@ -1024,7 +1102,7 @@ fn a_forged_answer_without_its_mac_is_never_acted_on() {
         Answer::Denied,
         Answer::Invalid("forged".to_owned()),
         Answer::NotIndexed,
-        Answer::Stale,
+        Answer::Stale(None),
     ] {
         let (mut client, requests) = search_and_show_in_flight();
         let answer = requests[0].authenticated(forged.clone()).unwrap();
@@ -1044,7 +1122,7 @@ fn a_forged_answer_without_its_mac_is_never_acted_on() {
     }
     let (mut client, requests) = search_and_show_in_flight();
     let shown = shown(vec![shown_doc(0, "ls")]);
-    let first = requests[0].authenticated(Answer::Stale).unwrap();
+    let first = requests[0].authenticated(Answer::Stale(None)).unwrap();
     let show = requests[1].authenticated(Answer::Show(shown)).unwrap();
     let (events, _) = events_of(&mut client, &written(&first, true));
     assert_eq!(events.len(), 1);
@@ -1103,7 +1181,7 @@ fn a_server_message_the_client_cannot_decode_fails_the_connection() {
 #[test]
 fn a_macd_response_with_no_request_in_flight_fails_the_connection() {
     let mut client = QueryClient::new(LIMITS, connection_keys());
-    let answer = Answer::Stale
+    let answer = Answer::Stale(None)
         .authenticate(&response_key(), 0, &[0; 32])
         .unwrap();
     let (events, error) = events_of(&mut client, &written(&answer, true));
@@ -1125,7 +1203,7 @@ fn a_mac_at_the_start_fails_the_connection() {
 fn a_mac_under_another_connections_response_key_fails_the_connection() {
     let (mut client, requests) = search_and_show_in_flight();
     let other = root().response_key(ConnectionId([2; ConnectionId::LEN]));
-    let answer = Answer::Stale
+    let answer = Answer::Stale(None)
         .authenticate(&other, requests[0].id, &requests[0].hash)
         .unwrap();
     let (events, error) = events_of(&mut client, &written(&answer, true));
@@ -1136,13 +1214,13 @@ fn a_mac_under_another_connections_response_key_fails_the_connection() {
 #[test]
 fn a_mac_binds_an_answer_to_the_oldest_request_in_flight_not_to_the_id_it_names() {
     let (mut client, requests) = search_and_show_in_flight();
-    let answer = requests[1].authenticated(Answer::Stale).unwrap();
+    let answer = requests[1].authenticated(Answer::Stale(None)).unwrap();
     let (events, error) = events_of(&mut client, &written(&answer, true));
     assert_eq!(events, []);
     assert!(matches!(violated(error), Violation::Mac));
 
     let (mut client, requests) = search_and_show_in_flight();
-    let answer = Answer::Stale
+    let answer = Answer::Stale(None)
         .authenticate(&response_key(), requests[0].id, &requests[1].hash)
         .unwrap();
     let (_, error) = events_of(&mut client, &written(&answer, true));
@@ -1152,7 +1230,7 @@ fn a_mac_binds_an_answer_to_the_oldest_request_in_flight_not_to_the_id_it_names(
 #[test]
 fn a_mac_covers_a_message_as_sent_and_not_as_reencoded() {
     let (mut client, requests) = search_and_show_in_flight();
-    let stale = requests[0].authenticated(Answer::Stale).unwrap();
+    let stale = requests[0].authenticated(Answer::Stale(None)).unwrap();
     let mut as_sent = stale.message().to_vec();
     as_sent.extend_from_slice(&[0x78, 0x01]);
     let tag = *response_key()
@@ -1166,7 +1244,7 @@ fn a_mac_covers_a_message_as_sent_and_not_as_reencoded() {
         events,
         [Event::Search {
             id: 0,
-            answer: Err(Failure::Stale)
+            answer: Err(Failure::Stale(None))
         }]
     );
     assert!(error.is_none());
@@ -1186,7 +1264,7 @@ fn a_mac_covers_a_message_as_sent_and_not_as_reencoded() {
 #[test]
 fn a_mac_whose_tag_is_not_32_bytes_fails_the_connection() {
     let (mut client, requests) = search_and_show_in_flight();
-    let answer = requests[0].authenticated(Answer::Stale).unwrap();
+    let answer = requests[0].authenticated(Answer::Stale(None)).unwrap();
     let mut bytes = written(&answer, false);
     write_message(&mut bytes, &mac_message(&answer.tag()[..31])).unwrap();
     let (events, error) = events_of(&mut client, &bytes);

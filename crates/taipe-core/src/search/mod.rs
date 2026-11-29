@@ -23,7 +23,7 @@ pub use show::{
 };
 
 use crate::index::{
-    Checkpoint, DocId, Kind, MAX_ID_BYTES, NulInTerm, SessionId, Timestamp, UnknownName,
+    Checkpoint, DocId, Kind, MAX_ID_BYTES, NulInTerm, Printed, SessionId, Timestamp, UnknownName,
     VariantArray,
 };
 use crate::log::{Digest, Lsn, StorageError};
@@ -60,6 +60,8 @@ pub const MAX_LIMIT: u16 = 40;
 pub const RELEVANCE_CAP: usize = 2_000;
 /// Longest [`Snippet::text`], in bytes.
 pub const SNIPPET_BYTES: usize = 240;
+/// Most sessions an [`Ambiguous`] prefix offers.
+pub const MAX_CANDIDATES: usize = 5;
 
 /// A search. `C` is its cursor: [`Cursor`] on the server, and the bytes
 /// the server made on a client, which does not read them.
@@ -261,6 +263,40 @@ pub struct Snippet {
     pub start: usize,
     /// Byte ranges of the excerpt that matched a term, in order and apart.
     pub matches: Vec<Range<usize>>,
+}
+
+/// The input of a search that a failure refuses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Input {
+    /// [`Query::after`].
+    After,
+    /// The item of [`Filter::sessions`] at this place.
+    Session(usize),
+    /// The item of [`Filter::exclude_sessions`] at this place.
+    ExcludedSession(usize),
+}
+
+/// A session prefix that more than one session starts with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ambiguous {
+    pub input: Input,
+    /// The first [`MAX_CANDIDATES`] of those sessions, in handle order.
+    pub candidates: Vec<Candidate>,
+    /// Whether more sessions than `candidates` start with the prefix.
+    pub more: bool,
+}
+
+/// A session an ambiguous prefix could name, by its newest doc.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Candidate {
+    pub handle: Printed,
+    pub ts: Option<Timestamp>,
+    pub kind: Kind,
+    /// At most [`SNIPPET_BYTES`] from the start of the doc's text, cut at a
+    /// character boundary.
+    pub text: String,
+    /// Length in bytes of the doc's whole text.
+    pub len: u64,
 }
 
 /// Where a page ends: the index position it was computed at, so later pages

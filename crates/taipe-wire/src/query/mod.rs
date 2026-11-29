@@ -7,9 +7,11 @@ mod cursor;
 mod forwarded;
 mod server;
 
-use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
+use taipe_core::index::{Kind, Printed, Timestamp};
+use taipe_core::search::{Ambiguous, Candidate, Cursor, EntryRef, Input, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
+use self::convert::Wire;
 use crate::auth::{Listener, MAC_LEN};
 use crate::{message, noise};
 
@@ -66,13 +68,31 @@ pub enum Failure {
     /// The request breaks the rule the text states.
     Invalid(String),
     NotIndexed,
-    Stale,
+    /// Names the input it refuses, if it is one input's and this build knows
+    /// the field.
+    Stale(Option<Input>),
+    /// More than one session starts with the session prefix `input` names.
+    Ambiguous {
+        input: Option<Input>,
+        candidates: Vec<Candidate>,
+        more: bool,
+    },
     Deadline,
     /// Refused before it ran; the client sends it again after
     /// `retry_after_ms`.
     Busy {
         retry_after_ms: u32,
     },
+}
+
+impl From<Ambiguous> for Failure {
+    fn from(ambiguous: Ambiguous) -> Self {
+        Self::Ambiguous {
+            input: Some(ambiguous.input),
+            candidates: ambiguous.candidates,
+            more: ambiguous.more,
+        }
+    }
 }
 
 /// A failure the front makes and sends without a `Mac`, which tells the
@@ -156,24 +176,82 @@ pub enum Violation {
 
 impl From<Failure> for v1::Failure {
     fn from(failure: Failure) -> Self {
-        let (reason, detail, retry_after_ms) = match failure {
-            Failure::Unspecified => (failure::Reason::Unspecified, String::new(), 0),
-            Failure::Denied => (failure::Reason::Denied, String::new(), 0),
-            Failure::Unavailable => (failure::Reason::Unavailable, String::new(), 0),
-            Failure::Unsupported => (failure::Reason::Unsupported, String::new(), 0),
-            Failure::Invalid(detail) => (failure::Reason::Invalid, detail, 0),
-            Failure::NotIndexed => (failure::Reason::NotIndexed, String::new(), 0),
-            Failure::Stale => (failure::Reason::Stale, String::new(), 0),
-            Failure::Deadline => (failure::Reason::Deadline, String::new(), 0),
+        let mut message = Self::default();
+        let reason = match failure {
+            Failure::Unspecified => failure::Reason::Unspecified,
+            Failure::Denied => failure::Reason::Denied,
+            Failure::Unavailable => failure::Reason::Unavailable,
+            Failure::Unsupported => failure::Reason::Unsupported,
+            Failure::Invalid(detail) => {
+                message.detail = detail;
+                failure::Reason::Invalid
+            }
+            Failure::NotIndexed => failure::Reason::NotIndexed,
+            Failure::Stale(input) => {
+                message.input = input.map(input_to_wire);
+                failure::Reason::Stale
+            }
+            Failure::Ambiguous {
+                input,
+                candidates,
+                more,
+            } => {
+                message.input = input.map(input_to_wire);
+                message.candidates = candidates.into_iter().map(candidate_to_wire).collect();
+                message.more = more;
+                failure::Reason::Ambiguous
+            }
+            Failure::Deadline => failure::Reason::Deadline,
             Failure::Busy { retry_after_ms } => {
-                (failure::Reason::Busy, String::new(), retry_after_ms)
+                message.retry_after_ms = retry_after_ms;
+                failure::Reason::Busy
             }
         };
-        Self {
-            reason: reason.into(),
-            detail,
-            retry_after_ms,
-        }
+        message.reason = reason.into();
+        message
+    }
+}
+
+fn input_to_wire(input: Input) -> v1::Input {
+    let (field, index) = match input {
+        Input::After => (v1::input::Field::After, 0),
+        Input::Session(index) => (v1::input::Field::Sessions, index),
+        Input::ExcludedSession(index) => (v1::input::Field::ExcludeSessions, index),
+    };
+    v1::Input {
+        field: field.into(),
+        index: u32::try_from(index).unwrap_or(u32::MAX),
+    }
+}
+
+fn input_from_wire(input: Option<v1::Input>) -> Option<Input> {
+    let input = input?;
+    let index = usize::try_from(input.index).unwrap_or(usize::MAX);
+    match v1::input::Field::try_from(input.field) {
+        Ok(v1::input::Field::After) => Some(Input::After),
+        Ok(v1::input::Field::Sessions) => Some(Input::Session(index)),
+        Ok(v1::input::Field::ExcludeSessions) => Some(Input::ExcludedSession(index)),
+        Ok(v1::input::Field::Unspecified) | Err(_) => None,
+    }
+}
+
+fn candidate_to_wire(candidate: Candidate) -> v1::Candidate {
+    v1::Candidate {
+        handle: candidate.handle.0,
+        ts_ms: candidate.ts.map(|ts| ts.0),
+        kind: candidate.kind.into_wire(),
+        text: candidate.text,
+        len: candidate.len,
+    }
+}
+
+fn candidate_from_wire(candidate: v1::Candidate) -> Candidate {
+    Candidate {
+        handle: Printed(candidate.handle),
+        ts: candidate.ts_ms.map(Timestamp),
+        kind: Kind::from_wire(candidate.kind).unwrap_or(Kind::Other),
+        text: candidate.text,
+        len: candidate.len,
     }
 }
 
@@ -185,7 +263,16 @@ impl From<v1::Failure> for Failure {
             Ok(failure::Reason::Unsupported) => Self::Unsupported,
             Ok(failure::Reason::Invalid) => Self::Invalid(failure.detail),
             Ok(failure::Reason::NotIndexed) => Self::NotIndexed,
-            Ok(failure::Reason::Stale) => Self::Stale,
+            Ok(failure::Reason::Stale) => Self::Stale(input_from_wire(failure.input)),
+            Ok(failure::Reason::Ambiguous) => Self::Ambiguous {
+                input: input_from_wire(failure.input),
+                candidates: failure
+                    .candidates
+                    .into_iter()
+                    .map(candidate_from_wire)
+                    .collect(),
+                more: failure.more,
+            },
             Ok(failure::Reason::Deadline) => Self::Deadline,
             Ok(failure::Reason::Busy) => Self::Busy {
                 retry_after_ms: failure.retry_after_ms,

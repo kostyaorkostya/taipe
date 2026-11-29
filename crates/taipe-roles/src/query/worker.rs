@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 use taipe_core::index::Checkpoint;
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
-use taipe_core::search::{self, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
+use taipe_core::search::{self, Input, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
 use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
@@ -170,7 +170,7 @@ impl SearchError {
         match self {
             Self::NotIndexed => Ok(Answer::NotIndexed),
             Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
-            Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale),
+            Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale(Some(Input::After))),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
             Self::Interrupted => Err(Plain::Deadline),
         }
@@ -181,7 +181,7 @@ impl ShowError {
     /// Returns the answer it stands for, or the one sent without a `Mac`.
     fn answer(self) -> Result<Answer, Plain> {
         match self {
-            Self::Stale => Ok(Answer::Stale),
+            Self::Stale => Ok(Answer::Stale(None)),
             Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
             Self::NotIndexed => Ok(Answer::NotIndexed),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
@@ -294,8 +294,14 @@ mod tests {
             ),
             (SearchError::NotIndexed, Ok(Answer::NotIndexed)),
             (SearchError::Read(storage()), Err(Plain::Unavailable)),
-            (SearchError::StaleCursor(Lsn(1)), Ok(Answer::Stale)),
-            (SearchError::CursorOrder, Ok(Answer::Stale)),
+            (
+                SearchError::StaleCursor(Lsn(1)),
+                Ok(Answer::Stale(Some(Input::After))),
+            ),
+            (
+                SearchError::CursorOrder,
+                Ok(Answer::Stale(Some(Input::After))),
+            ),
             (
                 SearchError::Invalid("why".to_owned()),
                 Ok(Answer::Invalid("why".to_owned())),
@@ -313,7 +319,7 @@ mod tests {
                 ShowError::Read(ReadError::UnknownTopic),
                 Err(Plain::Unavailable),
             ),
-            (ShowError::Stale, Ok(Answer::Stale)),
+            (ShowError::Stale, Ok(Answer::Stale(None))),
             (
                 ShowError::Read(ReadError::Storage("gone".to_owned())),
                 Err(Plain::Unavailable),

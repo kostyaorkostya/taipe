@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
-use taipe_core::search::{Page, Shown};
+use taipe_core::search::{Input, Page, Shown};
 use taipe_wire::query::{
     CursorBytes, Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs,
 };
@@ -176,6 +176,10 @@ trait Ask {
 
     /// Returns the answer `event` carries, or the event if it carries none.
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event>;
+
+    /// Returns the value of the request's `input` as the agent gave it, or
+    /// `None` if the request has no such input.
+    fn given(&self, input: Input) -> Option<String>;
 }
 
 impl Ask for SearchArgs<CursorBytes> {
@@ -191,6 +195,16 @@ impl Ask for SearchArgs<CursorBytes> {
             other => Err(other),
         }
     }
+
+    fn given(&self, input: Input) -> Option<String> {
+        let filter = &self.query.filter;
+        let session = match input {
+            Input::After => return None,
+            Input::Session(at) => filter.sessions.get(at),
+            Input::ExcludedSession(at) => filter.exclude_sessions.get(at),
+        };
+        session.map(|session| session.0.clone())
+    }
 }
 
 impl Ask for ShowArgs {
@@ -205,6 +219,10 @@ impl Ask for ShowArgs {
             Event::Show { answer, .. } => Ok(answer),
             other => Err(other),
         }
+    }
+
+    fn given(&self, _: Input) -> Option<String> {
+        None
     }
 }
 
@@ -232,7 +250,7 @@ fn ask<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<A::Answer, Failed> {
                 unavailable = true;
                 UNAVAILABLE_WAIT
             }
-            Outcome::Refused(failure) => return Err(Failed(failure_message(&failure))),
+            Outcome::Refused(failure) => return Err(Failed(failure_message(&failure, request))),
             Outcome::Ended(reason) => return Err(Failed(end_message(reason))),
         };
         waited += wait;
@@ -293,7 +311,8 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
     }
 }
 
-fn failure_message(failure: &Failure) -> String {
+fn failure_message(failure: &Failure, request: &impl Ask) -> String {
+    let given = |input: &Option<Input>| input.and_then(|input| request.given(input));
     match failure {
         Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
                             topic is gone"
@@ -310,9 +329,32 @@ fn failure_message(failure: &Failure) -> String {
         Failure::NotIndexed => "the topic is not indexed yet: nothing was written to it, or \
                                 the indexer has not reached it"
             .to_owned(),
-        Failure::Stale => "stale: the topic no longer holds what the cursor or reference \
-                           names, after a rollback or a rebuild; search again"
-            .to_owned(),
+        Failure::Stale(input) => match given(input) {
+            Some(session) => format!(
+                "no session starts with `{}`; `taipe sessions` lists them. An index being \
+                 rebuilt may not hold it yet",
+                render::escape(&session, false)
+            ),
+            None => "stale: the topic no longer holds what the cursor or reference names, \
+                     after a rollback or a rebuild; search again"
+                .to_owned(),
+        },
+        Failure::Ambiguous {
+            input,
+            candidates,
+            more,
+        } => {
+            let named = given(input).map_or_else(
+                || "a session prefix".to_owned(),
+                |session| format!("`{}`", render::escape(&session, false)),
+            );
+            let mut message = format!("{named} starts more than one session:\n").into_bytes();
+            render::candidates(&mut message, candidates, *more)
+                .expect("writing to a buffer does not fail");
+            let mut message = String::from_utf8(message).expect("the CLI writes UTF-8");
+            message.truncate(message.trim_end().len());
+            message
+        }
         Failure::Deadline => "the search ran past its budget; narrow it with more or longer \
                               terms, --since, --kind or --tool"
             .to_owned(),

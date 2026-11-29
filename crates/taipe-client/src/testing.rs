@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::search::{Page, Shown};
+use taipe_core::search::{Ambiguous, Page, Shown};
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
 };
@@ -67,15 +67,24 @@ impl Reply {
     ///
     /// # Panics
     ///
-    /// Panics for [`Failure::Unsupported`] and [`Failure::Unspecified`],
-    /// which no worker answers with.
+    /// Panics for [`Failure::Unsupported`], [`Failure::Unspecified`] and an
+    /// ambiguous failure without its input, which no worker answers with.
     fn answer(self, server: &mut QueryServer, answer: Result<query::Answer, Failure>) {
         let answer = match answer {
             Ok(answer) => answer,
             Err(Failure::Denied) => query::Answer::Denied,
             Err(Failure::Invalid(detail)) => query::Answer::Invalid(detail),
             Err(Failure::NotIndexed) => query::Answer::NotIndexed,
-            Err(Failure::Stale) => query::Answer::Stale,
+            Err(Failure::Stale(input)) => query::Answer::Stale(input),
+            Err(Failure::Ambiguous {
+                input: Some(input),
+                candidates,
+                more,
+            }) => query::Answer::Ambiguous(Ambiguous {
+                input,
+                candidates,
+                more,
+            }),
             Err(Failure::Unavailable) => {
                 return server.fail(self.wire, Unauthenticated::Unavailable);
             }
@@ -83,7 +92,11 @@ impl Reply {
             Err(Failure::Busy { retry_after_ms }) => {
                 return server.fail(self.wire, Unauthenticated::Busy { retry_after_ms });
             }
-            Err(failure @ (Failure::Unsupported | Failure::Unspecified)) => {
+            Err(
+                failure @ (Failure::Unsupported
+                | Failure::Unspecified
+                | Failure::Ambiguous { input: None, .. }),
+            ) => {
                 panic!("no worker answers {failure:?}")
             }
         };

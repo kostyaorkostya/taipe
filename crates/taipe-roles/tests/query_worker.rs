@@ -20,8 +20,8 @@ use taipe_core::log::{
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Interrupt, MAX_CONTEXT, MemoryReaders, Page,
-    Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
+    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Input, Interrupt, MAX_CONTEXT, MemoryReaders,
+    Page, Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
@@ -684,7 +684,7 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
     for stale in [wrong_chain, past_the_end, before_the_first] {
         assert_eq!(
             worker.show(show(stale, 0, 0)),
-            Err(Failure::Stale),
+            Err(Failure::Stale(None)),
             "{stale:?}"
         );
     }
@@ -853,7 +853,7 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
     let mut rolled_back = RolledBack { before, after };
     assert_eq!(
         Worker::new(&mut rolled_back).show(show(x1, 1, 1)),
-        Err(Failure::Stale)
+        Err(Failure::Stale(None))
     );
 }
 
@@ -920,7 +920,7 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
     let mut rewinding = Rewinding { log, index };
     assert_eq!(
         Worker::new(&mut rewinding).show(show(alpha5, 1, 1)),
-        Err(Failure::Stale)
+        Err(Failure::Stale(None))
     );
 }
 
@@ -1243,7 +1243,7 @@ fn a_cursor_of_another_order_is_refused() {
             },
             &Interrupt::NEVER,
         ),
-        Err(Failure::Stale)
+        Err(Failure::Stale(Some(Input::After)))
     );
 }
 

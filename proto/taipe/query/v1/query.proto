@@ -294,6 +294,9 @@ message Failure {
     // taken or its turn would have come too late; it did no work. The
     // client waits `retry_after_ms`, then sends it again.
     REASON_BUSY = 8;
+    // More than one session the index holds starts with an item of
+    // `sessions` or `exclude_sessions`, which `input` names.
+    REASON_AMBIGUOUS = 9;
   }
   Reason reason = 1;
   // With `REASON_INVALID`, what is wrong, for the agent to read. Never
@@ -301,6 +304,46 @@ message Failure {
   string detail = 2;
   // With `REASON_BUSY`, milliseconds to wait before sending again.
   uint32 retry_after_ms = 3;
+  // With `REASON_STALE` and `REASON_AMBIGUOUS`, the input refused; unset when
+  // the failure is no one input's. A field the client does not know names no
+  // input.
+  Input input = 4;
+  // With `REASON_AMBIGUOUS`, the first 5 sessions, in the order of their
+  // handles, whose handles start with the input.
+  repeated Candidate candidates = 5;
+  // With `REASON_AMBIGUOUS`, more sessions than `candidates` start with the
+  // input.
+  bool more = 6;
+}
+
+// Names one input of a request.
+message Input {
+  enum Field {
+    FIELD_UNSPECIFIED = 0;
+    // `SearchRequest.after`.
+    FIELD_AFTER = 1;
+    // An item of `SearchRequest.sessions`.
+    FIELD_SESSIONS = 2;
+    // An item of `SearchRequest.exclude_sessions`.
+    FIELD_EXCLUDE_SESSIONS = 3;
+  }
+  Field field = 1;
+  // In a repeated field, the item's place in it, from 0.
+  uint32 index = 2;
+}
+
+// A session an ambiguous input could name, by its newest doc.
+message Candidate {
+  // The session's handle as the server prints it, to send in place of the
+  // input.
+  string handle = 1;
+  optional int64 ts_ms = 2;
+  Kind kind = 3;
+  // The start of the doc's text, at most 240 bytes, cut at a character
+  // boundary.
+  string text = 4;
+  // Length in bytes of the doc's whole text.
+  uint64 len = 5;
 }
 
 // Last message from either side; a connection that stops without one was
