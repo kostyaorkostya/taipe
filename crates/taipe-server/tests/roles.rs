@@ -1059,7 +1059,7 @@ drain_timeout = "3s"
 lanes = 3
 
 [query.front]
-search_budget = "3s"
+search_budget = "7s"
 
 [query.acl]
 freshness = "30s"
@@ -1079,7 +1079,7 @@ freshness = "30s"
         Duration::from_secs(3)
     );
     assert_eq!(config.query.worker.lanes.get(), 3);
-    assert_eq!(config.query.front.search_budget, Duration::from_secs(3));
+    assert_eq!(config.query.front.search_budget, Duration::from_secs(7));
 
     let worker = server_config(&text).unwrap().into_ingest_worker();
     assert_eq!(worker.ingest.rules.len(), 1);
@@ -1089,9 +1089,9 @@ freshness = "30s"
     let query_acl = server_config(&text).unwrap().into_query_acl();
     assert_eq!(query_acl.acl.accesses, [Access::Read, Access::Search]);
     assert_eq!(query_acl.acl.freshness, Duration::from_secs(30));
-    assert_eq!(query_acl.search, Duration::from_secs(3));
+    assert_eq!(query_acl.search, Duration::from_secs(7));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
-    assert_eq!(ingest_acl.search, Duration::from_secs(3));
+    assert_eq!(ingest_acl.search, Duration::from_secs(7));
 }
 
 #[test]
