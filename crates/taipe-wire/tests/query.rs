@@ -548,6 +548,23 @@ fn the_front_hands_out_a_search_its_worker_reads_back_as_invalid_with_its_reason
 }
 
 #[test]
+fn a_time_range_that_starts_where_it_ends_is_an_empty_filter() {
+    let empty = raw_search(0, |search| {
+        search.time = Some(v1::TimeRange {
+            from_ms: Some(5),
+            until_ms: Some(5),
+        });
+    });
+    let (_, read) = server_after(&[empty]);
+    let read = read.unwrap();
+    let opened = wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0).unwrap();
+    assert_eq!(
+        opened.unwrap().query.filter.time,
+        Some(Timestamp(5)..Timestamp(5))
+    );
+}
+
+#[test]
 fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn_after_its_mac() {
     let unknown = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
