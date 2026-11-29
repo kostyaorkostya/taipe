@@ -144,7 +144,6 @@ pub fn execute(
         Request::Show { args, json } => ask(dial, &args).map(|shown| {
             let entries = Entries {
                 shown: &shown,
-                named: args.entry,
                 invocation,
             };
             if json {
@@ -199,7 +198,7 @@ impl Ask for SearchArgs<CursorBytes> {
     fn given(&self, input: Input) -> Option<String> {
         let filter = &self.query.filter;
         let session = match input {
-            Input::After => return None,
+            Input::After | Input::Entry => return None,
             Input::Session(at) => filter.sessions.get(at),
             Input::ExcludedSession(at) => filter.exclude_sessions.get(at),
         };
@@ -221,8 +220,8 @@ impl Ask for ShowArgs {
         }
     }
 
-    fn given(&self, _: Input) -> Option<String> {
-        None
+    fn given(&self, input: Input) -> Option<String> {
+        (input == Input::Entry).then(|| self.entry.clone())
     }
 }
 
@@ -326,9 +325,23 @@ fn failure_message(failure: &Failure, request: &impl Ask) -> String {
             "the server does not know this request; it may be older than this CLI".to_owned()
         }
         Failure::Invalid(detail) => format!("invalid: {detail}"),
-        Failure::NotIndexed => "the topic is not indexed yet: nothing was written to it, or \
-                                the indexer has not reached it"
-            .to_owned(),
+        Failure::NotIndexed => match request.given(Input::Entry) {
+            Some(entry) => format!(
+                "the entry `{}` is not indexed yet; try again shortly",
+                render::escape(&entry, false)
+            ),
+            None => "the topic is not indexed yet: nothing was written to it, or the indexer \
+                     has not reached it"
+                .to_owned(),
+        },
+        Failure::Stale(Some(Input::Entry)) => match given(&Some(Input::Entry)) {
+            Some(entry) => format!(
+                "no entry starts with `{}` any more; search again",
+                render::escape(&entry, false)
+            ),
+            None => "stale: the topic no longer holds what the reference names; search again"
+                .to_owned(),
+        },
         Failure::Stale(input) => match given(input) {
             Some(session) => format!(
                 "no session starts with `{}`; `taipe sessions` lists them. An index being \
@@ -344,11 +357,16 @@ fn failure_message(failure: &Failure, request: &impl Ask) -> String {
             candidates,
             more,
         } => {
+            let what = if *input == Some(Input::Entry) {
+                "entry"
+            } else {
+                "session"
+            };
             let named = given(input).map_or_else(
-                || "a session prefix".to_owned(),
-                |session| format!("`{}`", render::escape(&session, false)),
+                || format!("a {what} prefix"),
+                |value| format!("`{}`", render::escape(&value, false)),
             );
-            let mut message = format!("{named} starts more than one session:\n").into_bytes();
+            let mut message = format!("{named} starts more than one {what}:\n").into_bytes();
             render::candidates(&mut message, candidates, *more)
                 .expect("writing to a buffer does not fail");
             let mut message = String::from_utf8(message).expect("the CLI writes UTF-8");

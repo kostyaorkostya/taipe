@@ -799,7 +799,7 @@ async fn query_searches_and_shows_from_sqlite() {
     };
     let (forwarded, asked) = query_request(TOPIC, |client| {
         let show = ShowArgs {
-            entry: page.hits[0].entry,
+            entry: page.hits[0].reference.0.clone(),
             before: 1,
             after: 1,
             from: None,
@@ -1986,7 +1986,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     assert_eq!(page.hits.len(), 1);
     client
         .show(&ShowArgs {
-            entry: page.hits[0].entry,
+            entry: page.hits[0].reference.0.clone(),
             before: 1,
             after: 1,
             from: None,
@@ -2004,6 +2004,9 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         .map(|entry| entry.docs[0].text.as_str())
         .collect();
     assert_eq!(texts, ["alpha6", "alpha7", "alpha8"]);
+    let named: Vec<bool> = shown.entries.iter().map(|entry| entry.named).collect();
+    assert_eq!(named, [false, true, false]);
+    assert_eq!(shown.entries[1].reference, page.hits[0].reference);
     client.finish();
     assert_eq!(
         query_event(&mut client, &mut transport, &mut stream).await,

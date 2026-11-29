@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{self, Harness, IdentityId, Line, Lsn, TopicId};
-use taipe_core::search::{EntryRef, Query};
+use taipe_core::log::{self, Harness, IdentityId, Line, TopicId};
+use taipe_core::search::Query;
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, DenialVoucher, Forwarded, MAC_LEN, Method, Sent,
     Voucher, VoucherKey, WorkerKeys,
@@ -114,14 +114,8 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                 };
                 client.search(&search).unwrap();
             } else {
-                let lsn = input
-                    .iter()
-                    .fold(0, |lsn, &byte| lsn << 8 | u64::from(byte));
                 let show = ShowArgs {
-                    entry: EntryRef {
-                        lsn: Lsn(lsn),
-                        topic_chain: taipe_core::log::Digest::of(input),
-                    },
+                    entry: String::from_utf8_lossy(input).into_owned(),
                     before: 1,
                     after: 1,
                     from: None,

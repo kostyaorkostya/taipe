@@ -155,7 +155,7 @@ impl Wire for ShowArgs {
 
     fn into_wire(self) -> v1::ShowRequest {
         v1::ShowRequest {
-            entry: Some(self.entry.into_wire()),
+            entry: self.entry,
             before: self.before,
             after: self.after,
             from: self.from.map(Wire::into_wire),
@@ -163,11 +163,8 @@ impl Wire for ShowArgs {
     }
 
     fn from_wire(request: v1::ShowRequest) -> Result<Self, Violation> {
-        let entry = request
-            .entry
-            .ok_or(Violation::Missing("ShowRequest.entry"))?;
         Ok(Self {
-            entry: EntryRef::from_wire(entry)?,
+            entry: request.entry,
             before: request.before,
             after: request.after,
             from: request.from.map(TextPosition::from_wire).transpose()?,
@@ -310,6 +307,8 @@ impl Wire for ShownEntry {
     fn into_wire(self) -> v1::ShownEntry {
         v1::ShownEntry {
             entry: Some(self.entry.into_wire()),
+            reference: self.reference.0,
+            named: self.named,
             seq: self.seq,
             harness: self.harness.0,
             stub: self.stub,
@@ -323,6 +322,8 @@ impl Wire for ShownEntry {
     fn from_wire(entry: v1::ShownEntry) -> Result<Self, Violation> {
         Ok(Self {
             entry: EntryRef::from_wire(entry.entry.ok_or(Violation::Missing("ShownEntry.entry"))?)?,
+            reference: Printed(entry.reference),
+            named: entry.named,
             seq: entry.seq,
             harness: Harness(entry.harness),
             stub: entry.stub,
@@ -417,6 +418,7 @@ impl Wire for Option<Input> {
             Input::After => (v1::input::Field::After, 0),
             Input::Session(index) => (v1::input::Field::Sessions, index),
             Input::ExcludedSession(index) => (v1::input::Field::ExcludeSessions, index),
+            Input::Entry => (v1::input::Field::Entry, 0),
         };
         Some(v1::Input {
             field: field.into(),
@@ -433,6 +435,7 @@ impl Wire for Option<Input> {
             Ok(v1::input::Field::After) => Some(Input::After),
             Ok(v1::input::Field::Sessions) => Some(Input::Session(index)),
             Ok(v1::input::Field::ExcludeSessions) => Some(Input::ExcludedSession(index)),
+            Ok(v1::input::Field::Entry) => Some(Input::Entry),
             Ok(v1::input::Field::Unspecified) | Err(_) => None,
         })
     }
@@ -567,6 +570,7 @@ mod tests {
             Failure::NotIndexed,
             Failure::Stale(None),
             Failure::Stale(Some(Input::After)),
+            Failure::Stale(Some(Input::Entry)),
             Failure::Ambiguous {
                 input: Some(Input::Session(1)),
                 candidates: vec![Candidate {
@@ -581,7 +585,7 @@ mod tests {
                 more: true,
             },
             Failure::Ambiguous {
-                input: None,
+                input: Some(Input::Entry),
                 candidates: vec![Candidate {
                     handle: Printed("zyxwvuts".to_owned()),
                     ts: Some(Timestamp(5)),
@@ -615,7 +619,7 @@ mod tests {
         };
         let input = |field: i32, index| Some(v1::Input { field, index });
         for reason in [v1::failure::Reason::Stale, v1::failure::Reason::Ambiguous] {
-            for unknown in [None, input(0, 0), input(4, 1), input(-1, 0)] {
+            for unknown in [None, input(0, 0), input(5, 1), input(-1, 0)] {
                 let read = failure(reason, unknown);
                 assert!(
                     matches!(

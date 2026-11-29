@@ -177,13 +177,17 @@ message Snippet {
   repeated uint32 matches = 3;
 }
 
-// Asks for the entry an entry reference names, with entries of its stream's generation
-// around it, each with the docs the index holds for it. Entries without
-// docs, such as metadata records and copies of records indexed under
+// Asks for the entry an entry reference names, with entries of its stream's
+// generation around it, each with the docs the index holds for it. Entries
+// without docs, such as metadata records and copies of records indexed under
 // another stream, are passed over and not counted; the context stops at an
 // entry the index has not reached, and after 50 entries read on a side.
 message ShowRequest {
-  EntryRef entry = 1;
+  // An entry reference as a hit or a show printed it, or its start: 1 to 64
+  // of the letters `z` to `k`, upper case read as lower. It names the one
+  // entry the index holds docs for whose topic chain starts with it. Any
+  // other value is refused as `REASON_INVALID`.
+  string entry = 1;
   // Entries before the named one, at most 10.
   uint32 before = 2;
   // Entries after the named one, at most 10.
@@ -235,6 +239,11 @@ message ShownEntry {
   // Where the entry's text continues, unset if none of it was cut; never at
   // the end of a doc's text.
   TextPosition more = 8;
+  // The entry's reference as the server prints it, 8 to 64 of the letters
+  // `z` to `k`.
+  string reference = 9;
+  // Set on the entry the request named alone.
+  bool named = 10;
 }
 
 message Doc {
@@ -334,6 +343,8 @@ message Input {
     FIELD_SESSIONS = 2;
     // An item of `SearchRequest.exclude_sessions`.
     FIELD_EXCLUDE_SESSIONS = 3;
+    // `ShowRequest.entry`.
+    FIELD_ENTRY = 4;
   }
   Field field = 1;
   // In a repeated field, the item's place in it, from 0.

@@ -7,7 +7,7 @@ mod cursor;
 mod forwarded;
 mod server;
 
-use taipe_core::search::{Ambiguous, Candidate, Cursor, EntryRef, Input, Query, TextPosition};
+use taipe_core::search::{Ambiguous, Candidate, Cursor, Input, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
 use self::convert::Wire;
@@ -46,11 +46,13 @@ pub struct SearchArgs<C = Cursor> {
     pub query: Query<C>,
 }
 
-/// What a query CLI asks to be shown: an entry a hit named, with up to
-/// `before` and `after` entries around it, its text starting at `from`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a query CLI asks to be shown: the entry an entry reference names,
+/// with up to `before` and `after` entries around it, its text starting at
+/// `from`.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShowArgs {
-    pub entry: EntryRef,
+    /// The entry reference as the client sent it, which the worker reads.
+    pub entry: String,
     pub before: u32,
     pub after: u32,
     pub from: Option<TextPosition>,
@@ -70,7 +72,7 @@ pub enum Failure {
     /// Names the input it refuses, if it is one input's and this build knows
     /// the field.
     Stale(Option<Input>),
-    /// More than one session starts with the session prefix `input` names.
+    /// More than one session or entry starts with the prefix `input` names.
     Ambiguous {
         input: Option<Input>,
         candidates: Vec<Candidate>,

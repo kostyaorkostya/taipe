@@ -11,9 +11,9 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
 use taipe_core::index::{
-    self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryResolution, HandlePrefix,
-    Header, IndexRead, IndexWrite, KeyRef, Kind, Printed, RefPrefix, SessionHandle, SessionRow,
-    SubagentHandle, SubagentRow, Timestamp, Unnamed,
+    self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
+    HandlePrefix, Header, IndexRead, IndexWrite, KeyRef, Kind, Printed, RefPrefix, SessionHandle,
+    SessionRow, SubagentHandle, SubagentRow, Timestamp, Unnamed,
 };
 use taipe_core::log::Harness;
 use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId, TopicId};
@@ -241,7 +241,7 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| self.db.scan(after, upto, limit))
     }
 
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
         retry_recovery(|| self.db.docs_of(entries))
     }
 
@@ -567,16 +567,18 @@ impl IndexRead for IndexDb {
         Ok(self.docs(after, upto, limit)?)
     }
 
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
         Ok(self.in_one_read(|| {
             entries
                 .iter()
                 .map(|&entry| {
-                    if self.holds(entry)? {
-                        self.doc_metas(entry.lsn).map(Some)
-                    } else {
-                        Ok(None)
+                    if !self.holds(entry)? {
+                        return Ok(None);
                     }
+                    Ok(Some(EntryDocs {
+                        reference: self.printed_ref(entry)?,
+                        docs: self.doc_metas(entry.lsn)?,
+                    }))
                 })
                 .collect()
         })?)
@@ -793,7 +795,7 @@ macro_rules! read_through_db {
             fn docs_of(
                 &self,
                 entries: &[Checkpoint],
-            ) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+            ) -> Result<Vec<Option<EntryDocs>>, StorageError> {
                 self.db.docs_of(entries)
             }
 

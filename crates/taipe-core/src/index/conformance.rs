@@ -7,8 +7,8 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, EntryResolution, Header, IndexRead,
-    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, EntryDocs, EntryResolution, Header,
+    IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery,
     SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use crate::log::conformance::{push, stream};
@@ -386,6 +386,12 @@ pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexW
     reset(&mut reference);
     apply(&mut reference, 3, [&a0, &a1, &c0].map(Parsed::clone));
     let meta = |parsed: &Parsed| parsed.doc(HEADER.topic).meta(&reference).unwrap();
+    let held = |lsn: u64, docs| {
+        Some(EntryDocs {
+            reference: Printed(letters(&checkpoint(lsn).topic_chain)[..8].to_owned()),
+            docs,
+        })
+    };
     assert_eq!(meta(&a0).len, "naïve a0".len());
     let session = SessionHandle::derive(HEADER.topic, &harness(), "s");
     assert_eq!(
@@ -395,10 +401,10 @@ pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexW
     assert_eq!(
         index.docs_of(&named).unwrap(),
         [
-            Some(vec![meta(&a0), meta(&a1)]),
-            Some(Vec::new()),
+            held(1, vec![meta(&a0), meta(&a1)]),
+            held(2, Vec::new()),
             None,
-            Some(vec![meta(&c0)]),
+            held(3, vec![meta(&c0)]),
             None,
             None
         ]

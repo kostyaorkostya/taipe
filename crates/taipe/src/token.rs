@@ -8,24 +8,21 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use taipe_core::index::{HandlePrefix, Timestamp};
-use taipe_core::log::{Digest, Lsn};
-use taipe_core::search::{EntryRef, TextPosition};
+use taipe_core::index::{HandlePrefix, RefError, RefPrefix, Timestamp};
+use taipe_core::log::Digest;
+use taipe_core::search::TextPosition;
 use taipe_wire::query::CursorBytes;
 
-fn digest(text: &str) -> Option<Digest> {
-    let bytes = <[u8; 32]>::try_from(URL_SAFE_NO_PAD.decode(text).ok()?).ok()?;
-    Some(Digest::from_bytes(bytes))
-}
+use crate::render::escape;
 
-/// An entry as `<lsn>.<topic chain>`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Ref(pub EntryRef);
+/// An entry reference as a hit or a show printed it, or its start, which
+/// the CLI sends without decoding it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ref(pub RefPrefix);
 
 impl fmt::Display for Ref {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let chain = URL_SAFE_NO_PAD.encode(self.0.topic_chain.as_bytes());
-        write!(f, "{}.{chain}", self.0.lsn.0)
+        self.0.fmt(f)
     }
 }
 
@@ -38,12 +35,21 @@ impl FromStr for Ref {
                 "`{text}` is not an entry reference; a session handle goes to `taipe session {text}`"
             ));
         }
-        let invalid = || format!("{text:?} is not an entry reference such as a hit gives");
-        let (lsn, chain) = text.split_once('.').ok_or_else(invalid)?;
-        Ok(Self(EntryRef {
-            lsn: Lsn(lsn.parse().map_err(|_| invalid())?),
-            topic_chain: digest(chain).ok_or_else(invalid)?,
-        }))
+        text.parse().map(Self).map_err(|error| {
+            let text = escape(text, false);
+            match error {
+                RefError::Empty => {
+                    "an entry reference cannot be empty; a search prints them".to_owned()
+                }
+                RefError::NotReverseHex => {
+                    format!("`{text}` is not an entry reference; a search prints them")
+                }
+                RefError::TooLong => format!(
+                    "`{text}` is longer than an entry reference, {} letters; a search prints them",
+                    RefPrefix::MAX_LETTERS
+                ),
+            }
+        })
     }
 }
 
@@ -155,8 +161,9 @@ mod tests {
 
     proptest! {
         #[test]
-        fn a_ref_reads_back(lsn in any::<u64>(), chain in any::<[u8; 32]>()) {
-            let entry = Ref(EntryRef { lsn: Lsn(lsn), topic_chain: Digest::from_bytes(chain) });
+        fn a_ref_reads_back_in_lower_case(letters in "[k-zK-Z]{1,64}") {
+            let entry: Ref = letters.parse().unwrap();
+            prop_assert_eq!(entry.to_string(), letters.to_ascii_lowercase());
             prop_assert_eq!(entry.to_string().parse::<Ref>(), Ok(entry));
         }
 
@@ -176,18 +183,32 @@ mod tests {
     }
 
     #[test]
-    fn a_word_in_another_form_of_the_same_bytes_is_refused() {
-        let text = Ref(EntryRef {
-            lsn: Lsn(1),
-            topic_chain: Digest::of(b"chain"),
-        })
-        .to_string();
-        assert!(format!("{text}=").parse::<Ref>().is_err());
-        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let last = text.chars().last().unwrap();
-        let unused_bit_set = alphabet.as_bytes()[alphabet.find(last).unwrap() | 1];
-        let other = format!("{}{}", &text[..text.len() - 1], char::from(unused_bit_set));
-        assert!(other.parse::<Ref>().is_err(), "{other}");
+    fn a_value_that_is_no_entry_reference_says_what_one_is() {
+        assert_eq!(
+            "".parse::<Ref>(),
+            Err("an entry reference cannot be empty; a search prints them".to_owned())
+        );
+        for value in ["12.ZXdwbw", "zyx-wv", "5f0e1c2a-8b3d", "zé"] {
+            assert_eq!(
+                value.parse::<Ref>(),
+                Err(format!(
+                    "`{value}` is not an entry reference; a search prints them"
+                )),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            "zy\u{1b}x".parse::<Ref>(),
+            Err("`zy\\u{1b}x` is not an entry reference; a search prints them".to_owned())
+        );
+        let long = "z".repeat(65);
+        assert_eq!(
+            long.parse::<Ref>(),
+            Err(format!(
+                "`{long}` is longer than an entry reference, 64 letters; a search prints them"
+            ))
+        );
+        assert_eq!("ZyXk".parse::<Ref>().unwrap().to_string(), "zyxk");
     }
 
     #[test]
@@ -205,7 +226,7 @@ mod tests {
             "x0d54"
                 .parse::<Ref>()
                 .unwrap_err()
-                .contains("not an entry reference such as a hit gives")
+                .contains("not an entry reference; a search prints them")
         );
     }
 

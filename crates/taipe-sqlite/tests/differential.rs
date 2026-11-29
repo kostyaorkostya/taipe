@@ -7,7 +7,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use taipe_core::index::conformance::{Parsed, letters};
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, EntryResolution, HandlePrefix, Header,
+    Batch, Checkpoint, Doc, DocId, DocKey, EntryDocs, EntryResolution, HandlePrefix, Header,
     IndexRead, IndexWrite, Kind, MemoryIndex, Printed, SessionHandle, SessionRow, SubagentHandle,
     SubagentRow, Unnamed,
 };
@@ -517,7 +517,7 @@ fn index_state(
     Handles,
     Unnamed,
     Vec<Vec<SessionHandle>>,
-    Vec<Option<Vec<DocMeta>>>,
+    Vec<Option<EntryDocs>>,
     References,
 ) {
     let header = index.header().unwrap();

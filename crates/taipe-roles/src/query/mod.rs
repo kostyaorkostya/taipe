@@ -38,8 +38,8 @@ pub struct Search {
     pub forwarded: Forwarded,
 }
 
-/// Asks for an entry a hit named, as the client's show in `forwarded`
-/// does, of its voucher's topic.
+/// Asks for the entry an entry reference names, as the client's show in
+/// `forwarded` does, of its voucher's topic.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Show {
     pub forwarded: Forwarded,
@@ -166,8 +166,10 @@ pub(crate) enum ShowError {
     Read(#[from] ReadError),
     #[error("the topic is not indexed yet")]
     NotIndexed,
-    #[error("the log or the index no longer holds the entry the reference saw")]
+    #[error("no entry the log and the index hold starts with the reference")]
     Stale,
+    #[error("more than one entry starts with the reference")]
+    Ambiguous(Ambiguous),
     #[error("invalid request: {0}")]
     Invalid(String),
 }

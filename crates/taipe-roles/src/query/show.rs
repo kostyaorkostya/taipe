@@ -1,4 +1,4 @@
-use taipe_core::index::{Checkpoint, DocMeta, IndexRead};
+use taipe_core::index::{Checkpoint, DocMeta, EntryDocs, IndexRead};
 use taipe_core::log::{Digest, EntryMeta, StreamId};
 use taipe_core::search::{
     CONTEXT_BYTES, ENTRY_BYTES, EntryRef, MAX_CONTEXT, SHOW_BYTES, Shown, ShownDoc, ShownEntry,
@@ -10,10 +10,11 @@ use taipe_wire::query::ShowArgs;
 use super::{ReadError, ShowError};
 
 /// An entry of the stream around the named one, with the docs the index
-/// holds for it, or `None` if it does not hold the entry.
+/// holds for it and its printed reference, or `None` if it does not hold the
+/// entry.
 pub(super) struct Around {
     pub entry: EntryMeta,
-    pub docs: Option<Vec<DocMeta>>,
+    pub docs: Option<EntryDocs>,
 }
 
 /// Bytes counted for what a [`Shown`] holds besides text and names, each at
@@ -66,12 +67,12 @@ pub(super) fn shown(
         )));
     }
     let shown = &around[named];
-    let docs = shown.docs.as_ref().ok_or(ShowError::Stale)?;
-    let from = Around::start(docs, show.from)?;
+    let held = shown.docs.as_ref().ok_or(ShowError::Stale)?;
+    let from = Around::start(&held.docs, show.from)?;
     let path = stream.path.as_os_str().len();
     let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + path);
     let (named_entry, mut used) = shown
-        .fill(docs, from, ENTRY_BYTES.min(budget), true, index)?
+        .fill(held, from, ENTRY_BYTES.min(budget), true, index)?
         .expect("the named entry is always shown");
     let mut before = Side::new(show.before, ends.0, |i| i.checked_sub(1), around, named);
     let mut after = Side::new(show.after, ends.1, |i| i.checked_add(1), around, named);
@@ -87,12 +88,12 @@ pub(super) fn shown(
         let Some(i) = side.next(around, named) else {
             continue;
         };
-        let docs = around[i]
+        let held = around[i]
             .docs
             .as_ref()
             .expect("a side stops at an entry not held");
         let limit = CONTEXT_BYTES.min(budget.saturating_sub(used));
-        match around[i].fill(docs, (0, 0), limit, false, index)? {
+        match around[i].fill(held, (0, 0), limit, false, index)? {
             Some((entry, cost)) => {
                 list.push(entry);
                 used += cost;
@@ -164,7 +165,7 @@ impl Side {
                     self.stop(true);
                     return None;
                 }
-                Some(docs) if docs.is_empty() => self.last = Some(i),
+                Some(held) if held.docs.is_empty() => self.last = Some(i),
                 Some(_) => return Some(i),
             }
         }
@@ -243,25 +244,26 @@ impl Around {
         ))
     }
 
-    /// Returns the entry with as much of `docs`, its docs, from `from` as
+    /// Returns the entry with as much of `held`, its docs, from `from` as
     /// `limit` allows, and what it costs, or `None` if not even its first
-    /// doc's start fits. With `force`, the first doc is taken in any case,
-    /// with at least one character of its text, so that paging through an
-    /// entry always moves on.
+    /// doc's start fits. With `force`, which marks the named entry, the
+    /// first doc is taken in any case, with at least one character of its
+    /// text, so that paging through an entry always moves on.
     ///
     /// The docs to take are picked by the lengths of their texts, and only
     /// their texts are read from `index`; a cut then moves back to the
     /// character boundary before it.
     fn fill(
         &self,
-        docs: &[DocMeta],
+        held: &EntryDocs,
         (first, offset): (usize, usize),
         limit: usize,
         force: bool,
         index: &dyn IndexRead,
     ) -> Result<Option<(ShownEntry, usize)>, ShowError> {
         let entry = &self.entry;
-        let base = Cost::ENTRY + entry.harness.0.len();
+        let docs = &held.docs[..];
+        let base = Cost::ENTRY + entry.harness.0.len() + held.reference.0.len();
         let (picked, mut more) = Self::pick(docs, (first, offset), base, limit, force);
         let texts = match (picked.first(), picked.last()) {
             (Some(&(first, ..)), Some(&(last, ..))) => {
@@ -330,6 +332,8 @@ impl Around {
                     lsn: entry.lsn,
                     topic_chain: entry.topic_chain,
                 },
+                reference: held.reference.clone(),
+                named: force,
                 seq: entry.seq,
                 harness: entry.harness.clone(),
                 stub: entry.stub,

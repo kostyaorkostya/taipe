@@ -1,8 +1,10 @@
 use std::io::{Read, Write};
 
-use taipe_core::index::Checkpoint;
+use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
-use taipe_core::search::{self, Input, Interrupt, MAX_READ_AROUND, Page, Readers, Shown};
+use taipe_core::search::{
+    self, Ambiguous, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers, Shown,
+};
 use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
@@ -183,9 +185,10 @@ impl ShowError {
     /// Returns the answer it stands for, or the one sent without a `Mac`.
     fn answer(self) -> Result<Answer, Plain> {
         match self {
-            Self::Stale => Ok(Answer::Stale(None)),
+            Self::Stale => Ok(Answer::Stale(Some(Input::Entry))),
             Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
             Self::NotIndexed => Ok(Answer::NotIndexed),
+            Self::Ambiguous(ambiguous) => Ok(Answer::Ambiguous(ambiguous)),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
         }
     }
@@ -211,19 +214,55 @@ impl Worker<'_> {
     }
 
     fn show_entry(&mut self, topic: TopicId, request: &ShowArgs) -> Result<Shown, ShowError> {
+        let prefix: RefPrefix = request
+            .entry
+            .parse()
+            .map_err(|error| ShowError::Invalid(format!("the entry reference {error}")))?;
+        self.readers
+            .log(topic)
+            .map_err(ReadError::from)?
+            .ok_or(ReadError::UnknownTopic)?;
+        let resolved = self
+            .readers
+            .index(topic)
+            .map_err(ReadError::from)?
+            .ok_or(ShowError::NotIndexed)?
+            .resolve_entry(&prefix)
+            .map_err(ReadError::from)?;
         let log = self
             .readers
             .log(topic)
             .map_err(ReadError::from)?
             .ok_or(ReadError::UnknownTopic)?;
+        let entry = match resolved {
+            EntryResolution::One(entry) => entry,
+            EntryResolution::Many { candidates, more } => {
+                return Err(ShowError::Ambiguous(Ambiguous {
+                    input: Input::Entry,
+                    candidates,
+                    more,
+                }));
+            }
+            EntryResolution::None { position } => {
+                let past = log
+                    .chains_after(position.lsn, MAX_READ_PAST + 1)
+                    .map_err(ReadError::from)?;
+                return Err(
+                    if past.len() > MAX_READ_PAST || past.iter().any(|chain| prefix.matches(chain))
+                    {
+                        ShowError::NotIndexed
+                    } else {
+                        ShowError::Stale
+                    },
+                );
+            }
+        };
         let named = log
-            .read(request.entry.lsn, ReadLimit::entries(1))
+            .read(entry.lsn, ReadLimit::entries(1))
             .map_err(ReadError::from)?
             .into_iter()
             .next()
-            .filter(|named| {
-                named.lsn == request.entry.lsn && named.topic_chain == request.entry.topic_chain
-            })
+            .filter(|named| named.lsn == entry.lsn && named.topic_chain == entry.topic_chain)
             .ok_or(ShowError::Stale)?;
         let first = named.seq.saturating_sub(MAX_READ_AROUND);
         let past = named.seq.saturating_add(MAX_READ_AROUND).saturating_add(1);
@@ -340,7 +379,17 @@ mod tests {
                 ShowError::Read(ReadError::UnknownTopic),
                 Err(Plain::Unavailable),
             ),
-            (ShowError::Stale, Ok(Answer::Stale(None))),
+            (ShowError::Stale, Ok(Answer::Stale(Some(Input::Entry)))),
+            (
+                ShowError::Ambiguous(Ambiguous {
+                    input: Input::Entry,
+                    ..ambiguous()
+                }),
+                Ok(Answer::Ambiguous(Ambiguous {
+                    input: Input::Entry,
+                    ..ambiguous()
+                })),
+            ),
             (
                 ShowError::Read(ReadError::Storage("gone".to_owned())),
                 Err(Plain::Unavailable),

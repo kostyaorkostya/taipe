@@ -7,6 +7,10 @@ pub const MAX_CONTEXT: u32 = 10;
 /// Most entries of the stream read on either side of the named one, with
 /// docs or without.
 pub const MAX_READ_AROUND: u64 = 50;
+/// Most entries past the index's position read to tell a reference the
+/// index has not reached from a stale one; past them, it is taken as not
+/// reached.
+pub const MAX_READ_PAST: usize = 1_000;
 /// What a [`Shown`] takes at most, each field counted at no less than its
 /// protobuf encoding, so that it fits one wire message.
 pub const SHOW_BYTES: usize = 56 << 10;
@@ -15,8 +19,9 @@ pub const ENTRY_BYTES: usize = 32 << 10;
 /// What each entry around it takes at most.
 pub const CONTEXT_BYTES: usize = 4 << 10;
 
-/// The entry a hit named and the entries around it that fit, contiguous
-/// among those with docs, each with the docs the index holds for it.
+/// The entry a reference named and the entries around it that fit,
+/// contiguous among those with docs, each with the docs the index holds for
+/// it.
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Shown {
@@ -34,6 +39,10 @@ pub struct Shown {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShownEntry {
     pub entry: EntryRef,
+    /// The entry's reference, as printed.
+    pub reference: Printed,
+    /// Whether it is the entry the request named.
+    pub named: bool,
     pub seq: u64,
     pub harness: Harness,
     pub stub: bool,

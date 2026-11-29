@@ -47,10 +47,10 @@ pub trait IndexRead {
     -> Result<Vec<Doc>, StorageError>;
 
     /// Returns the docs of each of `entries` as stored, without their texts,
-    /// or `None` for one the index does not hold with that topic chain at
-    /// that LSN. A store that others write reads them all from one state of
-    /// the index.
-    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+    /// with the entry's printed reference, or `None` for one the index does
+    /// not hold with that topic chain at that LSN. A store that others write
+    /// reads them all from one state of the index.
+    fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
         docs_of(self, entries)
     }
 
@@ -251,15 +251,30 @@ pub enum EntryResolution {
 pub fn docs_of<I: IndexRead + ?Sized>(
     index: &I,
     entries: &[Checkpoint],
-) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
+) -> Result<Vec<Option<EntryDocs>>, StorageError> {
     entries
         .iter()
         .map(|&entry| {
-            held(index, entry)?
-                .map(|docs| docs.iter().map(|doc| doc.meta(index)).collect())
-                .transpose()
+            let Some(docs) = held(index, entry)? else {
+                return Ok(None);
+            };
+            Ok(Some(EntryDocs {
+                reference: index.printed_entry(entry)?,
+                docs: docs
+                    .iter()
+                    .map(|doc| doc.meta(index))
+                    .collect::<Result<_, _>>()?,
+            }))
         })
         .collect()
+}
+
+/// The docs of an entry as [`IndexRead::docs_of`] returns them, with the
+/// entry's reference as printed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EntryDocs {
+    pub reference: Printed,
+    pub docs: Vec<DocMeta>,
 }
 
 /// Reads what [`IndexRead::texts_of`] returns through `index`'s other

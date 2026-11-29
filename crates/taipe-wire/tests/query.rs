@@ -251,6 +251,8 @@ fn shown(docs: Vec<ShownDoc>) -> Shown {
         generation: 2,
         entries: vec![ShownEntry {
             entry: entry(9),
+            reference: Printed("zyxwvutsr".to_owned()),
+            named: true,
             seq: 4,
             harness: Harness::from("claude-code"),
             stub: true,
@@ -359,7 +361,7 @@ fn unset_time_ends_read_as_unset() {
 fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
     let (mut client, mut server) = connected();
     let args = ShowArgs {
-        entry: entry(9),
+        entry: "ZYXwvutsrq".to_owned(),
         before: 2,
         after: 3,
         from: Some(TextPosition { doc: 1, offset: 6 }),
@@ -436,7 +438,7 @@ fn answers_leave_in_the_order_of_their_requests() {
     let first = client.search(&args(full_query())).unwrap();
     let second = client
         .show(&ShowArgs {
-            entry: entry(1),
+            entry: "zyx".to_owned(),
             before: 0,
             after: 0,
             from: None,
@@ -704,7 +706,7 @@ fn a_mac_of_another_length_ends_the_connection() {
 }
 
 #[test]
-fn a_malformed_request_is_handed_out_and_its_worker_rejects_it() {
+fn a_show_without_an_entry_reaches_its_worker_with_an_empty_reference() {
     let no_entry = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
@@ -713,10 +715,15 @@ fn a_malformed_request_is_handed_out_and_its_worker_rejects_it() {
     };
     let (_, read) = server_after(&[no_entry]);
     let read = read.unwrap();
-    assert!(matches!(
-        wire::open_show(&worker_keys(), &forwarded(read[0].sent()), 0),
-        Err(CheckError::Rejected(Rejection::QueryViolation(_)))
-    ));
+    assert_eq!(
+        wire::open_show(&worker_keys(), &forwarded(read[0].sent()), 0).unwrap(),
+        ShowArgs {
+            entry: String::new(),
+            before: 0,
+            after: 0,
+            from: None,
+        }
+    );
 }
 
 #[test]
@@ -1032,7 +1039,7 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
 
 fn show_args_of(lsn: u64) -> ShowArgs {
     ShowArgs {
-        entry: entry(lsn),
+        entry: format!("zyx{}", "k".repeat(usize::try_from(lsn).unwrap())),
         before: 0,
         after: 0,
         from: None,

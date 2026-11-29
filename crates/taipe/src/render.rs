@@ -9,13 +9,11 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde_json::{Value, json};
 use taipe_core::index::{Kind, Printed, Timestamp};
-use taipe_core::search::{
-    Candidate, EntryRef, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry,
-};
+use taipe_core::search::{Candidate, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
 use taipe_wire::query::CursorBytes;
 
 use crate::Invocation;
-use crate::token::{Position, Ref, Text};
+use crate::token::{Position, Text};
 
 /// Returns whether `c` is a control, other than tab and, in `lines`,
 /// newline, or a character that reorders text.
@@ -121,20 +119,19 @@ impl fmt::Display for Source<'_> {
     }
 }
 
-/// Writes the sessions an ambiguous session prefix offers, each as its handle
-/// and what its newest doc is, then that doc's text, and says if there are
-/// more.
+/// Writes the sessions or entries an ambiguous prefix offers, each as its
+/// handle or reference and what its doc is, then that doc's text, and says
+/// if there are more.
 pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) -> io::Result<()> {
     for candidate in candidates {
-        let mut header = format!(
-            "{}  {}",
-            escape(&candidate.handle.0, false),
-            candidate.kind.name()
-        );
-        if let Some(ts) = candidate.ts {
-            let _ = write!(header, "  {}", time(ts));
-        }
-        writeln!(out, "{header}")?;
+        let source = Source {
+            kind: candidate.kind,
+            tool: candidate.tool.as_deref(),
+            ts: candidate.ts,
+            session: candidate.session.as_ref(),
+            subagent: None,
+        };
+        writeln!(out, "{}  {source}", escape(&candidate.handle.0, false))?;
         let mut text = candidate.text.clone();
         if (text.len() as u64) < candidate.len {
             text.push('…');
@@ -187,7 +184,7 @@ fn end(start: u64, len: usize) -> u64 {
 }
 
 fn hit_text(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
-    let mut header = format!("{}  {}", Ref(hit.entry), Source::from(hit));
+    let mut header = format!("{}  {}", escape(&hit.reference.0, false), Source::from(hit));
     if let Some(score) = hit.score {
         let _ = write!(header, "  score {score:.2}");
     }
@@ -222,7 +219,7 @@ fn hit_text(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
 
 fn hit_json(hit: &Hit) -> Value {
     json!({
-        "ref": Ref(hit.entry).to_string(),
+        "ref": hit.reference.0,
         "doc": hit.doc.n,
         "digest": Text(hit.text).to_string(),
         "len": hit.len,
@@ -245,13 +242,12 @@ fn hit_json(hit: &Hit) -> Value {
 /// An entry and the entries around it, with the commands that show more.
 pub struct Entries<'a> {
     pub shown: &'a Shown,
-    pub named: EntryRef,
     pub invocation: &'a Invocation,
 }
 
 impl Entries<'_> {
-    fn show(&self, entry: EntryRef, rest: &[String]) -> String {
-        let mut words = vec!["show".to_owned(), Ref(entry).to_string()];
+    fn show(&self, entry: &ShownEntry, rest: &[String]) -> String {
+        let mut words = vec!["show".to_owned(), entry.reference.0.clone()];
         words.extend_from_slice(rest);
         self.invocation.command(&words)
     }
@@ -268,24 +264,24 @@ impl Entries<'_> {
         )?;
         let context = MAX_CONTEXT.to_string();
         if let (true, Some(first)) = (shown.more_before, shown.entries.first()) {
-            let command = self.show(first.entry, &["-B".to_owned(), context.clone()]);
+            let command = self.show(first, &["-B".to_owned(), context.clone()]);
             writeln!(out, "-- earlier: {command}")?;
         }
         for entry in &shown.entries {
             self.entry_text(out, entry)?;
         }
         if let (true, Some(last)) = (shown.more_after, shown.entries.last()) {
-            let command = self.show(last.entry, &["-A".to_owned(), context]);
+            let command = self.show(last, &["-A".to_owned(), context]);
             writeln!(out, "-- later: {command}")?;
         }
         Ok(())
     }
 
     fn entry_text(&self, out: &mut impl Write, entry: &ShownEntry) -> io::Result<()> {
-        let marker = if entry.entry == self.named { '>' } else { ' ' };
+        let marker = if entry.named { '>' } else { ' ' };
         let mut header = format!(
             "{marker} {}  seq {}  {}",
-            Ref(entry.entry),
+            escape(&entry.reference.0, false),
             entry.seq,
             escape(&entry.harness.0, false)
         );
@@ -305,9 +301,9 @@ impl Entries<'_> {
         }
         if let Some(more) = entry.more {
             let from = ["--from".to_owned(), Position(more).to_string()];
-            writeln!(out, "    -- continues: {}", self.show(entry.entry, &from))?;
-        } else if entry.entry != self.named && is_cut(entry) {
-            writeln!(out, "    -- cut short: {}", self.show(entry.entry, &[]))?;
+            writeln!(out, "    -- continues: {}", self.show(entry, &from))?;
+        } else if !entry.named && is_cut(entry) {
+            writeln!(out, "    -- cut short: {}", self.show(entry, &[]))?;
         }
         Ok(())
     }
@@ -321,8 +317,8 @@ impl Entries<'_> {
             "more_before": shown.more_before,
             "more_after": shown.more_after,
             "entries": shown.entries.iter().map(|entry| json!({
-                "ref": Ref(entry.entry).to_string(),
-                "named": entry.entry == self.named,
+                "ref": entry.reference.0,
+                "named": entry.named,
                 "seq": entry.seq,
                 "harness": entry.harness.0,
                 "stub": entry.stub,
@@ -381,7 +377,7 @@ mod tests {
     use proptest::prelude::*;
     use taipe_core::index::{DocId, Kind};
     use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
-    use taipe_core::search::{Snippet, TextPosition};
+    use taipe_core::search::{EntryRef, Snippet, TextPosition};
 
     use super::*;
 
@@ -392,11 +388,15 @@ mod tests {
         }
     }
 
+    fn reference(lsn: u64) -> String {
+        Printed::reference(&entry(lsn).topic_chain, []).0
+    }
+
     fn hit(text: &str) -> Hit {
         Hit {
             doc: DocId { lsn: Lsn(4), n: 0 },
             entry: entry(4),
-            reference: Printed("zyxwvuts".to_owned()),
+            reference: Printed(reference(4)),
             text: Digest::of(text.as_bytes()),
             len: 1000,
             truncated: false,
@@ -463,7 +463,7 @@ mod tests {
         assert!(
             lines[0].starts_with(&format!(
                 "{}  tool_output Bash  2025-11-09T12:00:00Z  session 0d54d8fc  score 0.50",
-                Ref(entry(4))
+                reference(4)
             )),
             "{text}"
         );
@@ -490,7 +490,7 @@ mod tests {
             .json(out)
         });
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["hits"][0]["ref"], Ref(entry(4)).to_string());
+        assert_eq!(value["hits"][0]["ref"], reference(4));
         assert_eq!(value["hits"][0]["kind"], "tool_output");
         assert_eq!(value["next_cursor"], Value::Null);
         assert_eq!(
@@ -519,6 +519,8 @@ mod tests {
     fn shown_entry(lsn: u64, docs: Vec<ShownDoc>, more: Option<TextPosition>) -> ShownEntry {
         ShownEntry {
             entry: entry(lsn),
+            reference: Printed(reference(lsn)),
+            named: false,
             seq: lsn,
             harness: Harness::from("claude-code"),
             stub: false,
@@ -536,11 +538,14 @@ mod tests {
             generation: 0,
             entries: vec![
                 shown_entry(3, vec![doc(0, "before", 0, 6)], None),
-                shown_entry(
-                    4,
-                    vec![doc(0, "named", 0, 9000)],
-                    Some(TextPosition { doc: 0, offset: 5 }),
-                ),
+                ShownEntry {
+                    named: true,
+                    ..shown_entry(
+                        4,
+                        vec![doc(0, "named", 0, 9000)],
+                        Some(TextPosition { doc: 0, offset: 5 }),
+                    )
+                },
                 shown_entry(5, vec![doc(0, "after", 0, 9000)], None),
             ],
             more_before: true,
@@ -549,7 +554,6 @@ mod tests {
         let text = rendered(|out| {
             Entries {
                 shown: &shown,
-                named: entry(4),
                 invocation: &Invocation {
                     program: "taipe".to_owned(),
                     config: Some("/etc/taipe/q.toml".to_owned()),
@@ -563,18 +567,18 @@ mod tests {
         );
         assert!(text.contains(&format!(
             "-- earlier: taipe --config /etc/taipe/q.toml show {} -B 10",
-            Ref(entry(3))
+            reference(3)
         )));
-        assert!(text.contains(&format!("> {}  seq 4", Ref(entry(4)))));
-        assert!(text.contains(&format!("  {}  seq 3", Ref(entry(3)))));
+        assert!(text.contains(&format!("> {}  seq 4", reference(4))));
+        assert!(text.contains(&format!("  {}  seq 3", reference(3))));
         assert!(text.contains("named… (8995 more bytes)"));
         assert!(text.contains(&format!(
             "-- continues: taipe --config /etc/taipe/q.toml show {} --from 0:5",
-            Ref(entry(4))
+            reference(4)
         )));
         assert!(text.contains(&format!(
             "-- cut short: taipe --config /etc/taipe/q.toml show {}",
-            Ref(entry(5))
+            reference(5)
         )));
         assert!(!text.contains("-- later"));
     }
@@ -636,7 +640,6 @@ mod tests {
             rendered(|out| {
                 let entries = Entries {
                     shown: &shown,
-                    named: entry(4),
                     invocation: &Invocation {
                         program: "taipe".to_owned(),
                         config: None,

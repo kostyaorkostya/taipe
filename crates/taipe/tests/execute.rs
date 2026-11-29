@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe::args::parse;
-use taipe::token::Ref;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
@@ -290,6 +289,10 @@ fn entry(lsn: u64) -> EntryRef {
     }
 }
 
+fn reference(lsn: u64) -> String {
+    Printed::reference(&entry(lsn).topic_chain, []).0
+}
+
 fn hit(lsn: u64, text: &str) -> Hit {
     Hit {
         doc: DocId {
@@ -297,7 +300,7 @@ fn hit(lsn: u64, text: &str) -> Hit {
             n: 0,
         },
         entry: entry(lsn),
-        reference: Printed("zyxwvuts".to_owned()),
+        reference: Printed(reference(lsn)),
         text: Digest::of(text.as_bytes()),
         len: text.len() as u64,
         truncated: false,
@@ -345,11 +348,7 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
         &["search", "refused", "--since", "7d", "--limit", "1"],
     );
     assert_eq!(first.code, ExitCode::SUCCESS, "{}", first.err);
-    assert!(
-        first.out.contains(&Ref(entry(4)).to_string()),
-        "{}",
-        first.out
-    );
+    assert!(first.out.contains(&reference(4)), "{}", first.out);
     assert!(first.out.contains("connection refused"));
     let next = first
         .out
@@ -390,7 +389,7 @@ fn json_output_is_one_document() {
     let mut fake = Fake::new([Script::Search(Ok(page(vec![hit(4, "refused")], None)))]);
     let ran = run(&mut fake, &["search", "refused", "--json"]);
     let value: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
-    assert_eq!(value["hits"][0]["ref"], Ref(entry(4)).to_string());
+    assert_eq!(value["hits"][0]["ref"], reference(4));
     assert_eq!(value["hits"][0]["tool"], "Bash");
 }
 
@@ -586,7 +585,7 @@ fn a_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
     assert_eq!(ran.err, "a session prefix starts more than one session:\n");
 
     let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
-    let ran = run(&mut fake, &["show", &Ref(entry(4)).to_string()]);
+    let ran = run(&mut fake, &["show", &reference(4)]);
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert!(ran.err.contains("search again"), "{}", ran.err);
     assert!(!ran.err.contains("no session"), "{}", ran.err);
@@ -679,6 +678,8 @@ fn show_prints_the_named_entry_among_its_neighbours() {
     };
     let shown_entry = |lsn: u64, text: &str| ShownEntry {
         entry: entry(lsn),
+        reference: Printed(reference(lsn)),
+        named: lsn == 4,
         seq: lsn,
         harness: Harness::from("claude-code"),
         stub: false,
@@ -695,7 +696,7 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         more_after: false,
     };
     let mut fake = Fake::new([Script::Show(Ok(shown))]);
-    let named = Ref(entry(4)).to_string();
+    let named = reference(4);
     let ran = run(&mut fake, &["show", &named, "-C", "2"]);
     assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
     assert!(ran.out.contains(&format!("> {named}")), "{}", ran.out);
@@ -704,7 +705,10 @@ fn show_prints_the_named_entry_among_its_neighbours() {
     let [Seen::Show(show)] = &read[..] else {
         panic!("{read:?}");
     };
-    assert_eq!((show.entry, show.before, show.after), (entry(4), 2, 2));
+    assert_eq!(
+        (show.entry.clone(), show.before, show.after),
+        (reference(4), 2, 2)
+    );
 }
 
 #[test]
@@ -779,4 +783,66 @@ fn a_denial_sent_without_a_mac_fails_the_connection_rather_than_saying_denied() 
         ran.err
     );
     assert!(!ran.err.contains("denied"), "{}", ran.err);
+}
+
+#[test]
+fn a_show_refused_for_its_reference_names_it_and_what_to_do() {
+    let given = "ZyxWvuts";
+    for (failure, said) in [
+        (
+            Failure::Stale(Some(Input::Entry)),
+            "no entry starts with `zyxwvuts` any more; search again\n",
+        ),
+        (
+            Failure::NotIndexed,
+            "the entry `zyxwvuts` is not indexed yet; try again shortly\n",
+        ),
+    ] {
+        let mut fake = Fake::new([Script::Show(Err(failure))]);
+        let ran = run(&mut fake, &["show", given]);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert_eq!(ran.err, said);
+    }
+    let mut fake = Fake::new([Script::Search(Err(Failure::NotIndexed))]);
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert!(
+        ran.err.contains("the topic is not indexed yet"),
+        "{}",
+        ran.err
+    );
+}
+
+#[test]
+fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
+    let candidate = |handle: &str, tool: Option<&str>| Candidate {
+        handle: Printed(handle.to_owned()),
+        ts: Some(Timestamp(1_700_000_000_000)),
+        kind: Kind::ToolCall,
+        text: "ls\n\u{1b}[31mred".to_owned(),
+        len: 100,
+        tool: tool.map(str::to_owned),
+        session: Some(Printed("0d54d8fc".to_owned())),
+    };
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Entry),
+        candidates: vec![
+            candidate("zyxwvutsr", Some("Bash")),
+            candidate("zyxwvutsq", None),
+        ],
+        more: true,
+    };
+    let mut fake = Fake::new([Script::Show(Err(ambiguous))]);
+    let ran = run(&mut fake, &["show", "zyxwvuts"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(
+        ran.err,
+        "`zyxwvuts` starts more than one entry:\n\
+         zyxwvutsr  tool_call Bash  2023-11-14T22:13:20Z  session 0d54d8fc\n\
+         \x20   ls\n\
+         \x20   \\u{1b}[31mred…\n\
+         zyxwvutsq  tool_call  2023-11-14T22:13:20Z  session 0d54d8fc\n\
+         \x20   ls\n\
+         \x20   \\u{1b}[31mred…\n\
+         and more\n"
+    );
 }

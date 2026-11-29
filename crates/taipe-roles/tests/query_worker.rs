@@ -9,10 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
+use taipe_core::index::conformance::letters;
 use taipe_core::index::{
-    Bump, Checkpoint, Doc, DocId, DocRef, HandlePrefix, Header, IndexRead, IndexWrite, Indexer,
-    KeyRef, Kind, MemoryIndex, Parser, Parsers, SessionHandle, SessionRow, Step, SubagentHandle,
-    SubagentRow, Unnamed, Watch,
+    Bump, Checkpoint, Doc, DocId, DocRef, EntryResolution, HandlePrefix, Header, IndexRead,
+    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, SessionHandle, SessionRow,
+    Step, SubagentHandle, SubagentRow, Unnamed, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -21,7 +22,7 @@ use taipe_core::log::{
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT,
+    CONTEXT_BYTES, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT, MAX_READ_PAST,
     MemoryReaders, Page, Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
@@ -233,10 +234,10 @@ impl From<Searching> for Search {
     }
 }
 
-/// A show as a test asks it: of `entry` in `topic`.
+/// A show as a test asks it: of the entry reference `entry` in `topic`.
 struct Showing {
     topic: TopicId,
-    entry: EntryRef,
+    entry: String,
     before: u32,
     after: u32,
     from: Option<TextPosition>,
@@ -404,10 +405,10 @@ fn search(terms: &[&str]) -> Searching {
     }
 }
 
-fn show(entry: EntryRef, before: u32, after: u32) -> Showing {
+fn show(entry: impl AsRef<str>, before: u32, after: u32) -> Showing {
     Showing {
         topic: TOPIC,
-        entry,
+        entry: entry.as_ref().to_owned(),
         before,
         after,
         from: None,
@@ -423,18 +424,17 @@ fn texts(shown: &Shown) -> Vec<String> {
         .collect()
 }
 
-fn hit(worker: &mut Worker<'_>, term: &str) -> EntryRef {
+/// Returns the reference of the one hit for `term`, as the search printed
+/// it.
+fn hit(worker: &mut Worker<'_>, term: &str) -> String {
     let page = worker.search(search(&[term]), &Interrupt::NEVER).unwrap();
     assert_eq!(page.hits.len(), 1, "{term}");
-    page.hits[0].entry
+    page.hits[0].reference.0.clone()
 }
 
-fn reference(log: &MemoryLog, lsn: u64) -> EntryRef {
-    let entry = &log.read(Lsn(lsn), ReadLimit::entries(1)).unwrap()[0];
-    EntryRef {
-        lsn: entry.lsn,
-        topic_chain: entry.topic_chain,
-    }
+/// Returns the whole topic chain at `lsn` of `log`, as a reference names it.
+fn reference(log: &MemoryLog, lsn: u64) -> String {
+    letters(&log.read(Lsn(lsn), ReadLimit::entries(1)).unwrap()[0].topic_chain)
 }
 
 const STREAMS: &[(&str, &[&str])] = &[
@@ -726,18 +726,193 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
     twice.extend_from_slice(&no_entry.bytes);
     let twice = Sent {
         bytes: Bytes::from(twice),
-        ..no_entry.clone()
+        ..no_entry
     };
-    for (sent, level) in [(no_entry, "DEBUG"), (twice, "ERROR")] {
-        let show = Show {
-            forwarded: forwarded(sent, TOPIC, u64::MAX),
-        };
-        let log = Log::start();
-        let shown = worker.serving(&KEYS).show(show);
-        let logged = log.take();
-        assert!(matches!(shown, Err(Unchecked::Rejected)));
-        failed_a_check_at(&logged, level);
+    let show = Show {
+        forwarded: forwarded(twice, TOPIC, u64::MAX),
+    };
+    let log = Log::start();
+    let shown = worker.serving(&KEYS).show(show);
+    let logged = log.take();
+    assert!(matches!(shown, Err(Unchecked::Rejected)));
+    failed_a_check_at(&logged, "ERROR");
+}
+
+#[test]
+fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(&mut readers);
+    for value in ["", "0d54d8fc", "zyx.1", &"z".repeat(65)] {
+        assert!(
+            matches!(worker.show(show(value, 0, 0)), Err(Failure::Invalid(_))),
+            "{value}"
+        );
     }
+    assert_eq!(
+        worker.show(show("", 0, 0)),
+        Err(Failure::Invalid("the entry reference is empty".to_owned()))
+    );
+}
+
+#[test]
+fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_entry() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let full = reference(&log, 6);
+    let mut readers = indexed(log);
+    let mut worker = Worker::new(&mut readers);
+    let printed = hit(&mut worker, "alpha5");
+    assert_eq!(printed, full[..8]);
+    for given in [
+        printed.clone(),
+        full[..9].to_owned(),
+        full[..9].to_ascii_uppercase(),
+        full.clone(),
+    ] {
+        let shown = worker.show(show(&given, 1, 1)).unwrap();
+        assert_eq!(texts(&shown), ["alpha4", "alpha5", "alpha6"], "{given}");
+        let named: Vec<&str> = shown
+            .entries
+            .iter()
+            .filter(|entry| entry.named)
+            .map(|entry| entry.reference.0.as_str())
+            .collect();
+        assert_eq!(named, [printed.as_str()], "{given}");
+        for entry in &shown.entries {
+            assert_eq!(entry.reference.0, letters(&entry.entry.topic_chain)[..8]);
+        }
+    }
+}
+
+#[test]
+fn an_ambiguous_reference_is_refused_with_the_entries_it_could_name() {
+    let lines: Vec<String> = (0..40).map(|n| format!("line{n}")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, &[("a", &lines)]);
+    let index = index_of(&log, Lsn::MAX);
+    let (prefix, expected) = "zyxwvutsrqponmlk"
+        .chars()
+        .map(|letter| letter.to_string())
+        .find_map(
+            |prefix| match index.resolve_entry(&prefix.parse().unwrap()).unwrap() {
+                EntryResolution::Many { candidates, more } => Some((prefix, (candidates, more))),
+                _ => None,
+            },
+        )
+        .expect("40 entries share a first letter");
+    let mut readers = worker_over(log, Some(index));
+    let refused = Worker::new(&mut readers).show(show(&prefix, 0, 0));
+    assert_eq!(
+        refused,
+        Err(Failure::Ambiguous {
+            input: Some(Input::Entry),
+            candidates: expected.0,
+            more: expected.1,
+        })
+    );
+}
+
+#[test]
+fn a_reference_the_index_has_not_reached_is_not_indexed_and_one_nothing_starts_with_is_stale() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let past = reference(&log, 12);
+    let held = reference(&log, 2);
+    let index = index_of(&log, Lsn(10));
+    let mut readers = worker_over(log, Some(index));
+    let mut worker = Worker::new(&mut readers);
+    assert_eq!(worker.show(show(&past, 0, 0)), Err(Failure::NotIndexed));
+    assert_eq!(
+        worker.show(show(&past[..10], 0, 0)),
+        Err(Failure::NotIndexed)
+    );
+    assert!(worker.show(show(&held, 0, 0)).is_ok());
+    let unknown = letters(&Digest::of(b"no such history"));
+    assert_eq!(
+        worker.show(show(&unknown, 0, 0)),
+        Err(Failure::Stale(Some(Input::Entry)))
+    );
+}
+
+#[test]
+fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() {
+    for (lines, refused) in [
+        (MAX_READ_PAST, Failure::Stale(Some(Input::Entry))),
+        (MAX_READ_PAST + 1, Failure::NotIndexed),
+    ] {
+        let lines: Vec<String> = (0..lines).map(|n| format!("line{n}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut log = MemoryLog::new(TOPIC);
+        fill(&mut log, &[("a", &lines)]);
+        let index = index_of(&log, Lsn(0));
+        let mut readers = worker_over(log, Some(index));
+        let unknown = letters(&Digest::of(b"no such history"));
+        assert_eq!(
+            Worker::new(&mut readers).show(show(&unknown, 0, 0)),
+            Err(refused)
+        );
+    }
+}
+
+/// A topic with a log no read of which succeeds, and no index.
+struct Unreadable(MemoryLog);
+
+impl LogRead for Unreadable {
+    fn topic(&self) -> TopicId {
+        self.0.topic()
+    }
+
+    fn read(&self, _: Lsn, _: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn read_stream(
+        &self,
+        _: &StreamId,
+        _: u32,
+        _: Range<u64>,
+    ) -> Result<Vec<EntryMeta>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn end(&self) -> Result<log::End, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn topic_chain(&self, _: Lsn) -> Result<Option<Digest>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn chains_after(&self, _: Lsn, _: usize) -> Result<Vec<Digest>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+}
+
+impl Readers for Unreadable {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(self))
+    }
+
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_show_of_a_topic_without_an_index_reads_no_log() {
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let entry = reference(&log, 2);
+    let mut unreadable = Unreadable(log);
+    assert_eq!(
+        Worker::new(&mut unreadable).show(show(&entry, 0, 0)),
+        Err(Failure::NotIndexed)
+    );
 }
 
 #[test]
@@ -779,20 +954,14 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
     let mut worker = Worker::new(&mut readers);
     let a5 = hit(&mut worker, "alpha5");
 
-    let wrong_chain = EntryRef {
-        topic_chain: Digest::of(b"another history"),
-        ..a5
-    };
-    let past_the_end = EntryRef { lsn: Lsn(99), ..a5 };
-    let before_the_first = EntryRef {
-        lsn: Lsn(0),
-        topic_chain: TOPIC.seed(),
-    };
-    for stale in [wrong_chain, past_the_end, before_the_first] {
+    let wrong_chain = letters(&Digest::of(b"another history"));
+    let longer = format!("{a5}{}", "z".repeat(64 - a5.len()));
+    let before_the_first = letters(&TOPIC.seed());
+    for stale in [wrong_chain, longer, before_the_first] {
         assert_eq!(
-            worker.show(show(stale, 0, 0)),
-            Err(Failure::Stale(None)),
-            "{stale:?}"
+            worker.show(show(stale.clone(), 0, 0)),
+            Err(Failure::Stale(Some(Input::Entry))),
+            "{stale}"
         );
     }
 }
@@ -892,10 +1061,11 @@ fn an_index_of_another_topic_refuses_search_and_show() {
 }
 
 /// A log rolled back between `show`'s two reads: entries read one by one come
-/// from `before`, a stream's from `after`.
+/// from `before`, a stream's from `after`; its index is of `before`.
 struct RolledBack {
     before: MemoryLog,
     after: MemoryLog,
+    index: GrepSearch<MemoryIndex>,
 }
 
 impl LogRead for RolledBack {
@@ -935,7 +1105,7 @@ impl Readers for RolledBack {
     }
 
     fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
-        Ok(None)
+        Ok(Some(&self.index))
     }
 }
 
@@ -956,11 +1126,16 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
         &["x0\n", "rewritten\n", "x2\n"],
     );
     let x1 = reference(&before, 2);
+    let index = GrepSearch::new(index_of(&before, Lsn::MAX));
 
-    let mut rolled_back = RolledBack { before, after };
+    let mut rolled_back = RolledBack {
+        before,
+        after,
+        index,
+    };
     assert_eq!(
         Worker::new(&mut rolled_back).show(show(x1, 1, 1)),
-        Err(Failure::Stale(None))
+        Err(Failure::Stale(Some(Input::Entry)))
     );
 }
 
@@ -1039,7 +1214,7 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
     let mut rewinding = Rewinding { log, index };
     assert_eq!(
         Worker::new(&mut rewinding).show(show(alpha5, 1, 1)),
-        Err(Failure::Stale(None))
+        Err(Failure::Stale(Some(Input::Entry)))
     );
 }
 
@@ -1061,7 +1236,7 @@ fn show_refuses_more_context_than_the_cap() {
     let mut worker = Worker::new(&mut readers);
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
-        worker.show(show(a5, MAX_CONTEXT + 1, 0)),
+        worker.show(show(&a5, MAX_CONTEXT + 1, 0)),
         Err(Failure::Invalid(_))
     ));
     assert!(matches!(
@@ -1091,7 +1266,7 @@ async fn search_and_show_answer_over_the_channel() {
     else {
         panic!("no page");
     };
-    let show = Show::from(show(page.hits[0].entry, 1, 1));
+    let show = Show::from(show(&page.hits[0].reference.0, 1, 1));
     let hash = show.forwarded.voucher.authorized.hash;
     let Event::Show {
         answer: Ok(shown), ..
@@ -1211,14 +1386,10 @@ fn paging_through_a_long_entry_reads_it_whole() {
         let shown = worker
             .show(Showing {
                 from,
-                ..show(named, 1, 1)
+                ..show(&named, 1, 1)
             })
             .unwrap();
-        let entry = shown
-            .entries
-            .iter()
-            .find(|entry| entry.entry == named)
-            .unwrap();
+        let entry = shown.entries.iter().find(|entry| entry.named).unwrap();
         let doc = &entry.docs[0];
         assert_eq!(doc.start, read.len() as u64);
         assert_ne!(doc.text, "");
@@ -1270,7 +1441,7 @@ fn show_refuses_a_place_outside_the_entrys_text() {
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
         let refused = worker.show(Showing {
             from: Some(TextPosition { doc, offset }),
-            ..show(named, 0, 0)
+            ..show(&named, 0, 0)
         });
         assert!(
             matches!(refused, Err(Failure::Invalid(_))),

@@ -4,7 +4,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use proptest::prelude::*;
 use taipe_core::log::{Head, IdentityId, TopicId};
 use taipe_core::registry::PublicKey;
-use taipe_core::search::{EntryRef, Query};
+use taipe_core::search::Query;
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
     Authorized, CheckError, ConnectionId, ConnectionKeyRoot, ConnectionKeys, DenialVoucher,
@@ -292,10 +292,7 @@ fn search_args() -> SearchArgs<CursorBytes> {
 
 fn show_args() -> ShowArgs {
     ShowArgs {
-        entry: EntryRef {
-            lsn: taipe_core::log::Lsn(4),
-            topic_chain: taipe_core::log::Digest::of(b"four"),
-        },
+        entry: "zyxwvuts".to_owned(),
         before: 1,
         after: 2,
         from: None,

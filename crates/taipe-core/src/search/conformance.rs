@@ -722,7 +722,7 @@ pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Sear
         .unwrap()
         .into_iter()
         .map(|docs| {
-            let [meta] = &docs.expect("held")[..] else {
+            let [meta] = &docs.expect("held").docs[..] else {
                 panic!("one doc an entry");
             };
             (meta.session.clone(), meta.subagent.clone())

@@ -17,13 +17,13 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
-    Digest, Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
+    Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
 };
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
 use taipe_core::search::{
-    EntryRef, Filter, GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
+    Filter, GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
 use taipe_roles::acl::{self, Acl, Unauthorized};
@@ -588,7 +588,7 @@ async fn a_cli_searches_and_shows_through_the_front() {
 
     cli.client
         .show(&ShowArgs {
-            entry: page.hits[0].entry,
+            entry: page.hits[0].reference.0.clone(),
             before: 1,
             after: 1,
             from: None,
@@ -620,7 +620,7 @@ async fn a_request_without_its_capability_is_denied_and_the_next_answered() {
     let page = cli.page("beta").await.unwrap();
     cli.client
         .show(&ShowArgs {
-            entry: page.hits[0].entry,
+            entry: page.hits[0].reference.0.clone(),
             before: 0,
             after: 0,
             from: None,
@@ -718,7 +718,7 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
     front.settle().await;
     cli.client
         .show(&ShowArgs {
-            entry: page.hits[0].entry,
+            entry: page.hits[0].reference.0.clone(),
             before: 0,
             after: 0,
             from: None,
@@ -825,7 +825,7 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
     front.started("slow").await;
 
     let show = ShowArgs {
-        entry: page.hits[0].entry,
+        entry: page.hits[0].reference.0.clone(),
         before: 0,
         after: 0,
         from: None,
@@ -977,10 +977,7 @@ async fn a_show_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broke
     );
     cli.client
         .show(&ShowArgs {
-            entry: EntryRef {
-                lsn: Lsn(1),
-                topic_chain: Digest::of(b"one"),
-            },
+            entry: "zyxwvuts".to_owned(),
             before: 0,
             after: 0,
             from: None,
@@ -1201,7 +1198,7 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
     let mut probe = connect(&front, READER).await;
     let page = probe.page("long").await.unwrap();
     let show = ShowArgs {
-        entry: page.hits[0].entry,
+        entry: page.hits[0].reference.0.clone(),
         before: 0,
         after: 0,
         from: None,
@@ -1229,7 +1226,7 @@ async fn a_cli_that_never_reads_is_dropped_and_frees_its_slot() {
     let mut probe = connect(&front, OTHER).await;
     let page = probe.page("long").await.unwrap();
     let show = ShowArgs {
-        entry: page.hits[0].entry,
+        entry: page.hits[0].reference.0.clone(),
         before: 0,
         after: 0,
         from: None,
@@ -1374,7 +1371,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
 async fn beta(cli: &mut Cli<UnixStream>) -> ShowArgs {
     let page = cli.page("beta").await.unwrap();
     ShowArgs {
-        entry: page.hits[0].entry,
+        entry: page.hits[0].reference.0.clone(),
         before: 0,
         after: 0,
         from: None,

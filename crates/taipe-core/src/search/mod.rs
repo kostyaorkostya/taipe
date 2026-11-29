@@ -18,8 +18,8 @@ pub use grep::GrepSearch;
 pub use interrupt::Interrupt;
 pub use readers::{MemoryReaders, Readers, SearchIndex, started};
 pub use show::{
-    CONTEXT_BYTES, ENTRY_BYTES, MAX_CONTEXT, MAX_READ_AROUND, SHOW_BYTES, Shown, ShownDoc,
-    ShownEntry, TextPosition,
+    CONTEXT_BYTES, ENTRY_BYTES, MAX_CONTEXT, MAX_READ_AROUND, MAX_READ_PAST, SHOW_BYTES, Shown,
+    ShownDoc, ShownEntry, TextPosition,
 };
 
 pub use crate::index::TimeKey;
@@ -260,7 +260,7 @@ pub struct Snippet {
     pub matches: Vec<Range<usize>>,
 }
 
-/// The input of a search that a failure refuses.
+/// The input of a request that a failure refuses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Input {
     /// [`Query::after`].
@@ -269,15 +269,20 @@ pub enum Input {
     Session(usize),
     /// The item of [`Filter::exclude_sessions`] at this place.
     ExcludedSession(usize),
+    /// The entry reference a show names.
+    Entry,
 }
 
-/// A session prefix that more than one session starts with.
+/// A session prefix that more than one session starts with, or an entry
+/// reference's prefix that more than one entry's topic chain starts with.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ambiguous {
     pub input: Input,
-    /// The first [`MAX_CANDIDATES`] of those sessions, in handle order.
+    /// The first [`MAX_CANDIDATES`] of those sessions or entries, in the
+    /// index's order: by handle for sessions; by the topic chain's first 4
+    /// bytes, then by LSN, for entries.
     pub candidates: Vec<Candidate>,
-    /// Whether more sessions than `candidates` start with the prefix.
+    /// Whether more than `candidates` start with the prefix.
     pub more: bool,
 }
 

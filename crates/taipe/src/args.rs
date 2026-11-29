@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
-use taipe_core::index::{HandlePrefix, Kind, PrefixError, Timestamp};
+use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
 use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
 use taipe_wire::query::{CursorBytes, SearchArgs, ShowArgs};
 
@@ -97,7 +97,7 @@ pub struct Search {
 #[derive(FromArgs, Debug)]
 #[argh(subcommand, name = "show", help_triggers("-h", "--help"))]
 pub struct Show {
-    /// the entry, as a hit names it
+    /// the entry's reference as a hit prints it, or its start
     #[argh(positional)]
     pub entry: Ref,
     /// entries before it, at most 10; 3 unless given
@@ -387,6 +387,10 @@ fn prefixes(values: &[String]) -> Result<Vec<HandlePrefix>, Usage> {
                         "a session prefix cannot be empty; `taipe sessions` lists sessions"
                             .to_owned()
                     }
+                    PrefixError::NotHex if value.parse::<RefPrefix>().is_ok() => format!(
+                        "`{value}` is not a session handle; an entry reference goes to \
+                         `taipe show {value}`"
+                    ),
                     PrefixError::NotHex => {
                         format!("`{value}` is not a session handle; `taipe sessions` lists them")
                     }
@@ -454,7 +458,7 @@ impl Show {
         };
         Ok(Request::Show {
             args: ShowArgs {
-                entry: self.entry.0,
+                entry: self.entry.to_string(),
                 before: side(self.before)?,
                 after: side(self.after)?,
                 from: self.from.map(|position| position.0),
@@ -498,8 +502,7 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
 
 #[cfg(test)]
 mod tests {
-    use taipe_core::log::{Digest, Lsn};
-    use taipe_core::search::{EntryRef, MAX_TERMS};
+    use taipe_core::search::MAX_TERMS;
 
     use super::*;
 
@@ -632,13 +635,8 @@ mod tests {
 
     #[test]
     fn no_flag_names_entries_texts_or_a_budget() {
-        let entry = Ref(EntryRef {
-            lsn: Lsn(12),
-            topic_chain: Digest::of(b"chain"),
-        })
-        .to_string();
         for (flag, value) in [
-            ("--not-entry", entry.as_str()),
+            ("--not-entry", "zyxwvuts"),
             ("--not-text", "dGV4dA"),
             ("--budget", "3s"),
         ] {
@@ -790,18 +788,48 @@ mod tests {
 
     #[test]
     fn show_takes_context_as_grep_does() {
-        let entry = Ref(EntryRef {
-            lsn: Lsn(3),
-            topic_chain: Digest::of(b"c"),
-        })
-        .to_string();
+        let entry = "zyxwvuts";
         let shown = |args: &[&str]| match request(args).unwrap() {
             Request::Show { args, .. } => (args.before, args.after),
             Request::Search { .. } => panic!("not a show"),
         };
-        assert_eq!(shown(&["show", &entry]), (3, 3));
-        assert_eq!(shown(&["show", &entry, "-C", "5"]), (5, 5));
-        assert_eq!(shown(&["show", &entry, "-C", "5", "-A", "1"]), (5, 1));
-        assert!(request(&["show", &entry, "-B", "11"]).is_err());
+        assert_eq!(shown(&["show", entry]), (3, 3));
+        assert_eq!(shown(&["show", entry, "-C", "5"]), (5, 5));
+        assert_eq!(shown(&["show", entry, "-C", "5", "-A", "1"]), (5, 1));
+        assert!(request(&["show", entry, "-B", "11"]).is_err());
+    }
+
+    #[test]
+    fn show_sends_a_reference_of_any_length_in_lower_case() {
+        let sent = |value: &str| match request(&["show", value]).unwrap() {
+            Request::Show { args, .. } => args.entry,
+            Request::Search { .. } => panic!("not a show"),
+        };
+        assert_eq!(sent("zyx"), "zyx");
+        assert_eq!(sent("ZyXwVuTsR"), "zyxwvutsr");
+        assert_eq!(sent(&"k".repeat(64)), "k".repeat(64));
+        for refused in ["", "12.ZXdwbw", &"z".repeat(65), "0d54d8fc"] {
+            let exit = parse("taipe", &["show", refused]).unwrap_err();
+            assert!(exit.status.is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_entry_reference_given_for_a_session_names_the_show_command() {
+        for words in [
+            &["session", "zyxwvuts"][..],
+            &["search", "error", "--session", "zyxwvuts"],
+            &["search", "error", "--not-session", "zyxwvuts"],
+        ] {
+            assert_eq!(
+                request(words),
+                Err(Usage(
+                    "`zyxwvuts` is not a session handle; an entry reference goes to \
+                     `taipe show zyxwvuts`"
+                        .to_owned()
+                )),
+                "{words:?}"
+            );
+        }
     }
 }
