@@ -50,7 +50,6 @@ fn answer(request: Request, queries: &mut QueryServer) {
             hits: Vec::new(),
             at: Lsn(3),
             next: None,
-            ignored: Vec::new(),
         })
     } else {
         Err(Failure::Invalid(search.query.terms.join(" ")))
@@ -101,7 +100,6 @@ fn search(term: &str) -> SearchArgs<CursorBytes> {
             terms: vec![term.to_owned()],
             ..Query::default()
         },
-        budget: None,
     }
 }
 

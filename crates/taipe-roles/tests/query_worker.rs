@@ -26,9 +26,7 @@ use taipe_core::search::{
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
-use taipe_roles::query::{
-    Answered, Deny, Queries, Search, SearchBudgets, Service, Serving, Show, Worker,
-};
+use taipe_roles::query::{Answered, Deny, Queries, Search, Service, Serving, Show, Worker};
 use taipe_wire::auth::Method;
 use taipe_wire::auth::{Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::message::write_message;
@@ -127,11 +125,6 @@ fn indexed(log: MemoryLog) -> MemoryReaders {
 }
 
 const CONNECTION: ConnectionId = ConnectionId([2; ConnectionId::LEN]);
-const BUDGETS: SearchBudgets = SearchBudgets {
-    default: Duration::from_secs(2),
-    least: Duration::from_millis(100),
-    most: Duration::from_secs(5),
-};
 
 static KEYS: LazyLock<WorkerKeys> =
     LazyLock::new(|| WorkerKeys::new(voucher_key(), connection_key_root()));
@@ -223,10 +216,7 @@ struct Searching {
 
 impl From<Searching> for Search {
     fn from(Searching { topic, query }: Searching) -> Self {
-        let args = SearchArgs {
-            query,
-            budget: None,
-        };
+        let args = SearchArgs { query };
         let sent = sent(|client| {
             client.search(&args).unwrap();
         });
@@ -262,8 +252,8 @@ impl From<Showing> for Show {
     }
 }
 
-/// What the tests ask a worker serving its front, with the tests' keys and
-/// budgets, each answer as the CLI that sent the request reads it.
+/// What the tests ask a worker serving its front, with the tests' keys, each
+/// answer as the CLI that sent the request reads it.
 trait Asked {
     fn search(
         &mut self,
@@ -279,11 +269,11 @@ impl Asked for Worker<'_> {
         search: Searching,
         interrupt: &Interrupt,
     ) -> Result<Page<CursorBytes>, Failure> {
-        searched(self.serving(&KEYS, BUDGETS), search.into(), interrupt)
+        searched(self.serving(&KEYS), search.into(), interrupt)
     }
 
     fn show(&mut self, show: Showing) -> Result<Shown, Failure> {
-        shown(self.serving(&KEYS, BUDGETS), show.into())
+        shown(self.serving(&KEYS), show.into())
     }
 }
 
@@ -458,7 +448,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
     });
     let hash = unset.forwarded.voucher.authorized.hash;
     let Ok(Answered::Authenticated(answer)) = Worker::new(&mut readers)
-        .serving(&KEYS, BUDGETS)
+        .serving(&KEYS)
         .search(unset, &Interrupt::NEVER)
     else {
         panic!("not answered");
@@ -471,7 +461,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
 }
 
 #[test]
-fn a_search_stops_once_its_budget_from_its_voucher_has_passed() {
+fn a_search_runs_until_its_voucher_expires() {
     let mut readers = readers(STREAMS, true);
     let mut search = Search::from(search(&["alpha5"]));
     let expiry = Monotonic::now().0 + 1_000_000_000;
@@ -479,14 +469,13 @@ fn a_search_stops_once_its_budget_from_its_voucher_has_passed() {
         expiry,
         ..search.forwarded.voucher.authorized
     });
-    assert_eq!(
-        searched(
-            Worker::new(&mut readers).serving(&KEYS, BUDGETS),
-            search,
-            &Interrupt::NEVER
-        ),
-        Err(Failure::Deadline)
-    );
+    let page = searched(
+        Worker::new(&mut readers).serving(&KEYS),
+        search,
+        &Interrupt::NEVER,
+    )
+    .unwrap();
+    assert_eq!(page.hits.len(), 1);
 }
 
 /// Asserts that `logged` reports a failed check at `level` alone.
@@ -513,9 +502,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
     bad_mac.forwarded.mac[0] ^= 1;
     for (request, level) in [(forged, "ERROR"), (bad_mac, "DEBUG")] {
         let log = Log::start();
-        let searched = worker
-            .serving(&KEYS, BUDGETS)
-            .search(request, &Interrupt::NEVER);
+        let searched = worker.serving(&KEYS).search(request, &Interrupt::NEVER);
         let logged = log.take();
         assert!(matches!(searched, Err(Unchecked::Rejected)));
         failed_a_check_at(&logged, level);
@@ -528,7 +515,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
         ..expired.forwarded.voucher.authorized
     });
     let log = Log::start();
-    let shown = worker.serving(&KEYS, BUDGETS).show(expired);
+    let shown = worker.serving(&KEYS).show(expired);
     let logged = log.take();
     assert!(matches!(shown, Err(Unchecked::Expired)));
     failed_a_check_at(&logged, "DEBUG");
@@ -548,7 +535,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
             forwarded: forwarded(sent, TOPIC, u64::MAX),
         };
         let log = Log::start();
-        let shown = worker.serving(&KEYS, BUDGETS).show(show);
+        let shown = worker.serving(&KEYS).show(show);
         let logged = log.take();
         assert!(matches!(shown, Err(Unchecked::Rejected)));
         failed_a_check_at(&logged, level);
@@ -874,7 +861,7 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers).serve(&mut theirs, None, &KEYS, BUDGETS, INCARNATION, MAX_FRAME)
+        Worker::new(&mut readers).serve(&mut theirs, None, &KEYS, INCARNATION, MAX_FRAME)
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -926,7 +913,6 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
                 &mut theirs,
                 Some(&cancels),
                 &KEYS,
-                BUDGETS,
                 INCARNATION,
                 MAX_FRAME,
             )
@@ -1193,7 +1179,7 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
     let denied = worker
-        .serving(&KEYS, BUDGETS)
+        .serving(&KEYS)
         .deny(deny)
         .expect("a genuine denial is answered");
     let Event::Search { answer, .. } = heard(Ok(Answered::Authenticated(denied)), hash) else {
@@ -1216,7 +1202,7 @@ fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
     altered_mac.denied.mac[0] ^= 1;
     for deny in [altered_bytes, altered_id, altered_mac] {
         let log = Log::start();
-        let answer = worker.serving(&KEYS, BUDGETS).deny(deny);
+        let answer = worker.serving(&KEYS).deny(deny);
         let logged = log.take();
         assert!(answer.is_none());
         assert!(
@@ -1295,7 +1281,7 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
     let mut worker = Worker::new(&mut swollen);
     let log = Log::start();
     let searched = worker
-        .serving(&KEYS, BUDGETS)
+        .serving(&KEYS)
         .search(search(&["alpha5"]).into(), &Interrupt::NEVER);
     let logged = log.take();
     assert!(matches!(searched, Ok(Answered::Unavailable)));

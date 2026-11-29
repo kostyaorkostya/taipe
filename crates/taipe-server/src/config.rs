@@ -444,7 +444,7 @@ impl ServerConfig {
                 connections: self.ingest.front.max_connections,
                 per_identity: self.ingest.front.max_connections_per_identity,
             },
-            search: self.query.front.max_search_budget,
+            search: self.query.front.search_budget,
             show: self.query.front.show_budget,
             drain: self.ingest.front.accepting.drain_timeout,
         }
@@ -465,10 +465,7 @@ impl ServerConfig {
     }
 
     pub fn into_query_worker(self) -> QueryConfig {
-        QueryConfig {
-            data: self.data,
-            budgets: self.query.front.search_budgets(),
-        }
+        QueryConfig { data: self.data }
     }
 
     pub fn into_query_acl(self) -> AclConfig {
@@ -484,7 +481,7 @@ impl ServerConfig {
                 connections: self.query.front.max_connections,
                 per_identity: self.query.front.max_connections_per_identity,
             },
-            search: self.query.front.max_search_budget,
+            search: self.query.front.search_budget,
             show: self.query.front.show_budget,
             drain: self.query.front.accepting.drain_timeout,
         }

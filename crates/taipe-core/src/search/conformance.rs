@@ -10,9 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::{
-    After, Collapse, Cursor, EntryRef, Filter, Interrupt, Order, Page, Query, Search, SearchError,
-};
+use super::{After, Collapse, Cursor, Filter, Interrupt, Order, Page, Query, Search, SearchError};
 use crate::index::conformance::{HEADER, apply, checkpoint, doc};
 use crate::index::{Doc, IndexWrite, Kind, MAX_ID_BYTES, SessionId, Timestamp};
 use crate::log::{Digest, Lsn};
@@ -34,8 +32,6 @@ macro_rules! search_conformance {
             excluded_terms_reject,
             no_terms_lists_newest_first,
             filters_narrow,
-            excluded_texts_and_sessions_are_left_out,
-            excluded_entries_are_left_out_or_reported,
             time_orders_page_to_exhaustion,
             relevance_ranks_and_pages,
             collapse_keeps_one_hit_per_session,
@@ -206,16 +202,6 @@ pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
     ));
     assert!(matches!(
         refused(&Query {
-            exclude_texts: vec![Digest::of(b""); super::MAX_EXCLUDED + 1],
-            ..Query::default()
-        }),
-        SearchError::TooMany {
-            list: "excluded texts",
-            ..
-        }
-    ));
-    assert!(matches!(
-        refused(&Query {
             filter: Filter {
                 tools: vec!["Bash".to_owned(); super::MAX_LISTED + 1],
                 ..Filter::default()
@@ -343,61 +329,6 @@ pub fn filters_narrow(index: &mut dyn Searchable) {
         }),
         [3]
     );
-}
-
-pub fn excluded_texts_and_sessions_are_left_out(index: &mut dyn Searchable) {
-    load(
-        index,
-        &[
-            dated(1, None, Some("s1"), "same text"),
-            dated(2, None, Some("s2"), "same text"),
-            dated(3, None, None, "other text"),
-        ],
-    );
-    let all = index.search(&query(&["text"]), &Interrupt::NEVER).unwrap();
-    let same = all.hits.iter().find(|hit| hit.doc.lsn == Lsn(1)).unwrap();
-    assert_eq!(same.text, Digest::of(b"same text"));
-    let excluding = Query {
-        exclude_texts: vec![same.text],
-        ..query(&["text"])
-    };
-    assert_eq!(found(index, &excluding), [3]);
-}
-
-pub fn excluded_entries_are_left_out_or_reported(index: &mut dyn Searchable) {
-    load(
-        index,
-        &[
-            text(1, "text one"),
-            text(2, "text two"),
-            text(3, "text three"),
-        ],
-    );
-    let held = EntryRef {
-        lsn: Lsn(2),
-        topic_chain: checkpoint(2).topic_chain,
-    };
-    let stale = EntryRef {
-        lsn: Lsn(3),
-        topic_chain: checkpoint(1).topic_chain,
-    };
-    let past = EntryRef {
-        lsn: Lsn(9),
-        topic_chain: checkpoint(9).topic_chain,
-    };
-    let page = index
-        .search(
-            &Query {
-                exclude_entries: vec![held, stale, past],
-                ..query(&["text"])
-            },
-            &Interrupt::NEVER,
-        )
-        .unwrap();
-    let mut shown = lsns(&page);
-    shown.sort_unstable();
-    assert_eq!(shown, [1, 3]);
-    assert_eq!(page.ignored, [1, 2]);
 }
 
 fn timeline() -> Vec<Doc> {

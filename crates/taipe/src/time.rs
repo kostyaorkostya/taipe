@@ -1,11 +1,8 @@
-//! Times and durations as an agent writes them on the command line, in
-//! jiff's formats.
+//! Times as an agent writes them on the command line, in jiff's formats.
 
 use std::fmt;
 use std::str::FromStr;
-use std::time::Duration;
 
-use jiff::fmt::friendly::SpanParser;
 use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, civil};
 
@@ -76,20 +73,6 @@ impl fmt::Display for When {
     }
 }
 
-/// Parses a duration as the server's configuration writes one, such as
-/// `500ms`, `3s` or `1m 30s`.
-pub fn parse_duration(text: &str) -> Result<Duration, String> {
-    SpanParser::new()
-        .parse_unsigned_duration(text)
-        .map_err(|error| format!("{text:?} is not a duration such as 500ms or 3s: {error}"))
-}
-
-/// Writes `duration` as [`parse_duration`] reads it.
-pub fn duration(duration: Duration) -> String {
-    let duration = jiff::SignedDuration::try_from(duration).unwrap_or(jiff::SignedDuration::MAX);
-    format!("{duration:#}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,14 +135,5 @@ mod tests {
             let when = text.parse::<When>().unwrap();
             assert_eq!(when.to_string().parse::<When>(), Ok(when), "{text}");
         }
-    }
-
-    #[test]
-    fn durations_are_written_as_the_server_configuration_writes_them() {
-        assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
-        assert_eq!(parse_duration("1m 30s"), Ok(Duration::from_secs(90)));
-        assert!(parse_duration("-3s").is_err());
-        let written = duration(Duration::from_millis(1500));
-        assert_eq!(parse_duration(&written), Ok(Duration::from_millis(1500)));
     }
 }

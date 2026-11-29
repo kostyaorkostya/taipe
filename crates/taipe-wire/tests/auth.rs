@@ -287,7 +287,6 @@ fn search_args() -> SearchArgs<CursorBytes> {
             terms: vec!["needle".to_owned()],
             ..Query::default()
         },
-        budget: None,
     }
 }
 

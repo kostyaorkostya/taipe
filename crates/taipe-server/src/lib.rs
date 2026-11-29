@@ -101,8 +101,6 @@ pub struct IngestConfig {
 pub struct QueryConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
-    /// The query front's, which the worker keeps searches to.
-    pub budgets: query::SearchBudgets,
 }
 
 #[derive(Debug)]
@@ -116,8 +114,7 @@ pub struct AclConfig {
     pub handshake_timeout: Duration,
     /// The caps on its front's connections.
     pub caps: acl::Caps,
-    /// How long a search's voucher holds: the query front's longest search
-    /// budget.
+    /// How long a search's voucher holds: the query front's search budget.
     pub search: Duration,
     /// How long a show's voucher holds: the query front's show budget.
     pub show: Duration,
@@ -301,7 +298,6 @@ pub fn query(
                         &mut stream,
                         Some(&cancels),
                         keys,
-                        config.budgets,
                         incarnation,
                         max_frame,
                     )

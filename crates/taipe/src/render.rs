@@ -122,8 +122,6 @@ impl fmt::Display for Source<'_> {
 /// A page of a search, with the command that gives the next one.
 pub struct Results<'a> {
     pub page: &'a Page<CursorBytes>,
-    /// The search's `exclude_entries`, which `page.ignored` indexes.
-    pub excluded: &'a [EntryRef],
     /// The cursor of the next page, if there is one.
     pub next: Option<String>,
     /// The command line that gives the next page.
@@ -131,14 +129,6 @@ pub struct Results<'a> {
 }
 
 impl Results<'_> {
-    fn ignored(&self) -> impl Iterator<Item = Ref> {
-        self.page
-            .ignored
-            .iter()
-            .filter_map(|&at| self.excluded.get(at))
-            .map(|&entry| Ref(entry))
-    }
-
     pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
         for hit in &self.page.hits {
             hit_text(out, hit)?;
@@ -149,14 +139,6 @@ impl Results<'_> {
         if let Some(command) = &self.next_command {
             writeln!(out, "-- next page: {command}")?;
         }
-        let ignored: Vec<String> = self.ignored().map(|entry| entry.to_string()).collect();
-        if !ignored.is_empty() {
-            writeln!(
-                out,
-                "-- not held by the index as named, so not excluded: {}",
-                ignored.join(" ")
-            )?;
-        }
         Ok(())
     }
 
@@ -166,7 +148,6 @@ impl Results<'_> {
             "at": self.page.at.0,
             "next_cursor": self.next,
             "next_command": self.next_command,
-            "ignored": self.ignored().map(|entry| entry.to_string()).collect::<Vec<_>>(),
         });
         writeln!(out, "{value}")
     }
@@ -440,13 +421,10 @@ mod tests {
             hits: vec![hit("the error\x1b[31m here\nnext")],
             at: Lsn(9),
             next: None,
-            ignored: vec![0],
         };
-        let excluded = [entry(2)];
         let text = rendered(|out| {
             Results {
                 page: &page,
-                excluded: &excluded,
                 next: Some("TOKEN".to_owned()),
                 next_command: Some("taipe search error --cursor TOKEN".to_owned()),
             }
@@ -464,7 +442,7 @@ mod tests {
         assert_eq!(lines[2], "    next…");
         assert_eq!(lines[3], "-- 1 hit, index at 9");
         assert_eq!(lines[4], "-- next page: taipe search error --cursor TOKEN");
-        assert!(lines[5].ends_with(&Ref(entry(2)).to_string()));
+        assert_eq!(lines.len(), 5, "{text}");
     }
 
     #[test]
@@ -473,12 +451,10 @@ mod tests {
             hits: vec![hit("the error")],
             at: Lsn(9),
             next: None,
-            ignored: Vec::new(),
         };
         let text = rendered(|out| {
             Results {
                 page: &page,
-                excluded: &[],
                 next: None,
                 next_command: None,
             }

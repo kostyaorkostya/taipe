@@ -58,8 +58,23 @@ fn config() -> Config {
             handshake_timeout_max: Duration::from_secs(10),
             ..Accepting::default()
         },
+        search_budget: support::vouchers().search,
         ..Config::default()
     }
+}
+
+/// Returns the test's configuration with `search_budget`, and vouchers that
+/// hold as long, as the server makes them.
+fn budgeted(search_budget: Duration) -> (Config, acl::Vouchers) {
+    let vouchers = acl::Vouchers {
+        search: search_budget,
+        ..support::vouchers()
+    };
+    let config = Config {
+        search_budget,
+        ..config()
+    };
+    (config, vouchers)
 }
 
 fn public(n: u8) -> [u8; 32] {
@@ -331,7 +346,6 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
                     &mut theirs,
                     Some(&theirs_cancels),
                     &support::worker_keys(),
-                    config().search_budgets(),
                     INCARNATION,
                     MAX_FRAME,
                 )
@@ -534,18 +548,18 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
         }
     }
 
-    async fn search(&mut self, term: &str, budget: Option<Duration>) -> u64 {
+    async fn search(&mut self, term: &str) -> u64 {
         let query = Query {
             terms: vec![term.to_owned()],
             ..Query::default()
         };
-        let id = self.client.search(&SearchArgs { query, budget }).unwrap();
+        let id = self.client.search(&SearchArgs { query }).unwrap();
         self.flush().await;
         id
     }
 
     async fn page(&mut self, term: &str) -> Result<Page<CursorBytes>, Failure> {
-        self.search(term, None).await;
+        self.search(term).await;
         match self.event().await {
             Some(Event::Search { answer, .. }) => answer,
             other => panic!("{other:?}"),
@@ -686,9 +700,9 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
     let front = front_with(config, 1).await;
     let mut cli = connect(&front, READER).await;
     let page = cli.page("beta").await.unwrap();
-    cli.search("slow", Some(Duration::from_secs(5))).await;
+    cli.search("slow").await;
     front.started("slow").await;
-    cli.search("alpha", None).await;
+    cli.search("alpha").await;
     front.settle().await;
     cli.client
         .show(&ShowArgs {
@@ -724,9 +738,12 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
 
 #[compio::test]
 async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
-    let front = front_with(config(), 1).await;
+    let (config, vouchers) = budgeted(Duration::from_millis(100));
+    let acl = acl_server_asking(&registry(), &config, vouchers, Box::new(|_| Asked::Answer)).await;
+    let front = front_on(config, 1, acl).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("slow", Some(Duration::from_millis(100))).await;
+    let started = Instant::now();
+    cli.search("slow").await;
     assert!(matches!(
         cli.event().await,
         Some(Event::Search {
@@ -734,23 +751,23 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
             ..
         })
     ));
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(cli.page("alpha").await.is_ok());
 }
 
 #[compio::test]
 async fn a_request_of_a_connection_ended_while_queued_is_not_run_and_charges_nothing() {
-    let budget = Some(Duration::from_secs(5));
     let front = front_with(config(), 1).await;
     let mut busy = connect(&front, SEARCHER).await;
-    busy.search("slow", budget).await;
+    busy.search("slow").await;
     front.started("slow").await;
     let mut ended = connect(&front, READER).await;
-    ended.search("alpha", budget).await;
+    ended.search("alpha").await;
     front.settle().await;
     let mut other = connect(&front, OTHER).await;
-    other.search("gamma", budget).await;
+    other.search("gamma").await;
     let mut kept = connect(&front, READER).await;
-    kept.search("beta", budget).await;
+    kept.search("beta").await;
     front.settle().await;
     ended.send_a_frame_that_fails().await;
     read_until_closed(&mut ended.stream).await;
@@ -783,7 +800,7 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
     let held = HeldAcl::start(&config).await;
     let front = front_on(config, 1, held.client.clone()).await;
     let (mut cli, _) = join(connect(&front, READER), held.answered()).await;
-    cli.search("beta", None).await;
+    cli.search("beta").await;
     held.answered().await;
     let Some(Event::Search {
         answer: Ok(page), ..
@@ -791,7 +808,7 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
     else {
         panic!("not found");
     };
-    cli.search("slow", Some(Duration::from_secs(5))).await;
+    cli.search("slow").await;
     held.answered().await;
     front.started("slow").await;
 
@@ -806,7 +823,6 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
             terms: vec!["alpha".to_owned()],
             ..Query::default()
         },
-        budget: None,
     };
     cli.client.show(&show).unwrap();
     cli.client.search(&search).unwrap();
@@ -859,7 +875,7 @@ async fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_the_connec
 async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connection_as_broken() {
     let front = front_asking(|| Asked::Refuse(Unauthorized::Refused)).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("alpha", None).await;
+    cli.search("alpha").await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
 }
 
@@ -886,12 +902,7 @@ async fn a_search_the_worker_cannot_run_as_asked_is_invalid_and_the_connection_s
         },
         ..Query::default()
     };
-    cli.client
-        .search(&SearchArgs {
-            query: backwards,
-            budget: None,
-        })
-        .unwrap();
+    cli.client.search(&SearchArgs { query: backwards }).unwrap();
     cli.flush().await;
     let Some(Event::Search { answer, .. }) = cli.event().await else {
         panic!("no answer");
@@ -937,7 +948,7 @@ async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
             response: auth::ResponseKey::new(zeroize::Zeroizing::new([0; auth::ResponseKey::LEN])),
         },
     );
-    cli.search("alpha", None).await;
+    cli.search("alpha").await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
 }
 
@@ -977,11 +988,13 @@ async fn a_request_the_acl_server_leaves_unanswered_is_unavailable_and_ends_the_
 
 #[compio::test]
 async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
-    let front = front_with(config(), 1).await;
+    let (config, vouchers) = budgeted(Duration::from_millis(300));
+    let acl = acl_server_asking(&registry(), &config, vouchers, Box::new(|_| Asked::Answer)).await;
+    let front = front_on(config, 1, acl).await;
     let mut slow = [connect(&front, READER).await, connect(&front, READER).await];
     for cli in &mut slow {
         for _ in 0..2 {
-            cli.search("slow", Some(Duration::from_millis(300))).await;
+            cli.search("slow").await;
         }
     }
     compio::time::sleep(Duration::from_millis(50)).await;
@@ -999,7 +1012,7 @@ async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
 async fn closing_every_connection_ends_each_once_it_has_answered() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("alpha", None).await;
+    cli.search("alpha").await;
     compio::time::sleep(Duration::from_millis(50)).await;
     front.front.close_all(Reason::Shutdown);
     assert!(matches!(
@@ -1036,7 +1049,7 @@ async fn a_frame_that_fails_ends_the_connection() {
 async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("slow", Some(Duration::from_secs(5))).await;
+    cli.search("slow").await;
     compio::time::sleep(Duration::from_millis(50)).await;
     cli.send_a_frame_that_fails().await;
     let started = Instant::now();
@@ -1057,7 +1070,7 @@ async fn a_search_running_at_the_end_of_its_connections_lifetime_is_cancelled_as
     let ttl = Duration::from_millis(300);
     let front = front_lasting(config, acl, workers, searched, ttl).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("slow", Some(Duration::from_secs(5))).await;
+    cli.search("slow").await;
     front.started("slow").await;
     assert!(matches!(
         cli.event().await,
@@ -1082,10 +1095,10 @@ async fn a_search_running_at_the_end_of_its_connections_lifetime_is_cancelled_as
 async fn a_search_whose_cli_left_is_cancelled_and_frees_its_lane() {
     let front = front_with(config(), 1).await;
     let mut left = connect(&front, READER).await;
-    left.search("slow", Some(Duration::from_secs(5))).await;
+    left.search("slow").await;
     front.started("slow").await;
     let mut next = connect(&front, SEARCHER).await;
-    next.search("alpha", None).await;
+    next.search("alpha").await;
     front.settle().await;
     left.send_a_frame_that_fails().await;
     let started = Instant::now();
@@ -1125,17 +1138,6 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_the_connectio
 }
 
 #[compio::test]
-async fn a_budget_too_short_to_run_is_raised_to_one_that_can() {
-    let front = front_with(config(), 1).await;
-    let mut cli = connect(&front, READER).await;
-    cli.search("alpha", Some(Duration::from_millis(1))).await;
-    assert!(matches!(
-        cli.event().await,
-        Some(Event::Search { answer: Ok(_), .. })
-    ));
-}
-
-#[compio::test]
 async fn budgets_too_short_to_run_are_refused() {
     let registry = registry();
     let config = Config {
@@ -1155,6 +1157,27 @@ async fn budgets_too_short_to_run_are_refused() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn each_budget_is_at_least_twice_min_run() {
+    let short = Duration::from_millis(40);
+    for config in [
+        Config {
+            search_budget: short,
+            ..config()
+        },
+        Config {
+            show_budget: short,
+            ..config()
+        },
+    ] {
+        assert!(matches!(
+            config.validate(),
+            Err(taipe_roles::query::front::ConfigError::Budget)
+        ));
+    }
+    assert!(config().validate().is_ok());
 }
 
 #[compio::test]
@@ -1282,7 +1305,7 @@ async fn a_denied_request_the_worker_does_not_answer_is_unavailable_and_reported
 async fn a_denied_request_the_worker_rejects_goes_unanswered_and_ends_the_connection_as_broken() {
     let front = front_denying_on(unhelpful_worker(true).await).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("alpha", None).await;
+    cli.search("alpha").await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
 }
 
@@ -1300,7 +1323,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
         let mut readers = readers(searched);
         let mut worker = Worker::new(&mut readers);
         let keys = support::worker_keys();
-        let mut serving = worker.serving(&keys, config().search_budgets());
+        let mut serving = worker.serving(&keys);
         let mut held = Some(held);
         let _ = taipe_ipc::serve::<Queries>(
             &mut theirs,
@@ -1362,7 +1385,7 @@ async fn one_identitys_denials_wait_their_turn_and_do_not_hold_back_anothers_sea
     denied.flush().await;
     front.settle().await;
     let mut other = connect(&front, OTHER).await;
-    other.search("alpha", None).await;
+    other.search("alpha").await;
     front.settle().await;
     release.send(()).unwrap();
 
@@ -1390,7 +1413,7 @@ async fn a_denial_waits_for_a_lane_like_a_search_and_is_busy_once_its_turn_comes
     let mut denied = connect(&front, SEARCHER).await;
     let show = beta(&mut denied).await;
     let mut slow = connect(&front, READER).await;
-    slow.search("slow", Some(Duration::from_secs(5))).await;
+    slow.search("slow").await;
     front.started("slow").await;
     denied.client.show(&show).unwrap();
     denied.flush().await;
@@ -1426,7 +1449,7 @@ async fn a_denial_queued_counts_against_its_identitys_queue() {
     let mut denied = connect(&front, SEARCHER).await;
     let show = beta(&mut denied).await;
     let mut slow = connect(&front, READER).await;
-    slow.search("slow", Some(Duration::from_secs(5))).await;
+    slow.search("slow").await;
     front.started("slow").await;
     denied.client.show(&show).unwrap();
     denied.flush().await;
@@ -1461,10 +1484,11 @@ async fn a_denial_its_worker_holds_past_its_deadline_is_answered_deadline_and_th
         acl::Request::Authorize(_) => Asked::Deny,
         _ => Asked::Answer,
     };
-    let acl = acl_server_asking(&registry(), &config(), support::vouchers(), Box::new(asked)).await;
-    let front = front_over(config(), acl, vec![worker], searched).await;
+    let (config, vouchers) = budgeted(Duration::from_millis(150));
+    let acl = acl_server_asking(&registry(), &config, vouchers, Box::new(asked)).await;
+    let front = front_over(config, acl, vec![worker], searched).await;
     let mut cli = connect(&front, READER).await;
-    cli.search("alpha", Some(Duration::from_millis(150))).await;
+    cli.search("alpha").await;
     compio::time::sleep(Duration::from_millis(500)).await;
     release.send(()).unwrap();
     assert!(matches!(

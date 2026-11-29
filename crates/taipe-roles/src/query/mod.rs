@@ -6,12 +6,10 @@ mod schedule;
 mod show;
 mod worker;
 
-use std::time::{Duration, Instant};
-
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
 use taipe_core::search::Interrupt;
-use taipe_ipc::{Method, Monotonic, Protocol, Reply, Sent, Stop};
+use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
 use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
@@ -168,66 +166,4 @@ pub(crate) enum ShowError {
     Stale,
     #[error("invalid request: {0}")]
     Invalid(String),
-}
-
-/// The search budgets a query front gives its clients, which its worker
-/// keeps them to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SearchBudgets {
-    /// What a search is given whose client names no budget.
-    pub default: Duration,
-    /// The least a search is given.
-    pub least: Duration,
-    /// The most a search is given.
-    pub most: Duration,
-}
-
-impl SearchBudgets {
-    /// Returns the budget a search is given whose client names `asked`.
-    #[must_use]
-    pub fn clamp(&self, asked: Option<Duration>) -> Duration {
-        asked.unwrap_or(self.default).clamp(self.least, self.most)
-    }
-
-    /// Returns when a search whose client names `asked`, and whose voucher
-    /// expires at `expiry` on the shared clock, must stop: its budget from
-    /// when its voucher was issued, which is `expiry` less the most a search
-    /// is given.
-    fn until(&self, expiry: u64, asked: Option<Duration>) -> Instant {
-        let nanos = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let issued = expiry.saturating_sub(nanos(self.most));
-        Monotonic(issued.saturating_add(nanos(self.clamp(asked))))
-            .to_instant()
-            .expect("an `Instant` holds any `u64` of nanoseconds past now")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_search_stops_its_clamped_budget_after_its_voucher_was_issued() {
-        let budgets = SearchBudgets {
-            default: Duration::from_secs(2),
-            least: Duration::from_secs(1),
-            most: Duration::from_secs(5),
-        };
-        let issued = Monotonic::now();
-        let expiry = issued.0 + 5_000_000_000;
-        let issued = issued.to_instant().unwrap();
-        for (asked, budget) in [
-            (None, 2),
-            (Some(Duration::from_millis(100)), 1),
-            (Some(Duration::from_secs(3)), 3),
-            (Some(Duration::from_secs(3600)), 5),
-        ] {
-            let given = budgets.until(expiry, asked) - issued;
-            let budget = Duration::from_secs(budget);
-            assert!(
-                given.abs_diff(budget) < Duration::from_millis(50),
-                "{asked:?}: {given:?}"
-            );
-        }
-    }
 }

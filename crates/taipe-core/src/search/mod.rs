@@ -54,8 +54,6 @@ pub const MAX_TERM_BYTES: usize = 256;
 /// Most items in each of a query's lists of sessions, excluded sessions and
 /// tools, each at most [`MAX_ID_BYTES`](crate::index::MAX_ID_BYTES) long.
 pub const MAX_LISTED: usize = 32;
-/// Most items in each of a query's lists of excluded entries and texts.
-pub const MAX_EXCLUDED: usize = 256;
 /// Largest [`Query::limit`].
 pub const MAX_LIMIT: u16 = 40;
 /// Most matches [`Order::Relevance`] ranks: the newest by [`DocId`].
@@ -78,11 +76,6 @@ pub struct Query<C = Cursor> {
     pub limit: u16,
     /// The [`Page::next`] of the previous page.
     pub after: Option<C>,
-    /// Entries whose docs to leave out; one the index no longer holds is
-    /// reported in [`Page::ignored`].
-    pub exclude_entries: Vec<EntryRef>,
-    /// Digests of texts to leave out, as in [`Hit::text`].
-    pub exclude_texts: Vec<Digest>,
 }
 
 impl<C> Default for Query<C> {
@@ -95,8 +88,6 @@ impl<C> Default for Query<C> {
             collapse: None,
             limit: 20,
             after: None,
-            exclude_entries: Vec::new(),
-            exclude_texts: Vec::new(),
         }
     }
 }
@@ -124,8 +115,6 @@ impl<C> Query<C> {
             ),
             ("kinds", filter.kinds.len(), Kind::VARIANTS.len()),
             ("tools", filter.tools.len(), MAX_LISTED),
-            ("excluded entries", self.exclude_entries.len(), MAX_EXCLUDED),
-            ("excluded texts", self.exclude_texts.len(), MAX_EXCLUDED),
         ] {
             if len > max {
                 return Err(SearchError::TooMany { list, len, max });
@@ -239,9 +228,6 @@ pub struct Page<C = Cursor> {
     pub at: Lsn,
     /// Where the next page starts, if there are more hits.
     pub next: Option<C>,
-    /// Positions in [`Query::exclude_entries`] of the entries that the index
-    /// does not hold as named at [`Page::at`].
-    pub ignored: Vec<usize>,
 }
 
 #[derive(Clone, PartialEq, Debug)]

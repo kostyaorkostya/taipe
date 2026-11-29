@@ -111,7 +111,6 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                         terms: vec![text],
                         ..Query::default()
                     },
-                    budget: None,
                 };
                 client.search(&search).unwrap();
             } else {

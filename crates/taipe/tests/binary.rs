@@ -66,7 +66,6 @@ fn page(text: &str) -> Page {
         hits: vec![hit],
         at: Lsn(4),
         next: None,
-        ignored: Vec::new(),
     }
 }
 

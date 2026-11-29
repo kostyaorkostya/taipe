@@ -10,8 +10,7 @@ use tracing::{debug, error};
 
 use super::show::{self, Around};
 use super::{
-    Answered, Deny, Queries, ReadError, Search, SearchBudgets, SearchError, Service, Show,
-    ShowError, dispatch,
+    Answered, Deny, Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch,
 };
 use crate::Unchecked;
 
@@ -26,7 +25,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Answers the query front's requests on `stream` until it closes, as
-    /// [`Self::serving`] with `keys` and `budgets` does, stopping those the
+    /// [`Self::serving`] with `keys` does, stopping those the
     /// front marks in `cancels`.
     ///
     /// # Errors
@@ -37,11 +36,10 @@ impl<'a> Worker<'a> {
         stream: &mut (impl Read + Write),
         cancels: Option<&Cancels>,
         keys: &WorkerKeys,
-        budgets: SearchBudgets,
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        let mut serving = self.serving(keys, budgets);
+        let mut serving = self.serving(keys);
         serve::<Queries>(stream, cancels, incarnation, max_frame, |request, reply| {
             dispatch(&mut serving, request, reply)
         })
@@ -49,19 +47,10 @@ impl<'a> Worker<'a> {
 
     /// Returns the worker as it serves its front: it runs a request the
     /// front forwards only once it checked it with `keys`, as a request its
-    /// client sent and its ACL server vouched for, and runs a search no
-    /// longer than `budgets` give it from when the ACL server vouched for
-    /// it.
-    pub fn serving<'w>(
-        &'w mut self,
-        keys: &'w WorkerKeys,
-        budgets: SearchBudgets,
-    ) -> Serving<'w, 'a> {
-        Serving {
-            worker: self,
-            keys,
-            budgets,
-        }
+    /// client sent and its ACL server vouched for, and stops a search once
+    /// its voucher expires.
+    pub fn serving<'w>(&'w mut self, keys: &'w WorkerKeys) -> Serving<'w, 'a> {
+        Serving { worker: self, keys }
     }
 }
 
@@ -69,7 +58,6 @@ impl<'a> Worker<'a> {
 pub struct Serving<'w, 'a> {
     worker: &'w mut Worker<'a>,
     keys: &'w WorkerKeys,
-    budgets: SearchBudgets,
 }
 
 /// An answer the worker gives without a `Mac`.
@@ -119,7 +107,9 @@ impl Service for Serving<'_, '_> {
         let topic = authorized.topic;
         let page = match search {
             Ok(search) => {
-                let until = self.budgets.until(authorized.expiry, search.budget);
+                let until = Monotonic(authorized.expiry)
+                    .to_instant()
+                    .expect("an `Instant` holds any `u64` of nanoseconds past now");
                 let interrupt = interrupt.clone().or_by(until);
                 self.worker.search_topic(topic, &search.query, &interrupt)
             }

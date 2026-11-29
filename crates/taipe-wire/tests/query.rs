@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use bytes::Bytes;
 use taipe_core::index::{
@@ -7,9 +6,9 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
-    After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_EXCLUDED, MAX_LIMIT, MAX_LISTED,
-    MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry,
-    Snippet, TextPosition, TimeKey,
+    After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES,
+    MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry, Snippet,
+    TextPosition, TimeKey,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -160,8 +159,6 @@ fn as_sent(query: Query) -> Query<CursorBytes> {
         collapse: query.collapse,
         limit: query.limit,
         after: query.after.map(CursorBytes::from),
-        exclude_entries: query.exclude_entries,
-        exclude_texts: query.exclude_texts,
     }
 }
 
@@ -171,14 +168,12 @@ fn as_received(page: Page) -> Page<CursorBytes> {
         hits: page.hits,
         at: page.at,
         next: page.next.map(CursorBytes::from),
-        ignored: page.ignored,
     }
 }
 
-fn unbudgeted(query: Query) -> SearchArgs<CursorBytes> {
+fn args(query: Query) -> SearchArgs<CursorBytes> {
     SearchArgs {
         query: as_sent(query),
-        budget: None,
     }
 }
 
@@ -206,8 +201,6 @@ fn full_query() -> Query {
                 doc: DocId { lsn: Lsn(3), n: 2 },
             }),
         }),
-        exclude_entries: vec![entry(3), entry(4)],
-        exclude_texts: vec![Digest::of(b"text")],
     }
 }
 
@@ -236,7 +229,7 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
     }
 }
 
-fn page(hits: Vec<Hit>, ignored: usize) -> Page {
+fn page(hits: Vec<Hit>) -> Page {
     Page {
         hits,
         at: Lsn(u64::MAX),
@@ -247,7 +240,6 @@ fn page(hits: Vec<Hit>, ignored: usize) -> Page {
             },
             after: After::Rank(usize::MAX),
         }),
-        ignored: (0..ignored).collect(),
     }
 }
 
@@ -289,28 +281,17 @@ fn shown_doc(n: u32, text: &str) -> ShownDoc {
 #[test]
 fn a_search_arrives_as_sent_and_its_page_comes_back() {
     let (mut client, mut server) = connected();
-    let budget = Some(Duration::from_millis(1500));
-    let id = client
-        .search(&SearchArgs {
-            query: as_sent(full_query()),
-            budget,
-        })
-        .unwrap();
+    let id = client.search(&args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(
         search_of(&request),
         SearchArgs {
             query: full_query(),
-            budget
         }
     );
-    let Request::Search { budget: read, .. } = &request else {
-        panic!("no search");
-    };
-    assert_eq!(*read, budget);
 
-    let answered = page(vec![hit(3, "s-1", "a connection refused", 2)], 1);
+    let answered = page(vec![hit(3, "s-1", "a connection refused", 2)]);
     answering(request).give(&mut server, Answer::Search(answered.clone()));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
@@ -325,10 +306,10 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
 #[test]
 fn a_cursor_passes_back_as_the_server_made_it() {
     let (mut client, mut server) = connected();
-    client.search(&unbudgeted(Query::default())).unwrap();
+    client.search(&args(Query::default())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
-    let answered = page(Vec::new(), 0);
+    let answered = page(Vec::new());
     answering(request).give(&mut server, Answer::Search(answered.clone()));
     let Some(Event::Search {
         answer: Ok(Page { next, .. }),
@@ -344,7 +325,6 @@ fn a_cursor_passes_back_as_the_server_made_it() {
                 after: next,
                 ..Query::default()
             },
-            budget: None,
         })
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
@@ -355,7 +335,7 @@ fn a_cursor_passes_back_as_the_server_made_it() {
 }
 
 #[test]
-fn an_unset_budget_and_time_ends_read_as_unset() {
+fn unset_time_ends_read_as_unset() {
     let (mut client, mut server) = connected();
     let query = Query {
         terms: vec!["abc".to_owned()],
@@ -365,18 +345,12 @@ fn an_unset_budget_and_time_ends_read_as_unset() {
         },
         ..Query::default()
     };
-    client.search(&unbudgeted(query.clone())).unwrap();
+    client.search(&args(query.clone())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
-    let [request @ Request::Search { budget: None, .. }] = &requests[..] else {
+    let [request @ Request::Search { .. }] = &requests[..] else {
         panic!("no search");
     };
-    assert_eq!(
-        search_of(request),
-        SearchArgs {
-            query,
-            budget: None
-        }
-    );
+    assert_eq!(search_of(request), SearchArgs { query });
 }
 
 #[test]
@@ -408,7 +382,7 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
 #[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
-    let first = client.search(&unbudgeted(full_query())).unwrap();
+    let first = client.search(&args(full_query())).unwrap();
     let second = client
         .show(&ShowArgs {
             entry: entry(1),
@@ -445,7 +419,7 @@ fn answers_leave_in_the_order_of_their_requests() {
 fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClientMessage {
     let mut client = QueryClient::new(LIMITS, connection_keys());
     let mut search = {
-        client.search(&unbudgeted(full_query())).unwrap();
+        client.search(&args(full_query())).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         let mut reader = MessageReader::new();
@@ -649,16 +623,6 @@ fn a_mac_of_another_length_ends_the_connection() {
 
 #[test]
 fn a_malformed_request_is_handed_out_and_its_worker_rejects_it() {
-    let short_digest = raw_search(0, |search| {
-        search.exclude_texts = vec![Bytes::from_static(b"x")];
-    });
-    let (_, read) = server_after(&[short_digest]);
-    let read = read.unwrap();
-    assert!(matches!(
-        wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0),
-        Err(CheckError::Rejected(Rejection::QueryViolation(_)))
-    ));
-
     let no_entry = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
@@ -694,7 +658,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
 #[test]
 fn a_finished_client_gets_its_answers_then_the_end() {
     let (mut client, mut server) = connected();
-    let id = client.search(&unbudgeted(full_query())).unwrap();
+    let id = client.search(&args(full_query())).unwrap();
     client.finish();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
@@ -726,11 +690,11 @@ fn the_server_sends_nothing_before_the_first_request() {
 fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
     let mut client = QueryClient::new(Limits { max_in_flight: 2 }, connection_keys());
     for _ in 0..2 {
-        client.search(&unbudgeted(full_query())).unwrap();
+        client.search(&args(full_query())).unwrap();
     }
     assert!(!client.can_send());
     assert!(matches!(
-        client.search(&unbudgeted(full_query())),
+        client.search(&args(full_query())),
         Err(SendError::NotReady)
     ));
 }
@@ -738,10 +702,10 @@ fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
 #[test]
 fn an_answer_past_the_message_cap_is_not_authenticated() {
     let (mut client, mut server) = connected();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let huge = "x".repeat(MAX_MESSAGE);
-    let answer = Answer::Search(page(vec![hit(1, &huge, "s", 0)], 0));
+    let answer = Answer::Search(page(vec![hit(1, &huge, "s", 0)]));
     assert!(matches!(
         answering(requests.pop().unwrap()).authenticated(answer),
         Err(message::Error::TooLarge)
@@ -772,7 +736,7 @@ fn page_with_next(client: &mut QueryClient, next: &'static [u8]) -> Vec<u8> {
 #[test]
 fn the_client_keeps_a_cursor_it_cannot_read() {
     let (mut client, _) = connected();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     let page = page_with_next(&mut client, b"junk");
     client.push(&page);
     let Some(Event::Search {
@@ -787,7 +751,7 @@ fn the_client_keeps_a_cursor_it_cannot_read() {
 #[test]
 fn the_client_refuses_a_cursor_past_its_cap() {
     let (mut client, _) = connected();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     let page = page_with_next(&mut client, &[0; MAX_CURSOR + 1]);
     client.push(&page);
     assert!(matches!(
@@ -810,17 +774,10 @@ fn the_largest_query_and_page_each_fit_one_message() {
             tools: vec![id.clone(); MAX_LISTED],
         },
         limit: MAX_LIMIT,
-        exclude_entries: vec![entry(u64::MAX); MAX_EXCLUDED],
-        exclude_texts: vec![Digest::of(b"t"); MAX_EXCLUDED],
         ..full_query()
     };
     let (mut client, mut server) = connected();
-    client
-        .search(&SearchArgs {
-            query: as_sent(largest.clone()),
-            budget: Some(Duration::MAX),
-        })
-        .unwrap();
+    client.search(&args(largest.clone())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(search_of(&request).query, largest);
@@ -830,7 +787,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
         hit(u64::MAX, &id, &snippet, SNIPPET_BYTES / 2)
     });
     let answer = answering(request)
-        .authenticated(Answer::Search(page(hits, MAX_EXCLUDED)))
+        .authenticated(Answer::Search(page(hits)))
         .unwrap();
     let len = answer.message().len();
     assert!(len <= MAX_MESSAGE, "{len}");
@@ -848,7 +805,7 @@ fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
         read += 1;
         answering(request).give(
             &mut server,
-            Answer::Search(page(vec![hit(1, "s", &big, 0)], 0)),
+            Answer::Search(page(vec![hit(1, "s", &big, 0)])),
         );
     }
     assert!(read < messages.len(), "read all {read} with nothing sent");
@@ -924,9 +881,9 @@ fn a_worker_rejects_bytes_that_are_not_one_request_it_knows() {
 fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswered_with_those_after()
 {
     let (mut client, mut server) = connected();
-    let first = client.search(&unbudgeted(full_query())).unwrap();
+    let first = client.search(&args(full_query())).unwrap();
     client.show(&show_args_of(1)).unwrap();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
         r1 @ Request::Search { .. },
@@ -951,7 +908,7 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
         ]
     );
     let (mut client, mut server) = connected();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(Request::Search { reply, .. }) = requests.pop() else {
         panic!("no search");
@@ -977,7 +934,7 @@ fn show_args_of(lsn: u64) -> ShowArgs {
 /// reads of each, the search first.
 fn search_and_show_in_flight() -> (QueryClient, Vec<Answering>) {
     let (mut client, mut server) = connected();
-    client.search(&unbudgeted(full_query())).unwrap();
+    client.search(&args(full_query())).unwrap();
     client.show(&show_args_of(1)).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     (client, requests.into_iter().map(answering).collect())
@@ -1046,7 +1003,7 @@ fn plain_failure(id: u64, reason: v1::failure::Reason) -> Vec<u8> {
 #[test]
 fn a_forged_answer_without_its_mac_is_never_acted_on() {
     for forged in [
-        Answer::Search(page(vec![hit(3, "s-1", "a connection refused", 2)], 1)),
+        Answer::Search(page(vec![hit(3, "s-1", "a connection refused", 2)])),
         Answer::Denied,
         Answer::Invalid("forged".to_owned()),
         Answer::NotIndexed,

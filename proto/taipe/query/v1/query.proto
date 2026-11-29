@@ -77,15 +77,6 @@ message SearchRequest {
   // The previous page's `next`, passed back unchanged; unset for the first
   // page.
   bytes after = 11;
-  // At most 256.
-  repeated EntryRef exclude_entries = 12;
-  // Digests of texts to leave out, as `Hit.text` gives them, 32 bytes each.
-  // At most 256.
-  repeated bytes exclude_texts = 13;
-  // Milliseconds the search may take from when the server reads it, time
-  // spent waiting for its turn included; unset for the server's default.
-  // The server clamps it to its maximum.
-  uint32 budget_ms = 14;
 }
 
 // Half-open, in milliseconds since the Unix epoch; an unset end is
@@ -142,9 +133,6 @@ message SearchResponse {
   // Where the next page starts, at most 128 bytes, opaque to the client;
   // empty when no hits are left.
   bytes next = 3;
-  // Positions in the request's `exclude_entries` of references the index
-  // does not hold as named at `at`.
-  repeated uint32 ignored = 4;
 }
 
 message Hit {

@@ -132,7 +132,6 @@ pub fn execute(
             });
             let results = Results {
                 page: &page,
-                excluded: &args.query.exclude_entries,
                 next,
                 next_command,
             };
@@ -315,7 +314,7 @@ fn failure_message(failure: &Failure) -> String {
                            names, after a rollback or a rebuild; search again"
             .to_owned(),
         Failure::Deadline => "the search ran past its budget; narrow it with more or longer \
-                              terms, --since, --kind or --tool, or give a larger --budget"
+                              terms, --since, --kind or --tool"
             .to_owned(),
         Failure::Busy { retry_after_ms } => {
             format!("the server is busy; try again in {retry_after_ms} ms")

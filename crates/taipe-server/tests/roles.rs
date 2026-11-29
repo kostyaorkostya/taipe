@@ -758,7 +758,6 @@ async fn query_searches_and_shows_from_sqlite() {
 
     let config = QueryConfig {
         data: data.path().to_owned(),
-        budgets: query::front::Config::default().search_budgets(),
     };
     let (ours, theirs) = query_channels(2);
     let server = thread::spawn(move || {
@@ -785,7 +784,6 @@ async fn query_searches_and_shows_from_sqlite() {
                     terms: vec!["alpha7".to_owned()],
                     ..Query::default()
                 },
-                budget: None,
             };
             client.search(&search).unwrap();
         });
@@ -1091,6 +1089,20 @@ freshness = "30s"
     let query_acl = server_config(&text).unwrap().into_query_acl();
     assert_eq!(query_acl.acl.accesses, [Access::Read, Access::Search]);
     assert_eq!(query_acl.acl.freshness, Duration::from_secs(30));
+    assert_eq!(query_acl.search, Duration::from_secs(1));
+    let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
+    assert_eq!(ingest_acl.search, Duration::from_secs(1));
+}
+
+#[test]
+fn a_search_budget_has_no_maximum_to_name() {
+    assert!(
+        server_config(&format!(
+            "{LEAST}[query.front]\nmax_search_budget = \"5s\"\n"
+        ))
+        .is_err(),
+        "the key is gone"
+    );
 }
 
 #[test]
@@ -1890,7 +1902,6 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let (workers, worker_ends) = query_channels(2);
     let config = QueryConfig {
         data: data.path().to_owned(),
-        budgets: query::front::Config::default().search_budgets(),
     };
     let worker = thread::spawn(move || {
         taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)
@@ -1963,12 +1974,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()
     };
-    client
-        .search(&SearchArgs {
-            query,
-            budget: None,
-        })
-        .unwrap();
+    client.search(&SearchArgs { query }).unwrap();
     let Some(QueryEvent::Search {
         answer: Ok(page), ..
     }) = query_event(&mut client, &mut transport, &mut stream).await
@@ -2080,7 +2086,6 @@ async fn front_beside(
         let (workers, worker_ends) = query_channels(1);
         let config = QueryConfig {
             data: data.path().to_owned(),
-            budgets: query::front::Config::default().search_budgets(),
         };
         let worker = thread::spawn(move || {
             taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)

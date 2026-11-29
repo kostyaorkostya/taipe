@@ -10,7 +10,7 @@ use taipe_proto::query::v1::{
     query_response, query_server_message,
 };
 
-use super::convert::{Refusal, Wire};
+use super::convert::Wire;
 use super::{Failure, SearchArgs, ShowArgs};
 use crate::auth::{
     Authenticated, CheckError, DenialVoucher, Forwarded, Method, Rejection, ResponseKey, WorkerKeys,
@@ -134,11 +134,7 @@ fn search(
     else {
         return Err(Rejection::Request);
     };
-    match SearchArgs::from_wire(search) {
-        Ok(search) => Ok(Ok(search)),
-        Err(Refusal::Invalid(detail)) => Ok(Err(detail)),
-        Err(Refusal::Violation(violation)) => Err(violation.into()),
-    }
+    Ok(SearchArgs::from_wire(search))
 }
 
 /// Returns what the show `messages` hold asks, if it is the show of

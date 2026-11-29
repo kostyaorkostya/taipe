@@ -330,7 +330,6 @@ fn page(hits: Vec<Hit>, next: Option<Cursor>) -> Page {
         hits,
         at: Lsn(9),
         next,
-        ignored: Vec::new(),
     }
 }
 
@@ -533,6 +532,14 @@ fn each_failure_says_what_to_do() {
         assert!(ran.err.contains(says), "{says}: {}", ran.err);
         assert_eq!(ran.out, "");
     }
+}
+
+#[test]
+fn a_search_past_its_budget_is_told_to_narrow_it_and_nothing_else() {
+    let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert!(ran.err.contains("narrow it"), "{}", ran.err);
+    assert!(!ran.err.contains("--budget"), "{}", ran.err);
 }
 
 #[test]

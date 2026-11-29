@@ -91,11 +91,6 @@ fn queries_survive_a_round_trip() {
             collapse: Some(Collapse::Session),
             limit: 50,
             after: Some(cursor(after)),
-            exclude_entries: vec![EntryRef {
-                lsn: Lsn(7),
-                topic_chain: Digest::of(b"seven"),
-            }],
-            exclude_texts: vec![Digest::of(b"text")],
         };
         assert_eq!(round_trip(&query), query);
     }
@@ -131,7 +126,6 @@ fn pages_survive_a_round_trip() {
         }],
         at: Lsn(12),
         next: Some(cursor(After::Rank(1))),
-        ignored: vec![2],
     };
     assert_eq!(round_trip(&page), page);
 }

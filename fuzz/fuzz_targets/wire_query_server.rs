@@ -91,7 +91,6 @@ impl Reply {
                 hits: Vec::new(),
                 at: Lsn(1),
                 next: None,
-                ignored: Vec::new(),
             }),
             _ => Answer::Show(Shown {
                 stream: StreamId::new(IdentityId([1; 16]), "/a"),

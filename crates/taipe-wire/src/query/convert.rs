@@ -3,7 +3,6 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use bytes::Bytes;
 use taipe_core::index::{DocId, Kind, SessionId, Timestamp};
@@ -26,41 +25,16 @@ pub(super) trait Wire: Sized {
     fn from_wire(message: Self::Message) -> Result<Self, Violation>;
 }
 
-/// Why the server does not run a request it read: one that broke the
-/// protocol ends the connection, one it cannot run is answered so.
-pub(super) enum Refusal {
-    Violation(Violation),
-    Invalid(String),
-}
-
-impl Refusal {
-    fn invalid(detail: impl Into<String>) -> Self {
-        Self::Invalid(detail.into())
-    }
-}
-
-impl From<Violation> for Refusal {
-    fn from(violation: Violation) -> Self {
-        Self::Violation(violation)
-    }
-}
-
-/// Returns the time a search request's `budget_ms` allows it, `None` for
-/// the server's default.
-pub(super) fn budget(budget_ms: u32) -> Option<Duration> {
-    (budget_ms > 0).then(|| Duration::from_millis(budget_ms.into()))
-}
-
 impl SearchArgs {
-    /// Reads the search a request asks for.
-    pub(super) fn from_wire(request: v1::SearchRequest) -> Result<Self, Refusal> {
+    /// Reads the search a request asks for, or says why it cannot run.
+    pub(super) fn from_wire(request: v1::SearchRequest) -> Result<Self, String> {
         let time = match request.time {
             None => None,
             Some(time) => {
                 let start = Timestamp(time.from_ms.unwrap_or(i64::MIN));
                 let end = Timestamp(time.until_ms.unwrap_or(i64::MAX));
                 if start > end {
-                    return Err(Refusal::invalid("the time range starts after it ends"));
+                    return Err(String::from("the time range starts after it ends"));
                 }
                 Some(start..end)
             }
@@ -69,42 +43,40 @@ impl SearchArgs {
             .kinds
             .iter()
             .map(|&kind| {
-                Kind::from_wire(kind).map_err(|_| {
-                    Refusal::invalid(format!("kind {kind} is not one this server knows"))
-                })
+                Kind::from_wire(kind)
+                    .map_err(|_| format!("kind {kind} is not one this server knows"))
             })
             .collect::<Result<_, _>>()?;
         let order = match v1::Order::try_from(request.order) {
             Ok(v1::Order::Relevance) => Order::Relevance,
             Ok(v1::Order::Newest) => Order::Newest,
             Ok(v1::Order::Oldest) => Order::Oldest,
-            Ok(v1::Order::Unspecified) => return Err(Refusal::invalid("the order is unset")),
+            Ok(v1::Order::Unspecified) => return Err(String::from("the order is unset")),
             Err(_) => {
-                return Err(Refusal::invalid(format!(
+                return Err(format!(
                     "order {} is not one this server knows",
                     request.order
-                )));
+                ));
             }
         };
         let collapse = match v1::Collapse::try_from(request.collapse) {
             Ok(v1::Collapse::Unspecified) => None,
             Ok(v1::Collapse::Session) => Some(Collapse::Session),
             Err(_) => {
-                return Err(Refusal::invalid(format!(
+                return Err(format!(
                     "collapse {} is not one this server knows",
                     request.collapse
-                )));
+                ));
             }
         };
-        let limit = u16::try_from(request.limit).map_err(|_| {
-            Refusal::invalid(format!("limit {} is not in 1..={MAX_LIMIT}", request.limit))
-        })?;
+        let limit = u16::try_from(request.limit)
+            .map_err(|_| format!("limit {} is not in 1..={MAX_LIMIT}", request.limit))?;
         let after = if request.after.is_empty() {
             None
         } else {
             Some(
                 Cursor::from_wire(request.after)
-                    .map_err(|_| Refusal::invalid("the cursor is not one this server made"))?,
+                    .map_err(|_| String::from("the cursor is not one this server made"))?,
             )
         };
         let query = Query {
@@ -125,21 +97,8 @@ impl SearchArgs {
             collapse,
             limit,
             after,
-            exclude_entries: request
-                .exclude_entries
-                .into_iter()
-                .map(EntryRef::from_wire)
-                .collect::<Result<_, _>>()?,
-            exclude_texts: request
-                .exclude_texts
-                .into_iter()
-                .map(Digest::from_wire)
-                .collect::<Result<_, _>>()?,
         };
-        Ok(Self {
-            query,
-            budget: budget(request.budget_ms),
-        })
+        Ok(Self { query })
     }
 }
 
@@ -178,21 +137,6 @@ impl SearchArgs<CursorBytes> {
             .into(),
             limit: query.limit.into(),
             after: query.after.clone().map_or_else(Bytes::new, Wire::into_wire),
-            exclude_entries: query
-                .exclude_entries
-                .iter()
-                .copied()
-                .map(Wire::into_wire)
-                .collect(),
-            exclude_texts: query
-                .exclude_texts
-                .iter()
-                .copied()
-                .map(Wire::into_wire)
-                .collect(),
-            budget_ms: self.budget.map_or(0, |budget| {
-                u32::try_from(budget.as_millis()).unwrap_or(u32::MAX).max(1)
-            }),
         }
     }
 }
@@ -230,11 +174,6 @@ impl<C: Wire<Message = Bytes>> Wire for Page<C> {
             hits: self.hits.into_iter().map(Wire::into_wire).collect(),
             at: self.at.0,
             next: self.next.map_or_else(Bytes::new, Wire::into_wire),
-            ignored: self
-                .ignored
-                .iter()
-                .map(|&at| u32::try_from(at).unwrap_or(u32::MAX))
-                .collect(),
         }
     }
 
@@ -252,7 +191,6 @@ impl<C: Wire<Message = Bytes>> Wire for Page<C> {
                 .collect::<Result<_, _>>()?,
             at: Lsn(page.at),
             next,
-            ignored: page.ignored.into_iter().map(|at| at as usize).collect(),
         })
     }
 }

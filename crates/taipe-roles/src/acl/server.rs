@@ -78,8 +78,7 @@ pub struct Vouchers {
     /// The voucher key of its group's start, which its worker checks
     /// vouchers with.
     pub key: VoucherKey,
-    /// How long a search's voucher holds once issued: the longest search
-    /// budget.
+    /// How long a search's voucher holds once issued: the search budget.
     pub search: Duration,
     /// How long a show's voucher holds once issued: the show budget.
     pub show: Duration,

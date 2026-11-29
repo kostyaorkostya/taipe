@@ -52,16 +52,6 @@ impl fmt::Display for Text {
     }
 }
 
-impl FromStr for Text {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        digest(text)
-            .map(Self)
-            .ok_or_else(|| format!("{text:?} is not a text digest such as a hit gives"))
-    }
-}
-
 /// A place in an entry's text as `<doc>:<byte offset>`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Position(pub TextPosition);
@@ -182,13 +172,17 @@ mod tests {
 
     #[test]
     fn a_word_in_another_form_of_the_same_bytes_is_refused() {
-        let text = Text(Digest::of(b"text")).to_string();
-        assert!(format!("{text}=").parse::<Text>().is_err());
+        let text = Ref(EntryRef {
+            lsn: Lsn(1),
+            topic_chain: Digest::of(b"chain"),
+        })
+        .to_string();
+        assert!(format!("{text}=").parse::<Ref>().is_err());
         let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let last = text.chars().last().unwrap();
         let unused_bit_set = alphabet.as_bytes()[alphabet.find(last).unwrap() | 1];
         let other = format!("{}{}", &text[..text.len() - 1], char::from(unused_bit_set));
-        assert!(other.parse::<Text>().is_err(), "{other}");
+        assert!(other.parse::<Ref>().is_err(), "{other}");
     }
 
     #[test]

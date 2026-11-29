@@ -23,7 +23,7 @@ use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthentica
 use tracing::{debug, error, warn};
 
 use super::schedule::{self, Next, Scheduler};
-use super::{Answered, Deny, Queries, Search, SearchBudgets, Show};
+use super::{Answered, Deny, Queries, Search, Show};
 use crate::Unchecked;
 use crate::acl::{Acl, Authorize, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
@@ -57,18 +57,12 @@ pub struct Config {
     pub max_queued_per_identity: NonZeroUsize,
     #[serde(default = "Config::default_max_queued_per_topic")]
     pub max_queued_per_topic: NonZeroUsize,
-    /// How long a search may take when its CLI names no budget, such as `2s`.
+    /// How long a search may take, such as `2s`.
     #[serde(
         default = "Config::default_search_budget",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub search_budget: Duration,
-    /// The longest budget a CLI may name for a search, such as `5s`.
-    #[serde(
-        default = "Config::default_max_search_budget",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
-    pub max_search_budget: Duration,
     /// How long a show may take, such as `1s`.
     #[serde(
         default = "Config::default_show_budget",
@@ -116,7 +110,6 @@ impl Default for Config {
             max_queued_per_identity: Self::default_max_queued_per_identity(),
             max_queued_per_topic: Self::default_max_queued_per_topic(),
             search_budget: Self::default_search_budget(),
-            max_search_budget: Self::default_max_search_budget(),
             show_budget: Self::default_show_budget(),
             lag: Self::default_lag(),
             min_run: Self::default_min_run(),
@@ -143,17 +136,14 @@ impl Config {
     /// Returns [`ConfigError::Accepting`] if the `accepting` section is
     /// refused, [`ConfigError::RetryAfterTooShort`] if the wait is below
     /// [`Self::MIN_RETRY_AFTER`], and [`ConfigError::Budget`] if a budget is
-    /// shorter than [`Self::least_budget`] or the search budget longer than
-    /// its maximum.
+    /// shorter than [`Self::least_budget`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.accepting.validate()?;
         if self.retry_after < Self::MIN_RETRY_AFTER {
             return Err(ConfigError::RetryAfterTooShort);
         }
         let least = self.least_budget();
-        if !(least..=self.max_search_budget).contains(&self.search_budget)
-            || self.show_budget < least
-        {
+        if self.search_budget < least || self.show_budget < least {
             return Err(ConfigError::Budget);
         }
         Ok(())
@@ -167,16 +157,6 @@ impl Config {
         self.min_run.saturating_mul(2)
     }
 
-    /// Returns the budgets a search is given.
-    #[must_use]
-    pub fn search_budgets(&self) -> SearchBudgets {
-        SearchBudgets {
-            default: self.search_budget,
-            least: self.least_budget(),
-            most: self.max_search_budget,
-        }
-    }
-
     fn schedule(&self, lanes: usize) -> schedule::Config {
         schedule::Config {
             lanes,
@@ -185,7 +165,7 @@ impl Config {
             max_queued_per_topic: self.max_queued_per_topic.get(),
             min_run: self.min_run,
             first_estimate: FIRST_ESTIMATE,
-            max_estimate: self.max_search_budget.max(self.show_budget),
+            max_estimate: self.search_budget.max(self.show_budget),
         }
     }
 
@@ -211,10 +191,6 @@ impl Config {
 
     fn default_search_budget() -> Duration {
         Duration::from_secs(2)
-    }
-
-    fn default_max_search_budget() -> Duration {
-        Duration::from_secs(5)
     }
 
     fn default_show_budget() -> Duration {
@@ -248,10 +224,7 @@ pub enum ConfigError {
     NoWorker,
     #[error("query.front.{0}")]
     Accepting(#[from] HandshakeTimeout),
-    #[error(
-        "query.search_budget must lie between twice min_run and max_search_budget, \
-         and show_budget must be at least twice min_run"
-    )]
+    #[error("query.front.search_budget and show_budget must be at least twice min_run")]
     Budget,
     #[error(
         "query.front.retry_after must be at least {least:#}, so that no wait drawn from it is \
@@ -511,16 +484,12 @@ impl Front {
         expired: &CancelToken,
     ) {
         let (sent, reply, deadline, job): (_, _, _, fn(Forwarded, _) -> Job) = match request {
-            Request::Search {
-                budget,
+            Request::Search { sent, reply } => (
                 sent,
                 reply,
-            } => {
-                let budget = self.config.search_budgets().clamp(budget);
-                (sent, reply, read + budget, |forwarded, sender| {
-                    Job::Search(Search { forwarded }, sender)
-                })
-            }
+                read + self.config.search_budget,
+                |forwarded, sender| Job::Search(Search { forwarded }, sender),
+            ),
             Request::Show { sent, reply } => (
                 sent,
                 reply,

@@ -29,11 +29,8 @@ pub struct Plan<'q> {
     exclude_sessions: HashSet<&'q str>,
     kinds: HashSet<Kind>,
     tools: HashSet<&'q str>,
-    exclude_texts: HashSet<Digest>,
     at: Checkpoint,
     after: Option<After>,
-    excluded: HashSet<Lsn>,
-    ignored: Vec<usize>,
 }
 
 /// What a search decides a doc by, borrowed from wherever it is stored.
@@ -106,22 +103,6 @@ impl<'q> Plan<'q> {
                 }
             }
         };
-        let mut excluded = HashSet::new();
-        let mut ignored = Vec::new();
-        for (position, entry) in query.exclude_entries.iter().enumerate() {
-            let held = entry.lsn > Lsn(0)
-                && entry.lsn <= at.lsn
-                && index.checkpoint_at_or_before(entry.lsn)?
-                    == Checkpoint {
-                        lsn: entry.lsn,
-                        topic_chain: entry.topic_chain,
-                    };
-            if held {
-                excluded.insert(entry.lsn);
-            } else {
-                ignored.push(position);
-            }
-        }
         let filter = &query.filter;
         let names = |sessions: &'q [crate::index::SessionId]| {
             sessions.iter().map(|session| session.0.as_str()).collect()
@@ -135,11 +116,8 @@ impl<'q> Plan<'q> {
             exclude_sessions: names(&filter.exclude_sessions),
             kinds: filter.kinds.iter().copied().collect(),
             tools: filter.tools.iter().map(String::as_str).collect(),
-            exclude_texts: query.exclude_texts.iter().copied().collect(),
             at,
             after,
-            excluded,
-            ignored,
         })
     }
 
@@ -257,14 +235,13 @@ impl<'q> Plan<'q> {
             hits,
             at: self.at.lsn,
             next: chosen.next.map(|after| Cursor { at: self.at, after }),
-            ignored: self.ignored.clone(),
         })
     }
 
     /// Returns the length in characters of `doc`'s text if it passes, with
     /// each term's frequency in `scratch.tf`.
     fn check(&self, doc: &DocView<'_>, scratch: &mut Scratch) -> Option<usize> {
-        if self.excluded.contains(&doc.id.lsn) || !self.filters(doc) {
+        if !self.filters(doc) {
             return None;
         }
         self.matcher
@@ -283,10 +260,6 @@ impl<'q> Plan<'q> {
                 .is_none_or(|s| !self.exclude_sessions.contains(s))
             && (self.kinds.is_empty() || self.kinds.contains(&doc.kind))
             && (self.tools.is_empty() || doc.tool.is_some_and(|tool| self.tools.contains(tool)))
-            && (self.exclude_texts.is_empty()
-                || !self
-                    .exclude_texts
-                    .contains(&Digest::of(doc.text.as_bytes())))
     }
 
     fn limit(&self) -> usize {

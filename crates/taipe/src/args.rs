@@ -5,7 +5,6 @@
 )]
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use argh::{EarlyExit, FromArgs};
 use taipe_core::index::{Kind, SessionId, Timestamp};
@@ -13,8 +12,8 @@ use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query,
 use taipe_wire::query::{CursorBytes, SearchArgs, ShowArgs};
 
 use crate::shell;
-use crate::time::{When, duration, parse_duration};
-use crate::token::{Fingerprint, Page, Position, Ref, Text};
+use crate::time::When;
+use crate::token::{Fingerprint, Page, Position, Ref};
 
 /// Hits per page unless given.
 pub const DEFAULT_LIMIT: u16 = 20;
@@ -63,16 +62,6 @@ pub struct Search {
     /// one hit per session
     #[argh(switch)]
     pub collapse: bool,
-    /// how long the server may search, such as 3s; the server's default
-    /// unless given, and at most its maximum
-    #[argh(option, from_str_fn(parse_duration))]
-    pub budget: Option<Duration>,
-    /// leave out this entry, as a hit names it
-    #[argh(option)]
-    pub not_entry: Vec<Ref>,
-    /// leave out docs with this text, as a hit's digest names it
-    #[argh(option)]
-    pub not_text: Vec<Text>,
     /// leave out this session
     #[argh(option)]
     pub not_session: Vec<String>,
@@ -260,9 +249,6 @@ impl Search {
             not: Vec::new(),
             order: Order::Relevance,
             collapse: false,
-            budget: None,
-            not_entry: Vec::new(),
-            not_text: Vec::new(),
             not_session: Vec::new(),
             session: Vec::new(),
             tool: Vec::new(),
@@ -305,8 +291,6 @@ impl Search {
         each(&mut words, "--tool", &self.tool);
         each(&mut words, "--session", &self.session);
         each(&mut words, "--not-session", &self.not_session);
-        each(&mut words, "--not-entry", &self.not_entry);
-        each(&mut words, "--not-text", &self.not_text);
         each(&mut words, "--since", &self.since);
         each(&mut words, "--until", &self.until);
         words
@@ -315,13 +299,12 @@ impl Search {
     fn words(&self) -> Vec<String> {
         let mut words = vec!["search".to_owned()];
         words.extend(self.query_words());
-        each(&mut words, "--budget", self.budget.map(duration));
         paging(&mut words, self.limit, self.json);
         words
     }
 
     /// Returns what the pages of this search share: everything but the
-    /// limit, the budget and the output.
+    /// limit and the output.
     fn fingerprint(&self) -> Fingerprint {
         let mut hasher = blake3::Hasher::new_derive_key("taipe cli search fingerprint v2");
         for word in self.query_words() {
@@ -378,15 +361,10 @@ impl Search {
             collapse: self.collapse.then_some(Collapse::Session),
             limit: self.limit,
             after,
-            exclude_entries: self.not_entry.into_iter().map(|entry| entry.0).collect(),
-            exclude_texts: self.not_text.into_iter().map(|text| text.0).collect(),
         };
         query.check().map_err(usage)?;
         Ok(Request::Search {
-            args: SearchArgs {
-                query,
-                budget: self.budget,
-            },
+            args: SearchArgs { query },
             fingerprint,
             words,
             json: self.json,
@@ -402,8 +380,6 @@ fn usage(error: SearchError) -> Usage {
         "excluded sessions" => "--not-session",
         "kinds" => "--kind",
         "tools" => "--tool",
-        "excluded entries" => "--not-entry",
-        "excluded texts" => "--not-text",
         other => other,
     };
     Usage(match error {
@@ -494,7 +470,7 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
 #[cfg(test)]
 mod tests {
     use taipe_core::log::{Digest, Lsn};
-    use taipe_core::search::{EntryRef, MAX_EXCLUDED, MAX_TERMS};
+    use taipe_core::search::{EntryRef, MAX_TERMS};
 
     use super::*;
 
@@ -618,22 +594,24 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_take_what_hits_print() {
-        let entry = EntryRef {
+    fn no_flag_names_entries_texts_or_a_budget() {
+        let entry = Ref(EntryRef {
             lsn: Lsn(12),
             topic_chain: Digest::of(b"chain"),
-        };
-        let text = Digest::of(b"text");
-        let query = query(&[
-            "search",
-            "error",
-            "--not-entry",
-            &Ref(entry).to_string(),
-            "--not-text",
-            &Text(text).to_string(),
-        ]);
-        assert_eq!(query.exclude_entries, [entry]);
-        assert_eq!(query.exclude_texts, [text]);
+        })
+        .to_string();
+        for (flag, value) in [
+            ("--not-entry", entry.as_str()),
+            ("--not-text", "dGV4dA"),
+            ("--budget", "3s"),
+        ] {
+            let exit = parse("taipe", &["search", "error", flag, value]).unwrap_err();
+            assert!(
+                exit.output.contains(&format!("-e {flag}")),
+                "{flag}: {}",
+                exit.output
+            );
+        }
     }
 
     #[test]
@@ -663,16 +641,6 @@ mod tests {
             .chain(std::iter::repeat_n("abc", MAX_TERMS + 1))
             .collect();
         assert!(request(&many).unwrap_err().0.contains("terms"));
-        let entry = Ref(EntryRef {
-            lsn: Lsn(1),
-            topic_chain: Digest::of(b"c"),
-        })
-        .to_string();
-        let mut excluded = vec!["search", "error"];
-        for _ in 0..=MAX_EXCLUDED {
-            excluded.extend(["--not-entry", &entry]);
-        }
-        assert!(request(&excluded).unwrap_err().0.contains("--not-entry"));
     }
 
     #[test]

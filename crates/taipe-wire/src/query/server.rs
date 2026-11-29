@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::time::Duration;
 
 use bytes::Bytes;
 use taipe_proto::query::v1::{
@@ -7,7 +6,6 @@ use taipe_proto::query::v1::{
     query_response, query_server_message,
 };
 
-use super::convert::budget;
 use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation};
 use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
 use crate::message::{Framed, MAX_MESSAGE, MessageReader, write_encoded, write_message};
@@ -57,23 +55,14 @@ struct Awaiting {
 }
 
 enum Kind {
-    Search { budget: Option<Duration> },
+    Search,
     Show,
 }
 
 #[derive(Debug)]
 pub enum Request {
-    Search {
-        /// The time the client allows the search, unset for the server's
-        /// default.
-        budget: Option<Duration>,
-        sent: Sent,
-        reply: Reply,
-    },
-    Show {
-        sent: Sent,
-        reply: Reply,
-    },
+    Search { sent: Sent, reply: Reply },
+    Show { sent: Sent, reply: Reply },
 }
 
 impl Request {
@@ -249,13 +238,13 @@ impl QueryServer {
                 self.flush();
                 Ok(None)
             }
-            (query_client_message::Body::Request(request), false) => self.request(request, bytes),
+            (query_client_message::Body::Request(request), false) => self.request(&request, bytes),
         }
     }
 
     fn request(
         &mut self,
-        request: v1::QueryRequest,
+        request: &v1::QueryRequest,
         bytes: Bytes,
     ) -> Result<Option<Request>, Violation> {
         let id = request.id;
@@ -263,11 +252,9 @@ impl QueryServer {
             return Err(Violation::IdNotIncreasing { id, last });
         }
         self.last_id = Some(id);
-        let kind = match request.body {
+        let kind = match &request.body {
             None => None,
-            Some(query_request::Body::Search(search)) => Some(Kind::Search {
-                budget: budget(search.budget_ms),
-            }),
+            Some(query_request::Body::Search(_)) => Some(Kind::Search),
             Some(query_request::Body::Show(_)) => Some(Kind::Show),
         };
         self.awaiting = Some(Awaiting {
@@ -295,7 +282,7 @@ impl QueryServer {
         };
         self.pending.push_back(Slot { id, answer: None });
         let method = match kind {
-            Kind::Search { .. } => Method::Search,
+            Kind::Search => Method::Search,
             Kind::Show => Method::Show,
         };
         let sent = Sent {
@@ -307,11 +294,7 @@ impl QueryServer {
         };
         let reply = Reply { id };
         Ok(Some(match kind {
-            Kind::Search { budget } => Request::Search {
-                budget,
-                sent,
-                reply,
-            },
+            Kind::Search => Request::Search { sent, reply },
             Kind::Show => Request::Show { sent, reply },
         }))
     }

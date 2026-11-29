@@ -198,7 +198,6 @@ fn query(requests: u8, steps: &[Step<'_>]) {
             terms: vec!["term".to_owned()],
             ..Query::default()
         },
-        budget: None,
     };
     for _ in 0..requests {
         client.search(&search).unwrap();

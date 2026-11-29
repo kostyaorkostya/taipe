@@ -2,13 +2,13 @@
 //! and against the SQLite index, and requires the same pages from both.
 
 use proptest::prelude::*;
-use taipe_core::index::conformance::{HEADER, apply, checkpoint};
+use taipe_core::index::conformance::{HEADER, apply};
 use taipe_core::index::{
     Doc, DocId, DocKey, IndexWrite, Kind, MemoryIndex, SessionId, Timestamp, VariantArray,
 };
-use taipe_core::log::{Digest, Lsn};
+use taipe_core::log::Lsn;
 use taipe_core::search::{
-    Collapse, EntryRef, Filter, GrepSearch, Interrupt, Order, Page, Query, Search, SearchError,
+    Collapse, Filter, GrepSearch, Interrupt, Order, Page, Query, Search, SearchError,
 };
 use taipe_sqlite::SqliteIndex;
 
@@ -113,25 +113,6 @@ fn query() -> impl Strategy<Value = Query> {
             kinds,
             tools: tools.into_iter().map(str::to_owned).collect(),
         });
-    let exclude_entries = prop::collection::vec((0..14u64, any::<bool>()), 0..3).prop_map(|refs| {
-        refs.into_iter()
-            .map(|(lsn, held)| EntryRef {
-                lsn: Lsn(lsn),
-                topic_chain: if held {
-                    checkpoint(lsn).topic_chain
-                } else {
-                    Digest::of(b"stale")
-                },
-            })
-            .collect()
-    });
-    let exclude_texts = prop::collection::vec(prop::collection::vec(0..WORDS.len(), 0..3), 0..2)
-        .prop_map(|texts| {
-            texts
-                .iter()
-                .map(|words| Digest::of(text(words).as_bytes()))
-                .collect()
-        });
     (
         subset(&TERMS, 2),
         sometimes(&TERMS, 1),
@@ -144,24 +125,16 @@ fn query() -> impl Strategy<Value = Query> {
         ]),
         prop::option::of(Just(Collapse::Session)),
         1..5u16,
-        exclude_entries,
-        exclude_texts,
     )
-        .prop_map(
-            |(terms, exclude, filter, order, collapse, limit, exclude_entries, exclude_texts)| {
-                Query {
-                    terms: terms.into_iter().map(str::to_owned).collect(),
-                    exclude: exclude.into_iter().map(str::to_owned).collect(),
-                    filter,
-                    order,
-                    collapse,
-                    limit,
-                    after: None,
-                    exclude_entries,
-                    exclude_texts,
-                }
-            },
-        )
+        .prop_map(|(terms, exclude, filter, order, collapse, limit)| Query {
+            terms: terms.into_iter().map(str::to_owned).collect(),
+            exclude: exclude.into_iter().map(str::to_owned).collect(),
+            filter,
+            order,
+            collapse,
+            limit,
+            after: None,
+        })
 }
 
 fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Doc {

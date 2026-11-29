@@ -7,8 +7,6 @@ mod cursor;
 mod forwarded;
 mod server;
 
-use std::time::Duration;
-
 use taipe_core::search::{Cursor, EntryRef, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
@@ -40,13 +38,11 @@ impl noise::Limits for Limits {
     }
 }
 
-/// What a query CLI asks to search for: a query, and the time it allows the
-/// search, unset for the server's default. The client's cursor is
+/// What a query CLI asks to search for. The client's cursor is
 /// [`CursorBytes`], the server's the core's [`Cursor`].
 #[derive(Clone, PartialEq, Debug)]
 pub struct SearchArgs<C = Cursor> {
     pub query: Query<C>,
-    pub budget: Option<Duration>,
 }
 
 /// What a query CLI asks to be shown: an entry a hit named, with up to
