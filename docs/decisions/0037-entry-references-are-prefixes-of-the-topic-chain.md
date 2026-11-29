@@ -22,7 +22,8 @@ what the index keeps for it.
   reference.
 - An index on the whole topic chain. Not done: the operator chose an
   index on its first 4 bytes, the 8 letters printed at least, which takes
-  about a third of the disk per entry.
+  about a third of the bytes per entry that an index on the whole chain
+  takes.
 
 ## Consequences
 
