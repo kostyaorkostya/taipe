@@ -14,8 +14,8 @@ mod pressure;
 mod print;
 mod resources;
 mod role;
-mod temp;
 pub mod starter;
+mod temp;
 mod watchdog;
 
 use std::future::Future;
