@@ -42,7 +42,8 @@ what the index keeps for it.
   ambiguous for no reason an agent could see.
 - A reference the index does not resolve is refused as not indexed when
   the log holds, past the index's position, an entry whose topic chain
-  begins with it, as during a rebuild, and as stale otherwise. Telling the
-  two apart reads the log past the position, a bounded number of entries.
+  begins with it or more entries than `show` reads there, as during a
+  rebuild, and as stale otherwise. Telling the two apart reads the log
+  past the position, a bounded number of entries.
 - What a reference encodes is not secret from a reader of its topic:
   references are about dependence, not secrecy.
