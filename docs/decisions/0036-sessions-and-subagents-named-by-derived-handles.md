@@ -6,7 +6,8 @@ harness's id format. taipe names a session by a session handle of its own
 instead, and a subagent by a subagent handle: 16 bytes of BLAKE3 key
 derivation over the topic's id, the harness and the harness's ids. The
 server prints the shortest start of a handle that names one session or
-subagent, at least 8 hex digits, and takes any start back.
+subagent, at least 8 hex digits, and takes any start of a session
+handle back.
 [spec/index.md](../spec/index.md) states the derivation and the tables,
 and [spec/search.md](../spec/search.md) how a start resolves.
 
