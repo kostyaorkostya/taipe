@@ -834,6 +834,18 @@ impl Session for QueryServer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_scheduler_assumes_no_request_costs_more_than_the_longest_budget() {
+        let config = |search_budget, show_budget| Config {
+            search_budget,
+            show_budget,
+            ..Config::default()
+        };
+        let (short, long) = (Duration::from_secs(1), Duration::from_secs(30));
+        assert_eq!(config(long, short).schedule(1).max_estimate, long);
+        assert_eq!(config(short, long).schedule(1).max_estimate, long);
+    }
+
     /// Returns the reason the connection ends for after a refusal answered
     /// at `now` on a connection whose lifetime ends at `lifetime_end`.
     fn closed_after_a_refusal(lifetime_end: Instant, now: Instant) -> Option<Reason> {

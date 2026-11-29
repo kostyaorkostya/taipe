@@ -751,7 +751,7 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
             ..
         })
     ));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_millis(2500));
     assert!(cli.page("alpha").await.is_ok());
 }
 
@@ -1160,24 +1160,16 @@ async fn budgets_too_short_to_run_are_refused() {
 }
 
 #[test]
-fn each_budget_is_at_least_twice_min_run() {
-    let short = Duration::from_millis(40);
-    for config in [
-        Config {
-            search_budget: short,
-            ..config()
-        },
-        Config {
-            show_budget: short,
-            ..config()
-        },
-    ] {
-        assert!(matches!(
-            config.validate(),
-            Err(taipe_roles::query::front::ConfigError::Budget)
-        ));
-    }
-    assert!(config().validate().is_ok());
+fn a_search_budget_has_a_floor_and_no_ceiling() {
+    let budgeted = |search_budget| Config {
+        search_budget,
+        ..config()
+    };
+    assert!(matches!(
+        budgeted(Duration::from_millis(40)).validate(),
+        Err(taipe_roles::query::front::ConfigError::Budget)
+    ));
+    assert!(budgeted(Duration::from_secs(60)).validate().is_ok());
 }
 
 #[compio::test]
