@@ -144,8 +144,8 @@ mod tests {
 
     use taipe_core::index::conformance::{Lines, Words};
     use taipe_core::index::{
-        DocId, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers, Step, Verifiable, Verifier,
-        Watch,
+        DocId, HandlePrefix, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers,
+        SessionHandle, SessionRow, Step, SubagentHandle, SubagentRow, Verifiable, Verifier, Watch,
     };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
@@ -204,11 +204,11 @@ mod tests {
         let data = TempDir::new().unwrap();
         let words = || Parsers::new(1).with(Harness::from("words"), Box::new(Words));
         let lines: Vec<String> = [
-            "k1 call x Bash run",
-            "k2 output x - ran",
-            "k1 other - - copy",
-            "k3 output y - early",
-            "k4 call y Read read",
+            "k1@s/a call x Bash run",
+            "k2@s output x - ran",
+            "k1@t other - - copy",
+            "k3@t output y - early",
+            "k4@t/b call y Read read",
         ]
         .iter()
         .map(|line| format!("{line}\n"))
@@ -239,6 +239,42 @@ mod tests {
             reader.first_call("x").unwrap(),
             Some((first, Some("Bash".to_owned())))
         );
+        let verifier = Verifier::new(words(), ReadLimit::UNLIMITED);
+        assert_eq!(verifier.rows(&reader).unwrap(), []);
+        let harness = Harness::from("words");
+        let s = SessionHandle::derive(TOPIC, &harness, "s");
+        let b = SubagentHandle::derive(TOPIC, &harness, "t", "b");
+        assert_eq!(
+            reader.session(s).unwrap(),
+            Some(SessionRow {
+                harness: harness.clone(),
+                session: "s".to_owned()
+            })
+        );
+        assert_eq!(
+            reader.subagent(b).unwrap(),
+            Some(SubagentRow {
+                session: SessionHandle::derive(TOPIC, &harness, "t"),
+                agent: "b".to_owned()
+            })
+        );
+        for digit in "0123456789abcdef".chars() {
+            let prefix: HandlePrefix = digit.to_string().parse().unwrap();
+            assert_eq!(
+                reader.sessions_starting(&prefix, 6).unwrap(),
+                index.sessions_starting(&prefix, 6).unwrap()
+            );
+        }
+        assert_eq!(
+            reader.printed_session(s).unwrap(),
+            index.printed_session(s).unwrap()
+        );
+        assert_eq!(
+            reader.printed_subagent(b).unwrap(),
+            index.printed_subagent(b).unwrap()
+        );
+        assert_eq!(reader.newest_of(s).unwrap(), index.newest_of(s).unwrap());
+        assert_eq!(reader.newest_of(s).unwrap().id, DocId { lsn: Lsn(2), n: 0 });
     }
 
     #[test]
