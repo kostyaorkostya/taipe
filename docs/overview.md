@@ -63,8 +63,8 @@ sandboxes is the operator's job ([operations.md](operations.md)).
    returns a page of hits, each with an entry reference
    ([spec/search.md](spec/search.md),
    `proto/taipe/query/v1/query.proto`).
-7. `show` takes an entry reference and returns the docs of that entry and
-   its neighbours.
+7. `show` takes an entry reference, or any beginning of it, resolves it
+   in the index and returns the docs of that entry and its neighbours.
 
 ## Trust boundaries
 
@@ -138,8 +138,10 @@ Log:
   [ADR 0004](decisions/0004-conditional-appends-and-a-stateless-collector.md)).
 - A stream's appends reach the log in the order sent, and no append is
   given a deadline or cancelled ([spec/processes.md](spec/processes.md)).
-- Nothing outside a log's database trusts a bare LSN: every checkpoint,
-  entry reference and cursor carries the topic chain and is checked on use
+- Nothing outside a log's database trusts a bare LSN: every checkpoint
+  and cursor carries the topic chain and is checked on use, and an entry
+  reference holds the beginning of a topic chain and resolves to a
+  checkpoint checked so
   ([spec/log.md](spec/log.md),
   [ADR 0003](decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
 - The log knows nothing of formats. Parsing happens only into the index
@@ -183,7 +185,10 @@ Index and search:
   index ([spec/search.md](spec/search.md),
   [ADR 0010](decisions/0010-search-is-substring-match-the-index-only-proposes.md)).
 - The query service keeps no state for a client. A stale reference is an
-  error, never a resolution to another entry
+  error. `show` answers an entry reference only with an entry the log
+  holds with a topic chain the reference begins; after a rollback, one
+  that named a rolled-back entry names an entry stored since only if that
+  entry's topic chain begins with it, once the index has folded it
   ([spec/search.md](spec/search.md),
   [ADR 0011](decisions/0011-stateless-query-service-with-checked-references.md)).
 - The query worker never parses an entry, and every response fits one wire
