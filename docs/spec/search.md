@@ -128,13 +128,60 @@ and a session is taken back as the start of its handle.
 - A cursor is opaque to the client. Its encoding belongs to
   `crates/taipe-wire/src/query/cursor.rs`.
 
+## Entry references
+
+An entry reference is the beginning of the topic chain at its entry,
+written with the letters `z y x w v u t s r q p o n m l k` for the hex
+digits 0 to f, high nibble first
+([ADR 0037](../decisions/0037-entry-references-are-the-beginning-of-the-topic-chain.md)).
+It names an entry the index holds docs for: the seed and an entry without
+docs are never named, and never make another entry's reference longer.
+
+- The server prints a reference as the shortest beginning of the entry's
+  topic chain that no other entry the index holds docs for in that read
+  has, whatever the page's position, never under 8 letters nor over the
+  chain's 64. It is computed in the read that fetches the hit, the entry
+  `show` shows or the entry offered for an ambiguous reference it is
+  printed for, so a reference may print longer later than earlier.
+- `show` takes a reference back as printed or as any beginning of it, in
+  the form the proto's `ShowRequest.entry` states; any other value is
+  refused as invalid.
+- A reference resolves in one read transaction of the index, to the one
+  entry the index holds docs for whose topic chain it begins. If more than
+  one does, it is refused as ambiguous, offering the first of those
+  entries in the order of their topic chains' first 4 bytes, then of their
+  LSN, as many as `MAX_CANDIDATES`, and saying whether there are more. It
+  reads at most one matching entry more than it offers. The entries it
+  passes over on the way, those without docs and those whose topic chain
+  begins with its first 8 letters but not with it, are not counted.
+- Each entry offered for an ambiguous reference is given by its first doc:
+  the entry's printed reference, that doc's kind, tool, printed session
+  handle and time, the start of its text, at most `SNIPPET_BYTES` cut at a
+  character boundary, and the length of its text. The answer fits one
+  wire message.
+- If no entry does, the log is read past the index's position, as read in
+  the same transaction, by at most `MAX_READ_PAST + 1` entries
+  (`crates/taipe-core/src/search/show.rs`). The reference is refused as not
+  indexed if the log holds more than `MAX_READ_PAST` entries past the
+  position, or if one of them has a topic chain it begins; otherwise it is
+  refused as stale. A reference to an entry past the position that will
+  have no docs once indexed is thus not indexed until the indexer reaches
+  that entry, and stale after.
+- A reference is a name for the present: a beginning that names one entry
+  can come to name more as the topic grows, and is then refused as
+  ambiguous. `show` answers only with an entry the log holds at its LSN
+  with a topic chain the reference begins
+  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
+  After a rollback, a reference to a rolled-back entry is refused as stale
+  unless an entry stored after the rollback begins with the same letters,
+  in which case it names that entry once the index has folded it; before
+  that it is refused as stale, while the index is ahead of the log, or as
+  not indexed.
+
 ## Hits
 
-- A hit carries an entry reference: its entry's LSN and the topic chain at
-  that LSN. The server checks every reference a client passes back on use,
-  so one that a power loss made stale is reported, never resolved to a
-  different entry
-  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
+- A hit carries the entry reference of its entry, printed as [Entry
+  references](#entry-references) states.
 - A hit carries its kind and tool, which is how it says what produced it,
   its session and subagent as their printed handles, and the digest and
   length of its doc's text. So do `show`'s docs.
@@ -147,15 +194,18 @@ and a session is taken back as the start of its handle.
 
 ## Show
 
-`show` returns the entry a hit names and the entries of its stream's
-generation around it, each as the docs the index holds for it, never as
-the entries' bytes
+`show` returns the entry an entry reference names and the entries of its
+stream's generation around it, each as the docs the index holds for it,
+never as the entries' bytes
 ([ADR 0012](../decisions/0012-show-serves-docs-not-raw-entries.md)). No
 answer of the query service carries a stub's chaining values
 ([ADR 0005](../decisions/0005-stubs-and-redacted-lines-keep-the-collectors-digest.md)). The
 query worker parses nothing: a line that did not parse is a doc of its raw
 text, and a skipped entry is a doc saying so.
 
+- `show` resolves the reference as [Entry references](#entry-references)
+  states, then reads the log at the entry's LSN. Each entry it returns
+  carries its printed reference, and the named entry is marked as named.
 - Context counts entries with docs. Entries without, such as metadata
   records and copies indexed under another stream, are passed over.
 - The named entry is served first, then the entries around it nearest
@@ -167,8 +217,8 @@ text, and a skipped entry is a doc saying so.
 - Text cut short says where it continues, and `show` can start the named
   entry's text there, so a doc of any length is read in pages. Each page
   moves on by at least one character.
-- A reference whose LSN the log no longer holds with that topic chain is
-  refused as stale.
+- A reference whose entry the log no longer holds at its LSN with that
+  topic chain is refused as stale.
 - The context is read after the named entry. `show` refuses the reference
   as stale unless the context still holds the entry it checked: a rollback
   between the two reads is reported, not answered.
@@ -176,7 +226,13 @@ text, and a skipped entry is a doc saying so.
   show: the named one is refused as stale, and the context stops there.
 - Each read of texts checks the entry's checkpoint again, so an index
   rewound after its docs were listed is reported as stale too.
-- `show` is bounded by its limits and is not interrupted.
+- A `show` refused as stale or ambiguous names its one input, the entry
+  reference.
+- `show` is not interrupted. It reads at most `MAX_READ_AROUND` entries
+  each side, at most `MAX_READ_PAST + 1` log rows past the index's
+  position, and, to resolve a reference, at most one more than
+  `MAX_CANDIDATES` entries that match, passing over the entries it does
+  not count. No constant bounds those.
 
 ## Refusals
 
@@ -187,11 +243,10 @@ behind them:
   ([backup.md](backup.md#unarchiving),
   [ADR 0032](../decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
 - A topic that has a log but whose index does not exist yet, or has no
-  header yet, refuses `search`, and `show` of an entry its log holds, as
-  not indexed; it does not answer with nothing. A `show` of an entry the
-  log does not hold is refused as stale. The index's header is checked on
-  every request, so an index of another topic is refused even if it
-  changed after being opened.
+  header yet, refuses `search` and `show` as not indexed, before resolving
+  any session or reference or reading the log; it does not answer with
+  nothing. The index's header is checked on every request, so an index of
+  another topic is refused even if it changed after being opened.
 - An order, kind or collapse the server does not know is refused as
   invalid, never run narrower or wider.
 - A search stops once its search budget ends or its caller cancels it, and
@@ -242,15 +297,20 @@ What it promises beyond the help text:
 - The query is checked with the core's own check before any file is read,
   and a refusal names the flag past a cap.
 - What an agent passes back is printed as one word
-  (`crates/taipe/src/token.rs`): an entry reference as `<lsn>.<topic
-  chain>`, a place in an entry's text as `<doc>:<offset>`, and a page's
-  cursor, with bytes in unpadded base64url (RFC 4648 §5). A session is its
-  handle as the server printed it, or any start of it.
-- A session value that is empty, not hex digits, such as Claude Code's own
-  session id or an entry reference, or longer than 32 digits is a command
-  line it refuses, saying that `taipe sessions` lists sessions. So is a
-  value of hex digits alone given to `show`, saying that it is not an
-  entry reference and that a session handle goes to `taipe session`.
+  (`crates/taipe/src/token.rs`): an entry reference as the server printed
+  it, a place in an entry's text as `<doc>:<offset>`, and a page's cursor,
+  with bytes in unpadded base64url (RFC 4648 §5). An entry reference is
+  taken back as printed or as any beginning of it, and a session as its
+  handle as printed or any start of it; the CLI never decodes either.
+- A session value that is empty, in neither alphabet, such as Claude
+  Code's own session id, or longer than 32 digits is a command line it
+  refuses, saying that `taipe sessions` lists sessions. So is a value of
+  the letters `k` to `z` alone given for a session, saying that it is not
+  a session handle and that an entry reference goes to `taipe show`.
+- An entry reference that is empty, in neither alphabet, or longer than
+  64 letters is a command line it refuses, naming what it takes instead.
+  So is a value of hex digits alone given to `show`, saying that it is not
+  an entry reference and that a session handle goes to `taipe session`.
 - The printed cursor wraps the server's bytes with a fingerprint of the
   search and the time range its first page resolved. A relative `--since`
   then means the same on every page, and a cursor passed to another search
@@ -285,6 +345,11 @@ What it promises beyond the help text:
   offered follows on standard error: its printed handle, its doc's kind
   and time on a line of their own, then its text indented beneath, escaped
   as hit text is, so no line of log text starts where such a line does.
+- An entry reference refused as stale is named in that line, saying to
+  search again; one refused as not indexed, saying to try again shortly.
+  One refused as ambiguous is named in it, and each entry offered follows
+  on standard error as each session offered does, its printed reference
+  and its doc's tool and session on the line of its kind and time.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
