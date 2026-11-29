@@ -483,8 +483,8 @@ fn a_search_whose_voucher_holds_runs_to_its_end() {
     assert_eq!(page.hits.len(), 1);
 }
 
-/// An index that searches as its index does, but only after `stall` unless
-/// its interrupt stops it first.
+/// A topic's log and index, whose index answers a search only after
+/// `stall`, unless the search's interrupt stops it first.
 struct Stalling {
     log: MemoryLog,
     index: GrepSearch<MemoryIndex>,
@@ -561,7 +561,7 @@ fn a_search_stops_once_its_voucher_expires() {
     assert_eq!(
         searched(
             Worker::new(&mut stalling).serving(&KEYS),
-            expiring(&["alpha5"], Duration::from_millis(100)),
+            expiring(&["alpha5"], Duration::from_millis(500)),
             &Interrupt::NEVER,
         ),
         Err(Failure::Deadline)
