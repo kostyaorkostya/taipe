@@ -96,6 +96,10 @@ impl LogRead for SqliteReader {
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         retry_recovery(|| self.db.topic_chain(lsn))
     }
+
+    fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+        retry_recovery(|| self.db.chains_after(after, limit))
+    }
 }
 
 impl Scrub for SqliteReader {
@@ -205,6 +209,10 @@ mod tests {
 
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
             self.reader.topic_chain(lsn)
+        }
+
+        fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+            self.reader.chains_after(after, limit)
         }
     }
 

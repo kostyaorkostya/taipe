@@ -51,6 +51,7 @@ macro_rules! log_conformance {
             lsns_follow_commit_order_across_streams,
             first_lsn_is_one,
             read_respects_from_and_limit,
+            chains_after_gives_the_chains_read_gives_past_an_lsn,
             read_stops_at_the_entry_that_reaches_the_byte_limit,
             read_counts_a_stub_s_chaining_values_toward_the_byte_limit,
             read_stream_selects_generation_and_seqs,
@@ -581,6 +582,18 @@ pub fn read_respects_from_and_limit(log: &mut dyn Log) {
         read(log, entries[2].lsn.next(), ReadLimit::UNLIMITED),
         Vec::new()
     );
+}
+
+pub fn chains_after_gives_the_chains_read_gives_past_an_lsn(log: &mut dyn Log) {
+    seed(log, &stream(1, "a"), A);
+    seed(log, &stream(2, "b"), B);
+    let chains: Vec<Digest> = all(log).iter().map(|entry| entry.topic_chain).collect();
+    let after = |lsn, limit| log.chains_after(Lsn(lsn), limit).expect("chains after");
+    assert_eq!(after(0, usize::MAX), chains);
+    assert_eq!(after(1, 2), chains[1..3]);
+    assert_eq!(after(4, 9), chains[4..]);
+    assert_eq!(after(2, 0), Vec::<Digest>::new());
+    assert_eq!(after(5, 9), Vec::<Digest>::new());
 }
 
 pub fn read_stops_at_the_entry_that_reaches_the_byte_limit(log: &mut dyn Log) {

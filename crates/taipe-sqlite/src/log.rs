@@ -317,6 +317,10 @@ impl LogRead for SqliteLog {
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.db.topic_chain(lsn)
     }
+
+    fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+        self.db.chains_after(after, limit)
+    }
 }
 
 impl Scrub for SqliteLog {
@@ -543,6 +547,29 @@ mod tests {
     }
 
     taipe_core::log_conformance!(in_memory);
+
+    #[test]
+    fn the_chains_past_an_lsn_seek_the_entries_by_lsn() {
+        let log = in_memory();
+        let plan: Vec<String> = log
+            .db
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::read::CHAINS_AFTER))
+            .unwrap()
+            .query_map(
+                rusqlite::named_params! { ":after": 0, ":limit": 1 },
+                |row| row.get(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = plan.join("; ");
+        assert!(
+            plan.contains("USING INTEGER PRIMARY KEY (rowid>?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
 
     #[test]
     fn the_schema_refuses_chaining_values_that_do_not_fit_their_row() {

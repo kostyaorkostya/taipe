@@ -229,6 +229,16 @@ pub trait LogRead {
     /// Returns the topic chain up to and including `lsn`: the seed for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
+
+    /// Returns the topic chains of the entries after `after`, in LSN order,
+    /// at most `limit`, from one state of the log.
+    fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+        Ok(self
+            .read(after.next(), ReadLimit::entries(limit))?
+            .into_iter()
+            .map(|entry| entry.topic_chain)
+            .collect())
+    }
 }
 
 /// Position in a topic's log. The first entry gets `Lsn(1)`, so `Lsn(0)`

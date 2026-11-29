@@ -30,6 +30,11 @@ macro_rules! entry_columns {
 
 pub const TOPIC_BATCH: i64 = 10_000;
 
+pub(crate) const CHAINS_AFTER: &str = "SELECT topic_chain FROM entries
+     WHERE lsn > :after
+     ORDER BY lsn
+     LIMIT :limit";
+
 /// A connection to a topic's log database, with the topic's seed and a
 /// decoder for the entries it reads.
 pub struct LogDb {
@@ -225,6 +230,15 @@ impl LogDb {
             entry_meta,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn chains_past(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>> {
+        let mut stmt = self.conn.prepare_cached(CHAINS_AFTER)?;
+        let chains = stmt.query_map(
+            named_params! { ":after": bound(after.0), ":limit": bound(limit) },
+            |row| row.digest("topic_chain"),
+        )?;
+        Ok(chains.collect::<rusqlite::Result<_>>()?)
     }
 
     fn chain_at(&self, lsn: Lsn) -> Result<Option<Digest>> {
@@ -472,6 +486,10 @@ impl LogRead for LogDb {
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         Ok(self.chain_at(lsn)?)
+    }
+
+    fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+        Ok(self.chains_past(after, limit)?)
     }
 }
 
