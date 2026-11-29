@@ -142,6 +142,8 @@ impl Pass<'_> {
 
     /// A batch with findings is checked again and only what that finds
     /// again is reported, since the index can change between two reads.
+    /// The rows no doc names are read once the docs are checked up to the
+    /// position, and reported likewise.
     fn index(
         &mut self,
         topic: TopicId,
@@ -156,6 +158,7 @@ impl Pass<'_> {
         let position = index.position()?.lsn;
         let mut after = Lsn(0);
         let mut findings = 0;
+        let mut diverged = false;
         while after < position && !(self.stop)() {
             let crashed = self
                 .crashed
@@ -163,7 +166,7 @@ impl Pass<'_> {
                 .map(|(_, lsn)| lsn);
             let upto = crashed.map_or(position, |lsn| Lsn(lsn.0 - 1));
             let checked = self.verifier.check(log, index, after, upto, beat)?;
-            let diverged = checked
+            diverged = checked
                 .findings
                 .iter()
                 .any(|finding| matches!(finding, Finding::Chain(_)));
@@ -187,6 +190,16 @@ impl Pass<'_> {
                 after = lsn;
             } else if stuck || diverged {
                 break;
+            }
+        }
+        if after == position && !diverged && !(self.stop)() {
+            let unnamed = self.verifier.rows(index)?;
+            if !unnamed.is_empty() {
+                let again = self.verifier.rows(index)?;
+                for finding in unnamed.iter().filter(|f| again.contains(f)) {
+                    findings += 1;
+                    Self::report(topic, *finding);
+                }
             }
         }
         Ok(Some((after, findings)))
@@ -229,23 +242,47 @@ impl Pass<'_> {
                 n = id.n,
                 "the index holds a doc with another tool than its call gives"
             ),
+            Finding::Session(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a doc's session other than its entry parses to"
+            ),
+            Finding::Subagent(id) => error!(
+                ?topic,
+                lsn = id.lsn.0,
+                n = id.n,
+                "the index holds a doc's subagent other than its entry parses to"
+            ),
+            Finding::UnnamedSession(handle) => error!(
+                ?topic,
+                session = %hex::encode(handle.0),
+                "the index holds a session that no doc names"
+            ),
+            Finding::UnnamedSubagent(handle) => error!(
+                ?topic,
+                subagent = %hex::encode(handle.0),
+                "the index holds a subagent that no doc names"
+            ),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io;
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
 
-    use taipe_core::index::Opened;
     use taipe_core::index::conformance::{
         FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
         words_index as built, words_log as log_of,
     };
     use taipe_core::index::{Batch, DocId, Header, IndexWrite, MemoryIndex, Skips};
+    use taipe_core::index::{
+        Opened, SessionHandle, SessionRow, SubagentHandle, SubagentRow, Unnamed,
+    };
     use taipe_core::log::conformance::stream;
     use taipe_core::log::{
         Digest, Entry, EntryMeta, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
@@ -446,6 +483,131 @@ mod tests {
         let log = log_of(&["k1 other - - one", "k2 other - - two"]);
         let held = holding(&log, &[doc(1, 0, "k1", "altered"), doc(2, 0, "k2", "two")]);
         assert_eq!(index(&mut pass(None), &log, &held), (Lsn(2), 1));
+    }
+
+    /// An index that holds, for its first `reads` reads of them, a session
+    /// and a subagent no doc names.
+    struct Unnaming {
+        index: MemoryIndex,
+        reads: Cell<usize>,
+    }
+
+    impl IndexRead for Unnaming {
+        fn header(&self) -> Result<Option<Header>, StorageError> {
+            self.index.header()
+        }
+
+        fn position(&self) -> Result<taipe_core::index::Checkpoint, StorageError> {
+            self.index.position()
+        }
+
+        fn checkpoint_at_or_before(
+            &self,
+            lsn: Lsn,
+        ) -> Result<taipe_core::index::Checkpoint, StorageError> {
+            self.index.checkpoint_at_or_before(lsn)
+        }
+
+        fn scan(
+            &self,
+            after: Option<DocId>,
+            upto: Lsn,
+            limit: usize,
+        ) -> Result<Vec<taipe_core::index::Doc>, StorageError> {
+            self.index.scan(after, upto, limit)
+        }
+
+        fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+            self.index.session(handle)
+        }
+
+        fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+            self.index.subagent(handle)
+        }
+
+        fn unnamed(&self) -> Result<Unnamed, StorageError> {
+            let reads = self.reads.get();
+            if reads == 0 {
+                return self.index.unnamed();
+            }
+            self.reads.set(reads - 1);
+            Ok(Unnamed {
+                sessions: vec![SessionHandle([1; 16])],
+                subagents: vec![SubagentHandle([2; 16])],
+            })
+        }
+    }
+
+    fn unnamed_checked(index: &dyn IndexRead, log: &MemoryLog) -> Option<(Lsn, usize)> {
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        pass(None).index(TOPIC, log, index, &beat).unwrap()
+    }
+
+    #[test]
+    fn rows_no_doc_names_are_reported_once_found_again() {
+        let log = log_of(&["k1@s/a other - - one", "k2@t other - - two"]);
+        let unnaming = |reads| Unnaming {
+            index: built(&log, &Skips::NONE),
+            reads: Cell::new(reads),
+        };
+        let mut found = None;
+        let reports = reported(|| found = unnamed_checked(&unnaming(2), &log));
+        assert_eq!(found, Some((Lsn(2), 2)));
+        assert!(
+            reports.contains("the index holds a session that no doc names"),
+            "{reports}"
+        );
+        assert!(
+            reports.contains(&format!("session={}", hex::encode([1; 16]))),
+            "{reports}"
+        );
+        assert!(
+            reports.contains("the index holds a subagent that no doc names"),
+            "{reports}"
+        );
+        assert_eq!(unnamed_checked(&unnaming(1), &log), Some((Lsn(2), 0)));
+        assert_eq!(unnamed_checked(&unnaming(0), &log), Some((Lsn(2), 0)));
+    }
+
+    #[test]
+    fn rows_are_not_read_past_a_broken_chain() {
+        let log = log_of(&["k1@s other - - one", "k2@t other - - two"]);
+        let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
+        let mut off = MemoryIndex::new();
+        off.reset(Header {
+            topic: TOPIC,
+            parsers: 1,
+        })
+        .unwrap();
+        let docs = [doc(1, 0, "k1", "one").of("s", None)];
+        off.apply(Batch {
+            docs: docs.iter().map(Parsed::view).collect(),
+            chains: vec![entries[1].topic_chain, entries[1].topic_chain],
+        })
+        .unwrap();
+        let unnaming = Unnaming {
+            index: off,
+            reads: Cell::new(2),
+        };
+        assert_eq!(unnamed_checked(&unnaming, &log), Some((Lsn(0), 1)));
+        assert_eq!(unnaming.reads.get(), 2);
+    }
+
+    #[test]
+    fn a_doc_whose_session_row_differs_is_reported() {
+        let log = log_of(&["k1@s other - - one"]);
+        let held = holding(&log, &[doc(1, 0, "k1", "one").of("t", None)]);
+        let mut found = None;
+        let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
+        assert_eq!(found, Some((Lsn(1), 2)));
+        assert!(
+            reports.contains("the index holds a doc's session other than its entry parses to"),
+            "{reports}"
+        );
     }
 
     #[test]

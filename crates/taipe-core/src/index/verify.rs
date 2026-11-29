@@ -1,7 +1,10 @@
 //! Checking an index against its log, reading both and writing nothing.
 
 use super::watch::skipped;
-use super::{Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers};
+use super::{
+    Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers, Rows, SessionHandle,
+    SubagentHandle,
+};
 use crate::log::{Entry, LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
 
 pub trait ScrubbedLog: LogRead + Scrub {}
@@ -29,6 +32,15 @@ pub enum Finding {
     Differs(DocId),
     LaterCopy(DocId),
     Tool(DocId),
+    /// The row of its session holds other than it was derived from, or is
+    /// missing.
+    Session(DocId),
+    /// The row of its subagent holds other than it was derived from, or is
+    /// missing.
+    Subagent(DocId),
+    /// A row that no doc names.
+    UnnamedSession(SessionHandle),
+    UnnamedSubagent(SubagentHandle),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -81,6 +93,22 @@ impl Verifier {
         let checked = self.batch(log, index, after, upto, heartbeat);
         heartbeat.beat(None);
         checked
+    }
+
+    /// Returns a finding for each session and subagent row of `index` that
+    /// no doc names, which the docs' checks cannot find.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `index` fails.
+    pub fn rows(&self, index: &dyn IndexRead) -> Result<Vec<Finding>, StorageError> {
+        let unnamed = index.unnamed()?;
+        Ok(unnamed
+            .sessions
+            .into_iter()
+            .map(Finding::UnnamedSession)
+            .chain(unnamed.subagents.into_iter().map(Finding::UnnamedSubagent))
+            .collect())
     }
 
     fn batch(
@@ -169,6 +197,17 @@ fn compare(
                 if besides_tool != *stored {
                     findings.push(Finding::Differs(doc.id));
                 }
+                let Rows { session, subagent } = doc.rows(topic);
+                if let Some((handle, row)) = session
+                    && index.session(handle)? != Some(row)
+                {
+                    findings.push(Finding::Session(doc.id));
+                }
+                if let Some((handle, row)) = subagent
+                    && index.subagent(handle)? != Some(row)
+                {
+                    findings.push(Finding::Subagent(doc.id));
+                }
             }
             Some(copy) if copy < doc.id => {}
             Some(_) => findings.push(Finding::LaterCopy(doc.id)),
@@ -242,7 +281,9 @@ mod tests {
         FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
         words_index as built, words_log as log_of,
     };
-    use crate::index::{DocKey, Header, IndexWrite, MemoryIndex, Skips};
+    use crate::index::{
+        DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, SubagentRow, Unnamed,
+    };
     use crate::log::conformance::stream;
     use crate::log::{Digest, End, EntryMeta, MemoryLog, StreamId};
 
@@ -283,6 +324,184 @@ mod tests {
         "k4 call y Read read",
         "k5 other - - five",
     ];
+
+    const SESSIONS: [&str; 3] = [
+        "k1@s/a call x Bash run",
+        "k2@s output x - ran",
+        "k3@t other - - three",
+    ];
+
+    fn words() -> crate::log::Harness {
+        crate::log::Harness::from("words")
+    }
+
+    /// An index that answers for its rows as it is told, and for the rest
+    /// as `index` does.
+    struct Tampered {
+        index: MemoryIndex,
+        session: Option<SessionRow>,
+        subagent: Option<SubagentRow>,
+        unnamed: Unnamed,
+    }
+
+    impl IndexRead for Tampered {
+        fn header(&self) -> Result<Option<Header>, StorageError> {
+            self.index.header()
+        }
+
+        fn position(&self) -> Result<Checkpoint, StorageError> {
+            self.index.position()
+        }
+
+        fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+            self.index.checkpoint_at_or_before(lsn)
+        }
+
+        fn scan(
+            &self,
+            after: Option<DocId>,
+            upto: Lsn,
+            limit: usize,
+        ) -> Result<Vec<Doc>, StorageError> {
+            self.index.scan(after, upto, limit)
+        }
+
+        fn session(&self, _: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+            Ok(self.session.clone())
+        }
+
+        fn subagent(&self, _: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+            Ok(self.subagent.clone())
+        }
+
+        fn unnamed(&self) -> Result<Unnamed, StorageError> {
+            Ok(self.unnamed.clone())
+        }
+    }
+
+    #[test]
+    fn an_index_its_indexer_built_with_sessions_has_nothing_to_find() {
+        let log = log_of(&SESSIONS);
+        let index = built(&log, &Skips::NONE);
+        assert!(
+            index
+                .scan(None, Lsn::MAX, usize::MAX)
+                .unwrap()
+                .iter()
+                .all(|doc| doc.session.is_some())
+        );
+        assert_eq!(verify(&log, &index, 2), Checked::at(Lsn(3)));
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        assert_eq!(verifier.rows(&index).unwrap(), []);
+    }
+
+    #[test]
+    fn a_stored_handle_other_than_its_entry_derives_differs() {
+        let log = log_of(&SESSIONS);
+        let call = Parsed {
+            kind: Kind::ToolCall,
+            call: Some("x".to_owned()),
+            tool: Some("Bash".to_owned()),
+            ..doc(1, 0, "k1", "run").of("another", Some("a"))
+        };
+        let output = Parsed {
+            kind: Kind::ToolOutput,
+            call: Some("x".to_owned()),
+            tool: Some("Bash".to_owned()),
+            ..doc(2, 0, "k2", "ran").of("s", None)
+        };
+        let index = holding(
+            &log,
+            &[call, output, doc(3, 0, "k3", "three").of("t", None)],
+        );
+        assert_eq!(
+            verify(&log, &index, 10).findings,
+            [Finding::Differs(id(1, 0)), Finding::Subagent(id(1, 0))]
+        );
+    }
+
+    #[test]
+    fn a_row_other_than_its_docs_derive_from_is_found() {
+        let log = log_of(&SESSIONS);
+        let rows = |session, subagent| Tampered {
+            index: built(&log, &Skips::NONE),
+            session,
+            subagent,
+            unnamed: Unnamed::default(),
+        };
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        let check = |index: &dyn IndexRead| {
+            verifier
+                .check(&log, index, Lsn(0), Lsn(3), &())
+                .unwrap()
+                .findings
+        };
+        assert_eq!(
+            check(&rows(None, None)),
+            [
+                Finding::Session(id(1, 0)),
+                Finding::Subagent(id(1, 0)),
+                Finding::Session(id(2, 0)),
+                Finding::Session(id(3, 0)),
+            ]
+        );
+        let s = SessionRow {
+            harness: words(),
+            session: "s".to_owned(),
+        };
+        let a = SubagentRow {
+            session: SessionHandle::derive(TOPIC, &words(), "s"),
+            agent: "a".to_owned(),
+        };
+        assert_eq!(
+            check(&rows(Some(s.clone()), Some(a.clone()))),
+            [Finding::Session(id(3, 0))]
+        );
+        let elsewhere = SessionRow {
+            harness: crate::log::Harness::from("other"),
+            ..s.clone()
+        };
+        assert_eq!(
+            check(&rows(Some(elsewhere), Some(a.clone()))),
+            [
+                Finding::Session(id(1, 0)),
+                Finding::Session(id(2, 0)),
+                Finding::Session(id(3, 0)),
+            ]
+        );
+        let of_another = SubagentRow {
+            session: SessionHandle::derive(TOPIC, &words(), "t"),
+            ..a
+        };
+        assert_eq!(
+            check(&rows(Some(s), Some(of_another))),
+            [Finding::Subagent(id(1, 0)), Finding::Session(id(3, 0))]
+        );
+    }
+
+    #[test]
+    fn rows_no_doc_names_are_found() {
+        let log = log_of(&SESSIONS);
+        let session = SessionHandle([1; 16]);
+        let subagent = SubagentHandle([2; 16]);
+        let tampered = Tampered {
+            index: built(&log, &Skips::NONE),
+            session: None,
+            subagent: None,
+            unnamed: Unnamed {
+                sessions: vec![session],
+                subagents: vec![subagent],
+            },
+        };
+        let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
+        assert_eq!(
+            verifier.rows(&tampered).unwrap(),
+            [
+                Finding::UnnamedSession(session),
+                Finding::UnnamedSubagent(subagent)
+            ]
+        );
+    }
 
     #[test]
     fn an_index_its_indexer_built_has_nothing_to_find() {

@@ -949,7 +949,8 @@ pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
 /// Parses each whole line as one [`Kind::Other`] doc of its text, without
 /// the newline.
 /// Parses `key kind call tool text`, with `-` for no call or tool; the
-/// kind is `call`, `output` or anything else for `Other`.
+/// kind is `call`, `output` or anything else for `Other`. A key of
+/// `key@session` or `key@session/agent` names the doc's session and agent.
 pub struct Words;
 
 impl Parser for Words {
@@ -962,6 +963,14 @@ impl Parser for Words {
             panic!("malformed test line {line:?}");
         };
         let some = |word: &'b str| (word != "-").then_some(word);
+        let (key, ids) = key
+            .split_once('@')
+            .map_or((key, None), |(key, ids)| (key, Some(ids)));
+        let (session, agent) = match ids.map(|ids| ids.split_once('/')) {
+            None => (None, None),
+            Some(None) => (ids, None),
+            Some(Some((session, agent))) => (Some(session), Some(agent)),
+        };
         out.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
@@ -970,8 +979,8 @@ impl Parser for Words {
             key: KeyRef::Record(key),
             ts: None,
             harness: &entry.harness,
-            session: None,
-            agent: None,
+            session,
+            agent,
             kind: match kind {
                 "call" => Kind::ToolCall,
                 "output" => Kind::ToolOutput,
