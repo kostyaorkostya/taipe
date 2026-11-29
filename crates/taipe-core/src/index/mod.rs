@@ -12,7 +12,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub use bumpalo::Bump;
-pub use handle::{HandlePrefix, PrefixError, Printed, SessionHandle, SubagentHandle};
+pub use handle::{
+    HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle, SubagentHandle,
+};
 pub use indexer::{IndexError, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;

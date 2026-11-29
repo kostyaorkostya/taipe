@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::log::{Harness, TopicId};
+use crate::log::{Digest, Harness, TopicId};
 
 /// taipe's name for a session: the same in every index of its topic.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -89,23 +89,7 @@ impl HandlePrefix {
     /// with this prefix sorts, `hi` being `None` past the last handle.
     #[must_use]
     pub fn range(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let mut digits: Vec<u8> = self.0.bytes().map(Self::nibble).collect();
-        if digits.len() % 2 == 1 {
-            digits.push(0);
-        }
-        let lo = Self::bytes(&digits);
-        let mut hi = self.0.bytes().map(Self::nibble).collect::<Vec<u8>>();
-        while hi.last() == Some(&0xf) {
-            hi.pop();
-        }
-        let Some(last) = hi.last_mut() else {
-            return (lo, None);
-        };
-        *last += 1;
-        if hi.len() % 2 == 1 {
-            hi.push(0);
-        }
-        (lo, Some(Self::bytes(&hi)))
+        nibble_range(self.0.bytes().map(Self::nibble).collect())
     }
 
     fn nibble(digit: u8) -> u8 {
@@ -114,13 +98,32 @@ impl HandlePrefix {
             _ => digit - b'a' + 10,
         }
     }
+}
 
-    fn bytes(nibbles: &[u8]) -> Vec<u8> {
-        nibbles
-            .chunks(2)
-            .map(|pair| pair[0] << 4 | pair[1])
-            .collect()
+/// Returns the bytes `[lo, hi)` between which every byte string that starts
+/// with `nibbles`, high nibble first, sorts, `hi` being `None` past the
+/// last one, as jj's `HexPrefix` ranges an odd number of digits.
+fn nibble_range(nibbles: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut hi = nibbles.clone();
+    let lo = nibble_bytes(nibbles);
+    while hi.last() == Some(&0xf) {
+        hi.pop();
     }
+    let Some(last) = hi.last_mut() else {
+        return (lo, None);
+    };
+    *last += 1;
+    (lo, Some(nibble_bytes(hi)))
+}
+
+fn nibble_bytes(mut nibbles: Vec<u8>) -> Vec<u8> {
+    if nibbles.len() % 2 == 1 {
+        nibbles.push(0);
+    }
+    nibbles
+        .chunks(2)
+        .map(|pair| pair[0] << 4 | pair[1])
+        .collect()
 }
 
 impl FromStr for HandlePrefix {
@@ -160,6 +163,83 @@ impl fmt::Display for HandlePrefix {
     }
 }
 
+/// The start of an entry reference: 1 to 64 of the letters `z` to `k`,
+/// which stand for the hex digits 0 to f of the entry's topic chain, high
+/// nibble first; upper case read as lower.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct RefPrefix(String);
+
+/// Why a value is not a [`RefPrefix`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum RefError {
+    #[error("is empty")]
+    Empty,
+    #[error("is not letters k to z")]
+    NotReverseHex,
+    #[error("is longer than 64 letters")]
+    TooLong,
+}
+
+impl RefPrefix {
+    /// Most letters a prefix holds: a whole topic chain's.
+    pub const MAX_LETTERS: usize = 64;
+
+    const LETTERS: [u8; 16] = *b"zyxwvutsrqponmlk";
+
+    /// Says whether `chain` starts with this prefix.
+    #[must_use]
+    pub fn matches(&self, chain: &Digest) -> bool {
+        Self::spell(chain).starts_with(&self.0)
+    }
+
+    /// Returns the bytes `[lo, hi)` between which every topic chain that
+    /// starts with this prefix sorts, `hi` being `None` past the last one.
+    #[must_use]
+    pub fn range(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        nibble_range(self.0.bytes().map(|letter| b'z' - letter).collect())
+    }
+
+    /// Returns its first `letters` letters, or all of it if it has fewer.
+    #[must_use]
+    pub fn first(&self, letters: usize) -> Self {
+        Self(self.0[..letters.min(self.0.len())].to_owned())
+    }
+
+    /// Returns `chain` in full in the letters a prefix is written in.
+    fn spell(chain: &Digest) -> String {
+        chain
+            .as_bytes()
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 0xf])
+            .map(|nibble| char::from(Self::LETTERS[usize::from(nibble)]))
+            .collect()
+    }
+}
+
+impl FromStr for RefPrefix {
+    type Err = RefError;
+
+    fn from_str(value: &str) -> Result<Self, RefError> {
+        if value.is_empty() {
+            return Err(RefError::Empty);
+        }
+        let value = value.to_ascii_lowercase();
+        if !value.bytes().all(|byte| Self::LETTERS.contains(&byte)) {
+            return Err(RefError::NotReverseHex);
+        }
+        if value.len() > Self::MAX_LETTERS {
+            return Err(RefError::TooLong);
+        }
+        Ok(Self(value))
+    }
+}
+
+impl fmt::Display for RefPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A handle as the server prints it, which a client keeps as a string and
 /// passes back.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -167,8 +247,31 @@ impl fmt::Display for HandlePrefix {
 pub struct Printed(pub String);
 
 impl Printed {
-    /// Least digits a handle prints.
+    /// Least digits a handle prints, and least letters an entry reference
+    /// prints.
     pub const MIN_DIGITS: usize = 8;
+
+    /// Prints `chain`, the topic chain at an entry, as its reference:
+    /// [`Self::MIN_DIGITS`] letters, or one more than it shares with the
+    /// nearest of `others`, at most all of it.
+    #[must_use]
+    pub fn reference(chain: &Digest, others: impl IntoIterator<Item = Digest>) -> Self {
+        let letters = RefPrefix::spell(chain);
+        let shared = others
+            .into_iter()
+            .filter(|other| other != chain)
+            .map(|other| {
+                RefPrefix::spell(&other)
+                    .bytes()
+                    .zip(letters.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        let len = (shared + 1).clamp(Self::MIN_DIGITS, RefPrefix::MAX_LETTERS);
+        Self(letters[..len].to_owned())
+    }
 
     /// Prints `handle` in lowercase hex: [`Self::MIN_DIGITS`], or one digit
     /// more than it shares with the nearest of `others`, at most all of it.
@@ -300,5 +403,96 @@ mod tests {
         let mut nearest = handle;
         nearest[15] = 13;
         assert_eq!(printed(&[near, nearest]), hex::encode(handle));
+    }
+
+    fn reference(value: &str) -> RefPrefix {
+        value.parse().unwrap()
+    }
+
+    fn chain(hex: &str) -> Digest {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(format!("{hex:0<64}"), &mut bytes).unwrap();
+        Digest::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_reference_is_one_to_64_letters_k_to_z() {
+        assert_eq!("".parse::<RefPrefix>(), Err(RefError::Empty));
+        for value in ["0d54", "zyxa", "12.abcd", "zy-x", "zé"] {
+            assert_eq!(
+                value.parse::<RefPrefix>(),
+                Err(RefError::NotReverseHex),
+                "{value}"
+            );
+        }
+        assert_eq!("z".repeat(65).parse::<RefPrefix>(), Err(RefError::TooLong));
+        assert_eq!(reference(&"k".repeat(64)).to_string(), "k".repeat(64));
+        assert_eq!(reference("ZyXk").to_string(), "zyxk");
+        for value in ["0d54", "f", "0"] {
+            assert!(value.parse::<HandlePrefix>().is_ok());
+            assert!(value.parse::<RefPrefix>().is_err(), "{value}");
+        }
+        for value in ["zyx", "K", "lmno"] {
+            assert!(value.parse::<RefPrefix>().is_ok());
+            assert!(value.parse::<HandlePrefix>().is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_reference_spells_the_chain_high_nibble_first() {
+        let chain = chain("0123456789abcdef");
+        let spelled = "zyxwvutsrqponmlk";
+        assert_eq!(
+            Printed::reference(&chain, []).0,
+            spelled[..Printed::MIN_DIGITS]
+        );
+        for len in 1..=spelled.len() {
+            assert!(reference(&spelled[..len]).matches(&chain), "{len}");
+        }
+        assert!(reference(&format!("{spelled}{}", "z".repeat(48))).matches(&chain));
+        for no in ["y", "zz", "zyxwvutsrqponmll", "yzxw"] {
+            assert!(!reference(no).matches(&chain), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_reference_ranges_over_the_chains_that_start_with_it() {
+        let range = |value: &str| reference(value).range();
+        assert_eq!(range("zr"), (vec![0x08], Some(vec![0x09])));
+        assert_eq!(range("zrx"), (vec![0x08, 0x20], Some(vec![0x08, 0x30])));
+        assert_eq!(range("pok"), (vec![0xab, 0xf0], Some(vec![0xac])));
+        assert_eq!(range("z"), (vec![0x00], Some(vec![0x10])));
+        assert_eq!(range("k"), (vec![0xf0], None));
+        assert_eq!(range("kkk"), (vec![0xff, 0xf0], None));
+        let full = format!("{}y", "z".repeat(63));
+        let (lo, hi) = range(&full);
+        assert_eq!(hex::encode(&lo), format!("{}1", "0".repeat(63)));
+        assert_eq!(hex::encode(hi.unwrap()), format!("{}2", "0".repeat(63)));
+        assert_eq!(range(&"k".repeat(64)), (vec![0xff; 32], None));
+    }
+
+    #[test]
+    fn a_reference_keeps_its_first_letters() {
+        assert_eq!(reference("zyxwvuts").first(3).to_string(), "zyx");
+        assert_eq!(reference("zyx").first(8).to_string(), "zyx");
+    }
+
+    #[test]
+    fn a_printed_reference_is_eight_letters_or_one_more_than_it_shares() {
+        let ours = chain("0d54d8fcab");
+        let printed = |others: &[Digest]| Printed::reference(&ours, others.iter().copied()).0;
+        assert_eq!(printed(&[]), "zmuvmrkn");
+        assert_eq!(printed(&[ours]), "zmuvmrkn");
+        assert_eq!(printed(&[chain("0d54d8fcac")]), "zmuvmrknpo");
+        assert_eq!(
+            printed(&[chain("0d54d8fcbb"), Digest::EMPTY_CHAIN]),
+            "zmuvmrknp"
+        );
+        let mut nearest = *ours.as_bytes();
+        nearest[31] = 1;
+        assert_eq!(
+            printed(&[Digest::from_bytes(nearest)]),
+            RefPrefix::spell(&ours)
+        );
     }
 }
