@@ -36,3 +36,11 @@ synthesis, and no LLM runs on the server.
 - A cursor is bound to its search only by what it carries. The query CLI
   wraps it with a fingerprint of the search, so one passed to another
   search is refused.
+
+## Update, 2026-11-29
+
+A search no longer excludes entries by entry reference or docs by the
+digest of their text, and the query CLI no longer takes `--not-entry` and
+`--not-text`: once the CLI prints only what an agent reads or passes back
+to a command, neither has a use left. What an agent excludes is terms and
+whole sessions, and it still carries that list itself.

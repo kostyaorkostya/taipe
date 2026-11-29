@@ -47,17 +47,7 @@ Matching is `grep -F -i` per term
 
 - Filters narrow by time, session, kind and tool. A time filter is
   half-open and admits no doc without a time.
-- Exclusions narrow further, for an agent that refines a search and does
-  not want back what it already rejected: entries it names by entry
-  reference, docs whose text has a digest it names, and whole sessions.
-  The agent keeps that list itself
-  ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
-- An excluded entry reference that the index does not hold at the page's
-  position, with that topic chain at that LSN, is ignored and reported in
-  the page's `ignored` by its place in the list.
-- An entry reference names a place in the log; a text digest names
-  content, so excluding it also excludes copies of the same text
-  elsewhere.
+- Exclusions narrow further by leaving out whole sessions.
 - Every list is capped, so that the largest query and the largest page
   each fit one wire message, and a page fits an agent's context while
   paging gives the rest. The caps are the `MAX_*` constants in
@@ -215,8 +205,8 @@ What it promises beyond the help text:
   and a refusal names the flag past a cap.
 - What an agent passes back is printed as one word
   (`crates/taipe/src/token.rs`): an entry reference as `<lsn>.<topic
-  chain>`, a text digest, a place in an entry's text as `<doc>:<offset>`,
-  and a page's cursor, with bytes in unpadded base64url (RFC 4648 §5).
+  chain>`, a place in an entry's text as `<doc>:<offset>`, and a page's
+  cursor, with bytes in unpadded base64url (RFC 4648 §5).
 - The printed cursor wraps the server's bytes with a fingerprint of the
   search and the time range its first page resolved. A relative `--since`
   then means the same on every page, and a cursor passed to another search
