@@ -2,7 +2,7 @@
 //! and against the SQLite index, and requires the same pages from both.
 
 use proptest::prelude::*;
-use taipe_core::index::conformance::{HEADER, Parsed, apply, harness};
+use taipe_core::index::conformance::{CROWDED, HEADER, Parsed, apply, harness};
 use taipe_core::index::{
     DocId, DocKey, HandlePrefix, IndexWrite, Kind, MemoryIndex, SessionHandle, Timestamp,
     VariantArray,
@@ -28,7 +28,9 @@ const TERMS: [&str; 10] = [
     "é",
     "kk",
 ];
-const SESSIONS: [&str; 3] = ["s0", "s1", "s2"];
+/// The first two share the first 8 digits of their handles
+/// ([`CROWDED`]), so that a prefix can name both.
+const SESSIONS: [&str; 3] = [CROWDED[0], CROWDED[1], "s2"];
 /// Sessions a search names: each of [`SESSIONS`] and one no doc has, by
 /// their place, with how many digits of their handle the search gives.
 const PREFIXES: [(usize, usize); 16] = [
