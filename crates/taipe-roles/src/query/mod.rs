@@ -8,7 +8,7 @@ mod worker;
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
-use taipe_core::search::Interrupt;
+use taipe_core::search::{Ambiguous, Input, Interrupt};
 use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
 use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
@@ -150,6 +150,10 @@ pub(crate) enum SearchError {
     StaleCursor(Lsn),
     #[error("cursor is for another order")]
     CursorOrder,
+    #[error("no session starts with {0:?}")]
+    UnknownSession(Input),
+    #[error("more than one session starts with {:?}", .0.input)]
+    Ambiguous(Ambiguous),
     #[error("invalid query: {0}")]
     Invalid(String),
     #[error("the search was stopped")]

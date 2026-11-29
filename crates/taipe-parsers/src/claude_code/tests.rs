@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use bytes::Bytes;
-use taipe_core::index::{Bump, Doc, DocKey, DocRef, Kind, Parser, SessionId, Timestamp};
-use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
+use taipe_core::index::{Bump, Doc, DocKey, Kind, Parser, SessionHandle, Timestamp};
+use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 
 use super::{ClaudeCode, MAX_DOCS};
 
@@ -27,7 +27,14 @@ fn parse_entry(entry: &Entry) -> Vec<Doc> {
     let arena = Bump::new();
     let mut out = Vec::new();
     ClaudeCode.parse(entry, &arena, &mut out);
-    out.iter().map(DocRef::to_doc).collect()
+    out.iter().map(|doc| doc.to_doc(TOPIC)).collect()
+}
+
+const TOPIC: TopicId = TopicId([3; 16]);
+
+/// Returns the handle of the session Claude Code gave `id`.
+fn session(id: &str) -> SessionHandle {
+    SessionHandle::derive(TOPIC, &Harness::from("claude-code"), id)
 }
 
 fn parse(line: &str) -> Vec<Doc> {
@@ -55,7 +62,7 @@ fn typed_prompt_reads_the_wrapper_and_nothing_else_of_it() {
     assert_eq!(doc.kind, Kind::Prompt);
     assert_eq!(doc.text, "why does it hang?");
     assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
-    assert_eq!(doc.session, Some(SessionId::from("s-1")));
+    assert_eq!(doc.session, Some(session("s-1")));
     assert_eq!(doc.ts, Some(Timestamp(1_791_266_614_806)));
     assert_eq!((doc.id.lsn, doc.id.n), (Lsn(7), 0));
 }
@@ -133,7 +140,7 @@ fn titles_and_attachments_are_other_without_wrapper_noise() {
         (doc.kind, doc.text.as_str()),
         (Kind::Other, "Session log search")
     );
-    assert_eq!(doc.session, Some(SessionId::from("s-1")));
+    assert_eq!(doc.session, Some(session("s-1")));
     assert!(matches!(doc.key, DocKey::Line { .. }));
 
     let doc = one(&format!(
@@ -218,10 +225,7 @@ fn malformed_messages_and_blocks_keep_the_record() {
             .collect::<Vec<_>>(),
         [(0, Kind::Other, "bare"), (2, Kind::Prompt, "fine")]
     );
-    assert!(
-        docs.iter()
-            .all(|d| d.session == Some(SessionId::from("s-1")))
-    );
+    assert!(docs.iter().all(|d| d.session == Some(session("s-1"))));
 }
 
 #[test]

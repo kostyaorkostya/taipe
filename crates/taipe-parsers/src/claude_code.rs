@@ -6,7 +6,7 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use taipe_core::index::{Bump, DocId, DocRef, KeyRef, Kind, Parser, Timestamp};
-use taipe_core::log::{Entry, Kept, Lsn};
+use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
 use crate::walk::Text;
 
@@ -135,6 +135,7 @@ struct RecordDocs<'b> {
     lsn: Lsn,
     key: KeyRef<'b>,
     ts: Option<Timestamp>,
+    harness: &'b Harness,
     session: Option<&'b str>,
     agent: Option<&'b str>,
 }
@@ -175,6 +176,7 @@ impl<'b> RecordDocs<'b> {
                 |uuid| KeyRef::Record(uuid.keep(arena)),
             ),
             ts: record.timestamp.as_deref().and_then(timestamp),
+            harness: &entry.harness,
             session: record.session.as_ref().map(|session| session.keep(arena)),
             agent: record.agent.as_ref().map(|agent| agent.keep(arena)),
         }
@@ -188,6 +190,7 @@ impl<'b> RecordDocs<'b> {
             },
             key: self.key,
             ts: self.ts,
+            harness: self.harness,
             session: self.session,
             agent: self.agent,
             kind,
@@ -394,6 +397,7 @@ fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
             digest: entry.digest,
         },
         ts: None,
+        harness: &entry.harness,
         session: None,
         agent: None,
         kind: Kind::Other,

@@ -518,6 +518,24 @@ mod tests {
         ) -> Result<Vec<Doc>, StorageError> {
             self.index.scan(after, upto, limit)
         }
+
+        fn session(
+            &self,
+            handle: crate::index::SessionHandle,
+        ) -> Result<Option<crate::index::SessionRow>, StorageError> {
+            self.index.session(handle)
+        }
+
+        fn subagent(
+            &self,
+            handle: crate::index::SubagentHandle,
+        ) -> Result<Option<crate::index::SubagentRow>, StorageError> {
+            self.index.subagent(handle)
+        }
+
+        fn unnamed(&self) -> Result<crate::index::Unnamed, StorageError> {
+            self.index.unnamed()
+        }
     }
 
     impl IndexWrite for Applying<'_> {

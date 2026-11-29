@@ -8,7 +8,7 @@ mod trigram;
 mod verify;
 mod watch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub use bumpalo::Bump;
@@ -23,7 +23,7 @@ pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
 
-/// Longest session, agent, tool or call id a doc holds, in bytes; longer
+/// Longest session, agent, tool or call id a parser gives, in bytes; longer
 /// ones are cut at a character boundary.
 pub const MAX_ID_BYTES: usize = 128;
 
@@ -79,6 +79,77 @@ pub trait IndexRead {
             .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
             .map(|doc| (doc.id, doc.tool)))
     }
+
+    /// Returns what the session's handle was derived from, if the index
+    /// holds a row for it.
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError>;
+
+    /// Returns what the subagent's handle was derived from, if the index
+    /// holds a row for it.
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError>;
+
+    /// Returns every session and subagent the index holds a row for that no
+    /// doc names, read from one state of the index.
+    fn unnamed(&self) -> Result<Unnamed, StorageError>;
+
+    /// Returns up to `limit` of the sessions that docs name whose handles
+    /// start with `prefix`, in handle order.
+    fn sessions_starting(
+        &self,
+        prefix: &HandlePrefix,
+        limit: usize,
+    ) -> Result<Vec<SessionHandle>, StorageError> {
+        Ok(named(self)?
+            .0
+            .into_iter()
+            .filter(|handle| prefix.matches(&handle.0))
+            .take(limit)
+            .collect())
+    }
+
+    /// Returns `handle` as printed among the sessions that docs name.
+    fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
+        let (sessions, _) = named(self)?;
+        Ok(Printed::handle(
+            &handle.0,
+            sessions.into_iter().map(|session| session.0),
+        ))
+    }
+
+    /// Returns `handle` as printed among the subagents that docs name.
+    fn printed_subagent(&self, handle: SubagentHandle) -> Result<Printed, StorageError> {
+        let (_, subagents) = named(self)?;
+        Ok(Printed::handle(
+            &handle.0,
+            subagents.into_iter().map(|subagent| subagent.0),
+        ))
+    }
+
+    /// Returns the newest doc of `session` in the time orders.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if no doc names `session`, as well as if the
+    /// store fails.
+    fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
+        self.scan(None, Lsn::MAX, usize::MAX)?
+            .into_iter()
+            .filter(|doc| doc.session == Some(session))
+            .max_by_key(|doc| (doc.ts.unwrap_or(Timestamp(i64::MIN)), doc.id))
+            .ok_or_else(|| StorageError::new("no doc names the session"))
+    }
+}
+
+/// Returns the sessions and the subagents that `index`'s docs name, each in
+/// handle order.
+fn named<I: IndexRead + ?Sized>(
+    index: &I,
+) -> Result<(BTreeSet<SessionHandle>, BTreeSet<SubagentHandle>), StorageError> {
+    let docs = index.scan(None, Lsn::MAX, usize::MAX)?;
+    Ok((
+        docs.iter().filter_map(|doc| doc.session).collect(),
+        docs.iter().filter_map(|doc| doc.subagent).collect(),
+    ))
 }
 
 /// Reads what [`IndexRead::docs_of`] returns through `index`'s other
@@ -93,7 +164,11 @@ pub fn docs_of<I: IndexRead + ?Sized>(
 ) -> Result<Vec<Option<Vec<DocMeta>>>, StorageError> {
     entries
         .iter()
-        .map(|&entry| Ok(held(index, entry)?.map(|docs| docs.iter().map(Doc::meta).collect())))
+        .map(|&entry| {
+            held(index, entry)?
+                .map(|docs| docs.iter().map(|doc| doc.meta(index)).collect())
+                .transpose()
+        })
         .collect()
 }
 
@@ -241,16 +316,6 @@ pub struct DocId {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Timestamp(pub i64);
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SessionId(pub String);
-
-impl From<&str> for SessionId {
-    fn from(id: &str) -> Self {
-        Self(id.to_owned())
-    }
-}
-
 #[derive(
     Clone,
     Copy,
@@ -377,8 +442,9 @@ pub struct Doc {
     pub id: DocId,
     pub key: DocKey,
     pub ts: Option<Timestamp>,
-    pub session: Option<SessionId>,
-    pub agent: Option<String>,
+    pub session: Option<SessionHandle>,
+    /// Only on a doc with a session.
+    pub subagent: Option<SubagentHandle>,
     pub kind: Kind,
     pub tool: Option<String>,
     /// The harness's id for a tool invocation, on [`Kind::ToolCall`] and
@@ -388,14 +454,15 @@ pub struct Doc {
     pub truncated: bool,
 }
 
-/// A [`Doc`] as [`IndexRead::docs_of`] returns it: without its key, and
-/// with the length of its text, in bytes, in place of the text.
+/// A [`Doc`] as [`IndexRead::docs_of`] returns it: without its key, with
+/// its handles as printed, and with the length of its text, in bytes, in
+/// place of the text.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DocMeta {
     pub id: DocId,
     pub ts: Option<Timestamp>,
-    pub session: Option<SessionId>,
-    pub agent: Option<String>,
+    pub session: Option<Printed>,
+    pub subagent: Option<Printed>,
     pub kind: Kind,
     pub tool: Option<String>,
     pub call: Option<String>,
@@ -403,45 +470,43 @@ pub struct DocMeta {
 }
 
 impl Doc {
-    #[must_use]
-    pub fn meta(&self) -> DocMeta {
-        DocMeta {
+    /// Returns the doc as [`IndexRead::docs_of`] gives it, its handles
+    /// printed among those of `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `index` does.
+    pub fn meta<I: IndexRead + ?Sized>(&self, index: &I) -> Result<DocMeta, StorageError> {
+        Ok(DocMeta {
             id: self.id,
             ts: self.ts,
-            session: self.session.clone(),
-            agent: self.agent.clone(),
+            session: self
+                .session
+                .map(|session| index.printed_session(session))
+                .transpose()?,
+            subagent: self
+                .subagent
+                .map(|subagent| index.printed_subagent(subagent))
+                .transpose()?,
             kind: self.kind,
             tool: self.tool.clone(),
             call: self.call.clone(),
             len: self.text.len(),
-        }
-    }
-
-    #[must_use]
-    pub fn view(&self) -> DocRef<'_> {
-        DocRef {
-            id: self.id,
-            key: self.key.view(),
-            ts: self.ts,
-            session: self.session.as_ref().map(|session| session.0.as_str()),
-            agent: self.agent.as_deref(),
-            kind: self.kind,
-            tool: self.tool.as_deref(),
-            call: self.call.as_deref(),
-            text: &self.text,
-            truncated: self.truncated,
-        }
+        })
     }
 }
 
-/// A [`Doc`] as a parser makes it: borrowing from its entry where the bytes
-/// are there as they are, and from the batch's arena where they had to be
-/// rewritten, so that parsing a batch makes no allocations per doc.
+/// A doc as a parser makes it, naming its session and subagent by the ids
+/// the agent gave them: borrowing from its entry where the bytes are there
+/// as they are, and from the batch's arena where they had to be rewritten,
+/// so that parsing a batch makes no allocations per doc.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DocRef<'b> {
     pub id: DocId,
     pub key: KeyRef<'b>,
     pub ts: Option<Timestamp>,
+    /// Of the entry the doc was parsed from.
+    pub harness: &'b Harness,
     pub session: Option<&'b str>,
     pub agent: Option<&'b str>,
     pub kind: Kind,
@@ -452,14 +517,17 @@ pub struct DocRef<'b> {
 }
 
 impl DocRef<'_> {
+    /// Returns the doc as the index of `topic` holds it, its ids replaced by
+    /// their handles; a doc without a session has no subagent.
     #[must_use]
-    pub fn to_doc(&self) -> Doc {
+    pub fn to_doc(&self, topic: TopicId) -> Doc {
+        let (session, subagent) = self.handles(topic);
         Doc {
             id: self.id,
             key: self.key.to_key(),
             ts: self.ts,
-            session: self.session.map(SessionId::from),
-            agent: self.agent.map(str::to_owned),
+            session,
+            subagent,
             kind: self.kind,
             tool: self.tool.map(str::to_owned),
             call: self.call.map(str::to_owned),
@@ -467,6 +535,72 @@ impl DocRef<'_> {
             truncated: self.truncated,
         }
     }
+
+    /// Returns the rows of the doc's session and subagent in the index of
+    /// `topic`, which the doc makes there unless it is a copy.
+    #[must_use]
+    pub fn rows(&self, topic: TopicId) -> Rows {
+        let (session, subagent) = self.handles(topic);
+        Rows {
+            session: session.zip(self.session).map(|(handle, session)| {
+                let row = SessionRow {
+                    harness: self.harness.clone(),
+                    session: session.to_owned(),
+                };
+                (handle, row)
+            }),
+            subagent: subagent
+                .zip(session.zip(self.agent))
+                .map(|(handle, (session, agent))| {
+                    let row = SubagentRow {
+                        session,
+                        agent: agent.to_owned(),
+                    };
+                    (handle, row)
+                }),
+        }
+    }
+
+    fn handles(&self, topic: TopicId) -> (Option<SessionHandle>, Option<SubagentHandle>) {
+        let Some(session) = self.session else {
+            return (None, None);
+        };
+        (
+            Some(SessionHandle::derive(topic, self.harness, session)),
+            self.agent
+                .map(|agent| SubagentHandle::derive(topic, self.harness, session, agent)),
+        )
+    }
+}
+
+/// What a session's handle is derived from, but its topic.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SessionRow {
+    pub harness: Harness,
+    /// The id the agent gave the session.
+    pub session: String,
+}
+
+/// What a subagent's handle is derived from, but its topic and harness.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SubagentRow {
+    pub session: SessionHandle,
+    /// The id the agent gave the subagent.
+    pub agent: String,
+}
+
+/// The rows a doc names, each with its handle.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Rows {
+    pub session: Option<(SessionHandle, SessionRow)>,
+    pub subagent: Option<(SubagentHandle, SubagentRow)>,
+}
+
+/// The rows of an index that no doc names.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Unnamed {
+    pub sessions: Vec<SessionHandle>,
+    pub subagents: Vec<SubagentHandle>,
 }
 
 /// Turns one entry into docs. Depends on nothing but the entry, so an index

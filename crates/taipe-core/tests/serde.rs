@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use taipe_core::index::{Checkpoint, DocId, Kind, SessionId, Timestamp};
+use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Lsn, StreamId};
 use taipe_core::search::{
     After, Collapse, Cursor, EntryRef, Filter, Hit, Order, Page, Query, Snippet, TimeKey,
@@ -82,8 +82,8 @@ fn queries_survive_a_round_trip() {
             exclude: vec!["panic".to_owned()],
             filter: Filter {
                 time: Some(Timestamp(1)..Timestamp(2)),
-                sessions: vec![SessionId::from("s-1")],
-                exclude_sessions: vec![SessionId::from("s-2")],
+                sessions: vec!["0D54".parse().unwrap()],
+                exclude_sessions: vec!["f".repeat(32).parse().unwrap()],
                 kinds: vec![Kind::Prompt, Kind::ToolOutput, Kind::Other],
                 tools: vec!["Bash".to_owned()],
             },
@@ -112,8 +112,8 @@ fn pages_survive_a_round_trip() {
             len: 4,
             truncated: true,
             ts: Some(Timestamp(-5)),
-            session: Some(SessionId::from("s-1")),
-            agent: Some("a-1".to_owned()),
+            session: Some(Printed("0d54d8fc".to_owned())),
+            subagent: Some(Printed("e9adc2234b".to_owned())),
             kind: Kind::ToolCall,
             tool: Some("mcp__server__tool".to_owned()),
             call: Some("toolu_01".to_owned()),

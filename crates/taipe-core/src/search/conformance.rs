@@ -10,9 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::{After, Collapse, Cursor, Filter, Interrupt, Order, Page, Query, Search, SearchError};
-use crate::index::conformance::{HEADER, apply, checkpoint, doc};
-use crate::index::{Doc, IndexWrite, Kind, MAX_ID_BYTES, SessionId, Timestamp};
+use super::{
+    After, Ambiguous, Candidate, Collapse, Cursor, Filter, Input, Interrupt, MAX_CANDIDATES, Order,
+    Page, Query, SNIPPET_BYTES, Search, SearchError,
+};
+use crate::index::conformance::{HEADER, Parsed, apply, checkpoint, doc, harness};
+use crate::index::{HandlePrefix, IndexWrite, Kind, Printed, SessionHandle, Timestamp};
 use crate::log::{Digest, Lsn};
 
 /// An index that searches itself.
@@ -35,7 +38,12 @@ macro_rules! search_conformance {
             time_orders_page_to_exhaustion,
             relevance_ranks_and_pages,
             collapse_keeps_one_hit_per_session,
+            a_session_prefix_of_any_length_resolves,
+            an_ambiguous_prefix_offers_at_most_five_sessions,
+            an_unknown_prefix_is_stale,
+            the_first_input_that_fails_is_named,
             hits_carry_their_doc_and_entry,
+            hits_carry_their_handles_as_printed,
             later_pages_see_the_index_as_the_first,
             cursors_go_stale_with_the_index,
             cursors_belong_to_their_order,
@@ -54,20 +62,34 @@ macro_rules! search_conformance {
     };
 }
 
-fn text(lsn: u64, text: &str) -> Doc {
+fn text(lsn: u64, text: &str) -> Parsed {
     doc(lsn, 0, &format!("r{lsn}"), text)
 }
 
-fn dated(lsn: u64, ts: Option<i64>, session: Option<&str>, text: &str) -> Doc {
-    Doc {
+fn dated(lsn: u64, ts: Option<i64>, session: Option<&str>, text: &str) -> Parsed {
+    Parsed {
         ts: ts.map(Timestamp),
-        session: session.map(SessionId::from),
+        session: session.map(str::to_owned),
         ..self::text(lsn, text)
     }
 }
 
+fn handle(session: &str) -> SessionHandle {
+    SessionHandle::derive(HEADER.topic, &harness(), session)
+}
+
+/// Returns the first `digits` of `session`'s handle, as a search names it.
+fn prefix(session: &str, digits: usize) -> HandlePrefix {
+    hex::encode(handle(session).0)[..digits].parse().unwrap()
+}
+
+/// Returns the whole of `session`'s handle, as a search names it.
+fn whole(session: &str) -> HandlePrefix {
+    prefix(session, 32)
+}
+
 /// Resets `index` and applies `docs`, up to the last doc's LSN.
-fn load(index: &mut dyn Searchable, docs: &[Doc]) {
+fn load(index: &mut dyn Searchable, docs: &[Parsed]) {
     index.reset(HEADER).expect("reset");
     let upto = docs.last().map_or(1, |doc| doc.id.lsn.0);
     apply(index, upto, docs);
@@ -217,13 +239,13 @@ pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
     assert!(matches!(
         refused(&Query {
             filter: Filter {
-                sessions: vec![SessionId("s".repeat(MAX_ID_BYTES + 1))],
+                exclude_sessions: vec![whole("s"); super::MAX_LISTED + 1],
                 ..Filter::default()
             },
             ..Query::default()
         }),
-        SearchError::TooLong {
-            list: "sessions",
+        SearchError::TooMany {
+            list: "excluded sessions",
             ..
         }
     ));
@@ -262,7 +284,7 @@ pub fn no_terms_lists_newest_first(index: &mut dyn Searchable) {
 }
 
 pub fn filters_narrow(index: &mut dyn Searchable) {
-    let tool = |lsn, kind, tool: Option<&str>, session| Doc {
+    let tool = |lsn, kind, tool: Option<&str>, session| Parsed {
         kind,
         tool: tool.map(str::to_owned),
         ..dated(lsn, Some(i64::try_from(lsn).unwrap() * 10), session, "text")
@@ -295,14 +317,14 @@ pub fn filters_narrow(index: &mut dyn Searchable) {
     );
     assert_eq!(
         filtered(Filter {
-            sessions: vec!["s1".into()],
+            sessions: vec![whole("s1")],
             ..Filter::default()
         }),
         [1, 2]
     );
     assert_eq!(
         filtered(Filter {
-            exclude_sessions: vec!["s1".into()],
+            exclude_sessions: vec![prefix("s1", 8)],
             ..Filter::default()
         }),
         [3, 4, 5]
@@ -323,7 +345,7 @@ pub fn filters_narrow(index: &mut dyn Searchable) {
     );
     assert_eq!(
         filtered(Filter {
-            sessions: vec!["s2".into()],
+            sessions: vec![prefix("s2", 3)],
             kinds: vec![Kind::ToolCall],
             ..Filter::default()
         }),
@@ -331,7 +353,7 @@ pub fn filters_narrow(index: &mut dyn Searchable) {
     );
 }
 
-fn timeline() -> Vec<Doc> {
+fn timeline() -> Vec<Parsed> {
     vec![
         dated(1, Some(50), None, "event"),
         dated(2, None, None, "event"),
@@ -467,15 +489,302 @@ pub fn collapse_keeps_one_hit_per_session(index: &mut dyn Searchable) {
     }
 }
 
+fn sessions_query(sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>) -> Query {
+    Query {
+        filter: Filter {
+            sessions,
+            exclude_sessions,
+            ..Filter::default()
+        },
+        ..Query::default()
+    }
+}
+
+/// Returns `count` session names whose handles start with `digit`, none
+/// of them in `taken`.
+fn starting_with(digit: char, count: usize, taken: &[String]) -> Vec<String> {
+    (0..)
+        .map(|i| format!("s{i}"))
+        .filter(|name| hex::encode(handle(name).0).starts_with(digit) && !taken.contains(name))
+        .take(count)
+        .collect()
+}
+
+/// Loads two docs for each of seven sessions whose handles start with `0`
+/// and two that start with `1`, the later doc of each its newest, and
+/// returns the sessions' names.
+fn crowded(index: &mut dyn Searchable) -> (Vec<String>, Vec<String>) {
+    let zeros = starting_with('0', 7, &[]);
+    let ones = starting_with('1', 2, &[]);
+    let mut docs = Vec::new();
+    for (i, session) in (0..).zip(zeros.iter().chain(&ones)) {
+        docs.push(dated(
+            2 * i + 1,
+            Some(100 - i64::try_from(i).unwrap()),
+            Some(session),
+            "old",
+        ));
+        let newest = if i == 0 {
+            "é".repeat(SNIPPET_BYTES)
+        } else {
+            format!("newest of {session}")
+        };
+        docs.push(dated(2 * i + 2, Some(200), Some(session), &newest));
+    }
+    load(index, &docs);
+    (zeros, ones)
+}
+
+pub fn a_session_prefix_of_any_length_resolves(index: &mut dyn Searchable) {
+    let (zeros, ones) = crowded(index);
+    let all: Vec<&String> = zeros.iter().chain(&ones).collect();
+    for (i, session) in (0..).zip(&all) {
+        let digits = hex::encode(handle(session).0);
+        for len in 1..=32 {
+            let shared = all
+                .iter()
+                .filter(|other| hex::encode(handle(other).0).starts_with(&digits[..len]))
+                .count();
+            let mut query = sessions_query(vec![prefix(session, len)], Vec::new());
+            let searched = index.search(&query, &Interrupt::NEVER);
+            if shared == 1 {
+                assert_eq!(
+                    lsns(&searched.expect("search")),
+                    [2 * i + 2, 2 * i + 1],
+                    "{session} {len}"
+                );
+                query.filter.sessions[0] = digits[..len].to_ascii_uppercase().parse().unwrap();
+                assert_eq!(
+                    lsns(&index.search(&query, &Interrupt::NEVER).unwrap()),
+                    [2 * i + 2, 2 * i + 1]
+                );
+                let excluded = sessions_query(Vec::new(), vec![prefix(session, len)]);
+                let rest = found(index, &excluded);
+                assert_eq!(rest.len(), 2 * all.len() - 2);
+                assert!(!rest.contains(&(2 * i + 1)));
+            } else {
+                assert!(
+                    matches!(searched, Err(SearchError::Ambiguous(_))),
+                    "{session} {len}: {searched:?}"
+                );
+            }
+        }
+    }
+}
+
+pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchable) {
+    let (zeros, ones) = crowded(index);
+    let ambiguous = |query: &Query| match index.search(query, &Interrupt::NEVER) {
+        Err(SearchError::Ambiguous(ambiguous)) => ambiguous,
+        other => panic!("{query:?}: {other:?}"),
+    };
+    let in_order = |names: &[String]| {
+        let mut handles: Vec<(SessionHandle, String)> = names
+            .iter()
+            .map(|name| (handle(name), name.clone()))
+            .collect();
+        handles.sort_unstable();
+        handles
+    };
+    let offered = |ambiguous: &Ambiguous| -> Vec<Printed> {
+        ambiguous
+            .candidates
+            .iter()
+            .map(|candidate| candidate.handle.clone())
+            .collect()
+    };
+    let printed = |name: &String| index.printed_session(handle(name)).unwrap();
+    let zero = ambiguous(&sessions_query(vec!["0".parse().unwrap()], Vec::new()));
+    assert_eq!(zero.input, Input::Session(0));
+    assert!(zero.more);
+    let first: Vec<Printed> = in_order(&zeros)
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|(_, name)| printed(name))
+        .collect();
+    assert_eq!(offered(&zero), first);
+    let one = ambiguous(&sessions_query(Vec::new(), vec!["1".parse().unwrap()]));
+    assert_eq!(one.input, Input::ExcludedSession(0));
+    assert!(!one.more);
+    let both: Vec<Printed> = in_order(&ones)
+        .iter()
+        .map(|(_, name)| printed(name))
+        .collect();
+    assert_eq!(offered(&one), both);
+    let newest = |name: &String| {
+        let candidate = zero
+            .candidates
+            .iter()
+            .chain(&one.candidates)
+            .find(|candidate| candidate.handle == printed(name));
+        candidate.cloned()
+    };
+    for (i, name) in (0..).zip(zeros.iter().chain(&ones)) {
+        let Some(candidate) = newest(name) else {
+            continue;
+        };
+        let text = if i == 0 {
+            "é".repeat(SNIPPET_BYTES / 2)
+        } else {
+            format!("newest of {name}")
+        };
+        let len = if i == 0 {
+            2 * SNIPPET_BYTES
+        } else {
+            text.len()
+        };
+        assert_eq!(
+            candidate,
+            Candidate {
+                handle: printed(name),
+                ts: Some(Timestamp(200)),
+                kind: Kind::Other,
+                text,
+                len: len as u64,
+            }
+        );
+    }
+}
+
+pub fn an_unknown_prefix_is_stale(index: &mut dyn Searchable) {
+    let (zeros, _) = crowded(index);
+    let unknown: HandlePrefix = "2".parse().unwrap();
+    let refused = |query: &Query| index.search(query, &Interrupt::NEVER).expect_err("refused");
+    assert!(matches!(
+        refused(&sessions_query(
+            vec![whole(&zeros[0]), unknown.clone()],
+            Vec::new()
+        )),
+        SearchError::UnknownSession(Input::Session(1))
+    ));
+    assert!(matches!(
+        refused(&sessions_query(Vec::new(), vec![unknown.clone()])),
+        SearchError::UnknownSession(Input::ExcludedSession(0))
+    ));
+    let gone = whole("never loaded");
+    assert!(matches!(
+        refused(&sessions_query(vec![gone], Vec::new())),
+        SearchError::UnknownSession(Input::Session(0))
+    ));
+    index.rewind(Lsn(2)).unwrap();
+    assert!(matches!(
+        index
+            .search(
+                &sessions_query(vec![whole(&zeros[1])], Vec::new()),
+                &Interrupt::NEVER
+            )
+            .expect_err("refused"),
+        SearchError::UnknownSession(Input::Session(0))
+    ));
+}
+
+pub fn the_first_input_that_fails_is_named(index: &mut dyn Searchable) {
+    let (zeros, _) = crowded(index);
+    let ambiguous: HandlePrefix = "0".parse().unwrap();
+    let unknown: HandlePrefix = "2".parse().unwrap();
+    let known = whole(&zeros[0]);
+    let refused = |query: &Query| index.search(query, &Interrupt::NEVER).expect_err("refused");
+    assert!(matches!(
+        refused(&sessions_query(
+            vec![ambiguous.clone()],
+            vec![unknown.clone()]
+        )),
+        SearchError::Ambiguous(Ambiguous {
+            input: Input::Session(0),
+            ..
+        })
+    ));
+    assert!(matches!(
+        refused(&sessions_query(
+            vec![known.clone()],
+            vec![known.clone(), unknown.clone(), ambiguous.clone()]
+        )),
+        SearchError::UnknownSession(Input::ExcludedSession(1))
+    ));
+    let first = index
+        .search(
+            &Query {
+                order: Order::Oldest,
+                limit: 1,
+                ..Query::default()
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    let forged = Cursor {
+        at: crate::index::Checkpoint {
+            lsn: Lsn(5),
+            topic_chain: Digest::of(b"forged"),
+        },
+        ..first.next.expect("more pages")
+    };
+    let stale = Query {
+        order: Order::Oldest,
+        after: Some(forged),
+        ..sessions_query(vec![unknown], Vec::new())
+    };
+    assert!(matches!(
+        refused(&stale),
+        SearchError::UnknownSession(Input::Session(0))
+    ));
+    assert!(matches!(
+        refused(&Query {
+            filter: Filter::default(),
+            ..stale
+        }),
+        SearchError::StaleCursor(Lsn(5))
+    ));
+}
+
+pub fn hits_carry_their_handles_as_printed(index: &mut dyn Searchable) {
+    let zeros = starting_with('0', 2, &[]);
+    let docs = [
+        dated(1, Some(1), Some(&zeros[0]), "text").of(&zeros[0], Some("a")),
+        dated(2, Some(2), Some(&zeros[1]), "text"),
+        dated(3, Some(3), None, "text"),
+    ];
+    load(index, &docs);
+    let page = index
+        .search(
+            &Query {
+                order: Order::Oldest,
+                ..query(&["text"])
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    let printed = |name: &str| {
+        let others = zeros.iter().map(|other| handle(other).0);
+        Some(Printed::handle(&handle(name).0, others))
+    };
+    let [one, two, three] = &page.hits[..] else {
+        panic!("three hits, got {:?}", page.hits);
+    };
+    assert_eq!(one.session, printed(&zeros[0]));
+    let subagent = crate::index::SubagentHandle::derive(HEADER.topic, &harness(), &zeros[0], "a");
+    assert_eq!(
+        one.subagent,
+        Some(Printed(hex::encode(subagent.0)[..8].to_owned()))
+    );
+    assert_eq!(
+        (two.session.clone(), two.subagent.clone()),
+        (printed(&zeros[1]), None)
+    );
+    assert_eq!(
+        (three.session.clone(), three.subagent.clone()),
+        (None, None)
+    );
+}
+
 pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     index.reset(HEADER).unwrap();
-    let call = Doc {
+    let call = Parsed {
         kind: Kind::ToolCall,
         tool: Some("Bash".to_owned()),
         call: Some("toolu_1".to_owned()),
         ..dated(2, Some(7), Some("s"), "run the tests")
     };
-    let output = Doc {
+    let output = Parsed {
         kind: Kind::ToolOutput,
         call: Some("toolu_1".to_owned()),
         ..dated(4, Some(8), Some("s"), "tests passed")
@@ -499,7 +808,11 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     assert_eq!(first.entry.topic_chain, checkpoint(2).topic_chain);
     assert_eq!(first.text, Digest::of(b"run the tests"));
     assert_eq!(first.ts, Some(Timestamp(7)));
-    assert_eq!(first.session, Some(SessionId::from("s")));
+    assert_eq!(
+        first.session,
+        Some(Printed(hex::encode(handle("s").0)[..8].to_owned()))
+    );
+    assert_eq!(first.subagent, None);
     assert_eq!(first.kind, Kind::ToolCall);
     assert_eq!(first.tool.as_deref(), Some("Bash"));
     assert_eq!(first.snippet.text, "run the tests");
@@ -632,7 +945,7 @@ pub fn cursors_belong_to_their_order(index: &mut dyn Searchable) {
 const MANY: u64 = 300;
 
 /// [`MANY`] docs that all hold "needle".
-fn needles() -> Vec<Doc> {
+fn needles() -> Vec<Parsed> {
     (1..=MANY)
         .map(|lsn| text(lsn, &format!("needle {lsn}")))
         .collect()

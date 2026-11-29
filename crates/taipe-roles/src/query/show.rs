@@ -28,7 +28,7 @@ impl Cost {
     fn doc(doc: &DocMeta) -> usize {
         let names = [
             doc.session.as_ref().map(|session| session.0.as_str()),
-            doc.agent.as_deref(),
+            doc.subagent.as_ref().map(|subagent| subagent.0.as_str()),
             doc.tool.as_deref(),
             doc.call.as_deref(),
         ];
@@ -309,7 +309,7 @@ impl Around {
                 digest,
                 ts: doc.ts,
                 session: doc.session.clone(),
-                agent: doc.agent.clone(),
+                subagent: doc.subagent.clone(),
                 tool: doc.tool.clone(),
                 call: doc.call.clone(),
                 text,

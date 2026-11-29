@@ -23,8 +23,8 @@ pub use show::{
 };
 
 use crate::index::{
-    Checkpoint, DocId, Kind, MAX_ID_BYTES, NulInTerm, Printed, SessionId, Timestamp, UnknownName,
-    VariantArray,
+    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp,
+    UnknownName, VariantArray,
 };
 use crate::log::{Digest, Lsn, StorageError};
 
@@ -52,7 +52,8 @@ pub const MAX_TERMS: usize = 16;
 /// Longest term or excluded term, in bytes.
 pub const MAX_TERM_BYTES: usize = 256;
 /// Most items in each of a query's lists of sessions, excluded sessions and
-/// tools, each at most [`MAX_ID_BYTES`](crate::index::MAX_ID_BYTES) long.
+/// tools; a tool is at most [`MAX_ID_BYTES`](crate::index::MAX_ID_BYTES)
+/// long.
 pub const MAX_LISTED: usize = 32;
 /// Largest [`Query::limit`].
 pub const MAX_LIMIT: u16 = 40;
@@ -122,21 +123,10 @@ impl<C> Query<C> {
                 return Err(SearchError::TooMany { list, len, max });
             }
         }
-        let session = |session: &SessionId| session.0.len();
         check_lengths(
             "terms",
             self.terms.iter().chain(&self.exclude).map(String::len),
             MAX_TERM_BYTES,
-        )?;
-        check_lengths(
-            "sessions",
-            filter.sessions.iter().map(session),
-            MAX_ID_BYTES,
-        )?;
-        check_lengths(
-            "excluded sessions",
-            filter.exclude_sessions.iter().map(session),
-            MAX_ID_BYTES,
         )?;
         check_lengths("tools", filter.tools.iter().map(String::len), MAX_ID_BYTES)?;
         for term in self.terms.iter().chain(&self.exclude) {
@@ -180,8 +170,10 @@ pub struct EntryRef {
 pub struct Filter {
     /// Docs without a time never pass a time filter.
     pub time: Option<Range<Timestamp>>,
-    pub sessions: Vec<SessionId>,
-    pub exclude_sessions: Vec<SessionId>,
+    /// Each names the one session the index holds whose handle starts with
+    /// it.
+    pub sessions: Vec<HandlePrefix>,
+    pub exclude_sessions: Vec<HandlePrefix>,
     pub kinds: Vec<Kind>,
     pub tools: Vec<String>,
 }
@@ -244,8 +236,8 @@ pub struct Hit {
     /// Whether the text comes from a stub and lacks the line's middle.
     pub truncated: bool,
     pub ts: Option<Timestamp>,
-    pub session: Option<SessionId>,
-    pub agent: Option<String>,
+    pub session: Option<Printed>,
+    pub subagent: Option<Printed>,
     pub kind: Kind,
     pub tool: Option<String>,
     pub call: Option<String>,
@@ -365,6 +357,10 @@ pub enum SearchError {
     StaleCursor(Lsn),
     #[error("cursor is for another order")]
     CursorOrder,
+    #[error("no session starts with {0:?}")]
+    UnknownSession(Input),
+    #[error("more than one session starts with {:?}", .0.input)]
+    Ambiguous(Ambiguous),
     #[error("the search was stopped: its deadline passed or it was cancelled")]
     Interrupted,
     #[error(transparent)]

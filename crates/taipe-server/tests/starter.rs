@@ -1488,7 +1488,19 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     assert!(ok, "{err}");
     let first = found.lines().next().unwrap();
     assert!(
-        first.contains("prompt  2026-11-09T10:01:00Z  session s-1"),
+        first.contains("prompt  2026-11-09T10:01:00Z  session "),
+        "{found}"
+    );
+    let handle = first
+        .split("  session ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap();
+    assert_eq!(handle.len(), 8, "{found}");
+    assert!(
+        handle
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
         "{found}"
     );
     assert!(
@@ -1515,7 +1527,7 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     );
     assert!(shown.contains(&format!("> {named}")), "{shown}");
 
-    let (ok, session, err) = query_cli(&mut dial, &["session", "s-1", "--json"]);
+    let (ok, session, err) = query_cli(&mut dial, &["session", &handle[..3], "--json"]);
     assert!(ok, "{err}");
     let session = json(session);
     let listed: Vec<&str> = session["hits"]

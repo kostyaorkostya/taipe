@@ -171,6 +171,8 @@ impl SearchError {
             Self::NotIndexed => Ok(Answer::NotIndexed),
             Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
             Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale(Some(Input::After))),
+            Self::UnknownSession(input) => Ok(Answer::Stale(Some(input))),
+            Self::Ambiguous(ambiguous) => Ok(Answer::Ambiguous(ambiguous)),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
             Self::Interrupted => Err(Plain::Deadline),
         }
@@ -271,6 +273,8 @@ impl From<search::SearchError> for SearchError {
         match error {
             search::SearchError::StaleCursor(lsn) => Self::StaleCursor(lsn),
             search::SearchError::CursorOrder => Self::CursorOrder,
+            search::SearchError::UnknownSession(input) => Self::UnknownSession(input),
+            search::SearchError::Ambiguous(ambiguous) => Self::Ambiguous(ambiguous),
             search::SearchError::Interrupted => Self::Interrupted,
             search::SearchError::Storage(error) => Self::Read(error.into()),
             invalid => Self::Invalid(invalid.to_string()),
@@ -281,8 +285,17 @@ impl From<search::SearchError> for SearchError {
 #[cfg(test)]
 mod tests {
     use taipe_core::log::Lsn;
+    use taipe_core::search::Ambiguous;
 
     use super::*;
+
+    fn ambiguous() -> Ambiguous {
+        Ambiguous {
+            input: Input::Session(1),
+            candidates: Vec::new(),
+            more: true,
+        }
+    }
 
     #[test]
     fn a_search_error_answers_with_its_failure_macd_or_plain() {
@@ -305,6 +318,14 @@ mod tests {
             (
                 SearchError::Invalid("why".to_owned()),
                 Ok(Answer::Invalid("why".to_owned())),
+            ),
+            (
+                SearchError::UnknownSession(Input::ExcludedSession(2)),
+                Ok(Answer::Stale(Some(Input::ExcludedSession(2)))),
+            ),
+            (
+                SearchError::Ambiguous(ambiguous()),
+                Ok(Answer::Ambiguous(ambiguous())),
             ),
             (SearchError::Interrupted, Err(Plain::Deadline)),
         ] {

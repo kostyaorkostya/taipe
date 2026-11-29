@@ -57,6 +57,7 @@ pub(crate) fn skipped(entry: &Entry) -> DocRef<'_> {
             digest: entry.digest,
         },
         ts: None,
+        harness: &entry.harness,
         session: None,
         agent: None,
         kind: Kind::Other,

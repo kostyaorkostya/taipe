@@ -5,8 +5,10 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use proptest::prelude::*;
+use taipe_core::index::conformance::Parsed;
 use taipe_core::index::{
-    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexWrite, Kind, MemoryIndex,
+    Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, HandlePrefix, Header, IndexRead, IndexWrite,
+    Kind, MemoryIndex, Printed, SessionHandle, SessionRow, SubagentHandle, SubagentRow, Unnamed,
 };
 use taipe_core::log::conformance::RedactSecret;
 use taipe_core::log::section::{self, RestoreError};
@@ -350,6 +352,9 @@ struct DocSpec {
     call: Option<u8>,
     tool: Option<u8>,
     text: Vec<u8>,
+    harness: usize,
+    session: Option<u8>,
+    agent: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -368,14 +373,24 @@ fn doc_spec() -> impl Strategy<Value = DocSpec> {
         prop::option::of(0..2u8),
         prop::option::of(0..2u8),
         prop::collection::vec(prop::sample::select(b"xyz".to_vec()), 0..4),
+        (
+            0..HARNESSES.len(),
+            prop::option::of(0..4u8),
+            prop::option::of(0..3u8),
+        ),
     )
-        .prop_map(|(key, kind, call, tool, text)| DocSpec {
-            key,
-            kind,
-            call,
-            tool,
-            text,
-        })
+        .prop_map(
+            |(key, kind, call, tool, text, (harness, session, agent))| DocSpec {
+                key,
+                kind,
+                call,
+                tool,
+                text,
+                harness,
+                session,
+                agent,
+            },
+        )
 }
 
 fn index_op() -> impl Strategy<Value = IndexOp> {
@@ -387,7 +402,7 @@ fn index_op() -> impl Strategy<Value = IndexOp> {
     ]
 }
 
-fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Doc {
+fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Parsed {
     let key = if spec.key < 36 {
         DocKey::Record(format!("k{}", spec.key))
     } else {
@@ -396,12 +411,13 @@ fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Doc {
             digest: Digest::of(&[spec.key]),
         }
     };
-    Doc {
+    Parsed {
         id: DocId { lsn, n },
         key,
         ts: Some(taipe_core::index::Timestamp(i64::from(spec.key))),
-        session: None,
-        agent: None,
+        harness: Harness::from(HARNESSES[spec.harness]),
+        session: spec.session.map(|session| format!("s{session}")),
+        agent: spec.agent.map(|agent| format!("a{agent}")),
         kind: [
             Kind::Prompt,
             Kind::Response,
@@ -430,7 +446,22 @@ fn header(parsers: u32) -> Header {
     }
 }
 
-fn run_index(index: &mut dyn IndexWrite, op: &IndexOp) {
+/// Applies `docs` to `index` up to `upto`.
+fn apply(index: &mut dyn IndexWrite, upto: u64, docs: &[Parsed]) {
+    let position = index.position().unwrap().lsn;
+    index
+        .apply(Batch {
+            docs: docs.iter().map(Parsed::view).collect(),
+            chains: (position.0 + 1..=upto)
+                .map(|lsn| checkpoint(lsn).topic_chain)
+                .collect(),
+        })
+        .unwrap();
+}
+
+/// Runs `op` on `index`, and on `applied`, the docs applied since the last
+/// reset that the index has not rewound past.
+fn run_index(index: &mut dyn IndexWrite, op: &IndexOp, applied: &mut Vec<Parsed>) {
     match op {
         IndexOp::Apply(entries) => {
             let position = index.position().unwrap().lsn;
@@ -439,15 +470,8 @@ fn run_index(index: &mut dyn IndexWrite, op: &IndexOp) {
                 let lsn = Lsn(position.0 + i);
                 docs.extend((0..).zip(specs).map(|(n, spec)| doc(lsn, n, spec)));
             }
-            let upto = position.0 + entries.len().max(1) as u64;
-            index
-                .apply(Batch {
-                    docs: docs.iter().map(Doc::view).collect(),
-                    chains: (position.0 + 1..=upto)
-                        .map(|lsn| checkpoint(lsn).topic_chain)
-                        .collect(),
-                })
-                .unwrap();
+            apply(index, position.0 + entries.len().max(1) as u64, &docs);
+            applied.extend(docs);
         }
         IndexOp::Rewind(back) => {
             let position = index.position().unwrap().lsn;
@@ -456,16 +480,74 @@ fn run_index(index: &mut dyn IndexWrite, op: &IndexOp) {
                 .unwrap()
                 .lsn;
             index.rewind(to).unwrap();
+            applied.retain(|doc| doc.id.lsn <= to);
         }
-        IndexOp::Reset(parsers) => index.reset(header(*parsers)).unwrap(),
+        IndexOp::Reset(parsers) => {
+            index.reset(header(*parsers)).unwrap();
+            applied.clear();
+        }
     }
 }
 
-fn index_state(index: &dyn IndexWrite) -> (Option<Header>, Checkpoint, Vec<Doc>) {
+/// What an index answers about one of the handles its docs could name: its
+/// row and printed form, if it has one.
+type Handles = (
+    Vec<(SessionHandle, Option<SessionRow>, Option<Printed>)>,
+    Vec<(SubagentHandle, Option<SubagentRow>, Option<Printed>)>,
+);
+
+#[allow(clippy::type_complexity, reason = "a tuple of what to compare")]
+fn index_state(
+    index: &dyn IndexWrite,
+) -> (
+    Option<Header>,
+    Checkpoint,
+    Vec<Doc>,
+    Handles,
+    Unnamed,
+    Vec<Vec<SessionHandle>>,
+    Vec<Option<Vec<DocMeta>>>,
+) {
+    let header = index.header().unwrap();
+    let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
+    let topic = header.map_or(TopicId([0; 16]), |header| header.topic);
+    let mut sessions = Vec::new();
+    let mut subagents = Vec::new();
+    for harness in HARNESSES.map(Harness::from) {
+        for session in (0..4).map(|session| format!("s{session}")) {
+            let handle = SessionHandle::derive(topic, &harness, &session);
+            let row = index.session(handle).unwrap();
+            let printed = row
+                .is_some()
+                .then(|| index.printed_session(handle).unwrap());
+            sessions.push((handle, row, printed));
+            for agent in (0..3).map(|agent| format!("a{agent}")) {
+                let handle = SubagentHandle::derive(topic, &harness, &session, &agent);
+                let row = index.subagent(handle).unwrap();
+                let printed = row
+                    .is_some()
+                    .then(|| index.printed_subagent(handle).unwrap());
+                subagents.push((handle, row, printed));
+            }
+        }
+    }
+    let starting = "0123456789abcdef"
+        .chars()
+        .map(|digit| {
+            let prefix: HandlePrefix = digit.to_string().parse().unwrap();
+            index.sessions_starting(&prefix, 6).unwrap()
+        })
+        .collect();
+    let position = index.position().unwrap();
+    let entries: Vec<Checkpoint> = (1..=position.lsn.0).map(checkpoint).collect();
     (
-        index.header().unwrap(),
-        index.position().unwrap(),
-        index.scan(None, Lsn::MAX, usize::MAX).unwrap(),
+        header,
+        position,
+        docs,
+        (sessions, subagents),
+        index.unnamed().unwrap(),
+        starting,
+        index.docs_of(&entries).unwrap(),
     )
 }
 
@@ -529,12 +611,22 @@ proptest! {
     fn sqlite_index_matches_memory_index(ops in prop::collection::vec(index_op(), 0..30)) {
         let mut memory = MemoryIndex::new();
         let mut sqlite = SqliteIndex::open_in_memory().unwrap();
-        run_index(&mut memory, &IndexOp::Reset(1));
-        run_index(&mut sqlite, &IndexOp::Reset(1));
+        let mut applied = Vec::new();
+        run_index(&mut memory, &IndexOp::Reset(1), &mut Vec::new());
+        run_index(&mut sqlite, &IndexOp::Reset(1), &mut applied);
         for op in &ops {
-            run_index(&mut memory, op);
-            run_index(&mut sqlite, op);
-            prop_assert_eq!(index_state(&memory), index_state(&sqlite), "{:?}", op);
+            run_index(&mut memory, op, &mut Vec::new());
+            run_index(&mut sqlite, op, &mut applied);
+            let state = index_state(&sqlite);
+            prop_assert_eq!(&state.4, &Unnamed::default(), "{:?}", op);
+            prop_assert_eq!(index_state(&memory), state, "{:?}", op);
         }
+        let mut rebuilt = SqliteIndex::open_in_memory().unwrap();
+        rebuilt.reset(sqlite.header().unwrap().unwrap()).unwrap();
+        let position = sqlite.position().unwrap().lsn.0;
+        if position > 0 {
+            apply(&mut rebuilt, position, &applied);
+        }
+        prop_assert_eq!(index_state(&rebuilt), index_state(&sqlite));
     }
 }

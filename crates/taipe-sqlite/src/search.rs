@@ -5,20 +5,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
-use taipe_core::index::{Bump, Doc, DocId, Timestamp, match_expression};
+use taipe_core::index::{Bump, Doc, DocId, SessionHandle, Timestamp, match_expression};
 use taipe_core::log::{Digest, Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
 use taipe_core::search::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
 use crate::error::Error;
-use crate::index::{IndexDb, KindCode, doc, doc_columns, time_key};
+use crate::index::{IndexDb, KindCode, doc, doc_columns, handles, time_key};
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
-/// The columns [`view`] reads.
+/// The columns [`view`] reads, from `docs` joined by [`handles`].
 macro_rules! view_columns {
     () => {
-        "docs.lsn, docs.n, ts, session, kind, tool, docs.text"
+        "docs.lsn, docs.n, ts, sessions.handle AS session, kind, tool, docs.text"
     };
 }
 
@@ -27,18 +27,29 @@ macro_rules! view_columns {
 const RELEVANCE: &str = concat!(
     "SELECT ",
     view_columns!(),
-    " FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid
-      WHERE docs_fts MATCH :terms AND lsn <= :at
-      ORDER BY docs_fts.rowid DESC"
+    " FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid",
+    handles!(),
+    "WHERE docs_fts MATCH :terms AND docs.lsn <= :at
+     ORDER BY docs_fts.rowid DESC"
 );
 
-const BY_ID: &str = concat!("SELECT ", view_columns!(), " FROM docs WHERE id = :id");
+const BY_ID: &str = concat!(
+    "SELECT ",
+    view_columns!(),
+    " FROM docs",
+    handles!(),
+    "WHERE docs.id = :id"
+);
 
 const HIT: &str = concat!(
     "SELECT ",
     doc_columns!(),
-    ", topic_chain FROM docs JOIN checkpoints USING (lsn) WHERE lsn = :lsn AND n = :n"
+    ", topic_chain FROM docs JOIN checkpoints ON checkpoints.lsn = docs.lsn",
+    handles!(),
+    "WHERE docs.lsn = :lsn AND docs.n = :n"
 );
+
+const SESSION_ID: &str = "SELECT id FROM sessions WHERE handle = :handle";
 
 const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms";
 
@@ -59,7 +70,7 @@ impl Search for IndexDb {
             let bump = Bump::new();
             let chosen = match (plan.order(), terms) {
                 (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
-                _ => Walk::new(self, &plan, terms).page(&bump),
+                _ => Walk::new(self, &plan, terms).page(),
             }?;
             plan.page(chosen, |id| self.hit(id))
         })?;
@@ -184,17 +195,22 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn page(&self, bump: &Bump) -> Result<Chosen, SearchError> {
-        let mut timeline = self.plan.timeline(bump);
+    fn page(&self) -> Result<Chosen, SearchError> {
+        let mut timeline = self.plan.timeline();
         let select = if self.terms.is_some() {
             Select::CandidateIds
         } else {
             Select::Views
         };
         let from = self.plan.after().unwrap_or(self.extreme());
-        let sql = walk_sql(self.direction, false, select, self.plan.session().is_some());
+        let session = self
+            .plan
+            .session()
+            .map(|session| self.session_id(session))
+            .transpose()?;
+        let sql = walk_sql(self.direction, false, select, session.is_some());
         let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
-        let params = self.params(select, from, self.plan.session());
+        let params = self.params(select, from, session);
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             let flow = match select {
@@ -215,16 +231,28 @@ impl<'a> Walk<'a> {
         Ok(timeline.finish())
     }
 
+    /// Returns the row id of `session`, which the search resolved and so
+    /// the index holds.
+    fn session_id(&self, session: SessionHandle) -> Result<i64, SearchError> {
+        self.db
+            .conn
+            .prepare_cached(SESSION_ID)
+            .and_then(|mut stmt| {
+                stmt.query_row(named_params! { ":handle": session.0 }, |row| row.get(0))
+            })
+            .map_err(storage)
+    }
+
     /// Returns whether a doc of `session` that passes the query comes at or
     /// before the cursor, so that the session had its hit on an earlier
     /// page.
-    fn shown_earlier(&self, session: &str) -> Result<bool, SearchError> {
+    fn shown_earlier(&self, session: SessionHandle) -> Result<bool, SearchError> {
         let Some(cursor) = self.plan.after() else {
             return Ok(false);
         };
         let sql = walk_sql(self.direction.reversed(), true, Select::Views, true);
         let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
-        let params = self.params(Select::Views, cursor, Some(session));
+        let params = self.params(Select::Views, cursor, Some(self.session_id(session)?));
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         let mut scratch = Scratch::default();
         while let Some(row) = rows.next().map_err(storage)? {
@@ -275,7 +303,7 @@ impl<'a> Walk<'a> {
         &'p self,
         select: Select,
         from: TimeKey,
-        session: Option<&'p str>,
+        session: Option<i64>,
     ) -> Vec<(&'static str, Box<dyn rusqlite::ToSql + 'p>)> {
         let mut params: Vec<(&'static str, Box<dyn rusqlite::ToSql + 'p>)> = vec![
             (":at", Box::new(bound(self.plan.at().0))),
@@ -321,30 +349,31 @@ fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool
         (Direction::Descending, true) => ("DESC", "<=", "<", "<="),
     };
     let time = time_key!();
-    let (columns, terms) = match select {
-        Select::Views => (concat!("docs.id, ", view_columns!()), ""),
+    let (columns, handles, terms) = match select {
+        Select::Views => (concat!("docs.id, ", view_columns!()), handles!(), ""),
         Select::CandidateIds => (
             "docs.id",
-            "AND id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
+            "",
+            "AND docs.id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
         ),
     };
     let session = if session {
-        "AND session = :session"
+        "AND docs.session = :session"
     } else {
         ""
     };
     // A row value over the expression would compare the same, but SQLite
     // seeks the index only for a range on the expression itself.
     format!(
-        "SELECT {columns} FROM docs
-         WHERE lsn <= :at {terms} {session}
+        "SELECT {columns} FROM docs {handles}
+         WHERE docs.lsn <= :at {terms} {session}
            AND {time} {from} :ts
-           AND ({time} {past} :ts OR (lsn, n) {comparison} (:lsn, :n))
-         ORDER BY {time} {direction}, lsn {direction}, n {direction}"
+           AND ({time} {past} :ts OR (docs.lsn, docs.n) {comparison} (:lsn, :n))
+         ORDER BY {time} {direction}, docs.lsn {direction}, docs.n {direction}"
     )
 }
 
-/// Reads the [`view_columns`] of a row, borrowing its strings.
+/// Reads the [`view_columns`] of a row, borrowing its text.
 fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
     let text = |column: &str| -> rusqlite::Result<Option<&'r str>> {
         Ok(row.get_ref(column)?.as_str_or_null()?)
@@ -355,7 +384,9 @@ fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
             n: row.get("n")?,
         },
         ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
-        session: text("session")?,
+        session: row
+            .get::<_, Option<[u8; 16]>>("session")?
+            .map(SessionHandle),
         kind: row.get::<_, KindCode>("kind")?.0,
         tool: text("tool")?,
         text: text("text")?.ok_or(FromSqlError::InvalidType)?,
@@ -375,8 +406,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use rusqlite::{ErrorCode, StatementStatus, named_params};
-    use taipe_core::index::conformance::{HEADER, apply, doc};
-    use taipe_core::index::{Doc, IndexWrite, SessionId, Timestamp};
+    use taipe_core::index::conformance::{HEADER, Parsed, apply, doc};
+    use taipe_core::index::{IndexWrite, Timestamp};
     use taipe_core::log::Lsn;
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{Order, Query, Search, SearchError};
@@ -388,7 +419,7 @@ mod tests {
     fn bind(stmt: &mut rusqlite::Statement<'_>) {
         for (name, value) in named_params! {
             ":at": 1_000_000, ":ts": 0, ":lsn": 0, ":n": 0,
-            ":terms": "\"abc\"", ":session": "s3",
+            ":terms": "\"abc\"", ":session": 3,
         } {
             if let Some(index) = stmt.parameter_index(name).unwrap() {
                 stmt.raw_bind_parameter(index, value).unwrap();
@@ -444,10 +475,10 @@ mod tests {
     fn timeline(docs: u64) -> SqliteIndex {
         let mut index = SqliteIndex::open_in_memory().unwrap();
         index.reset(HEADER).unwrap();
-        let docs: Vec<Doc> = (1..=docs)
-            .map(|lsn| Doc {
+        let docs: Vec<Parsed> = (1..=docs)
+            .map(|lsn| Parsed {
                 ts: Some(Timestamp(i64::try_from(lsn).unwrap() * 1000)),
-                session: Some(SessionId(format!("s{}", lsn % 7))),
+                session: Some(format!("s{}", lsn % 7)),
                 ..doc(lsn, 0, &format!("r{lsn}"), &format!("abc doc {lsn}"))
             })
             .collect();

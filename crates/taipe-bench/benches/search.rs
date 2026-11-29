@@ -16,12 +16,13 @@
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use divan::{AllocProfiler, Bencher};
 use taipe_bench::Corpus;
-use taipe_core::index::{IndexRead, Kind, SessionId};
+use taipe_core::index::{HandlePrefix, IndexRead, Kind, SessionHandle};
 use taipe_core::log::{Lsn, TopicId};
 use taipe_core::search::{Collapse, Cursor, Filter, GrepSearch, Interrupt, Order, Query, Search};
 use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
@@ -39,7 +40,7 @@ struct Indexed {
     _dir: TempDir,
     index: PathBuf,
     terms: Terms,
-    session: SessionId,
+    session: SessionHandle,
 }
 
 /// Words of four characters or more, by how many docs hold them.
@@ -76,7 +77,7 @@ static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
     ] {
         eprintln!("{name} term: {term:?} in {df} docs");
     }
-    eprintln!("session: {:?}", session.0);
+    eprintln!("session: {}", digits(session));
     Indexed {
         _dir: dir,
         index,
@@ -87,9 +88,9 @@ static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
 });
 
 /// Picks the terms and the session with the most docs.
-fn survey(index: &dyn IndexRead) -> (Terms, SessionId) {
+fn survey(index: &dyn IndexRead) -> (Terms, SessionHandle) {
     let mut df: HashMap<String, usize> = HashMap::new();
-    let mut sessions: HashMap<SessionId, usize> = HashMap::new();
+    let mut sessions: HashMap<SessionHandle, usize> = HashMap::new();
     let mut docs = 0;
     let mut after = None;
     loop {
@@ -98,8 +99,8 @@ fn survey(index: &dyn IndexRead) -> (Terms, SessionId) {
         after = Some(last.id);
         for doc in &batch {
             docs += 1;
-            if let Some(session) = &doc.session {
-                *sessions.entry(session.clone()).or_default() += 1;
+            if let Some(session) = doc.session {
+                *sessions.entry(session).or_default() += 1;
             }
             let words: HashSet<String> = doc
                 .text
@@ -225,12 +226,24 @@ fn sessions(bencher: Bencher, page: &str) {
     bench(bencher, &reader, &query);
 }
 
+fn digits(session: SessionHandle) -> String {
+    session.0.iter().fold(String::new(), |mut digits, byte| {
+        let _ = write!(digits, "{byte:02x}");
+        digits
+    })
+}
+
+/// Returns the whole of `session`'s handle, as a search names it.
+fn whole(session: SessionHandle) -> HandlePrefix {
+    digits(session).parse().unwrap()
+}
+
 #[divan::bench]
 fn session(bencher: Bencher) {
     let query = Query {
         order: Order::Oldest,
         filter: Filter {
-            sessions: vec![INDEXED.session.clone()],
+            sessions: vec![whole(INDEXED.session)],
             ..Filter::default()
         },
         ..Query::default()

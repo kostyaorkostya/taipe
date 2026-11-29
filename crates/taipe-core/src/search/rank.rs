@@ -1,4 +1,5 @@
 use super::TimeKey;
+use crate::index::SessionHandle;
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
@@ -7,9 +8,9 @@ const RECENCY_TOP: usize = 100;
 const RECENCY_WEIGHT: f64 = 0.2;
 
 /// A match as ranking sees it, kept in the search's arena.
-pub(super) struct Candidate<'a> {
+pub(super) struct Match<'a> {
     pub key: TimeKey,
-    pub session: Option<&'a str>,
+    pub session: Option<SessionHandle>,
     /// Non-overlapping occurrences of each term, in the query's order.
     pub tf: &'a [u32],
     pub chars: usize,
@@ -24,7 +25,7 @@ pub(super) struct Candidate<'a> {
 /// [`RECENCY_TOP`] are then reranked by a blend with their rank in time;
 /// the rest keep their BM25 order below them. Ties go to the newer
 /// [`DocId`](crate::index::DocId).
-pub(super) fn rank(matches: &[Candidate<'_>]) -> Vec<(usize, f32)> {
+pub(super) fn rank(matches: &[Match<'_>]) -> Vec<(usize, f32)> {
     if matches.is_empty() {
         return Vec::new();
     }
@@ -79,7 +80,7 @@ pub(super) fn rank(matches: &[Candidate<'_>]) -> Vec<(usize, f32)> {
         .collect()
 }
 
-fn bm25(matched: &Candidate<'_>, average: f64) -> f64 {
+fn bm25(matched: &Match<'_>, average: f64) -> f64 {
     #[allow(clippy::cast_precision_loss, reason = "lengths far below 2^52")]
     let norm = K1 * (1.0 - B + B * matched.chars as f64 / average);
     matched
@@ -94,13 +95,13 @@ fn bm25(matched: &Candidate<'_>, average: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, RECENCY_TOP, rank};
+    use super::{Match, RECENCY_TOP, rank};
     use crate::index::{DocId, Timestamp};
     use crate::log::Lsn;
     use crate::search::TimeKey;
 
-    fn matched(lsn: u64, ts: i64, tf: &[u32], chars: usize) -> Candidate<'_> {
-        Candidate {
+    fn matched(lsn: u64, ts: i64, tf: &[u32], chars: usize) -> Match<'_> {
+        Match {
             key: TimeKey::new(
                 Some(Timestamp(ts)),
                 DocId {
@@ -114,7 +115,7 @@ mod tests {
         }
     }
 
-    fn order(matches: &[Candidate<'_>]) -> Vec<usize> {
+    fn order(matches: &[Match<'_>]) -> Vec<usize> {
         rank(matches).into_iter().map(|(i, _)| i).collect()
     }
 

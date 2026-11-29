@@ -2,7 +2,10 @@ use bumpalo::Bump;
 
 use super::backend::{DocView, Plan};
 use super::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
-use crate::index::{Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite};
+use crate::index::{
+    Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite, SessionHandle, SessionRow,
+    SubagentHandle, SubagentRow, Unnamed,
+};
 use crate::log::{Lsn, StorageError};
 
 const SCAN: usize = 1024;
@@ -55,7 +58,7 @@ impl<I: IndexRead> Search for GrepSearch<I> {
             if plan.order() == Order::Newest {
                 ordered.reverse();
             }
-            let mut timeline = plan.timeline(&bump);
+            let mut timeline = plan.timeline();
             for doc in ordered {
                 if timeline
                     .push(&DocView::from(doc), |_| Ok(false))?
@@ -96,6 +99,18 @@ impl<I: IndexRead> IndexRead for GrepSearch<I> {
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
         self.index.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
     }
 }
 

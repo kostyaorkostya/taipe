@@ -154,7 +154,7 @@ message Hit {
   optional string session = 7;
   // The handle of the subagent that wrote it, printed as `session` is; its
   // session is its parent's.
-  optional string agent = 8;
+  optional string subagent = 8;
   Kind kind = 9;
   optional string tool = 10;
   // The tool invocation it makes or answers.
@@ -246,7 +246,7 @@ message Doc {
   optional string session = 5;
   // The handle of the subagent that wrote it, printed as `session` is; its
   // session is its parent's.
-  optional string agent = 6;
+  optional string subagent = 6;
   optional string tool = 7;
   // The tool invocation it makes or answers.
   optional string call = 8;

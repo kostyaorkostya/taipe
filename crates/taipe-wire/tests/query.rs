@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use taipe_core::index::{
-    Checkpoint, DocId, Kind, MAX_ID_BYTES, Printed, SessionId, Timestamp, VariantArray,
+    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, Timestamp, VariantArray,
 };
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
-    After, Ambiguous, Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_LIMIT,
-    MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc,
-    ShownEntry, Snippet, TextPosition, TimeKey,
+    After, Ambiguous, Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_CANDIDATES,
+    MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown,
+    ShownDoc, ShownEntry, Snippet, TextPosition, TimeKey,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -183,8 +183,8 @@ fn full_query() -> Query {
         exclude: vec!["panic".to_owned()],
         filter: Filter {
             time: Some(Timestamp(-5)..Timestamp(1_000)),
-            sessions: vec![SessionId::from("s-1")],
-            exclude_sessions: vec![SessionId::from("s-2")],
+            sessions: vec![prefix("0d54")],
+            exclude_sessions: vec![prefix("f")],
             kinds: vec![Kind::ToolOutput, Kind::Prompt],
             tools: vec!["Bash".to_owned()],
         },
@@ -215,8 +215,8 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
         len: 1 << 20,
         truncated: true,
         ts: Some(Timestamp(i64::MIN)),
-        session: Some(SessionId(name.to_owned())),
-        agent: Some(name.to_owned()),
+        session: Some(Printed(name.to_owned())),
+        subagent: Some(Printed(name.to_owned())),
         kind: Kind::ToolCall,
         tool: Some(name.to_owned()),
         call: Some(name.to_owned()),
@@ -268,8 +268,8 @@ fn shown_doc(n: u32, text: &str) -> ShownDoc {
         kind: Kind::ToolOutput,
         digest: Digest::of(text.as_bytes()),
         ts: Some(Timestamp(7)),
-        session: Some(SessionId::from("s-1")),
-        agent: None,
+        session: Some(Printed("0d54d8fc".to_owned())),
+        subagent: None,
         tool: Some("Bash".to_owned()),
         call: Some("toolu_01".to_owned()),
         text: text.to_owned(),
@@ -613,6 +613,20 @@ fn the_front_hands_out_a_search_its_worker_reads_back_as_invalid_with_its_reason
             }),
             "the time range starts after it ends",
         ),
+        (
+            Box::new(|search| search.sessions = vec!["0d54".to_owned(), String::new()]),
+            "session prefix 2 is not 1 to 32 hex digits",
+        ),
+        (
+            Box::new(|search| {
+                search.exclude_sessions = vec!["5f0e1c2a-8b3d-4e5f-9a6b-7c8d9e0f1a2b".to_owned()];
+            }),
+            "excluded session prefix 1 is not 1 to 32 hex digits",
+        ),
+        (
+            Box::new(|search| search.sessions = vec!["0".repeat(33)]),
+            "session prefix 1 is not 1 to 32 hex digits",
+        ),
     ];
     for (edit, detail) in cases {
         let (mut server, read) = server_after(&[raw_search(0, edit), raw_search(1, |_| {})]);
@@ -863,8 +877,8 @@ fn the_largest_query_and_page_each_fit_one_message() {
         exclude: vec!["x".repeat(MAX_TERM_BYTES); MAX_TERMS / 2],
         filter: Filter {
             time: Some(Timestamp(i64::MIN + 1)..Timestamp(i64::MAX - 1)),
-            sessions: vec![SessionId(id.clone()); MAX_LISTED],
-            exclude_sessions: vec![SessionId(id.clone()); MAX_LISTED],
+            sessions: vec![prefix(&"f".repeat(HandlePrefix::MAX_DIGITS)); MAX_LISTED],
+            exclude_sessions: vec![prefix(&"f".repeat(HandlePrefix::MAX_DIGITS)); MAX_LISTED],
             kinds: Kind::VARIANTS.to_vec(),
             tools: vec![id.clone(); MAX_LISTED],
         },
@@ -886,6 +900,31 @@ fn the_largest_query_and_page_each_fit_one_message() {
         .unwrap();
     let len = answer.message().len();
     assert!(len <= MAX_MESSAGE, "{len}");
+
+    let (mut client, mut server) = connected();
+    client.search(&args(largest)).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let candidate = Candidate {
+        handle: Printed("f".repeat(HandlePrefix::MAX_DIGITS)),
+        ts: Some(Timestamp(i64::MIN)),
+        kind: Kind::ToolOutput,
+        text: snippet,
+        len: u64::MAX,
+    };
+    let ambiguous = Answer::Ambiguous(Ambiguous {
+        input: Input::ExcludedSession(MAX_LISTED - 1),
+        candidates: vec![candidate; MAX_CANDIDATES],
+        more: true,
+    });
+    let answer = answering(requests.pop().unwrap())
+        .authenticated(ambiguous)
+        .unwrap();
+    let len = answer.message().len();
+    assert!(len <= MAX_MESSAGE, "{len}");
+}
+
+fn prefix(value: &str) -> HandlePrefix {
+    value.parse().unwrap()
 }
 
 #[test]

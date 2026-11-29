@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use taipe_core::index::{DocId, Kind, SessionId, Timestamp};
+use taipe_core::index::{DocId, HandlePrefix, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::search::{
     Collapse, Cursor, EntryRef, Filter, Hit, MAX_LIMIT, Order, Page, Query, Shown, ShownDoc,
@@ -84,12 +84,8 @@ impl SearchArgs {
             exclude: request.exclude,
             filter: Filter {
                 time,
-                sessions: request.sessions.into_iter().map(SessionId).collect(),
-                exclude_sessions: request
-                    .exclude_sessions
-                    .into_iter()
-                    .map(SessionId)
-                    .collect(),
+                sessions: prefixes("session", request.sessions)?,
+                exclude_sessions: prefixes("excluded session", request.exclude_sessions)?,
                 kinds,
                 tools: request.tools,
             },
@@ -100,6 +96,19 @@ impl SearchArgs {
         };
         Ok(Self { query })
     }
+}
+
+/// Reads each of `values` as the start of a session handle, or says which
+/// of the `list`s is not.
+fn prefixes(list: &str, values: Vec<String>) -> Result<Vec<HandlePrefix>, String> {
+    (1..)
+        .zip(values)
+        .map(|(place, value)| {
+            value
+                .parse()
+                .map_err(|_| format!("{list} prefix {place} is not 1 to 32 hex digits"))
+        })
+        .collect()
 }
 
 impl SearchArgs<CursorBytes> {
@@ -114,7 +123,7 @@ impl SearchArgs<CursorBytes> {
             Order::Newest => v1::Order::Newest,
             Order::Oldest => v1::Order::Oldest,
         };
-        let names = |sessions: &[SessionId]| sessions.iter().map(|s| s.0.clone()).collect();
+        let names = |sessions: &[HandlePrefix]| sessions.iter().map(ToString::to_string).collect();
         v1::SearchRequest {
             terms: query.terms.clone(),
             exclude: query.exclude.clone(),
@@ -207,7 +216,7 @@ impl Wire for Hit {
             truncated: self.truncated,
             ts_ms: self.ts.map(|ts| ts.0),
             session: self.session.map(|session| session.0),
-            agent: self.agent,
+            subagent: self.subagent.map(|subagent| subagent.0),
             kind: self.kind.into_wire(),
             tool: self.tool,
             call: self.call,
@@ -243,8 +252,8 @@ impl Wire for Hit {
             len: hit.len,
             truncated: hit.truncated,
             ts: hit.ts_ms.map(Timestamp),
-            session: hit.session.map(SessionId),
-            agent: hit.agent,
+            session: hit.session.map(Printed),
+            subagent: hit.subagent.map(Printed),
             kind: Kind::from_wire(hit.kind).unwrap_or(Kind::Other),
             tool: hit.tool,
             call: hit.call,
@@ -337,7 +346,7 @@ impl Wire for ShownDoc {
             digest: self.digest.into_wire(),
             ts_ms: self.ts.map(|ts| ts.0),
             session: self.session.map(|session| session.0),
-            agent: self.agent,
+            subagent: self.subagent.map(|subagent| subagent.0),
             tool: self.tool,
             call: self.call,
             text: self.text,
@@ -352,8 +361,8 @@ impl Wire for ShownDoc {
             kind: Kind::from_wire(doc.kind).unwrap_or(Kind::Other),
             digest: Digest::from_wire(doc.digest)?,
             ts: doc.ts_ms.map(Timestamp),
-            session: doc.session.map(SessionId),
-            agent: doc.agent,
+            session: doc.session.map(Printed),
+            subagent: doc.subagent.map(Printed),
             tool: doc.tool,
             call: doc.call,
             text: doc.text,

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 
 use serde_json::{Value, json};
-use taipe_core::index::{Kind, SessionId, Timestamp};
+use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::search::{
     Candidate, EntryRef, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry,
 };
@@ -74,8 +74,8 @@ struct Source<'a> {
     kind: Kind,
     tool: Option<&'a str>,
     ts: Option<Timestamp>,
-    session: Option<&'a SessionId>,
-    agent: Option<&'a str>,
+    session: Option<&'a Printed>,
+    subagent: Option<&'a Printed>,
 }
 
 impl<'a> From<&'a Hit> for Source<'a> {
@@ -85,7 +85,7 @@ impl<'a> From<&'a Hit> for Source<'a> {
             tool: hit.tool.as_deref(),
             ts: hit.ts,
             session: hit.session.as_ref(),
-            agent: hit.agent.as_deref(),
+            subagent: hit.subagent.as_ref(),
         }
     }
 }
@@ -97,7 +97,7 @@ impl<'a> From<&'a ShownDoc> for Source<'a> {
             tool: doc.tool.as_deref(),
             ts: doc.ts,
             session: doc.session.as_ref(),
-            agent: doc.agent.as_deref(),
+            subagent: doc.subagent.as_ref(),
         }
     }
 }
@@ -114,8 +114,8 @@ impl fmt::Display for Source<'_> {
         if let Some(session) = self.session {
             write!(f, "  session {}", escape(&session.0, false))?;
         }
-        if let Some(agent) = self.agent {
-            write!(f, "  agent {}", escape(agent, false))?;
+        if let Some(subagent) = self.subagent {
+            write!(f, "  agent {}", escape(&subagent.0, false))?;
         }
         Ok(())
     }
@@ -229,7 +229,7 @@ fn hit_json(hit: &Hit) -> Value {
         "stub": hit.truncated,
         "time": time_json(hit.ts),
         "session": hit.session.as_ref().map(|session| &session.0),
-        "agent": hit.agent,
+        "agent": hit.subagent.as_ref().map(|subagent| &subagent.0),
         "kind": hit.kind.name(),
         "tool": hit.tool,
         "call": hit.call,
@@ -365,7 +365,7 @@ fn doc_json(doc: &ShownDoc) -> Value {
         "digest": Text(doc.digest).to_string(),
         "time": time_json(doc.ts),
         "session": doc.session.as_ref().map(|session| &session.0),
-        "agent": doc.agent,
+        "agent": doc.subagent.as_ref().map(|subagent| &subagent.0),
         "tool": doc.tool,
         "call": doc.call,
         "text": doc.text,
@@ -379,7 +379,7 @@ mod tests {
     use std::ops::Range;
 
     use proptest::prelude::*;
-    use taipe_core::index::{DocId, Kind, SessionId};
+    use taipe_core::index::{DocId, Kind};
     use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
     use taipe_core::search::{Snippet, TextPosition};
 
@@ -400,8 +400,8 @@ mod tests {
             len: 1000,
             truncated: false,
             ts: Some(Timestamp(1_762_689_600_000)),
-            session: Some(SessionId::from("s-1")),
-            agent: None,
+            session: Some(Printed("0d54d8fc".to_owned())),
+            subagent: None,
             kind: Kind::ToolOutput,
             tool: Some("Bash".to_owned()),
             call: None,
@@ -461,7 +461,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             lines[0].starts_with(&format!(
-                "{}  tool_output Bash  2025-11-09T12:00:00Z  session s-1  score 0.50",
+                "{}  tool_output Bash  2025-11-09T12:00:00Z  session 0d54d8fc  score 0.50",
                 Ref(entry(4))
             )),
             "{text}"
@@ -506,7 +506,7 @@ mod tests {
             digest: Digest::of(text.as_bytes()),
             ts: None,
             session: None,
-            agent: None,
+            subagent: None,
             tool: None,
             call: None,
             text: text.to_owned(),

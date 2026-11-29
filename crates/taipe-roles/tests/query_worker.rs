@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use taipe_core::index::{
-    Bump, Checkpoint, Doc, DocId, DocRef, Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind,
-    MemoryIndex, Parser, Parsers, Step, Watch,
+    Bump, Checkpoint, Doc, DocId, DocRef, HandlePrefix, Header, IndexRead, IndexWrite, Indexer,
+    KeyRef, Kind, MemoryIndex, Parser, Parsers, SessionHandle, SessionRow, Step, SubagentHandle,
+    SubagentRow, Unnamed, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -20,8 +21,8 @@ use taipe_core::log::{
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, GrepSearch, Input, Interrupt, MAX_CONTEXT, MemoryReaders,
-    Page, Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
+    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT,
+    MemoryReaders, Page, Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
@@ -47,7 +48,8 @@ const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 /// Makes one doc of each line's text, none of a line that starts with
-/// `meta`, and one of both ends of a stub.
+/// `meta`, and one of both ends of a stub. A line that starts with `@id `
+/// is a doc of session `id`.
 struct Text;
 
 impl Parser for Text {
@@ -62,6 +64,10 @@ impl Parser for Text {
         if text.starts_with("meta") {
             return;
         }
+        let (session, text) = match text.strip_prefix('@').and_then(|rest| rest.split_once(' ')) {
+            Some((session, text)) => (Some(session), text),
+            None => (None, text),
+        };
         out.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
@@ -72,7 +78,8 @@ impl Parser for Text {
                 digest: entry.digest,
             },
             ts: None,
-            session: None,
+            harness: &entry.harness,
+            session,
             agent: None,
             kind: Kind::Other,
             tool: None,
@@ -299,6 +306,94 @@ fn shown(mut serving: Serving<'_, '_>, show: Show) -> Result<Shown, Failure> {
     }
 }
 
+/// Returns the start of the handle of `session`, which the `lines` harness
+/// named so in [`TOPIC`], `digits` long.
+fn session_prefix(session: &str, digits: usize) -> HandlePrefix {
+    let handle = SessionHandle::derive(TOPIC, &Harness::from("lines"), session);
+    let digits = hex::encode(handle.0)[..digits].to_owned();
+    digits.parse().unwrap()
+}
+
+#[test]
+fn a_session_prefix_names_one_session_or_is_refused_with_its_input() {
+    let first_digit = |session: &str| session_prefix(session, 1).to_string();
+    let names: Vec<String> = (0..).map(|i| format!("s{i}")).take(40).collect();
+    let pair: Vec<&String> = names
+        .iter()
+        .filter(|name| first_digit(name) == first_digit(&names[0]))
+        .take(2)
+        .collect();
+    let alone = names
+        .iter()
+        .find(|name| first_digit(name) != first_digit(pair[0]))
+        .unwrap();
+    let unknown = "0123456789abcdef"
+        .chars()
+        .map(String::from)
+        .find(|digit| *digit != first_digit(pair[0]) && *digit != first_digit(alone))
+        .unwrap();
+    let lines: Vec<String> = [pair[0], pair[1], alone]
+        .iter()
+        .map(|name| format!("@{name} text of {name}"))
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut readers = readers(&[("a", &lines)], true);
+    let mut worker = Worker::new(&mut readers);
+    let filtered = |sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>| Searching {
+        topic: TOPIC,
+        query: Query {
+            filter: Filter {
+                sessions,
+                exclude_sessions,
+                ..Filter::default()
+            },
+            ..Query::default()
+        },
+    };
+    let page = worker
+        .search(
+            filtered(vec![session_prefix(alone, 32)], Vec::new()),
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].snippet.text, format!("text of {alone}"));
+    assert_eq!(
+        worker.search(
+            filtered(
+                vec![session_prefix(alone, 8)],
+                vec![unknown.parse().unwrap()]
+            ),
+            &Interrupt::NEVER
+        ),
+        Err(Failure::Stale(Some(Input::ExcludedSession(0))))
+    );
+    let Err(Failure::Ambiguous {
+        input,
+        candidates,
+        more,
+    }) = worker.search(
+        filtered(Vec::new(), vec![session_prefix(pair[0], 1)]),
+        &Interrupt::NEVER,
+    )
+    else {
+        panic!("the pair's first digit is ambiguous");
+    };
+    assert_eq!((input, more), (Some(Input::ExcludedSession(0)), false));
+    let mut texts: Vec<String> = candidates
+        .into_iter()
+        .map(|candidate| candidate.text)
+        .collect();
+    texts.sort();
+    assert_eq!(
+        texts,
+        [
+            format!("text of {}", pair[0]),
+            format!("text of {}", pair[1])
+        ]
+    );
+}
+
 fn search(terms: &[&str]) -> Searching {
     Searching {
         topic: TOPIC,
@@ -511,6 +606,18 @@ impl IndexRead for Stalling {
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
         self.index.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
     }
 
     fn texts_of(
@@ -886,6 +993,18 @@ impl IndexRead for Rewinding {
         self.index.scan(after, upto, limit)
     }
 
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
+    }
+
     fn texts_of(&self, _: Checkpoint, _: Range<u32>) -> Result<Option<Vec<String>>, StorageError> {
         Ok(None)
     }
@@ -1179,6 +1298,7 @@ impl Parser for Many {
                 id: DocId { lsn: entry.lsn, n },
                 key: KeyRef::Record(arena.alloc_str(&format!("{}-{n}", entry.lsn.0))),
                 ts: Some(taipe_core::index::Timestamp(i64::MIN)),
+                harness: &entry.harness,
                 session: Some(id),
                 agent: Some(id),
                 kind: Kind::ToolOutput,
@@ -1334,6 +1454,18 @@ impl IndexRead for Swollen {
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
         self.index.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
     }
 
     fn texts_of(

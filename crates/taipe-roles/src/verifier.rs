@@ -242,10 +242,10 @@ mod tests {
 
     use taipe_core::index::Opened;
     use taipe_core::index::conformance::{
-        FlakyIndex, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
+        FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
         words_index as built, words_log as log_of,
     };
-    use taipe_core::index::{Batch, Doc, DocId, Header, IndexWrite, MemoryIndex, Skips};
+    use taipe_core::index::{Batch, DocId, Header, IndexWrite, MemoryIndex, Skips};
     use taipe_core::log::conformance::stream;
     use taipe_core::log::{
         Digest, Entry, EntryMeta, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
@@ -668,7 +668,7 @@ mod tests {
             doc(3, 0, "k3", "three"),
         ];
         off.apply(Batch {
-            docs: docs.iter().map(Doc::view).collect(),
+            docs: docs.iter().map(Parsed::view).collect(),
             chains: vec![
                 entries[0].topic_chain,
                 entries[0].topic_chain,

@@ -7,10 +7,11 @@
 use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
-use taipe_core::index::{Kind, SessionId, Timestamp};
+use taipe_core::index::{HandlePrefix, Kind, PrefixError, Timestamp};
 use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
 use taipe_wire::query::{CursorBytes, SearchArgs, ShowArgs};
 
+use crate::render::escape;
 use crate::shell;
 use crate::time::When;
 use crate::token::{Fingerprint, Page, Position, Ref};
@@ -62,10 +63,10 @@ pub struct Search {
     /// one hit per session
     #[argh(switch)]
     pub collapse: bool,
-    /// leave out this session
+    /// leave out this session, by its handle or its start
     #[argh(option)]
     pub not_session: Vec<String>,
-    /// only this session
+    /// only this session, by its handle or its start
     #[argh(option)]
     pub session: Vec<String>,
     /// only docs this tool made or answered, such as Bash
@@ -120,7 +121,8 @@ pub struct Show {
 #[derive(FromArgs, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
-    /// the session's id
+    /// the session's handle, or its start, as a hit or `taipe sessions`
+    /// prints it
     #[argh(positional)]
     pub id: String,
     /// only this kind, as search takes it
@@ -353,8 +355,8 @@ impl Search {
             filter: Filter {
                 time,
                 kinds,
-                sessions: self.session.into_iter().map(SessionId).collect(),
-                exclude_sessions: self.not_session.into_iter().map(SessionId).collect(),
+                sessions: prefixes(&self.session)?,
+                exclude_sessions: prefixes(&self.not_session)?,
                 tools: self.tool,
             },
             order: self.order,
@@ -370,6 +372,33 @@ impl Search {
             json: self.json,
         })
     }
+}
+
+/// Reads each of `values` as the start of a session handle, or says what a
+/// session is given as.
+fn prefixes(values: &[String]) -> Result<Vec<HandlePrefix>, Usage> {
+    values
+        .iter()
+        .map(|value| {
+            value.parse().map_err(|error| {
+                let value = escape(value, false);
+                Usage(match error {
+                    PrefixError::Empty => {
+                        "a session prefix cannot be empty; `taipe sessions` lists sessions"
+                            .to_owned()
+                    }
+                    PrefixError::NotHex => {
+                        format!("`{value}` is not a session handle; `taipe sessions` lists them")
+                    }
+                    PrefixError::TooLong => format!(
+                        "`{value}` is longer than a session handle, {} hex digits; \
+                         `taipe sessions` lists them",
+                        HandlePrefix::MAX_DIGITS
+                    ),
+                })
+            })
+        })
+        .collect()
 }
 
 /// Says a cap the query passes in terms of the flags that make it.
@@ -482,6 +511,10 @@ mod tests {
         parse("taipe", args).unwrap().command.request(now())
     }
 
+    fn prefix(value: &str) -> HandlePrefix {
+        value.parse().unwrap()
+    }
+
     fn search(args: &[&str]) -> (Query<CursorBytes>, Fingerprint, Vec<String>) {
         match request(args).unwrap() {
             Request::Search {
@@ -539,8 +572,12 @@ mod tests {
         assert_eq!(query(&["search", "help"]).terms, ["help"]);
         assert_eq!(query(&["search", "error", "help"]).terms, ["error", "help"]);
         assert!(parse("taipe", &["search", "--help"]).is_err());
-        let session = query(&["session", "help"]);
-        assert_eq!(session.filter.sessions, [SessionId::from("help")]);
+        assert_eq!(
+            request(&["session", "help"]),
+            Err(Usage(
+                "`help` is not a session handle; `taipe sessions` lists them".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -568,9 +605,9 @@ mod tests {
             "--tool",
             "Bash",
             "--session",
-            "s-1",
+            "0D54",
             "--not-session",
-            "s-2",
+            "f",
             "--since",
             "7d",
             "--order",
@@ -581,8 +618,8 @@ mod tests {
         ]);
         assert_eq!(query.filter.kinds, [Kind::Prompt, Kind::ToolOutput]);
         assert_eq!(query.filter.tools, ["Bash"]);
-        assert_eq!(query.filter.sessions, [SessionId::from("s-1")]);
-        assert_eq!(query.filter.exclude_sessions, [SessionId::from("s-2")]);
+        assert_eq!(query.filter.sessions, [prefix("0d54")]);
+        assert_eq!(query.filter.exclude_sessions, [prefix("f")]);
         let week = 7 * 86_400_000;
         assert_eq!(
             query.filter.time,
@@ -656,7 +693,7 @@ mod tests {
                 "search", "foo", "-e", "--", "-e", "--cursor", "--not", "--x", "--json",
             ],
             &["search", "--", "-rf", "help"],
-            &["session", "s-1", "--kind", "prompt"],
+            &["session", "0d54d8fc", "--kind", "prompt"],
             &["sessions", "--since", "2026-11-01"],
         ] {
             let (first, fingerprint, _) = search(args);
@@ -681,9 +718,9 @@ mod tests {
 
     #[test]
     fn session_and_sessions_are_searches() {
-        let session = query(&["session", "s-1"]);
+        let session = query(&["session", "0d54d8fc"]);
         assert_eq!(session.terms, Vec::<String>::new());
-        assert_eq!(session.filter.sessions, [SessionId::from("s-1")]);
+        assert_eq!(session.filter.sessions, [prefix("0d54d8fc")]);
         assert_eq!(session.order, Order::Oldest);
         let sessions = query(&["sessions"]);
         assert_eq!(sessions.order, Order::Newest);

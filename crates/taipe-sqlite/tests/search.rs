@@ -2,9 +2,10 @@
 //! and against the SQLite index, and requires the same pages from both.
 
 use proptest::prelude::*;
-use taipe_core::index::conformance::{HEADER, apply};
+use taipe_core::index::conformance::{HEADER, Parsed, apply, harness};
 use taipe_core::index::{
-    Doc, DocId, DocKey, IndexWrite, Kind, MemoryIndex, SessionId, Timestamp, VariantArray,
+    DocId, DocKey, HandlePrefix, IndexWrite, Kind, MemoryIndex, SessionHandle, Timestamp,
+    VariantArray,
 };
 use taipe_core::log::Lsn;
 use taipe_core::search::{
@@ -28,6 +29,26 @@ const TERMS: [&str; 10] = [
     "kk",
 ];
 const SESSIONS: [&str; 3] = ["s0", "s1", "s2"];
+/// Sessions a search names: each of [`SESSIONS`] and one no doc has, by
+/// their place, with how many digits of their handle the search gives.
+const PREFIXES: [(usize, usize); 16] = [
+    (0, 32),
+    (0, 8),
+    (0, 2),
+    (0, 1),
+    (1, 32),
+    (1, 8),
+    (1, 2),
+    (1, 1),
+    (2, 32),
+    (2, 8),
+    (2, 2),
+    (2, 1),
+    (3, 32),
+    (3, 8),
+    (3, 2),
+    (3, 1),
+];
 const TOOLS: [&str; 2] = ["Bash", "Read"];
 const KINDS: &[Kind] = Kind::VARIANTS;
 
@@ -101,15 +122,15 @@ fn sometimes<T: Clone + std::fmt::Debug>(
 fn query() -> impl Strategy<Value = Query> {
     let filter = (
         prop::option::weighted(0.2, (-2..6i64, 0..5i64)),
-        sometimes(&SESSIONS, 2),
-        sometimes(&SESSIONS, 1),
+        sometimes(&PREFIXES, 2),
+        sometimes(&PREFIXES, 1),
         sometimes(KINDS, 3),
         sometimes(&TOOLS, 1),
     )
         .prop_map(|(time, sessions, exclude_sessions, kinds, tools)| Filter {
             time: time.map(|(start, len)| Timestamp(start)..Timestamp(start + len)),
-            sessions: sessions.into_iter().map(SessionId::from).collect(),
-            exclude_sessions: exclude_sessions.into_iter().map(SessionId::from).collect(),
+            sessions: sessions.into_iter().map(prefix).collect(),
+            exclude_sessions: exclude_sessions.into_iter().map(prefix).collect(),
             kinds,
             tools: tools.into_iter().map(str::to_owned).collect(),
         });
@@ -137,15 +158,23 @@ fn query() -> impl Strategy<Value = Query> {
         })
 }
 
-fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Doc {
-    Doc {
+fn prefix((session, digits): (usize, usize)) -> HandlePrefix {
+    let name = SESSIONS.get(session).copied().unwrap_or("no doc's");
+    let handle = SessionHandle::derive(HEADER.topic, &harness(), name);
+    hex::encode(handle.0)[..digits].parse().unwrap()
+}
+
+fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Parsed {
+    Parsed {
         id: DocId { lsn, n },
         key: DocKey::Record(format!("k{}", spec.key)),
         ts: spec.ts.map(Timestamp),
-        session: spec
+        harness: harness(),
+        session: spec.session.map(|session| SESSIONS[session].to_owned()),
+        agent: spec
             .session
-            .map(|session| SessionId::from(SESSIONS[session])),
-        agent: None,
+            .filter(|_| spec.key.is_multiple_of(3))
+            .map(|_| format!("a{}", spec.key % 2)),
         kind: KINDS[spec.kind],
         tool: spec.tool.map(|tool| TOOLS[tool].to_owned()),
         call: None,

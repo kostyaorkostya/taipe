@@ -8,7 +8,8 @@
 
 use super::{
     Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, Header, IndexRead, IndexWrite, Indexer,
-    KeyRef, Kind, MemoryIndex, Parser, Parsers, Recovery, SessionId, Skips, Step, Timestamp, Watch,
+    KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery, SessionHandle, SessionRow,
+    Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use crate::log::conformance::{push, stream};
 use crate::log::{
@@ -44,6 +45,14 @@ macro_rules! index_conformance {
             rewind_frees_the_keys_it_drops,
             rewind_to_position_changes_nothing,
             reset_empties_the_index,
+            handles_differ_by_topic_and_harness_and_survive_a_rebuild,
+            a_doc_without_a_session_names_no_subagent,
+            docs_make_the_rows_they_name_and_copies_make_none,
+            a_rewind_drops_exactly_the_rows_no_doc_left_names,
+            a_reset_empties_the_rows,
+            sessions_starting_a_prefix_come_in_handle_order,
+            a_handle_prints_one_digit_past_what_it_shares,
+            the_newest_doc_of_a_session_is_last_in_time_order,
         );
         $crate::index_conformance!(@panics $new;
             apply_before_reset_panics => "apply before reset",
@@ -95,14 +104,78 @@ fn id(lsn: u64, n: u32) -> DocId {
     DocId { lsn: Lsn(lsn), n }
 }
 
+/// A doc as a parser makes it, owning its fields, to build batches from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Parsed {
+    pub id: DocId,
+    pub key: DocKey,
+    pub ts: Option<Timestamp>,
+    pub harness: Harness,
+    pub session: Option<String>,
+    pub agent: Option<String>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub call: Option<String>,
+    pub text: String,
+    pub truncated: bool,
+}
+
+impl Parsed {
+    #[must_use]
+    pub fn view(&self) -> DocRef<'_> {
+        DocRef {
+            id: self.id,
+            key: self.key.view(),
+            ts: self.ts,
+            harness: &self.harness,
+            session: self.session.as_deref(),
+            agent: self.agent.as_deref(),
+            kind: self.kind,
+            tool: self.tool.as_deref(),
+            call: self.call.as_deref(),
+            text: &self.text,
+            truncated: self.truncated,
+        }
+    }
+
+    /// Returns the doc as the index of `topic` holds it.
+    #[must_use]
+    pub fn doc(&self, topic: TopicId) -> Doc {
+        self.view().to_doc(topic)
+    }
+
+    /// Returns the doc of `session`, written by `agent` if it is `Some`.
+    #[must_use]
+    pub fn of(self, session: &str, agent: Option<&str>) -> Self {
+        Self {
+            session: Some(session.to_owned()),
+            agent: agent.map(str::to_owned),
+            ..self
+        }
+    }
+}
+
+/// Returns each of `docs` as the index of [`HEADER`]'s topic holds it.
+#[must_use]
+pub fn held(docs: &[Parsed]) -> Vec<Doc> {
+    docs.iter().map(|doc| doc.doc(HEADER.topic)).collect()
+}
+
+/// The harness of the docs [`doc`] makes.
+#[must_use]
+pub fn harness() -> Harness {
+    Harness::from("words")
+}
+
 /// Returns an [`Kind::Other`] doc with record key `key` and nothing but
 /// `text`.
 #[must_use]
-pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Doc {
-    Doc {
+pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Parsed {
+    Parsed {
         id: id(lsn, n),
         key: DocKey::Record(key.to_owned()),
         ts: None,
+        harness: harness(),
         session: None,
         agent: None,
         kind: Kind::Other,
@@ -113,8 +186,8 @@ pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Doc {
     }
 }
 
-fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Doc {
-    Doc {
+fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Parsed {
+    Parsed {
         kind: Kind::ToolCall,
         call: Some(call.to_owned()),
         tool: Some(tool.to_owned()),
@@ -122,8 +195,8 @@ fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Doc {
     }
 }
 
-fn output(lsn: u64, key: &str, call: &str) -> Doc {
-    Doc {
+fn output(lsn: u64, key: &str, call: &str) -> Parsed {
+    Parsed {
         kind: Kind::ToolOutput,
         call: Some(call.to_owned()),
         ..doc(lsn, 0, key, "output")
@@ -136,11 +209,11 @@ fn output(lsn: u64, key: &str, call: &str) -> Doc {
 /// # Panics
 ///
 /// Panics if the index fails.
-pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: impl AsRef<[Doc]>) {
+pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: impl AsRef<[Parsed]>) {
     let position = index.position().expect("position").lsn;
     index
         .apply(Batch {
-            docs: docs.as_ref().iter().map(Doc::view).collect(),
+            docs: docs.as_ref().iter().map(Parsed::view).collect(),
             chains: (position.0 + 1..=upto)
                 .map(|lsn| checkpoint(lsn).topic_chain)
                 .collect(),
@@ -278,11 +351,11 @@ const STALE: Checkpoint = Checkpoint {
 };
 
 /// Applies docs to entries 1 and 3 of `index`, and returns them.
-fn held_docs(index: &mut dyn IndexWrite) -> [Doc; 3] {
+fn held_docs(index: &mut dyn IndexWrite) -> [Parsed; 3] {
     reset(index);
     let docs = [
-        Doc {
-            session: Some(SessionId::from("s")),
+        Parsed {
+            session: Some("s".to_owned()),
             tool: Some("t".to_owned()),
             ..doc(1, 0, "a", "naïve a0")
         },
@@ -303,14 +376,23 @@ pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexW
         checkpoint(4),
         checkpoint(0),
     ];
-    assert_eq!(a0.meta().len, "naïve a0".len());
+    let mut reference = MemoryIndex::new();
+    reset(&mut reference);
+    apply(&mut reference, 3, [&a0, &a1, &c0].map(Parsed::clone));
+    let meta = |parsed: &Parsed| parsed.doc(HEADER.topic).meta(&reference).unwrap();
+    assert_eq!(meta(&a0).len, "naïve a0".len());
+    let session = SessionHandle::derive(HEADER.topic, &harness(), "s");
+    assert_eq!(
+        meta(&a0).session,
+        Some(Printed(hex::encode(session.0)[..8].to_owned()))
+    );
     assert_eq!(
         index.docs_of(&named).unwrap(),
         [
-            Some(vec![a0.meta(), a1.meta()]),
+            Some(vec![meta(&a0), meta(&a1)]),
             Some(Vec::new()),
             None,
-            Some(vec![c0.meta()]),
+            Some(vec![meta(&c0)]),
             None,
             None
         ]
@@ -334,14 +416,15 @@ pub fn texts_of_gives_the_texts_of_an_entry_held_as_named(index: &mut dyn IndexW
 pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
     reset(index);
     let stream = StreamId::new(IdentityId([u8::MAX; 16]), "/home/ü/s.jsonl");
-    let full = Doc {
+    let full = Parsed {
         id: id(1, 0),
         key: DocKey::Line {
             stream,
             digest: Digest::of(b"line"),
         },
         ts: Some(Timestamp(-1_700_000_000_123)),
-        session: Some(SessionId::from("5f0e-session")),
+        harness: harness(),
+        session: Some("5f0e-session".to_owned()),
         agent: Some("a1b2".to_owned()),
         kind: Kind::ToolCall,
         tool: Some("mcp__srv__tool".to_owned()),
@@ -357,16 +440,34 @@ pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
         Kind::Other,
     ];
     let mut docs = vec![full];
-    docs.extend(kinds.iter().zip(1..).map(|(&kind, n)| Doc {
+    docs.extend(kinds.iter().zip(1..).map(|(&kind, n)| Parsed {
         kind,
         ..doc(1, n, "plain", "")
     }));
-    docs.push(Doc {
+    docs.push(Parsed {
         key: DocKey::Stub(Digest::of(b"long line")),
         ..doc(1, 6, "", "stub")
     });
     apply(index, 1, docs.clone());
-    assert_eq!(all(index), docs);
+    let stored = all(index);
+    assert_eq!(stored, held(&docs));
+    assert_eq!(
+        stored[0].session,
+        Some(SessionHandle::derive(
+            HEADER.topic,
+            &harness(),
+            "5f0e-session"
+        ))
+    );
+    assert_eq!(
+        stored[0].subagent,
+        Some(SubagentHandle::derive(
+            HEADER.topic,
+            &harness(),
+            "5f0e-session",
+            "a1b2"
+        ))
+    );
 }
 
 pub fn first_copy_of_a_record_wins(index: &mut dyn IndexWrite) {
@@ -389,7 +490,7 @@ pub fn copies_differ_by_n(index: &mut dyn IndexWrite) {
 
 pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
     reset(index);
-    let line = |lsn, path: &str, text: &str| Doc {
+    let line = |lsn, path: &str, text: &str| Parsed {
         key: DocKey::Line {
             stream: StreamId::new(IdentityId([1; 16]), path),
             digest: Digest::of(b"same line"),
@@ -406,7 +507,7 @@ pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
 
 pub fn stub_keys_span_streams(index: &mut dyn IndexWrite) {
     reset(index);
-    let stub = |lsn, digest: &[u8], text: &str| Doc {
+    let stub = |lsn, digest: &[u8], text: &str| Parsed {
         key: DocKey::Stub(Digest::of(digest)),
         ..doc(lsn, 0, "", text)
     };
@@ -442,7 +543,7 @@ pub fn tool_output_takes_the_tool_of_its_call(index: &mut dyn IndexWrite) {
 
 pub fn tool_output_keeps_its_own_tool(index: &mut dyn IndexWrite) {
     reset(index);
-    let named = Doc {
+    let named = Parsed {
         tool: Some("Read".to_owned()),
         ..output(2, "o1", "x")
     };
@@ -452,7 +553,7 @@ pub fn tool_output_keeps_its_own_tool(index: &mut dyn IndexWrite) {
 
 pub fn tool_output_without_its_call_has_no_tool(index: &mut dyn IndexWrite) {
     reset(index);
-    let no_call = Doc {
+    let no_call = Parsed {
         call: None,
         ..output(2, "o2", "")
     };
@@ -532,6 +633,287 @@ pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
     assert_eq!(texts(index), ["again"]);
 }
 
+fn sessions(index: &dyn IndexWrite) -> Vec<Option<SessionHandle>> {
+    all(index).into_iter().map(|doc| doc.session).collect()
+}
+
+fn session_handle(session: &str) -> SessionHandle {
+    SessionHandle::derive(HEADER.topic, &harness(), session)
+}
+
+fn subagent_handle(session: &str, agent: &str) -> SubagentHandle {
+    SubagentHandle::derive(HEADER.topic, &harness(), session, agent)
+}
+
+fn assert_all_named(index: &dyn IndexWrite) {
+    assert_eq!(index.unnamed().unwrap(), Unnamed::default());
+}
+
+pub fn handles_differ_by_topic_and_harness_and_survive_a_rebuild(index: &mut dyn IndexWrite) {
+    let other = Harness::from("other");
+    let docs = [
+        doc(1, 0, "a", "words").of("s", Some("a")),
+        Parsed {
+            harness: other.clone(),
+            ..doc(2, 0, "b", "other").of("s", Some("a"))
+        },
+    ];
+    reset(index);
+    apply(index, 2, &docs);
+    let built = all(index);
+    assert_eq!(built, held(&docs));
+    assert_eq!(built[0].session, Some(session_handle("s")));
+    assert_eq!(
+        built[1].session,
+        Some(SessionHandle::derive(HEADER.topic, &other, "s"))
+    );
+    assert_ne!(built[0].session, built[1].session);
+    assert_ne!(built[0].subagent, built[1].subagent);
+    reset(index);
+    apply(index, 2, &docs);
+    assert_eq!(all(index), built);
+    let elsewhere = Header {
+        topic: TopicId([9; 16]),
+        ..HEADER
+    };
+    index.reset(elsewhere).unwrap();
+    apply(index, 2, &docs);
+    let moved = all(index);
+    assert_eq!(
+        moved[0].session,
+        Some(SessionHandle::derive(elsewhere.topic, &harness(), "s"))
+    );
+    assert_ne!(moved[0].session, built[0].session);
+    assert_ne!(moved[0].subagent, built[0].subagent);
+    assert_all_named(index);
+}
+
+pub fn a_doc_without_a_session_names_no_subagent(index: &mut dyn IndexWrite) {
+    reset(index);
+    let orphan = Parsed {
+        agent: Some("a".to_owned()),
+        ..doc(1, 0, "a", "no session")
+    };
+    apply(index, 1, [orphan]);
+    let [stored] = &all(index)[..] else {
+        panic!("one doc");
+    };
+    assert_eq!((stored.session, stored.subagent), (None, None));
+    assert_all_named(index);
+}
+
+pub fn docs_make_the_rows_they_name_and_copies_make_none(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        2,
+        [
+            doc(1, 0, "a", "first").of("s", Some("a")),
+            doc(2, 0, "a", "copy").of("t", Some("b")),
+        ],
+    );
+    assert_eq!(
+        index.session(session_handle("s")).unwrap(),
+        Some(SessionRow {
+            harness: harness(),
+            session: "s".to_owned()
+        })
+    );
+    assert_eq!(
+        index.subagent(subagent_handle("s", "a")).unwrap(),
+        Some(SubagentRow {
+            session: session_handle("s"),
+            agent: "a".to_owned()
+        })
+    );
+    assert_eq!(index.session(session_handle("t")).unwrap(), None);
+    assert_eq!(index.subagent(subagent_handle("t", "b")).unwrap(), None);
+    assert_eq!(index.subagent(subagent_handle("s", "b")).unwrap(), None);
+    assert_all_named(index);
+}
+
+pub fn a_rewind_drops_exactly_the_rows_no_doc_left_names(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("a"))]);
+    apply(
+        index,
+        3,
+        [
+            doc(2, 0, "b", "two").of("s", Some("b")),
+            doc(2, 1, "b", "three").of("s", Some("a")),
+            doc(3, 0, "c", "four").of("t", None),
+        ],
+    );
+    index.rewind(Lsn(1)).unwrap();
+    assert!(index.session(session_handle("s")).unwrap().is_some());
+    assert!(index.subagent(subagent_handle("s", "a")).unwrap().is_some());
+    assert_eq!(index.subagent(subagent_handle("s", "b")).unwrap(), None);
+    assert_eq!(index.session(session_handle("t")).unwrap(), None);
+    assert_all_named(index);
+    index.rewind(Lsn(0)).unwrap();
+    assert_eq!(index.session(session_handle("s")).unwrap(), None);
+    assert_eq!(index.subagent(subagent_handle("s", "a")).unwrap(), None);
+    assert_all_named(index);
+    apply(index, 1, [doc(1, 0, "c", "again").of("t", None)]);
+    assert!(index.session(session_handle("t")).unwrap().is_some());
+    assert_eq!(sessions(index), [Some(session_handle("t"))]);
+    assert_all_named(index);
+}
+
+pub fn a_reset_empties_the_rows(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("a"))]);
+    reset(index);
+    assert_eq!(index.session(session_handle("s")).unwrap(), None);
+    assert_eq!(index.subagent(subagent_handle("s", "a")).unwrap(), None);
+    assert_all_named(index);
+}
+
+/// Two sessions whose handles share their first 8 digits, `08af2042`, under
+/// [`HEADER`] and [`harness`]: found by search outside this code.
+const CROWDED: [&str; 2] = ["s42794", "s57407"];
+
+/// Two subagents of session `s` whose handles share their first 8 digits,
+/// `c67efd92`.
+const CROWDED_AGENTS: [&str; 2] = ["s22160", "s46722"];
+
+pub fn sessions_starting_a_prefix_come_in_handle_order(index: &mut dyn IndexWrite) {
+    reset(index);
+    let names = ["s1", "s2", "s3", "s4", CROWDED[0], CROWDED[1]];
+    let docs: Vec<Parsed> = (1..)
+        .zip(names)
+        .map(|(lsn, session)| doc(lsn, 0, session, "text").of(session, None))
+        .collect();
+    apply(index, 6, &docs);
+    let mut handles: Vec<SessionHandle> = names.iter().map(|name| session_handle(name)).collect();
+    handles.sort_unstable();
+    let starting = |prefix: &str, limit| {
+        index
+            .sessions_starting(&prefix.parse().unwrap(), limit)
+            .unwrap()
+    };
+    let expected = |prefix: &str, limit| -> Vec<SessionHandle> {
+        let prefix = prefix.to_ascii_lowercase();
+        handles
+            .iter()
+            .filter(|handle| hex::encode(handle.0).starts_with(&prefix))
+            .take(limit)
+            .copied()
+            .collect()
+    };
+    let crowded = hex::encode(session_handle(CROWDED[1]).0);
+    let mut prefixes = vec![
+        "08af2042".to_owned(),
+        "08AF2042".to_owned(),
+        crowded[..9].to_owned(),
+        crowded.clone(),
+        crowded.to_ascii_uppercase(),
+        "f".repeat(32),
+    ];
+    for handle in &handles {
+        let digits = hex::encode(handle.0);
+        prefixes.extend((1..=5).map(|len| digits[..len].to_owned()));
+    }
+    for prefix in &prefixes {
+        for limit in [0, 1, 2, 6] {
+            assert_eq!(
+                starting(prefix, limit),
+                expected(prefix, limit),
+                "{prefix} {limit}"
+            );
+        }
+    }
+    assert_eq!(starting("08af2042", 6).len(), 2);
+    assert_eq!(starting(&crowded, 6), [session_handle(CROWDED[1])]);
+    for digit in "0123456789abcdef".chars() {
+        let prefix = digit.to_string();
+        assert_eq!(starting(&prefix, 6), expected(&prefix, 6), "{prefix}");
+    }
+}
+
+pub fn a_handle_prints_one_digit_past_what_it_shares(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        3,
+        [
+            doc(1, 0, "a", "one").of("alone", Some(CROWDED_AGENTS[0])),
+            doc(2, 0, "b", "two").of(CROWDED[0], None),
+            doc(3, 0, "c", "three").of("s", Some(CROWDED_AGENTS[1])),
+        ],
+    );
+    let printed = |handle: [u8; 16], len: usize| Printed(hex::encode(handle)[..len].to_owned());
+    let alone = session_handle("alone");
+    assert_eq!(index.printed_session(alone).unwrap(), printed(alone.0, 8));
+    let crowded = session_handle(CROWDED[0]);
+    assert_eq!(
+        index.printed_session(crowded).unwrap(),
+        printed(crowded.0, 8)
+    );
+    let agent = subagent_handle("alone", CROWDED_AGENTS[0]);
+    assert_eq!(index.printed_subagent(agent).unwrap(), printed(agent.0, 8));
+    let other_agent = subagent_handle("s", CROWDED_AGENTS[1]);
+    assert_eq!(
+        index.printed_subagent(other_agent).unwrap(),
+        printed(other_agent.0, 8)
+    );
+    apply(
+        index,
+        5,
+        [
+            doc(4, 0, "d", "four").of(CROWDED[1], None),
+            doc(5, 0, "e", "five").of("s", Some(CROWDED_AGENTS[0])),
+        ],
+    );
+    assert_eq!(
+        index.printed_session(crowded).unwrap(),
+        printed(crowded.0, 9)
+    );
+    assert_eq!(
+        index.printed_session(session_handle(CROWDED[1])).unwrap(),
+        printed(session_handle(CROWDED[1]).0, 9)
+    );
+    assert_eq!(index.printed_session(alone).unwrap(), printed(alone.0, 8));
+    assert_eq!(
+        index.printed_subagent(other_agent).unwrap(),
+        printed(other_agent.0, 9)
+    );
+    assert_eq!(
+        index
+            .printed_subagent(subagent_handle("s", CROWDED_AGENTS[0]))
+            .unwrap(),
+        printed(subagent_handle("s", CROWDED_AGENTS[0]).0, 9)
+    );
+    index.rewind(Lsn(3)).unwrap();
+    assert_eq!(
+        index.printed_session(crowded).unwrap(),
+        printed(crowded.0, 8)
+    );
+}
+
+pub fn the_newest_doc_of_a_session_is_last_in_time_order(index: &mut dyn IndexWrite) {
+    reset(index);
+    let dated = |lsn, ts: Option<i64>, session| Parsed {
+        ts: ts.map(Timestamp),
+        ..doc(lsn, 0, &format!("r{lsn}"), &format!("doc {lsn}")).of(session, None)
+    };
+    let docs = [
+        dated(1, Some(50), "s"),
+        dated(2, None, "s"),
+        dated(3, Some(50), "s"),
+        dated(4, Some(10), "s"),
+        dated(5, Some(90), "t"),
+    ];
+    apply(index, 5, &docs);
+    let newest =
+        |index: &dyn IndexWrite, session| index.newest_of(session_handle(session)).unwrap();
+    assert_eq!(newest(index, "s"), docs[2].doc(HEADER.topic));
+    assert_eq!(newest(index, "t"), docs[4].doc(HEADER.topic));
+    apply(index, 6, [dated(6, None, "u")]);
+    assert_eq!(newest(index, "u").id, id(6, 0));
+    assert!(index.newest_of(session_handle("v")).is_err());
+}
+
 pub fn apply_before_reset_panics(index: &mut dyn IndexWrite) {
     apply(index, 1, Vec::new());
 }
@@ -587,6 +969,7 @@ impl Parser for Words {
             },
             key: KeyRef::Record(key),
             ts: None,
+            harness: &entry.harness,
             session: None,
             agent: None,
             kind: match kind {
@@ -619,6 +1002,7 @@ impl Parser for Lines {
                 digest: entry.digest,
             },
             ts: None,
+            harness: &entry.harness,
             session: None,
             agent: None,
             kind: Kind::Other,
@@ -644,11 +1028,11 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
             doc(1, 0, "a", "first"),
             doc(1, 1, "a", "second"),
             doc(2, 0, "a", "copy"),
-            Doc {
+            Parsed {
                 key: line.clone(),
                 ..doc(2, 1, "", "line")
             },
-            Doc {
+            Parsed {
                 key: stub.clone(),
                 ..doc(3, 0, "", "stub")
             },
@@ -667,7 +1051,7 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
 
 pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
     reset(index);
-    let untooled = Doc {
+    let untooled = Parsed {
         tool: None,
         ..call(3, "c3", "y", "")
     };
@@ -677,7 +1061,7 @@ pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
         vec![
             output(1, "o1", "x"),
             call(2, "c1", "x", "Bash"),
-            Doc {
+            Parsed {
                 id: id(2, 1),
                 ..call(2, "c2", "x", "Read")
             },
@@ -760,6 +1144,21 @@ impl IndexRead for FlakyIndex<'_> {
         self.call()?;
         self.index.first_call(call)
     }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.call()?;
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.call()?;
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.call()?;
+        self.index.unnamed()
+    }
 }
 
 pub const WORDS_TOPIC: TopicId = TopicId([1; 16]);
@@ -796,7 +1195,7 @@ pub fn words_index(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
 /// Returns an index of `log`, a log of [`WORDS_TOPIC`], with its checkpoints
 /// and `docs` in place of what the parsers give.
 #[must_use]
-pub fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
+pub fn holding(log: &MemoryLog, docs: &[Parsed]) -> MemoryIndex {
     let mut index = MemoryIndex::new();
     index
         .reset(Header {
@@ -807,7 +1206,7 @@ pub fn holding(log: &MemoryLog, docs: &[Doc]) -> MemoryIndex {
     let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
     index
         .apply(Batch {
-            docs: docs.iter().map(Doc::view).collect(),
+            docs: docs.iter().map(Parsed::view).collect(),
             chains: entries.iter().map(|entry| entry.topic_chain).collect(),
         })
         .unwrap();

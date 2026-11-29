@@ -15,7 +15,7 @@ use taipe::token::Ref;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
-use taipe_core::index::{Checkpoint, DocId, Kind, Printed, SessionId, Timestamp};
+use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
@@ -301,8 +301,8 @@ fn hit(lsn: u64, text: &str) -> Hit {
         len: text.len() as u64,
         truncated: false,
         ts: Some(Timestamp(now().as_millisecond())),
-        session: Some(SessionId::from("s-1")),
-        agent: None,
+        session: Some(Printed("0d54d8fc".to_owned())),
+        subagent: None,
         kind: Kind::ToolOutput,
         tool: Some("Bash".to_owned()),
         call: None,
@@ -595,7 +595,7 @@ fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
     assert_eq!(ran.out, "");
     assert_eq!(
         ran.err,
-        "`0D` starts more than one session:\n\
+        "`0d` starts more than one session:\n\
          0d54d8fc  prompt  2023-11-14T22:13:20Z\n\
          \x20   first\n\
          \x20   \\u{1b}[31mred…\n\
@@ -647,8 +647,8 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         kind: Kind::Prompt,
         digest: Digest::of(text.as_bytes()),
         ts: None,
-        session: Some(SessionId::from("s-1")),
-        agent: None,
+        session: Some(Printed("0d54d8fc".to_owned())),
+        subagent: None,
         tool: None,
         call: None,
         text: text.to_owned(),

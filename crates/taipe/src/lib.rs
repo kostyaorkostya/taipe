@@ -203,7 +203,7 @@ impl Ask for SearchArgs<CursorBytes> {
             Input::Session(at) => filter.sessions.get(at),
             Input::ExcludedSession(at) => filter.exclude_sessions.get(at),
         };
-        session.map(|session| session.0.clone())
+        session.map(ToString::to_string)
     }
 }
 

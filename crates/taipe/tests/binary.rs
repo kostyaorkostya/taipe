@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use std::thread;
 
 use taipe_client::testing::{self, Request};
-use taipe_core::index::{DocId, Kind, SessionId, Timestamp};
+use taipe_core::index::{DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Lsn};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{EntryRef, Hit, Page, Snippet};
@@ -50,8 +50,8 @@ fn page(text: &str) -> Page {
         len: text.len() as u64,
         truncated: false,
         ts: Some(Timestamp(0)),
-        session: Some(SessionId::from("s-1")),
-        agent: None,
+        session: Some(Printed("0d54d8fc".to_owned())),
+        subagent: None,
         kind: Kind::ToolOutput,
         tool: None,
         call: None,

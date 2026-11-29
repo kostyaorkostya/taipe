@@ -4,13 +4,15 @@ use std::ops::ControlFlow;
 use bumpalo::Bump;
 
 use super::matcher::Matcher;
-use super::rank::{Candidate, rank};
+use super::rank::{Match, rank};
 use super::snippet::snippet;
 use super::{
-    After, Cursor, EntryRef, Hit, Interrupt, Order, Page, Query, RELEVANCE_CAP, SearchError,
-    TimeKey,
+    After, Ambiguous, Candidate, Cursor, EntryRef, Hit, Input, Interrupt, MAX_CANDIDATES, Order,
+    Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SearchError, TimeKey,
 };
-use crate::index::{Checkpoint, Doc, DocId, IndexRead, Kind, Timestamp};
+use crate::index::{
+    Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, SessionHandle, Timestamp,
+};
 use crate::log::{Digest, Lsn};
 
 /// A query checked against the index it searches: where it reads the index,
@@ -21,12 +23,13 @@ use crate::log::{Digest, Lsn};
 ///
 /// [`Search`]: super::Search
 pub struct Plan<'q> {
+    index: &'q dyn IndexRead,
     query: &'q Query,
     interrupt: &'q Interrupt,
     matcher: Matcher,
     order: Order,
-    sessions: HashSet<&'q str>,
-    exclude_sessions: HashSet<&'q str>,
+    sessions: HashSet<SessionHandle>,
+    exclude_sessions: HashSet<SessionHandle>,
     kinds: HashSet<Kind>,
     tools: HashSet<&'q str>,
     at: Checkpoint,
@@ -38,7 +41,7 @@ pub struct Plan<'q> {
 pub struct DocView<'a> {
     pub id: DocId,
     pub ts: Option<Timestamp>,
-    pub session: Option<&'a str>,
+    pub session: Option<SessionHandle>,
     pub kind: Kind,
     pub tool: Option<&'a str>,
     pub text: &'a str,
@@ -49,7 +52,7 @@ impl<'a> From<&'a Doc> for DocView<'a> {
         Self {
             id: doc.id,
             ts: doc.ts,
-            session: doc.session.as_ref().map(|session| session.0.as_str()),
+            session: doc.session,
             kind: doc.kind,
             tool: doc.tool.as_deref(),
             text: &doc.text,
@@ -71,20 +74,28 @@ pub struct Chosen {
 }
 
 impl<'q> Plan<'q> {
+    /// Checks `query` against `index`, and resolves its session prefixes to
+    /// the sessions `index` holds, which `index` must read as of one state
+    /// for the whole search.
+    ///
     /// # Errors
     ///
     /// Returns [`SearchError`] if `query` breaks a limit, has an empty term
     /// or one holding a NUL byte, or has terms all too short to search for;
-    /// if its cursor is from another order or names a checkpoint `index` no
-    /// longer holds; if `index` fails; or if `interrupt` has already
-    /// stopped the search.
+    /// if a session prefix names no session or more than one, the first in
+    /// the order of the sessions, then the excluded sessions; if its cursor
+    /// is from another order or names a checkpoint `index` no longer holds;
+    /// if `index` fails; or if `interrupt` has already stopped the search.
     pub fn new(
-        index: &dyn IndexRead,
+        index: &'q dyn IndexRead,
         query: &'q Query,
         interrupt: &'q Interrupt,
     ) -> Result<Self, SearchError> {
         query.check()?;
         interrupt.check()?;
+        let filter = &query.filter;
+        let sessions = resolve(index, &filter.sessions, Input::Session)?;
+        let exclude_sessions = resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?;
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
             order => order,
@@ -103,17 +114,14 @@ impl<'q> Plan<'q> {
                 }
             }
         };
-        let filter = &query.filter;
-        let names = |sessions: &'q [crate::index::SessionId]| {
-            sessions.iter().map(|session| session.0.as_str()).collect()
-        };
         Ok(Self {
+            index,
             query,
             interrupt,
             matcher: Matcher::new(&query.terms, &query.exclude),
             order,
-            sessions: names(&filter.sessions),
-            exclude_sessions: names(&filter.exclude_sessions),
+            sessions: sessions.into_iter().collect(),
+            exclude_sessions: exclude_sessions.into_iter().collect(),
             kinds: filter.kinds.iter().copied().collect(),
             tools: filter.tools.iter().map(String::as_str).collect(),
             at,
@@ -158,9 +166,10 @@ impl<'q> Plan<'q> {
 
     /// Returns the session if the filter admits exactly one.
     #[must_use]
-    pub fn session(&self) -> Option<&'q str> {
-        match &self.query.filter.sessions[..] {
-            [only] => Some(&only.0),
+    pub fn session(&self) -> Option<SessionHandle> {
+        let mut sessions = self.sessions.iter();
+        match (sessions.next(), sessions.next()) {
+            (Some(&only), None) => Some(only),
             _ => None,
         }
     }
@@ -183,10 +192,9 @@ impl<'q> Plan<'q> {
 
     /// Returns the builder of a page in a time order.
     #[must_use]
-    pub fn timeline<'a>(&'a self, bump: &'a Bump) -> Timeline<'a> {
+    pub fn timeline(&self) -> Timeline<'_> {
         Timeline {
             plan: self,
-            bump,
             scratch: Scratch::default(),
             seen: HashSet::new(),
             hits: Vec::new(),
@@ -195,11 +203,13 @@ impl<'q> Plan<'q> {
     }
 
     /// Returns the page of `chosen`, reading each doc and the topic chain at
-    /// its entry with `read`.
+    /// its entry with `read`, and printing its handles among those of the
+    /// plan's index.
     ///
     /// # Errors
     ///
-    /// Returns the first error `read` does, or [`SearchError::Interrupted`].
+    /// Returns the first error `read` or the index does, or
+    /// [`SearchError::Interrupted`].
     pub fn page(
         &self,
         chosen: Chosen,
@@ -211,6 +221,14 @@ impl<'q> Plan<'q> {
             .map(|(id, score)| {
                 self.interrupt.check()?;
                 let (doc, topic_chain) = read(id)?;
+                let session = doc
+                    .session
+                    .map(|session| self.index.printed_session(session))
+                    .transpose()?;
+                let subagent = doc
+                    .subagent
+                    .map(|subagent| self.index.printed_subagent(subagent))
+                    .transpose()?;
                 Ok(Hit {
                     doc: doc.id,
                     entry: EntryRef {
@@ -222,8 +240,8 @@ impl<'q> Plan<'q> {
                     truncated: doc.truncated,
                     snippet: snippet(&doc.text, &self.matcher),
                     ts: doc.ts,
-                    session: doc.session,
-                    agent: doc.agent,
+                    session,
+                    subagent,
                     kind: doc.kind,
                     tool: doc.tool,
                     call: doc.call,
@@ -254,10 +272,10 @@ impl<'q> Plan<'q> {
             .time
             .as_ref()
             .is_none_or(|time| doc.ts.is_some_and(|ts| time.contains(&ts)))
-            && (self.sessions.is_empty() || doc.session.is_some_and(|s| self.sessions.contains(s)))
+            && (self.sessions.is_empty() || doc.session.is_some_and(|s| self.sessions.contains(&s)))
             && doc
                 .session
-                .is_none_or(|s| !self.exclude_sessions.contains(s))
+                .is_none_or(|s| !self.exclude_sessions.contains(&s))
             && (self.kinds.is_empty() || self.kinds.contains(&doc.kind))
             && (self.tools.is_empty() || doc.tool.is_some_and(|tool| self.tools.contains(tool)))
     }
@@ -271,13 +289,54 @@ impl<'q> Plan<'q> {
     }
 }
 
+/// Resolves each of `prefixes` to the one session of `index` whose handle
+/// starts with it, naming a prefix that fails by `input` of its place.
+fn resolve(
+    index: &dyn IndexRead,
+    prefixes: &[HandlePrefix],
+    input: impl Fn(usize) -> Input,
+) -> Result<Vec<SessionHandle>, SearchError> {
+    prefixes
+        .iter()
+        .enumerate()
+        .map(
+            |(at, prefix)| match index.sessions_starting(prefix, MAX_CANDIDATES + 1)?[..] {
+                [] => Err(SearchError::UnknownSession(input(at))),
+                [only] => Ok(only),
+                ref several => Err(SearchError::Ambiguous(Ambiguous {
+                    input: input(at),
+                    candidates: several
+                        .iter()
+                        .take(MAX_CANDIDATES)
+                        .map(|&session| candidate(index, session))
+                        .collect::<Result<_, _>>()?,
+                    more: several.len() > MAX_CANDIDATES,
+                })),
+            },
+        )
+        .collect()
+}
+
+/// Returns `session` as an ambiguous prefix offers it, by its newest doc.
+fn candidate(index: &dyn IndexRead, session: SessionHandle) -> Result<Candidate, SearchError> {
+    let newest = index.newest_of(session)?;
+    let start = &newest.text[..newest.text.floor_char_boundary(SNIPPET_BYTES)];
+    Ok(Candidate {
+        handle: index.printed_session(session)?,
+        ts: newest.ts,
+        kind: newest.kind,
+        text: start.to_owned(),
+        len: newest.text.len() as u64,
+    })
+}
+
 /// Builds a [`Order::Relevance`] page from the matches, fed newest
 /// [`DocId`] first.
 pub struct Ranked<'a> {
     plan: &'a Plan<'a>,
     bump: &'a Bump,
     scratch: Scratch,
-    candidates: Vec<Candidate<'a>>,
+    candidates: Vec<Match<'a>>,
 }
 
 impl Ranked<'_> {
@@ -289,9 +348,9 @@ impl Ranked<'_> {
     pub fn push(&mut self, doc: &DocView<'_>) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
         if let Some(chars) = self.plan.check(doc, &mut self.scratch) {
-            self.candidates.push(Candidate {
+            self.candidates.push(Match {
                 key: TimeKey::new(doc.ts, doc.id),
-                session: doc.session.map(|session| &*self.bump.alloc_str(session)),
+                session: doc.session,
                 tf: self.bump.alloc_slice_copy(&self.scratch.tf),
                 chars,
             });
@@ -335,9 +394,8 @@ impl Ranked<'_> {
 /// Builds a page in a time order from the docs, fed in that order.
 pub struct Timeline<'a> {
     plan: &'a Plan<'a>,
-    bump: &'a Bump,
     scratch: Scratch,
-    seen: HashSet<&'a str>,
+    seen: HashSet<SessionHandle>,
     hits: Vec<TimeKey>,
     more: bool,
 }
@@ -358,7 +416,7 @@ impl Timeline<'_> {
     pub fn push(
         &mut self,
         doc: &DocView<'_>,
-        shown_earlier: impl FnOnce(&str) -> Result<bool, SearchError>,
+        shown_earlier: impl FnOnce(SessionHandle) -> Result<bool, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
         if self.plan.check(doc, &mut self.scratch).is_none() {
@@ -375,10 +433,9 @@ impl Timeline<'_> {
         if self.plan.collapses()
             && let Some(session) = doc.session
         {
-            if self.seen.contains(session) {
+            if !self.seen.insert(session) {
                 return Ok(ControlFlow::Continue(()));
             }
-            self.seen.insert(self.bump.alloc_str(session));
             if !follows || shown_earlier(session)? {
                 return Ok(ControlFlow::Continue(()));
             }

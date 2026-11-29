@@ -1,5 +1,5 @@
 use super::EntryRef;
-use crate::index::{Kind, SessionId, Timestamp};
+use crate::index::{Kind, Printed, Timestamp};
 use crate::log::{Digest, Harness, StreamId};
 
 /// Most entries with docs that showing an entry can ask for on either side.
@@ -55,8 +55,8 @@ pub struct ShownDoc {
     /// Of the doc's whole text.
     pub digest: Digest,
     pub ts: Option<Timestamp>,
-    pub session: Option<SessionId>,
-    pub agent: Option<String>,
+    pub session: Option<Printed>,
+    pub subagent: Option<Printed>,
     pub tool: Option<String>,
     pub call: Option<String>,
     /// The part of the doc's text from byte `start`.

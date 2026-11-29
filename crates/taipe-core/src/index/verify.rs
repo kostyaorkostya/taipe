@@ -105,6 +105,7 @@ impl Verifier {
             n: u32::MAX,
         };
         let stored = index.scan(Some(start), last, usize::MAX)?;
+        let topic = log.topic();
         let mut chain = index.checkpoint_at_or_before(after)?.topic_chain;
         let arena = Bump::new();
         for entry in &entries {
@@ -122,14 +123,14 @@ impl Verifier {
                 .filter(|doc| doc.id.lsn == entry.lsn)
                 .collect();
             checked.upto = entry.lsn;
-            if held_as_skip(index, entry, &held)? {
+            if held_as_skip(index, topic, entry, &held)? {
                 checked.skips.push(entry.lsn);
                 continue;
             }
             heartbeat.beat(Some(entry.lsn));
             let mut parsed = Vec::new();
             self.parsers.parse(entry, &arena, &mut parsed);
-            compare(index, &parsed, &held, &mut checked.findings)?;
+            compare(index, topic, &parsed, &held, &mut checked.findings)?;
         }
         Ok(checked)
     }
@@ -137,6 +138,7 @@ impl Verifier {
 
 fn compare(
     index: &dyn IndexRead,
+    topic: TopicId,
     parsed: &[DocRef<'_>],
     held: &[&Doc],
     findings: &mut Vec<Finding>,
@@ -154,7 +156,7 @@ fn compare(
                 let tool = tool_of(index, doc)?;
                 let expected = Doc {
                     tool: tool.clone(),
-                    ..doc.to_doc()
+                    ..doc.to_doc(topic)
                 };
                 let stored = held[at];
                 if stored.tool != tool {
@@ -193,10 +195,15 @@ fn tool_of(index: &dyn IndexRead, doc: &DocRef<'_>) -> Result<Option<String>, St
 
 /// A placeholder is keyed by its line, so a line skipped again, as in a
 /// rewritten file, holds nothing: its placeholder is a copy of the first.
-fn held_as_skip(index: &dyn IndexRead, entry: &Entry, held: &[&Doc]) -> Result<bool, StorageError> {
+fn held_as_skip(
+    index: &dyn IndexRead,
+    topic: TopicId,
+    entry: &Entry,
+    held: &[&Doc],
+) -> Result<bool, StorageError> {
     let placeholder = skipped(entry);
     match held {
-        [only] => Ok(only.view() == placeholder),
+        [only] => Ok(**only == placeholder.to_doc(topic)),
         [] => {
             let Some(first) = index.copy_of(placeholder.key, 0)? else {
                 return Ok(false);
@@ -213,11 +220,12 @@ fn held_as_skip(index: &dyn IndexRead, entry: &Entry, held: &[&Doc]) -> Result<b
                 .iter()
                 .any(|doc| {
                     doc.id == first
-                        && doc.view()
+                        && *doc
                             == DocRef {
                                 id: first,
                                 ..placeholder
                             }
+                            .to_doc(topic)
                 }))
         }
         _ => Ok(false),
@@ -231,7 +239,7 @@ mod tests {
 
     use super::*;
     use crate::index::conformance::{
-        FlakyIndex, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
+        FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
         words_index as built, words_log as log_of,
     };
     use crate::index::{DocKey, Header, IndexWrite, MemoryIndex, Skips};
@@ -341,13 +349,13 @@ mod tests {
             "o1 output x - ran",
             "o2 output z - ran",
         ]);
-        let call = Doc {
+        let call = Parsed {
             kind: Kind::ToolCall,
             call: Some("x".to_owned()),
             tool: Some("Bash".to_owned()),
             ..doc(1, 0, "c1", "run")
         };
-        let output = |lsn, key: &str, call: &str, tool: Option<&str>| Doc {
+        let output = |lsn, key: &str, call: &str, tool: Option<&str>| Parsed {
             kind: Kind::ToolOutput,
             call: Some(call.to_owned()),
             tool: tool.map(str::to_owned),
@@ -408,7 +416,7 @@ mod tests {
     fn a_line_held_only_later_under_its_placeholders_key_is_no_skip() {
         let log = log_of(&["k1 other - - one", "k2 other - - two", "k2 other - - two"]);
         let line = log.read(Lsn(2), ReadLimit::entries(1)).unwrap().remove(0);
-        let later = Doc {
+        let later = Parsed {
             key: DocKey::Line {
                 stream: line.stream.clone(),
                 digest: line.digest,
