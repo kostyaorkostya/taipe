@@ -412,7 +412,7 @@ mod tests {
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{Order, Query, Search, SearchError};
 
-    use super::{Direction, RELEVANCE, Select, storage, walk_sql};
+    use super::{BY_ID, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
     use crate::SqliteIndex;
 
     /// Binds whichever of the search statements' parameters `stmt` has.
@@ -440,6 +440,36 @@ mod tests {
             plan.push(row.get::<_, String>(3).unwrap());
         }
         plan.join("; ")
+    }
+
+    #[test]
+    fn statements_reading_a_doc_or_a_session_seek_their_keys() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        for (sql, seeks) in [
+            (
+                BY_ID,
+                &[
+                    "SEARCH docs USING INTEGER PRIMARY KEY",
+                    "SEARCH sessions USING INTEGER PRIMARY KEY",
+                ][..],
+            ),
+            (
+                HIT,
+                &[
+                    "sqlite_autoindex_docs_1 (lsn=? AND n=?)",
+                    "SEARCH sessions USING INTEGER PRIMARY KEY",
+                    "SEARCH subagents USING INTEGER PRIMARY KEY",
+                ],
+            ),
+            (SESSION_ID, &["sqlite_autoindex_sessions_1 (handle=?)"]),
+            (RELEVANCE, &["SEARCH sessions USING INTEGER PRIMARY KEY"]),
+        ] {
+            let plan = plan(&index, sql);
+            for seek in seeks {
+                assert!(plan.contains(seek), "{sql}: {plan}");
+            }
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     #[test]

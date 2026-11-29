@@ -400,7 +400,7 @@ impl IndexDb {
     fn session_row(&self, handle: SessionHandle) -> Result<Option<SessionRow>> {
         Ok(self
             .conn
-            .prepare_cached("SELECT harness, harness_id FROM sessions WHERE handle = :handle")?
+            .prepare_cached(SESSION_ROW)?
             .query_row(named_params! { ":handle": handle.0 }, |row| {
                 Ok(SessionRow {
                     harness: Harness(row.get("harness")?),
@@ -413,11 +413,7 @@ impl IndexDb {
     fn subagent_row(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>> {
         Ok(self
             .conn
-            .prepare_cached(
-                "SELECT sessions.handle AS session, subagents.harness_id
-                 FROM subagents JOIN sessions ON sessions.id = subagents.session
-                 WHERE subagents.handle = :handle",
-            )?
+            .prepare_cached(SUBAGENT_ROW)?
             .query_row(named_params! { ":handle": handle.0 }, |row| {
                 Ok(SubagentRow {
                     session: SessionHandle(row.get("session")?),
@@ -592,6 +588,12 @@ const NEWEST_OF: &str = concat!(
     " DESC, docs.lsn DESC, docs.n DESC
      LIMIT 1"
 );
+
+const SESSION_ROW: &str = "SELECT harness, harness_id FROM sessions WHERE handle = :handle";
+
+const SUBAGENT_ROW: &str = "SELECT sessions.handle AS session, subagents.harness_id
+     FROM subagents JOIN sessions ON sessions.id = subagents.session
+     WHERE subagents.handle = :handle";
 
 const SESSIONS_STARTING: &str = "SELECT handle FROM sessions
      WHERE handle >= :lo AND handle < :hi
@@ -1155,8 +1157,8 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, NEWEST_OF, SESSIONS_STARTING, SqliteIndex, SqliteIndexReader,
-        Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
+        DROP_SESSION, DROP_SUBAGENT, NEWEST_OF, SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW,
+        SqliteIndex, SqliteIndexReader, Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
@@ -1339,6 +1341,14 @@ mod tests {
             (
                 SESSIONS_STARTING,
                 &["sqlite_autoindex_sessions_1 (handle>? AND handle<?)"],
+            ),
+            (SESSION_ROW, &["sqlite_autoindex_sessions_1 (handle=?)"]),
+            (
+                SUBAGENT_ROW,
+                &[
+                    "sqlite_autoindex_subagents_1 (handle=?)",
+                    "SEARCH sessions USING INTEGER PRIMARY KEY",
+                ],
             ),
             (
                 Table::Sessions.neighbours()[0],
