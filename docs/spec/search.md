@@ -217,8 +217,8 @@ text, and a skipped entry is a doc saying so.
 - Text cut short says where it continues, and `show` can start the named
   entry's text there, so a doc of any length is read in pages. Each page
   moves on by at least one character.
-- A reference whose entry the log no longer holds at its LSN with that
-  topic chain is refused as stale.
+- A reference whose entry the log no longer holds at the entry's LSN with
+  the topic chain the index recorded is refused as stale.
 - The context is read after the named entry. `show` refuses the reference
   as stale unless the context still holds the entry it checked: a rollback
   between the two reads is reported, not answered.

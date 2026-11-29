@@ -49,9 +49,10 @@ An entry reference no longer carries an LSN: it is a prefix of the topic
 chain at its entry, which the server resolves in the index and checks
 against the log's topic chain at the LSN it resolves to
 ([ADR 0037](0037-entry-references-are-prefixes-of-the-topic-chain.md)).
-So a client holding a stale entry reference gets an error or an entry whose
-topic chain begins with the reference, never another. After a rollback, a
-reference to a rolled-back entry is refused as stale unless an entry
-stored after the rollback begins with the same letters, in which case it
-names that entry once the index has folded it; before that the answer is
-stale, while the index is ahead of the log, or not indexed.
+So `show` answers a reference with an error or with an entry whose topic
+chain begins with the reference, never with one whose chain does not.
+After a rollback, a reference to a rolled-back entry is refused as stale
+unless an entry stored after the rollback begins with the same letters,
+in which case it names that entry once the index has folded it; before
+that the answer is stale, while the index is ahead of the log, or not
+indexed.
