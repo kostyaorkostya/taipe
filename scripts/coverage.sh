@@ -11,4 +11,7 @@ cd "$repo"
 export LLVM_PROFILE_FILE_NAME='taipe-%p-%m%c.profraw'
 export RUSTFLAGS="${RUSTFLAGS-} -C llvm-args=-runtime-counter-relocation"
 
-cargo llvm-cov --workspace --locked "$@"
+# A process killed while the runtime writes its profile, before main, leaves
+# it cut short; the starter kills processes as it stops. Such a profile holds
+# no counts that matter, so the merge goes on past it, warning on stderr.
+cargo llvm-cov --workspace --locked --failure-mode=all "$@"
