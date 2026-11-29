@@ -132,9 +132,16 @@ the position.
   chain it covers. The construction of the topic chain is in
   [log.md](log.md).
 - A checkpoint is recorded for every entry, with or without docs, so the
-  index knows the topic chain at every LSN up to its position. An entry
-  reference is checked against it
-  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
+  index knows the topic chain at every LSN up to its position.
+- An entry reference resolves against the checkpoints of the entries the
+  index holds docs for, to the one whose topic chain it begins, and the
+  entry it names is then checked against the topic chain the log holds at
+  that LSN
+  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md),
+  [search.md](search.md#entry-references)). The SQLite index reads
+  checkpoints by the first 4 bytes of their topic chain, the 8 letters a
+  reference prints at least, through an index on them, both to resolve a
+  reference and to print one.
 
 ### Header and recovery
 

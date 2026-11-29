@@ -94,7 +94,8 @@ exactly one writing process
 - Nothing outside a log may therefore take an LSN as permanent: the
   heads roll back with the entries, so the collector sends them again,
   and every reference held outside the log is checked against the topic
-  chain
+  chain: an entry reference, which holds only the beginning of one,
+  through the checkpoint it resolves to
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md),
   [log.md](log.md)).
 - The control database alone uses `synchronous=FULL`: an issued
