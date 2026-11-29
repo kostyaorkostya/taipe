@@ -308,8 +308,8 @@ message Failure {
   // the failure is no one input's. A field the client does not know names no
   // input.
   Input input = 4;
-  // With `REASON_AMBIGUOUS`, the first 5 sessions, in the order of their
-  // handles, whose handles start with the input.
+  // With `REASON_AMBIGUOUS`, up to 5 of the sessions whose handles start
+  // with the input, the first in the order of their handles.
   repeated Candidate candidates = 5;
   // With `REASON_AMBIGUOUS`, more sessions than `candidates` start with the
   // input.

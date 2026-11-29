@@ -282,10 +282,9 @@ What it promises beyond the help text:
 - A session start refused as stale is named in that line, with `taipe
   sessions` to list sessions and that an index being rebuilt may not hold
   it yet. One refused as ambiguous is named in it, and each session
-  offered follows on standard error: its printed handle and what produced
-  its doc, as a hit's first line gives them, on a line of their own, then
-  its text indented beneath, escaped as hit text is, so no line of log
-  text starts where such a line does.
+  offered follows on standard error: its printed handle, its doc's kind
+  and time on a line of their own, then its text indented beneath, escaped
+  as hit text is, so no line of log text starts where such a line does.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
