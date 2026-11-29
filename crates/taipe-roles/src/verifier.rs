@@ -143,7 +143,8 @@ impl Pass<'_> {
     /// A batch with findings is checked again and only what that finds
     /// again is reported, since the index can change between two reads.
     /// The rows no doc names are read once the docs are checked up to the
-    /// position, and reported likewise.
+    /// position, which a `Chain` finding keeps a check from reaching, and
+    /// reported likewise.
     fn index(
         &mut self,
         topic: TopicId,
@@ -158,7 +159,6 @@ impl Pass<'_> {
         let position = index.position()?.lsn;
         let mut after = Lsn(0);
         let mut findings = 0;
-        let mut diverged = false;
         while after < position && !(self.stop)() {
             let crashed = self
                 .crashed
@@ -166,7 +166,7 @@ impl Pass<'_> {
                 .map(|(_, lsn)| lsn);
             let upto = crashed.map_or(position, |lsn| Lsn(lsn.0 - 1));
             let checked = self.verifier.check(log, index, after, upto, beat)?;
-            diverged = checked
+            let diverged = checked
                 .findings
                 .iter()
                 .any(|finding| matches!(finding, Finding::Chain(_)));
@@ -192,7 +192,7 @@ impl Pass<'_> {
                 break;
             }
         }
-        if after == position && !diverged && !(self.stop)() {
+        if after == position && !(self.stop)() {
             let unnamed = self.verifier.rows(index)?;
             if !unnamed.is_empty() {
                 let again = self.verifier.rows(index)?;
