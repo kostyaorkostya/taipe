@@ -141,7 +141,7 @@ Log:
 - Nothing outside a log's database trusts a bare LSN: every checkpoint and
   cursor carries the topic chain and is checked on use, and an entry
   reference holds a prefix of the topic chain at its entry and resolves to
-  a checkpoint checked so
+  a checkpoint whose topic chain is checked against the log's at its LSN
   ([spec/log.md](spec/log.md),
   [ADR 0003](decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
 - The log knows nothing of formats. Parsing happens only into the index
