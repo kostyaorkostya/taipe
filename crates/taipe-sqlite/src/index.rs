@@ -365,12 +365,8 @@ impl IndexDb {
     /// Returns `handle` as printed among the handles of `table`: as long as
     /// it takes to tell it from its two neighbours in handle order.
     fn printed(&self, table: Table, handle: [u8; 16]) -> Result<Printed> {
-        let neighbours_of = match table {
-            Table::Sessions => SESSION_NEIGHBOURS,
-            Table::Subagents => SUBAGENT_NEIGHBOURS,
-        };
         let mut neighbours = Vec::with_capacity(2);
-        for sql in neighbours_of {
+        for sql in table.neighbours() {
             let neighbour = self
                 .conn
                 .prepare_cached(sql)?
@@ -568,6 +564,23 @@ enum Table {
     Subagents,
 }
 
+impl Table {
+    /// Returns the statements that read the handles of the table just
+    /// before and just after `:handle`.
+    fn neighbours(self) -> [&'static str; 2] {
+        match self {
+            Self::Sessions => [
+                "SELECT handle FROM sessions WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
+                "SELECT handle FROM sessions WHERE handle > :handle ORDER BY handle LIMIT 1",
+            ],
+            Self::Subagents => [
+                "SELECT handle FROM subagents WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
+                "SELECT handle FROM subagents WHERE handle > :handle ORDER BY handle LIMIT 1",
+            ],
+        }
+    }
+}
+
 const NEWEST_OF: &str = concat!(
     "SELECT ",
     doc_columns!(),
@@ -579,16 +592,6 @@ const NEWEST_OF: &str = concat!(
     " DESC, docs.lsn DESC, docs.n DESC
      LIMIT 1"
 );
-
-const SESSION_NEIGHBOURS: [&str; 2] = [
-    "SELECT handle FROM sessions WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
-    "SELECT handle FROM sessions WHERE handle > :handle ORDER BY handle LIMIT 1",
-];
-
-const SUBAGENT_NEIGHBOURS: [&str; 2] = [
-    "SELECT handle FROM subagents WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
-    "SELECT handle FROM subagents WHERE handle > :handle ORDER BY handle LIMIT 1",
-];
 
 const SESSIONS_STARTING: &str = "SELECT handle FROM sessions
      WHERE handle >= :lo AND handle < :hi
@@ -1159,8 +1162,8 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, NEWEST_OF, SESSION_NEIGHBOURS, SESSIONS_STARTING,
-        SUBAGENT_NEIGHBOURS, SqliteIndex, SqliteIndexReader, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
+        DROP_SESSION, DROP_SUBAGENT, NEWEST_OF, SESSIONS_STARTING, SqliteIndex, SqliteIndexReader,
+        Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
@@ -1345,19 +1348,19 @@ mod tests {
                 &["sqlite_autoindex_sessions_1 (handle>? AND handle<?)"],
             ),
             (
-                SESSION_NEIGHBOURS[0],
+                Table::Sessions.neighbours()[0],
                 &["sqlite_autoindex_sessions_1 (handle<?)"],
             ),
             (
-                SESSION_NEIGHBOURS[1],
+                Table::Sessions.neighbours()[1],
                 &["sqlite_autoindex_sessions_1 (handle>?)"],
             ),
             (
-                SUBAGENT_NEIGHBOURS[0],
+                Table::Subagents.neighbours()[0],
                 &["sqlite_autoindex_subagents_1 (handle<?)"],
             ),
             (
-                SUBAGENT_NEIGHBOURS[1],
+                Table::Subagents.neighbours()[1],
                 &["sqlite_autoindex_subagents_1 (handle>?)"],
             ),
             (

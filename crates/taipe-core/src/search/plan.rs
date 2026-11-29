@@ -94,8 +94,9 @@ impl<'q> Plan<'q> {
         query.check()?;
         interrupt.check()?;
         let filter = &query.filter;
-        let sessions = resolve(index, &filter.sessions, Input::Session)?;
-        let exclude_sessions = resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?;
+        let sessions = Self::resolve(index, &filter.sessions, Input::Session)?;
+        let exclude_sessions =
+            Self::resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?;
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
             order => order,
@@ -289,45 +290,51 @@ impl<'q> Plan<'q> {
     }
 }
 
-/// Resolves each of `prefixes` to the one session of `index` whose handle
-/// starts with it, naming a prefix that fails by `input` of its place.
-fn resolve(
-    index: &dyn IndexRead,
-    prefixes: &[HandlePrefix],
-    input: impl Fn(usize) -> Input,
-) -> Result<Vec<SessionHandle>, SearchError> {
-    prefixes
-        .iter()
-        .enumerate()
-        .map(
-            |(at, prefix)| match index.sessions_starting(prefix, MAX_CANDIDATES + 1)?[..] {
-                [] => Err(SearchError::UnknownSession(input(at))),
-                [only] => Ok(only),
-                ref several => Err(SearchError::Ambiguous(Ambiguous {
-                    input: input(at),
-                    candidates: several
-                        .iter()
-                        .take(MAX_CANDIDATES)
-                        .map(|&session| candidate(index, session))
-                        .collect::<Result<_, _>>()?,
-                    more: several.len() > MAX_CANDIDATES,
-                })),
-            },
-        )
-        .collect()
+impl Plan<'_> {
+    /// Resolves each of `prefixes` to the one session of `index` whose
+    /// handle starts with it, naming a prefix that fails by `input` of its
+    /// place.
+    fn resolve(
+        index: &dyn IndexRead,
+        prefixes: &[HandlePrefix],
+        input: impl Fn(usize) -> Input,
+    ) -> Result<Vec<SessionHandle>, SearchError> {
+        prefixes
+            .iter()
+            .enumerate()
+            .map(
+                |(at, prefix)| match index.sessions_starting(prefix, MAX_CANDIDATES + 1)?[..] {
+                    [] => Err(SearchError::UnknownSession(input(at))),
+                    [only] => Ok(only),
+                    ref several => Err(SearchError::Ambiguous(Ambiguous {
+                        input: input(at),
+                        candidates: several
+                            .iter()
+                            .take(MAX_CANDIDATES)
+                            .map(|&session| Candidate::of(index, session))
+                            .collect::<Result<_, _>>()?,
+                        more: several.len() > MAX_CANDIDATES,
+                    })),
+                },
+            )
+            .collect()
+    }
 }
 
-/// Returns `session` as an ambiguous prefix offers it, by its newest doc.
-fn candidate(index: &dyn IndexRead, session: SessionHandle) -> Result<Candidate, SearchError> {
-    let newest = index.newest_of(session)?;
-    let start = &newest.text[..newest.text.floor_char_boundary(SNIPPET_BYTES)];
-    Ok(Candidate {
-        handle: index.printed_session(session)?,
-        ts: newest.ts,
-        kind: newest.kind,
-        text: start.to_owned(),
-        len: newest.text.len() as u64,
-    })
+impl Candidate {
+    /// Returns `session` as an ambiguous prefix offers it, by its newest
+    /// doc.
+    fn of(index: &dyn IndexRead, session: SessionHandle) -> Result<Self, SearchError> {
+        let newest = index.newest_of(session)?;
+        let start = &newest.text[..newest.text.floor_char_boundary(SNIPPET_BYTES)];
+        Ok(Self {
+            handle: index.printed_session(session)?,
+            ts: newest.ts,
+            kind: newest.kind,
+            text: start.to_owned(),
+            len: newest.text.len() as u64,
+        })
+    }
 }
 
 /// Builds a [`Order::Relevance`] page from the matches, fed newest

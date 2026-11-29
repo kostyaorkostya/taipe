@@ -22,6 +22,7 @@ pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
 use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
+use crate::search::TimeKey;
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
 /// ones are cut at a character boundary.
@@ -135,7 +136,7 @@ pub trait IndexRead {
         self.scan(None, Lsn::MAX, usize::MAX)?
             .into_iter()
             .filter(|doc| doc.session == Some(session))
-            .max_by_key(|doc| (doc.ts.unwrap_or(Timestamp(i64::MIN)), doc.id))
+            .max_by_key(|doc| TimeKey::new(doc.ts, doc.id))
             .ok_or_else(|| StorageError::new("no doc names the session"))
     }
 }

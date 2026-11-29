@@ -89,12 +89,12 @@ impl HandlePrefix {
     /// with this prefix sorts, `hi` being `None` past the last handle.
     #[must_use]
     pub fn range(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let mut digits: Vec<u8> = self.0.bytes().map(nibble).collect();
+        let mut digits: Vec<u8> = self.0.bytes().map(Self::nibble).collect();
         if digits.len() % 2 == 1 {
             digits.push(0);
         }
-        let lo = bytes(&digits);
-        let mut hi = self.0.bytes().map(nibble).collect::<Vec<u8>>();
+        let lo = Self::bytes(&digits);
+        let mut hi = self.0.bytes().map(Self::nibble).collect::<Vec<u8>>();
         while hi.last() == Some(&0xf) {
             hi.pop();
         }
@@ -105,22 +105,22 @@ impl HandlePrefix {
         if hi.len() % 2 == 1 {
             hi.push(0);
         }
-        (lo, Some(bytes(&hi)))
+        (lo, Some(Self::bytes(&hi)))
     }
-}
 
-fn nibble(digit: u8) -> u8 {
-    match digit {
-        b'0'..=b'9' => digit - b'0',
-        _ => digit - b'a' + 10,
+    fn nibble(digit: u8) -> u8 {
+        match digit {
+            b'0'..=b'9' => digit - b'0',
+            _ => digit - b'a' + 10,
+        }
     }
-}
 
-fn bytes(nibbles: &[u8]) -> Vec<u8> {
-    nibbles
-        .chunks(2)
-        .map(|pair| pair[0] << 4 | pair[1])
-        .collect()
+    fn bytes(nibbles: &[u8]) -> Vec<u8> {
+        nibbles
+            .chunks(2)
+            .map(|pair| pair[0] << 4 | pair[1])
+            .collect()
+    }
 }
 
 impl FromStr for HandlePrefix {

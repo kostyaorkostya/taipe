@@ -30,13 +30,6 @@ impl MemoryIndex {
             .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
             .and_then(|doc| doc.tool.clone())
     }
-
-    fn named(&self) -> (HashSet<SessionHandle>, HashSet<SubagentHandle>) {
-        (
-            self.docs.values().filter_map(|doc| doc.session).collect(),
-            self.docs.values().filter_map(|doc| doc.subagent).collect(),
-        )
-    }
 }
 
 impl IndexRead for MemoryIndex {
@@ -84,7 +77,7 @@ impl IndexRead for MemoryIndex {
     }
 
     fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        let (sessions, subagents) = self.named();
+        let (sessions, subagents) = super::named(self)?;
         Ok(Unnamed {
             sessions: self
                 .sessions
@@ -156,7 +149,7 @@ impl IndexWrite for MemoryIndex {
             .values()
             .map(|doc| (doc.key.clone(), doc.id.n))
             .collect();
-        let (sessions, subagents) = self.named();
+        let (sessions, subagents) = super::named(self)?;
         self.sessions.retain(|handle, _| sessions.contains(handle));
         self.subagents
             .retain(|handle, _| subagents.contains(handle));
