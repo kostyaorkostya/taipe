@@ -1,5 +1,6 @@
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+mod handle;
 mod indexer;
 mod indexes;
 mod memory;
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 pub use bumpalo::Bump;
+pub use handle::{HandlePrefix, PrefixError, Printed, SessionHandle, SubagentHandle};
 pub use indexer::{IndexError, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
