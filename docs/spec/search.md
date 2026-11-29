@@ -160,7 +160,7 @@ behind them:
 - A search stops once its search budget ends or its caller cancels it, and
   then returns nothing. FTS5 checks for neither while it reads its own
   index, so a search can run past its search budget by one such read.
-- A search's budget is `query.front.search_budget`. The query worker
+- The search budget is `query.front.search_budget`. The query worker
   counts it from when the ACL server vouched for the request, whatever its
   front passes, and ends it at its call's deadline if that comes first. It
   runs a show only if its voucher has not expired
