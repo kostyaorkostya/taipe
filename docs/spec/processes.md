@@ -539,7 +539,7 @@ little-endian.
 | 32 | The request's hash |
 | 8 | When the voucher expires, `u64` nanoseconds of `CLOCK_MONOTONIC` |
 
-A search's voucher expires `query.front.max_search_budget` after the ACL
+A search's voucher expires `query.front.search_budget` after the ACL
 server made it, and a show's `query.front.show_budget` after. A head's
 and an append's expire `ingest.front.accepting.drain_timeout` after the
 end of their connection's lifetime.

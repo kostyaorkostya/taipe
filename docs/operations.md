@@ -62,8 +62,7 @@ and how to turn each on.
 | `query.front.max_connections` | Connections served at once. Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 128 |
 | `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
 | `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. Denials of every topic count as one topic's, and an identity's denials apart from its requests ([spec/processes.md](spec/processes.md)). | 64, 256 |
-| `query.front.search_budget` | How long a search may take when its CLI names no budget. | `2s` |
-| `query.front.max_search_budget` | The longest search budget a CLI may name. A budget near or above the margin in which clients start no request ([spec/wire.md](spec/wire.md#lifetime)) lets a search started just before that margin be cancelled at the end of the lifetime. | `5s` |
+| `query.front.search_budget` | How long a search may take. A budget near or above the margin in which clients start no request ([spec/wire.md](spec/wire.md#lifetime)) lets a search started just before that margin be cancelled at the end of the lifetime. | `2s` |
 | `query.front.show_budget` | How long a `show` may take. | `1s` |
 | `query.front.lag` | How far behind the others a topic or identity that becomes busy again starts, in worker time. | `250ms` |
 | `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |

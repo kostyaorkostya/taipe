@@ -158,13 +158,12 @@ behind them:
 - A search stops once its search budget ends or its caller cancels it, and
   then returns nothing. FTS5 checks for neither while it reads its own
   index, so a search can run past its search budget by one such read.
-- The query worker takes a search's budget from the request it decodes,
-  `query.front.search_budget` when unset, clamped to between twice
-  `query.front.min_run` and `query.front.max_search_budget`, and counts it
-  from when the ACL server vouched for the request, whatever its front
-  passes, or at its call's deadline if that comes first. It runs a show
-  only if its voucher has not expired ([processes.md](processes.md)) and
-  its call's deadline has not passed, and does not stop one it runs.
+- A search's budget is `query.front.search_budget`. The query worker
+  counts it from when the ACL server vouched for the request, whatever its
+  front passes, and ends it at its call's deadline if that comes first. It
+  runs a show only if its voucher has not expired
+  ([processes.md](processes.md)) and its call's deadline has not passed,
+  and does not stop one it runs.
 - Storage error text never reaches a client.
 
 ## Equivalence with the reference
