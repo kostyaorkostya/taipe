@@ -176,14 +176,26 @@ so that only the first is kept.
 _Avoid_: key alone, dedup id
 
 **Session**:
-One conversation of an agent, named by the id the agent gave it. A
-subagent's docs carry its parent's session.
+One conversation of an agent, named by its session handle. A subagent's
+docs carry its parent's session.
 _Avoid_: conversation, transcript, session for a connection
+
+**Session handle**:
+taipe's name for a session, derived from its topic, its harness and the
+id the harness gave it, so it is the same however often the index is
+built again. The query CLI prints its start and takes any start that
+names one session.
+_Avoid_: session id (that is the harness's id for it)
 
 **Subagent**:
 An agent started by another within a session. A doc names the subagent
-that wrote it, when one did.
+that wrote it, when one did and the doc has a session.
 _Avoid_: agent for the doc field
+
+**Subagent handle**:
+taipe's name for a subagent, derived as a session handle is, from its
+session's id as well as its own.
+_Avoid_: agent id (that is the harness's id for it)
 
 **Position**:
 The last LSN an index has applied.
@@ -222,7 +234,8 @@ _Avoid_: page token, offset
 
 **Stale**:
 Said of an entry reference or a cursor whose topic chain the log or the
-index no longer holds at its LSN.
+index no longer holds at its LSN, and of a session handle's start that
+no session the index holds begins with.
 _Avoid_: expired, invalid
 
 **Search budget**:
@@ -610,7 +623,10 @@ _Avoid_: ingestion for the ingest service
   topic chain at it: the first is kept by an index, the second is held by
   a client. A **Cursor** carries a checkpoint; a **Hit** carries an entry
   reference.
-- A **Doc** belongs to one **Session** and may name one **Subagent**.
+- A **Doc** belongs to at most one **Session**, and may name one
+  **Subagent** of it. A doc names them by their **Session handle** and
+  **Subagent handle**, which the **Index** derives from the **Topic**,
+  the **Harness** and the harness's ids.
 - The **Registry** is stored in the **Control database**; the **Admin
   server** alone writes it, and each **ACL server** reads it.
 - The **Server** is a **Starter** and the **Processes** it runs. A
