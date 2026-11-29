@@ -251,7 +251,7 @@ impl IndexRead for SqliteIndexReader {
         prefix: &HandlePrefix,
         limit: usize,
     ) -> Result<Vec<SessionHandle>, StorageError> {
-        retry_recovery(|| IndexRead::sessions_starting(&self.db, prefix, limit))
+        retry_recovery(|| self.db.sessions_starting(prefix, limit))
     }
 
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
@@ -263,7 +263,7 @@ impl IndexRead for SqliteIndexReader {
     }
 
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
-        retry_recovery(|| IndexRead::newest_of(&self.db, session))
+        retry_recovery(|| self.db.newest_of(session))
     }
 }
 
@@ -379,7 +379,7 @@ impl IndexDb {
         Ok(Printed::handle(&handle, neighbours))
     }
 
-    fn sessions_starting(&self, prefix: &HandlePrefix, limit: usize) -> Result<Vec<SessionHandle>> {
+    fn handles_starting(&self, prefix: &HandlePrefix, limit: usize) -> Result<Vec<SessionHandle>> {
         let (lo, hi) = prefix.range();
         let hi = hi.unwrap_or_else(|| PAST_EVERY_HANDLE.to_vec());
         let mut stmt = self.conn.prepare_cached(SESSIONS_STARTING)?;
@@ -390,7 +390,7 @@ impl IndexDb {
         Ok(handles.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn newest_of(&self, session: SessionHandle) -> Result<Doc> {
+    fn newest_doc(&self, session: SessionHandle) -> Result<Doc> {
         Ok(self
             .conn
             .prepare_cached(NEWEST_OF)?
@@ -517,7 +517,7 @@ impl IndexRead for IndexDb {
     }
 
     fn copy_of(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>, StorageError> {
-        Ok(self.stored_copy(key, n)?)
+        Ok(self.conn.stored_copy(key, n)?)
     }
 
     fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
@@ -541,7 +541,7 @@ impl IndexRead for IndexDb {
         prefix: &HandlePrefix,
         limit: usize,
     ) -> Result<Vec<SessionHandle>, StorageError> {
-        Ok(IndexDb::sessions_starting(self, prefix, limit)?)
+        Ok(self.handles_starting(prefix, limit)?)
     }
 
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
@@ -553,7 +553,7 @@ impl IndexRead for IndexDb {
     }
 
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
-        Ok(IndexDb::newest_of(self, session)?)
+        Ok(self.newest_doc(session)?)
     }
 }
 
@@ -615,25 +615,6 @@ const UNNAMED_SUBAGENTS: &str = "SELECT handle FROM subagents
      ORDER BY handle";
 
 impl IndexDb {
-    fn stored_copy(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>> {
-        let key = StoredKey::from(&key);
-        Ok(self
-            .conn
-            .prepare_cached(
-                "SELECT lsn, n FROM docs WHERE key_kind = :key_kind AND key = :key AND n = :n",
-            )?
-            .query_row(
-                named_params! { ":key_kind": key.kind, ":key": key.bytes, ":n": n },
-                |row| {
-                    Ok(DocId {
-                        lsn: Lsn(row.get("lsn")?),
-                        n: row.get("n")?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
     fn first_tool_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>> {
         Ok(self
             .conn
@@ -722,7 +703,7 @@ macro_rules! read_through_db {
                 prefix: &HandlePrefix,
                 limit: usize,
             ) -> Result<Vec<SessionHandle>, StorageError> {
-                IndexRead::sessions_starting(&self.db, prefix, limit)
+                self.db.sessions_starting(prefix, limit)
             }
 
             fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
@@ -734,7 +715,7 @@ macro_rules! read_through_db {
             }
 
             fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
-                IndexRead::newest_of(&self.db, session)
+                self.db.newest_of(session)
             }
         }
 
@@ -771,9 +752,30 @@ impl IndexWrite for SqliteIndex {
 /// Queries that read the index on any connection, inside a transaction or not.
 trait IndexLookups {
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint>;
+
+    /// Returns the first copy stored of the doc `key` and `n` name.
+    fn stored_copy(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>>;
 }
 
 impl IndexLookups for Connection {
+    fn stored_copy(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>> {
+        let key = StoredKey::from(&key);
+        Ok(self
+            .prepare_cached(
+                "SELECT lsn, n FROM docs WHERE key_kind = :key_kind AND key = :key AND n = :n",
+            )?
+            .query_row(
+                named_params! { ":key_kind": key.kind, ":key": key.bytes, ":n": n },
+                |row| {
+                    Ok(DocId {
+                        lsn: Lsn(row.get("lsn")?),
+                        n: row.get("n")?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint> {
         let found = self
             .prepare_cached(
@@ -873,13 +875,13 @@ impl<'c> IndexTx<'c> {
                 subagents.extend(row.get::<_, Option<i64>>("subagent")?);
             }
         }
-        let mut unnamed_subagent = self.0.prepare_cached(DROP_SUBAGENT)?;
+        let mut drop_subagent = self.0.prepare_cached(DROP_SUBAGENT)?;
         for id in subagents {
-            unnamed_subagent.execute(named_params! { ":id": id })?;
+            drop_subagent.execute(named_params! { ":id": id })?;
         }
-        let mut unnamed_session = self.0.prepare_cached(DROP_SESSION)?;
+        let mut drop_session = self.0.prepare_cached(DROP_SESSION)?;
         for id in sessions {
-            unnamed_session.execute(named_params! { ":id": id })?;
+            drop_session.execute(named_params! { ":id": id })?;
         }
         self.0
             .execute("DELETE FROM checkpoints WHERE lsn > :to", to)?;
@@ -936,19 +938,10 @@ impl<'c> IndexTx<'c> {
     }
 
     fn insert(&self, topic: TopicId, doc: &DocRef<'_>) -> Result<()> {
-        let key = StoredKey::from(&doc.key);
-        let copied = self
-            .0
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM docs WHERE key_kind = :key_kind AND key = :key AND n = :n)",
-            )?
-            .query_row(
-                named_params! { ":key_kind": key.kind, ":key": key.bytes, ":n": doc.id.n },
-                |row| row.get::<_, bool>(0),
-            )?;
-        if copied {
+        if self.0.stored_copy(doc.key, doc.id.n)?.is_some() {
             return Ok(());
         }
+        let key = StoredKey::from(&doc.key);
         let looked_up: Option<String>;
         let tool = match (doc.tool, doc.kind, doc.call) {
             (None, Kind::ToolOutput, Some(call)) => {
