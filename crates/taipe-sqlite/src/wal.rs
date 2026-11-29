@@ -44,6 +44,41 @@ pub(crate) fn persist_wal(conn: &Connection) -> Result<()> {
     }
 }
 
+/// Keeps up to `bytes` of each statement journal of this process in memory,
+/// at most `i32::MAX`, before it goes to a file in SQLite's temporary
+/// directory; 0 sends every one to a file. Applies to the whole process,
+/// and only while it has one thread and has opened no database.
+///
+/// # Errors
+///
+/// Returns an error unless the process has one thread, and SQLite's error
+/// once a database has been opened.
+#[allow(unsafe_code)]
+pub fn spill_statement_journals_past(bytes: u32) -> Result<(), StorageError> {
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map_err(|error| StorageError::new(format!("cannot count threads: {error}")))?
+        .count();
+    if threads != 1 {
+        return Err(StorageError::new(format!(
+            "cannot set the statement journal's spill with {threads} threads running"
+        )));
+    }
+    let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+    // SAFETY: SQLITE_CONFIG_STMTJRNL_SPILL reads one `int` argument; no
+    // other thread runs to call into SQLite meanwhile, which
+    // `sqlite3_config` requires; and it refuses the option once SQLite is
+    // initialized.
+    let code = unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_STMTJRNL_SPILL, bytes) };
+    if code == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(StorageError::new(format!(
+            "cannot set the statement journal's spill: {}",
+            ffi::Error::new(code)
+        )))
+    }
+}
+
 /// Opens the database at `path` read-only, mapping its WAL index read-only
 /// too, so that the reader needs no write access to the database's
 /// directory as long as its `-wal` and `-shm` files exist.
@@ -54,7 +89,6 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -READER_CACHE_KIB)?;
     Ok(conn)
 }

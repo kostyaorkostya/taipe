@@ -85,6 +85,14 @@ the files.
 | fronts | none | none | none |
 
 - The starter makes the three trees before it starts any process.
+- Every process but the fronts and the key holders has a temporary
+  directory of its own, `<incarnation id>/<process>` under the server's
+  temporary directory ([operations.md](../operations.md)), where SQLite
+  puts what it spills. It reads, writes, creates and removes there, and
+  `SQLITE_TMPDIR` names it. The starter makes an incarnation's temporary
+  directories before it starts any process and removes them as it stops.
+  As it starts, it removes every directory in the server's temporary
+  directory named as an incarnation id, and nothing else there.
 - The process that writes a tree checkpoints its databases.
 - The ingest worker makes the logs follow the registry, and the indexer
   makes the indexes follow the logs ([registry.md](registry.md)).
@@ -109,7 +117,8 @@ of a run is the starter's own build, with a fresh address space
 - The server's unsafe code is in `taipe-sys`, behind safe types, with two
   exceptions. Adoption is sound only before the process opens a descriptor
   of its own, which no type can show, so it is an `unsafe fn` that `main`
-  calls first. The SQLite crate sets `SQLITE_FCNTL_PERSIST_WAL`, which
+  calls first. The SQLite crate sets `SQLITE_FCNTL_PERSIST_WAL` and the
+  statement journal's spill (`SQLITE_CONFIG_STMTJRNL_SPILL`), which
   rusqlite does not wrap.
 - A process holds only the descriptors named for it. No process but the
   starter creates a process or a socket.
@@ -162,10 +171,11 @@ Each process narrows itself with Landlock and seccomp
 - Landlock handles every right over files, TCP bind and connect, and the
   abstract Unix socket and signal scopes, so a process can neither reach
   an abstract socket nor signal a process outside its own ruleset. It
-  grants each process the trees in the table above and nothing else of
-  the file system, plus the journal's socket to a process that reports
-  there. Rules attach to the trees, so they cover topics created
-  later. A front and a key holder are granted no path.
+  grants each process the trees in the table above and its temporary
+  directory, and nothing else of the file system, plus the journal's
+  socket to a process that reports there. Rules attach to the trees, so
+  they cover topics created later. A front and a key holder are granted
+  no path.
 - Rights the running kernel lacks go unenforced and do not fail the start.
   A process reports `sandboxed` with how fully the kernel enforces its
   Landlock ruleset.

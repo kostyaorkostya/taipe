@@ -48,6 +48,7 @@ fn run_child(role: &str, named: Vec<(&str, OwnedFd)>, server_key: bool) -> Strin
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     taipe_sqlite::Trees::of(&data).create().unwrap();
+    std::fs::create_dir_all(data.join("tmp").join(hex::encode([3; 32])).join(role)).unwrap();
     let config = dir.path().join("server.toml");
     std::fs::write(
         &config,

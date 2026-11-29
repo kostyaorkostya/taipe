@@ -37,6 +37,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub previous_keys: Vec<PathBuf>,
     #[serde(default)]
+    pub temp: TempSection,
+    #[serde(default)]
     pub log: LogConfig,
     #[serde(default)]
     pub listen: Listen,
@@ -60,6 +62,34 @@ pub struct ServerConfig {
     /// ingest worker.
     #[serde(default)]
     pub backup: Batching,
+}
+
+/// Where the processes that open files keep SQLite's temporary files, and
+/// how much of a statement journal each keeps in memory first.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TempSection {
+    /// An absolute path; `tmp/` under `data` unless given.
+    pub path: Option<PathBuf>,
+    /// Bytes of a statement journal kept in memory before it goes to a
+    /// file; 0 sends every one to a file. At most `i32::MAX`.
+    #[serde(default = "TempSection::default_spill")]
+    pub spill: u32,
+}
+
+impl TempSection {
+    fn default_spill() -> u32 {
+        1 << 20
+    }
+}
+
+impl Default for TempSection {
+    fn default() -> Self {
+        Self {
+            path: None,
+            spill: Self::default_spill(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -219,6 +249,10 @@ pub enum ConfigError {
          cannot look up its working directory"
     )]
     RelativeData,
+    #[error("temp.path must be an absolute path, as data must")]
+    RelativeTemp,
+    #[error("temp.spill must be at most {}", i32::MAX)]
+    SpillPastInt,
     #[error("ingest.worker.sync must be longer than zero")]
     ZeroSync,
     #[error(
@@ -278,6 +312,17 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.data.is_relative() {
             return Err(ConfigError::RelativeData);
+        }
+        if self
+            .temp
+            .path
+            .as_ref()
+            .is_some_and(|path| path.is_relative())
+        {
+            return Err(ConfigError::RelativeTemp);
+        }
+        if i32::try_from(self.temp.spill).is_err() {
+            return Err(ConfigError::SpillPastInt);
         }
         for (service, ttl) in [
             ("ingest", self.ingest.connection_ttl),
@@ -339,6 +384,15 @@ impl ServerConfig {
             return Err(ConfigError::FencesPastFrame(most));
         }
         Ok(())
+    }
+
+    /// Returns the directory holding each incarnation's temporary
+    /// directories: `temp.path`, else `tmp/` under `data`.
+    pub fn temp(&self) -> PathBuf {
+        self.temp
+            .path
+            .clone()
+            .unwrap_or_else(|| self.data.join("tmp"))
     }
 
     /// Longest frame on a query or ACL channel, well past a response of the
@@ -615,6 +669,32 @@ mod tests {
             .unwrap();
             assert!(client.call(store(vec![entry])).is_ok(), "{ceiling}");
         }
+    }
+
+    #[test]
+    fn temporary_files_go_under_the_data_directory_unless_configured_elsewhere() {
+        let config = ServerConfig::for_test("");
+        assert_eq!(config.temp(), Path::new("/data/tmp"));
+        assert_eq!(config.temp.spill, 1 << 20);
+        let config = ServerConfig::for_test("[temp]\npath = \"/fast/taipe\"\nspill = 0\n");
+        assert_eq!(config.temp(), Path::new("/fast/taipe"));
+        assert_eq!(config.temp.spill, 0);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_relative_temporary_directory_or_a_spill_past_an_int_is_refused() {
+        let config = ServerConfig::for_test("[temp]\npath = \"tmp\"\n");
+        assert!(matches!(config.validate(), Err(ConfigError::RelativeTemp)));
+        let most = i32::MAX;
+        assert!(
+            ServerConfig::for_test(&format!("[temp]\nspill = {most}\n"))
+                .validate()
+                .is_ok()
+        );
+        let past = most.cast_unsigned() + 1;
+        let config = ServerConfig::for_test(&format!("[temp]\nspill = {past}\n"));
+        assert!(matches!(config.validate(), Err(ConfigError::SpillPastInt)));
     }
 
     #[test]

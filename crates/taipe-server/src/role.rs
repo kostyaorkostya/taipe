@@ -109,42 +109,48 @@ impl Process {
         })
     }
 
-    /// Returns what this process keeps of the data directory at `data` and
-    /// of the system, reporting to `sink`: each tree has one writer, and
-    /// only the fronts, the admin server and the backup server accept
-    /// connections.
-    pub(crate) fn sandbox(self, data: &Path, sink: Sink) -> Sandbox {
+    /// Whether this process opens files, all of them SQLite databases, and
+    /// so has a temporary directory.
+    pub(crate) fn opens_files(self) -> bool {
+        !matches!(
+            self,
+            Self::IngestFront | Self::QueryFront | Self::IngestKeyHolder | Self::QueryKeyHolder
+        )
+    }
+
+    /// Returns what this process keeps of the data directory at `data`, of
+    /// its temporary directory `temp` and of the system, reporting to
+    /// `sink`: each tree has one writer, only a process that opens files
+    /// keeps `temp`, and only the fronts, the admin server and the backup
+    /// server accept connections.
+    pub(crate) fn sandbox(self, data: &Path, temp: &Path, sink: Sink) -> Sandbox {
         let trees = Trees::of(data);
-        let sandbox = match self {
+        let mut sandbox = match self {
             Self::IngestFront | Self::QueryFront => {
                 Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll)
             }
             Self::IngestWorker => Sandbox::new()
                 .tree(trees.logs, Tree::Write)
-                .tree(trees.control, Tree::Read)
-                .allow(Syscalls::Files),
+                .tree(trees.control, Tree::Read),
             Self::Indexer => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
-                .tree(trees.indexes, Tree::Write)
-                .allow(Syscalls::Files),
+                .tree(trees.indexes, Tree::Write),
             Self::QueryWorker | Self::Verifier => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
-                .tree(trees.indexes, Tree::Read)
-                .allow(Syscalls::Files),
-            Self::IngestAcl | Self::QueryAcl => Sandbox::new()
-                .tree(trees.control, Tree::Read)
-                .allow(Syscalls::Files),
+                .tree(trees.indexes, Tree::Read),
+            Self::IngestAcl | Self::QueryAcl => Sandbox::new().tree(trees.control, Tree::Read),
             Self::IngestKeyHolder | Self::QueryKeyHolder => Sandbox::new(),
             Self::Admin => Sandbox::new()
                 .tree(trees.control, Tree::Write)
-                .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
             Self::Backup => Sandbox::new()
                 .tree(trees.logs, Tree::Read)
                 .tree(trees.control, Tree::Read)
-                .allow(Syscalls::Files)
                 .allow(Syscalls::Accept),
         };
+        if self.opens_files() {
+            sandbox = sandbox.tree(temp, Tree::Write).allow(Syscalls::Files);
+        }
         match sink.socket() {
             Some(socket) => sandbox.socket(socket),
             None => sandbox,
@@ -187,53 +193,92 @@ mod tests {
         assert_eq!(Process::QueryKeyHolder.oom_score_adj(0), 200);
     }
 
+    const DATA: &str = "/data";
+    const TEMP: &str = "/temp/process";
+
+    fn sandbox(process: Process) -> Sandbox {
+        process.sandbox(Path::new(DATA), Path::new(TEMP), Sink::Stderr)
+    }
+
     #[test]
     fn a_key_holder_keeps_nothing_beyond_what_every_process_keeps() {
         for process in [Process::IngestKeyHolder, Process::QueryKeyHolder] {
+            assert_eq!(sandbox(process), Sandbox::new());
+        }
+    }
+
+    #[test]
+    fn a_front_keeps_no_tree_and_no_temporary_directory() {
+        for process in [Process::IngestFront, Process::QueryFront] {
             assert_eq!(
-                process.sandbox(Path::new("/data"), Sink::Stderr),
-                Sandbox::new()
+                sandbox(process),
+                Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll)
             );
         }
     }
 
     #[test]
     fn the_admin_server_keeps_the_control_tree_alone() {
-        let data = Path::new("/data");
         assert_eq!(
-            Process::Admin.sandbox(data, Sink::Stderr),
+            sandbox(Process::Admin),
             Sandbox::new()
-                .tree(Trees::of(data).control, Tree::Write)
-                .allow(Syscalls::Files)
+                .tree(Trees::of(Path::new(DATA)).control, Tree::Write)
                 .allow(Syscalls::Accept)
+                .tree(TEMP, Tree::Write)
+                .allow(Syscalls::Files)
         );
     }
 
     #[test]
     fn the_ingest_worker_writes_the_logs_and_reads_the_control_tree_alone() {
-        let data = Path::new("/data");
-        let trees = Trees::of(data);
+        let trees = Trees::of(Path::new(DATA));
         assert_eq!(
-            Process::IngestWorker.sandbox(data, Sink::Stderr),
+            sandbox(Process::IngestWorker),
             Sandbox::new()
                 .tree(trees.logs, Tree::Write)
                 .tree(trees.control, Tree::Read)
+                .tree(TEMP, Tree::Write)
+                .allow(Syscalls::Files)
+        );
+    }
+
+    #[test]
+    fn the_indexer_reads_the_logs_and_writes_the_indexes_alone() {
+        let trees = Trees::of(Path::new(DATA));
+        assert_eq!(
+            sandbox(Process::Indexer),
+            Sandbox::new()
+                .tree(trees.logs, Tree::Read)
+                .tree(trees.indexes, Tree::Write)
+                .tree(TEMP, Tree::Write)
                 .allow(Syscalls::Files)
         );
     }
 
     #[test]
     fn the_backup_server_reads_the_logs_and_the_control_tree_alone() {
-        let data = Path::new("/data");
-        let trees = Trees::of(data);
+        let trees = Trees::of(Path::new(DATA));
         assert_eq!(
-            Process::Backup.sandbox(data, Sink::Stderr),
+            sandbox(Process::Backup),
             Sandbox::new()
                 .tree(trees.logs, Tree::Read)
                 .tree(trees.control, Tree::Read)
-                .allow(Syscalls::Files)
                 .allow(Syscalls::Accept)
+                .tree(TEMP, Tree::Write)
+                .allow(Syscalls::Files)
         );
+    }
+
+    #[test]
+    fn a_process_keeps_its_temporary_directory_if_it_opens_files() {
+        for &process in Process::VARIANTS {
+            let elsewhere = process.sandbox(Path::new(DATA), Path::new("/else"), Sink::Stderr);
+            assert_eq!(
+                sandbox(process) == elsewhere,
+                !process.opens_files(),
+                "{process:?}"
+            );
+        }
     }
 
     #[test]

@@ -31,7 +31,9 @@ and how to turn each on.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `data` | Directory holding `logs/`, `indexes/` and `control/`. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
+| `data` | Directory holding `logs/`, `indexes/` and `control/`, and `tmp/` unless `temp.path` is set. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. | required |
+| `temp.path` | The server's temporary directory. Each run of the starter makes a directory in it for each process that opens files, where SQLite writes what it spills, and removes it as the server stops ([spec/processes.md](spec/processes.md#trees)). As it starts, the starter removes every directory in it named as an incarnation id, so it belongs to one server. Its files hold what the databases hold, so it needs the data directory's protection. On a tmpfs its files are charged to memory, as if `temp.spill` had no bound. Must be an absolute path. | `tmp/` under `data` |
+| `temp.spill` | Bytes of a statement journal a process keeps in memory before it writes it to its temporary directory. 0 writes every one. At most 2,147,483,647. | 1 MiB |
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |

@@ -30,3 +30,4 @@ pub use logs::SqliteLogs;
 pub use reader::SqliteReader;
 pub use readers::SqliteReaders;
 pub use registry::{SqliteRegistry, SqliteRegistryReader};
+pub use wal::spill_statement_journals_past;

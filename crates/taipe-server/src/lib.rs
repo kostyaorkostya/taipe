@@ -14,6 +14,7 @@ mod pressure;
 mod print;
 mod resources;
 mod role;
+mod temp;
 pub mod starter;
 mod watchdog;
 

@@ -402,7 +402,7 @@ async fn a_verifier_chaos_kills_blames_no_entry() {
 }
 
 #[test]
-fn the_starter_makes_the_logs_indexes_and_control_trees_alone() {
+fn the_starter_makes_the_trees_and_the_temporary_directory_alone() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
@@ -412,7 +412,7 @@ fn the_starter_makes_the_logs_indexes_and_control_trees_alone() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     trees.sort();
-    assert_eq!(trees, ["control", "indexes", "logs"]);
+    assert_eq!(trees, ["control", "indexes", "logs", "tmp"]);
 }
 
 #[test]
@@ -1372,11 +1372,24 @@ fn a_server_limit_below_its_processes_floors_stops_the_starter() {
     assert!(!server.wait().success());
 }
 
+/// Returns the directories under `temp` named as incarnations are.
+fn incarnations(temp: &Path) -> Vec<String> {
+    std::fs::read_dir(temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| <[u8; 32]>::from_hex(name).is_ok())
+        .collect()
+}
+
 #[compio::test]
 async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir(dir.path().join("data")).unwrap();
-    let server = Server::start(dir.path(), "");
+    let temp = dir.path().join("data/tmp");
+    let left = temp.join(hex::encode([9; 32]));
+    std::fs::create_dir_all(left.join("indexer")).unwrap();
+    std::fs::write(left.join("indexer/etilqs_left"), b"x").unwrap();
+    std::fs::write(temp.join("kept"), b"x").unwrap();
+    let server = Server::start(dir.path(), "[temp]\nspill = 0\n");
     let socket = dir.path().join("admin.sock");
     let deadline = Instant::now() + WITHIN;
     while !socket.exists() {
@@ -1502,6 +1515,18 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         .cloned()
         .collect();
     assert!(killed.is_empty(), "{killed:#?}");
+
+    let running = incarnations(&temp);
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert_ne!(running[0], hex::encode([9; 32]));
+    for process in ["ingest-worker", "indexer", "query-worker", "admin"] {
+        assert!(temp.join(&running[0]).join(process).is_dir(), "{process}");
+    }
+    assert!(!temp.join(&running[0]).join("ingest-front").exists());
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    assert!(server.wait().success());
+    assert_eq!(incarnations(&temp), Vec::<String>::new());
+    assert!(temp.join("kept").exists());
 }
 
 #[test]

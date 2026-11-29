@@ -42,6 +42,7 @@ use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fd
 use crate::control::Control;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
+use crate::temp::TempDirs;
 use crate::watchdog::{Page, Supervisor};
 use crate::{ConfigError, Process, Role, ServerConfig};
 
@@ -66,6 +67,9 @@ const STARTER_ONLY_VARS: [&str; 5] = [
     "LISTEN_FDS_FIRST_FD",
     "NOTIFY_SOCKET",
 ];
+
+/// Where SQLite makes its temporary files, ahead of `TMPDIR`.
+const SQLITE_TMPDIR_VAR: &str = "SQLITE_TMPDIR";
 
 const MIMALLOC_VARS: [(&str, &str); 2] = [
     ("MIMALLOC_ARENA_RESERVE", "32MiB"),
@@ -168,6 +172,8 @@ struct Shared {
     /// The backup socket, and its path if the starter bound it.
     backup: Option<(UnixListener, Option<PathBuf>)>,
     incarnation: IncarnationId,
+    /// The incarnation's temporary directories, to remove when it stops.
+    temp: TempDirs,
     mode: Mode,
 }
 
@@ -354,6 +360,8 @@ impl Starter {
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let mut incarnation = [0; 32];
         getrandom::fill(&mut incarnation).map_err(io::Error::other)?;
+        let incarnation = IncarnationId(incarnation);
+        let temp = TempDirs::create(config.temp(), incarnation)?;
         let shared = Shared {
             config,
             config_fd,
@@ -364,7 +372,8 @@ impl Starter {
             query,
             admin,
             backup,
-            incarnation: IncarnationId(incarnation),
+            incarnation,
+            temp,
             mode,
         };
         let has_admin = shared.admin.is_some();
@@ -590,6 +599,9 @@ impl Starter {
             {
                 warn!(%error, path = %path.display(), socket = name, "cannot remove the socket");
             }
+        }
+        if let Err(error) = self.shared.temp.remove() {
+            warn!(%error, "cannot remove the temporary directories");
         }
         ended
     }
@@ -1148,6 +1160,11 @@ impl Starter {
             .env(INCARNATION_VAR, hex::encode(self.shared.incarnation.0))
             .env(SERVER_KEY_VAR, hex::encode(self.shared.public_key))
             .stdin(Stdio::null());
+        if role.opens_files() {
+            command.env(SQLITE_TMPDIR_VAR, self.shared.temp.of_process(role));
+        } else {
+            command.env_remove(SQLITE_TMPDIR_VAR);
+        }
         if self.shared.mode == Mode::Restore {
             command.env(RESTORE_VAR, "1");
         } else {

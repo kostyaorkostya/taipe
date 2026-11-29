@@ -16,6 +16,7 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream, SystemClock};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
@@ -27,6 +28,7 @@ use taipe_wire::noise::{KEY_LEN, ServerKey, ServerKeys};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
+use crate::temp::TempDirs;
 use crate::watchdog::{Page, Watched};
 use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
 
@@ -78,6 +80,8 @@ pub enum ChildError {
     Sandbox(#[from] SandboxError),
     #[error("cannot read the configuration: {0}")]
     Config(String),
+    #[error("cannot configure SQLite: {0}")]
+    Sqlite(StorageError),
     #[error("the server's key is not 32 bytes")]
     Key,
     #[error("the descriptor `{0}` is not of a size the starter makes it")]
@@ -149,7 +153,12 @@ impl Child {
             .log
             .init(process.name())
             .map_err(|error| ChildError::Config(error.to_string()))?;
-        let landlock = process.sandbox(&config.data, sink).apply()?;
+        if process.opens_files() {
+            taipe_sqlite::spill_statement_journals_past(config.temp.spill)
+                .map_err(ChildError::Sqlite)?;
+        }
+        let temp = TempDirs::of(config.temp(), incarnation).of_process(process);
+        let landlock = process.sandbox(&config.data, &temp, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");
         let control = fds.take_stream(fds::CONTROL)?;
         Ok(Self {

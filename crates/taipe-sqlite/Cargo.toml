@@ -22,3 +22,7 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "spill"
+harness = false
