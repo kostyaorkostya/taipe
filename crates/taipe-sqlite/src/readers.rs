@@ -275,13 +275,26 @@ mod tests {
         );
         assert_eq!(reader.newest_of(s).unwrap(), index.newest_of(s).unwrap());
         assert_eq!(reader.newest_of(s).unwrap().id, DocId { lsn: Lsn(2), n: 0 });
+    }
 
-        index
+    #[test]
+    fn the_verifier_finds_rows_no_doc_names_through_the_reader() {
+        let data = TempDir::new().unwrap();
+        log_with(&data, &["one"]);
+        index(&data);
+        let writer = SqliteIndex::open(index_path(data.path(), TOPIC)).unwrap();
+        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+        let verifier = Verifier::new(
+            Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+            ReadLimit::UNLIMITED,
+        );
+        assert_eq!(verifier.rows(&reader).unwrap(), []);
+        writer
             .db
             .conn
             .execute_batch(
                 "INSERT INTO sessions (handle, harness, harness_id)
-                 VALUES (x'00000000000000000000000000000001', 'words', 'lost');
+                 VALUES (x'00000000000000000000000000000001', 'lines', 'lost');
                  INSERT INTO subagents (session, handle, harness_id)
                  VALUES (last_insert_rowid(), x'00000000000000000000000000000002', 'lost');",
             )
