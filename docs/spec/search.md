@@ -472,7 +472,7 @@ What it promises beyond the help text:
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
   `--since` under `sessions`. A page past the first is told to run the
   same command again, or to start again from the first page with those
-  flags.
+  flags. A `show` refused as past its deadline is told to try again.
 - A topic not indexed yet is told to try again shortly.
 - A session start refused as stale is named, with that an index being
   rebuilt may not hold it yet, and the message ends with the command that

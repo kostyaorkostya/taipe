@@ -1526,3 +1526,23 @@ fn under_json_a_command_line_refused_stays_text_on_standard_error() {
         assert_eq!((ran.out.as_str(), ran.err.as_str()), ("", said));
     }
 }
+
+#[test]
+fn a_show_past_its_deadline_is_told_to_try_again_in_text_and_json() {
+    let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Deadline))]);
+    let ran = run(&mut fake, &["show", "zyxwvuts"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(
+        ran.err,
+        "the server did not show the entry in time; try again\n"
+    );
+    let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Deadline))]);
+    let ran = run(&mut fake, &["show", "zyxwvuts", "--json"]);
+    assert_eq!(
+        refusal(&ran),
+        serde_json::json!({
+            "refused": "deadline",
+            "message": "the server did not show the entry in time; try again",
+        })
+    );
+}
