@@ -959,8 +959,13 @@ mod tests {
             ts: Some(Timestamp(1_762_689_600_000)),
             ..bare(5, "alone")
         };
+        let newest = Hit {
+            truncated: true,
+            subagent: Some(Printed("e9adc223".to_owned())),
+            ..hit("x")
+        };
         assert_eq!(
-            json_page(vec![hit("x"), lone], &["sessions", "--json"], None),
+            json_page(vec![newest, lone], &["sessions", "--json"], None),
             [
                 json!({
                     "session": "0d54d8fc",
