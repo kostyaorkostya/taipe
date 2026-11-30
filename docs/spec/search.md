@@ -419,7 +419,8 @@ What it promises beyond the help text:
   a message saying what happened and what to do next. Where that is to
   run a command the CLI can build, other than the same one again, the
   message ends with it, printed as above; an ambiguous value instead ends
-  with the commands it offers, each with its doc beneath. The message is
+  with the commands it offers, each with its doc beneath, and a last line
+  if there are more. The message is
   the CLI's own for the failure's reason, with text from the server only
   from a failure whose `Mac` verified ([wire.md](wire.md)).
 - A request refused as denied, unsupported, invalid or for a reason the
