@@ -429,9 +429,9 @@ What it promises beyond the help text:
   ended, a server shutting down), and otherwise to report it to the
   operator.
 - A first page that ran past its search budget is told to narrow it with
-  flags its command takes: more or longer terms, `--since`, `--kind` or
-  `--tool` under `search`, `--kind` under `session`, and `--since` under
-  `sessions`. A page past the first is told to run the same command
+  flags its command takes, such as more or longer terms, `--since`,
+  `--kind` or `--tool` under `search`, `--kind` under `session`, and
+  `--since` under `sessions`. A page past the first is told to run the same command
   again, whose cursor still works, or its first page narrowed so.
 - A topic not indexed yet is told to try again shortly.
 - A session start refused as stale is named, with that an index being
