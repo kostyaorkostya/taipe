@@ -41,14 +41,21 @@ plaintext holds the first page's time range, so later pages keep it.
 - A request carries a cursor or a time range, not both, and the CLI
   refuses `--cursor` with `--since` or `--until`, exit 2. Its next-page
   command carries no time flags.
-- Exit statuses keep their rule, and these cases move under it: a cursor
-  from another search, and one edited while it is still a cursor's length
-  of base64url, are refused by the server as stale, exit 1, where the CLI
-  refused them, exit 2; a cursor from before a worker restart, which
-  paged on, is stale, exit 1; terms or tools given in another order, or
-  another start of the same session, page on, where the CLI refused them,
-  exit 2; `--cursor` with `--since` or `--until`, which paged, is refused,
-  exit 2.
+- Exit statuses keep their rule, and these cases move under it:
+  - a cursor from another search is refused by the server as stale, exit
+    1, where the CLI refused it, exit 2;
+  - a cursor edited while it is still base64url of 1 to 128 bytes is
+    refused as stale, exit 1, where it exited 2 for an edit of the CLI's
+    own bytes, 1 for one the server refused, and 0 for one that paged from
+    the edited place or time range;
+  - a cursor from before a worker restart, which paged on, is stale, exit
+    1;
+  - terms, excluded terms, sessions, excluded sessions or tools given in
+    another order, an item other than a term given twice, and another
+    start of the same session page on, where the CLI refused them, exit 2;
+  - `--cursor` with `--since` or `--until` is refused, exit 2, where it
+    paged if the flags were the first page's and was refused, exit 2, if
+    not.
 - A search refused as ambiguous on one session start, while it carries a
   cursor, marks the sessions offered under which the cursor pages on, so
   the agent can keep its first page's time range.
