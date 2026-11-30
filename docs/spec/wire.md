@@ -426,14 +426,17 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - Flow control is `max_in_flight`, as for ingest. The server also stops
   reading a connection whose answers wait to be written past a message's
   worth.
-- A cursor is bytes the server makes and the client passes back unchanged.
-  The server reads it as any other input.
+- A cursor is bytes the server seals and the client passes back unchanged
+  ([Cursors](#cursors)). Nothing between the client and the search reads
+  them.
 - A `Failure` leaves the connection open, since `search` and `read` are
   separate capabilities.
 - A search or a `show` refused as stale or ambiguous names the input it
   refuses ([sessions](search.md#sessions),
   [entry references](search.md#entry-references)). A client reads an
-  input it does not know as none.
+  input it does not know as none. A search refused as ambiguous on a
+  session while it carries a cursor marks with `opens_cursor` each
+  candidate the cursor pages on with ([sessions](search.md#sessions)).
 - [search](search.md) states when a search budget starts counting.
 - Query connections are not fenced: several query CLIs share an identity.
 - A CLI past the cap on connections, in all or for its identity,
@@ -443,6 +446,54 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - `PROTOCOL` covers: a message over the limit or without a known body, an
   id that does not increase, and a `Mac` that breaks a rule of Request
   MACs.
+
+### Cursors
+
+The query worker seals each cursor it returns with XChaCha20-Poly1305
+under its cursor key ([processes](processes.md#the-cursor-key)), with a
+nonce of 24 bytes it draws at random for each cursor
+([ADR 0038](../decisions/0038-cursors-are-sealed-by-the-query-worker.md)).
+A sealed cursor is the nonce, then the ciphertext of the plaintext below,
+then the tag of 16 bytes: 94 bytes, whatever its search
+(`CursorKey` in `crates/taipe-wire/src/query/cursor.rs`).
+
+The plaintext is 54 bytes, each field at a fixed offset, its integers
+little-endian (`Cursor` in `crates/taipe-core/src/search/cursor.rs`):
+
+| Offset | Bytes | Content |
+|---|---|---|
+| 0 | 8 | The LSN the first page was computed at, `u64` |
+| 8 | 8 | The first 8 bytes of the topic chain at that LSN |
+| 16 | 1 | The order the place is in: 0 by rank, 1 newest first, 2 oldest first |
+| 17 | 20 | For a rank, the number of hits on earlier pages, `u64`, then 12 zero bytes. For a time order, the last hit's time, `i64` milliseconds since the Unix epoch, its doc's LSN, `u64`, and its doc's place in its entry, `u32` |
+| 37 | 1 | 1 if the first page had a time range, 0 if not |
+| 38 | 16 | The time range's start and end, each `i64` milliseconds since the Unix epoch; 16 zero bytes without one |
+
+The associated data is the 32 bytes of BLAKE3 key derivation with the
+context `taipe cursor v1` over these fields of the search, in this order.
+Counts and lengths are little-endian u32. The terms are sorted by their
+bytes with repeats kept; every other list is sorted by its items' bytes,
+and an item given twice is taken once.
+
+| Field | Encoding |
+|---|---|
+| topic | the topic's id, 16 bytes |
+| terms | the count, then each term's length and UTF-8 |
+| excluded terms | the same |
+| sessions | the count, then each session handle the items resolve to, 16 bytes |
+| excluded sessions | the same |
+| kinds | the count, then each kind's length and name, such as `tool_call` |
+| tools | the count, then each tool's length and UTF-8 |
+| order | 1 byte: 0 relevance, 1 newest, 2 oldest, as the request gives it |
+| collapse | 1 byte: 0 none, 1 session |
+
+The limit and the time range are not part of it. A cursor opens only if
+it is 94 bytes, its tag verifies under the worker's key and the
+associated data of the request it comes with, and its plaintext holds an
+order and a time flag of the table, zero bytes where the table has them,
+and a rank that fits the server's `usize`. A cursor that does not open is
+refused as `REASON_STALE`, naming `FIELD_AFTER`
+([search](search.md#pages-and-cursors)).
 
 ### Admin
 
