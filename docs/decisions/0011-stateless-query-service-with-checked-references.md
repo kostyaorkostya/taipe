@@ -71,16 +71,30 @@ worker's, drawn when it starts, not a request's.
 
 ## Update, 2026-11-30
 
-An answer of the query service carries only what the query CLI prints or
-uses to build a command: an agent builds on whatever it can read, so
-whatever an answer carries becomes a contract. A hit no longer carries
-its entry's LSN and topic chain, its doc's place in the entry, the
-digest of its doc's text, the tool invocation it makes or answers, or
-its score, and a page no longer carries the index position it was
-computed at. `show` no longer gives the stream's identity, path and
-generation, an entry's LSN and topic chain, seq, harness or count of
-docs, or a doc's place in its entry, digest or tool invocation. An entry
-is named by its entry reference, and a page's position travels sealed in
-its cursor, so neither needs a checkpoint the client can read. A hit's
-text length and its snippet's start, and a doc's start and length, stay:
-they tell whether the text printed is the whole of it.
+An answer of the query service carries no field that no command of the
+query CLI prints, uses to decide what it prints, or uses to build a
+command: an agent builds on whatever it can read, so whatever an answer
+carries becomes a contract. A hit no longer carries its entry's LSN and
+topic chain, its doc's place in the entry, the digest of its doc's text,
+the tool invocation it makes or answers, or its score, and a page no
+longer carries the index position it was computed at. `show` no longer
+gives the stream's identity, path and generation, an entry's LSN and
+topic chain, seq, harness or count of docs, or a doc's place in its
+entry, digest or tool invocation. An entry is named by its entry
+reference, and a page's position travels sealed in its cursor, so
+neither needs a checkpoint the client can read.
+
+What stays has a use. A hit keeps its entry reference, kind, tool,
+session and subagent handles, time, whether it comes from a stub, and
+its snippet's text and matches, which the CLI prints, the matches
+marked; and its text's length and its snippet's start, which tell
+whether the text printed is the whole of it. `show` keeps each entry's
+reference and whether it is the named one, a stub or redacted, and each
+doc's kind, tool, handles, time and text, which the CLI prints; a doc's
+start and length, for the same test; and where cut text continues and
+whether there is more before or after, from which it builds the next
+`show`. A page keeps its cursor, which the next page's command carries.
+A failure keeps its reason, its detail and its wait, which the CLI
+prints; the input it refuses, which picks the value a candidate
+replaces; and its candidates, each as the CLI prints it with whether its
+handle makes the cursor page on, and whether there are more.

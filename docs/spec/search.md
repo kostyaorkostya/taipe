@@ -19,6 +19,10 @@ runs against `PlainSeal` and against the query worker's seal
 (`crates/taipe-roles/src/query/seal.rs`).
 The messages are in `proto/taipe/query/v1/query.proto`, whose comments
 state every field, cap and failure reason; this file does not repeat them.
+An answer, a failure included, carries no field that no command of the
+query CLI prints, uses to decide what it prints, or uses to build a
+command
+([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 What a doc is, is in [index.md](index.md).
 
 ## Matching
@@ -222,9 +226,6 @@ docs are never named, and never make another entry's reference longer.
   function, `crates/taipe-core/src/search/snippet.rs`, makes it for both
   implementations, so their output is identical. FTS5's `snippet()` is not
   used.
-- A page of hits and an answer of `show` carry nothing that the query CLI
-  neither prints nor uses to build a command
-  ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 
 ## Show
 
