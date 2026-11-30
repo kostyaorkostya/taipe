@@ -14,7 +14,7 @@ use super::{
 use crate::index::{
     Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
 };
-use crate::log::{Digest, Lsn, StorageError};
+use crate::log::{Digest, Lsn, StorageError, TopicId};
 
 /// A query checked against the index it searches: where it reads the index,
 /// and how it decides doc by doc. Implementations of [`Search`] feed it docs
@@ -105,7 +105,7 @@ impl<'q> Plan<'q> {
         interrupt.check()?;
         let filter = &query.filter;
         let kept = Self::resolve(index, &filter.sessions)?;
-        let dropped = Self::resolve(index, &filter.exclude_sessions)?;
+        let excluded = Self::resolve(index, &filter.exclude_sessions)?;
         let header = index
             .header()?
             .ok_or_else(|| StorageError::new("the index has no header"))?;
@@ -114,11 +114,11 @@ impl<'q> Plan<'q> {
             order => order,
         };
         let sessions = Resolved::handles(&kept);
-        let exclude_sessions = Resolved::handles(&dropped);
+        let exclude_sessions = Resolved::handles(&excluded);
         let failed: Vec<(Input, &Resolved)> = (kept.iter().enumerate())
             .map(|(at, resolved)| (Input::Session(at), resolved))
             .chain(
-                (dropped.iter().enumerate())
+                (excluded.iter().enumerate())
                     .map(|(at, resolved)| (Input::ExcludedSession(at), resolved)),
             )
             .filter(|(_, resolved)| !matches!(resolved, Resolved::One(_)))
@@ -127,32 +127,28 @@ impl<'q> Plan<'q> {
             let Resolved::Many(several) = first else {
                 return Err(SearchError::UnknownSession(input));
             };
-            let tried = query.after.as_ref().filter(|_| failed.len() == 1);
+            let trial = (query.after.as_ref())
+                .filter(|_| failed.len() == 1)
+                .map(|sealed| Trial {
+                    index,
+                    seal,
+                    sealed,
+                    topic: header.topic,
+                    query,
+                    order,
+                    sessions: &sessions,
+                    exclude_sessions: &exclude_sessions,
+                    input,
+                });
             let candidates = several
                 .iter()
                 .take(MAX_CANDIDATES)
                 .map(|&session| {
-                    let opens_cursor = match tried {
+                    let opens_cursor = match &trial {
                         None => false,
-                        Some(sealed) => {
+                        Some(trial) => {
                             interrupt.check()?;
-                            let (mut sessions, mut exclude_sessions) =
-                                (sessions.clone(), exclude_sessions.clone());
-                            match input {
-                                Input::Session(_) => sessions.insert(session),
-                                _ => exclude_sessions.insert(session),
-                            };
-                            let ad =
-                                CursorAd::new(header.topic, query, &sessions, &exclude_sessions);
-                            match Self::open(index, seal, sealed, &ad, order) {
-                                Ok(_) => true,
-                                Err(
-                                    SearchError::CursorUnopened
-                                    | SearchError::StaleCursor(_)
-                                    | SearchError::CursorOrder,
-                                ) => false,
-                                Err(error) => return Err(error),
-                            }
+                            trial.opens_with(session)?
                         }
                     };
                     Candidate::of(index, session, opens_cursor)
@@ -419,6 +415,45 @@ impl Plan<'_> {
             | (Order::Newest, After::Newest(_))
             | (Order::Oldest, After::Oldest(_)) => Ok((held, cursor)),
             _ => Err(SearchError::CursorOrder),
+        }
+    }
+}
+
+/// A search refused on its one failing input, a prefix naming more than
+/// one session, whose cursor is tried with each session offered in the
+/// prefix's place.
+struct Trial<'a> {
+    index: &'a dyn IndexRead,
+    seal: &'a dyn CursorSeal,
+    sealed: &'a SealedCursor,
+    topic: TopicId,
+    query: &'a Query,
+    order: Order,
+    /// What the search's other prefixes resolve to.
+    sessions: &'a HashSet<SessionHandle>,
+    exclude_sessions: &'a HashSet<SessionHandle>,
+    input: Input,
+}
+
+impl Trial<'_> {
+    /// Returns whether the cursor pages on with `session` in place of the
+    /// prefix.
+    fn opens_with(&self, session: SessionHandle) -> Result<bool, SearchError> {
+        let (mut sessions, mut exclude_sessions) =
+            (self.sessions.clone(), self.exclude_sessions.clone());
+        match self.input {
+            Input::Session(_) => sessions.insert(session),
+            _ => exclude_sessions.insert(session),
+        };
+        let ad = CursorAd::new(self.topic, self.query, &sessions, &exclude_sessions);
+        match Plan::open(self.index, self.seal, self.sealed, &ad, self.order) {
+            Ok(_) => Ok(true),
+            Err(
+                SearchError::CursorUnopened
+                | SearchError::StaleCursor(_)
+                | SearchError::CursorOrder,
+            ) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 }
