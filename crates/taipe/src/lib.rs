@@ -402,14 +402,15 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                      has not reached it; try again shortly"
                 .to_owned(),
         },
-        Failure::Stale(Some(Input::Entry)) => match given(&Some(Input::Entry)) {
-            Some(entry) => format!(
-                "no entry has the prefix `{}` any more; search again",
-                render::escape(&entry, false)
-            ),
-            None => "stale: the topic no longer holds what the reference names; search again"
-                .to_owned(),
-        },
+        Failure::Stale(Some(Input::Entry)) => format!(
+            "no entry has the prefix `{}` any more; search again",
+            render::escape(
+                &request
+                    .given(Input::Entry)
+                    .expect("the server refuses only an input the request has"),
+                false
+            )
+        ),
         Failure::Stale(input) => match given(input) {
             Some(session) => format!(
                 "no session starts with `{}`; an index being rebuilt may not hold it yet. List \

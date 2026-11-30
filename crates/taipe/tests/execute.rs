@@ -697,23 +697,30 @@ fn a_cursor_with_a_time_flag_is_a_command_line_refused() {
 
 #[test]
 fn a_later_page_past_its_budget_advises_nothing_its_cursor_refuses() {
-    for (args, narrowed) in [
-        (&["search", "refused"][..], "--kind"),
-        (&["sessions"], "--since"),
-        (&["session", "0d54"], "--kind"),
+    for (args, fresh) in [
+        (
+            &["search", "refused"][..],
+            "search again without --cursor, narrowed with more or longer terms, --since, --kind \
+             or --tool",
+        ),
+        (
+            &["sessions"],
+            "list again without --cursor, narrowed with --since",
+        ),
+        (
+            &["session", "0d54"],
+            "list again without --cursor, narrowed with --kind",
+        ),
     ] {
         let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
         let token = token();
         let args: Vec<&str> = args.iter().copied().chain(["--cursor", &token]).collect();
         let ran = run(&mut fake, &args);
         assert_eq!(ran.code, ExitCode::FAILURE);
-        let (kept, fresh) = ran
-            .err
-            .split_once("without --cursor")
-            .unwrap_or_else(|| panic!("{args:?}: {}", ran.err));
-        assert!(kept.contains("run the same command again"), "{}", ran.err);
-        assert!(!kept.contains("--"), "{}", ran.err);
-        assert!(fresh.contains(narrowed), "{}", ran.err);
+        assert_eq!(
+            ran.err,
+            format!("this page ran past its budget; run the same command again, or {fresh}\n")
+        );
     }
 }
 
