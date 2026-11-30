@@ -386,8 +386,8 @@ What it promises beyond the help text:
     then, each after ` · `, its session's printed handle, its time in UTC
     to the minute (`2026-11-29 09:00Z`), and `agent`, a space and its
     subagent's printed handle; then ` (cut)` for a doc of a stub, and under
-    `show` ` (redacted)` for a doc of a redacted entry. Under `session` the header
-    has no session.
+    `show` ` (redacted)` for a doc of a redacted entry. Under `session` the
+    header has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
@@ -402,9 +402,9 @@ What it promises beyond the help text:
   `-B` at `MAX_CONTEXT` (`crates/taipe-core/src/search/show.rs`), the most
   it gives, if the generation may hold more before it, then `-- later: `
   and the `show` of its last entry with `-A` at `MAX_CONTEXT`, if it may
-  hold more after it. An entry whose text the answer's size cut
-  is followed by `    -- continues: ` and the command that shows that
-  entry from where it was cut.
+  hold more after it. An entry whose text the answer's size cut is
+  followed by `    -- continues: ` and the command that shows that entry
+  from where it was cut.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
   and 2 for a command line it refuses, before it reads any file.
 - It makes one request per connection. A handshake the server does not
@@ -444,8 +444,8 @@ What it promises beyond the help text:
   and the message ends with that page's command, the command without
   `--cursor`. The command is followed, after ` # ` so that it still runs
   as printed, by a note that the first page's `--since` and `--until`, if
-  it had any, are not carried: a cursor may come from a page of another command
-  that had them.
+  it had any, are not carried: a cursor may come from a page of another
+  command that had them.
 - A session start or entry reference refused as ambiguous is named, and
   each session or entry offered follows on standard error as the agent's
   command with the refused value replaced by it, on a line of its own,
@@ -453,19 +453,19 @@ What it promises beyond the help text:
   hit's are: for a session, its newest doc's kind and time, as `sessions`
   prints it; for an entry, its first doc's kind, tool, printed session
   handle and time. The text is the beginning of the doc's text the server
-  sent, ending with `…` if the doc's text is longer. If more sessions or entries start with the value than are offered, a
-  last line says so, and to give a longer one.
+  sent, ending with `…` if the doc's text is longer. If more sessions or
+  entries start with the value than are offered, a last line says so, and
+  to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
   the commands it prints and with `--since` and `--until` naming the
-  times the agent gave, with the refused value replaced by the offered session's
-  printed handle or entry's printed reference. Under `show` its `-B`, `-A`
-  and `-C` are kept and its `--from` dropped.
+  times the agent gave, with the refused value replaced by the offered
+  session's printed handle or entry's printed reference. Under `show` its
+  `-B`, `-A` and `-C` are kept and its `--from` dropped.
 - On a page past the first, the command offered for a session the server
   marks as one the cursor pages on with ([Sessions](#sessions)) keeps
-  `--cursor`, and gives the next page. Every other drops
-  it, and gives a first page, followed, after ` # `, by the note that
-  the first page's `--since` and `--until`, if it had any, are not
-  carried.
+  `--cursor`, and gives the next page. Every other drops it, and gives a
+  first page, followed, after ` # `, by the note that the first page's
+  `--since` and `--until`, if it had any, are not carried.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
