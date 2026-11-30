@@ -2229,7 +2229,6 @@ version = "0.1.0"
 dependencies = [
  "argh",
  "base64",
- "blake3",
  "hex",
  "jiff",
  "mimalloc",

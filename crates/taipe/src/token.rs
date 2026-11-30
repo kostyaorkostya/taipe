@@ -1,6 +1,6 @@
-//! What the CLI prints as one word each: entry references, places in an
-//! entry's text and page cursors, which an agent passes back, and text
-//! digests, in unpadded base64url (RFC 4648 §5) where it holds bytes.
+//! What the CLI prints as one word each for an agent to pass back: entry
+//! references, places in an entry's text and page cursors, the cursors in
+//! unpadded base64url (RFC 4648 §5).
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,7 +8,6 @@ use std::str::FromStr;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use taipe_core::index::{RefError, RefPrefix};
-use taipe_core::log::Digest;
 use taipe_core::search::{SealedCursor, TextPosition};
 
 use crate::render::escape;
@@ -43,16 +42,6 @@ impl FromStr for Ref {
                 ),
             }
         })
-    }
-}
-
-/// A doc's text digest, as a hit gives it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Text(pub Digest);
-
-impl fmt::Display for Text {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&URL_SAFE_NO_PAD.encode(self.0.as_bytes()))
     }
 }
 
