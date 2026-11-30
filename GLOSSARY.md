@@ -234,10 +234,10 @@ _Avoid_: page token, offset
 Said of a cursor whose topic chain the log or the index no longer holds at
 its LSN; of an entry reference that names no entry the topic holds docs
 for, or whose entry the log no longer holds with the topic chain the index
-recorded (when such a reference is refused as not indexed instead is in
-[spec/search.md](docs/spec/search.md#entry-references)); and of a value
-given for a session that no session the index holds has a handle starting
-with.
+recorded; and of a value given for a session that no session the index
+holds has a handle starting with.
+[spec/search.md](docs/spec/search.md#entry-references) says when a
+reference that names no entry is refused as not indexed instead.
 _Avoid_: expired, invalid
 
 **Search budget**:

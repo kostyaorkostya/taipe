@@ -791,7 +791,7 @@ fn a_show_refused_for_its_reference_names_it_and_what_to_do() {
     for (failure, said) in [
         (
             Failure::Stale(Some(Input::Entry)),
-            "no entry begins with `zyxwvuts` any more; search again\n",
+            "no entry has the prefix `zyxwvuts` any more; search again\n",
         ),
         (
             Failure::NotIndexed,

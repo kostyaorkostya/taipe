@@ -1259,6 +1259,9 @@ impl IndexRead for Asking<'_> {
     }
 }
 
+/// Pins the row bound of [`super::resolve_entry`], the function every
+/// implementation's [`IndexRead::resolve_entry`] goes through, not each
+/// implementation's method.
 pub fn resolving_reads_one_matching_entry_more_than_it_offers(index: &mut dyn IndexWrite) {
     reset(index);
     let chains: Vec<Digest> = (0..9).map(|i| chain_of(&format!("770{i}"), '1')).collect();
