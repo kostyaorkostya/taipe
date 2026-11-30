@@ -352,16 +352,53 @@ What it promises beyond the help text:
 - `--since` and `--until` resolve against the time of the first page's
   command. `--cursor` with either is a command line it refuses, saying
   that a cursor keeps its first page's time range.
-- Each page prints the command that gives the next one, in JSON output
-  too, quoted for a POSIX shell. It carries no `--since` or `--until`,
-  and gives each session start as the agent typed it.
+- Each page that has a next one prints the command that gives it, in JSON
+  output too. It carries no `--since` or `--until`, and gives each session
+  start as the agent typed it.
+- Every command the CLI prints is complete and runs as printed: the
+  program as the agent ran it, its `--config` if given, then the command's
+  words, each quoted for a POSIX shell. A word holding a control or
+  reordering character is written as `$'…'` with that character's bytes
+  as `\xHH` (`crates/taipe/src/shell.rs`), so a printed command is one
+  line.
 - Output is human-readable or JSON. Human-readable output escapes control
   characters other than newline and tab, and the characters that reorder
   text (bidirectional controls, line and paragraph separators), as
-  `\u{…}`: hits carry untrusted text, and terminal escape sequences in it
-  would reach whoever reads them. Each hit and doc first says what
-  produced it: its kind, tool, time, session and subagent. What matched
-  is marked `[[…]]`.
+  `\u{…}`, in every text, tool and handle it prints: hits carry untrusted
+  text, and terminal escape sequences in it would reach whoever reads
+  them.
+- Human-readable output prints each hit or doc as a line naming it, a
+  header indented by four spaces, and its text indented by eight, each of
+  the text's lines on a line of its own, so no line of log text starts
+  where another line does. A part without a value is left out, and
+  nothing else is printed: a page without hits prints nothing.
+  - The naming line: under `search`, the hit's number on its page,
+    counted from 1, a period, a space and its printed reference; under
+    `session`, the printed reference alone; under `show`, `>` for the entry
+    the reference named and a space for every other, then a space and the
+    entry's printed reference, once for each entry, its docs beneath it.
+  - The header: the doc's kind, and a space and its tool if it has one;
+    then, each after ` · `, its session's printed handle, its time in UTC
+    to the minute (`2026-11-29 09:00Z`), and `agent` and its subagent's
+    printed handle; then ` (cut)` for a doc of a stub, and under `show`
+    ` (redacted)` for a doc of a redacted entry. Under `session` the header
+    has no session.
+  - The text: a hit's snippet with each match between `[[` and `]]`, or
+    under `show` the part of the doc's text the answer holds. A text that
+    starts after its doc's start begins with `…`, and one that ends before
+    its doc's end ends with `…`.
+- `sessions` prints each session as its printed handle on a line of its
+  own, then its newest doc's header, its kind and time, and that doc's
+  text, as above. A doc without a session, which collapse keeps on its
+  own, has its printed reference in place of a handle.
+- The footers of human-readable output: a page of `search`, `session` or
+  `sessions` that has a next one ends with `-- next: ` and its command.
+  `show` ends with `-- earlier: ` and the command that shows the most
+  entries it gives before its first entry, if the generation may hold more
+  before it, then `-- later: ` and the command for those after its last,
+  if it may hold more after it. An entry whose text the answer's size cut
+  is followed by `    -- continues: ` and the command that shows that
+  entry from where it was cut.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
   and 2 for a command line it refuses, before it reads any file.
 - It makes one request per connection. A handshake the server does not
