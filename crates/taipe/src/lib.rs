@@ -196,25 +196,8 @@ impl Failed {
             },
         };
         Self {
-            refused: Self::reason(failure),
+            refused: failure.name(),
             said,
-        }
-    }
-
-    /// Returns the name of `failure`'s reason: the proto's, in lower case
-    /// without its prefix.
-    fn reason(failure: &Failure) -> &'static str {
-        match failure {
-            Failure::Unspecified => "unspecified",
-            Failure::Denied => "denied",
-            Failure::Unavailable => "unavailable",
-            Failure::Unsupported => "unsupported",
-            Failure::Invalid(_) => "invalid",
-            Failure::NotIndexed => "not_indexed",
-            Failure::Stale(_) => "stale",
-            Failure::Ambiguous { .. } => "ambiguous",
-            Failure::Deadline => "deadline",
-            Failure::Busy { .. } => "busy",
         }
     }
 

@@ -492,6 +492,30 @@ mod tests {
     use crate::query::Failure;
 
     #[test]
+    fn every_failure_is_named_as_the_proto_names_its_reason() {
+        for failure in [
+            Failure::Unspecified,
+            Failure::Denied,
+            Failure::Unavailable,
+            Failure::Unsupported,
+            Failure::Invalid(String::new()),
+            Failure::NotIndexed,
+            Failure::Stale(None),
+            Failure::Ambiguous {
+                input: None,
+                candidates: Vec::new(),
+                more: false,
+            },
+            Failure::Deadline,
+            Failure::Busy { retry_after_ms: 0 },
+        ] {
+            let reason = v1::failure::Reason::try_from(failure.clone().into_wire().reason).unwrap();
+            let proto = reason.as_str_name().strip_prefix("REASON_").unwrap();
+            assert_eq!(failure.name(), proto.to_lowercase());
+        }
+    }
+
+    #[test]
     fn every_failure_reads_back_as_it_was_sent() {
         for failure in [
             Failure::Unspecified,

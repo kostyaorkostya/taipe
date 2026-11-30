@@ -59,7 +59,8 @@ pub struct ShowArgs {
 }
 
 /// Why a request was not answered as asked.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Failure {
     /// Reason of a newer server that this build does not know.
     Unspecified,
@@ -84,6 +85,15 @@ pub enum Failure {
     Busy {
         retry_after_ms: u32,
     },
+}
+
+impl Failure {
+    /// Returns the name of its reason: the proto's, in lower case without
+    /// its prefix, such as `not_indexed`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.into()
+    }
 }
 
 impl From<Ambiguous> for Failure {

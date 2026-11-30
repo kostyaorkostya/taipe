@@ -2032,6 +2032,7 @@ dependencies = [
  "rand_core",
  "serde",
  "snow",
+ "strum",
  "taipe-core",
  "taipe-proto",
  "thiserror",
