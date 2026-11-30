@@ -69,8 +69,8 @@ _Avoid_: line, record, row
 The agent's own unit inside a line, usually one JSON object with an id.
 [spec/backup.md](docs/spec/backup.md) gives the word a sense of its own,
 which holds only within the backup file format, and
-[spec/search.md](docs/spec/search.md#query-cli) another, which holds only
-within the query CLI's JSON output.
+[spec/search.md](docs/spec/search.md#terms-of-the-json-output) another,
+which holds only within the query CLI's JSON output.
 _Avoid_: entry, line
 
 **LSN**:
