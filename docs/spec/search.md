@@ -454,8 +454,8 @@ What it promises beyond the help text:
   If more sessions or entries start with the value than are offered, a
   last line says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
-  the commands it prints and with `--since` and `--until` as the agent
-  gave them, with the refused value replaced by the offered session's
+  the commands it prints and with `--since` and `--until` naming the
+  times the agent gave, with the refused value replaced by the offered session's
   printed handle or entry's printed reference. Under `show` its `-B`, `-A`
   and `-C` are kept and its `--from` dropped.
 - On a page past the first, the command offered for a session the server
