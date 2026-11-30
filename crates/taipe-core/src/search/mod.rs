@@ -106,10 +106,9 @@ impl Default for Query {
 }
 
 impl Query {
-    /// Checks the query against the caps, whatever its cursor: every list
-    /// short enough, every item of it short enough, no term empty or holding
-    /// NUL, some term long enough to search for, and no time range beside a
-    /// cursor.
+    /// Checks the query against the caps: every list short enough, every
+    /// item of it short enough, no term empty or holding NUL, some term long
+    /// enough to search for, and no time range beside a cursor.
     ///
     /// # Errors
     ///
