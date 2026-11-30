@@ -13,9 +13,10 @@ SQLite implementation (`crates/taipe-sqlite/src/search.rs`) to it
 A search is given the `CursorSeal` that seals and opens its cursors
 (`crates/taipe-core/src/search/cursor.rs`). Its reference is `PlainSeal`,
 which is deterministic and opens a cursor only under the associated data
-it sealed it with; its suite, `cursor_seal_conformance!` beside it, runs
-against `PlainSeal` and against the query worker's seal
-(`crates/taipe-roles/src/query`).
+it sealed it with; its suite, `cursor_seal_conformance!` in
+`crates/taipe-core/src/search/conformance.rs` beside the search suite,
+runs against `PlainSeal` and against the query worker's seal
+(`crates/taipe-roles/src/query/seal.rs`).
 The messages are in `proto/taipe/query/v1/query.proto`, whose comments
 state every field, cap and failure reason; this file does not repeat them.
 What a doc is, is in [index.md](index.md).
