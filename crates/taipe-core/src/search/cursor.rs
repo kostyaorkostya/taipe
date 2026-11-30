@@ -7,7 +7,7 @@ use super::{After, Collapse, Order, Query};
 use crate::index::{Checkpoint, DocId, SessionHandle, TimeKey, Timestamp};
 use crate::log::{Lsn, TopicId};
 
-/// Most bytes a sealed cursor takes, as the schema promises.
+/// Most bytes a sealed cursor takes, as the query proto states.
 pub const MAX_CURSOR: usize = 128;
 
 /// Where a search's next page starts, as its seal holds it.
