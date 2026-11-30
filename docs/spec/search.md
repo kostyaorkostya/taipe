@@ -444,9 +444,10 @@ What it promises beyond the help text:
   any, are not carried: a cursor may come from a page of another command
   that had them.
 - A session start or entry reference refused as ambiguous is named, and
-  each session or entry offered follows on standard error as a command
-  that runs with it, on a line of its own, then the header and the text
-  of its doc, indented and escaped as a hit's are: for a session, its
+  each session or entry offered follows on standard error as the agent's
+  command with the refused value replaced by it, on a line of its own,
+  then the header and the text of its doc, indented and escaped as a
+  hit's are: for a session, its
   newest doc's kind and time, as `sessions` prints it; for an entry, its
   first doc's kind, tool, printed session handle and time. The text is
   the start the server sent, ending with `…` if the doc's text is longer.
