@@ -163,7 +163,8 @@ impl fmt::Display for Header<'_> {
 }
 
 /// Writes a session or an entry an ambiguous prefix offers: `command`, the
-/// line that runs with it, then the header and the text of its doc.
+/// agent's command with it in the prefix's place, then the header and the
+/// text of its doc.
 pub fn candidate(out: &mut impl Write, command: &str, candidate: &Candidate) -> io::Result<()> {
     writeln!(out, "{command}")?;
     let header = Header {
