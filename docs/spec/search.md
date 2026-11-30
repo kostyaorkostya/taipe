@@ -457,9 +457,9 @@ What it promises beyond the help text:
   gave them, with the refused value replaced by the offered session's
   printed handle or entry's printed reference. Under `show` its `-B`, `-A`
   and `-C` are kept and its `--from` dropped.
-- On a page past the first, the server marks each session offered under
-  which the command's cursor pages on. The command offered for such a
-  session keeps `--cursor`, and gives the next page. Every other drops
+- On a page past the first, the command offered for a session the server
+  marks as one the cursor pages on with ([Sessions](#sessions)) keeps
+  `--cursor`, and gives the next page. Every other drops
   it, and gives a first page, followed, after ` # `, by the note that
   page 1's `--since` and `--until`, if it had any, are not carried.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
