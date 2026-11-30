@@ -51,11 +51,15 @@ impl CursorKey {
     #[must_use]
     pub fn open(&self, sealed: &SealedCursor, ad: &CursorAd) -> Option<Cursor> {
         let bytes: &[u8; Self::SEALED_LEN] = sealed.as_bytes().try_into().ok()?;
-        let (nonce, rest) = bytes.split_first_chunk::<{ Self::NONCE_LEN }>()?;
-        let (ciphertext, tag) = rest.split_last_chunk::<{ Self::TAG_LEN }>()?;
-        let mut plaintext: [u8; Cursor::PLAINTEXT_LEN] = ciphertext.try_into().ok()?;
+        let tag_at = Self::SEALED_LEN - Self::TAG_LEN;
+        let mut nonce = [0; Self::NONCE_LEN];
+        nonce.copy_from_slice(&bytes[..Self::NONCE_LEN]);
+        let mut plaintext = [0; Cursor::PLAINTEXT_LEN];
+        plaintext.copy_from_slice(&bytes[Self::NONCE_LEN..tag_at]);
+        let mut tag = [0; Self::TAG_LEN];
+        tag.copy_from_slice(&bytes[tag_at..]);
         self.cipher()
-            .decrypt_in_place_detached(&(*nonce).into(), &ad.0, &mut plaintext, tag.into())
+            .decrypt_in_place_detached(&nonce.into(), &ad.0, &mut plaintext, (&tag).into())
             .ok()?;
         Cursor::decode(&plaintext)
     }

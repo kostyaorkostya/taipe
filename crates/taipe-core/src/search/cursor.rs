@@ -88,29 +88,24 @@ impl Cursor {
     #[must_use]
     pub fn decode(plaintext: &[u8; Self::PLAINTEXT_LEN]) -> Option<Self> {
         let mut rest = &plaintext[..];
-        let mut take = |len: usize| {
-            let (head, tail) = rest.split_at(len);
-            rest = tail;
-            head
-        };
-        let u64_of = |bytes: &[u8]| bytes.try_into().map(u64::from_le_bytes).ok();
-        let i64_of = |bytes: &[u8]| bytes.try_into().map(i64::from_le_bytes).ok();
         let zero = |bytes: &[u8]| bytes.iter().all(|&byte| byte == 0);
-        let lsn = Lsn(u64_of(take(8))?);
-        let chain = take(Self::CHAIN_LEN).try_into().ok()?;
-        let tag = take(1)[0];
-        let (first, doc_lsn, n) = (take(8), take(8), take(4));
+        let lsn = Lsn(u64::from_le_bytes(Self::take(&mut rest)));
+        let chain = Self::take(&mut rest);
+        let [tag] = Self::take(&mut rest);
+        let first: [u8; 8] = Self::take(&mut rest);
+        let doc_lsn = Self::take(&mut rest);
+        let n = Self::take(&mut rest);
         let after = if tag == Self::RANK {
-            if !zero(doc_lsn) || !zero(n) {
+            if !zero(&doc_lsn) || !zero(&n) {
                 return None;
             }
-            After::Rank(usize::try_from(u64_of(first)?).ok()?)
+            After::Rank(usize::try_from(u64::from_le_bytes(first)).ok()?)
         } else {
             let key = TimeKey {
-                ts: Timestamp(i64_of(first)?),
+                ts: Timestamp(i64::from_le_bytes(first)),
                 doc: DocId {
-                    lsn: Lsn(u64_of(doc_lsn)?),
-                    n: u32::from_le_bytes(n.try_into().ok()?),
+                    lsn: Lsn(u64::from_le_bytes(doc_lsn)),
+                    n: u32::from_le_bytes(n),
                 },
             };
             match tag {
@@ -119,10 +114,14 @@ impl Cursor {
                 _ => return None,
             }
         };
-        let (flag, start, end) = (take(1)[0], take(8), take(8));
+        let [flag] = Self::take(&mut rest);
+        let start = Self::take(&mut rest);
+        let end = Self::take(&mut rest);
         let time = match flag {
-            Self::NO_TIME if zero(start) && zero(end) => None,
-            Self::TIME => Some(Timestamp(i64_of(start)?)..Timestamp(i64_of(end)?)),
+            Self::NO_TIME if zero(&start) && zero(&end) => None,
+            Self::TIME => {
+                Some(Timestamp(i64::from_le_bytes(start))..Timestamp(i64::from_le_bytes(end)))
+            }
             _ => return None,
         };
         Some(Self {
@@ -131,6 +130,14 @@ impl Cursor {
             after,
             time,
         })
+    }
+
+    fn take<const N: usize>(rest: &mut &[u8]) -> [u8; N] {
+        let (head, tail) = rest.split_at(N);
+        *rest = tail;
+        let mut out = [0; N];
+        out.copy_from_slice(head);
+        out
     }
 }
 
