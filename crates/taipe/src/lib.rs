@@ -572,7 +572,7 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
 }
 
 /// Returns what happened and what to do next; not for an ambiguous value,
-/// which `Failed::of` words.
+/// which `Failed::of` words, nor for a busy server, which `ask` retries.
 fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> String {
     let later = request
         .listing()
@@ -629,9 +629,7 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
             )
         }
         Failure::Ambiguous { .. } => unreachable!("`Failed::of` words an ambiguous refusal"),
-        Failure::Busy { retry_after_ms } => {
-            format!("the server is busy; try again in {retry_after_ms} ms")
-        }
+        Failure::Busy { .. } => unreachable!("`ask` retries a busy refusal"),
         Failure::Unspecified => "the server refused the request for a reason this CLI does not \
                                  know; report it to the operator"
             .to_owned(),
