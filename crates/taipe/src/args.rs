@@ -203,12 +203,17 @@ impl Listing {
     }
 
     /// Returns the command's words with its time flags but its cursor.
+    ///
+    /// # Panics
+    ///
+    /// Panics for `sessions`, which names no session, so that no offered
+    /// command is made from it.
     pub fn first_page(&self) -> Vec<String> {
         let mut words = self.words();
         let (since, until) = match self {
             Self::Search(search) => (&search.since, &search.until),
-            Self::Sessions(sessions) => (&sessions.since, &sessions.until),
             Self::Session(_) => (&None, &None),
+            Self::Sessions(_) => unreachable!("sessions names no session to offer in its place"),
         };
         each(&mut words, "--since", since);
         each(&mut words, "--until", until);
@@ -1061,21 +1066,16 @@ mod tests {
 
     #[test]
     fn a_first_page_command_names_the_times_the_agent_gave() {
-        for args in [
-            &["sessions", "--since", "7d", "--until", "2026-11-30"][..],
-            &["search", "error", "--until", "1h"],
-        ] {
-            let listing = |args: &[&str]| match request(args).unwrap() {
-                Request::Search { args, listing } => (args.query.filter.time, listing),
-                Request::Show { .. } => panic!("not a search"),
-            };
-            let (time, given) = listing(args);
-            let words = given.first_page();
-            let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            let (again, _) = listing(&words);
-            assert!(time.is_some(), "{args:?}");
-            assert_eq!(again, time, "{words:?}");
-        }
+        let listing = |args: &[&str]| match request(args).unwrap() {
+            Request::Search { args, listing } => (args.query.filter.time, listing),
+            Request::Show { .. } => panic!("not a search"),
+        };
+        let (time, given) = listing(&["search", "error", "--since", "7d", "--until", "1h"]);
+        let words = given.first_page();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let (again, _) = listing(&words);
+        assert!(time.is_some());
+        assert_eq!(again, time, "{words:?}");
     }
 
     #[test]
