@@ -649,6 +649,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_held_earlier_under_its_placeholders_key_but_otherwise_is_no_skip() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two"]);
+        let line = log.read(Lsn(2), ReadLimit::entries(1)).unwrap().remove(0);
+        let earlier = Parsed {
+            key: DocKey::Line {
+                stream: line.stream.clone(),
+                digest: line.digest,
+            },
+            ..doc(1, 0, "", "earlier")
+        };
+        let index = holding(&log, &[earlier]);
+        let checked = verify(&log, &index, 10);
+        assert_eq!(checked.skips, []);
+        assert_eq!(
+            checked.findings,
+            [
+                Finding::Missing(id(1, 0)),
+                Finding::Unexplained(id(1, 0)),
+                Finding::Missing(id(2, 0))
+            ]
+        );
+    }
+
+    #[test]
     fn a_failure_while_looking_for_a_copied_skip_fails_the_check() {
         let log = log_of(&["malformed", "k2 other - - two", "malformed"]);
         let mut skips = Skips::NONE;
