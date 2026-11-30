@@ -237,7 +237,8 @@ impl<'q> Plan<'q> {
         }
     }
 
-    /// Returns whether `doc` passes every part of the query but the cursor.
+    /// Returns whether `doc` passes every part of the query and the
+    /// cursor's time range, but the cursor's place.
     pub fn admits(&self, doc: &DocView<'_>, scratch: &mut Scratch) -> bool {
         self.check(doc, scratch).is_some()
     }
