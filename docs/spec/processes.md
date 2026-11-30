@@ -583,10 +583,9 @@ order:
   connection's response key.
 - A request whose voucher expired is answered `UNAVAILABLE`.
 - The worker rejects a request that fails any other check.
-- It reports at debug level an expired voucher, a client's `Mac` that
-  does not verify, and a query request that breaks a rule of its
-  listener, which a client can cause through an honest front; every other
-  failed check it reports as an error.
+- It reports at debug level an expired voucher and a client's `Mac` that
+  does not verify, which a client can cause through an honest front; every
+  other failed check it reports as an error.
 - The query worker answers `INVALID` itself, and bounds a search's time
   by its voucher ([search.md](search.md)).
 - The ingest worker answers `DENIED` itself to a request whose topic is
