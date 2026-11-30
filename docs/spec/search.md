@@ -505,8 +505,7 @@ What it promises beyond the help text:
   connection could not be made, failed, or ended or ran out of time
   without an answer, each print, in place of the message on standard
   error, one JSON object on a line of standard output, with the same exit
-  status. Each key is left out when
-  its value is absent or false:
+  status. Its keys:
   - `refused`, the reason: the name of the proto's `Failure.Reason` in
     lower case without its prefix, such as `not_indexed` or `ambiguous`;
     `unspecified` for a reason the CLI does not know; `busy` for a server
@@ -516,11 +515,10 @@ What it promises beyond the help text:
   - `input`, for a stale or ambiguous refusal, the value it names as the
     CLI sent it: the session start or the entry reference in lower case,
     or the cursor.
-  - `message`, the message human-readable output prints, its commands
-    carrying `--json`; for an ambiguous value, only a line naming the
-    value and saying that each candidate's command has one session or
-    entry in its place, and, if more start with it than are offered, to
-    give a longer one.
+  - `message`, the message human-readable output prints; for an ambiguous
+    value, only a line naming the value and saying that each candidate's
+    command has one session or entry in its place, and, if more start with
+    it than are offered, to give a longer one.
   - `candidates`, for an ambiguous value, each session or entry offered,
     in order: for a session the keys of a `sessions` record, for an entry
     `ref`, `kind`, `tool`, `session`, `time`, `text` and `excerpt` of its
