@@ -421,7 +421,8 @@ impl Plan<'_> {
 
 /// A search refused on its one failing input, a prefix naming more than
 /// one session, whose cursor is tried with each session offered in the
-/// prefix's place.
+/// prefix's place; `sessions` and `exclude_sessions` are what its other
+/// prefixes resolve to.
 struct Trial<'a> {
     index: &'a dyn IndexRead,
     seal: &'a dyn CursorSeal,
@@ -429,7 +430,6 @@ struct Trial<'a> {
     topic: TopicId,
     query: &'a Query,
     order: Order,
-    /// What the search's other prefixes resolve to.
     sessions: &'a HashSet<SessionHandle>,
     exclude_sessions: &'a HashSet<SessionHandle>,
     input: Input,

@@ -169,7 +169,7 @@ impl TryFrom<Bytes> for SealedCursor {
     type Error = &'static str;
 
     fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {
-        Self::new(bytes).ok_or("a sealed cursor is 1 to 128 bytes")
+        Self::new(bytes).ok_or("the bytes are not of a length a cursor can have")
     }
 }
 
