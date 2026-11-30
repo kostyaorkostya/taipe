@@ -368,9 +368,9 @@ What it promises beyond the help text:
 - Output is human-readable or JSON. Human-readable output escapes control
   characters other than newline and tab, and the characters that reorder
   text (bidirectional controls, line and paragraph separators), as
-  `\u{…}`, in every text, tool and handle it prints: hits carry untrusted
-  text, and terminal escape sequences in it would reach whoever reads
-  them.
+  `\u{…}`, in every text, tool and handle it prints, and in every value
+  of the command line a message quotes: hits carry untrusted text, and
+  terminal escape sequences in it would reach whoever reads them.
 - Human-readable output prints each hit, or under `show` each entry, as a
   line naming it, then for each of its docs a header indented by four
   spaces and the doc's text indented by eight, each of the text's lines on
@@ -410,11 +410,11 @@ What it promises beyond the help text:
   the object of a hit, of a doc `show` shows or of a session `sessions`
   lists. Each text, tool, handle and reference it carries is as it is,
   with no escaping beyond JSON's, no match markers and no `…`; a `message`
-  is escaped as on standard error, and a command is quoted as every
-  printed command is. A key whose value is absent or false is left out.
-  Every command it prints, in a record, a footer or a refusal, carries
-  `--json`, so that it answers in JSON too, and is otherwise the command
-  human-readable output prints.
+  is escaped as human-readable output escapes it, and a command is quoted
+  as every printed command is. A key whose value is absent or false is
+  left out. Every command it prints, in a record, a footer or a refusal,
+  carries `--json`, so that it answers in JSON too, and is otherwise the
+  command human-readable output prints.
 - Under `search` and `session` each hit is a record, and under `show` each
   doc of each entry, in the order human-readable output prints them. Its
   keys:
@@ -519,8 +519,8 @@ What it promises beyond the help text:
   - `message`, the message human-readable output prints, its commands
     carrying `--json`; for an ambiguous value, only a line naming the
     value and saying that each candidate's command has one session or
-    entry in its place, and, if
-    more start with it than are offered, to give a longer one.
+    entry in its place, and, if more start with it than are offered, to
+    give a longer one.
   - `candidates`, for an ambiguous value, each session or entry offered,
     in order: for a session the keys of a `sessions` record, for an entry
     `ref`, `kind`, `tool`, `session`, `time`, `text` and `excerpt` of its
