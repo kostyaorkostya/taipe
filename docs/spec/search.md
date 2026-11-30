@@ -507,7 +507,8 @@ What it promises beyond the help text:
   request the server refuses, and a request whose connection could not be
   made, failed, or ended or ran out of time without an answer each print, in place of the
   message on standard error, one JSON object on a line of standard
-  output, with the same exit status. Its keys, each left out as a record's are:
+  output, with the same exit status. Each key is left out when its value
+  is absent or false:
   - `refused`, the reason: the name of the proto's `Failure.Reason` in
     lower case without its prefix, such as `not_indexed` or `ambiguous`;
     `invalid` for a command line it refuses, as the server would;
@@ -524,9 +525,9 @@ What it promises beyond the help text:
   - `candidates`, for an ambiguous value, each session or entry offered,
     in order: for a session the keys of a `sessions` record, for an entry
     `ref`, `kind`, `tool`, `session`, `time`, `text` and `excerpt` of its
-    first doc, the text being the beginning the server sent; and
-    `command`, the command offered as human-readable output prints it,
-    its note after ` # ` included.
+    first doc, the text being the beginning of its text that the server
+    sent; and `command`, the command offered as human-readable output
+    prints it, its note after ` # ` included.
   - `more`, true if more sessions or entries start with the value than are
     offered.
 - A command line its option parser refuses before `--json` is read (an
