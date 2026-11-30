@@ -181,10 +181,8 @@ trait Ask {
     fn given(&self, input: Input) -> Option<String>;
 
     /// Returns the command line that runs the agent's command with
-    /// `candidate` in place of its `input`, or `None` if it has no such
-    /// input.
-    fn offer(&self, input: Input, candidate: &Candidate, invocation: &Invocation)
-    -> Option<String>;
+    /// `candidate` in place of its `input`.
+    fn offer(&self, input: Input, candidate: &Candidate, invocation: &Invocation) -> String;
 
     /// Returns the command a search comes from, or `None` for a show.
     fn listing(&self) -> Option<&Listing>;
@@ -223,14 +221,9 @@ impl Ask for Searching<'_> {
     /// On a page past the first, the command pages on only with the
     /// session the server says its cursor opens with; with any other it
     /// gives a first page, whose time range the cursor alone held.
-    fn offer(
-        &self,
-        input: Input,
-        candidate: &Candidate,
-        invocation: &Invocation,
-    ) -> Option<String> {
-        let listing = self.listing.with(input, &candidate.handle.0)?;
-        Some(match listing.cursor() {
+    fn offer(&self, input: Input, candidate: &Candidate, invocation: &Invocation) -> String {
+        let listing = self.listing.with(input, &candidate.handle.0);
+        match listing.cursor() {
             None => invocation.command(&listing.first_page()),
             Some(cursor) if candidate.opens_cursor => {
                 invocation.command(&listing.next(&cursor.to_string()))
@@ -240,7 +233,7 @@ impl Ask for Searching<'_> {
                 invocation.command(&listing.words()),
                 Listing::NOTE
             ),
-        })
+        }
     }
 
     fn listing(&self) -> Option<&Listing> {
@@ -272,13 +265,8 @@ impl Ask for Showing<'_> {
         (input == Input::Entry).then(|| self.args.entry.clone())
     }
 
-    fn offer(
-        &self,
-        input: Input,
-        candidate: &Candidate,
-        invocation: &Invocation,
-    ) -> Option<String> {
-        (input == Input::Entry).then(|| invocation.command(&self.show.words(&candidate.handle.0)))
+    fn offer(&self, _: Input, candidate: &Candidate, invocation: &Invocation) -> String {
+        invocation.command(&self.show.words(&candidate.handle.0))
     }
 
     fn listing(&self) -> Option<&Listing> {
@@ -438,23 +426,22 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
             candidates,
             more,
         } => {
-            let (what, all) = if *input == Some(Input::Entry) {
+            let input = input.expect("an ambiguous refusal names the input it refuses");
+            let (what, all) = if input == Input::Entry {
                 ("entry", "entries")
             } else {
                 ("session", "sessions")
             };
-            let named = given(input).map_or_else(
-                || format!("a {what} prefix"),
-                |value| format!("`{}`", render::escape(&value, false)),
-            );
+            let named = request
+                .given(input)
+                .expect("the server refuses only an input the request has");
+            let named = format!("`{}`", render::escape(&named, false));
             let mut message = format!(
                 "{named} starts more than one {what}; each command below has one in its place:\n"
             )
             .into_bytes();
             for candidate in candidates {
-                let command = input
-                    .and_then(|input| request.offer(input, candidate, invocation))
-                    .unwrap_or_else(|| render::escape(&candidate.handle.0, false).into_owned());
+                let command = request.offer(input, candidate, invocation);
                 render::candidate(&mut message, &command, candidate)
                     .expect("writing to a buffer does not fail");
             }

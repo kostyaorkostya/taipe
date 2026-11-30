@@ -860,21 +860,7 @@ fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
 }
 
 #[test]
-fn a_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
-    let ambiguous = Failure::Ambiguous {
-        input: Some(Input::Session(3)),
-        candidates: Vec::new(),
-        more: false,
-    };
-    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
-    let ran = run(&mut fake, &["search", "refused", "--session", "0d"]);
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    assert_eq!(
-        ran.err,
-        "a session prefix starts more than one session; each command below has one in its \
-         place:\n"
-    );
-
+fn a_stale_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
     let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
     let ran = run(&mut fake, &["show", &reference(4)]);
     assert_eq!(ran.code, ExitCode::FAILURE);

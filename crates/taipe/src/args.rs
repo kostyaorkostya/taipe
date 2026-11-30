@@ -239,17 +239,23 @@ impl Listing {
     }
 
     /// Returns the command with `value` in place of the session prefix
-    /// `input` names, or `None` if it has no such input.
-    pub fn with(&self, input: Input, value: &str) -> Option<Self> {
+    /// `input` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the command has no such input: the server refuses only an
+    /// input the request has.
+    #[must_use]
+    pub fn with(&self, input: Input, value: &str) -> Self {
         let mut listing = self.clone();
         let slot = match (&mut listing, input) {
-            (Self::Search(search), Input::Session(at)) => search.session.get_mut(at)?,
-            (Self::Search(search), Input::ExcludedSession(at)) => search.not_session.get_mut(at)?,
-            (Self::Session(session), Input::Session(0)) => &mut session.handle,
-            _ => return None,
+            (Self::Search(search), Input::Session(at)) => search.session.get_mut(at),
+            (Self::Search(search), Input::ExcludedSession(at)) => search.not_session.get_mut(at),
+            (Self::Session(session), Input::Session(0)) => Some(&mut session.handle),
+            _ => None,
         };
-        value.clone_into(slot);
-        Some(listing)
+        value.clone_into(slot.expect("the server refuses only an input the request has"));
+        listing
     }
 }
 
