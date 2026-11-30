@@ -855,6 +855,80 @@ fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() 
     }
 }
 
+/// A topic's log that records the count each read of the topic chains past
+/// an LSN asks for, and its index.
+struct Recording {
+    log: MemoryLog,
+    index: GrepSearch<MemoryIndex>,
+    asked: RefCell<Vec<usize>>,
+}
+
+impl LogRead for Recording {
+    fn topic(&self) -> TopicId {
+        self.log.topic()
+    }
+
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+        self.log.read(from, limit)
+    }
+
+    fn read_stream(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        seqs: Range<u64>,
+    ) -> Result<Vec<EntryMeta>, StorageError> {
+        self.log.read_stream(stream, generation, seqs)
+    }
+
+    fn end(&self) -> Result<log::End, StorageError> {
+        LogRead::end(&self.log)
+    }
+
+    fn stopped(&self) -> Result<Option<log::Stopped>, StorageError> {
+        LogRead::stopped(&self.log)
+    }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        self.log.topic_chain(lsn)
+    }
+
+    fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
+        self.asked.borrow_mut().push(limit);
+        self.log.chains_after(after, limit)
+    }
+}
+
+impl Readers for Recording {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(self))
+    }
+
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok(Some(&self.index))
+    }
+}
+
+#[test]
+fn show_reads_one_entry_more_than_the_bound_past_the_position() {
+    let lines: Vec<String> = (0..MAX_READ_PAST + 5).map(|n| format!("line{n}")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, &[("a", &lines)]);
+    let index = GrepSearch::new(index_of(&log, Lsn(0)));
+    let mut recording = Recording {
+        log,
+        index,
+        asked: RefCell::new(Vec::new()),
+    };
+    let unknown = letters(&Digest::of(b"no such history"));
+    assert_eq!(
+        Worker::new(&mut recording).show(show(&unknown, 0, 0)),
+        Err(Failure::NotIndexed)
+    );
+    assert_eq!(recording.asked.into_inner(), [MAX_READ_PAST + 1]);
+}
+
 /// A topic with a log no read of which succeeds, and no index.
 struct Unreadable(MemoryLog);
 
