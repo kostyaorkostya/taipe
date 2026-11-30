@@ -1060,6 +1060,44 @@ mod tests {
     }
 
     #[test]
+    fn a_first_page_command_names_the_times_the_agent_gave() {
+        for args in [
+            &["sessions", "--since", "7d", "--until", "2026-11-30"][..],
+            &["search", "error", "--until", "1h"],
+        ] {
+            let listing = |args: &[&str]| match request(args).unwrap() {
+                Request::Search { args, listing } => (args.query.filter.time, listing),
+                Request::Show { .. } => panic!("not a search"),
+            };
+            let (time, given) = listing(args);
+            let words = given.first_page();
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let (again, _) = listing(&words);
+            assert!(time.is_some(), "{args:?}");
+            assert_eq!(again, time, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_show_candidates_words_keep_its_context_and_format_but_not_from() {
+        let Command::Show(show) = parse(
+            "taipe",
+            &[
+                "show", "zyx", "-B", "1", "-A", "2", "-C", "3", "--from", "0:4", "--json",
+            ],
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("not a show");
+        };
+        assert_eq!(
+            show.words("zyxw"),
+            ["show", "zyxw", "-B", "1", "-A", "2", "-C", "3", "--json"]
+        );
+    }
+
+    #[test]
     fn an_entry_reference_given_for_a_session_names_the_show_command() {
         for words in [
             &["session", "zyxwvuts"][..],

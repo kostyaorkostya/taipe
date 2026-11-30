@@ -819,6 +819,20 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         (show.entry.clone(), show.before, show.after),
         (reference(4), 2, 2)
     );
+    drop(read);
+
+    let shown = Shown {
+        stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
+        generation: 0,
+        entries: vec![shown_entry(4, "named")],
+        more_before: false,
+        more_after: false,
+    };
+    let mut fake = Fake::new([Script::Show(Ok(shown))]);
+    let ran = run(&mut fake, &["show", &named, "--json"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    let value: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(value["entries"][0]["ref"], named);
 }
 
 #[test]

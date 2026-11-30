@@ -459,6 +459,14 @@ mod tests {
     }
 
     #[test]
+    fn a_time_no_date_holds_prints_as_its_milliseconds() {
+        assert_eq!(
+            time(Timestamp(i64::MAX), "%Y-%m-%d %H:%MZ"),
+            i64::MAX.to_string()
+        );
+    }
+
+    #[test]
     fn escapes_what_steers_a_terminal_or_reorders_text() {
         assert_eq!(escape("plain\ttext", false), "plain\ttext");
         assert_eq!(escape("a\x1b[2Jb", true), "a\\u{1b}[2Jb");
