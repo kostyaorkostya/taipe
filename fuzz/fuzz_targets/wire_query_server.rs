@@ -7,8 +7,7 @@ use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method,
-    VoucherKey, WorkerKeys,
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, VoucherKey, WorkerKeys,
 };
 use taipe_wire::message::MessageReader;
 use taipe_wire::noise::HASH_LEN;
@@ -33,8 +32,8 @@ static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key
 
 /// Checks that the worker reads a request the server hands out, once its
 /// MAC is genuine and its voucher issued for it, as the request it is,
-/// refusing it, if at all, only as a request that breaks the protocol, and
-/// a search's time range only if it runs backwards.
+/// refusing none, and accepts a search's time range only if it does not run
+/// backwards.
 fn check(request: &Request) {
     let sent = request.sent();
     let voucher = voucher_key().issue(Authorized {
