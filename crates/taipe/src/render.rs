@@ -12,7 +12,7 @@ use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::search::{Candidate, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
 
 use crate::Invocation;
-use crate::args::Paged;
+use crate::args::Listing;
 use crate::token::{Position, Text};
 
 /// Returns whether `c` is a control, other than tab and, in `lines`,
@@ -162,43 +162,23 @@ impl fmt::Display for Header<'_> {
     }
 }
 
-/// Writes the sessions or entries an ambiguous prefix offers, each as its
-/// handle or reference and what its doc is, then that doc's text, and says
-/// if there are more.
-pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) -> io::Result<()> {
-    for candidate in candidates {
-        let header = Header {
-            tool: candidate.tool.as_deref(),
-            session: candidate.session.as_ref(),
-            ..Header::new(candidate.kind, candidate.ts)
-        };
-        let marker = if candidate.opens_cursor {
-            "  (the cursor's session: keeps --cursor)"
-        } else {
-            ""
-        };
-        writeln!(
-            out,
-            "{}  {header}{marker}",
-            escape(&candidate.handle.0, false)
-        )?;
-        let mut text = candidate.text.clone();
-        if (text.len() as u64) < candidate.len {
-            text.push('…');
-        }
-        block(out, "    ", &text)?;
-    }
-    if more {
-        writeln!(out, "and more")?;
-    }
-    Ok(())
+/// Writes a session or an entry an ambiguous prefix offers: `command`, the
+/// line that runs with it, then the header and the text of its doc.
+pub fn candidate(out: &mut impl Write, command: &str, candidate: &Candidate) -> io::Result<()> {
+    writeln!(out, "{command}")?;
+    let header = Header {
+        tool: candidate.tool.as_deref(),
+        session: candidate.session.as_ref(),
+        ..Header::new(candidate.kind, candidate.ts)
+    };
+    header.write(out, &excerpt(0, &candidate.text, candidate.len))
 }
 
 /// A page of a search, with the command that gives the next one.
 pub struct Results<'a> {
     pub page: &'a Page,
     /// The command the page answers.
-    pub paged: Paged,
+    pub listing: &'a Listing,
     /// The cursor of the next page, if there is one.
     pub next: Option<String>,
     /// The command line that gives the next page.
@@ -210,13 +190,13 @@ impl Results<'_> {
         for (n, hit) in self.page.hits.iter().enumerate() {
             let reference = escape(&hit.reference.0, false);
             let mut header = Header::from(hit);
-            match self.paged {
-                Paged::Search => writeln!(out, "{}. {reference}", n + 1)?,
-                Paged::Session => {
+            match self.listing {
+                Listing::Search(_) => writeln!(out, "{}. {reference}", n + 1)?,
+                Listing::Session(_) => {
                     header.session = None;
                     writeln!(out, "{reference}")?;
                 }
-                Paged::Sessions => {
+                Listing::Sessions(_) => {
                     let named = hit.session.as_ref().unwrap_or(&hit.reference);
                     writeln!(out, "{}", escape(&named.0, false))?;
                     header = Header::new(hit.kind, hit.ts);
@@ -393,6 +373,7 @@ mod tests {
     use taipe_core::search::{EntryRef, Snippet, TextPosition};
 
     use super::*;
+    use crate::args::Command;
 
     fn entry(lsn: u64) -> EntryRef {
         EntryRef {
@@ -455,7 +436,16 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    fn text(hits: Vec<Hit>, paged: Paged, next_command: Option<&str>) -> String {
+    fn listing(args: &[&str]) -> Listing {
+        match crate::args::parse("taipe", args).unwrap().command {
+            Command::Search(search) => Listing::Search(search),
+            Command::Session(session) => Listing::Session(session),
+            Command::Sessions(sessions) => Listing::Sessions(sessions),
+            Command::Show(_) => panic!("not a listing"),
+        }
+    }
+
+    fn text(hits: Vec<Hit>, args: &[&str], next_command: Option<&str>) -> String {
         let page = Page {
             hits,
             at: Lsn(9),
@@ -464,7 +454,7 @@ mod tests {
         rendered(|out| {
             Results {
                 page: &page,
-                paged,
+                listing: &listing(args),
                 next: next_command.map(|_| "TOKEN".to_owned()),
                 next_command: next_command.map(str::to_owned),
             }
@@ -499,7 +489,7 @@ mod tests {
     fn search_numbers_its_hits_names_each_by_its_reference_and_says_what_made_it() {
         let text = text(
             vec![hit("the error\x1b[31m here\nnext"), bare(5, "whole")],
-            Paged::Search,
+            &["search", "error"],
             Some("taipe search error --cursor TOKEN"),
         );
         assert_eq!(
@@ -521,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_page_without_hits_or_a_next_one_prints_nothing() {
-        assert_eq!(text(Vec::new(), Paged::Search, None), "");
+        assert_eq!(text(Vec::new(), &["search", "error"], None), "");
     }
 
     #[test]
@@ -532,7 +522,7 @@ mod tests {
                 subagent: Some(Printed("e9adc223".to_owned())),
                 ..hit("the error")
             }],
-            Paged::Search,
+            &["search", "error"],
             None,
         );
         assert_eq!(
@@ -549,7 +539,7 @@ mod tests {
                 subagent: Some(Printed("e9adc223".to_owned())),
                 ..hit("the error")
             }],
-            Paged::Session,
+            &["session", "0d54"],
             None,
         );
         assert_eq!(
@@ -574,7 +564,7 @@ mod tests {
                 },
                 bare(5, "alone"),
             ],
-            Paged::Sessions,
+            &["sessions"],
             None,
         );
         assert_eq!(
@@ -601,7 +591,7 @@ mod tests {
         let text = rendered(|out| {
             Results {
                 page: &page,
-                paged: Paged::Search,
+                listing: &listing(&["search", "error"]),
                 next: None,
                 next_command: None,
             }
@@ -758,7 +748,7 @@ mod tests {
         let json: Value = serde_json::from_str(&rendered(|out| {
             Results {
                 page: &page,
-                paged: Paged::Search,
+                listing: &listing(&["search", "error"]),
                 next: None,
                 next_command: None,
             }

@@ -14,10 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
-use taipe_core::search::{Input, Page, Shown};
+use taipe_core::search::{Candidate, Input, Page, Shown};
 use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
 
-use crate::args::{Paged, Request};
+use crate::args::{Listing, Request, Show};
 use crate::render::{Entries, Results};
 
 /// How long connecting and the handshake may take.
@@ -109,52 +109,49 @@ pub fn execute(
     err: &mut impl Write,
 ) -> ExitCode {
     let written = match request {
-        Request::Search {
-            args,
-            words,
-            paged,
-            json,
-        } => {
-            let searched = Searched {
-                paged,
-                later: args.query.after.is_some(),
-                words: &words,
-                invocation,
+        Request::Search { args, listing } => {
+            let searching = Searching {
+                args: &args,
+                listing: &listing,
             };
-            ask(dial, &args, Some(&searched)).map(|page| {
+            ask(dial, &searching, invocation).map(|page| {
                 let next = page
                     .next
                     .clone()
                     .map(|cursor| token::Cursor(cursor).to_string());
-                let next_command = next.as_ref().map(|next| {
-                    let mut words = words.clone();
-                    words.extend(["--cursor".to_owned(), next.clone()]);
-                    invocation.command(&words)
-                });
+                let next_command = next
+                    .as_ref()
+                    .map(|next| invocation.command(&listing.next(next)));
                 let results = Results {
                     page: &page,
-                    paged,
+                    listing: &listing,
                     next,
                     next_command,
                 };
-                if json {
+                if listing.json() {
                     results.json(out)
                 } else {
                     results.text(out)
                 }
             })
         }
-        Request::Show { args, json } => ask(dial, &args, None).map(|shown| {
-            let entries = Entries {
-                shown: &shown,
-                invocation,
+        Request::Show { args, show } => {
+            let showing = Showing {
+                args: &args,
+                show: &show,
             };
-            if json {
-                entries.json(out)
-            } else {
-                entries.text(out)
-            }
-        }),
+            ask(dial, &showing, invocation).map(|shown| {
+                let entries = Entries {
+                    shown: &shown,
+                    invocation,
+                };
+                if show.json {
+                    entries.json(out)
+                } else {
+                    entries.text(out)
+                }
+            })
+        }
     };
     match written.map(|written| written.and_then(|()| out.flush())) {
         Ok(Ok(())) => ExitCode::SUCCESS,
@@ -182,13 +179,28 @@ trait Ask {
     /// Returns the value of the request's `input` as the agent gave it, or
     /// `None` if the request has no such input.
     fn given(&self, input: Input) -> Option<String>;
+
+    /// Returns the command line that runs the agent's command with
+    /// `candidate` in place of its `input`, or `None` if it has no such
+    /// input.
+    fn offer(&self, input: Input, candidate: &Candidate, invocation: &Invocation)
+    -> Option<String>;
+
+    /// Returns the command a search comes from, or `None` for a show.
+    fn listing(&self) -> Option<&Listing>;
 }
 
-impl Ask for SearchArgs {
+/// A search, and the command the agent gave for it.
+struct Searching<'a> {
+    args: &'a SearchArgs,
+    listing: &'a Listing,
+}
+
+impl Ask for Searching<'_> {
     type Answer = Page;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.search(self)
+        client.search(self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -199,7 +211,7 @@ impl Ask for SearchArgs {
     }
 
     fn given(&self, input: Input) -> Option<String> {
-        let filter = &self.query.filter;
+        let filter = &self.args.query.filter;
         let session = match input {
             Input::After | Input::Entry => return None,
             Input::Session(at) => filter.sessions.get(at),
@@ -207,13 +219,46 @@ impl Ask for SearchArgs {
         };
         session.map(ToString::to_string)
     }
+
+    /// On a page past the first, the command pages on only with the
+    /// session the server says its cursor opens with; with any other it
+    /// gives a first page, whose time range the cursor alone held.
+    fn offer(
+        &self,
+        input: Input,
+        candidate: &Candidate,
+        invocation: &Invocation,
+    ) -> Option<String> {
+        let listing = self.listing.with(input, &candidate.handle.0)?;
+        Some(match listing.cursor() {
+            None => invocation.command(&listing.first_page()),
+            Some(cursor) if candidate.opens_cursor => {
+                invocation.command(&listing.next(&cursor.to_string()))
+            }
+            Some(_) => format!(
+                "{}  {}",
+                invocation.command(&listing.words()),
+                Listing::NOTE
+            ),
+        })
+    }
+
+    fn listing(&self) -> Option<&Listing> {
+        Some(self.listing)
+    }
 }
 
-impl Ask for ShowArgs {
+/// A show, and the command the agent gave for it.
+struct Showing<'a> {
+    args: &'a ShowArgs,
+    show: &'a Show,
+}
+
+impl Ask for Showing<'_> {
     type Answer = Shown;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.show(self)
+        client.show(self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -224,18 +269,21 @@ impl Ask for ShowArgs {
     }
 
     fn given(&self, input: Input) -> Option<String> {
-        (input == Input::Entry).then(|| self.entry.clone())
+        (input == Input::Entry).then(|| self.args.entry.clone())
     }
-}
 
-/// What a refusal of a search knows of the command that asked for it.
-struct Searched<'a> {
-    paged: Paged,
-    /// Whether the search carries a cursor.
-    later: bool,
-    /// The command's words but its cursor and time flags.
-    words: &'a [String],
-    invocation: &'a Invocation,
+    fn offer(
+        &self,
+        input: Input,
+        candidate: &Candidate,
+        invocation: &Invocation,
+    ) -> Option<String> {
+        (input == Input::Entry).then(|| invocation.command(&self.show.words(&candidate.handle.0)))
+    }
+
+    fn listing(&self) -> Option<&Listing> {
+        None
+    }
 }
 
 /// What one connection got for a request.
@@ -248,11 +296,10 @@ enum Outcome<T> {
 
 /// Sends `request` on a connection of its own and returns its answer,
 /// asking again while the server is busy, and once if it is unavailable.
-/// `searched` is set for a search.
 fn ask<A: Ask>(
     dial: &mut impl Dial,
     request: &A,
-    searched: Option<&Searched<'_>>,
+    invocation: &Invocation,
 ) -> Result<A::Answer, Failed> {
     let mut waited = Duration::ZERO;
     let mut unavailable = false;
@@ -268,7 +315,7 @@ fn ask<A: Ask>(
                 UNAVAILABLE_WAIT
             }
             Outcome::Refused(failure) => {
-                return Err(Failed(failure_message(&failure, request, searched)));
+                return Err(Failed(failure_message(&failure, request, invocation)));
             }
             Outcome::Ended(reason) => return Err(Failed(end_message(reason))),
         };
@@ -332,18 +379,18 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
     }
 }
 
-fn failure_message(
-    failure: &Failure,
-    request: &impl Ask,
-    searched: Option<&Searched<'_>>,
-) -> String {
+fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> String {
     let given = |input: &Option<Input>| input.and_then(|input| request.given(input));
-    let later = searched.filter(|searched| searched.later);
+    let later = request
+        .listing()
+        .filter(|listing| listing.cursor().is_some());
     match failure {
-        Failure::Stale(Some(Input::After)) if let Some(later) = later => stale_cursor(later),
-        Failure::Deadline if let Some(later) = later => late_deadline(later.paged),
-        Failure::Deadline => match searched {
-            Some(searched) => first_deadline(searched.paged),
+        Failure::Stale(Some(Input::After)) if let Some(later) = later => {
+            stale_cursor(later, invocation)
+        }
+        Failure::Deadline if let Some(later) = later => late_deadline(later),
+        Failure::Deadline => match request.listing() {
+            Some(listing) => first_deadline(listing),
             None => "the server could not show the entry in time; try again".to_owned(),
         },
         Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
@@ -377,9 +424,10 @@ fn failure_message(
         },
         Failure::Stale(input) => match given(input) {
             Some(session) => format!(
-                "no session starts with `{}`; `taipe sessions` lists them. An index being \
-                 rebuilt may not hold it yet",
-                render::escape(&session, false)
+                "no session starts with `{}`; an index being rebuilt may not hold it yet. List \
+                 sessions with: {}",
+                render::escape(&session, false),
+                invocation.command(&["sessions"])
             ),
             None => "stale: the topic no longer holds what the cursor or reference names, \
                      after a rollback or a rebuild; search again"
@@ -390,18 +438,32 @@ fn failure_message(
             candidates,
             more,
         } => {
-            let what = if *input == Some(Input::Entry) {
-                "entry"
+            let (what, all) = if *input == Some(Input::Entry) {
+                ("entry", "entries")
             } else {
-                "session"
+                ("session", "sessions")
             };
             let named = given(input).map_or_else(
                 || format!("a {what} prefix"),
                 |value| format!("`{}`", render::escape(&value, false)),
             );
-            let mut message = format!("{named} starts more than one {what}:\n").into_bytes();
-            render::candidates(&mut message, candidates, *more)
-                .expect("writing to a buffer does not fail");
+            let mut message = format!(
+                "{named} starts more than one {what}; each command below has one in its place:\n"
+            )
+            .into_bytes();
+            for candidate in candidates {
+                let command = input
+                    .and_then(|input| request.offer(input, candidate, invocation))
+                    .unwrap_or_else(|| render::escape(&candidate.handle.0, false).into_owned());
+                render::candidate(&mut message, &command, candidate)
+                    .expect("writing to a buffer does not fail");
+            }
+            if *more {
+                let _ = writeln!(
+                    message,
+                    "more {all} start with {named}; give a longer prefix"
+                );
+            }
             let mut message = String::from_utf8(message).expect("the CLI writes UTF-8");
             message.truncate(message.trim_end().len());
             message
@@ -416,54 +478,47 @@ fn failure_message(
 }
 
 /// Says what to run once a page's cursor no longer works: the command's
-/// first page under `session`, which takes no time range; under the others
-/// the CLI no longer knows the first page's.
-fn stale_cursor(later: &Searched<'_>) -> String {
-    match later.paged {
-        Paged::Session => format!(
-            "this cursor no longer works; list the session again from its first page: {}",
-            later.invocation.command(later.words)
-        ),
-        Paged::Search | Paged::Sessions => {
-            "this cursor no longer works; search again without --cursor, giving again the \
-             --since and --until of its first page if it had any"
-                .to_owned()
-        }
-    }
+/// first page, with the note that the cursor held its time range.
+fn stale_cursor(listing: &Listing, invocation: &Invocation) -> String {
+    format!(
+        "this cursor no longer works; start again from its first page: {}  {}",
+        invocation.command(&listing.words()),
+        Listing::NOTE
+    )
 }
 
 /// Returns flags that narrow what the command lists.
-fn narrowing(paged: Paged) -> &'static str {
-    match paged {
-        Paged::Search => "more or longer terms, --since, --kind or --tool",
-        Paged::Sessions => "--since",
-        Paged::Session => "--kind",
+fn narrowing(listing: &Listing) -> &'static str {
+    match listing {
+        Listing::Search(_) => "more or longer terms, --since, --kind or --tool",
+        Listing::Sessions(_) => "--since",
+        Listing::Session(_) => "--kind",
     }
 }
 
 /// Says how to narrow a first page that ran past its budget.
-fn first_deadline(paged: Paged) -> String {
-    let what = match paged {
-        Paged::Search => "search",
-        Paged::Session | Paged::Sessions => "listing",
+fn first_deadline(listing: &Listing) -> String {
+    let what = match listing {
+        Listing::Search(_) => "search",
+        Listing::Session(_) | Listing::Sessions(_) => "listing",
     };
     format!(
         "the {what} ran past its budget; narrow it with {}",
-        narrowing(paged)
+        narrowing(listing)
     )
 }
 
 /// Says what to run once a page past the first ran past its budget: the
 /// same command, whose cursor still works, or a narrower first page.
-fn late_deadline(paged: Paged) -> String {
-    let again = match paged {
-        Paged::Search => "search again",
-        Paged::Session | Paged::Sessions => "list again",
+fn late_deadline(listing: &Listing) -> String {
+    let again = match listing {
+        Listing::Search(_) => "search again",
+        Listing::Session(_) | Listing::Sessions(_) => "list again",
     };
     format!(
         "this page ran past its budget; run the same command again, or {again} without \
          --cursor, narrowed with {}",
-        narrowing(paged)
+        narrowing(listing)
     )
 }
 

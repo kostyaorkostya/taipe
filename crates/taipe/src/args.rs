@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
-use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
+use taipe_core::search::{
+    Collapse, Filter, Input, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError,
+};
 use taipe_wire::query::{SearchArgs, ShowArgs};
 
 use crate::Invocation;
@@ -46,7 +48,7 @@ pub enum Command {
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
 /// `taipe search "connection refused" zigbuild --not panic --since 7d`. A
 /// term that starts with a dash goes after -e, or after --.
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "search", help_triggers("-h", "--help"))]
 pub struct Search {
     /// terms every doc must hold
@@ -95,7 +97,7 @@ pub struct Search {
 }
 
 /// Shows an entry a hit named, with the entries around it in its file.
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "show", help_triggers("-h", "--help"))]
 pub struct Show {
     /// the entry's reference as a hit prints it, or a prefix of it
@@ -119,7 +121,7 @@ pub struct Show {
 }
 
 /// Lists one session's docs, oldest first.
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
     /// the session's handle, or its start, as a hit or `taipe sessions`
@@ -141,7 +143,7 @@ pub struct Session {
 }
 
 /// Lists sessions, newest first, each by its newest doc.
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "sessions", help_triggers("-h", "--help"))]
 pub struct Sessions {
     /// only sessions active from then on, as search takes it
@@ -167,25 +169,88 @@ pub struct Sessions {
 pub enum Request {
     Search {
         args: SearchArgs,
-        /// The command's words but its cursor and time flags, to give the
-        /// next page.
-        words: Vec<String>,
-        paged: Paged,
-        json: bool,
+        /// The command as the agent gave it.
+        listing: Listing,
     },
     Show {
         args: ShowArgs,
-        json: bool,
+        /// The command as the agent gave it.
+        show: Show,
     },
 }
 
-/// The command a search comes from, which decides what its refusals
-/// advise.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Paged {
-    Search,
-    Session,
-    Sessions,
+/// A command that lists docs a page at a time, as the agent gave it: what
+/// the commands it prints for a next page or a refusal are made from.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Listing {
+    Search(Search),
+    Session(Session),
+    Sessions(Sessions),
+}
+
+impl Listing {
+    /// What follows a first page's command printed in place of a command
+    /// with a cursor, as a shell comment.
+    pub const NOTE: &str = "# the first page's --since and --until, if it had any, are not carried";
+
+    /// Returns the command's words but its cursor and time flags.
+    pub fn words(&self) -> Vec<String> {
+        match self {
+            Self::Search(search) => search.words(),
+            Self::Session(session) => session.words(),
+            Self::Sessions(sessions) => sessions.words(),
+        }
+    }
+
+    /// Returns the command's words with its time flags but its cursor.
+    pub fn first_page(&self) -> Vec<String> {
+        let mut words = self.words();
+        let (since, until) = match self {
+            Self::Search(search) => (&search.since, &search.until),
+            Self::Sessions(sessions) => (&sessions.since, &sessions.until),
+            Self::Session(_) => (&None, &None),
+        };
+        each(&mut words, "--since", since);
+        each(&mut words, "--until", until);
+        words
+    }
+
+    /// Returns the words of the command that gives the page from `cursor`.
+    pub fn next(&self, cursor: &str) -> Vec<String> {
+        let mut words = self.words();
+        words.extend(["--cursor".to_owned(), cursor.to_owned()]);
+        words
+    }
+
+    pub fn cursor(&self) -> Option<&Cursor> {
+        match self {
+            Self::Search(search) => search.cursor.as_ref(),
+            Self::Session(session) => session.cursor.as_ref(),
+            Self::Sessions(sessions) => sessions.cursor.as_ref(),
+        }
+    }
+
+    pub fn json(&self) -> bool {
+        match self {
+            Self::Search(search) => search.json,
+            Self::Session(session) => session.json,
+            Self::Sessions(sessions) => sessions.json,
+        }
+    }
+
+    /// Returns the command with `value` in place of the session prefix
+    /// `input` names, or `None` if it has no such input.
+    pub fn with(&self, input: Input, value: &str) -> Option<Self> {
+        let mut listing = self.clone();
+        let slot = match (&mut listing, input) {
+            (Self::Search(search), Input::Session(at)) => search.session.get_mut(at)?,
+            (Self::Search(search), Input::ExcludedSession(at)) => search.not_session.get_mut(at)?,
+            (Self::Session(session), Input::Session(0)) => &mut session.handle,
+            _ => return None,
+        };
+        value.clone_into(slot);
+        Some(listing)
+    }
 }
 
 /// A command line the server would refuse, said in the CLI's own terms.
@@ -205,12 +270,12 @@ impl Command {
     pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
         match self {
             Self::Search(search) => {
-                let words = search.words();
-                search.request(now, words, Paged::Search, invocation)
+                let listing = Listing::Search(search.clone());
+                search.request(now, listing, invocation)
             }
             Self::Show(show) => show.request(invocation),
             Self::Session(session) => {
-                let words = session.words();
+                let listing = Listing::Session(session.clone());
                 Search {
                     kind: session.kind,
                     session: vec![session.handle],
@@ -220,10 +285,10 @@ impl Command {
                     json: session.json,
                     ..Search::empty()
                 }
-                .request(now, words, Paged::Session, invocation)
+                .request(now, listing, invocation)
             }
             Self::Sessions(sessions) => {
-                let words = sessions.words();
+                let listing = Listing::Sessions(sessions.clone());
                 Search {
                     since: sessions.since,
                     until: sessions.until,
@@ -234,7 +299,7 @@ impl Command {
                     json: sessions.json,
                     ..Search::empty()
                 }
-                .request(now, words, Paged::Sessions, invocation)
+                .request(now, listing, invocation)
             }
         }
     }
@@ -318,8 +383,7 @@ impl Search {
     fn request(
         self,
         now: jiff::Timestamp,
-        words: Vec<String>,
-        paged: Paged,
+        listing: Listing,
         invocation: &Invocation,
     ) -> Result<Request, Usage> {
         let (terms, kinds) = (self.terms(), self.kinds());
@@ -368,9 +432,7 @@ impl Search {
         query.check().map_err(usage)?;
         Ok(Request::Search {
             args: SearchArgs { query },
-            words,
-            paged,
-            json: self.json,
+            listing,
         })
     }
 }
@@ -459,6 +521,19 @@ impl Show {
         self.entry.parse().map_err(Usage)
     }
 
+    /// Returns the command's words with `entry` in place of its reference,
+    /// but its `--from`.
+    pub fn words(&self, entry: &str) -> Vec<String> {
+        let mut words = vec!["show".to_owned(), entry.to_owned()];
+        each(&mut words, "-B", self.before);
+        each(&mut words, "-A", self.after);
+        each(&mut words, "-C", self.context);
+        if self.json {
+            words.push("--json".to_owned());
+        }
+        words
+    }
+
     fn request(self, invocation: &Invocation) -> Result<Request, Usage> {
         let side = |given: Option<u32>| {
             let count = given.or(self.context).unwrap_or(DEFAULT_CONTEXT);
@@ -474,7 +549,7 @@ impl Show {
                 after: side(self.after)?,
                 from: self.from.map(|position| position.0),
             },
-            json: self.json,
+            show: self,
         })
     }
 }
@@ -541,7 +616,7 @@ mod tests {
 
     fn search(args: &[&str]) -> (Query, Vec<String>) {
         match request(args).unwrap() {
-            Request::Search { args, words, .. } => (args.query, words),
+            Request::Search { args, listing } => (args.query, listing.words()),
             Request::Show { .. } => panic!("not a search"),
         }
     }

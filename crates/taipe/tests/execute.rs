@@ -567,102 +567,6 @@ fn a_connection_the_server_ends_says_whether_to_try_again() {
     }
 }
 
-#[test]
-fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
-    let refused = |input, words: &[&str]| {
-        let mut fake = Fake::new([Script::Search(Err(Failure::Stale(input)))]);
-        let ran = run(&mut fake, words);
-        assert_eq!(ran.code, ExitCode::FAILURE);
-        assert_eq!(ran.out, "");
-        ran.err
-    };
-    let words = [
-        "search",
-        "refused",
-        "--session",
-        "aa",
-        "--session",
-        "BB",
-        "--not-session",
-        "cc",
-    ];
-    for (input, named) in [
-        (Input::Session(1), "`bb`"),
-        (Input::ExcludedSession(0), "`cc`"),
-    ] {
-        let err = refused(Some(input), &words);
-        assert!(
-            err.contains(&format!("no session starts with {named}")),
-            "{err}"
-        );
-        assert!(err.contains("`taipe sessions` lists them"), "{err}");
-        assert!(err.contains("being rebuilt"), "{err}");
-    }
-    for input in [None, Some(Input::After), Some(Input::Session(2))] {
-        let err = refused(input, &words);
-        assert!(err.contains("search again"), "{input:?}: {err}");
-        assert!(!err.contains("no session"), "{input:?}: {err}");
-    }
-}
-
-#[test]
-fn a_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
-    let ambiguous = Failure::Ambiguous {
-        input: Some(Input::Session(3)),
-        candidates: Vec::new(),
-        more: false,
-    };
-    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
-    let ran = run(&mut fake, &["search", "refused", "--session", "0d"]);
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    assert_eq!(ran.err, "a session prefix starts more than one session:\n");
-
-    let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
-    let ran = run(&mut fake, &["show", &reference(4)]);
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    assert!(ran.err.contains("search again"), "{}", ran.err);
-    assert!(!ran.err.contains("no session"), "{}", ran.err);
-}
-
-#[test]
-fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
-    let candidate = |handle: &str, text: &str, len| Candidate {
-        handle: Printed(handle.to_owned()),
-        ts: Some(Timestamp(1_700_000_000_000)),
-        kind: Kind::Prompt,
-        text: text.to_owned(),
-        len,
-        tool: None,
-        session: None,
-        opens_cursor: false,
-    };
-    let ambiguous = |more| Failure::Ambiguous {
-        input: Some(Input::ExcludedSession(0)),
-        candidates: vec![
-            candidate("0d54d8fc", "first\n\u{1b}[31mred", 100),
-            candidate("0d54d8fd", "whole", 5),
-        ],
-        more,
-    };
-    let mut fake = Fake::new([Script::Search(Err(ambiguous(true)))]);
-    let ran = run(&mut fake, &["search", "refused", "--not-session", "0D"]);
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    assert_eq!(ran.out, "");
-    assert_eq!(
-        ran.err,
-        "`0d` starts more than one session:\n\
-         0d54d8fc  prompt · 2023-11-14 22:13Z\n\
-         \x20   first\n\
-         \x20   \\u{1b}[31mred…\n\
-         0d54d8fd  prompt · 2023-11-14 22:13Z\n\
-         \x20   whole\n\
-         and more\n"
-    );
-    let mut fake = Fake::new([Script::Search(Err(ambiguous(false)))]);
-    let ran = run(&mut fake, &["search", "refused", "--not-session", "0d"]);
-    assert!(ran.err.ends_with("    whole\n"), "{}", ran.err);
-}
-
 /// The words of a cursor as a page prints it.
 fn token() -> String {
     taipe::token::Cursor(cursor()).to_string()
@@ -698,65 +602,6 @@ fn a_cursor_with_a_time_flag_is_a_command_line_refused() {
         assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
         assert!(ran.err.contains("keeps the time range"), "{}", ran.err);
         assert!(fake.read().is_empty());
-    }
-}
-
-#[test]
-fn a_stale_cursor_under_session_ends_with_its_first_page() {
-    let mut fake = Fake::new([
-        Script::Search(Err(Failure::Stale(Some(Input::After)))),
-        Script::Search(Ok(page(Vec::new(), None))),
-    ]);
-    let token = token();
-    let ran = run(
-        &mut fake,
-        &[
-            "session", "0D54", "--kind", "prompt", "--limit", "5", "--cursor", &token,
-        ],
-    );
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    let command = "taipe session 0D54 --kind prompt --limit 5";
-    assert_eq!(
-        ran.err,
-        format!(
-            "this cursor no longer works; list the session again from its first page: {command}\n"
-        )
-    );
-    let words: Vec<&str> = command.split(' ').skip(1).collect();
-    assert_eq!(run(&mut fake, &words).code, ExitCode::SUCCESS);
-    let read = fake.read();
-    let [Seen::Search(stale), Seen::Search(first)] = &read[..] else {
-        panic!("{read:?}");
-    };
-    assert_eq!(first.query.after, None);
-    assert_eq!(
-        first.query,
-        taipe_core::search::Query {
-            after: None,
-            ..stale.query.clone()
-        }
-    );
-}
-
-#[test]
-fn a_stale_cursor_under_search_or_sessions_says_to_give_the_time_flags_again() {
-    for args in [&["search", "refused"][..], &["sessions"]] {
-        let mut fake = Fake::new([Script::Search(Err(Failure::Stale(Some(Input::After))))]);
-        let token = token();
-        let args: Vec<&str> = args.iter().copied().chain(["--cursor", &token]).collect();
-        let ran = run(&mut fake, &args);
-        assert_eq!(ran.code, ExitCode::FAILURE);
-        assert!(
-            ran.err.contains("this cursor no longer works"),
-            "{}",
-            ran.err
-        );
-        assert!(
-            ran.err.contains("--since and --until of its first page"),
-            "{}",
-            ran.err
-        );
-        assert!(!ran.err.contains("taipe "), "{}", ran.err);
     }
 }
 
@@ -980,7 +825,273 @@ fn a_show_refused_for_its_reference_names_it_and_what_to_do() {
 }
 
 #[test]
-fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
+fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
+    let refused = |input, words: &[&str]| {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Stale(input)))]);
+        let ran = run(&mut fake, words);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert_eq!(ran.out, "");
+        ran.err
+    };
+    let words = [
+        "search",
+        "refused",
+        "--session",
+        "aa",
+        "--session",
+        "BB",
+        "--not-session",
+        "cc",
+    ];
+    for (input, named) in [(Input::Session(1), "bb"), (Input::ExcludedSession(0), "cc")] {
+        assert_eq!(
+            refused(Some(input), &words),
+            format!(
+                "no session starts with `{named}`; an index being rebuilt may not hold it yet. \
+                 List sessions with: taipe sessions\n"
+            )
+        );
+    }
+    for input in [None, Some(Input::After), Some(Input::Session(2))] {
+        let err = refused(input, &words);
+        assert!(err.contains("search again"), "{input:?}: {err}");
+        assert!(!err.contains("no session"), "{input:?}: {err}");
+    }
+}
+
+#[test]
+fn a_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Session(3)),
+        candidates: Vec::new(),
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
+    let ran = run(&mut fake, &["search", "refused", "--session", "0d"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(
+        ran.err,
+        "a session prefix starts more than one session; each command below has one in its \
+         place:\n"
+    );
+
+    let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
+    let ran = run(&mut fake, &["show", &reference(4)]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(ran.err.contains("search again"), "{}", ran.err);
+    assert!(!ran.err.contains("no session"), "{}", ran.err);
+}
+
+fn session_candidate(handle: &str, text: &str, len: u64, opens_cursor: bool) -> Candidate {
+    Candidate {
+        handle: Printed(handle.to_owned()),
+        ts: Some(Timestamp(1_700_000_000_000)),
+        kind: Kind::Prompt,
+        text: text.to_owned(),
+        len,
+        tool: None,
+        session: None,
+        opens_cursor,
+    }
+}
+
+/// Returns the words of `command`, a line the CLI printed, but its program
+/// and any note after it.
+fn words_of(command: &str) -> Vec<&str> {
+    let command = command.split("  #").next().unwrap();
+    command.split(' ').skip(1).collect()
+}
+
+#[test]
+fn an_ambiguous_session_offers_the_agents_command_with_each_session_in_its_place() {
+    let ambiguous = |more| Failure::Ambiguous {
+        input: Some(Input::ExcludedSession(0)),
+        candidates: vec![
+            session_candidate("0d54d8fc", "first\n\u{1b}[31mred", 100, false),
+            session_candidate("0d54d8fd", "whole", 5, false),
+        ],
+        more,
+    };
+    let words = [
+        "search",
+        "refused",
+        "--since",
+        "7d",
+        "--session",
+        "aa",
+        "--not-session",
+        "0D",
+    ];
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(true)))]);
+    let ran = run(&mut fake, &words);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(ran.out, "");
+    let command = |handle| {
+        format!(
+            "taipe search -e refused --order relevance --session aa --not-session {handle} \
+             --limit 20 --since 7d"
+        )
+    };
+    assert_eq!(
+        ran.err,
+        format!(
+            "`0d` starts more than one session; each command below has one in its place:\n\
+             {}\n\
+             \x20   prompt · 2023-11-14 22:13Z\n\
+             \x20       first\n\
+             \x20       \\u{{1b}}[31mred…\n\
+             {}\n\
+             \x20   prompt · 2023-11-14 22:13Z\n\
+             \x20       whole\n\
+             more sessions start with `0d`; give a longer prefix\n",
+            command("0d54d8fc"),
+            command("0d54d8fd")
+        )
+    );
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(false)))]);
+    let ran = run(&mut fake, &words);
+    assert!(ran.err.ends_with("        whole\n"), "{}", ran.err);
+
+    let first = command("0d54d8fc");
+    let mut fake = Fake::new([Script::Search(Ok(page(Vec::new(), None)))]);
+    assert_eq!(run(&mut fake, &words_of(&first)).code, ExitCode::SUCCESS);
+    let read = fake.read();
+    let [Seen::Search(sent)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    let filter = &sent.query.filter;
+    assert_eq!(filter.exclude_sessions[0].to_string(), "0d54d8fc");
+    assert_eq!(filter.sessions[0].to_string(), "aa");
+    assert!(filter.time.is_some());
+}
+
+#[test]
+fn an_ambiguous_session_under_the_session_command_offers_that_command() {
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Session(0)),
+        candidates: vec![session_candidate("0d54d8fc", "text", 4, false)],
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
+    let ran = run(&mut fake, &["session", "0d", "--kind", "prompt"]);
+    assert_eq!(
+        ran.err.lines().nth(1),
+        Some("taipe session 0d54d8fc --kind prompt --limit 20"),
+        "{}",
+        ran.err
+    );
+}
+
+#[test]
+fn on_a_later_page_only_the_session_the_cursor_opens_with_keeps_it() {
+    let token = token();
+    let note = "  # the first page's --since and --until, if it had any, are not carried";
+    let ambiguous = || Failure::Ambiguous {
+        input: Some(Input::Session(0)),
+        candidates: vec![
+            session_candidate("0d54d8fc", "text", 4, true),
+            session_candidate("0d54d8fd", "text", 4, false),
+        ],
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous()))]);
+    let ran = run(
+        &mut fake,
+        &["search", "refused", "--session", "0d", "--cursor", &token],
+    );
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    let commands: Vec<&str> = ran
+        .err
+        .lines()
+        .filter(|line| line.starts_with("taipe "))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            format!(
+                "taipe search -e refused --order relevance --session 0d54d8fc --limit 20 \
+                 --cursor {token}"
+            ),
+            format!(
+                "taipe search -e refused --order relevance --session 0d54d8fd --limit 20{note}"
+            ),
+        ]
+    );
+
+    let mut fake = Fake::new([Script::Search(Ok(page(Vec::new(), None)))]);
+    assert_eq!(
+        run(&mut fake, &words_of(commands[0])).code,
+        ExitCode::SUCCESS
+    );
+    let read = fake.read();
+    let [Seen::Search(sent)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(sent.query.after, Some(cursor()));
+    assert_eq!(sent.query.filter.sessions[0].to_string(), "0d54d8fc");
+    drop(read);
+
+    let mut fake = Fake::new([Script::Search(Err(ambiguous()))]);
+    let ran = run(&mut fake, &["session", "0d", "--cursor", &token]);
+    let commands: Vec<&str> = ran
+        .err
+        .lines()
+        .filter(|line| line.starts_with("taipe "))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            format!("taipe session 0d54d8fc --limit 20 --cursor {token}"),
+            format!("taipe session 0d54d8fd --limit 20{note}"),
+        ]
+    );
+}
+
+#[test]
+fn a_stale_cursor_ends_with_its_first_page_and_the_note_on_its_time_range() {
+    for (args, first) in [
+        (
+            &["session", "0D54", "--kind", "prompt", "--limit", "5"][..],
+            "taipe session 0D54 --kind prompt --limit 5",
+        ),
+        (
+            &["search", "refused"],
+            "taipe search -e refused --order relevance --limit 20",
+        ),
+        (&["sessions"], "taipe sessions --limit 20"),
+    ] {
+        let mut fake = Fake::new([
+            Script::Search(Err(Failure::Stale(Some(Input::After)))),
+            Script::Search(Ok(page(Vec::new(), None))),
+        ]);
+        let token = token();
+        let args: Vec<&str> = args.iter().copied().chain(["--cursor", &token]).collect();
+        let ran = run(&mut fake, &args);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert_eq!(
+            ran.err,
+            format!(
+                "this cursor no longer works; start again from its first page: {first}  # the \
+                 first page's --since and --until, if it had any, are not carried\n"
+            )
+        );
+        assert_eq!(run(&mut fake, &words_of(first)).code, ExitCode::SUCCESS);
+        let read = fake.read();
+        let [Seen::Search(stale), Seen::Search(fresh)] = &read[..] else {
+            panic!("{read:?}");
+        };
+        assert_eq!(
+            fresh.query,
+            taipe_core::search::Query {
+                after: None,
+                ..stale.query.clone()
+            }
+        );
+    }
+}
+
+#[test]
+fn an_ambiguous_reference_offers_show_with_each_entry_and_its_context() {
     let candidate = |handle: &str, tool: Option<&str>| Candidate {
         handle: Printed(handle.to_owned()),
         ts: Some(Timestamp(1_700_000_000_000)),
@@ -999,51 +1110,32 @@ fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
         ],
         more: true,
     };
-    let mut fake = Fake::new([Script::Show(Err(ambiguous))]);
-    let ran = run(&mut fake, &["show", "zyxwvuts"]);
+    let mut fake = Fake::new([
+        Script::Show(Err(ambiguous)),
+        Script::Show(Err(Failure::NotIndexed)),
+    ]);
+    let ran = run(&mut fake, &["show", "zyxwvuts", "-B", "2", "--from", "0:5"]);
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert_eq!(
         ran.err,
-        "`zyxwvuts` starts more than one entry:\n\
-         zyxwvutsr  tool_call Bash · 0d54d8fc · 2023-11-14 22:13Z\n\
-         \x20   ls\n\
-         \x20   \\u{1b}[31mred…\n\
-         zyxwvutsq  tool_call · 0d54d8fc · 2023-11-14 22:13Z\n\
-         \x20   ls\n\
-         \x20   \\u{1b}[31mred…\n\
-         and more\n"
+        "`zyxwvuts` starts more than one entry; each command below has one in its place:\n\
+         taipe show zyxwvutsr -B 2\n\
+         \x20   tool_call Bash · 0d54d8fc · 2023-11-14 22:13Z\n\
+         \x20       ls\n\
+         \x20       \\u{1b}[31mred…\n\
+         taipe show zyxwvutsq -B 2\n\
+         \x20   tool_call · 0d54d8fc · 2023-11-14 22:13Z\n\
+         \x20       ls\n\
+         \x20       \\u{1b}[31mred…\n\
+         more entries start with `zyxwvuts`; give a longer prefix\n"
     );
-}
-
-#[test]
-fn the_session_a_cursor_pages_on_with_is_marked() {
-    let candidate = |handle: &str, opens_cursor| Candidate {
-        handle: Printed(handle.to_owned()),
-        ts: Some(Timestamp(1_700_000_000_000)),
-        kind: Kind::Prompt,
-        text: "text".to_owned(),
-        len: 4,
-        tool: None,
-        session: None,
-        opens_cursor,
+    run(&mut fake, &words_of("taipe show zyxwvutsr -B 2"));
+    let read = fake.read();
+    let [_, Seen::Show(sent)] = &read[..] else {
+        panic!("{read:?}");
     };
-    let ambiguous = Failure::Ambiguous {
-        input: Some(Input::Session(0)),
-        candidates: vec![candidate("0d54d8fc", true), candidate("0d54d8fd", false)],
-        more: false,
-    };
-    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
-    let token = token();
-    let ran = run(
-        &mut fake,
-        &["search", "refused", "--session", "0d", "--cursor", &token],
+    assert_eq!(
+        (sent.entry.as_str(), sent.before, sent.after, sent.from),
+        ("zyxwvutsr", 2, 3, None)
     );
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    let marked: Vec<&str> = ran
-        .err
-        .lines()
-        .filter(|line| line.ends_with("(the cursor's session: keeps --cursor)"))
-        .collect();
-    assert_eq!(marked.len(), 1, "{}", ran.err);
-    assert!(marked[0].starts_with("0d54d8fc  "), "{}", ran.err);
 }
