@@ -203,6 +203,7 @@ message ShowRequest {
 }
 
 message TextPosition {
+  // Which of the entry's docs, from 0.
   uint32 doc = 1;
   // Byte offset in the doc's text, at a character boundary and before its
   // end.
@@ -239,6 +240,7 @@ message ShownEntry {
   bool redacted = 5;
   // Docs the entry makes, of which `docs` holds those that fit, in order.
   uint32 doc_count = 6;
+  // The entry's docs that fit, in order, from the one its text starts in.
   repeated Doc docs = 7;
   // Where the entry's text continues, unset if none of it was cut; never at
   // the end of a doc's text.
