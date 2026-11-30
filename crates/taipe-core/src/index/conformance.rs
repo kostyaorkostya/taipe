@@ -9,7 +9,8 @@
 use super::{
     Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, EntryDocs, EntryResolution, Header,
     IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery,
-    SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    RefPrefix, SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp,
+    Unnamed, Watch,
 };
 use crate::log::conformance::{push, stream};
 use crate::log::{
@@ -59,6 +60,7 @@ macro_rules! index_conformance {
             an_entry_prefix_resolves_to_one_none_or_candidates,
             a_prefix_of_six_entries_has_more_and_of_five_has_not,
             a_rolled_back_entry_s_prefix_names_only_an_entry_stored_since,
+            resolving_reads_one_matching_entry_more_than_it_offers,
         );
         $crate::index_conformance!(@panics $new;
             apply_before_reset_panics => "apply before reset",
@@ -1205,6 +1207,76 @@ pub fn a_rolled_back_entry_s_prefix_names_only_an_entry_stored_since(index: &mut
             .unwrap(),
         none_at(index, 1)
     );
+}
+
+/// An index that records the count each read of entries by prefix asks for.
+struct Asking<'a> {
+    index: &'a dyn IndexRead,
+    asked: std::cell::RefCell<Vec<usize>>,
+}
+
+impl IndexRead for Asking<'_> {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.index.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.index.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.index.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.index.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
+    }
+
+    fn entries_starting(
+        &self,
+        prefix: &RefPrefix,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, StorageError> {
+        self.asked.borrow_mut().push(limit);
+        self.index.entries_starting(prefix, limit)
+    }
+}
+
+pub fn resolving_reads_one_matching_entry_more_than_it_offers(index: &mut dyn IndexWrite) {
+    reset(index);
+    let chains: Vec<Digest> = (0..9).map(|i| chain_of(&format!("770{i}"), '1')).collect();
+    let docs: Vec<Parsed> = (1..=9)
+        .map(|lsn| doc(lsn, 0, &format!("r{lsn}"), "text"))
+        .collect();
+    apply_chains(index, &chains, docs);
+    let asking = Asking {
+        index,
+        asked: std::cell::RefCell::new(Vec::new()),
+    };
+    let EntryResolution::Many { candidates, more } =
+        super::resolve_entry(&asking, &"ss".parse().unwrap()).unwrap()
+    else {
+        panic!("nine entries start with ss");
+    };
+    assert_eq!((candidates.len(), more), (MAX_CANDIDATES, true));
+    assert_eq!(asking.asked.into_inner(), [MAX_CANDIDATES + 1]);
 }
 
 fn resolved(index: &dyn IndexWrite, prefix: &str) -> EntryResolution {
