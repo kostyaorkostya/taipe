@@ -432,12 +432,38 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
 }
 
 #[test]
-fn json_output_is_one_document() {
-    let mut fake = Fake::new([Script::Search(Ok(page(vec![hit(4, "refused")], None)))]);
+fn json_output_is_a_line_per_hit_then_the_next_page() {
+    let mut fake = Fake::new([Script::Search(Ok(page(
+        vec![hit(4, "refused"), hit(5, "refused again")],
+        Some(cursor()),
+    )))]);
     let ran = run(&mut fake, &["search", "refused", "--json"]);
-    let value: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
-    assert_eq!(value["hits"][0]["ref"], reference(4));
-    assert_eq!(value["hits"][0]["tool"], "Bash");
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    let lines: Vec<serde_json::Value> = ran
+        .out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{}", ran.out);
+    assert_eq!(lines[0]["ref"], reference(4));
+    assert_eq!(lines[1]["text"], "refused again");
+    let next = lines[2]["next"].as_str().unwrap();
+    assert_eq!(lines[2]["cursor"], token());
+    assert_eq!(
+        words_of(next),
+        [
+            "search",
+            "-e",
+            "refused",
+            "--order",
+            "relevance",
+            "--limit",
+            "20",
+            "--json",
+            "--cursor",
+            &token()
+        ]
+    );
 }
 
 #[test]
@@ -827,7 +853,8 @@ fn show_prints_the_named_entry_among_its_neighbours() {
     let ran = run(&mut fake, &["show", &named, "--json"]);
     assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
     let value: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
-    assert_eq!(value["entries"][0]["ref"], named);
+    assert_eq!(value["ref"], named);
+    assert_eq!(value["named"], true);
 }
 
 #[test]

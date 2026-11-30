@@ -1526,12 +1526,13 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
 
     let (ok, session, err) = query_cli(&mut dial, &["session", &handle[..3], "--json"]);
     assert!(ok, "{err}");
-    let session = json(session);
-    let listed: Vec<&str> = session["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["snippet"]["text"].as_str().unwrap())
+    let listed: Vec<String> = session
+        .lines()
+        .map(|line| json(line.to_owned()))
+        .map(|record| {
+            assert_eq!(record["session"], handle, "{record}");
+            record["text"].as_str().unwrap().to_owned()
+        })
         .collect();
     assert_eq!(
         listed,
