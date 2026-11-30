@@ -293,14 +293,6 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| self.db.newest_of(session))
     }
 
-    fn entries_starting(
-        &self,
-        prefix: &RefPrefix,
-        limit: usize,
-    ) -> Result<Vec<Checkpoint>, StorageError> {
-        retry_recovery(|| self.db.entries_starting(prefix, limit))
-    }
-
     fn printed_entry(&self, entry: Checkpoint) -> Result<Printed, StorageError> {
         retry_recovery(|| self.db.printed_entry(entry))
     }
