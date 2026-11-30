@@ -446,8 +446,7 @@ What it promises beyond the help text:
   and the message ends with that page's command, the command without
   `--cursor`. The command is followed, after ` # ` so that it still runs
   as printed, by a note that the first page's `--since` and `--until`, if
-  it had any, are not carried: a cursor may come from a page of another
-  command that had them.
+  it had any, are not carried.
 - A session start or entry reference refused as ambiguous is named, and
   each session or entry offered follows on standard error as the agent's
   command with the refused value replaced by it, on a line of its own,
