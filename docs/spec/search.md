@@ -356,9 +356,9 @@ What it promises beyond the help text:
 - `--since` and `--until` resolve against the time of the first page's
   command. `--cursor` with either is a command line it refuses, saying
   that a cursor keeps its first page's time range.
-- Each page that has a next one prints the command that gives it, in JSON
-  output too. It carries no `--since` or `--until`, and gives each session
-  start as the agent typed it.
+- Each page that has a next one prints the command that gives it. It
+  carries no `--since` or `--until`, and gives each session start as the
+  agent typed it.
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, then the command's words, each
