@@ -49,3 +49,8 @@ what the index keeps for it.
   past the position, a bounded number of entries.
 - What a reference encodes is not secret from a reader of its topic:
   references are about dependence, not secrecy.
+- `read` lets an identity list its topic's entries by reference prefix,
+  the entries an ambiguous prefix names included, without `search`: a
+  reference no longer has to come from a search. The operator chose to
+  state this rather than make `show` of a prefix need `search`
+  ([threat-model.md](../threat-model.md)).

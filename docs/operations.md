@@ -100,6 +100,10 @@ listener, `write` for ingest and `read` and `search` for query. A listener
 admits an identity that holds one of its accesses, so an identity given
 `write` with `read` or `search` is admitted by both.
 
+`read` lets an identity list its topic's entries by reference prefix,
+the entries an ambiguous prefix names included, even without `search`
+([ADR 0037](decisions/0037-entry-references-are-prefixes-of-the-topic-chain.md)).
+
 A service's ACL server, not its front, enforces its `max_connections`
 and `max_connections_per_identity`
 ([spec/processes.md](spec/processes.md)).

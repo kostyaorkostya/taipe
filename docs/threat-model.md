@@ -110,6 +110,12 @@ What a holder of `write` can do is append: it cannot remove or change
 entries, and a stale or replayed append cannot corrupt a stream
 ([spec/log.md](spec/log.md)). It can fill its topic.
 
+A holder of `read` without `search` can still list its topic's entries:
+`show` resolves an entry reference's prefix of any length, and answers
+an ambiguous one with some of the entries it names, so a few letters
+tried in turn reach every entry the index holds docs for
+([ADR 0037](decisions/0037-entry-references-are-prefixes-of-the-topic-chain.md)).
+
 ### Later leak of a static key
 
 Recorded content stays private, since the keys of a connection come from
