@@ -371,11 +371,12 @@ What it promises beyond the help text:
   `\u{…}`, in every text, tool and handle it prints: hits carry untrusted
   text, and terminal escape sequences in it would reach whoever reads
   them.
-- Human-readable output prints each hit or doc as a line naming it, a
-  header indented by four spaces, and its text indented by eight, each of
-  the text's lines on a line of its own, so no line of log text starts
-  where another line does. A part without a value is left out, and
-  nothing else is printed: a page without hits prints nothing.
+- Human-readable output prints each hit, or under `show` each entry, as a
+  line naming it, then for each of its docs a header indented by four
+  spaces and the doc's text indented by eight, each of the text's lines on
+  a line of its own, so no line of log text starts where another line
+  does. A part without a value is left out, and nothing else is printed
+  but the footers below: a page without hits prints nothing.
   - The naming line: under `search`, the hit's number on its page,
     counted from 1, a period, a space and its printed reference; under
     `session`, the printed reference alone; under `show`, `>` for the entry
