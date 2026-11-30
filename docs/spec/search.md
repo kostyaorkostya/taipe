@@ -497,12 +497,14 @@ What it promises beyond the help text:
   `--cursor`, and gives the next page. Every other drops it, and gives a
   first page, followed, after ` # `, by the note that the first page's
   `--since` and `--until`, if it had any, are not carried.
-- Under `--json`, a request the server refuses, or whose connection could
-  not be made, failed or ended without an answer, prints in place of the
-  message on standard error one JSON object on a line of standard output,
-  with the same exit status. Its keys, each left out as a record's are:
+- Under `--json`, a command line it refuses once it has read `--json`, a
+  request the server refuses, and a request whose connection could not be
+  made, failed or ended without an answer each print, in place of the
+  message on standard error, one JSON object on a line of standard
+  output, with the same exit status. Its keys, each left out as a record's are:
   - `refused`, the reason: the name of the proto's `Failure.Reason` in
     lower case without its prefix, such as `not_indexed` or `ambiguous`;
+    `invalid` for a command line it refuses, as the server would;
     `unspecified` for a reason the CLI does not know; `busy` for a server
     that stayed busy or unavailable for the 30 seconds; and `connection`
     for a connection that could not be made, failed, or ended or ran out
@@ -520,7 +522,9 @@ What it promises beyond the help text:
     its note after ` # ` included.
   - `more`, true if more sessions or entries start with the value than are
     offered.
-- A command line it refuses, and a failure to read its configuration or
+- A command line its option parser refuses before `--json` is read (an
+  unknown option, an option without its value, or a value of an option
+  that does not parse), and a failure to read its configuration or
   credential, resolve the server's name, narrow itself or write the
   answer, are reported on standard error under `--json` too.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
