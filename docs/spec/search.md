@@ -515,8 +515,9 @@ What it promises beyond the help text:
     that stayed busy or unavailable for the 30 seconds; and `connection`
     for a connection that could not be made, failed, or ended or ran out
     of time without an answer.
-  - `input`, the value the server refused as the CLI sent it: the session
-    start or the entry reference in lower case, or the cursor.
+  - `input`, for a stale or ambiguous refusal, the value it names as the
+    CLI sent it: the session start or the entry reference in lower case,
+    or the cursor.
   - `message`, the message human-readable output prints, its commands
     carrying `--json`; for an ambiguous value, only a line naming the
     value and saying that each candidate's command has one session or
