@@ -198,6 +198,13 @@ server's keys and whether the ACL server admitted it or told it busy, and
 it can spot a replay of one it saw; it never learns why a hello was
 refused.
 
+The query worker alone holds the cursor key
+([spec/processes.md](spec/processes.md#the-cursor-key)), so a query front
+can neither open nor forge a cursor, nor alter one so that it pages
+([ADR 0038](decisions/0038-cursors-are-sealed-by-the-query-worker.md)).
+A query front that exits restarts its worker, which makes every cursor
+stale: a denial of service, as cutting connections is.
+
 A front asks for trainings, and the ingest worker refuses one the topic
 is not due for, by the log's numbers and the worker's own record of the
 topic's failed trainings. A compromised front makes a topic's log train
