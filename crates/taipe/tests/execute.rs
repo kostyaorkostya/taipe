@@ -1521,9 +1521,11 @@ fn under_json_a_command_line_refused_stays_text_on_standard_error() {
             "a session prefix cannot be empty; list sessions with: taipe sessions --json",
         ),
     ] {
-        let ran = run(&mut fake, &["search", "x", "--session", value, "--json"]);
-        assert_eq!(ran.code, ExitCode::from(2));
-        assert_eq!((ran.out.as_str(), ran.err.as_str()), ("", said));
+        for flag in ["--session", "--not-session"] {
+            let ran = run(&mut fake, &["search", "x", flag, value, "--json"]);
+            assert_eq!(ran.code, ExitCode::from(2));
+            assert_eq!((ran.out.as_str(), ran.err.as_str()), ("", said), "{flag}");
+        }
     }
 }
 
