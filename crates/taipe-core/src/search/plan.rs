@@ -340,6 +340,10 @@ impl Candidate {
 
     /// Returns `entry`, which `index` holds docs for, as an ambiguous
     /// reference offers it, by its first doc.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` holds no doc of `entry`.
     pub(crate) fn of_entry<I: IndexRead + ?Sized>(
         index: &I,
         entry: Checkpoint,
@@ -352,7 +356,7 @@ impl Candidate {
             .scan(Some(before), entry.lsn, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| StorageError::new("no doc of the entry"))?;
+            .expect("an entry offered has docs");
         Ok(Self {
             handle: index.printed_entry(entry)?,
             ts: first.ts,
