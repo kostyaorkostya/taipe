@@ -232,11 +232,12 @@ _Avoid_: page token, offset
 
 **Stale**:
 Said of a cursor whose topic chain the log or the index no longer holds at
-its LSN; of an entry reference that is a prefix of the topic chain of no
-entry the index holds docs for, nor of one the log holds past the index's
-position, or whose entry the log no longer holds with the topic chain the
-index recorded; and of a value given for a session that no session the
-index holds has a handle starting with.
+its LSN; of an entry reference that names no entry the topic holds docs
+for, or whose entry the log no longer holds with the topic chain the index
+recorded (when such a reference is refused as not indexed instead is in
+[spec/search.md](docs/spec/search.md#entry-references)); and of a value
+given for a session that no session the index holds has a handle starting
+with.
 _Avoid_: expired, invalid
 
 **Search budget**:
