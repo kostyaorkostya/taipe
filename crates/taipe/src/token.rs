@@ -3,15 +3,13 @@
 //! digests, in unpadded base64url (RFC 4648 §5) where it holds bytes.
 
 use std::fmt;
-use std::ops::Range;
 use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use taipe_core::index::{HandlePrefix, RefError, RefPrefix, Timestamp};
+use taipe_core::index::{HandlePrefix, RefError, RefPrefix};
 use taipe_core::log::Digest;
-use taipe_core::search::TextPosition;
-use taipe_wire::query::SealedCursor;
+use taipe_core::search::{SealedCursor, TextPosition};
 
 use crate::render::escape;
 
@@ -86,76 +84,38 @@ impl FromStr for Position {
     }
 }
 
-/// What the pages of one search share, so that a cursor is refused for any
-/// other.
-pub type Fingerprint = [u8; 8];
+/// A page's cursor: the server's bytes, which the CLI passes back unread.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Cursor(pub SealedCursor);
 
-/// Where the next page of a search starts: the server's cursor, with the
-/// time range the first page resolved, so that a relative `--since` means
-/// the same on every page, and the search's fingerprint.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Page {
-    pub fingerprint: Fingerprint,
-    pub time: Option<Range<Timestamp>>,
-    pub cursor: SealedCursor,
-}
-
-impl Page {
-    const VERSION: u8 = 1;
-    const NO_TIME: u8 = 0;
-    const TIME: u8 = 1;
-}
-
-impl fmt::Display for Page {
+impl fmt::Display for Cursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut bytes = vec![Self::VERSION];
-        bytes.extend_from_slice(&self.fingerprint);
-        match &self.time {
-            None => bytes.push(Self::NO_TIME),
-            Some(time) => {
-                bytes.push(Self::TIME);
-                bytes.extend_from_slice(&time.start.0.to_le_bytes());
-                bytes.extend_from_slice(&time.end.0.to_le_bytes());
-            }
-        }
-        bytes.extend_from_slice(self.cursor.as_bytes());
-        f.write_str(&URL_SAFE_NO_PAD.encode(bytes))
+        f.write_str(&URL_SAFE_NO_PAD.encode(self.0.as_bytes()))
     }
 }
 
-impl FromStr for Page {
+impl FromStr for Cursor {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let invalid = || format!("{text:?} is not a cursor such as a page gives");
-        let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| invalid())?;
-        let Some((&Self::VERSION, rest)) = bytes.split_first() else {
-            return Err(invalid());
-        };
-        let (fingerprint, rest) = rest
-            .split_first_chunk::<{ size_of::<Fingerprint>() }>()
-            .ok_or_else(invalid)?;
-        let (time, rest) = match rest.split_first() {
-            Some((&Self::NO_TIME, rest)) => (None, rest),
-            Some((&Self::TIME, rest)) => {
-                let (start, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
-                let (end, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
-                let start = Timestamp(i64::from_le_bytes(*start));
-                (Some(start..Timestamp(i64::from_le_bytes(*end))), rest)
-            }
-            _ => return Err(invalid()),
-        };
-        Ok(Self {
-            fingerprint: *fingerprint,
-            time,
-            cursor: SealedCursor::new(rest.to_vec().into()).ok_or_else(invalid)?,
-        })
+        URL_SAFE_NO_PAD
+            .decode(text)
+            .ok()
+            .and_then(|bytes| SealedCursor::new(bytes.into()))
+            .map(Self)
+            .ok_or_else(|| {
+                format!(
+                    "`{}` is not a cursor such as a page gives",
+                    escape(text, false)
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use taipe_core::search::MAX_CURSOR;
 
     use super::*;
 
@@ -168,17 +128,28 @@ mod tests {
         }
 
         #[test]
-        fn a_page_reads_back(
-            fingerprint in any::<Fingerprint>(),
-            time in prop::option::of(any::<(i64, i64)>()),
-            cursor in prop::collection::vec(any::<u8>(), 1..=128),
+        fn a_cursor_reads_back_as_the_server_made_it(
+            bytes in prop::collection::vec(any::<u8>(), 1..=MAX_CURSOR),
         ) {
-            let page = Page {
-                fingerprint,
-                time: time.map(|(start, end)| Timestamp(start)..Timestamp(end)),
-                cursor: SealedCursor::new(cursor.into()).unwrap(),
-            };
-            prop_assert_eq!(page.to_string().parse::<Page>(), Ok(page));
+            let cursor = Cursor(SealedCursor::new(bytes.into()).unwrap());
+            prop_assert_eq!(cursor.to_string().parse::<Cursor>(), Ok(cursor));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_cursor_is_refused() {
+        let longest = URL_SAFE_NO_PAD.encode([7; MAX_CURSOR]);
+        assert!(longest.parse::<Cursor>().is_ok());
+        let past = URL_SAFE_NO_PAD.encode([7; MAX_CURSOR + 1]);
+        for value in ["", "a", "ab+c", "abc=", "abd", "ab\u{1b}", past.as_str()] {
+            assert_eq!(
+                value.parse::<Cursor>(),
+                Err(format!(
+                    "`{}` is not a cursor such as a page gives",
+                    escape(value, false)
+                )),
+                "{value}"
+            );
         }
     }
 

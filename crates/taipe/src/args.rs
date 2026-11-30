@@ -14,7 +14,7 @@ use taipe_wire::query::{SearchArgs, ShowArgs};
 use crate::render::escape;
 use crate::shell;
 use crate::time::When;
-use crate::token::{Fingerprint, Page, Position, Ref};
+use crate::token::{Cursor, Position, Ref};
 
 /// Hits per page unless given.
 pub const DEFAULT_LIMIT: u16 = 20;
@@ -87,7 +87,7 @@ pub struct Search {
     pub limit: u16,
     /// the cursor a page gave, for the next page of the same search
     #[argh(option)]
-    pub cursor: Option<Page>,
+    pub cursor: Option<Cursor>,
     /// print JSON
     #[argh(switch)]
     pub json: bool,
@@ -133,7 +133,7 @@ pub struct Session {
     pub limit: u16,
     /// the cursor a page gave, for the next page
     #[argh(option)]
-    pub cursor: Option<Page>,
+    pub cursor: Option<Cursor>,
     /// print JSON
     #[argh(switch)]
     pub json: bool,
@@ -154,7 +154,7 @@ pub struct Sessions {
     pub limit: u16,
     /// the cursor a page gave, for the next page
     #[argh(option)]
-    pub cursor: Option<Page>,
+    pub cursor: Option<Cursor>,
     /// print JSON
     #[argh(switch)]
     pub json: bool,
@@ -166,15 +166,25 @@ pub struct Sessions {
 pub enum Request {
     Search {
         args: SearchArgs,
-        fingerprint: Fingerprint,
-        /// The command's words but its cursor, to give the next page.
+        /// The command's words but its cursor and time flags, to give the
+        /// next page.
         words: Vec<String>,
+        paged: Paged,
         json: bool,
     },
     Show {
         args: ShowArgs,
         json: bool,
     },
+}
+
+/// The command a search comes from, which decides what its refusals
+/// advise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paged {
+    Search,
+    Session,
+    Sessions,
 }
 
 /// A command line the server would refuse, said in the CLI's own terms.
@@ -188,13 +198,13 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns [`Usage`] for a command line past the core's caps, or a
-    /// cursor of another search.
+    /// Returns [`Usage`] for a command line past the core's caps, or one
+    /// that gives a cursor with a time flag.
     pub fn request(self, now: jiff::Timestamp) -> Result<Request, Usage> {
         match self {
             Self::Search(search) => {
                 let words = search.words();
-                search.request(now, words)
+                search.request(now, words, Paged::Search)
             }
             Self::Show(show) => show.request(),
             Self::Session(session) => {
@@ -208,7 +218,7 @@ impl Command {
                     json: session.json,
                     ..Search::empty()
                 }
-                .request(now, words)
+                .request(now, words, Paged::Session)
             }
             Self::Sessions(sessions) => {
                 let words = sessions.words();
@@ -222,7 +232,7 @@ impl Command {
                     json: sessions.json,
                     ..Search::empty()
                 }
-                .request(now, words)
+                .request(now, words, Paged::Sessions)
             }
         }
     }
@@ -274,9 +284,9 @@ impl Search {
         kinds
     }
 
-    /// Returns what names this search to the server, as words of the command
-    /// line in one order and spelling: every term after -e, so that one that
-    /// starts with a dash reads back, and times as they are written.
+    /// Returns what names this search to the server but its time range, as
+    /// words of the command line in one order and spelling: every term after
+    /// -e, so that one that starts with a dash reads back.
     fn query_words(&self) -> Vec<String> {
         let mut words = Vec::new();
         each(&mut words, "-e", self.terms());
@@ -293,8 +303,6 @@ impl Search {
         each(&mut words, "--tool", &self.tool);
         each(&mut words, "--session", &self.session);
         each(&mut words, "--not-session", &self.not_session);
-        each(&mut words, "--since", &self.since);
-        each(&mut words, "--until", &self.until);
         words
     }
 
@@ -305,32 +313,22 @@ impl Search {
         words
     }
 
-    /// Returns what the pages of this search share: everything but the
-    /// limit and the output.
-    fn fingerprint(&self) -> Fingerprint {
-        let mut hasher = blake3::Hasher::new_derive_key("taipe cli search fingerprint v2");
-        for word in self.query_words() {
-            hasher.update(&(word.len() as u64).to_le_bytes());
-            hasher.update(word.as_bytes());
-        }
-        let mut fingerprint = Fingerprint::default();
-        let len = fingerprint.len();
-        fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..len]);
-        fingerprint
-    }
-
-    fn request(self, now: jiff::Timestamp, words: Vec<String>) -> Result<Request, Usage> {
-        let fingerprint = self.fingerprint();
+    fn request(
+        self,
+        now: jiff::Timestamp,
+        words: Vec<String>,
+        paged: Paged,
+    ) -> Result<Request, Usage> {
         let (terms, kinds) = (self.terms(), self.kinds());
         let (time, after) = match self.cursor {
-            Some(page) if page.fingerprint != fingerprint => {
+            Some(_) if self.since.is_some() || self.until.is_some() => {
                 return Err(Usage(
-                    "the cursor is from another search; page on with the search that gave it, \
-                     or search again without --cursor"
+                    "a cursor keeps the time range of its first page; drop --since and \
+                     --until, or search again without --cursor"
                         .to_owned(),
                 ));
             }
-            Some(page) => (None, Some(page.cursor)),
+            Some(cursor) => (None, Some(cursor.0)),
             None => {
                 let time = (self.since.is_some() || self.until.is_some()).then(|| {
                     let start = self
@@ -367,8 +365,8 @@ impl Search {
         query.check().map_err(usage)?;
         Ok(Request::Search {
             args: SearchArgs { query },
-            fingerprint,
             words,
+            paged,
             json: self.json,
         })
     }
@@ -440,8 +438,6 @@ impl Session {
 impl Sessions {
     fn words(&self) -> Vec<String> {
         let mut words = vec!["sessions".to_owned()];
-        each(&mut words, "--since", &self.since);
-        each(&mut words, "--until", &self.until);
         paging(&mut words, self.limit, self.json);
         words
     }
@@ -518,14 +514,9 @@ mod tests {
         value.parse().unwrap()
     }
 
-    fn search(args: &[&str]) -> (Query, Fingerprint, Vec<String>) {
+    fn search(args: &[&str]) -> (Query, Vec<String>) {
         match request(args).unwrap() {
-            Request::Search {
-                args,
-                fingerprint,
-                words,
-                ..
-            } => (args.query, fingerprint, words),
+            Request::Search { args, words, .. } => (args.query, words),
             Request::Show { .. } => panic!("not a search"),
         }
     }
@@ -534,19 +525,14 @@ mod tests {
         search(args).0
     }
 
-    fn cursor(fingerprint: Fingerprint, bytes: &[u8]) -> String {
-        Page {
-            fingerprint,
-            time: None,
-            cursor: SealedCursor::new(bytes.to_vec().into()).unwrap(),
-        }
-        .to_string()
+    fn cursor(bytes: &[u8]) -> String {
+        Cursor(SealedCursor::new(bytes.to_vec().into()).unwrap()).to_string()
     }
 
     /// Returns the next page's command line for `args`, with `token` as its
     /// cursor, as words.
     fn next(args: &[&str], token: &str) -> Vec<String> {
-        let mut words = search(args).2;
+        let mut words = search(args).1;
         words.extend(["--cursor".to_owned(), token.to_owned()]);
         words
     }
@@ -693,25 +679,82 @@ mod tests {
             &["search", "--", "-rf", "help"],
             &["session", "0d54d8fc", "--kind", "prompt"],
             &["sessions", "--since", "2026-11-01"],
+            &["search", "error", "--session", "0D54", "--until", "1h"],
         ] {
-            let (first, fingerprint, _) = search(args);
-            let words = next(args, &cursor(fingerprint, b"server bytes"));
+            let (first, _) = search(args);
+            let words = next(args, &cursor(b"server bytes"));
+            assert!(
+                !words
+                    .iter()
+                    .any(|word| word == "--since" || word == "--until"),
+                "{words:?}"
+            );
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            let (query, ..) = search(&words);
+            let (query, _) = search(&words);
             assert_eq!(query.after.unwrap().as_bytes(), b"server bytes", "{args:?}");
             assert_eq!(query.terms, first.terms, "{args:?}");
             assert_eq!(query.exclude, first.exclude, "{args:?}");
+            assert_eq!(query.filter.sessions, first.filter.sessions, "{args:?}");
             assert_eq!(query.filter.time, None, "the cursor's time range: {args:?}");
+        }
+        let (_, words) = search(&["search", "error", "--session", "0D54"]);
+        assert!(words.windows(2).any(|pair| pair == ["--session", "0D54"]));
+    }
+
+    #[test]
+    fn a_cursor_of_another_search_is_sent() {
+        let token = cursor(b"server bytes");
+        for args in [
+            &["search", "errors", "--cursor", &token][..],
+            &["search", "error", "--order", "newest", "--cursor", &token],
+            &["session", "0d54", "--kind", "prompt", "--cursor", &token],
+        ] {
+            assert_eq!(
+                search(args).0.after.unwrap().as_bytes(),
+                b"server bytes",
+                "{args:?}"
+            );
         }
     }
 
     #[test]
-    fn a_cursor_of_another_search_is_refused() {
-        let (_, fingerprint, _) = search(&["search", "error"]);
-        let token = cursor(fingerprint, b"server bytes");
-        assert!(request(&["search", "errors", "--cursor", &token]).is_err());
-        assert!(request(&["search", "error", "--order", "newest", "--cursor", &token]).is_err());
-        assert!(request(&["search", "error", "--limit", "9", "--cursor", &token]).is_ok());
+    fn a_cursor_with_a_time_flag_is_refused() {
+        let token = cursor(b"server bytes");
+        for args in [
+            &["search", "error", "--since", "7d", "--cursor", &token][..],
+            &[
+                "search",
+                "error",
+                "--until",
+                "2026-11-01",
+                "--cursor",
+                &token,
+            ],
+            &["sessions", "--since", "7d", "--cursor", &token],
+            &["sessions", "--until", "1h", "--cursor", &token],
+        ] {
+            assert_eq!(
+                request(args),
+                Err(Usage(
+                    "a cursor keeps the time range of its first page; drop --since and \
+                     --until, or search again without --cursor"
+                        .to_owned()
+                )),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_cursor_is_a_command_line_refused() {
+        for value in ["not=base64", &"A".repeat(172)] {
+            let exit = parse("taipe", &["search", "error", "--cursor", value]).unwrap_err();
+            assert!(
+                exit.output.contains("is not a cursor such as a page gives"),
+                "{}",
+                exit.output
+            );
+        }
     }
 
     #[test]

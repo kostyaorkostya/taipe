@@ -351,7 +351,7 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
         .expect("a next page");
     let words: Vec<&str> = next.split(' ').collect();
     assert_eq!(
-        words[..11],
+        words[..9],
         [
             "taipe",
             "search",
@@ -359,13 +359,12 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
             "refused",
             "--order",
             "relevance",
-            "--since",
-            "7d",
             "--limit",
             "1",
             "--cursor"
         ]
     );
+    assert_eq!(words.len(), 10);
 
     let second = run(&mut fake, &words[1..]);
     assert_eq!(second.code, ExitCode::SUCCESS, "{}", second.err);
@@ -624,12 +623,134 @@ fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
     assert!(ran.err.ends_with("    whole\n"), "{}", ran.err);
 }
 
+/// The words of a cursor as a page prints it.
+fn token() -> String {
+    taipe::token::Cursor(cursor()).to_string()
+}
+
+#[test]
+fn a_cursor_another_search_gave_is_sent_and_refused_by_the_server_as_stale() {
+    let mut fake = Fake::new([Script::Search(Err(Failure::Stale(Some(Input::After))))]);
+    let ran = run(&mut fake, &["search", "other", "--cursor", &token()]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err.contains("this cursor no longer works"),
+        "{}",
+        ran.err
+    );
+    let read = fake.read();
+    let [Seen::Search(sent)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(sent.query.after, Some(cursor()));
+}
+
+#[test]
+fn a_cursor_with_a_time_flag_is_a_command_line_refused() {
+    for args in [
+        &["search", "refused", "--since", "7d", "--cursor"][..],
+        &["sessions", "--until", "1h", "--cursor"],
+    ] {
+        let mut fake = Fake::default();
+        let token = token();
+        let args: Vec<&str> = args.iter().copied().chain([token.as_str()]).collect();
+        let ran = run(&mut fake, &args);
+        assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
+        assert!(ran.err.contains("keeps the time range"), "{}", ran.err);
+        assert!(fake.read().is_empty());
+    }
+}
+
+#[test]
+fn a_stale_cursor_under_session_ends_with_its_first_page() {
+    let mut fake = Fake::new([
+        Script::Search(Err(Failure::Stale(Some(Input::After)))),
+        Script::Search(Ok(page(Vec::new(), None))),
+    ]);
+    let token = token();
+    let ran = run(
+        &mut fake,
+        &[
+            "session", "0D54", "--kind", "prompt", "--limit", "5", "--cursor", &token,
+        ],
+    );
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    let command = "taipe session 0D54 --kind prompt --limit 5";
+    assert_eq!(
+        ran.err,
+        format!(
+            "this cursor no longer works; list the session again from its first page: {command}\n"
+        )
+    );
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    assert_eq!(run(&mut fake, &words).code, ExitCode::SUCCESS);
+    let read = fake.read();
+    let [Seen::Search(stale), Seen::Search(first)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(first.query.after, None);
+    assert_eq!(
+        first.query,
+        taipe_core::search::Query {
+            after: None,
+            ..stale.query.clone()
+        }
+    );
+}
+
+#[test]
+fn a_stale_cursor_under_search_or_sessions_says_to_give_the_time_flags_again() {
+    for args in [&["search", "refused"][..], &["sessions"]] {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Stale(Some(Input::After))))]);
+        let token = token();
+        let args: Vec<&str> = args.iter().copied().chain(["--cursor", &token]).collect();
+        let ran = run(&mut fake, &args);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert!(
+            ran.err.contains("this cursor no longer works"),
+            "{}",
+            ran.err
+        );
+        assert!(
+            ran.err.contains("--since and --until of its first page"),
+            "{}",
+            ran.err
+        );
+        assert!(!ran.err.contains("taipe "), "{}", ran.err);
+    }
+}
+
+#[test]
+fn a_later_page_past_its_budget_advises_nothing_its_cursor_refuses() {
+    for (args, narrowed) in [
+        (&["search", "refused"][..], "--kind"),
+        (&["sessions"], "--since"),
+        (&["session", "0d54"], "--kind"),
+    ] {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
+        let token = token();
+        let args: Vec<&str> = args.iter().copied().chain(["--cursor", &token]).collect();
+        let ran = run(&mut fake, &args);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        let (kept, fresh) = ran
+            .err
+            .split_once("without --cursor")
+            .unwrap_or_else(|| panic!("{args:?}: {}", ran.err));
+        assert!(kept.contains("run the same command again"), "{}", ran.err);
+        assert!(!kept.contains("--"), "{}", ran.err);
+        assert!(fresh.contains(narrowed), "{}", ran.err);
+    }
+}
+
 #[test]
 fn a_search_past_its_budget_is_told_to_narrow_it_and_nothing_else() {
     let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
     let ran = run(&mut fake, &["search", "refused"]);
-    assert!(ran.err.contains("narrow it"), "{}", ran.err);
-    assert!(!ran.err.contains("--budget"), "{}", ran.err);
+    assert_eq!(
+        ran.err,
+        "the search ran past its budget; narrow it with more or longer terms, --since, --kind \
+         or --tool\n"
+    );
 }
 
 #[test]
