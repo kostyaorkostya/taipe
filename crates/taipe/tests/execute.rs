@@ -1094,28 +1094,33 @@ fn an_ambiguous_reference_offers_show_with_each_entry_and_its_context() {
         Script::Show(Err(ambiguous)),
         Script::Show(Err(Failure::NotIndexed)),
     ]);
-    let ran = run(&mut fake, &["show", "zyxwvuts", "-B", "2", "--from", "0:5"]);
+    let ran = run(
+        &mut fake,
+        &[
+            "show", "zyxwvuts", "-B", "2", "-C", "5", "-A", "1", "--from", "0:5",
+        ],
+    );
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert_eq!(
         ran.err,
         "`zyxwvuts` starts more than one entry; each command below has one in its place:\n\
-         taipe show zyxwvutsr -B 2\n\
+         taipe show zyxwvutsr -B 2 -A 1 -C 5\n\
          \x20   tool_call Bash · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20       ls\n\
          \x20       \\u{1b}[31mred…\n\
-         taipe show zyxwvutsq -B 2\n\
+         taipe show zyxwvutsq -B 2 -A 1 -C 5\n\
          \x20   tool_call · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20       ls\n\
          \x20       \\u{1b}[31mred…\n\
          more entries start with `zyxwvuts`; give a longer prefix\n"
     );
-    run(&mut fake, &words_of("taipe show zyxwvutsr -B 2"));
+    run(&mut fake, &words_of("taipe show zyxwvutsr -B 2 -A 1 -C 5"));
     let read = fake.read();
     let [_, Seen::Show(sent)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(
         (sent.entry.as_str(), sent.before, sent.after, sent.from),
-        ("zyxwvutsr", 2, 3, None)
+        ("zyxwvutsr", 2, 1, None)
     );
 }
