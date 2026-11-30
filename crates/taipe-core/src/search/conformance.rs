@@ -1561,8 +1561,25 @@ pub fn an_ambiguous_excluded_session_flags_the_cursors_session(index: &mut dyn S
     assert_eq!(flagged(&offered), [printed_first]);
 }
 
+/// [`PlainSeal`], counting the cursors it is asked to open.
+#[derive(Default)]
+struct CountingOpens(AtomicUsize);
+
+impl CursorSeal for CountingOpens {
+    fn seal(&self, cursor: &Cursor, ad: &CursorAd) -> Result<SealedCursor, super::SealError> {
+        PlainSeal.seal(cursor, ad)
+    }
+
+    fn open(&self, sealed: &SealedCursor, ad: &CursorAd) -> Option<Cursor> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        PlainSeal.open(sealed, ad)
+    }
+}
+
+/// The cursor's session is the one more than are offered that the search
+/// reads to say there are more: it is neither offered nor tried.
 pub fn a_session_past_the_candidates_shown_is_not_flagged(index: &mut dyn Searchable) {
-    let mut zeros = starting_with('0', MAX_CANDIDATES + 2, &[]);
+    let mut zeros = starting_with('0', MAX_CANDIDATES + 1, &[]);
     zeros.sort_by_key(|name| handle(name));
     let last = zeros.pop().unwrap();
     let base = Query {
@@ -1577,10 +1594,12 @@ pub fn a_session_past_the_candidates_shown_is_not_flagged(index: &mut dyn Search
         after: Some(next),
         ..base
     };
-    let (_, offered, more) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    let opens = CountingOpens::default();
+    let (_, offered, more) = offered(index.search(&later, &opens, &Interrupt::NEVER));
     assert!(more);
     assert_eq!(offered.len(), MAX_CANDIDATES);
     assert!(flagged(&offered).is_empty(), "{offered:?}");
+    assert_eq!(opens.0.load(Ordering::Relaxed), MAX_CANDIDATES);
 }
 
 pub fn a_cursor_rewound_past_flags_no_session(index: &mut dyn Searchable) {
