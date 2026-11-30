@@ -608,11 +608,6 @@ fn each_failure_says_what_happened_and_what_to_do_next() {
             Failure::Invalid("terms too short".to_owned()),
             "invalid: terms too short; report it to the operator\n",
         ),
-        (
-            Failure::Stale(None),
-            "stale: the topic no longer holds what the cursor or reference names, after a \
-             rollback or a rebuild; search again\n",
-        ),
     ] {
         let mut fake = Fake::new([Script::Search(Err(failure))]);
         let ran = run(&mut fake, &["search", "refused"]);
@@ -957,20 +952,6 @@ fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
             )
         );
     }
-    for input in [None, Some(Input::After), Some(Input::Session(2))] {
-        let err = refused(input, &words);
-        assert!(err.contains("search again"), "{input:?}: {err}");
-        assert!(!err.contains("no session"), "{input:?}: {err}");
-    }
-}
-
-#[test]
-fn a_stale_refusal_naming_an_input_the_request_lacks_says_no_prefix() {
-    let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Session(0)))))]);
-    let ran = run(&mut fake, &["show", &reference(4)]);
-    assert_eq!(ran.code, ExitCode::FAILURE);
-    assert!(ran.err.contains("search again"), "{}", ran.err);
-    assert!(!ran.err.contains("no session"), "{}", ran.err);
 }
 
 fn session_candidate(handle: &str, text: &str, len: u64, opens_cursor: bool) -> Candidate {

@@ -368,7 +368,6 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
 }
 
 fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> String {
-    let given = |input: &Option<Input>| input.and_then(|input| request.given(input));
     let later = request
         .listing()
         .filter(|listing| listing.cursor().is_some());
@@ -411,17 +410,18 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                 false
             )
         ),
-        Failure::Stale(input) => match given(input) {
-            Some(session) => format!(
+        Failure::Stale(input) => {
+            let input = input.expect("a stale refusal names the input it refuses");
+            let session = request
+                .given(input)
+                .expect("the server refuses only an input the request has");
+            format!(
                 "no session starts with `{}`; an index being rebuilt may not hold it yet. List \
                  sessions with: {}",
                 render::escape(&session, false),
                 invocation.command(&["sessions"])
-            ),
-            None => "stale: the topic no longer holds what the cursor or reference names, \
-                     after a rollback or a rebuild; search again"
-                .to_owned(),
-        },
+            )
+        }
         Failure::Ambiguous {
             input,
             candidates,
