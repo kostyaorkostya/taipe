@@ -384,9 +384,9 @@ What it promises beyond the help text:
     entry's printed reference, once for each entry, its docs beneath it.
   - The header: the doc's kind, and a space and its tool if it has one;
     then, each after ` · `, its session's printed handle, its time in UTC
-    to the minute (`2026-11-29 09:00Z`), and `agent` and its subagent's
-    printed handle; then ` (cut)` for a doc of a stub, and under `show`
-    ` (redacted)` for a doc of a redacted entry. Under `session` the header
+    to the minute (`2026-11-29 09:00Z`), and `agent`, a space and its
+    subagent's printed handle; then ` (cut)` for a doc of a stub, and under
+    `show` ` (redacted)` for a doc of a redacted entry. Under `session` the header
     has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
