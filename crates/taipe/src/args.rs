@@ -238,6 +238,55 @@ impl Listing {
         }
     }
 
+    /// Returns flags that narrow what the command lists.
+    fn narrowing(&self) -> &'static str {
+        match self {
+            Self::Search(_) => "more or longer terms, --since, --kind or --tool",
+            Self::Sessions(_) => "--since",
+            Self::Session(_) => "--kind",
+        }
+    }
+
+    /// Says how to narrow a first page that ran past its search budget.
+    #[must_use]
+    pub fn first_page_past_budget(&self) -> String {
+        let what = match self {
+            Self::Search(_) => "search",
+            Self::Session(_) | Self::Sessions(_) => "listing",
+        };
+        format!(
+            "the {what} ran past its budget; narrow it with {}",
+            self.narrowing()
+        )
+    }
+
+    /// Says what to run once a page past the first ran past its search
+    /// budget: the same command, whose cursor still works, or a narrower
+    /// first page.
+    #[must_use]
+    pub fn later_page_past_budget(&self) -> String {
+        let again = match self {
+            Self::Search(_) => "search again",
+            Self::Session(_) | Self::Sessions(_) => "list again",
+        };
+        format!(
+            "this page ran past its budget; run the same command again, or {again} without \
+             --cursor, narrowed with {}",
+            self.narrowing()
+        )
+    }
+
+    /// Says what to run once the command's cursor no longer works: its
+    /// first page, with the note that the cursor held its time range.
+    #[must_use]
+    pub fn stale_cursor(&self, invocation: &Invocation) -> String {
+        format!(
+            "this cursor no longer works; start again from its first page: {}  {}",
+            invocation.command(&self.words()),
+            Self::NOTE
+        )
+    }
+
     /// Returns the command with `value` in place of the session prefix
     /// `input` names.
     ///

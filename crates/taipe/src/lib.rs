@@ -374,11 +374,11 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
         .filter(|listing| listing.cursor().is_some());
     match failure {
         Failure::Stale(Some(Input::After)) if let Some(later) = later => {
-            stale_cursor(later, invocation)
+            later.stale_cursor(invocation)
         }
-        Failure::Deadline if let Some(later) = later => late_deadline(later),
+        Failure::Deadline if let Some(later) = later => later.later_page_past_budget(),
         Failure::Deadline => match request.listing() {
-            Some(listing) => first_deadline(listing),
+            Some(listing) => listing.first_page_past_budget(),
             None => "the server could not show the entry in time; try again".to_owned(),
         },
         Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
@@ -462,51 +462,6 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                                  know; report it to the operator"
             .to_owned(),
     }
-}
-
-/// Says what to run once a page's cursor no longer works: the command's
-/// first page, with the note that the cursor held its time range.
-fn stale_cursor(listing: &Listing, invocation: &Invocation) -> String {
-    format!(
-        "this cursor no longer works; start again from its first page: {}  {}",
-        invocation.command(&listing.words()),
-        Listing::NOTE
-    )
-}
-
-/// Returns flags that narrow what the command lists.
-fn narrowing(listing: &Listing) -> &'static str {
-    match listing {
-        Listing::Search(_) => "more or longer terms, --since, --kind or --tool",
-        Listing::Sessions(_) => "--since",
-        Listing::Session(_) => "--kind",
-    }
-}
-
-/// Says how to narrow a first page that ran past its budget.
-fn first_deadline(listing: &Listing) -> String {
-    let what = match listing {
-        Listing::Search(_) => "search",
-        Listing::Session(_) | Listing::Sessions(_) => "listing",
-    };
-    format!(
-        "the {what} ran past its budget; narrow it with {}",
-        narrowing(listing)
-    )
-}
-
-/// Says what to run once a page past the first ran past its budget: the
-/// same command, whose cursor still works, or a narrower first page.
-fn late_deadline(listing: &Listing) -> String {
-    let again = match listing {
-        Listing::Search(_) => "search again",
-        Listing::Session(_) | Listing::Sessions(_) => "list again",
-    };
-    format!(
-        "this page ran past its budget; run the same command again, or {again} without \
-         --cursor, narrowed with {}",
-        narrowing(listing)
-    )
 }
 
 fn end_message(reason: Reason) -> String {
