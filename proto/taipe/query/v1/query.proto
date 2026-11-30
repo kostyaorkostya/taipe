@@ -61,6 +61,7 @@ message SearchRequest {
   // None may appear in a doc's text, ignoring case.
   repeated string exclude = 2;
   // Unset for no time filter. A time filter admits no doc without a time.
+  // Unset when `after` is set: a later page keeps the first page's.
   TimeRange time = 3;
   // At most 32, each the start of a session handle: 1 to 32 hex digits,
   // upper case read as lower. An item that no session the index holds starts
@@ -78,7 +79,9 @@ message SearchRequest {
   // Hits per page, 1 to 40.
   uint32 limit = 10;
   // The previous page's `next`, passed back unchanged; unset for the first
-  // page.
+  // page. At most 128 bytes. A request with it carries no `time`: the first
+  // page's time range holds on every later page. It pages only the search
+  // that made it, as docs/spec/search.md "Pages and cursors" states.
   bytes after = 11;
 }
 
@@ -133,8 +136,8 @@ message SearchResponse {
   repeated Hit hits = 1;
   // Index position the page was computed at.
   uint64 at = 2;
-  // Where the next page starts, at most 128 bytes, opaque to the client;
-  // empty when no hits are left.
+  // Where the next page starts, sealed by the server, at most 128 bytes,
+  // opaque to the client; empty when no hits are left.
   bytes next = 3;
 }
 
@@ -297,7 +300,9 @@ message Failure {
     // The log or index no longer holds what the cursor saw, or no entry they
     // both hold, with docs, has a topic chain the entry reference is a prefix
     // of, after a rollback or a rebuild, or the log changed while the server
-    // read it.
+    // read it. Also answers a cursor that does not open: changed, from
+    // another search, or sealed before the server's query worker last
+    // started.
     // Also answers a cursor from a search of another order, and an item of
     // `sessions` or `exclude_sessions` that no session the index holds starts
     // with.
