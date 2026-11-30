@@ -1306,9 +1306,9 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, NEWEST_OF, PRINTED_ENTRY, SESSION_ROW,
-        SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex, SqliteIndexReader, Table, UNNAMED_SESSIONS,
-        UNNAMED_SUBAGENTS,
+        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, KEY_BYTES, NEWEST_OF, PRINTED_ENTRY,
+        SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex, SqliteIndexReader, Table,
+        UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
@@ -1538,6 +1538,15 @@ mod tests {
             assert!(!plan.contains("SCAN docs"), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
+    }
+
+    #[test]
+    fn the_key_bound_is_as_wide_as_the_key_indexed() {
+        assert_eq!(chain_key!(), format!("substr(topic_chain, 1, {KEY_BYTES})"));
+        assert_eq!(
+            chain_key!("c"),
+            format!("substr(c.topic_chain, 1, {KEY_BYTES})")
+        );
     }
 
     #[test]
