@@ -242,7 +242,7 @@ message ShownEntry {
   // The entry's reference as the server prints it, 8 to 64 of the letters
   // `z` to `k`.
   string reference = 9;
-  // Set on the entry the request named alone.
+  // Set on the named entry only.
   bool named = 10;
 }
 
