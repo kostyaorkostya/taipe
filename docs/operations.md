@@ -488,6 +488,9 @@ chaos reports that it cannot slow down or squeeze.
   a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not
   answered, which loses and duplicates nothing.
+- A restart of the query group, a chaos `kill` of one of its processes
+  included, makes every cursor an agent holds stale: the agent searches
+  again ([spec/processes.md](spec/processes.md#the-cursor-key)).
 - After an ACL server restarts, a client whose clock runs behind the
   server's is refused for as long as it is behind
   ([ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
