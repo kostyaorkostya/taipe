@@ -227,15 +227,18 @@ client holds to name the entry.
 _Avoid_: a bare LSN for anything held outside the log
 
 **Cursor**:
-What a search returns to ask for its next page.
+What a search returns to ask for its next page: sealed by the server, so
+that a client can neither read it, change it nor use it for another
+search.
 _Avoid_: page token, offset
 
 **Stale**:
-Said of a cursor whose topic chain the log or the index no longer holds at
-its LSN; of an entry reference that names no entry the topic holds docs
-for, or whose entry the log no longer holds with the topic chain the index
-recorded; and of a value given for a session that no session the index
-holds has a handle starting with.
+Said of a cursor that does not open, such as one from another search or
+from before the query worker restarted, or whose LSN the index no longer
+holds with the topic chain the cursor saw; of an entry reference that
+names no entry the topic holds docs for, or whose entry the log no longer
+holds with the topic chain the index recorded; and of a value given for
+a session that no session the index holds has a handle starting with.
 [spec/search.md](docs/spec/search.md#entry-references) says when a
 reference that names no entry is refused as not indexed instead.
 _Avoid_: expired, invalid
@@ -623,8 +626,8 @@ _Avoid_: ingestion for the ingest service
   the whole log. The **Seed** is the topic chain's start.
 - A **Checkpoint** is an LSN with the topic chain at it, kept by an
   index; an **Entry reference** is a prefix of a checkpoint's topic chain,
-  held by a client. A **Cursor** carries a checkpoint; a **Hit**
-  carries an entry reference.
+  held by a client. A **Cursor** carries an LSN and a prefix of the
+  topic chain at it; a **Hit** carries an entry reference.
 - A **Doc** belongs to at most one **Session**, and may name one
   **Subagent** of it. A doc names them by their **Session handle** and
   **Subagent handle**.
