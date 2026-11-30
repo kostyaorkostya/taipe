@@ -267,8 +267,8 @@ impl CursorSeal for PlainSeal {
     }
 
     fn open(&self, sealed: &SealedCursor, ad: &CursorAd) -> Option<Cursor> {
-        let (tag, plaintext) = sealed.as_bytes().split_first_chunk::<32>()?;
-        if *tag != ad.0 {
+        let (sealed_ad, plaintext) = sealed.as_bytes().split_first_chunk::<32>()?;
+        if *sealed_ad != ad.0 {
             return None;
         }
         Cursor::decode(plaintext.try_into().ok()?)
