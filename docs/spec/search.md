@@ -409,29 +409,50 @@ What it promises beyond the help text:
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after a second. Every other
-  failure is reported on standard error by a line saying what to do, such
-  as narrowing a search that ran past its search budget, which it does
-  not send again. The line is the CLI's own for the failure's reason, with
-  text from the server only from a failure whose `Mac` verified
+  failure, which it does not send again, is reported on standard error by
+  a message saying what to do next. Where that is to run a command other
+  than the same one again, the message ends with it, printed as above.
+  The message is the CLI's own for the failure's reason, with text from
+  the server only from a failure whose `Mac` verified
   ([wire.md](wire.md)).
-- A session start refused as stale is named in that line, with `taipe
-  sessions` to list sessions and that an index being rebuilt may not hold
-  it yet. One refused as ambiguous is named in it, and each session
-  offered follows on standard error: its printed handle, its doc's kind
-  and time on a line of their own, then its text indented beneath, escaped
-  as hit text is, so no line of log text starts where such a line does.
-- An entry reference refused as stale is named in that line, saying to
-  search again; one refused as not indexed, saying to try again shortly.
-  One refused as ambiguous is named in it, and each entry offered follows
-  on standard error as each session offered does, its printed reference
-  and its doc's tool and session on the line of its kind and time.
-- A cursor refused as stale is told in that line to start again without
-  `--cursor`. Under `session`, the line ends with the command for that
-  session's first page. Under `search` and `sessions`, it says to give the
-  first page's `--since` and `--until` again, if it had any.
-- A page past the first that ran past its search budget is told to run
-  the same command again, or to search again without `--cursor`, narrowed
-  with flags that command takes.
+- A first page that ran past its search budget is told to narrow it with
+  flags its command takes: more or longer terms, `--since`, `--kind` or
+  `--tool` under `search`, `--kind` under `session`, and `--since` under
+  `sessions`. A page past the first is told to run the same command
+  again, whose cursor still works, or its first page narrowed so.
+- A topic not indexed yet is told to try again shortly.
+- A session start refused as stale is named, with that an index being
+  rebuilt may not hold it yet, and the message ends with the command that
+  lists sessions.
+- An entry reference refused as stale is named, saying to search again;
+  one refused as not indexed, saying to try again shortly.
+- A cursor refused as stale is told to start again from the first page,
+  and the message ends with that page's command, the command without
+  `--cursor`. Under `search` and `sessions`, which take `--since` and
+  `--until`, the command is followed, after ` # ` so that it still runs as
+  printed, by a note that page 1's `--since` and `--until`, if it had
+  any, are not carried.
+- A session start or entry reference refused as ambiguous is named, and
+  each session or entry offered follows on standard error as a command
+  that runs with it, on a line of its own, then the header and the text
+  of its doc, indented and escaped as a hit's are: for a session, its
+  newest doc's kind and time, as `sessions` prints it; for an entry, its
+  first doc's kind, tool, printed session handle and time. The text is
+  the start the server sent, ending with `…` if the doc's text is longer.
+  If more sessions or entries start with the value than are offered, a
+  last line says so, and to give a longer one.
+- The command offered is the agent's command, spelled as the CLI spells
+  the commands it prints and with `--since` and `--until` as the agent
+  gave them, with the refused value replaced by the offered session's
+  printed handle or entry's printed reference. Under `show` its `-B`, `-A`
+  and `-C` are kept and its `--from` dropped.
+- On a page past the first, the server marks each session offered under
+  which the command's cursor pages on. The command offered for such a
+  session keeps `--cursor`, and gives the next page. Every other drops
+  it, and gives a first page. Under `search` it is followed, after ` # `,
+  by the note that page 1's `--since` and `--until`, if it had any, are
+  not carried; `session` takes neither flag, and its commands carry no
+  note.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
