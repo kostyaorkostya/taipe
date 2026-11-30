@@ -274,7 +274,7 @@ pub enum Input {
 }
 
 /// A session prefix that more than one session starts with, or an entry
-/// reference's prefix that more than one entry's topic chain starts with.
+/// reference's prefix that more than one entry's topic chain begins with.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ambiguous {
     pub input: Input,

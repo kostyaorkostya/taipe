@@ -336,7 +336,7 @@ fn failure_message(failure: &Failure, request: &impl Ask) -> String {
         },
         Failure::Stale(Some(Input::Entry)) => match given(&Some(Input::Entry)) {
             Some(entry) => format!(
-                "no entry starts with `{}` any more; search again",
+                "no entry begins with `{}` any more; search again",
                 render::escape(&entry, false)
             ),
             None => "stale: the topic no longer holds what the reference names; search again"

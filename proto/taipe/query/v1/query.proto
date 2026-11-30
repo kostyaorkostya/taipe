@@ -183,9 +183,9 @@ message Snippet {
 // another stream, are passed over and not counted; the context stops at an
 // entry the index has not reached, and after 50 entries read on a side.
 message ShowRequest {
-  // An entry reference as a hit or a show printed it, or its start: 1 to 64
-  // of the letters `z` to `k`, upper case read as lower. It names the one
-  // entry the index holds docs for whose topic chain starts with it. Any
+  // An entry reference as a hit or a show printed it, or a prefix of it: 1 to
+  // 64 of the letters `z` to `k`, upper case read as lower. It names the one
+  // entry the index holds docs for whose topic chain begins with it. Any
   // other value is refused as `REASON_INVALID`.
   string entry = 1;
   // Entries before the named one, at most 10.

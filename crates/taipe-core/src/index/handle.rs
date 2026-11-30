@@ -163,7 +163,7 @@ impl fmt::Display for HandlePrefix {
     }
 }
 
-/// The start of an entry reference: 1 to 64 of the letters `z` to `k`,
+/// A prefix of an entry reference: 1 to 64 of the letters `z` to `k`,
 /// which stand for the hex digits 0 to f of the entry's topic chain, high
 /// nibble first; upper case read as lower.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -186,14 +186,14 @@ impl RefPrefix {
 
     const LETTERS: [u8; 16] = *b"zyxwvutsrqponmlk";
 
-    /// Says whether `chain` starts with this prefix.
+    /// Says whether `chain` begins with this prefix.
     #[must_use]
     pub fn matches(&self, chain: &Digest) -> bool {
         Self::spell(chain).starts_with(&self.0)
     }
 
     /// Returns the bytes `[lo, hi)` between which every topic chain that
-    /// starts with this prefix sorts, `hi` being `None` past the last one.
+    /// begins with this prefix sorts, `hi` being `None` past the last one.
     #[must_use]
     pub fn range(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         nibble_range(self.0.bytes().map(|letter| b'z' - letter).collect())

@@ -168,7 +168,7 @@ pub(crate) enum ShowError {
     NotIndexed,
     #[error("the log or the index no longer holds an entry the reference names")]
     Stale,
-    #[error("more than one entry starts with the reference")]
+    #[error("more than one entry's topic chain begins with the reference")]
     Ambiguous(Ambiguous),
     #[error("invalid request: {0}")]
     Invalid(String),

@@ -129,7 +129,7 @@ pub trait IndexRead {
     }
 
     /// Returns up to `limit` of the entries the index holds docs for whose
-    /// topic chain starts with `prefix`, in the order of their topic chains'
+    /// topic chain begins with `prefix`, in the order of their topic chains'
     /// first 4 bytes, then of their LSN.
     fn entries_starting(
         &self,
@@ -230,7 +230,7 @@ pub fn resolve_entry<I: IndexRead + ?Sized>(
 /// docs for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EntryResolution {
-    /// The one entry whose topic chain starts with the prefix.
+    /// The one entry whose topic chain begins with the prefix.
     One(Checkpoint),
     /// None, with the index's position as of the same read.
     None { position: Checkpoint },

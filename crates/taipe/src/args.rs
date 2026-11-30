@@ -97,7 +97,7 @@ pub struct Search {
 #[derive(FromArgs, Debug)]
 #[argh(subcommand, name = "show", help_triggers("-h", "--help"))]
 pub struct Show {
-    /// the entry's reference as a hit prints it, or its start
+    /// the entry's reference as a hit prints it, or a prefix of it
     #[argh(positional)]
     pub entry: Ref,
     /// entries before it, at most 10; 3 unless given

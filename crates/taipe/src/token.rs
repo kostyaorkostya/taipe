@@ -15,8 +15,8 @@ use taipe_wire::query::CursorBytes;
 
 use crate::render::escape;
 
-/// An entry reference as a hit or a show printed it, or its start, which
-/// the CLI sends without decoding it.
+/// An entry reference as a hit or a show printed it, or a prefix of it,
+/// which the CLI sends without decoding it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ref(pub RefPrefix);
 
