@@ -515,7 +515,8 @@ What it promises beyond the help text:
     start, the entry reference or the cursor.
   - `message`, the message human-readable output prints; for an
     ambiguous value, only a line naming the value and saying that each
-    candidate's command has one session or entry in its place.
+    candidate's command has one session or entry in its place, and, if
+    more start with it than are offered, to give a longer one.
   - `candidates`, for an ambiguous value, each session or entry offered,
     in order: for a session the keys of a `sessions` record, for an entry
     `ref`, `kind`, `tool`, `session`, `time`, `text` and `excerpt` of its
