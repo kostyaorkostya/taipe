@@ -13,8 +13,8 @@ use compio::net::UnixStream;
 use taipe_core::index::conformance::letters;
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, DocRef, EntryResolution, HandlePrefix, Header, IndexRead,
-    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, SessionHandle, SessionRow,
-    Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, RefPrefix, SessionHandle,
+    SessionRow, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -1218,6 +1218,103 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
     };
     assert_eq!(
         Worker::new(&mut rolled_back, &PlainSeal).show(show(x1, 1, 1)),
+        Err(Failure::Stale(Some(Input::Entry)))
+    );
+}
+
+/// An index rolled back and indexed again along its log between `show`'s
+/// reads of it: a reference resolves as `before` held it, and every other
+/// read answers as `after` holds it.
+struct Reindexed {
+    log: MemoryLog,
+    before: MemoryIndex,
+    after: GrepSearch<MemoryIndex>,
+}
+
+impl IndexRead for Reindexed {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.after.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.after.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.after.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.after.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.after.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.after.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.after.unnamed()
+    }
+
+    fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
+        self.before.resolve_entry(prefix)
+    }
+}
+
+impl taipe_core::search::Search for Reindexed {
+    fn search(
+        &self,
+        query: &Query,
+        seal: &dyn CursorSeal,
+        interrupt: &Interrupt,
+    ) -> Result<Page, taipe_core::search::SearchError> {
+        taipe_core::search::Search::search(&self.after, query, seal, interrupt)
+    }
+}
+
+impl Readers for Reindexed {
+    fn log(&mut self, _: TopicId) -> Result<Option<&dyn LogRead>, StorageError> {
+        Ok(Some(&self.log))
+    }
+
+    fn index(&mut self, _: TopicId) -> Result<Option<&dyn SearchIndex>, StorageError> {
+        Ok(Some(self))
+    }
+}
+
+#[test]
+fn show_refuses_an_entry_the_log_and_the_index_rolled_back_after_it_resolved() {
+    let mut before = MemoryLog::new(TOPIC);
+    push(
+        &mut before,
+        &stream(1, "a"),
+        "lines",
+        &["x0\n", "x1\n", "x2\n"],
+    );
+    let mut after = MemoryLog::new(TOPIC);
+    push(
+        &mut after,
+        &stream(1, "a"),
+        "lines",
+        &["x0\n", "rewritten\n", "x2\n"],
+    );
+    let x1 = reference(&before, 2);
+    let mut reindexed = Reindexed {
+        before: index_of(&before, Lsn::MAX),
+        after: GrepSearch::new(index_of(&after, Lsn::MAX)),
+        log: after,
+    };
+    assert_eq!(
+        Worker::new(&mut reindexed, &PlainSeal).show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
