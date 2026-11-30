@@ -8,7 +8,7 @@ use std::io::{self, Write};
 
 use serde_json::{Map, Value};
 use taipe_core::index::{Kind, Printed, Timestamp};
-use taipe_core::search::{Candidate, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
+use taipe_core::search::{Candidate, Hit, Input, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
 
 use crate::Invocation;
 use crate::args::Listing;
@@ -216,9 +216,9 @@ pub fn candidate(out: &mut impl Write, command: &str, offered: &Candidate) -> io
 
 /// Returns a session or an entry an ambiguous prefix offers as JSON, with
 /// `command`: a session as a `sessions` record, an entry as a hit.
-pub fn candidate_json(command: &str, offered: &Candidate, entry: bool) -> Value {
+pub fn candidate_json(command: &str, offered: &Candidate, input: Input) -> Value {
     let text = &offered.text;
-    let head = if entry {
+    let head = if input == Input::Entry {
         Object::default()
             .with("ref", Some(offered.handle.0.as_str()))
             .with("kind", Some(offered.kind.name()))

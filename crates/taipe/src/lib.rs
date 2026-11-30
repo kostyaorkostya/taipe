@@ -112,7 +112,7 @@ struct Failed {
     /// The name `--json` gives the failure: its `Failure.Reason`'s, or
     /// `connection`.
     refused: &'static str,
-    /// The value the server refused, as the CLI sent it.
+    /// The value a stale or ambiguous refusal names, as the CLI sent it.
     input: Option<String>,
     /// What happened and what to do next; for an ambiguous value, only
     /// what happened.
@@ -123,13 +123,12 @@ struct Failed {
 /// What an ambiguous value offers in its place.
 #[derive(Debug)]
 struct Offered {
-    /// Whether the value is an entry reference rather than a session start.
-    entry: bool,
+    input: Input,
     /// Each command offered, with the session or entry it has in the
     /// value's place.
     commands: Vec<(String, Candidate)>,
-    /// Says that more start with the value, if more do.
-    more: Option<String>,
+    /// Whether more start with the value than are offered.
+    more: bool,
 }
 
 impl Failed {
@@ -142,7 +141,20 @@ impl Failed {
         }
     }
 
+    /// Returns the failure of a server that stayed busy or unavailable for
+    /// as long as the CLI waits.
+    fn busy() -> Self {
+        Self {
+            refused: "busy",
+            ..Self::connection(format!(
+                "the server stayed busy or unavailable for {} s; try again later",
+                MOST_RETRY_WAIT.as_secs()
+            ))
+        }
+    }
+
     fn of(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> Self {
+        let refused = Self::reason(failure);
         let (input, offered) = match failure {
             Failure::Stale(input) => (input.and_then(|input| request.given(input)), None),
             Failure::Ambiguous {
@@ -152,7 +164,7 @@ impl Failed {
             } => {
                 let input = input.expect("an ambiguous refusal names the input it refuses");
                 let offered = Offered {
-                    entry: input == Input::Entry,
+                    input,
                     commands: candidates
                         .iter()
                         .map(|candidate| {
@@ -160,35 +172,26 @@ impl Failed {
                             (command, candidate.clone())
                         })
                         .collect(),
-                    more: more.then(|| {
-                        let (all, named) = Self::named(input, request);
-                        format!("more {all} start with {named}; give a longer prefix")
-                    }),
+                    more: *more,
                 };
-                (request.given(input), Some(offered))
+                let given = request
+                    .given(input)
+                    .expect("the server refuses only an input the request has");
+                return Self {
+                    refused,
+                    message: offered.happened(&given),
+                    input: Some(given),
+                    offered: Some(offered),
+                };
             }
             _ => (None, None),
         };
         Self {
-            refused: Self::reason(failure),
+            refused,
             input,
             message: failure_message(failure, request, invocation),
             offered,
         }
-    }
-
-    /// Returns the word for what an ambiguous `input` could name, in the
-    /// plural, and the value named, escaped and quoted.
-    fn named(input: Input, request: &impl Ask) -> (&'static str, String) {
-        let all = if input == Input::Entry {
-            "entries"
-        } else {
-            "sessions"
-        };
-        let named = request
-            .given(input)
-            .expect("the server refuses only an input the request has");
-        (all, format!("`{}`", render::escape(&named, false)))
     }
 
     /// Returns the name of `failure`'s reason: the proto's, in lower case
@@ -210,7 +213,7 @@ impl Failed {
 
     /// Returns the message standard error carries.
     fn text(&self) -> String {
-        let Some(offered) = &self.offered else {
+        let (Some(offered), Some(given)) = (&self.offered, &self.input) else {
             return self.message.clone();
         };
         let mut text = format!(
@@ -222,8 +225,8 @@ impl Failed {
             render::candidate(&mut text, command, candidate)
                 .expect("writing to a buffer does not fail");
         }
-        if let Some(more) = &offered.more {
-            writeln!(text, "{more}").expect("writing to a buffer does not fail");
+        if offered.more {
+            writeln!(text, "{}", offered.longer(given)).expect("writing to a buffer does not fail");
         }
         let mut text = String::from_utf8(text).expect("the CLI writes UTF-8");
         text.truncate(text.trim_end().len());
@@ -232,36 +235,67 @@ impl Failed {
 
     /// Returns the line `--json` prints on standard output.
     fn json(&self) -> Object {
-        let mut message = self.message.clone();
-        let mut candidates = None;
-        let mut more = false;
-        if let Some(offered) = &self.offered {
-            message.push_str("; each candidate's command has one in its place");
-            if let Some(line) = &offered.more {
-                message.push_str("; ");
-                message.push_str(line);
-                more = true;
-            }
-            candidates = Some(
-                offered
-                    .commands
-                    .iter()
-                    .map(|(command, candidate)| {
-                        render::candidate_json(command, candidate, offered.entry)
-                    })
-                    .collect::<Vec<_>>(),
-            );
+        let (Some(offered), Some(given)) = (&self.offered, &self.input) else {
+            return Object::default()
+                .with("refused", Some(self.refused))
+                .with("input", self.input.as_deref())
+                .with("message", Some(self.message.as_str()));
+        };
+        let mut message = format!(
+            "{}; each candidate's command has one in its place",
+            self.message
+        );
+        if offered.more {
+            message = format!("{message}; {}", offered.longer(given));
         }
+        let candidates: Vec<_> = offered
+            .commands
+            .iter()
+            .map(|(command, candidate)| render::candidate_json(command, candidate, offered.input))
+            .collect();
         Object::default()
             .with("refused", Some(self.refused))
-            .with("input", self.input.as_deref())
+            .with("input", Some(given.as_str()))
             .with("message", Some(message))
-            .with("candidates", candidates)
-            .flag("more", more)
+            .with("candidates", Some(candidates))
+            .flag("more", offered.more)
     }
 }
 
-/// Sends `request`, writing its answer to `out` and any failure to `err`.
+impl Offered {
+    /// Returns what the value could name, in the singular and in the
+    /// plural.
+    fn what(&self) -> (&'static str, &'static str) {
+        if self.input == Input::Entry {
+            ("entry", "entries")
+        } else {
+            ("session", "sessions")
+        }
+    }
+
+    /// Says that more than one session or entry starts with `given`.
+    fn happened(&self, given: &str) -> String {
+        format!(
+            "`{}` starts more than one {}",
+            render::escape(given, false),
+            self.what().0
+        )
+    }
+
+    /// Says that more start with `given` than are offered, and to give a
+    /// longer value.
+    fn longer(&self, given: &str) -> String {
+        format!(
+            "more {} start with `{}`; give a longer prefix",
+            self.what().1,
+            render::escape(given, false)
+        )
+    }
+}
+
+/// Sends `request`, writing its answer to `out` and any failure to `err`;
+/// under `--json`, a refusal or a failed connection goes to `out` as a JSON
+/// line.
 pub fn execute(
     request: Request,
     invocation: &Invocation,
@@ -480,13 +514,7 @@ fn ask<A: Ask>(
         };
         waited += wait;
         if waited > MOST_RETRY_WAIT {
-            return Err(Failed {
-                refused: "busy",
-                ..Failed::connection(format!(
-                    "the server stayed busy or unavailable for {} s; try again later",
-                    MOST_RETRY_WAIT.as_secs()
-                ))
-            });
+            return Err(Failed::busy());
         }
         dial.wait(wait);
     }
@@ -541,8 +569,8 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
     }
 }
 
-/// Returns what happened and what to do next; for an ambiguous value, only
-/// what happened.
+/// Returns what happened and what to do next, for a failure but an
+/// ambiguous value.
 fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> String {
     let later = request
         .listing()
@@ -598,15 +626,7 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                 invocation.output(&["sessions"], request.listing().is_some_and(Listing::json))
             )
         }
-        Failure::Ambiguous { input, .. } => {
-            let input = input.expect("an ambiguous refusal names the input it refuses");
-            let what = if input == Input::Entry {
-                "entry"
-            } else {
-                "session"
-            };
-            format!("{} starts more than one {what}", Failed::named(input, request).1)
-        }
+        Failure::Ambiguous { .. } => unreachable!("`Failed::of` words an ambiguous refusal"),
         Failure::Busy { retry_after_ms } => {
             format!("the server is busy; try again in {retry_after_ms} ms")
         }
