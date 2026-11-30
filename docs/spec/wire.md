@@ -434,9 +434,13 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - A search or a `show` refused as stale or ambiguous names the input it
   refuses ([sessions](search.md#sessions),
   [entry references](search.md#entry-references)). A client reads an
-  input it does not know as none. A search refused as ambiguous on a
-  session while it carries a cursor marks with `opens_cursor` each
-  candidate the cursor pages on with ([sessions](search.md#sessions)).
+  input it does not know as none.
+- `Candidate.opens_cursor` is set only on a session candidate, only when
+  the request carried a cursor and the refused session or excluded
+  session was its one input that failed, and then on each candidate
+  whose handle, in that input's place, makes the cursor page on
+  ([sessions](search.md#sessions)). A client that does not know the field
+  reads it as unset.
 - [search](search.md) states when a search budget starts counting.
 - Query connections are not fenced: several query CLIs share an identity.
 - A CLI past the cap on connections, in all or for its identity,
