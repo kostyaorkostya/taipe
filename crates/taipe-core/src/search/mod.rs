@@ -358,8 +358,6 @@ pub enum SearchError {
     CursorUnopened,
     #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
     StaleCursor(Lsn),
-    #[error("cursor is for another order")]
-    CursorOrder,
     #[error("a search with a cursor keeps its first page's time range, and takes none")]
     TimeWithCursor,
     #[error("no session starts with {0:?}")]

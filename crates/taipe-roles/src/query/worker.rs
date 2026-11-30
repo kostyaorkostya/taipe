@@ -177,9 +177,7 @@ impl SearchError {
             Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) | Self::Seal(_) => {
                 Err(Plain::Unavailable)
             }
-            Self::CursorUnopened | Self::StaleCursor(_) | Self::CursorOrder => {
-                Ok(Answer::Stale(Some(Input::After)))
-            }
+            Self::CursorUnopened | Self::StaleCursor(_) => Ok(Answer::Stale(Some(Input::After))),
             Self::UnknownSession(input) => Ok(Answer::Stale(Some(input))),
             Self::Ambiguous(ambiguous) => Ok(Answer::Ambiguous(ambiguous)),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
@@ -319,7 +317,6 @@ impl From<search::SearchError> for SearchError {
         match error {
             search::SearchError::CursorUnopened => Self::CursorUnopened,
             search::SearchError::StaleCursor(lsn) => Self::StaleCursor(lsn),
-            search::SearchError::CursorOrder => Self::CursorOrder,
             search::SearchError::UnknownSession(input) => Self::UnknownSession(input),
             search::SearchError::Ambiguous(ambiguous) => Self::Ambiguous(ambiguous),
             search::SearchError::Interrupted => Self::Interrupted,
@@ -357,10 +354,6 @@ mod tests {
             (SearchError::Read(storage()), Err(Plain::Unavailable)),
             (
                 SearchError::StaleCursor(Lsn(1)),
-                Ok(Answer::Stale(Some(Input::After))),
-            ),
-            (
-                SearchError::CursorOrder,
                 Ok(Answer::Stale(Some(Input::After))),
             ),
             (

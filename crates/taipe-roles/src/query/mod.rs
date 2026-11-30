@@ -152,8 +152,6 @@ pub(crate) enum SearchError {
     CursorUnopened,
     #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
     StaleCursor(Lsn),
-    #[error("cursor is for another order")]
-    CursorOrder,
     #[error("no session starts with {0:?}")]
     UnknownSession(Input),
     #[error("more than one session starts with {:?}", .0.input)]

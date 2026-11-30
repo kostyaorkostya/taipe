@@ -92,8 +92,8 @@ impl<'q> Plan<'q> {
     /// then the excluded sessions, offering the first of those sessions,
     /// each marked if the cursor pages on with it in the prefix's place when
     /// that prefix is the search's one failure; if its cursor does not open
-    /// under the search, is from another order, or its LSN is no longer held
-    /// with its 8 bytes of the topic chain; if `index` fails or has no
+    /// under the search, or its LSN is no longer held with its 8 bytes of
+    /// the topic chain; if `index` fails or has no
     /// header; or if `interrupt` has stopped the search.
     pub fn new(
         index: &'q dyn IndexRead,
@@ -135,7 +135,6 @@ impl<'q> Plan<'q> {
                     sealed,
                     topic: header.topic,
                     query,
-                    order,
                     sessions: &sessions,
                     exclude_sessions: &exclude_sessions,
                     input,
@@ -164,7 +163,7 @@ impl<'q> Plan<'q> {
         let (at, after, time) = match &query.after {
             None => (index.position()?, None, filter.time.clone()),
             Some(sealed) => {
-                let (held, cursor) = Self::open(index, seal, sealed, &ad, order)?;
+                let (held, cursor) = Self::open(index, seal, sealed, &ad)?;
                 (held, Some(cursor.after), cursor.time)
             }
         };
@@ -403,19 +402,13 @@ impl Plan<'_> {
         seal: &dyn CursorSeal,
         sealed: &SealedCursor,
         ad: &CursorAd,
-        order: Order,
     ) -> Result<(Checkpoint, Cursor), SearchError> {
         let cursor = seal.open(sealed, ad).ok_or(SearchError::CursorUnopened)?;
         let held = index.checkpoint_at_or_before(cursor.lsn)?;
         if !cursor.matches(held) {
             return Err(SearchError::StaleCursor(cursor.lsn));
         }
-        match (order, cursor.after) {
-            (Order::Relevance, After::Rank(_))
-            | (Order::Newest, After::Newest(_))
-            | (Order::Oldest, After::Oldest(_)) => Ok((held, cursor)),
-            _ => Err(SearchError::CursorOrder),
-        }
+        Ok((held, cursor))
     }
 }
 
@@ -429,7 +422,6 @@ struct Trial<'a> {
     sealed: &'a SealedCursor,
     topic: TopicId,
     query: &'a Query,
-    order: Order,
     sessions: &'a HashSet<SessionHandle>,
     exclude_sessions: &'a HashSet<SessionHandle>,
     input: Input,
@@ -446,13 +438,9 @@ impl Trial<'_> {
             _ => exclude_sessions.insert(session),
         };
         let ad = CursorAd::new(self.topic, self.query, &sessions, &exclude_sessions);
-        match Plan::open(self.index, self.seal, self.sealed, &ad, self.order) {
+        match Plan::open(self.index, self.seal, self.sealed, &ad) {
             Ok(_) => Ok(true),
-            Err(
-                SearchError::CursorUnopened
-                | SearchError::StaleCursor(_)
-                | SearchError::CursorOrder,
-            ) => Ok(false),
+            Err(SearchError::CursorUnopened | SearchError::StaleCursor(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }
