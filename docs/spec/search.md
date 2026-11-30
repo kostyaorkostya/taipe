@@ -10,6 +10,12 @@ the suite in `crates/taipe-core/src/search/conformance.rs` and the
 generated comparisons in `crates/taipe-sqlite/tests/search.rs` hold the
 SQLite implementation (`crates/taipe-sqlite/src/search.rs`) to it
 ([ADR 0002](../decisions/0002-contracts-with-in-memory-references.md)).
+A search is given the `CursorSeal` that seals and opens its cursors
+(`crates/taipe-core/src/search/cursor.rs`). Its reference is `PlainSeal`,
+which is deterministic and opens a cursor only under the associated data
+it sealed it with; its suite, `cursor_seal_conformance!` beside it, runs
+against `PlainSeal` and against the query worker's seal
+(`crates/taipe-roles/src/query`).
 The messages are in `proto/taipe/query/v1/query.proto`, whose comments
 state every field, cap and failure reason; this file does not repeat them.
 What a doc is, is in [index.md](index.md).

@@ -289,7 +289,8 @@ Processes and storage:
 ## Testing
 
 - Each core contract has one conformance suite, run against its in-memory
-  reference and its SQLite implementation alike
+  reference and its SQLite implementation alike, or, for the cursor seal,
+  the query worker's
   ([ADR 0002](decisions/0002-contracts-with-in-memory-references.md)).
 - The protocol's state machines are tested byte for byte and fuzzed,
   without sockets.
