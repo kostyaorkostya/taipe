@@ -235,14 +235,11 @@ search.
 _Avoid_: page token, offset
 
 **Stale**:
-Said of a cursor that does not open, such as one from another search or
-from before the query worker restarted, or whose LSN the index no longer
-holds with a topic chain beginning with the cursor's prefix of it; of an entry reference that
-names no entry the topic holds docs for, or whose entry the log no longer
-holds with the topic chain the index recorded; and of a value given for
-a session that no session the index holds has a handle starting with.
-[spec/search.md](docs/spec/search.md#entry-references) says when a
-reference that names no entry is refused as not indexed instead.
+Said of an entry reference, a cursor or the start of a session handle
+that names nothing the index and the log now hold, or of a cursor that
+is not its search's. [spec/search.md](docs/spec/search.md) says when
+each is refused as stale, and when a reference is refused as not indexed
+instead.
 _Avoid_: expired, invalid
 
 **Search budget**:
