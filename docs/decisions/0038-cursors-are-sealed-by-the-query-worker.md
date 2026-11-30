@@ -16,8 +16,9 @@ plaintext holds the first page's time range, so later pages keep it.
 - The CLI's fingerprint, as before. Not done: a client can rewrite it.
 - A plaintext cursor under a MAC. Not done: a client can still read it
   and come to depend on its layout.
-- A key the starter hands the worker. Not done: it would survive the
-  worker's restarts and widen who holds it.
+- A key the starter draws and hands the worker, as it hands the voucher
+  key. Not done: the starter would hold the key too, where the worker
+  needs no other process to have it.
 - Resolving the search's sessions in the worker before the search runs,
   to build the associated data there. Not done: resolving and searching
   would then read the index in two transactions, where `Search` now
