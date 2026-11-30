@@ -48,7 +48,7 @@ pub fn escape(text: &str, lines: bool) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// Writes `ts` in UTC as `format` says, or as its milliseconds if no date
+/// Returns `ts` in UTC as `format` says, or as its milliseconds if no date
 /// holds it.
 fn time(ts: Timestamp, format: &str) -> String {
     jiff::Timestamp::from_millisecond(ts.0)
@@ -107,7 +107,6 @@ impl Header<'_> {
         }
     }
 
-    /// Writes the header, then `text` beneath it.
     fn write(&self, out: &mut impl Write, text: &str) -> io::Result<()> {
         writeln!(out, "    {self}")?;
         block(out, "        ", text)
@@ -165,15 +164,15 @@ impl fmt::Display for Header<'_> {
 /// Writes a session or an entry an ambiguous prefix offers: `command`, the
 /// agent's command with it in the prefix's place, then the header and the
 /// text of its doc.
-pub fn candidate(out: &mut impl Write, command: &str, candidate: &Candidate) -> io::Result<()> {
+pub fn candidate(out: &mut impl Write, command: &str, offered: &Candidate) -> io::Result<()> {
     writeln!(out, "{command}")?;
     let header = Header {
-        tool: candidate.tool.as_deref(),
-        session: candidate.session.as_ref(),
-        ..Header::new(candidate.kind, candidate.ts)
+        tool: offered.tool.as_deref(),
+        session: offered.session.as_ref(),
+        ..Header::new(offered.kind, offered.ts)
     };
-    let text = &candidate.text;
-    header.write(out, &excerpt(text, 0, end(0, text.len()), candidate.len))
+    let text = &offered.text;
+    header.write(out, &excerpt(text, 0, end(0, text.len()), offered.len))
 }
 
 /// A page of a search, with the command that gives the next one.
