@@ -1,7 +1,7 @@
 use bumpalo::Bump;
 
 use super::backend::{DocView, Plan};
-use super::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
+use super::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 use crate::index::{
     Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite, SessionHandle, SessionRow,
     SubagentHandle, SubagentRow, Unnamed,
@@ -31,8 +31,13 @@ impl<I> GrepSearch<I> {
 }
 
 impl<I: IndexRead> Search for GrepSearch<I> {
-    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
-        let plan = Plan::new(&self.index, query, interrupt)?;
+    fn search(
+        &self,
+        query: &Query,
+        seal: &dyn CursorSeal,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError> {
+        let plan = Plan::new(&self.index, query, seal, interrupt)?;
         let mut docs = Vec::new();
         loop {
             interrupt.check()?;

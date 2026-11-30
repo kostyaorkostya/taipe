@@ -14,9 +14,7 @@ use taipe_wire::auth::{
 use taipe_wire::ingest::{self, IngestClient, IngestServer};
 use taipe_wire::message::write_message;
 use taipe_wire::noise::Hello;
-use taipe_wire::query::{
-    self, CursorBytes, Limits, QueryClient, QueryServer, Request, SearchArgs, ShowArgs,
-};
+use taipe_wire::query::{self, Limits, QueryClient, QueryServer, Request, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
 fn key(byte: u8) -> TicketKey {
@@ -281,7 +279,7 @@ fn methods_belong_to_their_listeners_and_need_their_accesses() {
     assert_eq!(Method::Show.access(), Access::Read);
 }
 
-fn search_args() -> SearchArgs<CursorBytes> {
+fn search_args() -> SearchArgs {
     SearchArgs {
         query: Query {
             terms: vec!["needle".to_owned()],

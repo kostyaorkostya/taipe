@@ -16,9 +16,7 @@ use taipe_core::search::{Page, Query};
 use taipe_wire::auth::ResponseKey;
 use taipe_wire::message::write_encoded;
 use taipe_wire::noise::{HandshakeError, Lifetime, ServerKey};
-use taipe_wire::query::{
-    self, CursorBytes, Event, Failure, QueryServer, Reason, SearchArgs, SendError,
-};
+use taipe_wire::query::{self, Event, Failure, QueryServer, Reason, SearchArgs, SendError};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -94,7 +92,7 @@ fn connected(serve: impl FnOnce(UnixStream) + Send + 'static) -> Connection<Unix
     .unwrap()
 }
 
-fn search(term: &str) -> SearchArgs<CursorBytes> {
+fn search(term: &str) -> SearchArgs {
     SearchArgs {
         query: Query {
             terms: vec![term.to_owned()],

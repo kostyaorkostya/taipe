@@ -23,7 +23,8 @@ use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
 use taipe_core::search::{
-    Filter, GrepSearch, Interrupt, Page, Query, Readers, Search, SearchError, SearchIndex,
+    CursorSeal, Filter, GrepSearch, Interrupt, Page, PlainSeal, Query, Readers, Search,
+    SearchError, SearchIndex,
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
 use taipe_roles::acl::{self, Acl, Unauthorized};
@@ -32,9 +33,7 @@ use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::auth::{self, Method};
 use taipe_wire::noise::{ClientHandshake, Transport};
-use taipe_wire::query::{
-    CursorBytes, Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs,
-};
+use taipe_wire::query::{Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs};
 
 pub mod keys;
 mod reported;
@@ -286,7 +285,12 @@ impl IndexRead for Slow {
 }
 
 impl Search for Slow {
-    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+    fn search(
+        &self,
+        query: &Query,
+        seal: &dyn CursorSeal,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError> {
         let terms = query.terms.join(" ");
         self.searched.lock().unwrap().started.push(terms);
         if query.terms.iter().any(|term| term == "slow") {
@@ -298,7 +302,7 @@ impl Search for Slow {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        self.grep.search(query, interrupt)
+        self.grep.search(query, seal, interrupt)
     }
 }
 
@@ -353,7 +357,7 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
         let searched = Arc::clone(searched);
         thread::spawn(move || {
             let mut readers = readers(searched);
-            Worker::new(&mut readers)
+            Worker::new(&mut readers, &PlainSeal)
                 .serve(
                     &mut theirs,
                     Some(&theirs_cancels),
@@ -570,7 +574,7 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
         id
     }
 
-    async fn page(&mut self, term: &str) -> Result<Page<CursorBytes>, Failure> {
+    async fn page(&mut self, term: &str) -> Result<Page, Failure> {
         self.search(term).await;
         match self.event().await {
             Some(Event::Search { answer, .. }) => answer,
@@ -1333,7 +1337,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
     let (asks, searched) = (Arc::clone(asks), Arc::clone(searched));
     thread::spawn(move || {
         let mut readers = readers(searched);
-        let mut worker = Worker::new(&mut readers);
+        let mut worker = Worker::new(&mut readers, &PlainSeal);
         let keys = support::worker_keys();
         let mut serving = worker.serving(&keys);
         let mut held = Some(held);

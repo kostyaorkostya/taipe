@@ -8,12 +8,12 @@ use bytes::Bytes;
 use taipe_core::index::{DocId, HandlePrefix, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::search::{
-    Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query,
+    Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query, SealedCursor,
     Shown, ShownDoc, ShownEntry, Snippet, TextPosition,
 };
 use taipe_proto::query::v1::{self, failure};
 
-use super::{CursorBytes, Failure, SearchArgs, ShowArgs, Violation};
+use super::{Failure, SearchArgs, ShowArgs, Violation};
 
 /// Converts a core type to the message the query protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -75,8 +75,8 @@ impl SearchArgs {
             None
         } else {
             Some(
-                Cursor::from_wire(request.after)
-                    .map_err(|_| String::from("the cursor is not one this server made"))?,
+                SealedCursor::new(request.after)
+                    .ok_or_else(|| String::from("the cursor is not one this server made"))?,
             )
         };
         let query = Query {
@@ -111,7 +111,7 @@ fn prefixes(list: &str, values: Vec<String>) -> Result<Vec<HandlePrefix>, String
         .collect()
 }
 
-impl SearchArgs<CursorBytes> {
+impl SearchArgs {
     pub(super) fn to_wire(&self) -> v1::SearchRequest {
         let query = &self.query;
         let time = query.filter.time.as_ref().map(|time| v1::TimeRange {
@@ -145,7 +145,10 @@ impl SearchArgs<CursorBytes> {
             }
             .into(),
             limit: query.limit.into(),
-            after: query.after.clone().map_or_else(Bytes::new, Wire::into_wire),
+            after: query
+                .after
+                .clone()
+                .map_or_else(Bytes::new, SealedCursor::into_bytes),
         }
     }
 }
@@ -172,7 +175,7 @@ impl Wire for ShowArgs {
     }
 }
 
-impl<C: Wire<Message = Bytes>> Wire for Page<C> {
+impl Wire for Page {
     type Message = v1::SearchResponse;
 
     fn into_wire(self) -> v1::SearchResponse {
@@ -187,7 +190,7 @@ impl<C: Wire<Message = Bytes>> Wire for Page<C> {
         let next = if page.next.is_empty() {
             None
         } else {
-            Some(C::from_wire(page.next)?)
+            Some(SealedCursor::from_wire(page.next)?)
         };
         Ok(Self {
             hits: page

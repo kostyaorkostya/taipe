@@ -2,14 +2,13 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use taipe_core::index::{
-    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp,
-    VariantArray,
+    DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
 };
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{
-    After, Ambiguous, Candidate, Collapse, Cursor, EntryRef, Filter, Hit, Input, MAX_CANDIDATES,
-    MAX_LIMIT, MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown,
-    ShownDoc, ShownEntry, Snippet, TextPosition, TimeKey,
+    Ambiguous, Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_CANDIDATES, MAX_LIMIT,
+    MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc,
+    ShownEntry, Snippet, TextPosition,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -18,8 +17,8 @@ use taipe_wire::auth::{
 use taipe_wire::message::{self, MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{
-    self as wire, Answer, CursorBytes, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient,
-    QueryServer, Reason, Reply, Request, SearchArgs, SendError, ShowArgs, Unauthenticated,
+    self as wire, Answer, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer,
+    Reason, Reply, Request, SealedCursor, SearchArgs, SendError, ShowArgs, Unauthenticated,
     Violation,
 };
 
@@ -150,32 +149,8 @@ fn entry(lsn: u64) -> EntryRef {
     }
 }
 
-/// Returns `query` as a client sends it, its cursor as the server made it.
-fn as_sent(query: Query) -> Query<CursorBytes> {
-    Query {
-        terms: query.terms,
-        exclude: query.exclude,
-        filter: query.filter,
-        order: query.order,
-        collapse: query.collapse,
-        limit: query.limit,
-        after: query.after.map(CursorBytes::from),
-    }
-}
-
-/// Returns `page` as a client receives it, its cursor as the server made it.
-fn as_received(page: Page) -> Page<CursorBytes> {
-    Page {
-        hits: page.hits,
-        at: page.at,
-        next: page.next.map(CursorBytes::from),
-    }
-}
-
-fn args(query: Query) -> SearchArgs<CursorBytes> {
-    SearchArgs {
-        query: as_sent(query),
-    }
+fn args(query: Query) -> SearchArgs {
+    SearchArgs { query }
 }
 
 fn full_query() -> Query {
@@ -192,16 +167,7 @@ fn full_query() -> Query {
         order: Order::Newest,
         collapse: Some(Collapse::Session),
         limit: 7,
-        after: Some(Cursor {
-            at: Checkpoint {
-                lsn: Lsn(12),
-                topic_chain: Digest::of(b"twelve"),
-            },
-            after: After::Newest(TimeKey {
-                ts: Timestamp(-1),
-                doc: DocId { lsn: Lsn(3), n: 2 },
-            }),
-        }),
+        after: SealedCursor::new(Bytes::from_static(&[12; 94])),
     }
 }
 
@@ -235,13 +201,7 @@ fn page(hits: Vec<Hit>) -> Page {
     Page {
         hits,
         at: Lsn(u64::MAX),
-        next: Some(Cursor {
-            at: Checkpoint {
-                lsn: Lsn(u64::MAX),
-                topic_chain: Digest::of(b"at"),
-            },
-            after: After::Rank(usize::MAX),
-        }),
+        next: SealedCursor::new(Bytes::from_static(&[u8::MAX; MAX_CURSOR])),
     }
 }
 
@@ -302,7 +262,7 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
         events,
         [Event::Search {
             id,
-            answer: Ok(as_received(answered))
+            answer: Ok(answered)
         }]
     );
 }
@@ -572,7 +532,7 @@ fn the_front_hands_out_a_search_its_worker_reads_back_as_invalid_with_its_reason
             "kind 99 is not one this server knows",
         ),
         (
-            Box::new(|search| search.after = Bytes::from_static(b"not a cursor")),
+            Box::new(|search| search.after = Bytes::from_static(&[0; MAX_CURSOR + 1])),
             "the cursor is not one this server made",
         ),
         (
@@ -611,6 +571,28 @@ fn the_front_hands_out_a_search_its_worker_reads_back_as_invalid_with_its_reason
         let invalid = wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0).unwrap();
         assert_eq!(invalid, Err(detail.to_owned()));
         assert_eq!(search_of(&read[1]).query, full_query());
+    }
+}
+
+#[test]
+fn the_server_passes_a_cursor_on_unread() {
+    for (bytes, after) in [
+        (&b""[..], None),
+        (
+            b"not a cursor",
+            SealedCursor::new(Bytes::from_static(b"not a cursor")),
+        ),
+        (
+            &[7; MAX_CURSOR],
+            SealedCursor::new(Bytes::from_static(&[7; MAX_CURSOR])),
+        ),
+    ] {
+        let (_, read) = server_after(&[raw_search(0, |search| {
+            search.after = Bytes::copy_from_slice(bytes);
+        })]);
+        let read = read.unwrap();
+        let opened = wire::open_search(&worker_keys(), &forwarded(read[0].sent()), 0).unwrap();
+        assert_eq!(opened.unwrap().query.after, after);
     }
 }
 

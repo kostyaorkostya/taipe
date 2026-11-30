@@ -8,7 +8,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{CursorBytes, Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
+use super::{Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
 use crate::auth::{ConnectionKeys, MAC_LEN, Method};
 use crate::message::{Framed, MessageReader, write_message};
 use crate::noise::HASH_LEN;
@@ -52,7 +52,7 @@ enum Kind {
 pub enum Event {
     Search {
         id: u64,
-        answer: Result<Page<CursorBytes>, Failure>,
+        answer: Result<Page, Failure>,
     },
     Show {
         id: u64,
@@ -123,7 +123,7 @@ impl QueryClient {
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::TooLarge`] for a query past the core's caps that does not
     /// fit one message. Nothing is sent then.
-    pub fn search(&mut self, search: &SearchArgs<CursorBytes>) -> Result<u64, SendError> {
+    pub fn search(&mut self, search: &SearchArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Search(search.to_wire());
         self.request(body, Kind::Search)
     }

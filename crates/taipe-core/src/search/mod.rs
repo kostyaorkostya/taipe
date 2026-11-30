@@ -1,5 +1,6 @@
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+mod cursor;
 mod fold;
 mod grep;
 mod interrupt;
@@ -13,6 +14,9 @@ mod snippet;
 use std::ops::Range;
 
 #[cfg(any(test, feature = "conformance"))]
+pub use cursor::PlainSeal;
+pub use cursor::{Cursor, CursorAd, CursorSeal, MAX_CURSOR, SealError, SealedCursor};
+#[cfg(any(test, feature = "conformance"))]
 pub use fold::fold;
 pub use grep::GrepSearch;
 pub use interrupt::Interrupt;
@@ -24,8 +28,8 @@ pub use show::{
 
 pub use crate::index::TimeKey;
 use crate::index::{
-    Checkpoint, DocId, HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp,
-    UnknownName, VariantArray,
+    DocId, HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp, UnknownName,
+    VariantArray,
 };
 use crate::log::{Digest, Lsn, StorageError};
 
@@ -38,14 +42,21 @@ pub mod backend {
 pub trait Search {
     /// Returns the page of docs that `query` selects, as of the index's
     /// position for a first page and as of the cursor's for later ones,
-    /// unless `interrupt` stops it first.
+    /// unless `interrupt` stops it first. `seal` opens the query's cursor
+    /// and seals the page's.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError`] if the query is malformed, its cursor no
-    /// longer matches the index, the store fails, or `interrupt` stops the
-    /// search ([`SearchError::Interrupted`]).
-    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError>;
+    /// Returns [`SearchError`] if the query is malformed, its cursor does
+    /// not open or no longer matches the index, the store fails, no cursor
+    /// can be sealed, or `interrupt` stops the search
+    /// ([`SearchError::Interrupted`]).
+    fn search(
+        &self,
+        query: &Query,
+        seal: &dyn CursorSeal,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError>;
 }
 
 /// Most terms and excluded terms a query can hold, together.
@@ -65,11 +76,9 @@ pub const SNIPPET_BYTES: usize = 240;
 /// Most sessions or entries an ambiguous prefix offers.
 pub const MAX_CANDIDATES: usize = 5;
 
-/// A search. `C` is its cursor: [`Cursor`] on the server, and the bytes
-/// the server made on a client, which does not read them.
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Query<C = Cursor> {
+pub struct Query {
     /// Each must appear in a doc's text, ignoring case.
     pub terms: Vec<String>,
     /// None may appear in a doc's text, ignoring case.
@@ -79,10 +88,10 @@ pub struct Query<C = Cursor> {
     pub collapse: Option<Collapse>,
     pub limit: u16,
     /// The [`Page::next`] of the previous page.
-    pub after: Option<C>,
+    pub after: Option<SealedCursor>,
 }
 
-impl<C> Default for Query<C> {
+impl Default for Query {
     fn default() -> Self {
         Self {
             terms: Vec::new(),
@@ -96,10 +105,11 @@ impl<C> Default for Query<C> {
     }
 }
 
-impl<C> Query<C> {
+impl Query {
     /// Checks the query against the caps, whatever its cursor: every list
     /// short enough, every item of it short enough, no term empty or holding
-    /// NUL, and some term long enough to search for.
+    /// NUL, some term long enough to search for, and no time range beside a
+    /// cursor.
     ///
     /// # Errors
     ///
@@ -140,6 +150,9 @@ impl<C> Query<C> {
         }
         if !self.terms.is_empty() && self.terms.iter().all(|term| term.chars().nth(2).is_none()) {
             return Err(SearchError::ShortTerms);
+        }
+        if self.after.is_some() && filter.time.is_some() {
+            return Err(SearchError::TimeWithCursor);
         }
         Ok(())
     }
@@ -217,12 +230,12 @@ pub enum Collapse {
 
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Page<C = Cursor> {
+pub struct Page {
     pub hits: Vec<Hit>,
     /// The index position the page was computed at.
     pub at: Lsn,
     /// Where the next page starts, if there are more hits.
-    pub next: Option<C>,
+    pub next: Option<SealedCursor>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -305,15 +318,7 @@ pub struct Candidate {
     pub session: Option<Printed>,
 }
 
-/// Where a page ends: the index position it was computed at, so later pages
-/// see the same docs, and the last hit's place in the order.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Cursor {
-    pub at: Checkpoint,
-    pub after: After,
-}
-
+/// The last hit's place in a page's order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum After {
@@ -345,10 +350,16 @@ pub enum SearchError {
     },
     #[error("limit {0} is not in 1..={MAX_LIMIT}")]
     Limit(u16),
+    #[error(
+        "the cursor does not open: it was changed, is another search's, or was sealed under another key"
+    )]
+    CursorUnopened,
     #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
     StaleCursor(Lsn),
     #[error("cursor is for another order")]
     CursorOrder,
+    #[error("a search with a cursor keeps its first page's time range, and takes none")]
+    TimeWithCursor,
     #[error("no session starts with {0:?}")]
     UnknownSession(Input),
     #[error("more than one session starts with {:?}", .0.input)]
@@ -357,4 +368,6 @@ pub enum SearchError {
     Interrupted,
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Seal(#[from] SealError),
 }

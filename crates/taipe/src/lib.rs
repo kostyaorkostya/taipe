@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
 use taipe_core::search::{Input, Page, Shown};
-use taipe_wire::query::{
-    CursorBytes, Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs,
-};
+use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
 
 use crate::args::Request;
 use crate::render::{Entries, Results};
@@ -181,8 +179,8 @@ trait Ask {
     fn given(&self, input: Input) -> Option<String>;
 }
 
-impl Ask for SearchArgs<CursorBytes> {
-    type Answer = Page<CursorBytes>;
+impl Ask for SearchArgs {
+    type Answer = Page;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
         client.search(self)

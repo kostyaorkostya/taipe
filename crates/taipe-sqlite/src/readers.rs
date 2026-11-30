@@ -149,7 +149,7 @@ mod tests {
     };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
-    use taipe_core::search::{Interrupt, Query, Readers};
+    use taipe_core::search::{Interrupt, PlainSeal, Query, Readers};
     use tempfile::TempDir;
 
     use super::SqliteReaders;
@@ -355,6 +355,7 @@ mod tests {
                     terms: vec!["two".to_owned()],
                     ..Query::default()
                 },
+                &PlainSeal,
                 &Interrupt::NEVER,
             )
             .unwrap();

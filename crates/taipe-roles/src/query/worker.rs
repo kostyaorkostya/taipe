@@ -3,7 +3,8 @@ use std::io::{Read, Write};
 use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
 use taipe_core::search::{
-    self, Ambiguous, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers, Shown,
+    self, Ambiguous, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers,
+    Shown,
 };
 use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
@@ -16,14 +17,16 @@ use super::{
 };
 use crate::Unchecked;
 
-/// Searches and reads every topic in `readers`, one request at a time.
+/// Searches and reads every topic in `readers`, one request at a time,
+/// sealing and opening cursors with `seal`.
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
+    seal: &'a dyn CursorSeal,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(readers: &'a mut dyn Readers) -> Self {
-        Self { readers }
+    pub fn new(readers: &'a mut dyn Readers, seal: &'a dyn CursorSeal) -> Self {
+        Self { readers, seal }
     }
 
     /// Answers the query front's requests on `stream` until it closes, as
@@ -121,7 +124,7 @@ impl Service for Serving<'_, '_> {
             }
         };
         match &page {
-            Err(error @ SearchError::Read(ReadError::Storage(_))) => {
+            Err(error @ (SearchError::Read(ReadError::Storage(_)) | SearchError::Seal(_))) => {
                 error!(?topic, %error, "search failed");
             }
             Err(SearchError::Invalid(_)) | Ok(_) => {}
@@ -171,8 +174,12 @@ impl SearchError {
     fn answer(self) -> Result<Answer, Plain> {
         match self {
             Self::NotIndexed => Ok(Answer::NotIndexed),
-            Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) => Err(Plain::Unavailable),
-            Self::StaleCursor(_) | Self::CursorOrder => Ok(Answer::Stale(Some(Input::After))),
+            Self::Read(ReadError::UnknownTopic | ReadError::Storage(_)) | Self::Seal(_) => {
+                Err(Plain::Unavailable)
+            }
+            Self::CursorUnopened | Self::StaleCursor(_) | Self::CursorOrder => {
+                Ok(Answer::Stale(Some(Input::After)))
+            }
             Self::UnknownSession(input) => Ok(Answer::Stale(Some(input))),
             Self::Ambiguous(ambiguous) => Ok(Answer::Ambiguous(ambiguous)),
             Self::Invalid(detail) => Ok(Answer::Invalid(detail)),
@@ -210,7 +217,7 @@ impl Worker<'_> {
             .index(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
-        Ok(search.search(query, interrupt)?)
+        Ok(search.search(query, self.seal, interrupt)?)
     }
 
     fn show_entry(&mut self, topic: TopicId, request: &ShowArgs) -> Result<Shown, ShowError> {
@@ -310,12 +317,14 @@ impl From<StorageError> for ReadError {
 impl From<search::SearchError> for SearchError {
     fn from(error: search::SearchError) -> Self {
         match error {
+            search::SearchError::CursorUnopened => Self::CursorUnopened,
             search::SearchError::StaleCursor(lsn) => Self::StaleCursor(lsn),
             search::SearchError::CursorOrder => Self::CursorOrder,
             search::SearchError::UnknownSession(input) => Self::UnknownSession(input),
             search::SearchError::Ambiguous(ambiguous) => Self::Ambiguous(ambiguous),
             search::SearchError::Interrupted => Self::Interrupted,
             search::SearchError::Storage(error) => Self::Read(error.into()),
+            search::SearchError::Seal(error) => Self::Seal(error.to_string()),
             invalid => Self::Invalid(invalid.to_string()),
         }
     }

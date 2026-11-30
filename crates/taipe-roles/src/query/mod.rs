@@ -3,6 +3,7 @@
 
 pub mod front;
 mod schedule;
+mod seal;
 mod show;
 mod worker;
 
@@ -14,6 +15,7 @@ use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
 
+pub use seal::{Random, RandomError, WorkerSeal};
 pub use worker::{Serving, Worker};
 
 /// The channel between the query front and the query worker.
@@ -146,6 +148,8 @@ pub(crate) enum SearchError {
     Read(#[from] ReadError),
     #[error("the topic is not indexed yet")]
     NotIndexed,
+    #[error("the cursor does not open")]
+    CursorUnopened,
     #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
     StaleCursor(Lsn),
     #[error("cursor is for another order")]
@@ -158,6 +162,8 @@ pub(crate) enum SearchError {
     Invalid(String),
     #[error("the search was stopped")]
     Interrupted,
+    #[error("{0}")]
+    Seal(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]

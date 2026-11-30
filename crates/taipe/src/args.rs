@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use argh::{EarlyExit, FromArgs};
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
 use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
-use taipe_wire::query::{CursorBytes, SearchArgs, ShowArgs};
+use taipe_wire::query::{SearchArgs, ShowArgs};
 
 use crate::render::escape;
 use crate::shell;
@@ -165,7 +165,7 @@ pub struct Sessions {
 #[allow(clippy::large_enum_variant, reason = "made once per run")]
 pub enum Request {
     Search {
-        args: SearchArgs<CursorBytes>,
+        args: SearchArgs,
         fingerprint: Fingerprint,
         /// The command's words but its cursor, to give the next page.
         words: Vec<String>,
@@ -330,7 +330,7 @@ impl Search {
                         .to_owned(),
                 ));
             }
-            Some(page) => (page.time, Some(page.cursor)),
+            Some(page) => (None, Some(page.cursor)),
             None => {
                 let time = (self.since.is_some() || self.until.is_some()).then(|| {
                     let start = self
@@ -502,7 +502,7 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
 
 #[cfg(test)]
 mod tests {
-    use taipe_core::search::MAX_TERMS;
+    use taipe_core::search::{MAX_TERMS, SealedCursor};
 
     use super::*;
 
@@ -518,7 +518,7 @@ mod tests {
         value.parse().unwrap()
     }
 
-    fn search(args: &[&str]) -> (Query<CursorBytes>, Fingerprint, Vec<String>) {
+    fn search(args: &[&str]) -> (Query, Fingerprint, Vec<String>) {
         match request(args).unwrap() {
             Request::Search {
                 args,
@@ -530,7 +530,7 @@ mod tests {
         }
     }
 
-    fn query(args: &[&str]) -> Query<CursorBytes> {
+    fn query(args: &[&str]) -> Query {
         search(args).0
     }
 
@@ -538,7 +538,7 @@ mod tests {
         Page {
             fingerprint,
             time: None,
-            cursor: CursorBytes::new(bytes.to_vec().into()).unwrap(),
+            cursor: SealedCursor::new(bytes.to_vec().into()).unwrap(),
         }
         .to_string()
     }

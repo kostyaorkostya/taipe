@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
+use taipe_core::search::CursorSeal;
 use taipe_ipc::{Cancels, Client, Clock, IncarnationId, Server, Share};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
@@ -257,6 +258,15 @@ pub fn ingest_restoring(
     Ok(())
 }
 
+/// The operating system's random source.
+pub struct OsRandom;
+
+impl query::Random for OsRandom {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), query::RandomError> {
+        getrandom::fill(bytes).map_err(|error| query::RandomError(error.to_string()))
+    }
+}
+
 struct RestoringMarker {
     data: PathBuf,
 }
@@ -274,7 +284,8 @@ impl ingest::RestoreMarker for RestoringMarker {
 /// Runs the query worker on the logs and indexes under `config.data`, a
 /// thread for each of `channels` with readers of its own, until the query
 /// front closes them all, stopping the requests it marks in each channel's
-/// cancels table. It checks the front's requests with `keys`.
+/// cancels table. It checks the front's requests with `keys`, and seals
+/// and opens cursors with `seal`.
 ///
 /// # Errors
 ///
@@ -283,6 +294,7 @@ pub fn query(
     config: &QueryConfig,
     channels: Vec<(UnixStream, Cancels)>,
     keys: &WorkerKeys,
+    seal: &dyn CursorSeal,
     incarnation: IncarnationId,
     max_frame: usize,
 ) -> Result<(), taipe_ipc::Error> {
@@ -294,7 +306,7 @@ pub fn query(
                 scope.spawn(move || {
                     let _span = info_span!("query", lane).entered();
                     let mut readers = SqliteReaders::new(&config.data);
-                    query::Worker::new(&mut readers).serve(
+                    query::Worker::new(&mut readers, seal).serve(
                         &mut stream,
                         Some(&cancels),
                         keys,

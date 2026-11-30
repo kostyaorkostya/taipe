@@ -7,7 +7,7 @@ mod cursor;
 mod forwarded;
 mod server;
 
-use taipe_core::search::{Ambiguous, Candidate, Cursor, Input, Query, TextPosition};
+use taipe_core::search::{Ambiguous, Candidate, Input, Query, TextPosition};
 use taipe_proto::query::v1::{self, end, failure};
 
 use self::convert::Wire;
@@ -15,9 +15,10 @@ use crate::auth::{Listener, MAC_LEN};
 use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
-pub use cursor::{CursorBytes, MAX_CURSOR};
+pub use cursor::CursorKey;
 pub use forwarded::{Answer, open_denied, open_search, open_show};
 pub use server::{QueryServer, Reply, Request};
+pub use taipe_core::search::{MAX_CURSOR, SealedCursor};
 
 /// What the reply announces of a query connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,11 +40,10 @@ impl noise::Limits for Limits {
     }
 }
 
-/// What a query CLI asks to search for. The client's cursor is
-/// [`CursorBytes`], the server's the core's [`Cursor`].
+/// What a query CLI asks to search for.
 #[derive(Clone, PartialEq, Debug)]
-pub struct SearchArgs<C = Cursor> {
-    pub query: Query<C>,
+pub struct SearchArgs {
+    pub query: Query,
 }
 
 /// What a query CLI asks to be shown: the entry an entry reference names,

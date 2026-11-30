@@ -24,7 +24,9 @@ use divan::{AllocProfiler, Bencher};
 use taipe_bench::Corpus;
 use taipe_core::index::{HandlePrefix, IndexRead, Kind, SessionHandle};
 use taipe_core::log::{Lsn, TopicId};
-use taipe_core::search::{Collapse, Cursor, Filter, GrepSearch, Interrupt, Order, Query, Search};
+use taipe_core::search::{
+    Collapse, Filter, GrepSearch, Interrupt, Order, PlainSeal, Query, SealedCursor, Search,
+};
 use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
 use tempfile::TempDir;
 
@@ -154,13 +156,16 @@ fn terms(name: &str) -> Vec<String> {
 const TERMS: [&str; 4] = ["common", "medium", "rare", "common+medium"];
 
 fn bench(bencher: Bencher, search: &dyn Search, query: &Query) {
-    bencher.bench_local(|| search.search(query, &Interrupt::NEVER).unwrap());
+    bencher.bench_local(|| search.search(query, &PlainSeal, &Interrupt::NEVER).unwrap());
 }
 
 /// Returns `query` with the cursor of its page [`DEPTH`] pages in.
 fn deep(search: &dyn Search, mut query: Query) -> Query {
     for _ in 0..DEPTH {
-        let next: Option<Cursor> = search.search(&query, &Interrupt::NEVER).unwrap().next;
+        let next: Option<SealedCursor> = search
+            .search(&query, &PlainSeal, &Interrupt::NEVER)
+            .unwrap()
+            .next;
         let Some(next) = next else { break };
         query.after = Some(next);
     }

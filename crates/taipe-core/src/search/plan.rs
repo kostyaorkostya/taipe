@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 use bumpalo::Bump;
 
@@ -7,8 +7,8 @@ use super::matcher::Matcher;
 use super::rank::{Match, rank};
 use super::snippet::snippet;
 use super::{
-    After, Ambiguous, Candidate, Cursor, EntryRef, Hit, Input, Interrupt, MAX_CANDIDATES, Order,
-    Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SearchError, TimeKey,
+    After, Ambiguous, Candidate, Cursor, CursorAd, CursorSeal, EntryRef, Hit, Input, Interrupt,
+    MAX_CANDIDATES, Order, Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SearchError, TimeKey,
 };
 use crate::index::{
     Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
@@ -25,6 +25,7 @@ use crate::log::{Digest, Lsn, StorageError};
 pub struct Plan<'q> {
     index: &'q dyn IndexRead,
     query: &'q Query,
+    seal: &'q dyn CursorSeal,
     interrupt: &'q Interrupt,
     matcher: Matcher,
     order: Order,
@@ -32,8 +33,10 @@ pub struct Plan<'q> {
     exclude_sessions: HashSet<SessionHandle>,
     kinds: HashSet<Kind>,
     tools: HashSet<&'q str>,
+    ad: CursorAd,
     at: Checkpoint,
     after: Option<After>,
+    time: Option<Range<Timestamp>>,
 }
 
 /// What a search decides a doc by, borrowed from wherever it is stored.
@@ -74,43 +77,58 @@ pub struct Chosen {
 }
 
 impl<'q> Plan<'q> {
-    /// Checks `query` against `index`, and resolves its session prefixes to
-    /// the sessions `index` holds, which `index` must read as of one state
-    /// for the whole search.
+    /// Checks `query` against `index`, resolves its session prefixes to
+    /// the sessions `index` holds, and opens its cursor with `seal`, which
+    /// also seals the page's. `index` must read as of one state for the
+    /// whole search.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError`] if `query` breaks a limit, has an empty term
-    /// or one holding a NUL byte, or has terms all too short to search for;
-    /// if a session prefix names no session or more than one, the first in
-    /// the order of the sessions, then the excluded sessions; if its cursor
-    /// is from another order or names a checkpoint `index` no longer holds;
-    /// if `index` fails; or if `interrupt` has already stopped the search.
+    /// or one holding a NUL byte, has terms all too short to search for, or
+    /// has both a cursor and a time range; if a session prefix names no
+    /// session or more than one, the first in the order of the sessions,
+    /// then the excluded sessions; if its cursor does not open under the
+    /// search, is from another order or names a checkpoint `index` no
+    /// longer holds; if `index` fails or has no header; or if `interrupt`
+    /// has already stopped the search.
     pub fn new(
         index: &'q dyn IndexRead,
         query: &'q Query,
+        seal: &'q dyn CursorSeal,
         interrupt: &'q Interrupt,
     ) -> Result<Self, SearchError> {
         query.check()?;
         interrupt.check()?;
         let filter = &query.filter;
-        let sessions = Self::resolve(index, &filter.sessions, Input::Session)?;
-        let exclude_sessions =
-            Self::resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?;
+        let sessions: HashSet<SessionHandle> =
+            Self::resolve(index, &filter.sessions, Input::Session)?
+                .into_iter()
+                .collect();
+        let exclude_sessions: HashSet<SessionHandle> =
+            Self::resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?
+                .into_iter()
+                .collect();
+        let header = index
+            .header()?
+            .ok_or_else(|| StorageError::new("the index has no header"))?;
+        let ad = CursorAd::new(header.topic, query, &sessions, &exclude_sessions);
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
             order => order,
         };
-        let (at, after) = match query.after {
-            None => (index.position()?, None),
-            Some(cursor) => {
-                if index.checkpoint_at_or_before(cursor.at.lsn)? != cursor.at {
-                    return Err(SearchError::StaleCursor(cursor.at.lsn));
+        let (at, after, time) = match &query.after {
+            None => (index.position()?, None, filter.time.clone()),
+            Some(sealed) => {
+                let cursor = seal.open(sealed, &ad).ok_or(SearchError::CursorUnopened)?;
+                let held = index.checkpoint_at_or_before(cursor.lsn)?;
+                if !cursor.matches(held) {
+                    return Err(SearchError::StaleCursor(cursor.lsn));
                 }
                 match (order, cursor.after) {
                     (Order::Relevance, After::Rank(_))
                     | (Order::Newest, After::Newest(_))
-                    | (Order::Oldest, After::Oldest(_)) => (cursor.at, Some(cursor.after)),
+                    | (Order::Oldest, After::Oldest(_)) => (held, Some(cursor.after), cursor.time),
                     _ => return Err(SearchError::CursorOrder),
                 }
             }
@@ -120,15 +138,18 @@ impl<'q> Plan<'q> {
         Ok(Self {
             index,
             query,
+            seal,
             interrupt,
             matcher: Matcher::new(&terms, &query.exclude),
             order,
-            sessions: sessions.into_iter().collect(),
-            exclude_sessions: exclude_sessions.into_iter().collect(),
+            sessions,
+            exclude_sessions,
             kinds: filter.kinds.iter().copied().collect(),
             tools: filter.tools.iter().map(String::as_str).collect(),
+            ad,
             at,
             after,
+            time,
         })
     }
 
@@ -206,13 +227,13 @@ impl<'q> Plan<'q> {
     }
 
     /// Returns the page of `chosen`, reading each doc, the topic chain at its
-    /// entry and the entry's printed reference with `read`, and printing its
-    /// handles among those of the plan's index.
+    /// entry and the entry's printed reference with `read`, printing its
+    /// handles among those of the plan's index, and sealing its cursor.
     ///
     /// # Errors
     ///
-    /// Returns the first error `read` or the index does, or
-    /// [`SearchError::Interrupted`].
+    /// Returns the first error `read` or the index does,
+    /// [`SearchError::Seal`], or [`SearchError::Interrupted`].
     pub fn page(
         &self,
         chosen: Chosen,
@@ -253,10 +274,17 @@ impl<'q> Plan<'q> {
                 })
             })
             .collect::<Result<_, SearchError>>()?;
+        let next = chosen
+            .next
+            .map(|after| {
+                let cursor = Cursor::of(self.at, after, self.time.clone());
+                self.seal.seal(&cursor, &self.ad)
+            })
+            .transpose()?;
         Ok(Page {
             hits,
             at: self.at.lsn,
-            next: chosen.next.map(|after| Cursor { at: self.at, after }),
+            next,
         })
     }
 
@@ -271,9 +299,7 @@ impl<'q> Plan<'q> {
     }
 
     fn filters(&self, doc: &DocView<'_>) -> bool {
-        let filter = &self.query.filter;
-        filter
-            .time
+        self.time
             .as_ref()
             .is_none_or(|time| doc.ts.is_some_and(|ts| time.contains(&ts)))
             && (self.sessions.is_empty() || doc.session.is_some_and(|s| self.sessions.contains(&s)))

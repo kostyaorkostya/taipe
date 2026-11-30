@@ -10,7 +10,6 @@ use std::os::unix::ffi::OsStrExt;
 use serde_json::{Value, json};
 use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::search::{Candidate, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
-use taipe_wire::query::CursorBytes;
 
 use crate::Invocation;
 use crate::token::{Position, Text};
@@ -146,7 +145,7 @@ pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) ->
 
 /// A page of a search, with the command that gives the next one.
 pub struct Results<'a> {
-    pub page: &'a Page<CursorBytes>,
+    pub page: &'a Page,
     /// The cursor of the next page, if there is one.
     pub next: Option<String>,
     /// The command line that gives the next page.

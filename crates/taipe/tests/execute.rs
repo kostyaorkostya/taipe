@@ -14,11 +14,11 @@ use taipe::args::parse;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
-use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
+use taipe_core::index::{DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
-    After, Candidate, Cursor, EntryRef, Hit, Input, Page, Shown, ShownDoc, ShownEntry, Snippet,
+    Candidate, EntryRef, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
 };
 use taipe_proto::query::v1::{
     self, QueryServerMessage, failure, query_response, query_server_message,
@@ -319,17 +319,11 @@ fn hit(lsn: u64, text: &str) -> Hit {
     }
 }
 
-fn cursor() -> Cursor {
-    Cursor {
-        at: Checkpoint {
-            lsn: Lsn(9),
-            topic_chain: Digest::of(b"nine"),
-        },
-        after: After::Rank(1),
-    }
+fn cursor() -> SealedCursor {
+    SealedCursor::new(b"server bytes".to_vec().into()).unwrap()
 }
 
-fn page(hits: Vec<Hit>, next: Option<Cursor>) -> Page {
+fn page(hits: Vec<Hit>, next: Option<SealedCursor>) -> Page {
     Page {
         hits,
         at: Lsn(9),
@@ -381,7 +375,8 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
         panic!("{read:?}");
     };
     assert_eq!(second.query.after, Some(cursor()));
-    assert_eq!(second.query.filter.time, first.query.filter.time);
+    assert!(first.query.filter.time.is_some());
+    assert_eq!(second.query.filter.time, None);
 }
 
 #[test]

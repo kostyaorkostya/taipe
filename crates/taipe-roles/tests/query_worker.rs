@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::os::unix::net;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use std::thread;
@@ -13,7 +14,7 @@ use taipe_core::index::conformance::letters;
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, DocRef, EntryResolution, HandlePrefix, Header, IndexRead,
     IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, SessionHandle, SessionRow,
-    Step, SubagentHandle, SubagentRow, Unnamed, Watch,
+    Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -22,20 +23,25 @@ use taipe_core::log::{
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT, MAX_READ_PAST,
-    MemoryReaders, Page, Query, Readers, SHOW_BYTES, SearchIndex, Shown, TextPosition,
+    CONTEXT_BYTES, CursorSeal, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT,
+    MAX_READ_PAST, MemoryReaders, Page, PlainSeal, Query, Readers, SHOW_BYTES, SearchIndex, Shown,
+    TextPosition,
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
-use taipe_roles::query::{Answered, Deny, Queries, Search, Service, Serving, Show, Worker};
+use taipe_roles::query::{
+    Answered, Deny, Queries, Random, RandomError, Search, Service, Serving, Show, Worker,
+    WorkerSeal,
+};
 use taipe_wire::auth::Method;
 use taipe_wire::auth::{Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::message::write_message;
 use taipe_wire::query::{
-    self as wire, CursorBytes, Event, Failure, QueryClient, QueryServer, Reply, SearchArgs,
-    ShowArgs, Unauthenticated,
+    self as wire, CursorKey, Event, Failure, QueryClient, QueryServer, Reply, SealedCursor,
+    SearchArgs, ShowArgs, Unauthenticated,
 };
+use zeroize::Zeroizing;
 
 pub mod keys;
 mod reported;
@@ -219,7 +225,7 @@ fn forwarded(sent: Sent, topic: TopicId, expiry: u64) -> Forwarded {
 /// A search as a test asks it: of `query` in `topic`.
 struct Searching {
     topic: TopicId,
-    query: Query<CursorBytes>,
+    query: Query,
 }
 
 impl From<Searching> for Search {
@@ -263,20 +269,12 @@ impl From<Showing> for Show {
 /// What the tests ask a worker serving its front, with the tests' keys, each
 /// answer as the CLI that sent the request reads it.
 trait Asked {
-    fn search(
-        &mut self,
-        search: Searching,
-        interrupt: &Interrupt,
-    ) -> Result<Page<CursorBytes>, Failure>;
+    fn search(&mut self, search: Searching, interrupt: &Interrupt) -> Result<Page, Failure>;
     fn show(&mut self, show: Showing) -> Result<Shown, Failure>;
 }
 
 impl Asked for Worker<'_> {
-    fn search(
-        &mut self,
-        search: Searching,
-        interrupt: &Interrupt,
-    ) -> Result<Page<CursorBytes>, Failure> {
+    fn search(&mut self, search: Searching, interrupt: &Interrupt) -> Result<Page, Failure> {
         searched(self.serving(&KEYS), search.into(), interrupt)
     }
 
@@ -290,7 +288,7 @@ fn searched(
     mut serving: Serving<'_, '_>,
     search: Search,
     interrupt: &Interrupt,
-) -> Result<Page<CursorBytes>, Failure> {
+) -> Result<Page, Failure> {
     let hash = search.forwarded.voucher.authorized.hash;
     match heard(serving.search(search, interrupt), hash) {
         Event::Search { answer, .. } => answer,
@@ -339,7 +337,7 @@ fn a_session_prefix_names_one_session_or_is_refused_with_its_input() {
         .collect();
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let mut readers = readers(&[("a", &lines)], true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let filtered = |sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>| Searching {
         topic: TOPIC,
         query: Query {
@@ -451,7 +449,7 @@ const STREAMS: &[(&str, &[&str])] = &[
 #[test]
 fn search_finds_what_the_index_holds() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let page = worker
         .search(search(&["alpha5"]), &Interrupt::NEVER)
         .unwrap();
@@ -463,7 +461,7 @@ fn search_finds_what_the_index_holds() {
 #[test]
 fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let mut unknown = search(&["alpha5"]);
     unknown.topic = OTHER;
     let entry = hit(&mut worker, "alpha5");
@@ -485,14 +483,14 @@ fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
 #[test]
 fn a_topic_not_indexed_yet_refuses_search_and_show() {
     let mut readers = readers(STREAMS, false);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     assert_eq!(
         worker.search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
     );
 
     let mut indexed = self::readers(STREAMS, true);
-    let entry = hit(&mut Worker::new(&mut indexed), "alpha5");
+    let entry = hit(&mut Worker::new(&mut indexed, &PlainSeal), "alpha5");
     assert_eq!(worker.show(show(entry, 0, 0)), Err(Failure::NotIndexed));
 }
 
@@ -542,7 +540,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
         ..v1::SearchRequest::default()
     });
     let hash = unset.forwarded.voucher.authorized.hash;
-    let Ok(Answered::Authenticated(answer)) = Worker::new(&mut readers)
+    let Ok(Answered::Authenticated(answer)) = Worker::new(&mut readers, &PlainSeal)
         .serving(&KEYS)
         .search(unset, &Interrupt::NEVER)
     else {
@@ -570,7 +568,7 @@ fn expiring(terms: &[&str], after: Duration) -> Search {
 fn a_search_whose_voucher_holds_runs_to_its_end() {
     let mut readers = readers(STREAMS, true);
     let page = searched(
-        Worker::new(&mut readers).serving(&KEYS),
+        Worker::new(&mut readers, &PlainSeal).serving(&KEYS),
         expiring(&["alpha5"], Duration::from_secs(1)),
         &Interrupt::NEVER,
     )
@@ -633,6 +631,7 @@ impl taipe_core::search::Search for Stalling {
     fn search(
         &self,
         query: &Query,
+        seal: &dyn CursorSeal,
         interrupt: &Interrupt,
     ) -> Result<Page, taipe_core::search::SearchError> {
         let started = Instant::now();
@@ -640,7 +639,7 @@ impl taipe_core::search::Search for Stalling {
             interrupt.check()?;
             thread::sleep(Duration::from_millis(1));
         }
-        taipe_core::search::Search::search(&self.index, query, interrupt)
+        taipe_core::search::Search::search(&self.index, query, seal, interrupt)
     }
 }
 
@@ -667,7 +666,7 @@ fn a_search_stops_once_its_voucher_expires() {
     let started = Instant::now();
     assert_eq!(
         searched(
-            Worker::new(&mut stalling).serving(&KEYS),
+            Worker::new(&mut stalling, &PlainSeal).serving(&KEYS),
             expiring(&["alpha5"], Duration::from_millis(500)),
             &Interrupt::NEVER,
         ),
@@ -693,7 +692,7 @@ fn failed_a_check_at(logged: &str, level: &str) {
 fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by_whose_doing_it_is()
 {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let mut forged = Search::from(search(&["alpha5"]));
     forged.forwarded.voucher.authorized.topic = OTHER;
     let mut bad_mac = Search::from(search(&["alpha5"]));
@@ -741,7 +740,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
 #[test]
 fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     for value in ["", "0d54d8fc", "zyx.1", &"z".repeat(65)] {
         assert!(
             matches!(worker.show(show(value, 0, 0)), Err(Failure::Invalid(_))),
@@ -760,7 +759,7 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
     fill(&mut log, STREAMS);
     let full = reference(&log, 6);
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let printed = hit(&mut worker, "alpha5");
     assert_eq!(printed, full[..8]);
     for given in [
@@ -802,7 +801,7 @@ fn an_ambiguous_reference_is_refused_with_the_entries_it_could_name() {
         )
         .expect("40 entries share a first letter");
     let mut readers = worker_over(log, Some(index));
-    let refused = Worker::new(&mut readers).show(show(&prefix, 0, 0));
+    let refused = Worker::new(&mut readers, &PlainSeal).show(show(&prefix, 0, 0));
     assert_eq!(
         refused,
         Err(Failure::Ambiguous {
@@ -821,7 +820,7 @@ fn a_reference_the_index_has_not_reached_is_not_indexed_and_one_nothing_starts_w
     let held = reference(&log, 2);
     let index = index_of(&log, Lsn(10));
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     assert_eq!(worker.show(show(&past, 0, 0)), Err(Failure::NotIndexed));
     assert_eq!(
         worker.show(show(&past[..10], 0, 0)),
@@ -849,7 +848,7 @@ fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() 
         let mut readers = worker_over(log, Some(index));
         let unknown = letters(&Digest::of(b"no such history"));
         assert_eq!(
-            Worker::new(&mut readers).show(show(&unknown, 0, 0)),
+            Worker::new(&mut readers, &PlainSeal).show(show(&unknown, 0, 0)),
             Err(refused)
         );
     }
@@ -923,7 +922,7 @@ fn show_reads_one_entry_more_than_the_bound_past_the_position() {
     };
     let unknown = letters(&Digest::of(b"no such history"));
     assert_eq!(
-        Worker::new(&mut recording).show(show(&unknown, 0, 0)),
+        Worker::new(&mut recording, &PlainSeal).show(show(&unknown, 0, 0)),
         Err(Failure::NotIndexed)
     );
     assert_eq!(recording.asked.into_inner(), [MAX_READ_PAST + 1]);
@@ -984,7 +983,7 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
     let entry = reference(&log, 2);
     let mut unreadable = Unreadable(log);
     assert_eq!(
-        Worker::new(&mut unreadable).show(show(&entry, 0, 0)),
+        Worker::new(&mut unreadable, &PlainSeal).show(show(&entry, 0, 0)),
         Err(Failure::NotIndexed)
     );
 }
@@ -992,7 +991,7 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
 #[test]
 fn an_invalid_query_is_refused_with_its_reason() {
     let mut readers = readers(STREAMS, true);
-    let refused = Worker::new(&mut readers).search(search(&[""]), &Interrupt::NEVER);
+    let refused = Worker::new(&mut readers, &PlainSeal).search(search(&[""]), &Interrupt::NEVER);
     assert!(
         matches!(&refused, Err(Failure::Invalid(reason)) if reason.contains("empty")),
         "{refused:?}"
@@ -1002,7 +1001,7 @@ fn an_invalid_query_is_refused_with_its_reason() {
 #[test]
 fn show_gives_the_entry_with_context_from_its_own_stream() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
 
     let a5 = hit(&mut worker, "alpha5");
     let shown = worker.show(show(a5, 2, 3)).unwrap();
@@ -1025,7 +1024,7 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
 #[test]
 fn show_refuses_a_reference_the_log_does_not_hold() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let a5 = hit(&mut worker, "alpha5");
 
     let wrong_chain = letters(&Digest::of(b"another history"));
@@ -1051,7 +1050,11 @@ fn show_context_skips_the_streams_in_between() {
 
     let mut readers = indexed(log);
     assert_eq!(
-        texts(&Worker::new(&mut readers).show(show(alpha2, 1, 1)).unwrap()),
+        texts(
+            &Worker::new(&mut readers, &PlainSeal)
+                .show(show(alpha2, 1, 1))
+                .unwrap()
+        ),
         ["alpha1", "alpha2", "alpha3"]
     );
 }
@@ -1075,7 +1078,11 @@ fn show_context_stays_within_its_generation() {
 
     let mut readers = indexed(log);
     assert_eq!(
-        texts(&Worker::new(&mut readers).show(show(alpha2, 5, 5)).unwrap()),
+        texts(
+            &Worker::new(&mut readers, &PlainSeal)
+                .show(show(alpha2, 5, 5))
+                .unwrap()
+        ),
         ["alpha2", "alpha3"]
     );
 }
@@ -1101,7 +1108,9 @@ fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     let entry = reference(&log, 1);
 
     let mut readers = indexed(log);
-    let shown = Worker::new(&mut readers).show(show(entry, 0, 0)).unwrap();
+    let shown = Worker::new(&mut readers, &PlainSeal)
+        .show(show(entry, 0, 0))
+        .unwrap();
     assert!(shown.entries[0].stub);
     let kept = format!("{}{}", &line[..1024], &line[at..line.len() - 1]);
     assert_eq!(texts(&shown), [kept]);
@@ -1121,7 +1130,7 @@ fn an_index_of_another_topic_refuses_search_and_show() {
     let alpha5 = reference(&log, 6);
 
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let log = Log::start();
     let searched = worker.search(search(&["alpha5"]), &Interrupt::NEVER);
     let logged = log.take();
@@ -1208,7 +1217,7 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
         index,
     };
     assert_eq!(
-        Worker::new(&mut rolled_back).show(show(x1, 1, 1)),
+        Worker::new(&mut rolled_back, &PlainSeal).show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
@@ -1263,9 +1272,10 @@ impl taipe_core::search::Search for Rewinding {
     fn search(
         &self,
         query: &Query,
+        seal: &dyn CursorSeal,
         interrupt: &Interrupt,
     ) -> Result<Page, taipe_core::search::SearchError> {
-        taipe_core::search::Search::search(&self.index, query, interrupt)
+        taipe_core::search::Search::search(&self.index, query, seal, interrupt)
     }
 }
 
@@ -1287,7 +1297,7 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
     let alpha5 = reference(&log, 6);
     let mut rewinding = Rewinding { log, index };
     assert_eq!(
-        Worker::new(&mut rewinding).show(show(alpha5, 1, 1)),
+        Worker::new(&mut rewinding, &PlainSeal).show(show(alpha5, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
@@ -1299,7 +1309,7 @@ fn an_index_without_a_header_is_not_searched_yet() {
 
     let mut readers = worker_over(log, Some(MemoryIndex::new()));
     assert_eq!(
-        Worker::new(&mut readers).search(search(&["alpha5"]), &Interrupt::NEVER),
+        Worker::new(&mut readers, &PlainSeal).search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
     );
 }
@@ -1307,7 +1317,7 @@ fn an_index_without_a_header_is_not_searched_yet() {
 #[test]
 fn show_refuses_more_context_than_the_cap() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
         worker.show(show(&a5, MAX_CONTEXT + 1, 0)),
@@ -1324,7 +1334,13 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers).serve(&mut theirs, None, &KEYS, INCARNATION, MAX_FRAME)
+        Worker::new(&mut readers, &PlainSeal).serve(
+            &mut theirs,
+            None,
+            &KEYS,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -1359,7 +1375,8 @@ async fn search_and_show_answer_over_the_channel() {
 fn an_interrupted_search_is_refused_as_interrupted() {
     let mut readers = readers(STREAMS, true);
     assert_eq!(
-        Worker::new(&mut readers).search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
+        Worker::new(&mut readers, &PlainSeal)
+            .search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
         Err(Failure::Deadline)
     );
 }
@@ -1372,7 +1389,7 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
         let cancels = cancels.clone();
         move || {
             let mut readers = readers(STREAMS, true);
-            Worker::new(&mut readers).serve(
+            Worker::new(&mut readers, &PlainSeal).serve(
                 &mut theirs,
                 Some(&cancels),
                 &KEYS,
@@ -1420,7 +1437,7 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
 fn entries_without_docs_are_passed_over_and_not_counted() {
     let lines: &[&str] = &["alpha0", "meta", "alpha1", "meta", "meta", "alpha2", "meta"];
     let mut readers = readers(&[("a", lines)], true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 1, 1)).unwrap();
     assert_eq!(texts(&shown), ["alpha0", "alpha1", "alpha2"]);
@@ -1436,7 +1453,7 @@ fn context_stops_where_the_index_has_not_reached() {
     );
     let index = index_of(&log, Lsn(2));
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 3, 3)).unwrap();
     assert_eq!(texts(&shown), ["alpha0", "alpha1"]);
@@ -1452,7 +1469,7 @@ fn paging_through_a_long_entry_reads_it_whole() {
     fill(&mut log, &[("a", &lines)]);
     let named = reference(&log, 2);
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
 
     let mut read = String::new();
     let mut from = None;
@@ -1490,7 +1507,7 @@ fn context_entries_are_cut_to_their_share() {
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, &[("a", &lines)]);
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let alpha = hit(&mut worker, "alpha");
     let shown = worker.show(show(alpha, 1, 1)).unwrap();
     let counted_for_entry_and_doc = 128 + 128;
@@ -1517,7 +1534,7 @@ fn context_entries_are_cut_to_their_share() {
 #[test]
 fn show_refuses_a_place_outside_the_entrys_text() {
     let mut readers = readers(&[("a", &["héllo"])], true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let named = hit(&mut worker, "héllo");
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
         let refused = worker.show(Showing {
@@ -1549,7 +1566,7 @@ impl Parser for Many {
             out.push(DocRef {
                 id: DocId { lsn: entry.lsn, n },
                 key: KeyRef::Record(arena.alloc_str(&format!("{}-{n}", entry.lsn.0))),
-                ts: Some(taipe_core::index::Timestamp(i64::MIN)),
+                ts: Some(Timestamp(i64::MIN)),
                 harness: &entry.harness,
                 session: Some(id),
                 agent: Some(id),
@@ -1578,7 +1595,7 @@ fn the_largest_show_fits_one_message() {
     indexer.recover(&log, &mut index).unwrap();
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     let mut readers = worker_over(log, Some(index));
-    let shown = Worker::new(&mut readers)
+    let shown = Worker::new(&mut readers, &PlainSeal)
         .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
         .unwrap();
     assert!(shown.entries.len() > 1);
@@ -1587,7 +1604,7 @@ fn the_largest_show_fits_one_message() {
 #[test]
 fn a_cursor_of_another_order_is_refused() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let newest = Query {
         order: taipe_core::search::Order::Newest,
         limit: 1,
@@ -1642,7 +1659,7 @@ fn denied_search(terms: &[&str]) -> Deny {
 #[test]
 fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_response_key() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
     let denied = worker
@@ -1658,7 +1675,7 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
 #[test]
 fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers);
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
     let mut altered_bytes = denied_search(&["alpha5"]);
     let mut bytes = altered_bytes.denied.bytes.to_vec();
     *bytes.last_mut().unwrap() ^= 1;
@@ -1733,9 +1750,10 @@ impl taipe_core::search::Search for Swollen {
     fn search(
         &self,
         query: &Query,
+        seal: &dyn CursorSeal,
         interrupt: &Interrupt,
     ) -> Result<Page, taipe_core::search::SearchError> {
-        let mut page = taipe_core::search::Search::search(&self.index, query, interrupt)?;
+        let mut page = taipe_core::search::Search::search(&self.index, query, seal, interrupt)?;
         page.hits = std::iter::repeat_n(page.hits, 4096).flatten().collect();
         Ok(page)
     }
@@ -1757,7 +1775,7 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
     fill(&mut log, STREAMS);
     let index = GrepSearch::new(index_of(&log, Lsn::MAX));
     let mut swollen = Swollen { log, index };
-    let mut worker = Worker::new(&mut swollen);
+    let mut worker = Worker::new(&mut swollen, &PlainSeal);
     let log = Log::start();
     let searched = worker
         .serving(&KEYS)
@@ -1769,4 +1787,130 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
         "{logged}"
     );
     assert!(logged.contains("ERROR"), "{logged}");
+}
+
+/// A random source that gives each draw its count, or fails every draw.
+struct Counting {
+    draws: AtomicU64,
+    fails: bool,
+}
+
+impl Random for Counting {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        if self.fails {
+            return Err(RandomError("no entropy".to_owned()));
+        }
+        let draw = self.draws.fetch_add(1, Ordering::Relaxed);
+        bytes.fill(0);
+        bytes[..8].copy_from_slice(&draw.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// Returns the worker's seal under a key of `byte`s.
+fn worker_seal(byte: u8, fails: bool) -> WorkerSeal {
+    WorkerSeal::new(
+        CursorKey::new(Zeroizing::new([byte; CursorKey::LEN])),
+        Box::new(Counting {
+            draws: AtomicU64::new(0),
+            fails,
+        }),
+    )
+}
+
+/// A search for "alpha" over five docs, two a page, from `after`.
+fn alphas(after: Option<SealedCursor>) -> Searching {
+    Searching {
+        topic: TOPIC,
+        query: Query {
+            terms: vec!["alpha".to_owned()],
+            limit: 2,
+            after,
+            ..Query::default()
+        },
+    }
+}
+
+fn alpha_readers() -> MemoryReaders {
+    readers(
+        &[("a", &["alpha1", "alpha2", "alpha3", "alpha4", "alpha5"])],
+        true,
+    )
+}
+
+#[test]
+fn the_worker_seals_each_cursor_under_a_fresh_nonce_and_opens_its_own() {
+    let mut readers = alpha_readers();
+    let seal = worker_seal(9, false);
+    let mut worker = Worker::new(&mut readers, &seal);
+    let first = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
+    let again = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
+    let (first, again) = (first.next.unwrap(), again.next.unwrap());
+    assert_ne!(first, again);
+    for next in [first, again] {
+        assert_eq!(next.as_bytes().len(), CursorKey::SEALED_LEN);
+        let page = worker
+            .search(alphas(Some(next)), &Interrupt::NEVER)
+            .unwrap();
+        assert_eq!(page.hits.len(), 2);
+    }
+}
+
+#[test]
+fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
+    let mut readers = alpha_readers();
+    let before = worker_seal(8, false);
+    let old = Worker::new(&mut readers, &before)
+        .search(alphas(None), &Interrupt::NEVER)
+        .unwrap()
+        .next
+        .unwrap();
+    let seal = worker_seal(9, false);
+    let mut worker = Worker::new(&mut readers, &seal);
+    let next = worker
+        .search(alphas(None), &Interrupt::NEVER)
+        .unwrap()
+        .next
+        .unwrap();
+    let mut edited = next.as_bytes().to_vec();
+    edited[CursorKey::NONCE_LEN] ^= 1;
+    for stale in [old, SealedCursor::new(edited.into()).unwrap()] {
+        assert_eq!(
+            worker.search(alphas(Some(stale)), &Interrupt::NEVER),
+            Err(Failure::Stale(Some(Input::After)))
+        );
+    }
+}
+
+#[test]
+fn a_search_whose_cursor_cannot_be_sealed_is_unavailable() {
+    let mut readers = alpha_readers();
+    let seal = worker_seal(9, true);
+    let mut worker = Worker::new(&mut readers, &seal);
+    assert_eq!(
+        worker.search(alphas(None), &Interrupt::NEVER),
+        Err(Failure::Unavailable)
+    );
+    let last = Searching {
+        query: Query {
+            limit: 5,
+            ..alphas(None).query
+        },
+        ..alphas(None)
+    };
+    assert!(worker.search(last, &Interrupt::NEVER).is_ok());
+}
+
+#[test]
+fn a_search_with_a_cursor_and_a_time_range_is_invalid() {
+    let mut readers = alpha_readers();
+    let seal = worker_seal(9, false);
+    let mut worker = Worker::new(&mut readers, &seal);
+    let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
+    let mut both = alphas(next);
+    both.query.filter.time = Some(Timestamp(0)..Timestamp(1));
+    assert!(matches!(
+        worker.search(both, &Interrupt::NEVER),
+        Err(Failure::Invalid(_))
+    ));
 }

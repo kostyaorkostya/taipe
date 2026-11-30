@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use taipe_core::index::{HandlePrefix, RefError, RefPrefix, Timestamp};
 use taipe_core::log::Digest;
 use taipe_core::search::TextPosition;
-use taipe_wire::query::CursorBytes;
+use taipe_wire::query::SealedCursor;
 
 use crate::render::escape;
 
@@ -97,7 +97,7 @@ pub type Fingerprint = [u8; 8];
 pub struct Page {
     pub fingerprint: Fingerprint,
     pub time: Option<Range<Timestamp>>,
-    pub cursor: CursorBytes,
+    pub cursor: SealedCursor,
 }
 
 impl Page {
@@ -148,7 +148,7 @@ impl FromStr for Page {
         Ok(Self {
             fingerprint: *fingerprint,
             time,
-            cursor: CursorBytes::new(rest.to_vec().into()).ok_or_else(invalid)?,
+            cursor: SealedCursor::new(rest.to_vec().into()).ok_or_else(invalid)?,
         })
     }
 }
@@ -176,7 +176,7 @@ mod tests {
             let page = Page {
                 fingerprint,
                 time: time.map(|(start, end)| Timestamp(start)..Timestamp(end)),
-                cursor: CursorBytes::new(cursor.into()).unwrap(),
+                cursor: SealedCursor::new(cursor.into()).unwrap(),
             };
             prop_assert_eq!(page.to_string().parse::<Page>(), Ok(page));
         }

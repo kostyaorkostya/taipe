@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Lsn, StreamId};
 use taipe_core::search::{
-    After, Collapse, Cursor, EntryRef, Filter, Hit, Order, Page, Query, Snippet, TimeKey,
+    After, Collapse, Cursor, EntryRef, Filter, Hit, Order, Page, Query, SealedCursor, Snippet,
+    TimeKey,
 };
 
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
@@ -60,14 +61,16 @@ fn time_key(ts: i64, lsn: u64) -> TimeKey {
     }
 }
 
-fn cursor(after: After) -> Cursor {
-    Cursor {
-        at: Checkpoint {
+fn cursor(after: After) -> SealedCursor {
+    let cursor = Cursor::of(
+        Checkpoint {
             lsn: Lsn(9),
             topic_chain: Digest::of(b"chain"),
         },
         after,
-    }
+        None,
+    );
+    SealedCursor::new(Bytes::copy_from_slice(&cursor.encode())).unwrap()
 }
 
 #[test]

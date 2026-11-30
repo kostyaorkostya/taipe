@@ -10,7 +10,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Digest, Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
-use taipe_core::search::{Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
+use taipe_core::search::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
 use crate::error::Error;
 use crate::index::{IndexDb, KindCode, chain_key, doc, doc_columns, handles, time_key};
@@ -69,12 +69,17 @@ const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms
 const PROGRESS_OPS: c_int = 1000;
 
 impl Search for IndexDb {
-    fn search(&self, query: &Query, interrupt: &Interrupt) -> Result<Page, SearchError> {
+    fn search(
+        &self,
+        query: &Query,
+        seal: &dyn CursorSeal,
+        interrupt: &Interrupt,
+    ) -> Result<Page, SearchError> {
         // One read transaction, so that the page sees one state of the index
         // even if the indexer rewinds it meanwhile.
         let tx = self.conn.unchecked_transaction().map_err(storage)?;
         let page = self.interruptible(interrupt, || {
-            let plan = Plan::new(self, query, interrupt)?;
+            let plan = Plan::new(self, query, seal, interrupt)?;
             let mut terms = String::new();
             match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
             let terms = (!terms.is_empty()).then_some(terms.as_str());
@@ -437,6 +442,7 @@ mod tests {
     use taipe_core::index::conformance::{HEADER, Parsed, apply, doc};
     use taipe_core::index::{IndexWrite, Timestamp};
     use taipe_core::log::Lsn;
+    use taipe_core::search::PlainSeal;
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{Order, Query, Search, SearchError};
 
@@ -667,12 +673,12 @@ mod tests {
             ..Query::default()
         };
         let (counting, asked) = interrupt_after(usize::MAX);
-        let page = index.search(&query, &counting).unwrap();
+        let page = index.search(&query, &PlainSeal, &counting).unwrap();
         assert_eq!(page.hits.len(), 1);
         let asked = asked.load(Ordering::Relaxed);
         assert!(asked > 8, "{asked} checks");
         assert!(matches!(
-            index.search(&query, &interrupt_after(4).0),
+            index.search(&query, &PlainSeal, &interrupt_after(4).0),
             Err(SearchError::Interrupted)
         ));
     }

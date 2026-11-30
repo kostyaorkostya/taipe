@@ -23,7 +23,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_core::search::{Interrupt, Query, Search as _};
+use taipe_core::search::{Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{
     CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, PollClient, Protocol, Stream,
@@ -761,7 +761,14 @@ async fn query_searches_and_shows_from_sqlite() {
     };
     let (ours, theirs) = query_channels(2);
     let server = thread::spawn(move || {
-        taipe_server::query(&config, theirs, &worker_keys(), INCARNATION, MAX_FRAME)
+        taipe_server::query(
+            &config,
+            theirs,
+            &worker_keys(),
+            &PlainSeal,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
     let mut clients = Vec::new();
     let mut drivers = Vec::new();
@@ -983,6 +990,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
                 terms: vec!["needle".to_owned()],
                 ..Query::default()
             },
+            &PlainSeal,
             &Interrupt::NEVER,
         )
         .unwrap();
@@ -1906,7 +1914,14 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         data: data.path().to_owned(),
     };
     let worker = thread::spawn(move || {
-        taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)
+        taipe_server::query(
+            &config,
+            worker_ends,
+            &worker_keys(),
+            &PlainSeal,
+            INCARNATION,
+            MAX_FRAME,
+        )
     });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
     let acl_config = acl_config(
@@ -2093,7 +2108,14 @@ async fn front_beside(
             data: data.path().to_owned(),
         };
         let worker = thread::spawn(move || {
-            taipe_server::query(&config, worker_ends, &worker_keys(), INCARNATION, MAX_FRAME)
+            taipe_server::query(
+                &config,
+                worker_ends,
+                &worker_keys(),
+                &PlainSeal,
+                INCARNATION,
+                MAX_FRAME,
+            )
         });
         let channels = QueryFrontChannels {
             workers,
