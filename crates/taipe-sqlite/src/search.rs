@@ -43,9 +43,10 @@ const BY_ID: &str = concat!(
     "WHERE docs.id = :id"
 );
 
-/// A doc with the topic chain at its entry, and whether another entry's
-/// topic chain shares its first 4 bytes, the only case in which its
-/// reference prints longer than 8 letters.
+/// A doc with the topic chain at its entry, and whether another
+/// checkpoint's topic chain, the seed's and those of entries without docs
+/// included, shares its first 4 bytes: only then can its reference print
+/// longer than 8 letters.
 const HIT: &str = concat!(
     "SELECT ",
     doc_columns!(),
