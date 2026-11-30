@@ -588,8 +588,8 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
     }
 }
 
-/// Returns what happened and what to do next, for a failure but an
-/// ambiguous value.
+/// Returns what happened and what to do next; not for an ambiguous value,
+/// which `Failed::of` words.
 fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> String {
     let later = request
         .listing()
