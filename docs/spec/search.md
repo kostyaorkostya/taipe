@@ -136,8 +136,8 @@ and a session is taken back as the start of its handle.
 
 - A search reads one state of the index, in one read transaction, so an
   indexer rewinding meanwhile cannot tear a page.
-- The first page records the index position it was computed at, and its
-  cursor carries that LSN with the first 8 bytes of the topic chain at
+- The first page is computed at the index's position, and its cursor
+  carries that LSN with the first 8 bytes of the topic chain at
   it, the place of the page's last hit, and the time range the first page
   was given. Later pages are computed up to that position and filtered by
   that time range, so they stay consistent while the log grows.
