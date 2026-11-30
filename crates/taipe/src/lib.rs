@@ -446,10 +446,11 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                     .expect("writing to a buffer does not fail");
             }
             if *more {
-                let _ = writeln!(
+                writeln!(
                     message,
                     "more {all} start with {named}; give a longer prefix"
-                );
+                )
+                .expect("writing to a buffer does not fail");
             }
             let mut message = String::from_utf8(message).expect("the CLI writes UTF-8");
             message.truncate(message.trim_end().len());
