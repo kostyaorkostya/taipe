@@ -41,6 +41,7 @@ macro_rules! search_conformance {
             filters_narrow,
             time_orders_page_to_exhaustion,
             relevance_ranks_and_pages,
+            terms_in_any_order_rank_alike,
             collapse_keeps_one_hit_per_session,
             a_session_prefix_of_any_length_resolves,
             an_ambiguous_prefix_offers_at_most_five_sessions,
@@ -437,6 +438,37 @@ pub fn relevance_ranks_and_pages(index: &mut dyn Searchable) {
     );
     assert_eq!(paged.concat(), lsns(&all));
     assert_eq!(paged.len(), 2);
+}
+
+/// Two docs whose scores are equal as real numbers, below the 100 best,
+/// where no recency is blended in, and whose floating-point sums differ
+/// with the order the terms are added in.
+pub fn terms_in_any_order_rank_alike(index: &mut dyn Searchable) {
+    let mut docs: Vec<Parsed> = (1..=100)
+        .map(|lsn| text(lsn, "foo foo foo bar bar bar baz baz baz"))
+        .collect();
+    docs.push(text(101, "foo bar bar baz baz baz!"));
+    docs.push(text(102, "foo foo bar bar bar baz!"));
+    load(index, &docs);
+    let ranked = |terms: &[&str]| {
+        let mut query = Query {
+            limit: super::MAX_LIMIT,
+            ..query(terms)
+        };
+        let mut hits = Vec::new();
+        loop {
+            let page = index.search(&query, &Interrupt::NEVER).expect("search");
+            hits.extend(page.hits.iter().map(|hit| (hit.doc, hit.score)));
+            match page.next {
+                Some(next) => query.after = Some(next),
+                None => return hits,
+            }
+        }
+    };
+    let ranked_in_order = ranked(&["foo", "bar", "baz"]);
+    assert_eq!(ranked_in_order.len(), 102);
+    assert_eq!(ranked(&["baz", "foo", "bar"]), ranked_in_order);
+    assert_eq!(ranked(&["bar", "baz", "foo"]), ranked_in_order);
 }
 
 pub fn collapse_keeps_one_hit_per_session(index: &mut dyn Searchable) {

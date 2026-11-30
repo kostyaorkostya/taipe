@@ -115,11 +115,13 @@ impl<'q> Plan<'q> {
                 }
             }
         };
+        let mut terms = query.terms.clone();
+        terms.sort_unstable();
         Ok(Self {
             index,
             query,
             interrupt,
-            matcher: Matcher::new(&query.terms, &query.exclude),
+            matcher: Matcher::new(&terms, &query.exclude),
             order,
             sessions: sessions.into_iter().collect(),
             exclude_sessions: exclude_sessions.into_iter().collect(),
