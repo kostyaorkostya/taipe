@@ -516,9 +516,10 @@ What it promises beyond the help text:
     of time without an answer.
   - `input`, the value the server refused as the CLI sent it: the session
     start or the entry reference in lower case, or the cursor.
-  - `message`, the message human-readable output prints; for an
-    ambiguous value, only a line naming the value and saying that each
-    candidate's command has one session or entry in its place, and, if
+  - `message`, the message human-readable output prints, its commands
+    carrying `--json`; for an ambiguous value, only a line naming the
+    value and saying that each candidate's command has one session or
+    entry in its place, and, if
     more start with it than are offered, to give a longer one.
   - `candidates`, for an ambiguous value, each session or entry offered,
     in order: for a session the keys of a `sessions` record, for an entry
