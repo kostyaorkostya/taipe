@@ -166,7 +166,7 @@ pub(crate) enum ShowError {
     Read(#[from] ReadError),
     #[error("the topic is not indexed yet")]
     NotIndexed,
-    #[error("no entry the log and the index hold starts with the reference")]
+    #[error("the log or the index no longer holds an entry the reference names")]
     Stale,
     #[error("more than one entry starts with the reference")]
     Ambiguous(Ambiguous),
