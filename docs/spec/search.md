@@ -432,10 +432,10 @@ What it promises beyond the help text:
   one refused as not indexed, saying to try again shortly.
 - A cursor refused as stale is told to start again from the first page,
   and the message ends with that page's command, the command without
-  `--cursor`. Under `search` and `sessions`, which take `--since` and
-  `--until`, the command is followed, after ` # ` so that it still runs as
-  printed, by a note that page 1's `--since` and `--until`, if it had
-  any, are not carried.
+  `--cursor`. The command is followed, after ` # ` so that it still runs
+  as printed, by a note that page 1's `--since` and `--until`, if it had
+  any, are not carried: a cursor may come from a page of another command
+  that had them.
 - A session start or entry reference refused as ambiguous is named, and
   each session or entry offered follows on standard error as a command
   that runs with it, on a line of its own, then the header and the text
@@ -453,10 +453,8 @@ What it promises beyond the help text:
 - On a page past the first, the server marks each session offered under
   which the command's cursor pages on. The command offered for such a
   session keeps `--cursor`, and gives the next page. Every other drops
-  it, and gives a first page. Under `search` it is followed, after ` # `,
-  by the note that page 1's `--since` and `--until`, if it had any, are
-  not carried; `session` takes neither flag, and its commands carry no
-  note.
+  it, and gives a first page, followed, after ` # `, by the note that
+  page 1's `--since` and `--until`, if it had any, are not carried.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
