@@ -23,7 +23,7 @@ use taipe_core::search::{
 use taipe_proto::query::v1::{
     self, QueryServerMessage, failure, query_response, query_server_message,
 };
-use taipe_wire::auth::ResponseKey;
+use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, ResponseKey};
 use taipe_wire::message::{write_encoded, write_message};
 use taipe_wire::noise::{ServerKey, Transport};
 use taipe_wire::query::{self as wire, Failure, Limits, QueryServer, Reason, SearchArgs, ShowArgs};
@@ -47,6 +47,9 @@ enum Script {
     /// Reads the request, then sends these bytes as the server's messages,
     /// and closes the connection.
     Raw(Vec<u8>),
+    /// Reads the request, then refuses it, with a `Mac` as a worker does,
+    /// for a reason the CLI does not know.
+    Unknown,
 }
 
 /// What the server read.
@@ -64,6 +67,8 @@ struct Fake {
     read: Arc<Mutex<Vec<Seen>>>,
     waited: Vec<Duration>,
     silent: bool,
+    /// Whether connecting fails before the handshake.
+    refused: bool,
 }
 
 impl Fake {
@@ -85,6 +90,11 @@ impl Dial for Fake {
     fn dial(&mut self, deadline: Instant) -> Result<Connection<UnixStream>, ConnectError> {
         if self.silent {
             return Err(ConnectError::Unanswered);
+        }
+        if self.refused {
+            return Err(ConnectError::Connect(
+                std::io::ErrorKind::ConnectionRefused.into(),
+            ));
         }
         let script = self.scripts.pop_front().expect("a script per connection");
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -125,6 +135,9 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
     if let Script::Raw(messages) = script {
         return raw(stream, messages);
     }
+    if let Script::Unknown = script {
+        return unknown(stream);
+    }
     if let Script::Cut = script {
         if let Some(handshake) = testing::hello(&mut stream, &key) {
             Server::accept(stream, handshake).request();
@@ -163,6 +176,46 @@ fn raw(mut stream: UnixStream, messages: &[u8]) {
     let mut sealed = Vec::new();
     transport.seal(messages, &mut sealed).unwrap();
     stream.write_all(&sealed).unwrap();
+}
+
+/// Serves one connection on `stream` as [`Script::Unknown`] says, under the
+/// response key [`testing::hello`] gives every connection.
+fn unknown(mut stream: UnixStream) {
+    let Some(answered) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
+        return;
+    };
+    let (mut transport, reply) = answered.into_parts();
+    stream.write_all(&reply).unwrap();
+    let mut queries = QueryServer::new(testing::LIMITS);
+    let mut chunk = vec![0; 1 << 16];
+    let request = loop {
+        if let Some(request) = queries.next_request().unwrap() {
+            break request;
+        }
+        let len = stream.read(&mut chunk).unwrap();
+        transport.push(&chunk[..len]);
+        let mut plain = Vec::new();
+        transport.open(&mut plain).unwrap();
+        queries.push(&plain);
+    };
+    let (id, hash) = (request.sent().id, request.sent().hash);
+    let wire::Request::Search { reply, .. } = request else {
+        panic!("not a search");
+    };
+    let response = v1::QueryResponse {
+        id,
+        body: Some(query_response::Body::Failure(v1::Failure::default())),
+    };
+    let mut framed = Vec::new();
+    let message = QueryServerMessage {
+        body: Some(query_server_message::Body::Response(response)),
+    };
+    write_message(&mut framed, &message).unwrap();
+    assert_eq!(usize::from(framed[0]), framed.len() - 1);
+    let key = ConnectionKeyRoot::new(Zeroizing::new([9; ConnectionKeyRoot::LEN]))
+        .response_key(ConnectionId([1; ConnectionId::LEN]));
+    queries.answer(reply, key.response(id, &hash, framed[1..].to_vec()));
+    send(&mut queries, &mut transport, &mut stream).unwrap();
 }
 
 /// Returns the server's messages that fail the first request with
@@ -464,6 +517,35 @@ fn a_connection_cut_before_the_answer_fails_the_command() {
 }
 
 #[test]
+fn a_connection_that_cannot_be_made_says_to_try_again() {
+    let mut fake = Fake {
+        refused: true,
+        ..Fake::default()
+    };
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err
+            .starts_with("cannot reach archive:4434: cannot connect: "),
+        "{}",
+        ran.err
+    );
+    assert!(ran.err.ends_with("; try again\n"), "{}", ran.err);
+}
+
+#[test]
+fn a_refusal_for_a_reason_the_cli_does_not_know_goes_to_the_operator() {
+    let mut fake = Fake::new([Script::Unknown]);
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(
+        ran.err,
+        "the server refused the request for a reason this CLI does not know; report it to the \
+         operator\n"
+    );
+}
+
+#[test]
 fn a_connection_that_expires_before_the_answer_fails_the_command_unasked_again() {
     let mut fake = Fake::new([Script::End(Reason::Expired)]);
     let ran = run(&mut fake, &["search", "late"]);
@@ -558,6 +640,14 @@ fn a_connection_the_server_ends_says_whether_to_try_again() {
         (
             Reason::Shutdown,
             "the server is shutting down; try again shortly\n",
+        ),
+        (
+            Reason::Unspecified,
+            "the server ended the connection without an answer; report it to the operator\n",
+        ),
+        (
+            Reason::Expired,
+            "the connection reached the end of its lifetime before the answer; try again\n",
         ),
     ] {
         let mut fake = Fake::new([Script::End(reason)]);
