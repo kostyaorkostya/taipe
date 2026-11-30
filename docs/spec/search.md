@@ -338,14 +338,14 @@ What it promises beyond the help text:
 - A session value that is empty, in neither alphabet, such as Claude
   Code's own session id, or longer than 32 digits is a command line it
   refuses, ending with the command that lists sessions. So is a value of
-  the letters `k` to `z` alone given for a session, saying that it is not
-  a session handle and ending with the command that shows it as an entry
-  reference.
+  the letters `k` to `z` alone, no longer than an entry reference, given
+  for a session, saying that it is not a session handle and ending with
+  the command that shows it as an entry reference.
 - An entry reference that is empty, in neither alphabet, or longer than
   64 letters is a command line it refuses, naming what it takes instead.
-  So is a value of hex digits alone given to `show`, saying that it is not
-  an entry reference and ending with the command that lists it as a
-  session.
+  So is a value of hex digits alone, no longer than a session handle,
+  given to `show`, saying that it is not an entry reference and ending
+  with the command that lists it as a session.
 - These refusals print their commands as every command the CLI prints is
   printed (below).
 - The printed cursor is the server's bytes, which the CLI passes back
