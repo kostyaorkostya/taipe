@@ -505,7 +505,7 @@ What it promises beyond the help text:
   `--since` and `--until`, if it had any, are not carried.
 - Under `--json`, a command line it refuses once it has read `--json`, a
   request the server refuses, and a request whose connection could not be
-  made, failed or ended without an answer each print, in place of the
+  made, failed, or ended or ran out of time without an answer each print, in place of the
   message on standard error, one JSON object on a line of standard
   output, with the same exit status. Its keys, each left out as a record's are:
   - `refused`, the reason: the name of the proto's `Failure.Reason` in
