@@ -100,7 +100,7 @@ pub enum ChildError {
     Front(#[from] FrontError),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
-    #[error("cannot draw the cursor key: {0}")]
+    #[error(transparent)]
     Random(#[from] RandomError),
 }
 
