@@ -511,8 +511,8 @@ What it promises beyond the help text:
     that stayed busy or unavailable for the 30 seconds; and `connection`
     for a connection that could not be made, failed, or ended or ran out
     of time without an answer.
-  - `input`, the value the failure names as the agent gave it: the session
-    start, the entry reference or the cursor.
+  - `input`, the value the failure names as the CLI read it: the session
+    start or the entry reference in lower case, or the cursor.
   - `message`, the message human-readable output prints; for an
     ambiguous value, only a line naming the value and saying that each
     candidate's command has one session or entry in its place, and, if
