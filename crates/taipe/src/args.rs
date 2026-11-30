@@ -372,15 +372,6 @@ fn each<T: ToString>(words: &mut Vec<String>, flag: &str, values: impl IntoItera
     }
 }
 
-/// Returns `words`, followed by `--json` if `json`.
-fn output<'a>(words: &[&'a str], json: bool) -> Vec<&'a str> {
-    let mut words = words.to_vec();
-    if json {
-        words.push("--json");
-    }
-    words
-}
-
 /// Appends the words every listing command ends with.
 fn paging(words: &mut Vec<String>, limit: u16, json: bool) {
     each(words, "--limit", [limit]);
@@ -513,7 +504,7 @@ fn prefixes(
     invocation: &Invocation,
     json: bool,
 ) -> Result<Vec<HandlePrefix>, Usage> {
-    let sessions = invocation.command(&output(&["sessions"], json));
+    let sessions = invocation.output(&["sessions"], json);
     values
         .iter()
         .map(|value| {
@@ -525,7 +516,7 @@ fn prefixes(
                     }
                     PrefixError::NotHex if value.parse::<RefPrefix>().is_ok() => format!(
                         "`{shown}` is not a session handle; to show it as an entry reference: {}",
-                        invocation.command(&output(&["show", value], json))
+                        invocation.output(&["show", value], json)
                     ),
                     PrefixError::NotHex => {
                         format!("`{shown}` is not a session handle; list sessions with: {sessions}")
@@ -588,7 +579,7 @@ impl Show {
             return Err(Usage(format!(
                 "`{}` is not an entry reference; to list it as a session: {}",
                 self.entry,
-                invocation.command(&output(&["session", &self.entry], self.json))
+                invocation.output(&["session", &self.entry], self.json)
             )));
         }
         self.entry.parse().map_err(Usage)

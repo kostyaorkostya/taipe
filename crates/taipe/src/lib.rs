@@ -94,6 +94,16 @@ impl Invocation {
         all.extend(words.iter().map(AsRef::as_ref));
         shell::command(&all)
     }
+
+    /// Returns the command line that runs the CLI with `words`, and with
+    /// `--json` if `json`.
+    pub fn output(&self, words: &[&str], json: bool) -> String {
+        let mut words = words.to_vec();
+        if json {
+            words.push("--json");
+        }
+        self.command(&words)
+    }
 }
 
 /// Why a command did not get its answer, as the agent is told.
@@ -346,9 +356,6 @@ trait Ask {
 
     /// Returns the command a search comes from, or `None` for a show.
     fn listing(&self) -> Option<&Listing>;
-
-    /// Returns whether the agent asked for JSON output.
-    fn json(&self) -> bool;
 }
 
 /// A search, and the command the agent gave for it.
@@ -403,10 +410,6 @@ impl Ask for Searching<'_> {
     fn listing(&self) -> Option<&Listing> {
         Some(self.listing)
     }
-
-    fn json(&self) -> bool {
-        self.listing.json()
-    }
 }
 
 /// A show, and the command the agent gave for it.
@@ -439,10 +442,6 @@ impl Ask for Showing<'_> {
 
     fn listing(&self) -> Option<&Listing> {
         None
-    }
-
-    fn json(&self) -> bool {
-        self.show.json
     }
 }
 
@@ -596,11 +595,7 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                 "no session starts with `{}`; an index being rebuilt may not hold it yet. List \
                  sessions with: {}",
                 render::escape(&session, false),
-                invocation.command(if request.json() {
-                    &["sessions", "--json"][..]
-                } else {
-                    &["sessions"]
-                })
+                invocation.output(&["sessions"], request.listing().is_some_and(Listing::json))
             )
         }
         Failure::Ambiguous { input, .. } => {
