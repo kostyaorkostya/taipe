@@ -304,10 +304,8 @@ message Failure {
     // of, after a rollback or a rebuild, or the log changed while the server
     // read it. Also answers a cursor that does not open: changed, from
     // another search, or sealed before the server's query worker last
-    // started.
-    // Also answers a cursor from a search of another order, and an item of
-    // `sessions` or `exclude_sessions` that no session the index holds starts
-    // with.
+    // started. Also answers an item of `sessions` or `exclude_sessions` that
+    // no session the index holds starts with.
     REASON_STALE = 6;
     // The request ran and did not finish within its budget; a narrower
     // search may.
