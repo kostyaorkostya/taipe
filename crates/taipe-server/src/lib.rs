@@ -259,7 +259,7 @@ pub fn ingest_restoring(
 }
 
 /// The operating system's random source.
-pub struct OsRandom;
+pub(crate) struct OsRandom;
 
 impl query::Random for OsRandom {
     fn fill(&self, bytes: &mut [u8]) -> Result<(), query::RandomError> {
