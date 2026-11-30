@@ -830,6 +830,19 @@ mod tests {
     }
 
     #[test]
+    fn the_session_command_filters_by_kind() {
+        let session = query(&[
+            "session",
+            "0d54d8fc",
+            "--kind",
+            "tool_output",
+            "--kind",
+            "prompt",
+        ]);
+        assert_eq!(session.filter.kinds, [Kind::Prompt, Kind::ToolOutput]);
+    }
+
+    #[test]
     fn show_takes_context_as_grep_does() {
         let entry = "zyxwvuts";
         let shown = |args: &[&str]| match request(args).unwrap() {
