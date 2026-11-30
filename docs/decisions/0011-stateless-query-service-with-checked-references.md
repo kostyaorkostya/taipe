@@ -57,3 +57,14 @@ not begin with the reference; but after a rollback, a reference to a
 rolled-back entry names an entry stored after the rollback whose topic
 chain begins with the same letters, once the index has folded it
 ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)).
+
+## Update, 2026-11-30
+
+A cursor no longer carries its first page's checkpoint in the clear, and
+the query CLI no longer wraps it with a fingerprint of the search. The
+query worker seals it, with the LSN and the first 8 bytes of the topic
+chain at it and the first page's time range, under a hash of its search,
+and refuses as stale a cursor that another search sends
+([ADR 0038](0038-cursors-are-sealed-by-the-query-worker.md)). The service
+still keeps nothing between requests: the key it seals with is the
+worker's, drawn when it starts, not a request's.
