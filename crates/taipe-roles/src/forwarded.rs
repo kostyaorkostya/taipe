@@ -29,14 +29,13 @@ impl Unchecked {
     }
 
     /// Reports `error`, which a request of `method` failed, under a voucher
-    /// or a denial voucher. An expired voucher, a failed MAC and a query
-    /// request that breaks its protocol, which a client can cause through
-    /// an honest front, are reported at debug; any other failure at error.
+    /// or a denial voucher. An expired voucher and a failed MAC, which a
+    /// client can cause through an honest front, are reported at debug; any
+    /// other failure at error.
     pub(crate) fn report(error: &CheckError, method: Method) {
         let method = method.name();
         match error {
-            CheckError::Expired
-            | CheckError::Rejected(Rejection::Mac | Rejection::QueryViolation(_)) => {
+            CheckError::Expired | CheckError::Rejected(Rejection::Mac) => {
                 debug!(method, %error, "a forwarded request failed a check");
             }
             CheckError::Rejected(_) => {

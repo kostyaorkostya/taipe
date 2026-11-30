@@ -7,7 +7,7 @@ use taipe_core::log::{IdentityId, Lsn, StreamId, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
-    Authorized, CheckError, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Rejection,
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method,
     VoucherKey, WorkerKeys,
 };
 use taipe_wire::message::MessageReader;
@@ -66,13 +66,7 @@ fn check(request: &Request) {
         },
         Request::Show { .. } => open_show(&KEYS, &forwarded, 0).err(),
     };
-    assert!(
-        matches!(
-            refused,
-            None | Some(CheckError::Rejected(Rejection::QueryViolation(_)))
-        ),
-        "{refused:?}"
-    );
+    assert!(refused.is_none(), "{refused:?}");
 }
 
 /// A request read and not yet answered: what answers it, and what its

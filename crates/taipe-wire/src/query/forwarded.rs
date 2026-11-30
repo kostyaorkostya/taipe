@@ -77,8 +77,7 @@ impl Answer {
 /// # Errors
 ///
 /// Returns [`CheckError::Expired`] past the voucher's expiry, and
-/// [`CheckError::Rejected`] if a check fails or the request breaks the
-/// protocol.
+/// [`CheckError::Rejected`] if a check fails.
 pub fn open_search(
     keys: &WorkerKeys,
     forwarded: &Forwarded,
@@ -95,8 +94,7 @@ pub fn open_search(
 /// # Errors
 ///
 /// Returns [`CheckError::Expired`] past the voucher's expiry, and
-/// [`CheckError::Rejected`] if a check fails or the request breaks the
-/// protocol.
+/// [`CheckError::Rejected`] if a check fails.
 pub fn open_show(
     keys: &WorkerKeys,
     forwarded: &Forwarded,
@@ -113,8 +111,7 @@ pub fn open_show(
 ///
 /// # Errors
 ///
-/// Returns the [`Rejection`] of the first check that fails, or of the
-/// protocol the request breaks.
+/// Returns the [`Rejection`] of the first check that fails.
 pub fn open_denied(keys: &WorkerKeys, denied: &Forwarded<DenialVoucher>) -> Result<(), Rejection> {
     let DenialVoucher { method, id, .. } = denied.voucher;
     let messages = keys.open_denied(denied, &|_| 1)?;
@@ -145,7 +142,7 @@ fn show(messages: Vec<QueryClientMessage>, method: Method, id: u64) -> Result<Sh
     let Some(query_request::Body::Show(show)) = request(messages, Method::Show, method, id) else {
         return Err(Rejection::Request);
     };
-    Ok(ShowArgs::from_wire(show)?)
+    Ok(ShowArgs::from_wire(show))
 }
 
 /// Returns the body of the request in `messages`, which hold at most one

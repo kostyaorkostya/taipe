@@ -153,25 +153,23 @@ impl SearchArgs {
     }
 }
 
-impl Wire for ShowArgs {
-    type Message = v1::ShowRequest;
-
-    fn into_wire(self) -> v1::ShowRequest {
+impl ShowArgs {
+    pub(super) fn to_wire(&self) -> v1::ShowRequest {
         v1::ShowRequest {
-            entry: self.entry,
+            entry: self.entry.clone(),
             before: self.before,
             after: self.after,
             from: self.from.map(Wire::into_wire),
         }
     }
 
-    fn from_wire(request: v1::ShowRequest) -> Result<Self, Violation> {
-        Ok(Self {
+    pub(super) fn from_wire(request: v1::ShowRequest) -> Self {
+        Self {
             entry: request.entry,
             before: request.before,
             after: request.after,
-            from: request.from.map(TextPosition::from_wire).transpose()?,
-        })
+            from: request.from.map(text_position),
+        }
     }
 }
 
@@ -503,10 +501,14 @@ impl Wire for TextPosition {
     }
 
     fn from_wire(position: v1::TextPosition) -> Result<Self, Violation> {
-        Ok(Self {
-            doc: position.doc,
-            offset: position.offset,
-        })
+        Ok(text_position(position))
+    }
+}
+
+fn text_position(position: v1::TextPosition) -> TextPosition {
+    TextPosition {
+        doc: position.doc,
+        offset: position.offset,
     }
 }
 

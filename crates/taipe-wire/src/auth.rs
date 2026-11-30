@@ -14,9 +14,9 @@ use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Access, PublicKey};
 use zeroize::Zeroizing;
 
+use crate::ingest;
 use crate::message::{self, MessageReader};
 use crate::noise::{HASH_LEN, Hello, KEY_LEN};
-use crate::{ingest, query};
 
 /// Names one connection, drawn at random by the key holder when it answers
 /// the connection's hello.
@@ -662,12 +662,8 @@ pub enum CheckError {
 
 /// Which check a forwarded request, or a fence voucher, failed, other than
 /// a voucher's expiry. An honest front forwards what its client sent with
-/// what its ACL server gave, so only [`Rejection::Mac`] is always its
-/// client's doing; a violation is its client's when its front does not
-/// check the rule, as a query front checks none of those of
-/// [`QueryViolation`].
-///
-/// [`QueryViolation`]: Rejection::QueryViolation
+/// what its ACL server gave, so only [`Rejection::Mac`] is its client's
+/// doing.
 #[derive(Debug, thiserror::Error)]
 pub enum Rejection {
     #[error("the voucher's tag does not verify")]
@@ -684,8 +680,6 @@ pub enum Rejection {
     Request,
     #[error("the request breaks the ingest protocol: {0}")]
     IngestViolation(#[from] ingest::Violation),
-    #[error("the request breaks the query protocol: {0}")]
-    QueryViolation(#[from] query::Violation),
 }
 
 impl WorkerKeys {

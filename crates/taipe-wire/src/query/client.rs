@@ -134,7 +134,7 @@ impl QueryClient {
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
     pub fn show(&mut self, show: &ShowArgs) -> Result<u64, SendError> {
-        let body = query_request::Body::Show(show.clone().into_wire());
+        let body = query_request::Body::Show(show.to_wire());
         self.request(body, Kind::Show)
     }
 
