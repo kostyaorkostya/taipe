@@ -61,7 +61,8 @@ message SearchRequest {
   // None may appear in a doc's text, ignoring case.
   repeated string exclude = 2;
   // Unset for no time filter. A time filter admits no doc without a time.
-  // Unset when `after` is set: a later page keeps the first page's.
+  // Unset when `after` is set: a later page keeps the first page's, and a
+  // request with both is refused as `REASON_INVALID`.
   TimeRange time = 3;
   // At most 32, each the start of a session handle: 1 to 32 hex digits,
   // upper case read as lower. An item that no session the index holds starts
@@ -282,8 +283,9 @@ message Failure {
     // revoked, or its topic is gone.
     REASON_DENIED = 1;
     // Storage failed, the server is restarting, the topic has no log yet,
-    // the request's voucher expired before it ran, or the connection reached
-    // the end of its lifetime; the request may succeed if sent again. A
+    // the request's voucher expired before it ran, the server could not draw
+    // a nonce for the next page's cursor, or the connection reached the end
+    // of its lifetime; the request may succeed if sent again. A
     // topic whose unarchiving completed without its log in place stays
     // without one until the operator recovers it.
     REASON_UNAVAILABLE = 2;
