@@ -307,8 +307,9 @@ new socket ([spec/processes.md](spec/processes.md),
 the process that parses hostile input; it writes indexes, which can be
 rebuilt, and reads logs, which it cannot change. The verifier parses the
 same input again and writes nothing. A worker holds its group's voucher
-key and connection-key root, which give it no request it does not
-already run and no answer it does not already make.
+key and connection-key root, and the query worker its cursor key, which
+give it no request it does not already run, no answer it does not
+already make and no cursor it does not already seal.
 
 ### Hostile content in session logs
 
