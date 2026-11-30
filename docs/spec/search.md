@@ -115,8 +115,9 @@ and a session is taken back as the start of its handle.
   refused before any of them resolves, and names none.
 - A search that carries a cursor and is refused as ambiguous on one start,
   while every other start it gives resolves, marks each session it offers
-  with whose handle in that start's place the cursor would page on: the
-  cursor opens for that search, and the index still holds its checkpoint
+  whose handle, in that start's place, makes the cursor page on: the
+  cursor opens for that search, and the index still holds its LSN with a
+  topic chain beginning with the cursor's 8 bytes
   ([Pages and cursors](#pages-and-cursors)). It tries only the sessions it
   offers. Any other refusal marks none.
 
