@@ -425,10 +425,11 @@ What it promises beyond the help text:
   from a failure whose `Mac` verified ([wire.md](wire.md)).
 - A request refused as denied, unsupported, invalid or for a reason the
   CLI does not know, and a connection that fails or that the server ends
-  without an answer, other than as busy, name no command: the message
-  says to try again where the cause can pass (a connection that failed or
-  ended, a server shutting down), and otherwise to report it to the
-  operator.
+  without an answer, other than as busy, name no command. A connection
+  that could not be made or failed after its handshake, or that the
+  server ended as shutting down, idle or at the end of its lifetime, is
+  told to try again; every other is told to report it to the operator. A
+  handshake the server does not answer is reported as stated above.
 - A first page that ran past its search budget is told to narrow it with
   flags its command takes, such as more or longer terms, `--since`,
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
