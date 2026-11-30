@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Lsn, StreamId};
 use taipe_core::search::{
-    After, Collapse, Cursor, EntryRef, Filter, Hit, Order, Page, Query, SealedCursor, Snippet,
-    TimeKey,
+    After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_CURSOR, Order, Page, Query, SealedCursor,
+    Snippet, TimeKey,
 };
 
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
@@ -159,5 +159,20 @@ fn entries_survive_a_round_trip() {
             topic_chain: Digest::of(b"chain"),
         };
         assert_eq!(round_trip(&entry), entry);
+    }
+}
+
+#[test]
+fn a_sealed_cursor_reads_back_only_at_a_cursor_s_length() {
+    for len in [1, MAX_CURSOR] {
+        let sealed = SealedCursor::new(vec![7; len].into()).unwrap();
+        assert_eq!(round_trip(&sealed), sealed);
+    }
+    for len in [0, MAX_CURSOR + 1] {
+        let bytes = postcard::to_stdvec(&Bytes::from(vec![7; len])).unwrap();
+        assert!(
+            postcard::from_bytes::<SealedCursor>(&bytes).is_err(),
+            "{len}"
+        );
     }
 }

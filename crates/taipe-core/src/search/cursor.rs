@@ -137,7 +137,11 @@ impl Cursor {
 /// A cursor as the server hands it out: 1 to [`MAX_CURSOR`] bytes that no
 /// client reads.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "Bytes", into = "Bytes")
+)]
 pub struct SealedCursor(Bytes);
 
 impl SealedCursor {
@@ -158,6 +162,20 @@ impl SealedCursor {
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
         self.0
+    }
+}
+
+impl TryFrom<Bytes> for SealedCursor {
+    type Error = &'static str;
+
+    fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {
+        Self::new(bytes).ok_or("a sealed cursor is 1 to 128 bytes")
+    }
+}
+
+impl From<SealedCursor> for Bytes {
+    fn from(sealed: SealedCursor) -> Self {
+        sealed.0
     }
 }
 
