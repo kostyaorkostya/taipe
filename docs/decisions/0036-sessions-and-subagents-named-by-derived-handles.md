@@ -32,11 +32,11 @@ and [spec/search.md](../spec/search.md) how a start resolves.
   does; a rewind deletes the rows its deleted docs leave unnamed. The
   verifier checks the rows in both directions, as it checks docs
   ([ADR 0029](0029-the-verifier-reads-and-writes-nothing.md)).
-- A session start that names no session is refused as stale, where a
-  session filter by harness id that matched nothing gave no hits. A
-  start that names more than one is refused as ambiguous, with some of
-  the sessions it names. The CLI refuses a value that is not hex digits,
-  such as Claude Code's own session id, before sending it.
+- The start of a session handle that names no session is refused as
+  stale, where a session filter by harness id that matched nothing gave
+  no hits. A start that names more than one is refused as ambiguous, with
+  some of the sessions it names. The CLI refuses a value that is not hex
+  digits, such as Claude Code's own session id, before sending it.
 - A start is resolved against the index alone, so a session the log holds
   but the index has not yet folded, as during a rebuild, is refused as
   stale: only parsing an entry finds the session it belongs to.

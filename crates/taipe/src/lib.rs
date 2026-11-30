@@ -382,7 +382,7 @@ trait Ask {
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event>;
 
     /// Returns the value of the request's `input` as the CLI sends it: a
-    /// session start or an entry reference in lower case, or the cursor.
+    /// session prefix or an entry reference in lower case, or the cursor.
     /// Returns `None` if the request has no such input.
     fn given(&self, input: Input) -> Option<String>;
 

@@ -66,10 +66,10 @@ pub struct Search {
     /// one hit per session
     #[argh(switch)]
     pub collapse: bool,
-    /// leave out this session, by its handle or its start
+    /// leave out this session, by its handle or a prefix of it
     #[argh(option)]
     pub not_session: Vec<String>,
-    /// only this session, by its handle or its start
+    /// only this session, by its handle or a prefix of it
     #[argh(option)]
     pub session: Vec<String>,
     /// only docs this tool made or answered, such as Bash
@@ -124,7 +124,7 @@ pub struct Show {
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
-    /// the session's handle, or its start, as a hit or `taipe sessions`
+    /// the session's handle, or a prefix of it, as a hit or `taipe sessions`
     /// prints it
     #[argh(positional)]
     pub handle: String,

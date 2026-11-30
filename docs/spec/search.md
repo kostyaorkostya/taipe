@@ -152,8 +152,8 @@ and a session is taken back as the start of its handle.
   terms, sessions and excluded sessions as the handles they resolve to,
   kinds, tools, order and collapse. The limit may change between pages,
   and so may the order of a list, an item other than a term given twice,
-  and which start of a session names it. Terms in another order select and
-  rank the same docs.
+  and which start of its handle names a session. Terms in another order
+  select and rank the same docs.
 - A cursor that does not open is refused as stale: one changed by the
   client, one from another search, and one sealed before the query worker
   last started ([processes.md](processes.md#the-cursor-key)). So is one
@@ -361,8 +361,8 @@ What it promises beyond the help text:
   command. `--cursor` with either is a command line it refuses, saying
   that a cursor keeps its first page's time range.
 - Each page that has a next one prints the command that gives it. It
-  carries no `--since` or `--until`, and gives each session start as the
-  agent typed it.
+  carries no `--since` or `--until`, and gives the start of each session
+  handle as the agent typed it.
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, then the command's words, each
@@ -476,9 +476,9 @@ What it promises beyond the help text:
   same command again, or to start again from the first page with those
   flags. A `show` refused as past its deadline is told to try again.
 - A topic not indexed yet is told to try again shortly.
-- A session start refused as stale is named, with that an index being
-  rebuilt may not hold it yet, and the message ends with the command that
-  lists sessions.
+- The start of a session handle refused as stale is named, with that an
+  index being rebuilt may not hold it yet, and the message ends with the
+  command that lists sessions.
 - An entry reference refused as stale is named, saying to search again;
   one refused as not indexed, saying to try again shortly.
 - A cursor refused as stale is told to start again from the first page,
@@ -486,15 +486,16 @@ What it promises beyond the help text:
   `--cursor`. The command is followed, after ` # ` so that it still runs
   as printed, by a note that the first page's `--since` and `--until`, if
   it had any, are not carried.
-- A session start or entry reference refused as ambiguous is named, and in
-  human-readable output each session or entry offered follows as a command
-  offered (below), on a line of its own, then the header and the text of
-  its doc, indented and escaped as a hit's are: for a session, its newest
-  doc's kind and time, as `sessions` prints it; for an entry, its first
-  doc's kind, tool, printed session handle and time. The text is the
-  beginning of the doc's text the server sent, ending with `…` if the
-  doc's text is longer. If more sessions or entries start with the value
-  than are offered, a last line says so, and to give a longer one.
+- The start of a session handle or an entry reference refused as
+  ambiguous is named, and in human-readable output each session or entry
+  offered follows as a command offered (below), on a line of its own,
+  then the header and the text of its doc, indented and escaped as a
+  hit's are: for a session, its newest doc's kind and time, as
+  `sessions` prints it; for an entry, its first doc's kind, tool, printed
+  session handle and time. The text is the beginning of the doc's text
+  the server sent, ending with `…` if the doc's text is longer. If more
+  sessions or entries start with the value than are offered, a last line
+  says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
   the commands it prints and with `--since` and `--until` naming the
   times the agent gave, with the refused value replaced by the offered
@@ -517,8 +518,8 @@ What it promises beyond the help text:
     for a connection that could not be made, failed, or ended or ran out
     of time without an answer.
   - `input`, for a stale or ambiguous refusal, the value it names as the
-    CLI sent it: the session start or the entry reference in lower case,
-    or the cursor.
+    CLI sent it: the start of the session handle or the entry reference
+    in lower case, or the cursor.
   - `message`, the message human-readable output prints; for an ambiguous
     value, only a line naming the value and saying that each candidate's
     command has one session or entry in its place, and, if more start with

@@ -57,9 +57,9 @@ plaintext holds the first page's time range, so later pages keep it.
   - `--cursor` with `--since` or `--until` is refused, exit 2, where it
     paged if the flags were the first page's and was refused, exit 2, if
     not.
-- A search refused as ambiguous on one session start, while it carries a
-  cursor, marks the sessions offered under which the cursor pages on, so
-  the agent can keep its first page's time range.
+- A search refused as ambiguous on the start of one session handle,
+  while it carries a cursor, marks the sessions offered under which the
+  cursor pages on, so the agent can keep its first page's time range.
 - The query service still keeps nothing between requests
   ([ADR 0011](0011-stateless-query-service-with-checked-references.md)):
   the key is the worker's, not a request's.
