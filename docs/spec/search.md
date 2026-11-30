@@ -405,6 +405,35 @@ What it promises beyond the help text:
   hold more after it. An entry whose text the answer's size cut is
   followed by `    -- continues: ` and the command that shows that entry
   from where it was cut.
+- JSON output (`--json`) is JSON Lines: each record, and each footer, is
+  one JSON object on a line of its own. Its strings carry text as it is,
+  with no escaping beyond JSON's, no match markers and no `…`. A key whose
+  value is absent or false is left out.
+- Under `search` and `session` each hit is a record, and under `show` each
+  doc of each entry, in the order human-readable output prints them. Its
+  keys:
+  - `ref`, its entry's printed reference; `kind`; `tool`; `session`, its
+    session's printed handle, under `session` too; `agent`, its
+    subagent's printed handle; `time`, in UTC as RFC 3339 to the
+    millisecond (`2026-11-29T09:00:00.000Z`).
+  - `text`, the hit's snippet or the part of the doc's text the answer
+    holds, and `excerpt`, true when that text starts after its doc's start
+    or ends before its doc's end.
+  - `cut`, true for a doc of a stub.
+  - Under `show` alone: `named`, true on the docs of the entry the
+    reference named; `redacted`, true on the docs of a redacted entry;
+    and on the last doc of an entry whose text the answer's size cut,
+    `continues`, the command that shows that entry from where it was cut.
+- Under `sessions` each session is a record of its newest doc: `session`,
+  its printed handle, or for a doc without a session `ref`, its printed
+  reference; and `kind`, `time`, `text` and `excerpt` as above.
+- The footers of JSON output: a page of `search`, `session` or `sessions`
+  that has a next one ends with `{"next": …, "cursor": …}`, its command and
+  its printed cursor. `show` ends with an object holding `earlier` and
+  `later`, the commands human-readable output prints, each when it prints
+  it, and with no line when it prints neither. No record has a `next`,
+  `cursor`, `earlier` or `later` key, so `select(.next | not)` keeps the
+  records of a page.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
   and 2 for a command line it refuses, before it reads any file.
 - It makes one request per connection. A handshake the server does not
