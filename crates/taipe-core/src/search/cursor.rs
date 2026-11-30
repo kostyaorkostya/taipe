@@ -235,6 +235,8 @@ impl CursorAd {
 
 /// Seals the cursors a search returns and opens those it is given.
 pub trait CursorSeal: Sync {
+    /// Seals `cursor` under `ad`.
+    ///
     /// # Errors
     ///
     /// Returns [`SealError`] if no nonce can be drawn.
