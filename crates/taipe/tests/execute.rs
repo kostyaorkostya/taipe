@@ -1243,3 +1243,263 @@ fn an_ambiguous_reference_offers_show_with_each_entry_and_its_context() {
         ("zyxwvutsr", 2, 1, None)
     );
 }
+
+/// Returns the one line `ran` printed on standard output as JSON, checking
+/// that it printed nothing on standard error and failed.
+fn refusal(ran: &Ran) -> serde_json::Value {
+    assert_eq!(ran.code, ExitCode::FAILURE, "{}", ran.out);
+    assert_eq!(ran.err, "");
+    let lines: Vec<&str> = ran.out.lines().collect();
+    let [line] = lines[..] else {
+        panic!("{}", ran.out);
+    };
+    serde_json::from_str(line).unwrap()
+}
+
+#[test]
+fn under_json_a_server_refusal_is_one_line_on_standard_output_named_by_its_reason() {
+    for (failure, refused) in [
+        (Failure::Denied, "denied"),
+        (Failure::Invalid("terms too short".to_owned()), "invalid"),
+        (Failure::NotIndexed, "not_indexed"),
+        (Failure::Deadline, "deadline"),
+    ] {
+        let mut fake = Fake::new([Script::Search(Err(failure.clone()))]);
+        let ran = run(&mut fake, &["search", "refused", "--json"]);
+        let text = run(
+            &mut Fake::new([Script::Search(Err(failure))]),
+            &["search", "refused"],
+        );
+        assert_eq!(
+            refusal(&ran),
+            serde_json::json!({"refused": refused, "message": text.err.trim_end()})
+        );
+    }
+    let unavailable = || Script::Search(Err(Failure::Unavailable));
+    let mut fake = Fake::new([unavailable(), unavailable()]);
+    let ran = run(&mut fake, &["search", "refused", "--json"]);
+    assert_eq!(refusal(&ran)["refused"], "unavailable");
+
+    let mut fake = Fake::new([Script::Unknown]);
+    let ran = run(&mut fake, &["search", "refused", "--json"]);
+    assert_eq!(refusal(&ran)["refused"], "unspecified");
+
+    let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Unsupported))]);
+    let ran = run(&mut fake, &["search", "refused", "--json"]);
+    assert_eq!(refusal(&ran)["refused"], "unsupported");
+
+    let busy = || {
+        Script::Search(Err(Failure::Busy {
+            retry_after_ms: 10_000,
+        }))
+    };
+    let mut fake = Fake::new([busy(), busy(), busy(), busy()]);
+    let ran = run(&mut fake, &["search", "refused", "--json"]);
+    assert_eq!(refusal(&ran)["refused"], "busy");
+}
+
+#[test]
+fn under_json_a_connection_that_fails_is_one_line_on_standard_output() {
+    let mut fake = Fake {
+        refused: true,
+        ..Fake::default()
+    };
+    let ran = run(&mut fake, &["show", "zyxwvuts", "--json"]);
+    let value = refusal(&ran);
+    assert_eq!(value["refused"], "connection");
+    assert!(
+        value["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot reach archive:4434"),
+        "{value}"
+    );
+    for script in [Script::End(Reason::Shutdown), Script::Cut] {
+        let mut fake = Fake::new([script]);
+        let ran = run(&mut fake, &["search", "refused", "--json"]);
+        assert_eq!(refusal(&ran)["refused"], "connection");
+    }
+    let mut fake = Fake {
+        silent: true,
+        ..Fake::default()
+    };
+    let ran = run(&mut fake, &["search", "refused", "--json"]);
+    assert_eq!(refusal(&ran)["refused"], "connection");
+}
+
+#[test]
+fn under_json_a_stale_value_names_the_input_as_sent_and_commands_keep_json() {
+    let mut fake = Fake::new([Script::Search(Err(Failure::Stale(Some(Input::Session(0)))))]);
+    let ran = run(
+        &mut fake,
+        &["search", "refused", "--session", "0D5", "--json"],
+    );
+    assert_eq!(
+        refusal(&ran),
+        serde_json::json!({
+            "refused": "stale",
+            "input": "0d5",
+            "message": "no session starts with `0d5`; an index being rebuilt may not hold it \
+                        yet. List sessions with: taipe sessions --json",
+        })
+    );
+
+    let token = token();
+    let mut fake = Fake::new([Script::Search(Err(Failure::Stale(Some(Input::After))))]);
+    let ran = run(
+        &mut fake,
+        &["search", "refused", "--cursor", &token, "--json"],
+    );
+    let value = refusal(&ran);
+    assert_eq!(value["input"], token);
+    assert!(
+        value["message"].as_str().unwrap().contains(
+            "taipe search -e refused --order relevance --limit 20 --json  # the first page's"
+        ),
+        "{value}"
+    );
+
+    let mut fake = Fake::new([Script::Show(Err(Failure::Stale(Some(Input::Entry))))]);
+    let ran = run(&mut fake, &["show", "ZYXW", "--json"]);
+    assert_eq!(refusal(&ran)["input"], "zyxw");
+}
+
+#[test]
+fn under_json_an_ambiguous_session_gives_each_candidate_as_a_record_with_its_command() {
+    let ambiguous = |more| Failure::Ambiguous {
+        input: Some(Input::ExcludedSession(0)),
+        candidates: vec![
+            session_candidate("0d54d8fc", "first\n\u{1b}[31mred", 100, false),
+            session_candidate("0d54d8fd", "whole", 5, false),
+        ],
+        more,
+    };
+    let words = [
+        "search",
+        "refused",
+        "--since",
+        "7d",
+        "--not-session",
+        "0D",
+        "--json",
+    ];
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(true)))]);
+    let ran = run(&mut fake, &words);
+    let command = |handle| {
+        format!(
+            "taipe search -e refused --order relevance --not-session {handle} --limit 20 --json \
+             --since 7d"
+        )
+    };
+    assert_eq!(
+        refusal(&ran),
+        serde_json::json!({
+            "refused": "ambiguous",
+            "input": "0d",
+            "message": "`0d` starts more than one session; each candidate's command has one in \
+                        its place; more sessions start with `0d`; give a longer prefix",
+            "candidates": [
+                {
+                    "session": "0d54d8fc",
+                    "kind": "prompt",
+                    "time": "2023-11-14T22:13:20.000Z",
+                    "text": "first\n\u{1b}[31mred",
+                    "excerpt": true,
+                    "command": command("0d54d8fc"),
+                },
+                {
+                    "session": "0d54d8fd",
+                    "kind": "prompt",
+                    "time": "2023-11-14T22:13:20.000Z",
+                    "text": "whole",
+                    "command": command("0d54d8fd"),
+                },
+            ],
+            "more": true,
+        })
+    );
+
+    let mut fake = Fake::new([Script::Search(Err(ambiguous(false)))]);
+    let value = refusal(&run(&mut fake, &words));
+    assert!(value.get("more").is_none(), "{value}");
+    assert_eq!(
+        value["message"],
+        "`0d` starts more than one session; each candidate's command has one in its place"
+    );
+
+    let mut fake = Fake::new([Script::Search(Ok(page(Vec::new(), None)))]);
+    let ran = run(&mut fake, &words_of(&command("0d54d8fc")));
+    assert_eq!(ran.code, ExitCode::SUCCESS);
+    assert_eq!(ran.out, "");
+}
+
+#[test]
+fn under_json_an_ambiguous_value_on_a_later_page_offers_the_commands_text_offers() {
+    let token = token();
+    let ambiguous = || Failure::Ambiguous {
+        input: Some(Input::Session(0)),
+        candidates: vec![
+            session_candidate("0d54d8fc", "text", 4, true),
+            session_candidate("0d54d8fd", "text", 4, false),
+        ],
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous()))]);
+    let ran = run(&mut fake, &["session", "0d", "--cursor", &token, "--json"]);
+    let value = refusal(&ran);
+    let commands: Vec<&str> = value["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            format!("taipe session 0d54d8fc --limit 20 --json --cursor {token}"),
+            "taipe session 0d54d8fd --limit 20 --json  # the first page's --since and \
+             --until, if it had any, are not carried"
+                .to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn under_json_an_ambiguous_reference_gives_each_entry_as_a_hit_with_its_command() {
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Entry),
+        candidates: vec![Candidate {
+            handle: Printed("zyxwvutsr".to_owned()),
+            ts: None,
+            kind: Kind::ToolCall,
+            text: "ls".to_owned(),
+            len: 2,
+            tool: Some("Bash".to_owned()),
+            session: Some(Printed("0d54d8fc".to_owned())),
+            opens_cursor: false,
+        }],
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Show(Err(ambiguous))]);
+    let ran = run(&mut fake, &["show", "zyxwvuts", "-B", "2", "--json"]);
+    assert_eq!(
+        refusal(&ran)["candidates"],
+        serde_json::json!([{
+            "ref": "zyxwvutsr",
+            "kind": "tool_call",
+            "tool": "Bash",
+            "session": "0d54d8fc",
+            "text": "ls",
+            "command": "taipe show zyxwvutsr -B 2 --json",
+        }])
+    );
+}
+
+#[test]
+fn under_json_a_command_line_refused_stays_text_on_standard_error() {
+    let mut fake = Fake::default();
+    let ran = run(&mut fake, &["show", "0d54d8fc", "--json"]);
+    assert_eq!(ran.code, ExitCode::from(2));
+    assert_eq!(ran.out, "");
+    assert!(ran.err.contains("is not an entry reference"), "{}", ran.err);
+}

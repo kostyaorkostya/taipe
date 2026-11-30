@@ -62,11 +62,11 @@ fn rfc3339(ts: Timestamp) -> String {
 /// A line of JSON output: an object of the keys that have a value, false
 /// being none.
 #[derive(Default)]
-struct Object(Map<String, Value>);
+pub struct Object(Map<String, Value>);
 
 impl Object {
     #[must_use]
-    fn with<V: Into<Value>>(mut self, key: &str, value: Option<V>) -> Self {
+    pub fn with<V: Into<Value>>(mut self, key: &str, value: Option<V>) -> Self {
         if let Some(value) = value {
             self.0.insert(key.to_owned(), value.into());
         }
@@ -74,12 +74,12 @@ impl Object {
     }
 
     #[must_use]
-    fn flag(self, key: &str, set: bool) -> Self {
+    pub fn flag(self, key: &str, set: bool) -> Self {
         self.with(key, set.then_some(true))
     }
 
     /// Writes the object as one line.
-    fn write(self, out: &mut impl Write) -> io::Result<()> {
+    pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{}", Value::Object(self.0))
     }
 }
@@ -212,6 +212,28 @@ pub fn candidate(out: &mut impl Write, command: &str, offered: &Candidate) -> io
     };
     let text = &offered.text;
     header.write(out, &excerpt(text, 0, end(0, text.len()), offered.len))
+}
+
+/// Returns a session or an entry an ambiguous prefix offers as JSON, with
+/// `command`: a session as a `sessions` record, an entry as a hit.
+pub fn candidate_json(command: &str, offered: &Candidate, entry: bool) -> Value {
+    let text = &offered.text;
+    let head = if entry {
+        Object::default()
+            .with("ref", Some(offered.handle.0.as_str()))
+            .with("kind", Some(offered.kind.name()))
+            .with("tool", offered.tool.as_deref())
+            .with("session", printed(offered.session.as_ref()))
+    } else {
+        Object::default()
+            .with("session", Some(offered.handle.0.as_str()))
+            .with("kind", Some(offered.kind.name()))
+    };
+    head.with("time", offered.ts.map(rfc3339))
+        .with("text", Some(text.as_str()))
+        .flag("excerpt", is_excerpt(0, end(0, text.len()), offered.len))
+        .with("command", Some(command))
+        .into()
 }
 
 /// A page of a search, with the command that gives the next one.
