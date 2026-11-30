@@ -113,19 +113,42 @@ and a session is taken back as the start of its handle.
   the first that fails, in this order: the sessions kept, each in order,
   then those excluded, then the cursor. A search refused as invalid is
   refused before any of them resolves, and names none.
+- A search that carries a cursor and is refused as ambiguous on one start,
+  while every other start it gives resolves, marks each session it offers
+  with whose handle in that start's place the cursor would page on: the
+  cursor opens for that search, and the index still holds its checkpoint
+  ([Pages and cursors](#pages-and-cursors)). It tries only the sessions it
+  offers. Any other refusal marks none.
 
 ## Pages and cursors
 
 - A search reads one state of the index, in one read transaction, so an
   indexer rewinding meanwhile cannot tear a page.
 - The first page records the index position it was computed at, and its
-  cursor carries that checkpoint. Later pages are computed up to that
-  position, so they stay consistent while the log grows.
+  cursor carries that LSN with the first 8 bytes of the topic chain at
+  it, the place of the page's last hit, and the time range the first page
+  was given. Later pages are computed up to that position and filtered by
+  that time range, so they stay consistent while the log grows.
+- A search that carries a cursor carries no time range; one that carries
+  both is refused as invalid.
 - `Relevance` pages by rank through the capped set, which is the same at
   the same position. The time orders page by time and doc id.
-- A cursor whose checkpoint the index no longer holds, after a rewind or a
-  reset, is refused as stale. A cursor from another order is refused.
-- A cursor is opaque to the client. Its encoding belongs to
+- The query worker seals each cursor, and a cursor opens only for the
+  search that made it ([wire.md](wire.md#cursors),
+  [ADR 0038](../decisions/0038-cursors-are-sealed-by-the-query-worker.md)):
+  the same topic, terms in any order with each repeat kept, excluded
+  terms, sessions and excluded sessions as the handles they resolve to,
+  kinds, tools, order and collapse. The limit may change between pages,
+  and so may the order of a list, an item other than a term given twice,
+  and which start of a session names it. Terms in another order select and
+  rank the same docs.
+- A cursor that does not open is refused as stale: one changed by the
+  client, one from another search, and one sealed before the query worker
+  last started ([processes.md](processes.md#the-cursor-key)). So is one
+  whose LSN the index no longer holds with a topic chain beginning with
+  the cursor's 8 bytes, after a rewind or a reset.
+- A cursor is opaque to the client. Its plaintext's encoding belongs to
+  `crates/taipe-core/src/search/cursor.rs`, its seal's to
   `crates/taipe-wire/src/query/cursor.rs`.
 
 ## Entry references
@@ -264,7 +287,8 @@ behind them:
 
 `GrepSearch` scans the docs up to the page's position and applies the
 rules above with `str::contains` after `fold`. For generated logs and
-queries, the SQLite implementation must return exactly the same pages.
+queries, the SQLite implementation must return exactly the same pages,
+their cursors included under the suites' deterministic seal.
 Both rank one capped set with the same function, so `Relevance` orders
 agree too; the ranking itself is tested separately.
 
@@ -312,12 +336,17 @@ What it promises beyond the help text:
   64 letters is a command line it refuses, naming what it takes instead.
   So is a value of hex digits alone given to `show`, saying that it is not
   an entry reference and that a session handle goes to `taipe session`.
-- The printed cursor wraps the server's bytes with a fingerprint of the
-  search and the time range its first page resolved. A relative `--since`
-  then means the same on every page, and a cursor passed to another search
-  is refused, not paged wrongly.
+- The printed cursor is the server's bytes, which the CLI passes back
+  unchanged and does not read. A `--cursor` that is not canonical
+  unpadded base64url of 1 to 128 bytes is a command line it refuses. A
+  cursor given to another search is sent, and the server refuses it as
+  stale.
+- `--since` and `--until` resolve against the time of the first page's
+  command. `--cursor` with either is a command line it refuses, saying
+  that a cursor keeps its first page's time range.
 - Each page prints the command that gives the next one, in JSON output
-  too, quoted for a POSIX shell.
+  too, quoted for a POSIX shell. It carries no `--since` or `--until`,
+  and gives each session start as the agent typed it.
 - Output is human-readable or JSON. Human-readable output escapes control
   characters other than newline and tab, and the characters that reorder
   text (bidirectional controls, line and paragraph separators), as
@@ -351,6 +380,13 @@ What it promises beyond the help text:
   One refused as ambiguous is named in it, and each entry offered follows
   on standard error as each session offered does, its printed reference
   and its doc's tool and session on the line of its kind and time.
+- A cursor refused as stale is told in that line to start again without
+  `--cursor`. Under `session`, the line ends with the command for that
+  session's first page. Under `search` and `sessions`, it says to give the
+  first page's `--since` and `--until` again, if it had any.
+- A page past the first that ran past its search budget is told to run
+  the same command again, or to search again without `--cursor`, narrowed
+  with flags that command takes.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
