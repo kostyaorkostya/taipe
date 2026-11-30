@@ -398,10 +398,11 @@ What it promises beyond the help text:
   own, has its printed reference in place of a handle.
 - The footers of human-readable output: a page of `search`, `session` or
   `sessions` that has a next one ends with `-- next: ` and its command.
-  `show` ends with `-- earlier: ` and the command that shows the most
-  entries it gives before its first entry, if the generation may hold more
-  before it, then `-- later: ` and the command for those after its last,
-  if it may hold more after it. An entry whose text the answer's size cut
+  `show` ends with `-- earlier: ` and the `show` of its first entry with
+  `-B` at `MAX_CONTEXT` (`crates/taipe-core/src/search/show.rs`), the most
+  it gives, if the generation may hold more before it, then `-- later: `
+  and the `show` of its last entry with `-A` at `MAX_CONTEXT`, if it may
+  hold more after it. An entry whose text the answer's size cut
   is followed by `    -- continues: ` and the command that shows that
   entry from where it was cut.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
