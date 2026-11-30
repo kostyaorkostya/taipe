@@ -2085,7 +2085,13 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     let refused = taipe::args::parse("taipe", &with_since)
         .unwrap()
         .command
-        .request(jiff::Timestamp::now());
+        .request(
+            jiff::Timestamp::now(),
+            &taipe::Invocation {
+                program: "taipe".to_owned(),
+                config: None,
+            },
+        );
     assert!(refused.is_err(), "{refused:?}");
 
     let (ok, json, err) = query_cli(

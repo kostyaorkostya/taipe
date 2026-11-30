@@ -86,12 +86,12 @@ pub struct Invocation {
 
 impl Invocation {
     /// Returns the command line that runs the CLI with `words`.
-    pub fn command(&self, words: &[String]) -> String {
-        let mut all = vec![self.program.clone()];
+    pub fn command<S: AsRef<str>>(&self, words: &[S]) -> String {
+        let mut all = vec![self.program.as_str()];
         if let Some(config) = &self.config {
-            all.extend(["--config".to_owned(), config.clone()]);
+            all.extend(["--config", config]);
         }
-        all.extend_from_slice(words);
+        all.extend(words.iter().map(AsRef::as_ref));
         shell::command(&all)
     }
 }

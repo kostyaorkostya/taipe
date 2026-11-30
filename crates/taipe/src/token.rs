@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use taipe_core::index::{HandlePrefix, RefError, RefPrefix};
+use taipe_core::index::{RefError, RefPrefix};
 use taipe_core::log::Digest;
 use taipe_core::search::{SealedCursor, TextPosition};
 
@@ -28,11 +28,6 @@ impl FromStr for Ref {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        if text.parse::<HandlePrefix>().is_ok() {
-            return Err(format!(
-                "`{text}` is not an entry reference; a session handle goes to `taipe session {text}`"
-            ));
-        }
         text.parse().map(Self).map_err(|error| {
             let text = escape(text, false);
             match error {
@@ -180,25 +175,6 @@ mod tests {
             ))
         );
         assert_eq!("ZyXk".parse::<Ref>().unwrap().to_string(), "zyxk");
-    }
-
-    #[test]
-    fn hex_digits_are_no_entry_reference_but_a_session_handle_s() {
-        for value in ["0d54d8fc", "0D54", "42", &"f".repeat(32)] {
-            assert_eq!(
-                value.parse::<Ref>(),
-                Err(format!(
-                    "`{value}` is not an entry reference; a session handle goes to \
-                     `taipe session {value}`"
-                ))
-            );
-        }
-        assert!(
-            "x0d54"
-                .parse::<Ref>()
-                .unwrap_err()
-                .contains("not an entry reference; a search prints them")
-        );
     }
 
     #[test]

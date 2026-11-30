@@ -11,6 +11,7 @@ use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
 use taipe_core::search::{Collapse, Filter, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError};
 use taipe_wire::query::{SearchArgs, ShowArgs};
 
+use crate::Invocation;
 use crate::render::escape;
 use crate::shell;
 use crate::time::When;
@@ -99,7 +100,7 @@ pub struct Search {
 pub struct Show {
     /// the entry's reference as a hit prints it, or a prefix of it
     #[argh(positional)]
-    pub entry: Ref,
+    pub entry: String,
     /// entries before it, at most 10; 3 unless given
     #[argh(option, short = 'B', long = "before")]
     pub before: Option<u32>,
@@ -194,19 +195,20 @@ pub struct Usage(pub String);
 
 impl Command {
     /// Returns the request the command makes, its times resolved against
-    /// `now`.
+    /// `now`. The commands a refusal names run the CLI as `invocation` says.
     ///
     /// # Errors
     ///
-    /// Returns [`Usage`] for a command line past the core's caps, or one
-    /// that gives a cursor with a time flag.
-    pub fn request(self, now: jiff::Timestamp) -> Result<Request, Usage> {
+    /// Returns [`Usage`] for a command line past the core's caps, one that
+    /// gives a cursor with a time flag, or one that gives a value of the
+    /// wrong kind.
+    pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
         match self {
             Self::Search(search) => {
                 let words = search.words();
-                search.request(now, words, Paged::Search)
+                search.request(now, words, Paged::Search, invocation)
             }
-            Self::Show(show) => show.request(),
+            Self::Show(show) => show.request(invocation),
             Self::Session(session) => {
                 let words = session.words();
                 Search {
@@ -218,7 +220,7 @@ impl Command {
                     json: session.json,
                     ..Search::empty()
                 }
-                .request(now, words, Paged::Session)
+                .request(now, words, Paged::Session, invocation)
             }
             Self::Sessions(sessions) => {
                 let words = sessions.words();
@@ -232,7 +234,7 @@ impl Command {
                     json: sessions.json,
                     ..Search::empty()
                 }
-                .request(now, words, Paged::Sessions)
+                .request(now, words, Paged::Sessions, invocation)
             }
         }
     }
@@ -318,6 +320,7 @@ impl Search {
         now: jiff::Timestamp,
         words: Vec<String>,
         paged: Paged,
+        invocation: &Invocation,
     ) -> Result<Request, Usage> {
         let (terms, kinds) = (self.terms(), self.kinds());
         let (time, after) = match self.cursor {
@@ -353,8 +356,8 @@ impl Search {
             filter: Filter {
                 time,
                 kinds,
-                sessions: prefixes(&self.session)?,
-                exclude_sessions: prefixes(&self.not_session)?,
+                sessions: prefixes(&self.session, invocation)?,
+                exclude_sessions: prefixes(&self.not_session, invocation)?,
                 tools: self.tool,
             },
             order: self.order,
@@ -374,27 +377,27 @@ impl Search {
 
 /// Reads each of `values` as the start of a session handle, or says what a
 /// session is given as.
-fn prefixes(values: &[String]) -> Result<Vec<HandlePrefix>, Usage> {
+fn prefixes(values: &[String], invocation: &Invocation) -> Result<Vec<HandlePrefix>, Usage> {
+    let sessions = invocation.command(&["sessions"]);
     values
         .iter()
         .map(|value| {
             value.parse().map_err(|error| {
-                let value = escape(value, false);
+                let shown = escape(value, false);
                 Usage(match error {
                     PrefixError::Empty => {
-                        "a session prefix cannot be empty; `taipe sessions` lists sessions"
-                            .to_owned()
+                        format!("a session prefix cannot be empty; list sessions with: {sessions}")
                     }
                     PrefixError::NotHex if value.parse::<RefPrefix>().is_ok() => format!(
-                        "`{value}` is not a session handle; an entry reference goes to \
-                         `taipe show {value}`"
+                        "`{shown}` is not a session handle; to show it as an entry reference: {}",
+                        invocation.command(&["show", value])
                     ),
                     PrefixError::NotHex => {
-                        format!("`{value}` is not a session handle; `taipe sessions` lists them")
+                        format!("`{shown}` is not a session handle; list sessions with: {sessions}")
                     }
                     PrefixError::TooLong => format!(
-                        "`{value}` is longer than a session handle, {} hex digits; \
-                         `taipe sessions` lists them",
+                        "`{shown}` is longer than a session handle, {} hex digits; list sessions \
+                         with: {sessions}",
                         HandlePrefix::MAX_DIGITS
                     ),
                 })
@@ -444,7 +447,19 @@ impl Sessions {
 }
 
 impl Show {
-    fn request(self) -> Result<Request, Usage> {
+    /// Reads the entry reference given, or says what it is given as.
+    fn entry(&self, invocation: &Invocation) -> Result<Ref, Usage> {
+        if self.entry.parse::<HandlePrefix>().is_ok() {
+            return Err(Usage(format!(
+                "`{}` is not an entry reference; to list it as a session: {}",
+                self.entry,
+                invocation.command(&["session", &self.entry])
+            )));
+        }
+        self.entry.parse().map_err(Usage)
+    }
+
+    fn request(self, invocation: &Invocation) -> Result<Request, Usage> {
         let side = |given: Option<u32>| {
             let count = given.or(self.context).unwrap_or(DEFAULT_CONTEXT);
             if count > MAX_CONTEXT {
@@ -454,7 +469,7 @@ impl Show {
         };
         Ok(Request::Show {
             args: ShowArgs {
-                entry: self.entry.to_string(),
+                entry: self.entry(invocation)?.to_string(),
                 before: side(self.before)?,
                 after: side(self.after)?,
                 from: self.from.map(|position| position.0),
@@ -506,8 +521,18 @@ mod tests {
         "2026-11-09T12:00:00Z".parse().unwrap()
     }
 
+    fn invocation(config: Option<&str>) -> Invocation {
+        Invocation {
+            program: "taipe".to_owned(),
+            config: config.map(str::to_owned),
+        }
+    }
+
     fn request(args: &[&str]) -> Result<Request, Usage> {
-        parse("taipe", args).unwrap().command.request(now())
+        parse("taipe", args)
+            .unwrap()
+            .command
+            .request(now(), &invocation(None))
     }
 
     fn prefix(value: &str) -> HandlePrefix {
@@ -564,7 +589,7 @@ mod tests {
         assert_eq!(
             request(&["session", "help"]),
             Err(Usage(
-                "`help` is not a session handle; `taipe sessions` lists them".to_owned()
+                "`help` is not a session handle; list sessions with: taipe sessions".to_owned()
             ))
         );
     }
@@ -765,25 +790,28 @@ mod tests {
         let cases = [
             (
                 "",
-                "a session prefix cannot be empty; `taipe sessions` lists sessions".to_owned(),
+                "a session prefix cannot be empty; list sessions with: taipe sessions".to_owned(),
             ),
             (
                 uuid,
-                format!("`{uuid}` is not a session handle; `taipe sessions` lists them"),
+                format!("`{uuid}` is not a session handle; list sessions with: taipe sessions"),
             ),
             (
                 &reference,
-                format!("`{reference}` is not a session handle; `taipe sessions` lists them"),
+                format!(
+                    "`{reference}` is not a session handle; list sessions with: taipe sessions"
+                ),
             ),
             (
                 "0d5\u{1b}",
-                "`0d5\\u{1b}` is not a session handle; `taipe sessions` lists them".to_owned(),
+                "`0d5\\u{1b}` is not a session handle; list sessions with: taipe sessions"
+                    .to_owned(),
             ),
             (
                 &long,
                 format!(
-                    "`{long}` is longer than a session handle, 32 hex digits; \
-                     `taipe sessions` lists them"
+                    "`{long}` is longer than a session handle, 32 hex digits; list sessions \
+                     with: taipe sessions"
                 ),
             ),
         ];
@@ -806,15 +834,47 @@ mod tests {
 
     #[test]
     fn a_session_handle_given_to_show_names_the_session_command() {
-        let refused = parse("taipe", &["show", "0d54d8fc"]).unwrap_err();
-        assert!(refused.status.is_err());
+        for value in ["0d54d8fc", "0D54", "42", &"f".repeat(32)] {
+            assert_eq!(
+                request(&["show", value]),
+                Err(Usage(format!(
+                    "`{value}` is not an entry reference; to list it as a session: \
+                     taipe session {value}"
+                ))),
+            );
+        }
+        let longer = "f".repeat(33);
+        assert_eq!(
+            request(&["show", &longer]),
+            Err(Usage(format!(
+                "`{longer}` is not an entry reference; a search prints them"
+            ))),
+        );
+    }
+
+    #[test]
+    fn the_commands_a_refused_command_line_names_run_the_cli_as_it_ran() {
+        let refused = |args: &[&str]| {
+            parse("taipe", args)
+                .unwrap()
+                .command
+                .request(now(), &invocation(Some("/etc/my taipe.toml")))
+                .unwrap_err()
+                .0
+        };
         assert!(
-            refused.output.contains(
-                "`0d54d8fc` is not an entry reference; a session handle goes to \
-                 `taipe session 0d54d8fc`"
-            ),
+            refused(&["show", "0d54"])
+                .ends_with(": taipe --config '/etc/my taipe.toml' session 0d54"),
             "{}",
-            refused.output
+            refused(&["show", "0d54"])
+        );
+        assert!(
+            refused(&["session", "zyx"])
+                .ends_with(": taipe --config '/etc/my taipe.toml' show zyx")
+        );
+        assert!(
+            refused(&["session", "x-y"])
+                .ends_with(": taipe --config '/etc/my taipe.toml' sessions")
         );
     }
 
@@ -865,8 +925,7 @@ mod tests {
         assert_eq!(sent("ZyXwVuTsR"), "zyxwvutsr");
         assert_eq!(sent(&"k".repeat(64)), "k".repeat(64));
         for refused in ["", "12.ZXdwbw", &"z".repeat(65), "0d54d8fc"] {
-            let exit = parse("taipe", &["show", refused]).unwrap_err();
-            assert!(exit.status.is_err(), "{refused}");
+            assert!(request(&["show", refused]).is_err(), "{refused}");
         }
     }
 
@@ -880,8 +939,8 @@ mod tests {
             assert_eq!(
                 request(words),
                 Err(Usage(
-                    "`zyxwvuts` is not a session handle; an entry reference goes to \
-                     `taipe show zyxwvuts`"
+                    "`zyxwvuts` is not a session handle; to show it as an entry reference: \
+                     taipe show zyxwvuts"
                         .to_owned()
                 )),
                 "{words:?}"

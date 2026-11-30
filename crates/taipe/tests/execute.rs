@@ -256,18 +256,18 @@ struct Ran {
 
 fn run(fake: &mut Fake, args: &[&str]) -> Ran {
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    let invocation = Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+    };
     let request = parse("taipe", args)
         .map_err(|exit| exit.output)
         .and_then(|parsed| {
             parsed
                 .command
-                .request(now())
+                .request(now(), &invocation)
                 .map_err(|usage| usage.to_string())
         });
-    let invocation = Invocation {
-        program: "taipe".to_owned(),
-        config: None,
-    };
     let code = match request {
         Ok(request) => execute(request, &invocation, fake, &mut out, &mut err),
         Err(text) => {

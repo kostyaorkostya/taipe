@@ -124,7 +124,7 @@ fn a_value_of_the_wrong_kind_exits_2_before_reading_any_configuration() {
     for (words, says) in [
         (
             &["session", "5f0e1c2a-8b3d-4e5f-9a6b-7c8d9e0f1a2b"][..],
-            "is not a session handle; `taipe sessions` lists them",
+            "is not a session handle; list sessions with: taipe sessions\n",
         ),
         (
             &["search", "refused", "--not-session", &"0".repeat(33)],
@@ -132,7 +132,7 @@ fn a_value_of_the_wrong_kind_exits_2_before_reading_any_configuration() {
         ),
         (
             &["show", "0d54d8fc"],
-            "a session handle goes to `taipe session 0d54d8fc`",
+            "to list it as a session: taipe session 0d54d8fc\n",
         ),
     ] {
         let output = taipe(xdg.path(), words);

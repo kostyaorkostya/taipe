@@ -449,15 +449,15 @@ impl taipe::Dial for Polling {
 /// what it printed.
 pub fn query_cli(dial: &mut Polling, args: &[&str]) -> (bool, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let request = taipe::args::parse("taipe", args)
-        .unwrap()
-        .command
-        .request(jiff::Timestamp::now())
-        .unwrap();
     let invocation = taipe::Invocation {
         program: "taipe".to_owned(),
         config: None,
     };
+    let request = taipe::args::parse("taipe", args)
+        .unwrap()
+        .command
+        .request(jiff::Timestamp::now(), &invocation)
+        .unwrap();
     let code = taipe::execute(request, &invocation, dial, &mut out, &mut err);
     (
         code == std::process::ExitCode::SUCCESS,

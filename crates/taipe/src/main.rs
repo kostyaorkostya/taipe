@@ -38,19 +38,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let request = match parsed.command.request(jiff::Timestamp::now()) {
-        Ok(request) => request,
-        Err(usage) => {
-            eprintln!("{usage}");
-            return ExitCode::from(2);
-        }
-    };
     let invocation = Invocation {
         program: program.to_owned(),
         config: parsed
             .config
             .as_ref()
             .map(|config| config.display().to_string()),
+    };
+    let request = match parsed.command.request(jiff::Timestamp::now(), &invocation) {
+        Ok(request) => request,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
     };
     let mut dial = match prepare(parsed.config) {
         Ok(dial) => dial,
