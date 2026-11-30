@@ -24,7 +24,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
 | ingest key holder | the server's private keys, the ingest ticket key and connection-key root | the ingest front |
 | query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
-| query worker | the logs and the indexes, read-only, the query voucher key and connection-key root | the query front |
+| query worker | the logs and the indexes, read-only, the query voucher key and connection-key root, the cursor key | the query front |
 | query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
@@ -591,6 +591,18 @@ order:
   by its voucher ([search.md](search.md)).
 - The ingest worker answers `DENIED` itself to a request whose topic is
   gone when it runs it.
+
+### The cursor key
+
+The query worker draws its cursor key, 32 bytes, from the kernel's random
+source when it starts, and holds it in memory alone: no channel, file,
+report or other process has it, and the starter hands the worker nothing
+for it. Its lanes share it. It draws a fresh nonce from the same source
+for each cursor it seals ([wire.md](wire.md#cursors)), and answers a
+search whose next cursor it cannot draw a nonce for as unavailable. A
+worker that cannot draw its key exits. A restart of the query group,
+whichever of its processes exits, gives the worker a new key, so every
+cursor sealed before it is stale.
 
 ### Denials
 
