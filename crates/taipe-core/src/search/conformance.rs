@@ -1041,10 +1041,11 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
         call: Some("toolu_1".to_owned()),
         ..dated(2, Some(7), Some("s"), "run the tests")
     };
+    let passed = format!("tests passed{}", " ok".repeat(SNIPPET_BYTES));
     let output = Parsed {
         kind: Kind::ToolOutput,
         call: Some("toolu_1".to_owned()),
-        ..dated(4, Some(8), Some("s"), "tests passed")
+        ..dated(4, Some(8), Some("s"), &passed)
     };
     apply(index, 3, [call]);
     apply(index, 5, [output]);
@@ -1082,6 +1083,8 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     );
     assert_eq!(second.kind, Kind::ToolOutput);
     assert_eq!(second.tool.as_deref(), Some("Bash"));
+    assert!(second.snippet.text.len() <= SNIPPET_BYTES);
+    assert_eq!(second.len, passed.len() as u64);
     assert_eq!(
         found(
             index,
