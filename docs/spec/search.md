@@ -444,8 +444,9 @@ What it promises beyond the help text:
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after a second. Every other
-  failure, which it does not send again, is reported on standard error by
-  a message saying what happened and what to do next. Where that is to
+  failure, which it does not send again, is reported by a message saying
+  what happened and what to do next, on standard error, or under `--json`
+  as a refusal on standard output (below). Where that is to
   run a command the CLI can build, other than the same one again, the
   message ends with it, printed as above; an ambiguous value instead ends
   with the commands it offers, each with its doc beneath, and a last line
@@ -477,8 +478,8 @@ What it promises beyond the help text:
   as printed, by a note that the first page's `--since` and `--until`, if
   it had any, are not carried.
 - A session start or entry reference refused as ambiguous is named, and
-  each session or entry offered follows on standard error as a command
-  offered (below), on a line of its own,
+  in human-readable output each session or entry offered follows as a
+  command offered (below), on a line of its own,
   then the header and the text of its doc, indented and escaped as a
   hit's are: for a session, its newest doc's kind and time, as `sessions`
   prints it; for an entry, its first doc's kind, tool, printed session
@@ -496,6 +497,32 @@ What it promises beyond the help text:
   `--cursor`, and gives the next page. Every other drops it, and gives a
   first page, followed, after ` # `, by the note that the first page's
   `--since` and `--until`, if it had any, are not carried.
+- Under `--json`, a request the server refuses, or whose connection could
+  not be made, failed or ended without an answer, prints in place of the
+  message on standard error one JSON object on a line of standard output,
+  with the same exit status. Its keys, each left out as a record's are:
+  - `refused`, the reason: the name of the proto's `Failure.Reason` in
+    lower case without its prefix, such as `not_indexed` or `ambiguous`;
+    `unspecified` for a reason the CLI does not know; `busy` for a server
+    that stayed busy or unavailable for the 30 seconds; and `connection`
+    for a connection that could not be made, failed, or ended or ran out
+    of time without an answer.
+  - `input`, the value the failure names as the agent gave it: the session
+    start, the entry reference or the cursor.
+  - `message`, the message human-readable output prints; for an
+    ambiguous value, only a line naming the value and saying that each
+    candidate's command has one session or entry in its place.
+  - `candidates`, for an ambiguous value, each session or entry offered,
+    in order: for a session the keys of a `sessions` record, for an entry
+    `ref`, `kind`, `tool`, `session`, `time`, `text` and `excerpt` of its
+    first doc, the text being the beginning the server sent; and
+    `command`, the command offered as human-readable output prints it,
+    its note after ` # ` included.
+  - `more`, true if more sessions or entries start with the value than are
+    offered.
+- A command line it refuses, and a failure to read its configuration or
+  credential, resolve the server's name, narrow itself or write the
+  answer, are reported on standard error under `--json` too.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
