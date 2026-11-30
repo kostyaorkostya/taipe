@@ -1493,9 +1493,16 @@ fn context_entries_are_cut_to_their_share() {
     let mut worker = Worker::new(&mut readers);
     let alpha = hit(&mut worker, "alpha");
     let shown = worker.show(show(alpha, 1, 1)).unwrap();
+    let counted_for_entry_and_doc = 128 + 128;
     for entry in [&shown.entries[0], &shown.entries[2]] {
         let doc = &entry.docs[0];
-        assert!(doc.text.len() < CONTEXT_BYTES);
+        assert_eq!(
+            counted_for_entry_and_doc
+                + entry.harness.0.len()
+                + entry.reference.0.len()
+                + doc.text.len(),
+            CONTEXT_BYTES
+        );
         assert_eq!(doc.len, x.len() as u64);
         assert_eq!(
             entry.more,
