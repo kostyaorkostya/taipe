@@ -240,19 +240,19 @@ impl fmt::Display for RefPrefix {
     }
 }
 
-/// A handle as the server prints it, which a client keeps as a string and
-/// passes back.
+/// A handle or an entry reference as the server prints it, which a client
+/// keeps as a string and passes back.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Printed(pub String);
 
 impl Printed {
-    /// Least digits a handle prints, and least letters an entry reference
-    /// prints.
-    pub const MIN_DIGITS: usize = 8;
+    /// Least characters a handle or an entry reference prints: hex digits
+    /// for a handle, letters for a reference.
+    pub const MIN_LEN: usize = 8;
 
     /// Prints `chain`, the topic chain at an entry, as its reference:
-    /// [`Self::MIN_DIGITS`] letters, or one more than it shares with the
+    /// [`Self::MIN_LEN`] letters, or one more than it shares with the
     /// nearest of `others`, at most all of it.
     #[must_use]
     pub fn reference(chain: &Digest, others: impl IntoIterator<Item = Digest>) -> Self {
@@ -269,11 +269,11 @@ impl Printed {
             })
             .max()
             .unwrap_or(0);
-        let len = (shared + 1).clamp(Self::MIN_DIGITS, RefPrefix::MAX_LETTERS);
+        let len = (shared + 1).clamp(Self::MIN_LEN, RefPrefix::MAX_LETTERS);
         Self(letters[..len].to_owned())
     }
 
-    /// Prints `handle` in lowercase hex: [`Self::MIN_DIGITS`], or one digit
+    /// Prints `handle` in lowercase hex: [`Self::MIN_LEN`] digits, or one
     /// more than it shares with the nearest of `others`, at most all of it.
     #[must_use]
     pub fn handle(handle: &[u8; 16], others: impl IntoIterator<Item = [u8; 16]>) -> Self {
@@ -290,7 +290,7 @@ impl Printed {
             })
             .max()
             .unwrap_or(0);
-        let len = (shared + 1).clamp(Self::MIN_DIGITS, HandlePrefix::MAX_DIGITS);
+        let len = (shared + 1).clamp(Self::MIN_LEN, HandlePrefix::MAX_DIGITS);
         Self(digits[..len].to_owned())
     }
 }
@@ -444,7 +444,7 @@ mod tests {
         let spelled = "zyxwvutsrqponmlk";
         assert_eq!(
             Printed::reference(&chain, []).0,
-            spelled[..Printed::MIN_DIGITS]
+            spelled[..Printed::MIN_LEN]
         );
         for len in 1..=spelled.len() {
             assert!(reference(&spelled[..len]).matches(&chain), "{len}");
