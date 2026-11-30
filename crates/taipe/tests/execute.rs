@@ -648,12 +648,6 @@ fn a_first_page_past_its_budget_is_told_to_narrow_it_with_flags_its_command_take
         let ran = run(&mut fake, args);
         assert_eq!(ran.err, said, "{args:?}");
     }
-    let mut fake = Fake::new([Script::Show(Err(Failure::Deadline))]);
-    let ran = run(&mut fake, &["show", "zyxwvuts"]);
-    assert_eq!(
-        ran.err,
-        "the server could not show the entry in time; try again\n"
-    );
 }
 
 #[test]

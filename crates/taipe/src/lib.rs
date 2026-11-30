@@ -377,10 +377,10 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
             later.stale_cursor(invocation)
         }
         Failure::Deadline if let Some(later) = later => later.later_page_past_budget(),
-        Failure::Deadline => match request.listing() {
-            Some(listing) => listing.first_page_past_budget(),
-            None => "the server could not show the entry in time; try again".to_owned(),
-        },
+        Failure::Deadline => request
+            .listing()
+            .expect("show is not interrupted, so only a search runs past its search budget")
+            .first_page_past_budget(),
         Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
                             topic is gone; report it to the operator"
             .to_owned(),
