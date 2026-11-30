@@ -112,18 +112,27 @@ struct Failed {
     /// The name `--json` gives the failure: its `Failure.Reason`'s, or
     /// `connection`.
     refused: &'static str,
-    /// The value a stale or ambiguous refusal names, as the CLI sent it.
-    input: Option<String>,
-    /// What happened and what to do next; for an ambiguous value, only
-    /// what happened.
-    message: String,
-    offered: Option<Offered>,
+    said: Said,
 }
 
-/// What an ambiguous value offers in its place.
+/// What a failure tells the agent.
+#[derive(Debug)]
+enum Said {
+    /// What happened and what to do next, and the value a stale refusal
+    /// names, as the CLI sent it.
+    Plain {
+        input: Option<String>,
+        message: String,
+    },
+    Ambiguous(Offered),
+}
+
+/// An ambiguous value, and what it offers in its place.
 #[derive(Debug)]
 struct Offered {
     input: Input,
+    /// The value, as the CLI sent it.
+    given: String,
     /// Each command offered, with the session or entry it has in the
     /// value's place.
     commands: Vec<(String, Candidate)>,
@@ -135,9 +144,10 @@ impl Failed {
     fn connection(message: String) -> Self {
         Self {
             refused: "connection",
-            input: None,
-            message,
-            offered: None,
+            said: Said::Plain {
+                input: None,
+                message,
+            },
         }
     }
 
@@ -154,17 +164,18 @@ impl Failed {
     }
 
     fn of(failure: &Failure, request: &impl Ask, invocation: &Invocation) -> Self {
-        let refused = Self::reason(failure);
-        let (input, offered) = match failure {
-            Failure::Stale(input) => (input.and_then(|input| request.given(input)), None),
+        let said = match failure {
             Failure::Ambiguous {
                 input,
                 candidates,
                 more,
             } => {
                 let input = input.expect("an ambiguous refusal names the input it refuses");
-                let offered = Offered {
+                Said::Ambiguous(Offered {
                     input,
+                    given: request
+                        .given(input)
+                        .expect("the server refuses only an input the request has"),
                     commands: candidates
                         .iter()
                         .map(|candidate| {
@@ -173,24 +184,20 @@ impl Failed {
                         })
                         .collect(),
                     more: *more,
-                };
-                let given = request
-                    .given(input)
-                    .expect("the server refuses only an input the request has");
-                return Self {
-                    refused,
-                    message: offered.happened(&given),
-                    input: Some(given),
-                    offered: Some(offered),
-                };
+                })
             }
-            _ => (None, None),
+            Failure::Stale(input) => Said::Plain {
+                input: input.and_then(|input| request.given(input)),
+                message: failure_message(failure, request, invocation),
+            },
+            _ => Said::Plain {
+                input: None,
+                message: failure_message(failure, request, invocation),
+            },
         };
         Self {
-            refused,
-            input,
-            message: failure_message(failure, request, invocation),
-            offered,
+            refused: Self::reason(failure),
+            said,
         }
     }
 
@@ -213,12 +220,13 @@ impl Failed {
 
     /// Returns the message standard error carries.
     fn text(&self) -> String {
-        let (Some(offered), Some(given)) = (&self.offered, &self.input) else {
-            return self.message.clone();
+        let offered = match &self.said {
+            Said::Plain { message, .. } => return message.clone(),
+            Said::Ambiguous(offered) => offered,
         };
         let mut text = format!(
             "{}; each command below has one in its place:\n",
-            self.message
+            offered.happened()
         )
         .into_bytes();
         for (command, candidate) in &offered.commands {
@@ -226,7 +234,7 @@ impl Failed {
                 .expect("writing to a buffer does not fail");
         }
         if offered.more {
-            writeln!(text, "{}", offered.longer(given)).expect("writing to a buffer does not fail");
+            writeln!(text, "{}", offered.longer()).expect("writing to a buffer does not fail");
         }
         let mut text = String::from_utf8(text).expect("the CLI writes UTF-8");
         text.truncate(text.trim_end().len());
@@ -235,27 +243,29 @@ impl Failed {
 
     /// Returns the line `--json` prints on standard output.
     fn json(&self) -> Object {
-        let (Some(offered), Some(given)) = (&self.offered, &self.input) else {
-            return Object::default()
-                .with("refused", Some(self.refused))
-                .with("input", self.input.as_deref())
-                .with("message", Some(self.message.as_str()));
+        let refused = Object::default().with("refused", Some(self.refused));
+        let offered = match &self.said {
+            Said::Plain { input, message } => {
+                return refused
+                    .with("input", input.as_deref())
+                    .with("message", Some(message.as_str()));
+            }
+            Said::Ambiguous(offered) => offered,
         };
         let mut message = format!(
             "{}; each candidate's command has one in its place",
-            self.message
+            offered.happened()
         );
         if offered.more {
-            message = format!("{message}; {}", offered.longer(given));
+            message = format!("{message}; {}", offered.longer());
         }
         let candidates: Vec<_> = offered
             .commands
             .iter()
             .map(|(command, candidate)| render::candidate_json(command, candidate, offered.input))
             .collect();
-        Object::default()
-            .with("refused", Some(self.refused))
-            .with("input", Some(given.as_str()))
+        refused
+            .with("input", Some(offered.given.as_str()))
             .with("message", Some(message))
             .with("candidates", Some(candidates))
             .flag("more", offered.more)
@@ -263,32 +273,41 @@ impl Failed {
 }
 
 impl Offered {
-    /// Returns what the value could name, in the singular and in the
-    /// plural.
-    fn what(&self) -> (&'static str, &'static str) {
+    /// Returns what the value could name one of.
+    fn one(&self) -> &'static str {
         if self.input == Input::Entry {
-            ("entry", "entries")
+            "entry"
         } else {
-            ("session", "sessions")
+            "session"
         }
     }
 
-    /// Says that more than one session or entry starts with `given`.
-    fn happened(&self, given: &str) -> String {
-        format!(
-            "`{}` starts more than one {}",
-            render::escape(given, false),
-            self.what().0
-        )
+    /// Returns what the value could name more than one of.
+    fn many(&self) -> &'static str {
+        if self.input == Input::Entry {
+            "entries"
+        } else {
+            "sessions"
+        }
     }
 
-    /// Says that more start with `given` than are offered, and to give a
-    /// longer value.
-    fn longer(&self, given: &str) -> String {
+    /// Returns the value, escaped and quoted.
+    fn named(&self) -> String {
+        format!("`{}`", render::escape(&self.given, false))
+    }
+
+    /// Says that more than one session or entry starts with the value.
+    fn happened(&self) -> String {
+        format!("{} starts more than one {}", self.named(), self.one())
+    }
+
+    /// Says that more start with the value than are offered, and to give a
+    /// longer one.
+    fn longer(&self) -> String {
         format!(
-            "more {} start with `{}`; give a longer prefix",
-            self.what().1,
-            render::escape(given, false)
+            "more {} start with {}; give a longer prefix",
+            self.many(),
+            self.named()
         )
     }
 }
