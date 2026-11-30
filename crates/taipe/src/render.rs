@@ -592,6 +592,41 @@ mod tests {
     }
 
     #[test]
+    fn shown_entries_with_more_after_say_how_to_read_later() {
+        let shown = Shown {
+            stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
+            generation: 0,
+            entries: vec![
+                ShownEntry {
+                    named: true,
+                    ..shown_entry(4, vec![doc(0, "named", 0, 5)], None)
+                },
+                shown_entry(5, vec![doc(0, "after", 0, 5)], None),
+            ],
+            more_before: false,
+            more_after: true,
+        };
+        let text = rendered(|out| {
+            Entries {
+                shown: &shown,
+                invocation: &Invocation {
+                    program: "taipe".to_owned(),
+                    config: Some("/etc/taipe/q.toml".to_owned()),
+                },
+            }
+            .text(out)
+        });
+        assert!(
+            text.contains(&format!(
+                "-- later: taipe --config /etc/taipe/q.toml show {} -A 10",
+                reference(5)
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("-- earlier"), "{text}");
+    }
+
+    #[test]
     fn a_subagents_hit_and_doc_print_both_handles() {
         let subagent = Some(Printed("e9adc223".to_owned()));
         let page = Page {
