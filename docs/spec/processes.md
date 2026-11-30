@@ -592,18 +592,6 @@ order:
 - The ingest worker answers `DENIED` itself to a request whose topic is
   gone when it runs it.
 
-### The cursor key
-
-The query worker draws its cursor key, 32 bytes, from the kernel's random
-source when it starts, and holds it in memory alone: no channel, file,
-report or other process has it, and the starter hands the worker nothing
-for it. Its lanes share it. It draws a fresh nonce from the same source
-for each cursor it seals ([wire.md](wire.md#cursors)), and answers a
-search whose next cursor it cannot draw a nonce for as unavailable. A
-worker that cannot draw its key exits. A restart of the query group,
-whichever of its processes exits, gives the worker a new key, under which
-no cursor sealed before it opens.
-
 ### Denials
 
 For a request its ACL server answered with a denial voucher, a front
@@ -634,6 +622,18 @@ refusal the front gets at or after that time ends the connection with
 answered with a denial voucher or as unavailable at that time is still
 answered as before it; on the query listener it is answered as
 [wire.md](wire.md#lifetime) states.
+
+### The cursor key
+
+The query worker draws its cursor key, 32 bytes, from the kernel's random
+source when it starts, and holds it in memory alone: no channel, file,
+report or other process has it, and the starter hands the worker nothing
+for it. Its lanes share it. It draws a fresh nonce from the same source
+for each cursor it seals ([wire.md](wire.md#cursors)), and answers a
+search whose next cursor it cannot draw a nonce for as unavailable. A
+worker that cannot draw its key exits. A restart of the query group,
+whichever of its processes exits, gives the worker a new key, under which
+no cursor sealed before it opens.
 
 ## What a front keeps toward its worker
 
