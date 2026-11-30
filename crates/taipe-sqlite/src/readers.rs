@@ -144,7 +144,7 @@ mod tests {
 
     use taipe_core::index::conformance::{Lines, Words};
     use taipe_core::index::{
-        DocId, HandlePrefix, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers,
+        DocId, Finding, HandlePrefix, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers,
         SessionHandle, SessionRow, Step, SubagentHandle, SubagentRow, Verifiable, Verifier, Watch,
     };
     use taipe_core::log::conformance::{push, stream};
@@ -275,6 +275,28 @@ mod tests {
         );
         assert_eq!(reader.newest_of(s).unwrap(), index.newest_of(s).unwrap());
         assert_eq!(reader.newest_of(s).unwrap().id, DocId { lsn: Lsn(2), n: 0 });
+
+        index
+            .db
+            .conn
+            .execute_batch(
+                "INSERT INTO sessions (handle, harness, harness_id)
+                 VALUES (x'00000000000000000000000000000001', 'words', 'lost');
+                 INSERT INTO subagents (session, handle, harness_id)
+                 VALUES (last_insert_rowid(), x'00000000000000000000000000000002', 'lost');",
+            )
+            .unwrap();
+        let mut lost = [0; 16];
+        lost[15] = 1;
+        let mut lost_subagent = [0; 16];
+        lost_subagent[15] = 2;
+        assert_eq!(
+            verifier.rows(&reader).unwrap(),
+            [
+                Finding::UnnamedSession(SessionHandle(lost)),
+                Finding::UnnamedSubagent(SubagentHandle(lost_subagent)),
+            ]
+        );
     }
 
     #[test]
