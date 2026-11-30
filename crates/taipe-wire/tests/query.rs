@@ -353,6 +353,7 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
         len: 99,
         tool: ts.map(|_| "Bash".to_owned()),
         session: ts.map(|_| Printed("0d54d8fc".to_owned())),
+        opens_cursor: ts.is_none(),
     };
     for answer in [
         Answer::Stale(None),
@@ -874,6 +875,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
         len: u64::MAX,
         tool: Some(id),
         session: Some(Printed("f".repeat(HandlePrefix::MAX_DIGITS))),
+        opens_cursor: false,
     };
     let ambiguous = Answer::Ambiguous(Ambiguous {
         input: Input::ExcludedSession(MAX_LISTED - 1),

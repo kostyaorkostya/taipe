@@ -456,6 +456,7 @@ impl Wire for Candidate {
             len: self.len,
             tool: self.tool,
             session: self.session.map(|session| session.0),
+            opens_cursor: self.opens_cursor,
         }
     }
 
@@ -468,6 +469,7 @@ impl Wire for Candidate {
             len: candidate.len,
             tool: candidate.tool,
             session: candidate.session.map(Printed),
+            opens_cursor: candidate.opens_cursor,
         })
     }
 }
@@ -584,6 +586,7 @@ mod tests {
                     len: 1,
                     tool: None,
                     session: None,
+                    opens_cursor: true,
                 }],
                 more: true,
             },
@@ -597,6 +600,7 @@ mod tests {
                     len: 4,
                     tool: Some("Bash".to_owned()),
                     session: Some(Printed("0d54d8fc".to_owned())),
+                    opens_cursor: false,
                 }],
                 more: false,
             },
@@ -608,6 +612,12 @@ mod tests {
                 failure
             );
         }
+    }
+
+    #[test]
+    fn a_candidate_without_the_flag_does_not_open_the_cursor() {
+        let candidate = Candidate::from_wire(v1::Candidate::default()).unwrap();
+        assert!(!candidate.opens_cursor);
     }
 
     #[test]

@@ -1118,6 +1118,7 @@ pub fn an_entry_prefix_resolves_to_one_none_or_candidates(index: &mut dyn IndexW
         len: 301,
         tool: Some("Bash".to_owned()),
         session: Some(Printed(hex::encode(session.0)[..8].to_owned())),
+        opens_cursor: false,
     };
     let second = Candidate {
         handle: Printed(spelled(2)[..10].to_owned()),
@@ -1127,6 +1128,7 @@ pub fn an_entry_prefix_resolves_to_one_none_or_candidates(index: &mut dyn IndexW
         len: 6,
         tool: None,
         session: None,
+        opens_cursor: false,
     };
     assert_eq!(
         resolve(&spelled(1)[..9]),

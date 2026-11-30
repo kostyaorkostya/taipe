@@ -8,7 +8,8 @@ use super::rank::{Match, rank};
 use super::snippet::snippet;
 use super::{
     After, Ambiguous, Candidate, Cursor, CursorAd, CursorSeal, EntryRef, Hit, Input, Interrupt,
-    MAX_CANDIDATES, Order, Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SearchError, TimeKey,
+    MAX_CANDIDATES, Order, Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SealedCursor, SearchError,
+    TimeKey,
 };
 use crate::index::{
     Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
@@ -88,10 +89,12 @@ impl<'q> Plan<'q> {
     /// or one holding a NUL byte, has terms all too short to search for, or
     /// has both a cursor and a time range; if a session prefix names no
     /// session or more than one, the first in the order of the sessions,
-    /// then the excluded sessions; if its cursor does not open under the
-    /// search, is from another order or names a checkpoint `index` no
-    /// longer holds; if `index` fails or has no header; or if `interrupt`
-    /// has already stopped the search.
+    /// then the excluded sessions, offering for a prefix that names more
+    /// each session with which the cursor would page on if it is the one
+    /// prefix that fails; if its cursor does not open under the search, is
+    /// from another order or names a checkpoint `index` no longer holds; if
+    /// `index` fails or has no header; or if `interrupt` has stopped the
+    /// search.
     pub fn new(
         index: &'q dyn IndexRead,
         query: &'q Query,
@@ -101,36 +104,72 @@ impl<'q> Plan<'q> {
         query.check()?;
         interrupt.check()?;
         let filter = &query.filter;
-        let sessions: HashSet<SessionHandle> =
-            Self::resolve(index, &filter.sessions, Input::Session)?
-                .into_iter()
-                .collect();
-        let exclude_sessions: HashSet<SessionHandle> =
-            Self::resolve(index, &filter.exclude_sessions, Input::ExcludedSession)?
-                .into_iter()
-                .collect();
+        let kept = Self::resolve(index, &filter.sessions)?;
+        let dropped = Self::resolve(index, &filter.exclude_sessions)?;
         let header = index
             .header()?
             .ok_or_else(|| StorageError::new("the index has no header"))?;
-        let ad = CursorAd::new(header.topic, query, &sessions, &exclude_sessions);
         let order = match query.order {
             Order::Relevance if query.terms.is_empty() => Order::Newest,
             order => order,
         };
+        let sessions = Resolved::handles(&kept);
+        let exclude_sessions = Resolved::handles(&dropped);
+        let failed: Vec<(Input, &Resolved)> = (kept.iter().enumerate())
+            .map(|(at, resolved)| (Input::Session(at), resolved))
+            .chain(
+                (dropped.iter().enumerate())
+                    .map(|(at, resolved)| (Input::ExcludedSession(at), resolved)),
+            )
+            .filter(|(_, resolved)| !matches!(resolved, Resolved::One(_)))
+            .collect();
+        if let Some(&(input, first)) = failed.first() {
+            let Resolved::Many(several) = first else {
+                return Err(SearchError::UnknownSession(input));
+            };
+            let tried = query.after.as_ref().filter(|_| failed.len() == 1);
+            let candidates = several
+                .iter()
+                .take(MAX_CANDIDATES)
+                .map(|&session| {
+                    let opens_cursor = match tried {
+                        None => false,
+                        Some(sealed) => {
+                            interrupt.check()?;
+                            let (mut sessions, mut exclude_sessions) =
+                                (sessions.clone(), exclude_sessions.clone());
+                            match input {
+                                Input::Session(_) => sessions.insert(session),
+                                _ => exclude_sessions.insert(session),
+                            };
+                            let ad =
+                                CursorAd::new(header.topic, query, &sessions, &exclude_sessions);
+                            match Self::open(index, seal, sealed, &ad, order) {
+                                Ok(_) => true,
+                                Err(
+                                    SearchError::CursorUnopened
+                                    | SearchError::StaleCursor(_)
+                                    | SearchError::CursorOrder,
+                                ) => false,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    };
+                    Candidate::of(index, session, opens_cursor)
+                })
+                .collect::<Result<_, _>>()?;
+            return Err(SearchError::Ambiguous(Ambiguous {
+                input,
+                candidates,
+                more: several.len() > MAX_CANDIDATES,
+            }));
+        }
+        let ad = CursorAd::new(header.topic, query, &sessions, &exclude_sessions);
         let (at, after, time) = match &query.after {
             None => (index.position()?, None, filter.time.clone()),
             Some(sealed) => {
-                let cursor = seal.open(sealed, &ad).ok_or(SearchError::CursorUnopened)?;
-                let held = index.checkpoint_at_or_before(cursor.lsn)?;
-                if !cursor.matches(held) {
-                    return Err(SearchError::StaleCursor(cursor.lsn));
-                }
-                match (order, cursor.after) {
-                    (Order::Relevance, After::Rank(_))
-                    | (Order::Newest, After::Newest(_))
-                    | (Order::Oldest, After::Oldest(_)) => (held, Some(cursor.after), cursor.time),
-                    _ => return Err(SearchError::CursorOrder),
-                }
+                let (held, cursor) = Self::open(index, seal, sealed, &ad, order)?;
+                (held, Some(cursor.after), cursor.time)
             }
         };
         let mut terms = query.terms.clone();
@@ -319,41 +358,78 @@ impl<'q> Plan<'q> {
     }
 }
 
+/// What a session prefix of a search names.
+enum Resolved {
+    One(SessionHandle),
+    None,
+    /// The first sessions it names, in the order of their handles, one more
+    /// than a search offers at most.
+    Many(Vec<SessionHandle>),
+}
+
+impl Resolved {
+    /// Returns the sessions of the prefixes that name one.
+    fn handles(resolved: &[Self]) -> HashSet<SessionHandle> {
+        resolved
+            .iter()
+            .filter_map(|resolved| match resolved {
+                Self::One(session) => Some(*session),
+                Self::None | Self::Many(_) => None,
+            })
+            .collect()
+    }
+}
+
 impl Plan<'_> {
-    /// Resolves each of `prefixes` to the one session of `index` whose
-    /// handle starts with it, naming a prefix that fails by `input` of its
-    /// place.
+    /// Resolves each of `prefixes` against the sessions `index` holds.
     fn resolve(
         index: &dyn IndexRead,
         prefixes: &[HandlePrefix],
-        input: impl Fn(usize) -> Input,
-    ) -> Result<Vec<SessionHandle>, SearchError> {
+    ) -> Result<Vec<Resolved>, SearchError> {
         prefixes
             .iter()
-            .enumerate()
-            .map(
-                |(at, prefix)| match index.sessions_starting(prefix, MAX_CANDIDATES + 1)?[..] {
-                    [] => Err(SearchError::UnknownSession(input(at))),
-                    [only] => Ok(only),
-                    ref several => Err(SearchError::Ambiguous(Ambiguous {
-                        input: input(at),
-                        candidates: several
-                            .iter()
-                            .take(MAX_CANDIDATES)
-                            .map(|&session| Candidate::of(index, session))
-                            .collect::<Result<_, _>>()?,
-                        more: several.len() > MAX_CANDIDATES,
-                    })),
-                },
-            )
+            .map(|prefix| {
+                let sessions = index.sessions_starting(prefix, MAX_CANDIDATES + 1)?;
+                Ok(match sessions[..] {
+                    [] => Resolved::None,
+                    [only] => Resolved::One(only),
+                    _ => Resolved::Many(sessions),
+                })
+            })
             .collect()
+    }
+
+    /// Opens `sealed` with `seal` under `ad`, and returns the cursor with
+    /// the checkpoint of `index` it was made at.
+    fn open(
+        index: &dyn IndexRead,
+        seal: &dyn CursorSeal,
+        sealed: &SealedCursor,
+        ad: &CursorAd,
+        order: Order,
+    ) -> Result<(Checkpoint, Cursor), SearchError> {
+        let cursor = seal.open(sealed, ad).ok_or(SearchError::CursorUnopened)?;
+        let held = index.checkpoint_at_or_before(cursor.lsn)?;
+        if !cursor.matches(held) {
+            return Err(SearchError::StaleCursor(cursor.lsn));
+        }
+        match (order, cursor.after) {
+            (Order::Relevance, After::Rank(_))
+            | (Order::Newest, After::Newest(_))
+            | (Order::Oldest, After::Oldest(_)) => Ok((held, cursor)),
+            _ => Err(SearchError::CursorOrder),
+        }
     }
 }
 
 impl Candidate {
     /// Returns `session` as an ambiguous prefix offers it, by its newest
     /// doc.
-    fn of(index: &dyn IndexRead, session: SessionHandle) -> Result<Self, SearchError> {
+    fn of(
+        index: &dyn IndexRead,
+        session: SessionHandle,
+        opens_cursor: bool,
+    ) -> Result<Self, SearchError> {
         let newest = index.newest_of(session)?;
         Ok(Self {
             handle: index.printed_session(session)?,
@@ -363,6 +439,7 @@ impl Candidate {
             len: newest.text.len() as u64,
             tool: None,
             session: None,
+            opens_cursor,
         })
     }
 
@@ -396,6 +473,7 @@ impl Candidate {
                 .session
                 .map(|session| index.printed_session(session))
                 .transpose()?,
+            opens_cursor: false,
         })
     }
 

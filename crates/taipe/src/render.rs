@@ -130,7 +130,16 @@ pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) ->
             session: candidate.session.as_ref(),
             subagent: None,
         };
-        writeln!(out, "{}  {source}", escape(&candidate.handle.0, false))?;
+        let marker = if candidate.opens_cursor {
+            "  (the cursor's session: keeps --cursor)"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{}  {source}{marker}",
+            escape(&candidate.handle.0, false)
+        )?;
         let mut text = candidate.text.clone();
         if (text.len() as u64) < candidate.len {
             text.push('…');

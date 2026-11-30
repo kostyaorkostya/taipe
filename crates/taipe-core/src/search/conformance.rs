@@ -62,6 +62,11 @@ macro_rules! search_conformance {
             cursors_page_on_with_the_same_search,
             the_first_pages_time_range_holds,
             a_search_without_a_header_fails,
+            an_ambiguous_session_on_a_later_page_flags_the_cursors_session,
+            an_ambiguous_excluded_session_flags_the_cursors_session,
+            a_session_past_the_candidates_shown_is_not_flagged,
+            a_cursor_rewound_past_flags_no_session,
+            every_session_the_cursor_pages_on_with_is_flagged,
             an_interrupted_search_does_not_start,
             a_search_stops_once_interrupted,
             an_interrupted_search_leaves_nothing_behind,
@@ -744,6 +749,7 @@ pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchab
                 len: len as u64,
                 tool: None,
                 session: None,
+                opens_cursor: false,
             }
         );
     }
@@ -1408,6 +1414,221 @@ pub fn a_search_without_a_header_fails(index: &mut dyn Searchable) {
         index.search(&Query::default(), &PlainSeal, &Interrupt::NEVER),
         Err(SearchError::Storage(_))
     ));
+}
+
+/// What a search refused as ambiguous offers: the input it names, each
+/// session it offers with whether it is flagged, and whether there are more.
+fn offered(refused: Result<Page, SearchError>) -> (Input, Vec<(Printed, bool)>, bool) {
+    match refused {
+        Err(SearchError::Ambiguous(ambiguous)) => (
+            ambiguous.input,
+            ambiguous
+                .candidates
+                .into_iter()
+                .map(|candidate| (candidate.handle, candidate.opens_cursor))
+                .collect(),
+            ambiguous.more,
+        ),
+        other => panic!("not ambiguous: {other:?}"),
+    }
+}
+
+/// Returns the sessions of `offered` that are flagged.
+fn flagged(offered: &[(Printed, bool)]) -> Vec<Printed> {
+    offered
+        .iter()
+        .filter(|(_, flag)| *flag)
+        .map(|(handle, _)| handle.clone())
+        .collect()
+}
+
+/// Loads three docs of `first`, a session whose handle starts with `0` as
+/// no other's does, and three without a session, and returns the cursor
+/// of the first page of `query`, a doc a page.
+fn first_page_of(index: &mut dyn Searchable, first: &str, query: &Query) -> SealedCursor {
+    load(
+        index,
+        &[
+            dated(1, Some(1), Some(first), "event"),
+            dated(2, Some(2), None, "event"),
+            dated(3, Some(3), Some(first), "event"),
+            dated(4, Some(4), None, "event"),
+            dated(5, Some(5), Some(first), "event"),
+            dated(6, Some(6), None, "event"),
+        ],
+    );
+    first_cursor(
+        index,
+        &Query {
+            limit: 1,
+            ..query.clone()
+        },
+    )
+}
+
+/// Adds a doc of `session` past the docs [`first_page_of`] loads.
+fn add_session(index: &mut dyn Searchable, lsn: u64, session: &str) {
+    apply(index, lsn, [dated(lsn, Some(9), Some(session), "event")]);
+}
+
+fn zero() -> HandlePrefix {
+    "0".parse().unwrap()
+}
+
+pub fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session(index: &mut dyn Searchable) {
+    let pair = starting_with('0', 2, &[]);
+    let (first, second) = (&pair[0], &pair[1]);
+    let base = Query {
+        limit: 1,
+        ..sessions_query(vec![zero()], Vec::new())
+    };
+    let next = first_page_of(index, first, &base);
+    let named = Query {
+        limit: 1,
+        after: Some(next.clone()),
+        ..sessions_query(vec![whole(first)], Vec::new())
+    };
+    let rest = ranked_hits(index, &named);
+    assert_eq!(rest.len(), 2);
+    add_session(index, 7, second);
+    let search =
+        |index: &dyn Searchable, query: &Query| index.search(query, &PlainSeal, &Interrupt::NEVER);
+    let later = Query {
+        after: Some(next.clone()),
+        ..base.clone()
+    };
+    let (input, offered_later, more) = offered(search(index, &later));
+    assert_eq!((input, more), (Input::Session(0), false));
+    assert_eq!(offered_later.len(), 2);
+    let printed_first = index.printed_session(handle(first)).unwrap();
+    assert_eq!(
+        flagged(&offered_later),
+        std::slice::from_ref(&printed_first)
+    );
+    let in_place = Query {
+        filter: Filter {
+            sessions: vec![printed_first.0.parse().unwrap()],
+            ..Filter::default()
+        },
+        ..later.clone()
+    };
+    assert_eq!(ranked_hits(index, &in_place), rest);
+    let unflagged = |query: &Query| {
+        let (_, offered, _) = offered(search(index, query));
+        assert!(flagged(&offered).is_empty(), "{query:?}: {offered:?}");
+    };
+    unflagged(&base);
+    unflagged(&Query {
+        terms: vec!["event".to_owned()],
+        ..later.clone()
+    });
+    let mut edited = next.as_bytes().to_vec();
+    edited[0] ^= 1;
+    unflagged(&Query {
+        after: SealedCursor::new(edited.into()),
+        ..later.clone()
+    });
+    let unknown: HandlePrefix = "f".parse().unwrap();
+    for sessions in [vec![zero(), zero()], vec![zero(), unknown]] {
+        let twice = Query {
+            filter: Filter {
+                sessions,
+                ..Filter::default()
+            },
+            ..later.clone()
+        };
+        let (input, offered, _) = offered(search(index, &twice));
+        assert_eq!(input, Input::Session(0));
+        assert!(flagged(&offered).is_empty(), "{twice:?}");
+    }
+}
+
+pub fn an_ambiguous_excluded_session_flags_the_cursors_session(index: &mut dyn Searchable) {
+    let pair = starting_with('0', 2, &[]);
+    let base = Query {
+        limit: 1,
+        ..sessions_query(Vec::new(), vec![zero()])
+    };
+    let next = first_page_of(index, &pair[0], &base);
+    add_session(index, 7, &pair[1]);
+    let later = Query {
+        after: Some(next),
+        ..base
+    };
+    let (input, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    assert_eq!(input, Input::ExcludedSession(0));
+    let printed_first = index.printed_session(handle(&pair[0])).unwrap();
+    assert_eq!(flagged(&offered), [printed_first]);
+}
+
+pub fn a_session_past_the_candidates_shown_is_not_flagged(index: &mut dyn Searchable) {
+    let mut zeros = starting_with('0', MAX_CANDIDATES + 2, &[]);
+    zeros.sort_by_key(|name| handle(name));
+    let last = zeros.pop().unwrap();
+    let base = Query {
+        limit: 1,
+        ..sessions_query(vec![zero()], Vec::new())
+    };
+    let next = first_page_of(index, &last, &base);
+    for (lsn, name) in (7..).zip(&zeros) {
+        add_session(index, lsn, name);
+    }
+    let later = Query {
+        after: Some(next),
+        ..base
+    };
+    let (_, offered, more) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    assert!(more);
+    assert_eq!(offered.len(), MAX_CANDIDATES);
+    assert!(flagged(&offered).is_empty(), "{offered:?}");
+}
+
+pub fn a_cursor_rewound_past_flags_no_session(index: &mut dyn Searchable) {
+    let pair = starting_with('0', 2, &[]);
+    let base = Query {
+        limit: 1,
+        ..sessions_query(vec![zero()], Vec::new())
+    };
+    let next = first_page_of(index, &pair[0], &base);
+    index.rewind(Lsn(4)).unwrap();
+    let refolded: Vec<Digest> = (5..=7)
+        .map(|lsn| chain_of(&format!("{lsn:x}e"), '0'))
+        .collect();
+    apply_chains(
+        index,
+        &refolded,
+        [
+            dated(5, Some(5), Some(&pair[0]), "event"),
+            dated(7, Some(7), Some(&pair[1]), "event"),
+        ],
+    );
+    let later = Query {
+        after: Some(next),
+        ..base
+    };
+    let (_, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    assert_eq!(offered.len(), 2);
+    assert!(flagged(&offered).is_empty(), "{offered:?}");
+}
+
+pub fn every_session_the_cursor_pages_on_with_is_flagged(index: &mut dyn Searchable) {
+    let pair = starting_with('0', 2, &[]);
+    let (first, second) = (&pair[0], &pair[1]);
+    first_page_of(index, first, &Query::default());
+    add_session(index, 7, second);
+    add_session(index, 8, first);
+    let both = |third: HandlePrefix| Query {
+        limit: 1,
+        ..sessions_query(vec![whole(first), whole(second), third], Vec::new())
+    };
+    let next = first_cursor(index, &both(whole(first)));
+    let later = Query {
+        after: Some(next),
+        ..both(zero())
+    };
+    let (input, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    assert_eq!(input, Input::Session(2));
+    assert_eq!(flagged(&offered).len(), 2, "{offered:?}");
 }
 
 const MANY: u64 = 300;

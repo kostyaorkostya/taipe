@@ -1914,3 +1914,70 @@ fn a_search_with_a_cursor_and_a_time_range_is_invalid() {
         Err(Failure::Invalid(_))
     ));
 }
+
+#[test]
+fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_worker_seal() {
+    let first_digit = |session: &str| session_prefix(session, 1).to_string();
+    let names: Vec<String> = (0..).map(|i| format!("s{i}")).take(40).collect();
+    let pair: Vec<&String> = names
+        .iter()
+        .filter(|name| first_digit(name) == first_digit(&names[0]))
+        .take(2)
+        .collect();
+    let lines: Vec<String> = [pair[0], pair[0], pair[0], pair[1]]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("@{name} text {i} of {name}"))
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let log = || {
+        let mut log = MemoryLog::new(TOPIC);
+        fill(&mut log, &[("a", &lines)]);
+        log
+    };
+    let seal = worker_seal(9, false);
+    let base = Searching {
+        topic: TOPIC,
+        query: Query {
+            filter: Filter {
+                sessions: vec![session_prefix(pair[0], 1)],
+                ..Filter::default()
+            },
+            limit: 1,
+            ..Query::default()
+        },
+    };
+    let before = log();
+    let mut earlier = worker_over(log(), Some(index_of(&before, Lsn(3))));
+    let next = Worker::new(&mut earlier, &seal)
+        .search(
+            Searching {
+                query: base.query.clone(),
+                ..base
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap()
+        .next;
+    let mut readers = readers(&[("a", &lines)], true);
+    let later = Searching {
+        topic: TOPIC,
+        query: Query {
+            after: next,
+            ..base.query
+        },
+    };
+    let Err(Failure::Ambiguous {
+        input, candidates, ..
+    }) = Worker::new(&mut readers, &seal).search(later, &Interrupt::NEVER)
+    else {
+        panic!("the pair's first digit is ambiguous");
+    };
+    assert_eq!(input, Some(Input::Session(0)));
+    let flagged: Vec<String> = candidates
+        .into_iter()
+        .filter(|candidate| candidate.opens_cursor)
+        .map(|candidate| candidate.text)
+        .collect();
+    assert_eq!(flagged, [format!("text 2 of {}", pair[0])]);
+}

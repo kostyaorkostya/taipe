@@ -316,6 +316,9 @@ pub struct Candidate {
     pub tool: Option<String>,
     /// The doc's session, as printed; for an entry only.
     pub session: Option<Printed>,
+    /// Whether the search's cursor pages on with this session in place of
+    /// the refused prefix, which was the search's one input to fail.
+    pub opens_cursor: bool,
 }
 
 /// The last hit's place in a page's order.

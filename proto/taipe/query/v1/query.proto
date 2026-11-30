@@ -377,6 +377,11 @@ message Candidate {
   // An entry's doc's session handle as the server prints it; unset for a
   // session.
   optional string session = 7;
+  // The request carried a cursor, and the cursor pages on with this
+  // candidate's handle in place of the refused input. Only for a session
+  // candidate, and only when the refused input was the request's one
+  // failure.
+  bool opens_cursor = 8;
 }
 
 // Last message from either side; a connection that stops without one was

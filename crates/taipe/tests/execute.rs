@@ -595,6 +595,7 @@ fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
         len,
         tool: None,
         session: None,
+        opens_cursor: false,
     };
     let ambiguous = |more| Failure::Ambiguous {
         input: Some(Input::ExcludedSession(0)),
@@ -938,6 +939,7 @@ fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
         len: 100,
         tool: tool.map(str::to_owned),
         session: Some(Printed("0d54d8fc".to_owned())),
+        opens_cursor: false,
     };
     let ambiguous = Failure::Ambiguous {
         input: Some(Input::Entry),
@@ -961,4 +963,37 @@ fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
          \x20   \\u{1b}[31mred…\n\
          and more\n"
     );
+}
+
+#[test]
+fn the_session_a_cursor_pages_on_with_is_marked() {
+    let candidate = |handle: &str, opens_cursor| Candidate {
+        handle: Printed(handle.to_owned()),
+        ts: Some(Timestamp(1_700_000_000_000)),
+        kind: Kind::Prompt,
+        text: "text".to_owned(),
+        len: 4,
+        tool: None,
+        session: None,
+        opens_cursor,
+    };
+    let ambiguous = Failure::Ambiguous {
+        input: Some(Input::Session(0)),
+        candidates: vec![candidate("0d54d8fc", true), candidate("0d54d8fd", false)],
+        more: false,
+    };
+    let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
+    let token = token();
+    let ran = run(
+        &mut fake,
+        &["search", "refused", "--session", "0d", "--cursor", &token],
+    );
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    let marked: Vec<&str> = ran
+        .err
+        .lines()
+        .filter(|line| line.ends_with("(the cursor's session: keeps --cursor)"))
+        .collect();
+    assert_eq!(marked.len(), 1, "{}", ran.err);
+    assert!(marked[0].starts_with("0d54d8fc  "), "{}", ran.err);
 }
