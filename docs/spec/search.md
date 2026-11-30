@@ -414,11 +414,18 @@ What it promises beyond the help text:
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after a second. Every other
   failure, which it does not send again, is reported on standard error by
-  a message saying what to do next. Where that is to run a command other
-  than the same one again, the message ends with it, printed as above.
-  The message is the CLI's own for the failure's reason, with text from
-  the server only from a failure whose `Mac` verified
-  ([wire.md](wire.md)).
+  a message saying what happened and what to do next. Where that is to
+  run a command the CLI can build, other than the same one again, the
+  message ends with it, printed as above; an ambiguous value instead ends
+  with the commands it offers, each with its doc beneath. The message is
+  the CLI's own for the failure's reason, with text from the server only
+  from a failure whose `Mac` verified ([wire.md](wire.md)).
+- A request refused as denied, unsupported, invalid or for a reason the
+  CLI does not know, and a connection that fails or that the server ends
+  without an answer, other than as busy, name no command: the message
+  says to try again where the cause can pass (a connection that failed or
+  ended, a server shutting down), and otherwise to report it to the
+  operator.
 - A first page that ran past its search budget is told to narrow it with
   flags its command takes: more or longer terms, `--since`, `--kind` or
   `--tool` under `search`, `--kind` under `session`, and `--since` under
