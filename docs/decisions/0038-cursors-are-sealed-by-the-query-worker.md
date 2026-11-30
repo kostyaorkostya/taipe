@@ -51,8 +51,9 @@ plaintext holds the first page's time range, so later pages keep it.
   - a cursor from before a worker restart, which paged on, is stale, exit
     1;
   - terms, excluded terms, sessions, excluded sessions or tools given in
-    another order, an item other than a term given twice, and another
-    start of the same session page on, where the CLI refused them, exit 2;
+    another order, an item other than a term or a kind given twice, and
+    another start of the same session page on, where the CLI refused them,
+    exit 2;
   - `--cursor` with `--since` or `--until` is refused, exit 2, where it
     paged if the flags were the first page's and was refused, exit 2, if
     not.
