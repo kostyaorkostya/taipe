@@ -69,18 +69,18 @@ fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns `text`, a part of a doc's text from byte `start` of `len`, with
-/// `…` where the doc's text goes on.
-fn excerpt(start: u64, text: &str, len: u64) -> String {
-    let mut marked = String::new();
+/// Returns `text`, which shows bytes `start` to `stop` of a doc's text of
+/// `len` bytes, with `…` where the doc's text goes on.
+fn excerpt(text: &str, start: u64, stop: u64, len: u64) -> String {
+    let mut excerpt = String::new();
     if start > 0 {
-        marked.push('…');
+        excerpt.push('…');
     }
-    marked.push_str(text);
-    if end(start, text.len()) < len {
-        marked.push('…');
+    excerpt.push_str(text);
+    if stop < len {
+        excerpt.push('…');
     }
-    marked
+    excerpt
 }
 
 /// What produced a doc, as its header line says it.
@@ -172,7 +172,8 @@ pub fn candidate(out: &mut impl Write, command: &str, candidate: &Candidate) -> 
         session: candidate.session.as_ref(),
         ..Header::new(candidate.kind, candidate.ts)
     };
-    header.write(out, &excerpt(0, &candidate.text, candidate.len))
+    let text = &candidate.text;
+    header.write(out, &excerpt(text, 0, end(0, text.len()), candidate.len))
 }
 
 /// A page of a search, with the command that gives the next one.
@@ -231,11 +232,7 @@ fn end(start: u64, len: usize) -> u64 {
 /// doc's text.
 fn marked(hit: &Hit) -> String {
     let snippet = &hit.snippet;
-    let start = u64::try_from(snippet.start).unwrap_or(u64::MAX);
     let mut marked = String::new();
-    if start > 0 {
-        marked.push('…');
-    }
     let mut at = 0;
     for range in &snippet.matches {
         let (Some(before), Some(matched)) = (
@@ -248,10 +245,8 @@ fn marked(hit: &Hit) -> String {
         at = range.end;
     }
     marked.push_str(snippet.text.get(at..).unwrap_or_default());
-    if end(start, snippet.text.len()) < hit.len {
-        marked.push('…');
-    }
-    marked
+    let start = u64::try_from(snippet.start).unwrap_or(u64::MAX);
+    excerpt(&marked, start, end(start, snippet.text.len()), hit.len)
 }
 
 fn hit_json(hit: &Hit) -> Value {
@@ -315,7 +310,8 @@ impl Entries<'_> {
                 redacted: entry.redacted,
                 ..Header::from(doc)
             };
-            header.write(out, &excerpt(doc.start, &doc.text, doc.len))?;
+            let stop = end(doc.start, doc.text.len());
+            header.write(out, &excerpt(&doc.text, doc.start, stop, doc.len))?;
         }
         if let Some(more) = entry.more {
             let from = ["--from".to_owned(), Position(more).to_string()];
