@@ -408,9 +408,11 @@ What it promises beyond the help text:
 - JSON output (`--json`) is JSON Lines: each record, and each footer, is
   one JSON object on a line of its own. A record, in this output alone, is
   the object of a hit, of a doc `show` shows or of a session `sessions`
-  lists. Its strings carry text as it is,
-  with no escaping beyond JSON's, no match markers and no `…`. A key whose
-  value is absent or false is left out. Every command it prints, in a
+  lists. Each text, tool, handle and reference it carries is as it is,
+  with no escaping beyond JSON's, no match markers and no `…`; a
+  `message` is escaped as on standard error, and a command is quoted as
+  every printed command is. A key whose value is absent or false is left
+  out. Every command it prints, in a
   record, a footer or a refusal, carries `--json`, so that it answers in
   JSON too, and is otherwise the command human-readable output prints.
 - Under `search` and `session` each hit is a record, and under `show` each
