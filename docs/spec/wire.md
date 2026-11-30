@@ -469,9 +469,9 @@ little-endian (`Cursor` in `crates/taipe-core/src/search/cursor.rs`):
 | 0 | 8 | The LSN the first page was computed at, `u64` |
 | 8 | 8 | The first 8 bytes of the topic chain at that LSN |
 | 16 | 1 | The order the place is in: 0 by rank, 1 newest first, 2 oldest first |
-| 17 | 20 | For a rank, the number of hits on earlier pages, `u64`, then 12 zero bytes. For a time order, the last hit's time, `i64` milliseconds since the Unix epoch, its doc's LSN, `u64`, and its doc's place in its entry, `u32` |
+| 17 | 20 | For a rank, the number of hits on earlier pages, `u64`, then 12 zero bytes. For a time order, the last hit's time, `i64` milliseconds since the Unix epoch, the least `i64` for a doc without a time, its doc's LSN, `u64`, and its doc's place in its entry, `u32` |
 | 37 | 1 | 1 if the first page had a time range, 0 if not |
-| 38 | 16 | The time range's start and end, each `i64` milliseconds since the Unix epoch; 16 zero bytes without one |
+| 38 | 16 | The time range's start and end, each `i64` milliseconds since the Unix epoch, the least `i64` for an unset start and the greatest for an unset end; 16 zero bytes without one |
 
 The associated data is the 32 bytes of BLAKE3 key derivation with the
 context `taipe cursor v1` over these fields of the search, in this order.
