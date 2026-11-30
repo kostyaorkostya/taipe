@@ -56,3 +56,11 @@ unless the topic chain of an entry stored after the rollback begins with
 the same letters, in which case it names that entry once the index has
 folded it; before that the answer is stale, while the index is ahead of
 the log, or not indexed.
+
+## Update, 2026-11-30
+
+A cursor no longer carries the whole topic chain at its LSN, only its
+first 8 bytes, which are checked against the index's checkpoint there:
+the query worker seals the cursor, so a client cannot change it, and the
+prefix has only to tell that the index was rewound past the cursor
+([ADR 0038](0038-cursors-are-sealed-by-the-query-worker.md)).

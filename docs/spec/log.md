@@ -31,11 +31,14 @@ A power loss or kernel crash can roll back the newest commits
 ([storage.md](storage.md)), and their LSNs are then assigned again. An LSN
 alone therefore does not identify an entry outside the log's database.
 
-- Every checkpoint and cursor held outside the log's database carries the
-  topic chain at its LSN and is checked on use. A mismatch means the log
-  no longer agrees with what the holder saw. An entry reference holds only
-  a prefix of the topic chain at its entry, and the topic chain of the
-  checkpoint it resolves to is checked against the log's at its LSN.
+- Every checkpoint held outside the log's database carries the topic
+  chain at its LSN and is checked on use. A mismatch means the log no
+  longer agrees with what the holder saw. A cursor holds only the first 8
+  bytes of the topic chain at its LSN, checked against the index's
+  checkpoint there ([search.md](search.md#pages-and-cursors)). An entry
+  reference holds only a prefix of the topic chain at its entry, and the
+  topic chain of the checkpoint it resolves to is checked against the
+  log's at its LSN.
 - Agreement at LSN k implies agreement at every earlier LSN, so a holder
   with its own record of the topic chain at the LSNs it saw finds the last
   agreeing LSN by binary search.
