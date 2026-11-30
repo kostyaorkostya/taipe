@@ -1982,3 +1982,160 @@ fn a_stop_while_the_ingest_group_waits_to_restart_ends_at_once() {
         began.elapsed()
     );
 }
+
+/// Returns the cursor of the next-page command `out` ends with, and that
+/// command's words but the program's name.
+fn next_page(out: &str) -> (String, Vec<String>) {
+    let command = out
+        .lines()
+        .find_map(|line| line.strip_prefix("-- next page: taipe "))
+        .unwrap_or_else(|| panic!("no next page: {out}"));
+    let words: Vec<String> = command.split(' ').map(str::to_owned).collect();
+    let cursor = words.last().unwrap().clone();
+    (cursor, words)
+}
+
+#[compio::test]
+async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = Instant::now() + WITHIN;
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    cli(&socket, &["topic", "create", "work"]);
+    let writer: serde_json::Value = serde_json::from_str(&cli(
+        &socket,
+        &[
+            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
+        ],
+    ))
+    .unwrap();
+    let reader = cli(
+        &socket,
+        &[
+            "identity",
+            "issue",
+            "agent",
+            "--caps",
+            "read,search",
+            "--topic",
+            "work",
+        ],
+    );
+    let credential = dir.path().join("agent.json");
+    std::fs::write(&credential, reader).unwrap();
+    let private = <[u8; 32]>::from_hex(writer["private_key"].as_str().unwrap()).unwrap();
+    let mut collector = Collector::connect_as(&server, &private).await;
+    let mut head = log::Head::empty(0);
+    for (uuid, ts, text) in [
+        ("u-1", "2026-11-09T10:00:00Z", "build one"),
+        ("u-2", "2026-11-09T10:01:00Z", "build two"),
+        ("u-3", "2026-11-09T10:02:00Z", "build three"),
+    ] {
+        head = collector.append(head, &prompt(uuid, ts, text)).await;
+    }
+    collector.finish().await;
+    let address = server.address("query");
+    let mut dial = Polling(taipe::TcpDial {
+        server: address.to_string(),
+        addresses: vec![address],
+        credential: taipe_client::Credential::load(&credential).unwrap(),
+    });
+    let deadline = Instant::now() + WITHIN;
+    while !query_cli(&mut dial, &["search", "three"])
+        .1
+        .contains("three")
+    {
+        assert!(Instant::now() < deadline, "the last line was never indexed");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let run = |dial: &mut Polling, words: &[String]| {
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        query_cli(dial, &words)
+    };
+    let stale = "this cursor no longer works";
+
+    let since = ["--since", "2026-11-09T10:01Z"];
+    let (ok, first, err) = query_cli(
+        &mut dial,
+        &["search", "build", "--order", "oldest", "--limit", "1"]
+            .into_iter()
+            .chain(since)
+            .collect::<Vec<_>>(),
+    );
+    assert!(ok, "{err}");
+    assert!(first.contains("]] two"), "{first}");
+    let (cursor, words) = next_page(&first);
+    assert!(!words.iter().any(|word| word == "--since"), "{words:?}");
+    let (ok, second, err) = run(&mut dial, &words);
+    assert!(ok, "{err}");
+    assert!(second.contains("]] three"), "{second}");
+    let with_since: Vec<&str> = ["search", "build", "--order", "oldest", "--cursor", &cursor]
+        .into_iter()
+        .chain(since)
+        .collect();
+    let refused = taipe::args::parse("taipe", &with_since)
+        .unwrap()
+        .command
+        .request(jiff::Timestamp::now());
+    assert!(refused.is_err(), "{refused:?}");
+
+    let (ok, json, err) = query_cli(
+        &mut dial,
+        &[
+            "search", "build", "--order", "oldest", "--limit", "2", "--json", "--cursor", &cursor,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        json.contains("build three") && !json.contains("build one"),
+        "{json}"
+    );
+    let (ok, _, err) = query_cli(
+        &mut dial,
+        &["search", "two", "--order", "oldest", "--cursor", &cursor],
+    );
+    assert!(!ok && err.contains(stale), "{err}");
+    let mut edited: Vec<char> = cursor.chars().collect();
+    edited[40] = if edited[40] == 'A' { 'B' } else { 'A' };
+    let edited: String = edited.into_iter().collect();
+    let (ok, _, err) = query_cli(
+        &mut dial,
+        &["search", "build", "--order", "oldest", "--cursor", &edited],
+    );
+    assert!(!ok && err.contains(stale), "{err}");
+
+    let (ok, listed, err) = query_cli(&mut dial, &["sessions"]);
+    assert!(ok, "{err}");
+    let handle = listed
+        .split("  session ")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '\n']).next())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .to_owned();
+    let (ok, page, err) = query_cli(&mut dial, &["session", &handle[..3], "--limit", "1"]);
+    assert!(ok, "{err}");
+    let (cursor, _) = next_page(&page);
+    let (ok, page, err) = query_cli(
+        &mut dial,
+        &["session", &handle, "--limit", "1", "--cursor", &cursor],
+    );
+    assert!(ok, "{err}");
+    assert!(page.contains("build two"), "{page}");
+
+    signal(server.pid_of("query-worker"), Signal::KILL);
+    server.reported("restarting", 1);
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let (ok, _, err) = run(&mut dial, &words);
+        if err.contains(stale) {
+            assert!(!ok);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{ok} {err}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
