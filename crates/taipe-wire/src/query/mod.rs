@@ -149,8 +149,6 @@ pub enum Violation {
     UnknownBody,
     #[error("request {id} does not follow request {last}")]
     IdNotIncreasing { id: u64, last: u64 },
-    #[error("a digest is not 32 bytes")]
-    DigestLength,
     #[error("a required field is missing: {0}")]
     Missing(&'static str),
     #[error("kind {0} is not one this build knows")]

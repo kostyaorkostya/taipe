@@ -14,11 +14,11 @@ use taipe::args::parse;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
-use taipe_core::index::{DocId, Kind, Printed, Timestamp};
-use taipe_core::log::{Digest, Lsn};
+use taipe_core::index::{Kind, Printed, Timestamp};
+use taipe_core::log::Digest;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
-    Candidate, EntryRef, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
+    Candidate, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
 };
 use taipe_proto::query::v1::{
     self, QueryServerMessage, failure, query_response, query_server_message,
@@ -334,27 +334,13 @@ fn run(fake: &mut Fake, args: &[&str]) -> Ran {
         err: String::from_utf8(err).unwrap(),
     }
 }
-
-fn entry(lsn: u64) -> EntryRef {
-    EntryRef {
-        lsn: Lsn(lsn),
-        topic_chain: Digest::of(&lsn.to_le_bytes()),
-    }
-}
-
 fn reference(lsn: u64) -> String {
-    Printed::reference(&entry(lsn).topic_chain, []).0
+    Printed::reference(&Digest::of(&lsn.to_le_bytes()), []).0
 }
 
 fn hit(lsn: u64, text: &str) -> Hit {
     Hit {
-        doc: DocId {
-            lsn: Lsn(lsn),
-            n: 0,
-        },
-        entry: entry(lsn),
         reference: Printed(reference(lsn)),
-        text: Digest::of(text.as_bytes()),
         len: text.len() as u64,
         truncated: false,
         ts: Some(Timestamp(now().as_millisecond())),
@@ -362,8 +348,6 @@ fn hit(lsn: u64, text: &str) -> Hit {
         subagent: None,
         kind: Kind::ToolOutput,
         tool: Some("Bash".to_owned()),
-        call: None,
-        score: None,
         snippet: Snippet {
             text: text.to_owned(),
             start: 0,
@@ -377,11 +361,7 @@ fn cursor() -> SealedCursor {
 }
 
 fn page(hits: Vec<Hit>, next: Option<SealedCursor>) -> Page {
-    Page {
-        hits,
-        at: Lsn(9),
-        next,
-    }
+    Page { hits, next }
 }
 
 #[test]

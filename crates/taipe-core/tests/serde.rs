@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use taipe_core::index::{Checkpoint, DocId, Kind, Printed, Timestamp};
 use taipe_core::log::{Appended, Digest, Entry, Harness, Head, IdentityId, Kept, Lsn, StreamId};
 use taipe_core::search::{
-    After, Collapse, Cursor, EntryRef, Filter, Hit, MAX_CURSOR, Order, Page, Query, SealedCursor,
-    Snippet, TimeKey,
+    After, Collapse, Cursor, Filter, Hit, MAX_CURSOR, Order, Page, Query, SealedCursor, Snippet,
+    TimeKey,
 };
 
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
@@ -103,16 +103,9 @@ fn queries_survive_a_round_trip() {
 
 #[test]
 fn pages_survive_a_round_trip() {
-    let entry = EntryRef {
-        lsn: Lsn(3),
-        topic_chain: Digest::of(b"three"),
-    };
     let page = Page {
         hits: vec![Hit {
-            doc: DocId { lsn: Lsn(3), n: 0 },
-            entry,
             reference: Printed("zyxwvutsr".to_owned()),
-            text: Digest::of(b"text"),
             len: 4,
             truncated: true,
             ts: Some(Timestamp(-5)),
@@ -120,15 +113,12 @@ fn pages_survive_a_round_trip() {
             subagent: Some(Printed("e9adc2234b".to_owned())),
             kind: Kind::ToolCall,
             tool: Some("mcp__server__tool".to_owned()),
-            call: Some("toolu_01".to_owned()),
-            score: Some(0.75),
             snippet: Snippet {
                 text: "a connection refused".to_owned(),
                 start: 60,
                 matches: vec![2..12, 13..20],
             },
         }],
-        at: Lsn(12),
         next: Some(cursor(After::Rank(1))),
     };
     assert_eq!(round_trip(&page), page);

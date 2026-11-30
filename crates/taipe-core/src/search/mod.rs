@@ -28,10 +28,9 @@ pub use show::{
 
 pub use crate::index::TimeKey;
 use crate::index::{
-    DocId, HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp, UnknownName,
-    VariantArray,
+    HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp, UnknownName, VariantArray,
 };
-use crate::log::{Digest, Lsn, StorageError};
+use crate::log::{Lsn, StorageError};
 
 /// What implementations of [`Search`] share, so that they check, rank and
 /// page docs alike: a [`Plan`](backend::Plan) fed docs in a page's order.
@@ -69,7 +68,8 @@ pub const MAX_TERM_BYTES: usize = 256;
 pub const MAX_LISTED: usize = 32;
 /// Largest [`Query::limit`].
 pub const MAX_LIMIT: u16 = 40;
-/// Most matches [`Order::Relevance`] ranks: the newest by [`DocId`].
+/// Most matches [`Order::Relevance`] ranks: the newest by
+/// [`DocId`](crate::index::DocId).
 pub const RELEVANCE_CAP: usize = 2_000;
 /// Longest [`Snippet::text`], in bytes.
 pub const SNIPPET_BYTES: usize = 240;
@@ -168,15 +168,6 @@ fn check_lengths(
     }
 }
 
-/// An entry by its LSN and the topic chain at it, which tells whether the
-/// log or the index still holds the same entry there.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EntryRef {
-    pub lsn: Lsn,
-    pub topic_chain: Digest,
-}
-
 /// Narrows a query to docs that pass every non-empty part.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -231,8 +222,6 @@ pub enum Collapse {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Page {
     pub hits: Vec<Hit>,
-    /// The index position the page was computed at.
-    pub at: Lsn,
     /// Where the next page starts, if there are more hits.
     pub next: Option<SealedCursor>,
 }
@@ -240,12 +229,8 @@ pub struct Page {
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Hit {
-    pub doc: DocId,
-    pub entry: EntryRef,
     /// The entry's reference, as printed.
     pub reference: Printed,
-    /// Digest of the doc's text.
-    pub text: Digest,
     /// Length in bytes of the doc's text.
     pub len: u64,
     /// Whether the text comes from a stub and lacks the line's middle.
@@ -255,9 +240,6 @@ pub struct Hit {
     pub subagent: Option<Printed>,
     pub kind: Kind,
     pub tool: Option<String>,
-    pub call: Option<String>,
-    /// Under [`Order::Relevance`] with terms only.
-    pub score: Option<f32>,
     pub snippet: Snippet,
 }
 

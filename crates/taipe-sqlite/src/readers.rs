@@ -395,7 +395,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(page.hits.len(), 1);
-        assert_eq!(page.at, Lsn(2));
     }
 
     #[test]

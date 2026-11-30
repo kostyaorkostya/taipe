@@ -125,29 +125,14 @@ enum Kind {
   KIND_OTHER = 6;
 }
 
-// Names an entry by its LSN and the topic chain at it, which tells whether
-// the log or the index still holds the entry it was taken from.
-message EntryRef {
-  uint64 lsn = 1;
-  // 32 bytes.
-  bytes topic_chain = 2;
-}
-
 message SearchResponse {
   repeated Hit hits = 1;
-  // Index position the page was computed at.
-  uint64 at = 2;
   // Where the next page starts, sealed by the server, at most 128 bytes,
   // opaque to the client; empty when no hits are left.
   bytes next = 3;
 }
 
 message Hit {
-  EntryRef entry = 1;
-  // Which of the entry's docs, from 0, as `Doc.n` numbers them.
-  uint32 doc = 2;
-  // Digest of the doc's text, 32 bytes.
-  bytes text = 3;
   // Length in bytes of the doc's text.
   uint64 len = 4;
   // The text comes from a stub and lacks the line's middle.
@@ -161,10 +146,6 @@ message Hit {
   optional string subagent = 8;
   Kind kind = 9;
   optional string tool = 10;
-  // The tool invocation it makes or answers.
-  optional string call = 11;
-  // Set under `ORDER_RELEVANCE` with terms only.
-  optional float score = 12;
   Snippet snippet = 13;
   // The entry's reference as the server prints it, 8 to 64 of the letters
   // `z` to `k`, to send in `ShowRequest.entry`.

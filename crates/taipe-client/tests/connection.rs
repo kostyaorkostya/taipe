@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential, Error};
-use taipe_core::log::Lsn;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
 use taipe_wire::auth::ResponseKey;
@@ -46,7 +45,6 @@ fn answer(request: Request, queries: &mut QueryServer) {
     let answer = if search.query.terms == ["page"] {
         Ok(Page {
             hits: Vec::new(),
-            at: Lsn(3),
             next: None,
         })
     } else {
@@ -114,7 +112,13 @@ fn searches_in_turn_and_ends() {
     else {
         panic!("no page");
     };
-    assert_eq!(page.at, Lsn(3));
+    assert_eq!(
+        page,
+        Page {
+            hits: Vec::new(),
+            next: None
+        }
+    );
 
     connection.client().search(&search("other")).unwrap();
     assert_eq!(

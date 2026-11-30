@@ -80,7 +80,7 @@ impl<I: IndexRead> Search for GrepSearch<I> {
                 .expect("chosen docs were scanned");
             let entry = self.index.checkpoint_at_or_before(id.lsn)?;
             let reference = self.index.printed_entry(entry)?;
-            Ok((docs[at].clone(), entry.topic_chain, reference))
+            Ok((docs[at].clone(), reference))
         })
     }
 }

@@ -7,14 +7,14 @@ use super::matcher::Matcher;
 use super::rank::{Match, rank};
 use super::snippet::snippet;
 use super::{
-    After, Ambiguous, Candidate, Cursor, CursorAd, CursorSeal, EntryRef, Hit, Input, Interrupt,
+    After, Ambiguous, Candidate, Cursor, CursorAd, CursorSeal, Hit, Input, Interrupt,
     MAX_CANDIDATES, Order, Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SealedCursor, SearchError,
     TimeKey,
 };
 use crate::index::{
     Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
 };
-use crate::log::{Digest, Lsn, StorageError, TopicId};
+use crate::log::{Lsn, StorageError, TopicId};
 
 /// A query checked against the index it searches: where it reads the index,
 /// and how it decides doc by doc. Implementations of [`Search`] feed it docs
@@ -73,7 +73,7 @@ pub struct Scratch {
 
 /// The docs a page shows, in order, before they are read back.
 pub struct Chosen {
-    hits: Vec<(DocId, Option<f32>)>,
+    hits: Vec<DocId>,
     next: Option<After>,
 }
 
@@ -261,8 +261,8 @@ impl<'q> Plan<'q> {
         }
     }
 
-    /// Returns the page of `chosen`, reading each doc, the topic chain at its
-    /// entry and the entry's printed reference with `read`, printing its
+    /// Returns the page of `chosen`, reading each doc and its entry's
+    /// printed reference with `read`, printing its
     /// handles among those of the plan's index, and sealing its cursor.
     ///
     /// # Errors
@@ -272,14 +272,14 @@ impl<'q> Plan<'q> {
     pub fn page(
         &self,
         chosen: Chosen,
-        mut read: impl FnMut(DocId) -> Result<(Doc, Digest, Printed), SearchError>,
+        mut read: impl FnMut(DocId) -> Result<(Doc, Printed), SearchError>,
     ) -> Result<Page, SearchError> {
         let hits = chosen
             .hits
             .into_iter()
-            .map(|(id, score)| {
+            .map(|id| {
                 self.interrupt.check()?;
-                let (doc, topic_chain, reference) = read(id)?;
+                let (doc, reference) = read(id)?;
                 let session = doc
                     .session
                     .map(|session| self.index.printed_session(session))
@@ -289,13 +289,7 @@ impl<'q> Plan<'q> {
                     .map(|subagent| self.index.printed_subagent(subagent))
                     .transpose()?;
                 Ok(Hit {
-                    doc: doc.id,
-                    entry: EntryRef {
-                        lsn: doc.id.lsn,
-                        topic_chain,
-                    },
                     reference,
-                    text: Digest::of(doc.text.as_bytes()),
                     len: doc.text.len() as u64,
                     truncated: doc.truncated,
                     snippet: snippet(&doc.text, &self.matcher),
@@ -304,8 +298,6 @@ impl<'q> Plan<'q> {
                     subagent,
                     kind: doc.kind,
                     tool: doc.tool,
-                    call: doc.call,
-                    score,
                 })
             })
             .collect::<Result<_, SearchError>>()?;
@@ -316,11 +308,7 @@ impl<'q> Plan<'q> {
                 self.seal.seal(&cursor, &self.ad)
             })
             .transpose()?;
-        Ok(Page {
-            hits,
-            at: self.at.lsn,
-            next,
-        })
+        Ok(Page { hits, next })
     }
 
     /// Returns the length in characters of `doc`'s text if it passes, with
@@ -558,7 +546,7 @@ impl Ranked<'_> {
             .by_ref()
             .skip(shown)
             .take(self.plan.limit())
-            .map(|(i, score)| (self.candidates[i].key.doc, Some(score)))
+            .map(|(i, _)| self.candidates[i].key.doc)
             .collect();
         let more = ranked.next().is_some();
         Ok(Chosen {
@@ -637,7 +625,7 @@ impl Timeline<'_> {
             }
         });
         Chosen {
-            hits: self.hits.into_iter().map(|key| (key.doc, None)).collect(),
+            hits: self.hits.into_iter().map(|key| key.doc).collect(),
             next,
         }
     }

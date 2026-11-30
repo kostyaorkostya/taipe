@@ -13,9 +13,9 @@ use std::time::Instant;
 use std::collections::HashSet;
 
 use super::{
-    After, Ambiguous, Candidate, Collapse, Cursor, CursorAd, CursorSeal, Filter, Input, Interrupt,
-    MAX_CANDIDATES, MAX_CURSOR, Order, Page, PlainSeal, Query, SNIPPET_BYTES, SealedCursor, Search,
-    SearchError, TimeKey,
+    After, Ambiguous, Candidate, Collapse, Cursor, CursorAd, CursorSeal, Filter, Hit, Input,
+    Interrupt, MAX_CANDIDATES, MAX_CURSOR, Order, Page, PlainSeal, Query, SNIPPET_BYTES,
+    SealedCursor, Search, SearchError, TimeKey,
 };
 use crate::index::conformance::{
     HEADER, Parsed, apply, apply_chains, chain_of, checkpoint, doc, harness, letters,
@@ -157,8 +157,20 @@ fn unsealed(sealed: &SealedCursor) -> Cursor {
     Cursor::decode(plaintext).expect("a cursor")
 }
 
+/// Returns the LSN of the entry of `hit`, among the entries the suite
+/// makes with [`checkpoint`]'s topic chains.
+fn lsn_of(hit: &Hit) -> u64 {
+    (0..=MAX_LSN)
+        .find(|&lsn| letters(&checkpoint(lsn).topic_chain).starts_with(&hit.reference.0))
+        .expect("the reference of an entry the suite made")
+}
+
+/// Above the LSN of every entry the suite makes with [`checkpoint`]'s topic
+/// chains.
+const MAX_LSN: u64 = 1_000;
+
 fn lsns(page: &Page) -> Vec<u64> {
-    page.hits.iter().map(|hit| hit.doc.lsn.0).collect()
+    page.hits.iter().map(lsn_of).collect()
 }
 
 fn found(index: &dyn Searchable, query: &Query) -> Vec<u64> {
@@ -347,7 +359,6 @@ pub fn no_terms_lists_newest_first(index: &mut dyn Searchable) {
         .search(&Query::default(), &PlainSeal, &Interrupt::NEVER)
         .unwrap();
     assert_eq!(lsns(&page), [1, 3, 2]);
-    assert!(page.hits.iter().all(|hit| hit.score.is_none()));
 }
 
 pub fn filters_narrow(index: &mut dyn Searchable) {
@@ -484,10 +495,7 @@ pub fn relevance_ranks_and_pages(index: &mut dyn Searchable) {
     let all = index
         .search(&query(&["needle"]), &PlainSeal, &Interrupt::NEVER)
         .unwrap();
-    assert_eq!(lsns(&all)[0], 2);
-    assert_eq!(all.hits.len(), 4);
-    let scores: Vec<f32> = all.hits.iter().map(|hit| hit.score.unwrap()).collect();
-    assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+    assert_eq!(lsns(&all), [2, 5, 4, 1]);
     let paged = pages(
         index,
         &Query {
@@ -519,7 +527,7 @@ pub fn terms_in_any_order_rank_alike(index: &mut dyn Searchable) {
             let page = index
                 .search(&query, &PlainSeal, &Interrupt::NEVER)
                 .expect("search");
-            hits.extend(page.hits.iter().map(|hit| (hit.doc, hit.score)));
+            hits.extend(lsns(&page));
             match page.next {
                 Some(next) => query.after = Some(next),
                 None => return hits,
@@ -994,30 +1002,30 @@ pub fn crowded_references_print_one_letter_past_what_they_share(index: &mut dyn 
             &Interrupt::NEVER,
         )
         .unwrap();
-    let references: Vec<(u64, String)> = page
+    let references: Vec<&str> = page
         .hits
         .iter()
-        .map(|hit| (hit.doc.lsn.0, hit.reference.0.clone()))
+        .map(|hit| hit.reference.0.as_str())
         .collect();
     let spelled = |lsn: usize, len: usize| letters(&chains[lsn - 1])[..len].to_owned();
     assert_eq!(
         references,
         [
-            (1, spelled(1, 10)),
-            (2, spelled(2, 10)),
-            (3, spelled(3, 8)),
-            (5, spelled(5, 8)),
-            (7, spelled(7, 8)),
+            spelled(1, 10),
+            spelled(2, 10),
+            spelled(3, 8),
+            spelled(5, 8),
+            spelled(7, 8),
         ]
     );
-    for hit in &page.hits {
+    for (hit, lsn) in page.hits.iter().zip([1, 2, 3, 5, 7]) {
         assert_eq!(
             index
                 .resolve_entry(&hit.reference.0.parse().unwrap())
                 .unwrap(),
             EntryResolution::One(Checkpoint {
-                lsn: hit.entry.lsn,
-                topic_chain: hit.entry.topic_chain,
+                lsn: Lsn(lsn),
+                topic_chain: chains[usize::try_from(lsn).unwrap() - 1],
             }),
             "{}",
             hit.reference.0
@@ -1050,17 +1058,14 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
             &Interrupt::NEVER,
         )
         .unwrap();
-    assert_eq!(page.at, Lsn(5));
     let [first, second] = &page.hits[..] else {
         panic!("two hits, got {:?}", page.hits);
     };
-    assert_eq!(first.entry.lsn, Lsn(2));
-    assert_eq!(first.entry.topic_chain, checkpoint(2).topic_chain);
     assert_eq!(
         first.reference,
         Printed(letters(&checkpoint(2).topic_chain)[..8].to_owned())
     );
-    assert_eq!(first.text, Digest::of(b"run the tests"));
+    assert_eq!(first.len, 13);
     assert_eq!(first.ts, Some(Timestamp(7)));
     assert_eq!(
         first.session,
@@ -1071,7 +1076,10 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
     assert_eq!(first.tool.as_deref(), Some("Bash"));
     assert_eq!(first.snippet.text, "run the tests");
     assert_eq!(first.snippet.matches, [8..13]);
-    assert_eq!(second.entry.topic_chain, checkpoint(4).topic_chain);
+    assert_eq!(
+        second.reference,
+        Printed(letters(&checkpoint(4).topic_chain)[..8].to_owned())
+    );
     assert_eq!(second.kind, Kind::ToolOutput);
     assert_eq!(second.tool.as_deref(), Some("Bash"));
     assert_eq!(
@@ -1092,6 +1100,7 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
 pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
     load(index, &timeline());
     for order in [Order::Newest, Order::Relevance] {
+        let at = index.position().unwrap().lsn.0;
         let first = index
             .search(
                 &Query {
@@ -1103,7 +1112,6 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
                 &Interrupt::NEVER,
             )
             .unwrap();
-        let at = first.at.0;
         apply(index, at + 1, [dated(at + 1, Some(99), None, "event")]);
         let mut later = Query {
             order,
@@ -1112,21 +1120,15 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
             ..query(&["event"])
         };
         let rest = index.search(&later, &PlainSeal, &Interrupt::NEVER).unwrap();
-        assert_eq!(rest.at, first.at);
         assert_eq!(
             first.hits.len() + rest.hits.len(),
             usize::try_from(at).unwrap(),
             "{order:?}"
         );
-        assert!(rest.hits.iter().all(|hit| hit.doc.lsn.0 <= at));
+        assert!(lsns(&rest).iter().all(|&lsn| lsn <= at));
         later.after = None;
-        assert!(
-            index
-                .search(&later, &PlainSeal, &Interrupt::NEVER)
-                .unwrap()
-                .at
-                > first.at
-        );
+        let fresh = index.search(&later, &PlainSeal, &Interrupt::NEVER).unwrap();
+        assert!(lsns(&fresh).contains(&(at + 1)), "{order:?}");
     }
 }
 
@@ -1316,15 +1318,15 @@ pub fn cursors_belong_to_their_search(index: &mut dyn Searchable) {
     ));
 }
 
-/// Follows `query` page by page, returning its hits with their ranks.
-fn ranked_hits(index: &dyn Searchable, query: &Query) -> Vec<(DocId, Option<f32>)> {
+/// Follows `query` page by page, returning its hits' LSNs.
+fn ranked_hits(index: &dyn Searchable, query: &Query) -> Vec<u64> {
     let mut query = query.clone();
     let mut hits = Vec::new();
     loop {
         let page = index
             .search(&query, &PlainSeal, &Interrupt::NEVER)
             .expect("search");
-        hits.extend(page.hits.iter().map(|hit| (hit.doc, hit.score)));
+        hits.extend(lsns(&page));
         match page.next {
             Some(next) => query.after = Some(next),
             None => return hits,
@@ -1360,10 +1362,8 @@ pub fn cursors_page_on_with_the_same_search(index: &mut dyn Searchable) {
             ..base.clone()
         };
         change(&mut later);
-        let all: Vec<_> = first
-            .hits
-            .iter()
-            .map(|hit| (hit.doc, hit.score))
+        let all: Vec<_> = lsns(&first)
+            .into_iter()
             .chain(ranked_hits(index, &later))
             .collect();
         assert_eq!(all, expected, "{later:?}");

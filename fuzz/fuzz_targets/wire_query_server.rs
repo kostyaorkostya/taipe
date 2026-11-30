@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{IdentityId, Lsn, TopicId};
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
@@ -83,7 +83,6 @@ impl Reply {
         let answer = match self.method {
             Method::Search => Answer::Search(Page {
                 hits: Vec::new(),
-                at: Lsn(1),
                 next: None,
             }),
             _ => Answer::Show(Shown {

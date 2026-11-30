@@ -9,10 +9,9 @@ use std::process::{Command, Output};
 use std::thread;
 
 use taipe_client::testing::{self, Request};
-use taipe_core::index::{DocId, Kind, Printed, Timestamp};
-use taipe_core::log::{Digest, Lsn};
+use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::registry::PublicKey;
-use taipe_core::search::{EntryRef, Hit, Page, Snippet};
+use taipe_core::search::{Hit, Page, Snippet};
 use taipe_wire::noise::ServerKey;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe");
@@ -41,13 +40,7 @@ fn listen(text: &'static str) -> SocketAddr {
 
 fn page(text: &str) -> Page {
     let hit = Hit {
-        doc: DocId { lsn: Lsn(4), n: 0 },
-        entry: EntryRef {
-            lsn: Lsn(4),
-            topic_chain: Digest::of(b"four"),
-        },
         reference: Printed("zyxwvuts".to_owned()),
-        text: Digest::of(text.as_bytes()),
         len: text.len() as u64,
         truncated: false,
         ts: Some(Timestamp(0)),
@@ -55,8 +48,6 @@ fn page(text: &str) -> Page {
         subagent: None,
         kind: Kind::ToolOutput,
         tool: None,
-        call: None,
-        score: None,
         snippet: Snippet {
             text: text.to_owned(),
             start: 0,
@@ -65,7 +56,6 @@ fn page(text: &str) -> Page {
     };
     Page {
         hits: vec![hit],
-        at: Lsn(4),
         next: None,
     }
 }

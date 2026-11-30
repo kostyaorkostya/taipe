@@ -481,30 +481,19 @@ mod tests {
 
     use proptest::prelude::*;
     use serde_json::json;
-    use taipe_core::index::{DocId, Kind};
-    use taipe_core::log::{Digest, Lsn};
-    use taipe_core::search::{EntryRef, Snippet, TextPosition};
+    use taipe_core::index::Kind;
+    use taipe_core::log::Digest;
+    use taipe_core::search::{Snippet, TextPosition};
 
     use super::*;
     use crate::args::Command;
-
-    fn entry(lsn: u64) -> EntryRef {
-        EntryRef {
-            lsn: Lsn(lsn),
-            topic_chain: Digest::of(&lsn.to_le_bytes()),
-        }
-    }
-
     fn reference(lsn: u64) -> String {
-        Printed::reference(&entry(lsn).topic_chain, []).0
+        Printed::reference(&Digest::of(&lsn.to_le_bytes()), []).0
     }
 
     fn hit(text: &str) -> Hit {
         Hit {
-            doc: DocId { lsn: Lsn(4), n: 0 },
-            entry: entry(4),
             reference: Printed(reference(4)),
-            text: Digest::of(text.as_bytes()),
             len: 1000,
             truncated: false,
             ts: Some(Timestamp(1_762_689_600_000)),
@@ -512,8 +501,6 @@ mod tests {
             subagent: None,
             kind: Kind::ToolOutput,
             tool: Some("Bash".to_owned()),
-            call: None,
-            score: Some(0.5),
             snippet: Snippet {
                 text: text.to_owned(),
                 start: 10,
@@ -526,14 +513,12 @@ mod tests {
     /// tool or subagent.
     fn bare(lsn: u64, text: &str) -> Hit {
         Hit {
-            entry: entry(lsn),
             reference: Printed(reference(lsn)),
             len: text.len() as u64,
             ts: None,
             session: None,
             kind: Kind::Prompt,
             tool: None,
-            score: None,
             snippet: Snippet {
                 text: text.to_owned(),
                 start: 0,
@@ -559,11 +544,7 @@ mod tests {
     }
 
     fn text(hits: Vec<Hit>, args: &[&str], next_command: Option<&str>) -> String {
-        let page = Page {
-            hits,
-            at: Lsn(9),
-            next: None,
-        };
+        let page = Page { hits, next: None };
         rendered(|out| {
             Results {
                 page: &page,
@@ -877,11 +858,7 @@ mod tests {
     }
 
     fn json_page(hits: Vec<Hit>, args: &[&str], next: Option<&str>) -> Vec<Value> {
-        let page = Page {
-            hits,
-            at: Lsn(9),
-            next: None,
-        };
+        let page = Page { hits, next: None };
         lines(&rendered(|out| {
             Results {
                 page: &page,

@@ -1,12 +1,12 @@
 use bytes::Bytes;
 use taipe_core::index::{
-    DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
+    HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
 };
-use taipe_core::log::{Digest, IdentityId, Lsn, TopicId};
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::search::{
-    Ambiguous, Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_CANDIDATES, MAX_LIMIT,
-    MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc,
-    ShownEntry, Snippet, TextPosition,
+    Ambiguous, Candidate, Collapse, Filter, Hit, Input, MAX_CANDIDATES, MAX_LIMIT, MAX_LISTED,
+    MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry,
+    Snippet, TextPosition,
 };
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -140,13 +140,6 @@ fn connected() -> (QueryClient, QueryServer) {
     )
 }
 
-fn entry(lsn: u64) -> EntryRef {
-    EntryRef {
-        lsn: Lsn(lsn),
-        topic_chain: Digest::of(&lsn.to_le_bytes()),
-    }
-}
-
 fn args(query: Query) -> SearchArgs {
     SearchArgs { query }
 }
@@ -169,15 +162,9 @@ fn full_query() -> Query {
     }
 }
 
-fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
+fn hit(name: &str, snippet: &str, matches: usize) -> Hit {
     Hit {
-        doc: DocId {
-            lsn: Lsn(lsn),
-            n: 1,
-        },
-        entry: entry(lsn),
         reference: Printed("k".repeat(RefPrefix::MAX_LETTERS)),
-        text: Digest::of(snippet.as_bytes()),
         len: 1 << 20,
         truncated: true,
         ts: Some(Timestamp(i64::MIN)),
@@ -185,8 +172,6 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
         subagent: Some(Printed(name.to_owned())),
         kind: Kind::ToolCall,
         tool: Some(name.to_owned()),
-        call: Some(name.to_owned()),
-        score: Some(0.5),
         snippet: Snippet {
             text: snippet.to_owned(),
             start: usize::MAX >> 1,
@@ -198,7 +183,6 @@ fn hit(lsn: u64, name: &str, snippet: &str, matches: usize) -> Hit {
 fn page(hits: Vec<Hit>) -> Page {
     Page {
         hits,
-        at: Lsn(u64::MAX),
         next: SealedCursor::new(Bytes::from_static(&[u8::MAX; MAX_CURSOR])),
     }
 }
@@ -244,7 +228,7 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
         }
     );
 
-    let answered = page(vec![hit(3, "s-1", "a connection refused", 2)]);
+    let answered = page(vec![hit("s-1", "a connection refused", 2)]);
     answering(request).give(&mut server, Answer::Search(answered.clone()));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
@@ -766,7 +750,7 @@ fn an_answer_past_the_message_cap_is_not_authenticated() {
     client.search(&args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let huge = "x".repeat(MAX_MESSAGE);
-    let answer = Answer::Search(page(vec![hit(1, &huge, "s", 0)]));
+    let answer = Answer::Search(page(vec![hit(&huge, "s", 0)]));
     assert!(matches!(
         answering(requests.pop().unwrap()).authenticated(answer),
         Err(message::Error::TooLarge)
@@ -845,7 +829,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
 
     let snippet = "é".repeat(SNIPPET_BYTES / 2);
     let hits = Vec::from_fn(usize::from(MAX_LIMIT), |_| {
-        hit(u64::MAX, &id, &snippet, SNIPPET_BYTES / 2)
+        hit(&id, &snippet, SNIPPET_BYTES / 2)
     });
     let answer = answering(request)
         .authenticated(Answer::Search(page(hits)))
@@ -892,10 +876,7 @@ fn the_server_reads_no_more_while_its_answers_wait_to_be_sent() {
     let mut read = 0;
     while let Some(request) = server.next_request().unwrap() {
         read += 1;
-        answering(request).give(
-            &mut server,
-            Answer::Search(page(vec![hit(1, "s", &big, 0)])),
-        );
+        answering(request).give(&mut server, Answer::Search(page(vec![hit("s", &big, 0)])));
     }
     assert!(read < messages.len(), "read all {read} with nothing sent");
     assert!(!server.wants_input());
@@ -1092,7 +1073,7 @@ fn plain_failure(id: u64, reason: v1::failure::Reason) -> Vec<u8> {
 #[test]
 fn a_forged_answer_without_its_mac_is_never_acted_on() {
     for forged in [
-        Answer::Search(page(vec![hit(3, "s-1", "a connection refused", 2)])),
+        Answer::Search(page(vec![hit("s-1", "a connection refused", 2)])),
         Answer::Denied,
         Answer::Invalid("forged".to_owned()),
         Answer::NotIndexed,

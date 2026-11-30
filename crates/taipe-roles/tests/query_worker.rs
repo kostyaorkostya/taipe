@@ -455,7 +455,6 @@ fn search_finds_what_the_index_holds() {
         .unwrap();
     assert_eq!(page.hits.len(), 1);
     assert_eq!(page.hits[0].snippet.text, "alpha5");
-    assert_eq!(page.at, Lsn(13));
 }
 
 #[test]

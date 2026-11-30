@@ -8,7 +8,7 @@ use rusqlite::{Row, named_params};
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, Timestamp, match_expression,
 };
-use taipe_core::log::{Digest, Lsn, StorageError};
+use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
 use taipe_core::search::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
@@ -146,7 +146,7 @@ impl IndexDb {
         ranked.finish()
     }
 
-    fn hit(&self, id: DocId) -> Result<(Doc, Digest, Printed), SearchError> {
+    fn hit(&self, id: DocId) -> Result<(Doc, Printed), SearchError> {
         let (doc, topic_chain, crowded) = self
             .conn
             .prepare_cached(HIT)
@@ -172,7 +172,7 @@ impl IndexDb {
         } else {
             Printed::reference(&topic_chain, [])
         };
-        Ok((doc, topic_chain, reference))
+        Ok((doc, reference))
     }
 }
 

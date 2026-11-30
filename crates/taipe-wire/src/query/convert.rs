@@ -1,11 +1,10 @@
 //! The query protocol's messages to and from the core's types.
 
 use bytes::Bytes;
-use taipe_core::index::{DocId, HandlePrefix, Kind, Printed, Timestamp};
-use taipe_core::log::{Digest, Lsn};
+use taipe_core::index::{HandlePrefix, Kind, Printed, Timestamp};
 use taipe_core::search::{
-    Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query, SealedCursor,
-    Shown, ShownDoc, ShownEntry, Snippet, TextPosition,
+    Candidate, Collapse, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query, SealedCursor, Shown,
+    ShownDoc, ShownEntry, Snippet, TextPosition,
 };
 use taipe_proto::query::v1::{self, failure};
 
@@ -175,7 +174,6 @@ impl Wire for Page {
     fn into_wire(self) -> v1::SearchResponse {
         v1::SearchResponse {
             hits: self.hits.into_iter().map(Wire::into_wire).collect(),
-            at: self.at.0,
             next: self.next.map_or_else(Bytes::new, Wire::into_wire),
         }
     }
@@ -192,7 +190,6 @@ impl Wire for Page {
                 .into_iter()
                 .map(Hit::from_wire)
                 .collect::<Result<_, _>>()?,
-            at: Lsn(page.at),
             next,
         })
     }
@@ -203,10 +200,7 @@ impl Wire for Hit {
 
     fn into_wire(self) -> v1::Hit {
         v1::Hit {
-            entry: Some(self.entry.into_wire()),
             reference: self.reference.0,
-            doc: self.doc.n,
-            text: self.text.into_wire(),
             len: self.len,
             truncated: self.truncated,
             ts_ms: self.ts.map(|ts| ts.0),
@@ -214,8 +208,6 @@ impl Wire for Hit {
             subagent: self.subagent.map(|subagent| subagent.0),
             kind: self.kind.into_wire(),
             tool: self.tool,
-            call: self.call,
-            score: self.score,
             snippet: Some(v1::Snippet {
                 text: self.snippet.text,
                 start: self.snippet.start as u64,
@@ -231,20 +223,13 @@ impl Wire for Hit {
     }
 
     fn from_wire(hit: v1::Hit) -> Result<Self, Violation> {
-        let entry = EntryRef::from_wire(hit.entry.ok_or(Violation::Missing("Hit.entry"))?)?;
         let snippet = hit.snippet.ok_or(Violation::Missing("Hit.snippet"))?;
         let (pairs, rest) = snippet.matches.as_chunks::<2>();
         if !rest.is_empty() || pairs.iter().any(|[start, end]| start >= end) {
             return Err(Violation::Matches);
         }
         Ok(Self {
-            doc: DocId {
-                lsn: entry.lsn,
-                n: hit.doc,
-            },
-            entry,
             reference: Printed(hit.reference),
-            text: Digest::from_wire(hit.text)?,
             len: hit.len,
             truncated: hit.truncated,
             ts: hit.ts_ms.map(Timestamp),
@@ -252,8 +237,6 @@ impl Wire for Hit {
             subagent: hit.subagent.map(Printed),
             kind: Kind::from_wire(hit.kind).unwrap_or(Kind::Other),
             tool: hit.tool,
-            call: hit.call,
-            score: hit.score,
             snippet: Snippet {
                 text: snippet.text,
                 start: usize::try_from(snippet.start).unwrap_or(usize::MAX),
@@ -446,24 +429,6 @@ impl Wire for Candidate {
     }
 }
 
-impl Wire for EntryRef {
-    type Message = v1::EntryRef;
-
-    fn into_wire(self) -> v1::EntryRef {
-        v1::EntryRef {
-            lsn: self.lsn.0,
-            topic_chain: self.topic_chain.into_wire(),
-        }
-    }
-
-    fn from_wire(entry: v1::EntryRef) -> Result<Self, Violation> {
-        Ok(Self {
-            lsn: Lsn(entry.lsn),
-            topic_chain: Digest::from_wire(entry.topic_chain)?,
-        })
-    }
-}
-
 impl Wire for TextPosition {
     type Message = v1::TextPosition;
 
@@ -483,20 +448,6 @@ fn text_position(position: v1::TextPosition) -> TextPosition {
     TextPosition {
         doc: position.doc,
         offset: position.offset,
-    }
-}
-
-impl Wire for Digest {
-    type Message = Bytes;
-
-    fn into_wire(self) -> Bytes {
-        Bytes::copy_from_slice(self.as_bytes())
-    }
-
-    fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
-        <[u8; 32]>::try_from(&bytes[..])
-            .map(Self::from_bytes)
-            .map_err(|_| Violation::DigestLength)
     }
 }
 
