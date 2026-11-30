@@ -295,8 +295,9 @@ message Failure {
     // nothing was written to.
     REASON_NOT_INDEXED = 5;
     // The log or index no longer holds what the cursor saw, or no entry they
-    // both hold has a topic chain the entry reference is a prefix of, after
-    // a rollback or a rebuild, or the log changed while the server read it.
+    // both hold, with docs, has a topic chain the entry reference is a prefix
+    // of, after a rollback or a rebuild, or the log changed while the server
+    // read it.
     // Also answers a cursor from a search of another order, and an item of
     // `sessions` or `exclude_sessions` that no session the index holds starts
     // with.
