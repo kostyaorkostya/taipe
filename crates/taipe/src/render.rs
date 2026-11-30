@@ -102,32 +102,47 @@ fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns whether bytes `start` to `stop` of a doc's text of `len` bytes
-/// leave out some of its text before them, and some after them.
-fn left_out(start: u64, stop: u64, len: u64) -> (bool, bool) {
-    (start > 0, stop < len)
+/// Bytes `start` to `stop` of a doc's text of `len` bytes.
+struct Part {
+    start: u64,
+    stop: u64,
+    len: u64,
 }
 
-/// Returns whether bytes `start` to `stop` of a doc's text of `len` bytes
-/// are less than all of it.
-fn is_excerpt(start: u64, stop: u64, len: u64) -> bool {
-    let (before, after) = left_out(start, stop, len);
-    before || after
-}
+impl Part {
+    /// Returns the part of a doc's text of `len` bytes that `shown` is, from
+    /// byte `start`.
+    fn new(start: u64, shown: &str, len: u64) -> Self {
+        let stop = start.saturating_add(u64::try_from(shown.len()).unwrap_or(u64::MAX));
+        Self { start, stop, len }
+    }
 
-/// Returns `text`, which shows bytes `start` to `stop` of a doc's text of
-/// `len` bytes, with `…` where the doc's text goes on.
-fn excerpt(text: &str, start: u64, stop: u64, len: u64) -> String {
-    let (before, after) = left_out(start, stop, len);
-    let mut excerpt = String::new();
-    if before {
-        excerpt.push('…');
+    /// Returns whether the part leaves out some of the doc's text before
+    /// it, and some after it.
+    fn left_out(&self) -> (bool, bool) {
+        (self.start > 0, self.stop < self.len)
     }
-    excerpt.push_str(text);
-    if after {
-        excerpt.push('…');
+
+    /// Returns whether the part is less than all of the doc's text.
+    fn is_excerpt(&self) -> bool {
+        let (before, after) = self.left_out();
+        before || after
     }
-    excerpt
+
+    /// Returns `text`, which shows the part, with `…` where the doc's text
+    /// goes on.
+    fn excerpt(&self, text: &str) -> String {
+        let (before, after) = self.left_out();
+        let mut excerpt = String::new();
+        if before {
+            excerpt.push('…');
+        }
+        excerpt.push_str(text);
+        if after {
+            excerpt.push('…');
+        }
+        excerpt
+    }
 }
 
 /// What produced a doc, as its header line says it.
@@ -219,7 +234,7 @@ pub fn candidate(out: &mut impl Write, command: &str, offered: &Candidate) -> io
         ..Header::new(offered.kind, offered.ts)
     };
     let text = &offered.text;
-    header.write(out, &excerpt(text, 0, end(0, text.len()), offered.len))
+    header.write(out, &Part::new(0, text, offered.len).excerpt(text))
 }
 
 /// Returns a session or an entry an ambiguous prefix offers as JSON, with
@@ -239,7 +254,7 @@ pub fn candidate_json(command: &str, offered: &Candidate, input: Input) -> Value
     };
     head.with("time", offered.ts.map(rfc3339))
         .with("text", Some(text.as_str()))
-        .flag("excerpt", is_excerpt(0, end(0, text.len()), offered.len))
+        .flag("excerpt", Part::new(0, text, offered.len).is_excerpt())
         .with("command", Some(command))
         .into()
 }
@@ -272,7 +287,7 @@ impl Results<'_> {
                     header = Header::new(hit.kind, hit.ts);
                 }
             }
-            header.write(out, &marked(hit))?;
+            header.write(out, &Self::marked(hit))?;
         }
         if let Some(command) = &self.next_command {
             writeln!(out, "-- next: {command}")?;
@@ -283,8 +298,8 @@ impl Results<'_> {
     pub fn json(&self, out: &mut impl Write) -> io::Result<()> {
         for hit in &self.page.hits {
             let record = match self.listing {
-                Listing::Search(_) | Listing::Session(_) => hit_json(hit),
-                Listing::Sessions(_) => session_json(hit),
+                Listing::Search(_) | Listing::Session(_) => Self::hit_json(hit),
+                Listing::Sessions(_) => Self::session_json(hit),
             };
             record.write(out)?;
         }
@@ -296,71 +311,59 @@ impl Results<'_> {
         }
         Ok(())
     }
-}
 
-/// Returns `start + len`, the end of a part of a text, as far as it can.
-fn end(start: u64, len: usize) -> u64 {
-    start.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
-}
-
-/// Returns a hit's snippet with its matches marked, as an excerpt of its
-/// doc's text.
-fn marked(hit: &Hit) -> String {
-    let snippet = &hit.snippet;
-    let mut marked = String::new();
-    let mut at = 0;
-    for range in &snippet.matches {
-        let (Some(before), Some(matched)) = (
-            snippet.text.get(at..range.start),
-            snippet.text.get(range.clone()),
-        ) else {
-            break;
-        };
-        let _ = write!(marked, "{before}[[{matched}]]");
-        at = range.end;
+    /// Returns the part of its doc's text a hit's snippet shows.
+    fn part(hit: &Hit) -> Part {
+        let start = u64::try_from(hit.snippet.start).unwrap_or(u64::MAX);
+        Part::new(start, &hit.snippet.text, hit.len)
     }
-    marked.push_str(snippet.text.get(at..).unwrap_or_default());
-    let (start, stop) = span(hit);
-    excerpt(&marked, start, stop, hit.len)
-}
 
-/// Returns where a hit's snippet starts and stops in its doc's text.
-fn span(hit: &Hit) -> (u64, u64) {
-    let start = u64::try_from(hit.snippet.start).unwrap_or(u64::MAX);
-    (start, end(start, hit.snippet.text.len()))
-}
+    /// Returns a hit's snippet with its matches marked, as an excerpt of its
+    /// doc's text.
+    fn marked(hit: &Hit) -> String {
+        let snippet = &hit.snippet;
+        let mut marked = String::new();
+        let mut at = 0;
+        for range in &snippet.matches {
+            let (Some(before), Some(matched)) = (
+                snippet.text.get(at..range.start),
+                snippet.text.get(range.clone()),
+            ) else {
+                break;
+            };
+            let _ = write!(marked, "{before}[[{matched}]]");
+            at = range.end;
+        }
+        marked.push_str(snippet.text.get(at..).unwrap_or_default());
+        Self::part(hit).excerpt(&marked)
+    }
 
-/// Returns whether a hit's snippet is less than its doc's text.
-fn hit_is_excerpt(hit: &Hit) -> bool {
-    let (start, stop) = span(hit);
-    is_excerpt(start, stop, hit.len)
-}
+    fn hit_json(hit: &Hit) -> Object {
+        Object::default()
+            .with("ref", Some(hit.reference.0.as_str()))
+            .with("kind", Some(hit.kind.name()))
+            .with("tool", hit.tool.as_deref())
+            .printed("agent", hit.subagent.as_ref())
+            .printed("session", hit.session.as_ref())
+            .with("time", hit.ts.map(rfc3339))
+            .with("text", Some(hit.snippet.text.as_str()))
+            .flag("excerpt", Self::part(hit).is_excerpt())
+            .flag("cut", hit.truncated)
+    }
 
-fn hit_json(hit: &Hit) -> Object {
-    Object::default()
-        .with("ref", Some(hit.reference.0.as_str()))
-        .with("kind", Some(hit.kind.name()))
-        .with("tool", hit.tool.as_deref())
-        .printed("agent", hit.subagent.as_ref())
-        .printed("session", hit.session.as_ref())
-        .with("time", hit.ts.map(rfc3339))
-        .with("text", Some(hit.snippet.text.as_str()))
-        .flag("excerpt", hit_is_excerpt(hit))
-        .flag("cut", hit.truncated)
-}
-
-/// Returns a `sessions` record: a session by its newest doc, or a doc
-/// without a session by its reference.
-fn session_json(hit: &Hit) -> Object {
-    let named = match &hit.session {
-        Some(session) => Object::default().with("session", Some(session.0.as_str())),
-        None => Object::default().with("ref", Some(hit.reference.0.as_str())),
-    };
-    named
-        .with("kind", Some(hit.kind.name()))
-        .with("time", hit.ts.map(rfc3339))
-        .with("text", Some(hit.snippet.text.as_str()))
-        .flag("excerpt", hit_is_excerpt(hit))
+    /// Returns a `sessions` record: a session by its newest doc, or a doc
+    /// without a session by its reference.
+    fn session_json(hit: &Hit) -> Object {
+        let named = match &hit.session {
+            Some(session) => Object::default().with("session", Some(session.0.as_str())),
+            None => Object::default().with("ref", Some(hit.reference.0.as_str())),
+        };
+        named
+            .with("kind", Some(hit.kind.name()))
+            .with("time", hit.ts.map(rfc3339))
+            .with("text", Some(hit.snippet.text.as_str()))
+            .flag("excerpt", Self::part(hit).is_excerpt())
+    }
 }
 
 /// An entry and the entries around it, with the commands that show more.
@@ -429,8 +432,8 @@ impl Entries<'_> {
                 redacted: entry.redacted,
                 ..Header::from(doc)
             };
-            let stop = end(doc.start, doc.text.len());
-            header.write(out, &excerpt(&doc.text, doc.start, stop, doc.len))?;
+            let part = Part::new(doc.start, &doc.text, doc.len);
+            header.write(out, &part.excerpt(&doc.text))?;
         }
         if let Some(command) = self.continues(entry, false) {
             writeln!(out, "    -- continues: {command}")?;
@@ -448,7 +451,7 @@ impl Entries<'_> {
                 .expect("show shows only entries with docs");
             let docs = rest.iter().map(|doc| (doc, None));
             for (doc, continues) in docs.chain([(last, self.continues(entry, true))]) {
-                let stop = end(doc.start, doc.text.len());
+                let part = Part::new(doc.start, &doc.text, doc.len);
                 Object::default()
                     .with("ref", Some(entry.reference.0.as_str()))
                     .with("kind", Some(doc.kind.name()))
@@ -457,7 +460,7 @@ impl Entries<'_> {
                     .printed("session", doc.session.as_ref())
                     .with("time", doc.ts.map(rfc3339))
                     .with("text", Some(doc.text.as_str()))
-                    .flag("excerpt", is_excerpt(doc.start, stop, doc.len))
+                    .flag("excerpt", part.is_excerpt())
                     .flag("cut", entry.stub)
                     .flag("named", entry.named)
                     .flag("redacted", entry.redacted)
