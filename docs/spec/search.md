@@ -214,14 +214,17 @@ docs are never named, and never make another entry's reference longer.
 - A hit carries the entry reference of its entry, printed as [Entry
   references](#entry-references) states.
 - A hit carries its kind and tool, which is how it says what produced it,
-  its session and subagent as their printed handles, and the digest and
-  length of its doc's text. So do `show`'s docs.
+  its session and subagent as their printed handles, and the length of its
+  doc's text. So do `show`'s docs.
 - A hit's snippet is a window of the doc's text around the first place a
   term matched, cut at character boundaries, with the byte ranges that
   matched. One
   function, `crates/taipe-core/src/search/snippet.rs`, makes it for both
   implementations, so their output is identical. FTS5's `snippet()` is not
   used.
+- A page of hits and an answer of `show` carry nothing that the query CLI
+  neither prints nor uses to build a command
+  ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 
 ## Show
 
