@@ -59,8 +59,7 @@ fn rfc3339(ts: Timestamp) -> String {
     time(ts, "%Y-%m-%dT%H:%M:%S%.3fZ")
 }
 
-/// A line of JSON output: an object of the keys that have a value, false
-/// being none.
+/// A JSON object of the keys that have a value, false being none.
 #[derive(Default)]
 pub struct Object(Map<String, Value>);
 
@@ -78,6 +77,11 @@ impl Object {
         self.with(key, set.then_some(true))
     }
 
+    #[must_use]
+    fn printed(self, key: &str, printed: Option<&Printed>) -> Self {
+        self.with(key, printed.map(|printed| printed.0.as_str()))
+    }
+
     /// Writes the object as one line.
     pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{}", Value::Object(self.0))
@@ -90,10 +94,6 @@ impl From<Object> for Value {
     }
 }
 
-fn printed(printed: Option<&Printed>) -> Option<&str> {
-    printed.map(|printed| printed.0.as_str())
-}
-
 /// Writes `text` indented by `indent`, each of its lines escaped.
 fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
     for line in escape(text, true).split('\n') {
@@ -103,20 +103,28 @@ fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
 }
 
 /// Returns whether bytes `start` to `stop` of a doc's text of `len` bytes
+/// leave out some of its text before them, and some after them.
+fn left_out(start: u64, stop: u64, len: u64) -> (bool, bool) {
+    (start > 0, stop < len)
+}
+
+/// Returns whether bytes `start` to `stop` of a doc's text of `len` bytes
 /// are less than all of it.
 fn is_excerpt(start: u64, stop: u64, len: u64) -> bool {
-    start > 0 || stop < len
+    let (before, after) = left_out(start, stop, len);
+    before || after
 }
 
 /// Returns `text`, which shows bytes `start` to `stop` of a doc's text of
 /// `len` bytes, with `…` where the doc's text goes on.
 fn excerpt(text: &str, start: u64, stop: u64, len: u64) -> String {
+    let (before, after) = left_out(start, stop, len);
     let mut excerpt = String::new();
-    if start > 0 {
+    if before {
         excerpt.push('…');
     }
     excerpt.push_str(text);
-    if stop < len {
+    if after {
         excerpt.push('…');
     }
     excerpt
@@ -223,7 +231,7 @@ pub fn candidate_json(command: &str, offered: &Candidate, input: Input) -> Value
             .with("ref", Some(offered.handle.0.as_str()))
             .with("kind", Some(offered.kind.name()))
             .with("tool", offered.tool.as_deref())
-            .with("session", printed(offered.session.as_ref()))
+            .printed("session", offered.session.as_ref())
     } else {
         Object::default()
             .with("session", Some(offered.handle.0.as_str()))
@@ -312,14 +320,20 @@ fn marked(hit: &Hit) -> String {
         at = range.end;
     }
     marked.push_str(snippet.text.get(at..).unwrap_or_default());
-    let start = u64::try_from(snippet.start).unwrap_or(u64::MAX);
-    excerpt(&marked, start, end(start, snippet.text.len()), hit.len)
+    let (start, stop) = span(hit);
+    excerpt(&marked, start, stop, hit.len)
+}
+
+/// Returns where a hit's snippet starts and stops in its doc's text.
+fn span(hit: &Hit) -> (u64, u64) {
+    let start = u64::try_from(hit.snippet.start).unwrap_or(u64::MAX);
+    (start, end(start, hit.snippet.text.len()))
 }
 
 /// Returns whether a hit's snippet is less than its doc's text.
 fn hit_is_excerpt(hit: &Hit) -> bool {
-    let start = u64::try_from(hit.snippet.start).unwrap_or(u64::MAX);
-    is_excerpt(start, end(start, hit.snippet.text.len()), hit.len)
+    let (start, stop) = span(hit);
+    is_excerpt(start, stop, hit.len)
 }
 
 fn hit_json(hit: &Hit) -> Object {
@@ -327,8 +341,8 @@ fn hit_json(hit: &Hit) -> Object {
         .with("ref", Some(hit.reference.0.as_str()))
         .with("kind", Some(hit.kind.name()))
         .with("tool", hit.tool.as_deref())
-        .with("agent", printed(hit.subagent.as_ref()))
-        .with("session", printed(hit.session.as_ref()))
+        .printed("agent", hit.subagent.as_ref())
+        .printed("session", hit.session.as_ref())
         .with("time", hit.ts.map(rfc3339))
         .with("text", Some(hit.snippet.text.as_str()))
         .flag("excerpt", hit_is_excerpt(hit))
@@ -431,20 +445,19 @@ impl Entries<'_> {
     /// `continues`, then the commands that show more, if any.
     pub fn json(&self, out: &mut impl Write) -> io::Result<()> {
         for entry in &self.shown.entries {
-            let last = entry.docs.len().saturating_sub(1);
-            for (i, doc) in entry.docs.iter().enumerate() {
+            let (last, rest) = entry
+                .docs
+                .split_last()
+                .expect("show shows only entries with docs");
+            let docs = rest.iter().map(|doc| (doc, None));
+            for (doc, continues) in docs.chain([(last, self.continues(entry, true))]) {
                 let stop = end(doc.start, doc.text.len());
-                let continues = if i == last {
-                    self.continues(entry, true)
-                } else {
-                    None
-                };
                 Object::default()
                     .with("ref", Some(entry.reference.0.as_str()))
                     .with("kind", Some(doc.kind.name()))
                     .with("tool", doc.tool.as_deref())
-                    .with("agent", printed(doc.subagent.as_ref()))
-                    .with("session", printed(doc.session.as_ref()))
+                    .printed("agent", doc.subagent.as_ref())
+                    .printed("session", doc.session.as_ref())
                     .with("time", doc.ts.map(rfc3339))
                     .with("text", Some(doc.text.as_str()))
                     .flag("excerpt", is_excerpt(doc.start, stop, doc.len))
