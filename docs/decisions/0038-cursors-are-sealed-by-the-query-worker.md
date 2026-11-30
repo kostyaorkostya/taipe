@@ -34,10 +34,9 @@ plaintext holds the first page's time range, so later pages keep it.
   sealed before it stale. There is no version byte: no cursor outlives the
   build that sealed it.
 - The associated data takes the terms as a multiset and every other list
-  as a set, and the sessions as the handles they resolve to. So a search
-  ranks its terms in a fixed order whatever order they are given in, and
-  a cursor pages on under another limit, a list in another order, or a
-  longer start of the same session.
+  as a set, and the sessions as the handles they resolve to. So a cursor
+  pages on under another limit, terms or a list in another order, or a
+  longer start of the same session; terms in any order rank the same.
 - A request carries a cursor or a time range, not both, and the CLI
   refuses `--cursor` with `--since` or `--until`, exit 2. Its next-page
   command carries no time flags.
