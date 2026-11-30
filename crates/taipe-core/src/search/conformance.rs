@@ -192,6 +192,10 @@ fn pages(index: &dyn Searchable, query: &Query) -> Vec<Vec<u64>> {
             .search(&query, &PlainSeal, &Interrupt::NEVER)
             .expect("search");
         pages.push(lsns(&page));
+        assert!(
+            u64::try_from(pages.len()).unwrap() <= MAX_LSN,
+            "more pages than the suite makes entries"
+        );
         match page.next {
             Some(next) => query.after = Some(next),
             None => return pages,
@@ -518,21 +522,13 @@ pub fn terms_in_any_order_rank_alike(index: &mut dyn Searchable) {
     docs.push(text(102, "foo foo bar bar bar baz!"));
     load(index, &docs);
     let ranked = |terms: &[&str]| {
-        let mut query = Query {
-            limit: super::MAX_LIMIT,
-            ..query(terms)
-        };
-        let mut hits = Vec::new();
-        loop {
-            let page = index
-                .search(&query, &PlainSeal, &Interrupt::NEVER)
-                .expect("search");
-            hits.extend(lsns(&page));
-            match page.next {
-                Some(next) => query.after = Some(next),
-                None => return hits,
-            }
-        }
+        ranked_hits(
+            index,
+            &Query {
+                limit: super::MAX_LIMIT,
+                ..query(terms)
+            },
+        )
     };
     let ranked_in_order = ranked(&["foo", "bar", "baz"]);
     assert_eq!(ranked_in_order.len(), 102);
@@ -615,11 +611,13 @@ fn sessions_query(sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefi
 /// Returns `count` session names whose handles start with `digit`, none
 /// of them in `taken`.
 fn starting_with(digit: char, count: usize, taken: &[String]) -> Vec<String> {
-    (0..)
+    let names: Vec<String> = (0..10_000)
         .map(|i| format!("s{i}"))
         .filter(|name| hex::encode(handle(name).0).starts_with(digit) && !taken.contains(name))
         .take(count)
-        .collect()
+        .collect();
+    assert_eq!(names.len(), count, "too few handles start with {digit}");
+    names
 }
 
 /// Loads two docs for each of seven sessions whose handles start with `0`
@@ -1323,18 +1321,7 @@ pub fn cursors_belong_to_their_search(index: &mut dyn Searchable) {
 
 /// Follows `query` page by page, returning its hits' LSNs.
 fn ranked_hits(index: &dyn Searchable, query: &Query) -> Vec<u64> {
-    let mut query = query.clone();
-    let mut hits = Vec::new();
-    loop {
-        let page = index
-            .search(&query, &PlainSeal, &Interrupt::NEVER)
-            .expect("search");
-        hits.extend(lsns(&page));
-        match page.next {
-            Some(next) => query.after = Some(next),
-            None => return hits,
-        }
-    }
+    pages(index, query).concat()
 }
 
 pub fn cursors_page_on_with_the_same_search(index: &mut dyn Searchable) {
