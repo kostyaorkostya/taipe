@@ -448,8 +448,8 @@ What it promises beyond the help text:
   as printed, by a note that the first page's `--since` and `--until`, if
   it had any, are not carried.
 - A session start or entry reference refused as ambiguous is named, and
-  each session or entry offered follows on standard error as the agent's
-  command with the refused value replaced by it, on a line of its own,
+  each session or entry offered follows on standard error as a command
+  offered (below), on a line of its own,
   then the header and the text of its doc, indented and escaped as a
   hit's are: for a session, its newest doc's kind and time, as `sessions`
   prints it; for an entry, its first doc's kind, tool, printed session
