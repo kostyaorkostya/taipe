@@ -115,12 +115,13 @@ pub fn execute(
             paged,
             json,
         } => {
-            let later = args.query.after.is_some().then_some(Later {
+            let searched = Searched {
                 paged,
+                later: args.query.after.is_some(),
                 words: &words,
                 invocation,
-            });
-            ask(dial, &args, later.as_ref()).map(|page| {
+            };
+            ask(dial, &args, Some(&searched)).map(|page| {
                 let next = page
                     .next
                     .clone()
@@ -227,11 +228,12 @@ impl Ask for ShowArgs {
     }
 }
 
-/// What a refusal of a page past the first knows of the command that asked
-/// for it.
-struct Later<'a> {
+/// What a refusal of a search knows of the command that asked for it.
+struct Searched<'a> {
     paged: Paged,
-    /// The command's words but its cursor.
+    /// Whether the search carries a cursor.
+    later: bool,
+    /// The command's words but its cursor and time flags.
     words: &'a [String],
     invocation: &'a Invocation,
 }
@@ -246,11 +248,11 @@ enum Outcome<T> {
 
 /// Sends `request` on a connection of its own and returns its answer,
 /// asking again while the server is busy, and once if it is unavailable.
-/// `later` is set for a search that carries a cursor.
+/// `searched` is set for a search.
 fn ask<A: Ask>(
     dial: &mut impl Dial,
     request: &A,
-    later: Option<&Later<'_>>,
+    searched: Option<&Searched<'_>>,
 ) -> Result<A::Answer, Failed> {
     let mut waited = Duration::ZERO;
     let mut unavailable = false;
@@ -266,7 +268,7 @@ fn ask<A: Ask>(
                 UNAVAILABLE_WAIT
             }
             Outcome::Refused(failure) => {
-                return Err(Failed(failure_message(&failure, request, later)));
+                return Err(Failed(failure_message(&failure, request, searched)));
             }
             Outcome::Ended(reason) => return Err(Failed(end_message(reason))),
         };
@@ -290,10 +292,12 @@ fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>,
     let deadline = Instant::now() + ANSWER_WAIT;
     let lost = |error: taipe_client::Error| match error {
         taipe_client::Error::Expired => Failed(format!(
-            "{server} did not answer within {} s",
+            "{server} did not answer within {} s; try again",
             ANSWER_WAIT.as_secs()
         )),
-        error => Failed(format!("the connection to {server} failed: {error}")),
+        error => Failed(format!(
+            "the connection to {server} failed: {error}; try again"
+        )),
     };
     request
         .send(connection.client())
@@ -324,34 +328,43 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
              the server's query listener"
         )
     } else {
-        format!("cannot reach {server}: {error}")
+        format!("cannot reach {server}: {error}; try again")
     }
 }
 
-fn failure_message(failure: &Failure, request: &impl Ask, later: Option<&Later<'_>>) -> String {
+fn failure_message(
+    failure: &Failure,
+    request: &impl Ask,
+    searched: Option<&Searched<'_>>,
+) -> String {
     let given = |input: &Option<Input>| input.and_then(|input| request.given(input));
+    let later = searched.filter(|searched| searched.later);
     match failure {
         Failure::Stale(Some(Input::After)) if let Some(later) = later => stale_cursor(later),
         Failure::Deadline if let Some(later) = later => late_deadline(later.paged),
+        Failure::Deadline => match searched {
+            Some(searched) => first_deadline(searched.paged),
+            None => "the server could not show the entry in time; try again".to_owned(),
+        },
         Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
-                            topic is gone"
+                            topic is gone; report it to the operator"
             .to_owned(),
         Failure::Unavailable => {
             "the server cannot reach its storage, is restarting, or the topic has no log; try again \
              shortly, and report it to the operator if it lasts"
                 .to_owned()
         }
-        Failure::Unsupported => {
-            "the server does not know this request; it may be older than this CLI".to_owned()
-        }
-        Failure::Invalid(detail) => format!("invalid: {detail}"),
+        Failure::Unsupported => "the server does not know this request; it may be older than \
+                                 this CLI. Report it to the operator"
+            .to_owned(),
+        Failure::Invalid(detail) => format!("invalid: {detail}; report it to the operator"),
         Failure::NotIndexed => match request.given(Input::Entry) {
             Some(entry) => format!(
                 "the entry `{}` is not indexed yet; try again shortly",
                 render::escape(&entry, false)
             ),
             None => "the topic is not indexed yet: nothing was written to it, or the indexer \
-                     has not reached it"
+                     has not reached it; try again shortly"
                 .to_owned(),
         },
         Failure::Stale(Some(Input::Entry)) => match given(&Some(Input::Entry)) {
@@ -393,22 +406,19 @@ fn failure_message(failure: &Failure, request: &impl Ask, later: Option<&Later<'
             message.truncate(message.trim_end().len());
             message
         }
-        Failure::Deadline => "the search ran past its budget; narrow it with more or longer \
-                              terms, --since, --kind or --tool"
-            .to_owned(),
         Failure::Busy { retry_after_ms } => {
             format!("the server is busy; try again in {retry_after_ms} ms")
         }
-        Failure::Unspecified => {
-            "the server refused the request for a reason this CLI does not know".to_owned()
-        }
+        Failure::Unspecified => "the server refused the request for a reason this CLI does not \
+                                 know; report it to the operator"
+            .to_owned(),
     }
 }
 
 /// Says what to run once a page's cursor no longer works: the command's
 /// first page under `session`, which takes no time range; under the others
 /// the CLI no longer knows the first page's.
-fn stale_cursor(later: &Later<'_>) -> String {
+fn stale_cursor(later: &Searched<'_>) -> String {
     match later.paged {
         Paged::Session => format!(
             "this cursor no longer works; list the session again from its first page: {}",
@@ -422,30 +432,54 @@ fn stale_cursor(later: &Later<'_>) -> String {
     }
 }
 
+/// Returns flags that narrow what the command lists.
+fn narrowing(paged: Paged) -> &'static str {
+    match paged {
+        Paged::Search => "more or longer terms, --since, --kind or --tool",
+        Paged::Sessions => "--since",
+        Paged::Session => "--kind",
+    }
+}
+
+/// Says how to narrow a first page that ran past its budget.
+fn first_deadline(paged: Paged) -> String {
+    let what = match paged {
+        Paged::Search => "search",
+        Paged::Session | Paged::Sessions => "listing",
+    };
+    format!(
+        "the {what} ran past its budget; narrow it with {}",
+        narrowing(paged)
+    )
+}
+
 /// Says what to run once a page past the first ran past its budget: the
 /// same command, whose cursor still works, or a narrower first page.
 fn late_deadline(paged: Paged) -> String {
-    let narrower = match paged {
-        Paged::Search => {
-            "search again without --cursor, narrowed with more or longer terms, \
-                          --since, --kind or --tool"
-        }
-        Paged::Sessions => "list again without --cursor, narrowed with --since",
-        Paged::Session => "list again without --cursor, narrowed with --kind",
+    let again = match paged {
+        Paged::Search => "search again",
+        Paged::Session | Paged::Sessions => "list again",
     };
-    format!("this page ran past its budget; run the same command again, or {narrower}")
+    format!(
+        "this page ran past its budget; run the same command again, or {again} without \
+         --cursor, narrowed with {}",
+        narrowing(paged)
+    )
 }
 
 fn end_message(reason: Reason) -> String {
     match reason {
         Reason::Shutdown => "the server is shutting down; try again shortly".to_owned(),
-        Reason::Protocol => "the server says this CLI broke the protocol".to_owned(),
-        Reason::Idle => "the server closed the connection as idle".to_owned(),
+        Reason::Protocol => {
+            "the server says this CLI broke the protocol; report it to the operator".to_owned()
+        }
+        Reason::Idle => "the server closed the connection as idle; try again".to_owned(),
         Reason::Expired => {
             "the connection reached the end of its lifetime before the answer; try again".to_owned()
         }
         Reason::Done | Reason::Busy { .. } | Reason::Unspecified => {
-            "the server ended the connection without an answer".to_owned()
+            "the server ended the connection without an answer; report it to the operator"
+                .to_owned()
         }
     }
 }

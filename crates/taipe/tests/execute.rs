@@ -460,6 +460,7 @@ fn a_connection_cut_before_the_answer_fails_the_command() {
         "{}",
         ran.err
     );
+    assert!(ran.err.ends_with("; try again\n"), "{}", ran.err);
 }
 
 #[test]
@@ -509,22 +510,60 @@ fn an_unavailable_server_is_asked_again_once() {
 }
 
 #[test]
-fn each_failure_says_what_to_do() {
-    for (failure, says) in [
-        (Failure::Deadline, "--since"),
-        (Failure::NotIndexed, "not indexed"),
-        (Failure::Denied, "denied"),
-        (Failure::Stale(None), "search again"),
+fn each_failure_says_what_happened_and_what_to_do_next() {
+    for (failure, said) in [
+        (
+            Failure::NotIndexed,
+            "the topic is not indexed yet: nothing was written to it, or the indexer has not \
+             reached it; try again shortly\n",
+        ),
+        (
+            Failure::Denied,
+            "denied: this identity lacks the capability, is revoked, or its topic is gone; \
+             report it to the operator\n",
+        ),
         (
             Failure::Invalid("terms too short".to_owned()),
-            "terms too short",
+            "invalid: terms too short; report it to the operator\n",
+        ),
+        (
+            Failure::Stale(None),
+            "stale: the topic no longer holds what the cursor or reference names, after a \
+             rollback or a rebuild; search again\n",
         ),
     ] {
         let mut fake = Fake::new([Script::Search(Err(failure))]);
         let ran = run(&mut fake, &["search", "refused"]);
         assert_eq!(ran.code, ExitCode::FAILURE);
-        assert!(ran.err.contains(says), "{says}: {}", ran.err);
+        assert_eq!(ran.err, said);
         assert_eq!(ran.out, "");
+    }
+}
+
+#[test]
+fn a_connection_the_server_ends_says_whether_to_try_again() {
+    for (reason, said) in [
+        (
+            Reason::Protocol,
+            "the server says this CLI broke the protocol; report it to the operator\n",
+        ),
+        (
+            Reason::Idle,
+            "the server closed the connection as idle; try again\n",
+        ),
+        (
+            Reason::Done,
+            "the server ended the connection without an answer; report it to the operator\n",
+        ),
+        (
+            Reason::Shutdown,
+            "the server is shutting down; try again shortly\n",
+        ),
+    ] {
+        let mut fake = Fake::new([Script::End(reason)]);
+        let ran = run(&mut fake, &["search", "refused"]);
+        assert_eq!(ran.code, ExitCode::FAILURE);
+        assert_eq!(ran.err, said, "{reason:?}");
     }
 }
 
@@ -744,13 +783,31 @@ fn a_later_page_past_its_budget_advises_nothing_its_cursor_refuses() {
 }
 
 #[test]
-fn a_search_past_its_budget_is_told_to_narrow_it_and_nothing_else() {
-    let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
-    let ran = run(&mut fake, &["search", "refused"]);
+fn a_first_page_past_its_budget_is_told_to_narrow_it_with_flags_its_command_takes() {
+    for (args, said) in [
+        (
+            &["search", "refused"][..],
+            "the search ran past its budget; narrow it with more or longer terms, --since, \
+             --kind or --tool\n",
+        ),
+        (
+            &["session", "0d54"],
+            "the listing ran past its budget; narrow it with --kind\n",
+        ),
+        (
+            &["sessions"],
+            "the listing ran past its budget; narrow it with --since\n",
+        ),
+    ] {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Deadline))]);
+        let ran = run(&mut fake, args);
+        assert_eq!(ran.err, said, "{args:?}");
+    }
+    let mut fake = Fake::new([Script::Show(Err(Failure::Deadline))]);
+    let ran = run(&mut fake, &["show", "zyxwvuts"]);
     assert_eq!(
         ran.err,
-        "the search ran past its budget; narrow it with more or longer terms, --since, --kind \
-         or --tool\n"
+        "the server could not show the entry in time; try again\n"
     );
 }
 
@@ -877,10 +934,10 @@ fn an_unsupported_request_sent_without_a_mac_prints_the_clis_text() {
     let mut fake = Fake::new([Script::Raw(failed(failure::Reason::Unsupported))]);
     let ran = run(&mut fake, &["search", "newer"]);
     assert_eq!(ran.code, ExitCode::FAILURE);
-    assert!(
-        ran.err.contains("does not know this request"),
-        "{}",
-        ran.err
+    assert_eq!(
+        ran.err,
+        "the server does not know this request; it may be older than this CLI. Report it to \
+         the operator\n"
     );
 }
 
@@ -920,13 +977,6 @@ fn a_show_refused_for_its_reference_names_it_and_what_to_do() {
         assert_eq!(ran.code, ExitCode::FAILURE);
         assert_eq!(ran.err, said);
     }
-    let mut fake = Fake::new([Script::Search(Err(Failure::NotIndexed))]);
-    let ran = run(&mut fake, &["search", "refused"]);
-    assert!(
-        ran.err.contains("the topic is not indexed yet"),
-        "{}",
-        ran.err
-    );
 }
 
 #[test]
