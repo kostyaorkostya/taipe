@@ -256,42 +256,34 @@ impl Printed {
     /// nearest of `others`, at most all of it.
     #[must_use]
     pub fn reference(chain: &Digest, others: impl IntoIterator<Item = Digest>) -> Self {
-        let letters = RefPrefix::spell(chain);
-        let shared = others
-            .into_iter()
-            .filter(|other| other != chain)
-            .map(|other| {
-                RefPrefix::spell(&other)
-                    .bytes()
-                    .zip(letters.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-        let len = (shared + 1).clamp(Self::MIN_LEN, RefPrefix::MAX_LETTERS);
-        Self(letters[..len].to_owned())
+        Self::shortest(
+            RefPrefix::spell(chain),
+            others.into_iter().map(|other| RefPrefix::spell(&other)),
+        )
     }
 
     /// Prints `handle` in lowercase hex: [`Self::MIN_LEN`] digits, or one
     /// more than it shares with the nearest of `others`, at most all of it.
     #[must_use]
     pub fn handle(handle: &[u8; 16], others: impl IntoIterator<Item = [u8; 16]>) -> Self {
-        let digits = hex::encode(handle);
+        Self::shortest(hex::encode(handle), others.into_iter().map(hex::encode))
+    }
+
+    fn shortest(mut spelled: String, others: impl Iterator<Item = String>) -> Self {
         let shared = others
-            .into_iter()
-            .filter(|other| other != handle)
+            .filter(|other| *other != spelled)
             .map(|other| {
-                hex::encode(other)
+                other
                     .bytes()
-                    .zip(digits.bytes())
+                    .zip(spelled.bytes())
                     .take_while(|(a, b)| a == b)
                     .count()
             })
             .max()
             .unwrap_or(0);
-        let len = (shared + 1).clamp(Self::MIN_LEN, HandlePrefix::MAX_DIGITS);
-        Self(digits[..len].to_owned())
+        let len = (shared + 1).clamp(Self::MIN_LEN, spelled.len());
+        spelled.truncate(len);
+        Self(spelled)
     }
 }
 
