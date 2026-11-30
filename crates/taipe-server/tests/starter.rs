@@ -2059,16 +2059,21 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     let stale = "this cursor no longer works";
 
     let since = ["--since", "2026-11-09T10:01Z"];
-    let (ok, first, err) = query_cli(
-        &mut dial,
-        &["search", "build", "--order", "oldest", "--limit", "1"]
-            .into_iter()
-            .chain(since)
-            .collect::<Vec<_>>(),
-    );
+    let first_page: Vec<&str> = ["search", "build", "--order", "oldest", "--limit", "1"]
+        .into_iter()
+        .chain(since)
+        .collect();
+    let (ok, first, err) = query_cli(&mut dial, &first_page);
     assert!(ok, "{err}");
     assert!(first.contains("]] two"), "{first}");
     let (cursor, words) = next_page(&first);
+    let (ok, again, err) = query_cli(&mut dial, &first_page);
+    assert!(ok, "{err}");
+    assert_ne!(
+        next_page(&again).0,
+        cursor,
+        "one page's cursors share a nonce"
+    );
     assert!(!words.iter().any(|word| word == "--since"), "{words:?}");
     let (ok, second, err) = run(&mut dial, &words);
     assert!(ok, "{err}");
