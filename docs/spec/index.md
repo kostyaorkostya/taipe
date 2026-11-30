@@ -51,8 +51,8 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   its line.
 - A session, subagent, tool or call id longer than 128 bytes
   (`MAX_ID_BYTES`) is cut at a character boundary, for every harness
-  alike, so that what a doc names stays small whatever a record claims.
-  Handles are derived from the ids as cut.
+  alike, so that a doc's ids, and the tool an answer carries, stay small
+  whatever a record claims. Handles are derived from the ids as cut.
 
 ### Session and subagent handles
 
