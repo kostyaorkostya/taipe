@@ -11,7 +11,8 @@ const RECENCY_WEIGHT: f64 = 0.2;
 pub(super) struct Match<'a> {
     pub key: TimeKey,
     pub session: Option<SessionHandle>,
-    /// Non-overlapping occurrences of each term, in the query's order.
+    /// Non-overlapping occurrences of each term, the terms sorted by their
+    /// bytes.
     pub tf: &'a [u32],
     pub chars: usize,
 }
