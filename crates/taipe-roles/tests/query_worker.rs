@@ -1651,6 +1651,85 @@ fn show_refuses_a_place_outside_the_entrys_text() {
     assert_eq!(texts(&shown), ["llo"]);
 }
 
+/// Makes one doc of every line, with a call id of 100 bytes.
+struct Called;
+
+impl Parser for Called {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        let Kept::Whole(bytes) = &entry.kept else {
+            panic!("only whole lines");
+        };
+        out.push(DocRef {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Record(arena.alloc_str(&entry.lsn.0.to_string())),
+            ts: None,
+            harness: &entry.harness,
+            session: None,
+            agent: None,
+            kind: Kind::ToolCall,
+            tool: None,
+            call: Some(arena.alloc_str(&"c".repeat(100))),
+            text: std::str::from_utf8(bytes).unwrap().trim_end(),
+            truncated: false,
+        });
+    }
+}
+
+#[test]
+fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
+    let mut log = MemoryLog::new(TOPIC);
+    let (x, y) = ("x".repeat(40_000), "y".repeat(5_000));
+    let lines = Vec::from_fn(8, |n| format!("{}\n", if n == 0 { &x } else { &y }));
+    push(&mut log, &stream(1, &"p".repeat(1_000)), "called", &lines);
+    let named = reference(&log, 1)[..8].to_owned();
+    let mut index = MemoryIndex::new();
+    let indexer = Indexer::new(
+        Parsers::new(1).with(Harness::from("called"), Box::new(Called)),
+        ReadLimit::entries(4),
+    );
+    indexer.recover(&log, &mut index).unwrap();
+    while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
+    let mut readers = worker_over(log, Some(index));
+    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let counted_for_entry_and_doc = 128 + 128;
+    let mut budget = SHOW_BYTES - 64 - ENTRY_BYTES;
+    let mut context = Vec::new();
+    while budget > counted_for_entry_and_doc + named.len() {
+        let limit = budget.min(CONTEXT_BYTES);
+        context.push(limit - counted_for_entry_and_doc - named.len());
+        budget -= limit;
+    }
+    for from in [
+        None,
+        Some(TextPosition {
+            doc: 0,
+            offset: 1_000,
+        }),
+    ] {
+        let shown = worker
+            .show(Showing {
+                from,
+                ..show(&named, 0, MAX_CONTEXT)
+            })
+            .unwrap();
+        let lengths: Vec<usize> = (shown.entries.iter())
+            .map(|entry| {
+                assert_eq!(entry.reference.0.len(), named.len());
+                entry.docs[0].text.len()
+            })
+            .collect();
+        assert_eq!(
+            lengths[0],
+            ENTRY_BYTES - counted_for_entry_and_doc - named.len(),
+            "{from:?}"
+        );
+        assert_eq!(lengths[1..], context, "{from:?}");
+    }
+}
+
 /// Makes 256 docs of every line, each with ids of the longest kept.
 struct Many;
 
