@@ -452,7 +452,8 @@ What it promises beyond the help text:
   hit's are: for a session, its
   newest doc's kind and time, as `sessions` prints it; for an entry, its
   first doc's kind, tool, printed session handle and time. The text is
-  the start the server sent, ending with `…` if the doc's text is longer.
+  the beginning of the doc's text the server sent, ending with `…` if the
+  doc's text is longer.
   If more sessions or entries start with the value than are offered, a
   last line says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
