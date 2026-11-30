@@ -132,6 +132,7 @@ pub fn execute(
                 });
                 let results = Results {
                     page: &page,
+                    paged,
                     next,
                     next_command,
                 };

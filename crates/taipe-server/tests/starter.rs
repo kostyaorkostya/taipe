@@ -1486,16 +1486,15 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     }
     let (ok, found, err) = query_cli(&mut dial, &["search", "zigbuild", "refused"]);
     assert!(ok, "{err}");
-    let first = found.lines().next().unwrap();
-    assert!(
-        first.contains("prompt  2026-11-09T10:01:00Z  session "),
-        "{found}"
-    );
-    let handle = first
-        .split("  session ")
-        .nth(1)
-        .and_then(|rest| rest.split(' ').next())
-        .unwrap();
+    let lines: Vec<&str> = found.lines().collect();
+    assert_eq!(lines.len(), 3, "{found}");
+    let named = lines[0]
+        .strip_prefix("1. ")
+        .unwrap_or_else(|| panic!("{found}"));
+    let handle = lines[1]
+        .strip_prefix("    prompt · ")
+        .and_then(|rest| rest.strip_suffix(" · 2026-11-09 10:01Z"))
+        .unwrap_or_else(|| panic!("{found}"));
     assert_eq!(handle.len(), 8, "{found}");
     assert!(
         handle
@@ -1507,9 +1506,7 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         found.contains("[[zigbuild]] says connection [[refused]]"),
         "{found}"
     );
-    assert!(found.contains("-- 1 hit"), "{found}");
 
-    let named = first.split(' ').next().unwrap();
     let (ok, shown, err) = query_cli(&mut dial, &["show", named, "-C", "1"]);
     assert!(ok, "{err}");
     let texts: Vec<&str> = shown
@@ -1988,7 +1985,7 @@ fn a_stop_while_the_ingest_group_waits_to_restart_ends_at_once() {
 fn next_page(out: &str) -> (String, Vec<String>) {
     let command = out
         .lines()
-        .find_map(|line| line.strip_prefix("-- next page: taipe "))
+        .find_map(|line| line.strip_prefix("-- next: taipe "))
         .unwrap_or_else(|| panic!("no next page: {out}"));
     let words: Vec<String> = command.split(' ').map(str::to_owned).collect();
     let cursor = words.last().unwrap().clone();
@@ -2122,9 +2119,8 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     let (ok, listed, err) = query_cli(&mut dial, &["sessions"]);
     assert!(ok, "{err}");
     let handle = listed
-        .split("  session ")
-        .nth(1)
-        .and_then(|rest| rest.split([' ', '\n']).next())
+        .lines()
+        .next()
         .unwrap_or_else(|| panic!("{listed}"))
         .to_owned();
     let (ok, page, err) = query_cli(&mut dial, &["session", &handle[..3], "--limit", "1"]);

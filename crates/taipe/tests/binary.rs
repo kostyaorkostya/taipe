@@ -107,7 +107,7 @@ fn searches_from_its_configuration_under_its_sandbox() {
     );
     assert!(output.status.success(), "{err}");
     assert!(out.contains("connection refused"), "{out}");
-    assert!(out.contains("-- 1 hit"), "{out}");
+    assert!(out.starts_with("1. "), "{out}");
 }
 
 #[test]

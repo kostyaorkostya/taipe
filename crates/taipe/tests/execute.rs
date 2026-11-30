@@ -347,7 +347,7 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
     let next = first
         .out
         .lines()
-        .find_map(|line| line.strip_prefix("-- next page: "))
+        .find_map(|line| line.strip_prefix("-- next: "))
         .expect("a next page");
     let words: Vec<&str> = next.split(' ').collect();
     assert_eq!(
@@ -368,7 +368,7 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
 
     let second = run(&mut fake, &words[1..]);
     assert_eq!(second.code, ExitCode::SUCCESS, "{}", second.err);
-    assert!(!second.out.contains("-- next page"));
+    assert!(!second.out.contains("-- next"));
     let read = fake.read();
     let [Seen::Search(first), Seen::Search(second)] = &read[..] else {
         panic!("{read:?}");
@@ -612,10 +612,10 @@ fn an_ambiguous_session_lists_the_sessions_it_could_name_escaped() {
     assert_eq!(
         ran.err,
         "`0d` starts more than one session:\n\
-         0d54d8fc  prompt  2023-11-14T22:13:20Z\n\
+         0d54d8fc  prompt · 2023-11-14 22:13Z\n\
          \x20   first\n\
          \x20   \\u{1b}[31mred…\n\
-         0d54d8fd  prompt  2023-11-14T22:13:20Z\n\
+         0d54d8fd  prompt · 2023-11-14 22:13Z\n\
          \x20   whole\n\
          and more\n"
     );
@@ -955,10 +955,10 @@ fn an_ambiguous_reference_lists_the_entries_it_could_name_escaped() {
     assert_eq!(
         ran.err,
         "`zyxwvuts` starts more than one entry:\n\
-         zyxwvutsr  tool_call Bash  2023-11-14T22:13:20Z  session 0d54d8fc\n\
+         zyxwvutsr  tool_call Bash · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20   ls\n\
          \x20   \\u{1b}[31mred…\n\
-         zyxwvutsq  tool_call  2023-11-14T22:13:20Z  session 0d54d8fc\n\
+         zyxwvutsq  tool_call · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20   ls\n\
          \x20   \\u{1b}[31mred…\n\
          and more\n"

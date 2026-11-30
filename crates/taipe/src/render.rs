@@ -12,6 +12,7 @@ use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::search::{Candidate, Hit, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
 
 use crate::Invocation;
+use crate::args::Paged;
 use crate::token::{Position, Text};
 
 /// Returns whether `c` is a control, other than tab and, in `lines`,
@@ -47,15 +48,17 @@ pub fn escape(text: &str, lines: bool) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-fn time(ts: Timestamp) -> String {
-    jiff::Timestamp::from_millisecond(ts.0).map_or_else(
-        |_| ts.0.to_string(),
-        |at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    )
+/// Writes `ts` in UTC as `format` says, or as its milliseconds if no date
+/// holds it.
+fn time(ts: Timestamp, format: &str) -> String {
+    jiff::Timestamp::from_millisecond(ts.0)
+        .map_or_else(|_| ts.0.to_string(), |at| at.strftime(format).to_string())
 }
 
 fn time_json(ts: Option<Timestamp>) -> Value {
-    ts.map_or(Value::Null, |ts| Value::String(time(ts)))
+    ts.map_or(Value::Null, |ts| {
+        Value::String(time(ts, "%Y-%m-%dT%H:%M:%SZ"))
+    })
 }
 
 /// Writes `text` indented by `indent`, each of its lines escaped.
@@ -66,53 +69,94 @@ fn block(out: &mut impl Write, indent: &str, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// What produced a hit or a doc, as its header line says it.
-struct Source<'a> {
+/// Returns `text`, a part of a doc's text from byte `start` of `len`, with
+/// `…` where the doc's text goes on.
+fn excerpt(start: u64, text: &str, len: u64) -> String {
+    let mut marked = String::new();
+    if start > 0 {
+        marked.push('…');
+    }
+    marked.push_str(text);
+    if end(start, text.len()) < len {
+        marked.push('…');
+    }
+    marked
+}
+
+/// What produced a doc, as its header line says it.
+struct Header<'a> {
     kind: Kind,
     tool: Option<&'a str>,
-    ts: Option<Timestamp>,
     session: Option<&'a Printed>,
+    ts: Option<Timestamp>,
     subagent: Option<&'a Printed>,
+    cut: bool,
+    redacted: bool,
 }
 
-impl<'a> From<&'a Hit> for Source<'a> {
+impl Header<'_> {
+    fn new(kind: Kind, ts: Option<Timestamp>) -> Self {
+        Self {
+            kind,
+            tool: None,
+            session: None,
+            ts,
+            subagent: None,
+            cut: false,
+            redacted: false,
+        }
+    }
+
+    /// Writes the header, then `text` beneath it.
+    fn write(&self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        writeln!(out, "    {self}")?;
+        block(out, "        ", text)
+    }
+}
+
+impl<'a> From<&'a Hit> for Header<'a> {
     fn from(hit: &'a Hit) -> Self {
         Self {
-            kind: hit.kind,
             tool: hit.tool.as_deref(),
-            ts: hit.ts,
             session: hit.session.as_ref(),
             subagent: hit.subagent.as_ref(),
+            cut: hit.truncated,
+            ..Self::new(hit.kind, hit.ts)
         }
     }
 }
 
-impl<'a> From<&'a ShownDoc> for Source<'a> {
+impl<'a> From<&'a ShownDoc> for Header<'a> {
     fn from(doc: &'a ShownDoc) -> Self {
         Self {
-            kind: doc.kind,
             tool: doc.tool.as_deref(),
-            ts: doc.ts,
             session: doc.session.as_ref(),
             subagent: doc.subagent.as_ref(),
+            ..Self::new(doc.kind, doc.ts)
         }
     }
 }
 
-impl fmt::Display for Source<'_> {
+impl fmt::Display for Header<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.kind.name())?;
         if let Some(tool) = self.tool {
             write!(f, " {}", escape(tool, false))?;
         }
-        if let Some(ts) = self.ts {
-            write!(f, "  {}", time(ts))?;
-        }
         if let Some(session) = self.session {
-            write!(f, "  session {}", escape(&session.0, false))?;
+            write!(f, " · {}", escape(&session.0, false))?;
+        }
+        if let Some(ts) = self.ts {
+            write!(f, " · {}", time(ts, "%Y-%m-%d %H:%MZ"))?;
         }
         if let Some(subagent) = self.subagent {
-            write!(f, "  agent {}", escape(&subagent.0, false))?;
+            write!(f, " · agent {}", escape(&subagent.0, false))?;
+        }
+        if self.cut {
+            f.write_str(" (cut)")?;
+        }
+        if self.redacted {
+            f.write_str(" (redacted)")?;
         }
         Ok(())
     }
@@ -123,12 +167,10 @@ impl fmt::Display for Source<'_> {
 /// if there are more.
 pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) -> io::Result<()> {
     for candidate in candidates {
-        let source = Source {
-            kind: candidate.kind,
+        let header = Header {
             tool: candidate.tool.as_deref(),
-            ts: candidate.ts,
             session: candidate.session.as_ref(),
-            subagent: None,
+            ..Header::new(candidate.kind, candidate.ts)
         };
         let marker = if candidate.opens_cursor {
             "  (the cursor's session: keeps --cursor)"
@@ -137,7 +179,7 @@ pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) ->
         };
         writeln!(
             out,
-            "{}  {source}{marker}",
+            "{}  {header}{marker}",
             escape(&candidate.handle.0, false)
         )?;
         let mut text = candidate.text.clone();
@@ -155,6 +197,8 @@ pub fn candidates(out: &mut impl Write, candidates: &[Candidate], more: bool) ->
 /// A page of a search, with the command that gives the next one.
 pub struct Results<'a> {
     pub page: &'a Page,
+    /// The command the page answers.
+    pub paged: Paged,
     /// The cursor of the next page, if there is one.
     pub next: Option<String>,
     /// The command line that gives the next page.
@@ -163,14 +207,25 @@ pub struct Results<'a> {
 
 impl Results<'_> {
     pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
-        for hit in &self.page.hits {
-            hit_text(out, hit)?;
+        for (n, hit) in self.page.hits.iter().enumerate() {
+            let reference = escape(&hit.reference.0, false);
+            let mut header = Header::from(hit);
+            match self.paged {
+                Paged::Search => writeln!(out, "{}. {reference}", n + 1)?,
+                Paged::Session => {
+                    header.session = None;
+                    writeln!(out, "{reference}")?;
+                }
+                Paged::Sessions => {
+                    let named = hit.session.as_ref().unwrap_or(&hit.reference);
+                    writeln!(out, "{}", escape(&named.0, false))?;
+                    header = Header::new(hit.kind, hit.ts);
+                }
+            }
+            header.write(out, &marked(hit))?;
         }
-        let count = self.page.hits.len();
-        let noun = if count == 1 { "hit" } else { "hits" };
-        writeln!(out, "-- {count} {noun}, index at {}", self.page.at.0)?;
         if let Some(command) = &self.next_command {
-            writeln!(out, "-- next page: {command}")?;
+            writeln!(out, "-- next: {command}")?;
         }
         Ok(())
     }
@@ -191,19 +246,13 @@ fn end(start: u64, len: usize) -> u64 {
     start.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
 }
 
-fn hit_text(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
-    let mut header = format!("{}  {}", escape(&hit.reference.0, false), Source::from(hit));
-    if let Some(score) = hit.score {
-        let _ = write!(header, "  score {score:.2}");
-    }
-    let _ = write!(header, "  {} bytes  digest {}", hit.len, Text(hit.text));
-    if hit.truncated {
-        header.push_str("  stub");
-    }
-    writeln!(out, "{header}")?;
+/// Returns a hit's snippet with its matches marked, as an excerpt of its
+/// doc's text.
+fn marked(hit: &Hit) -> String {
     let snippet = &hit.snippet;
+    let start = u64::try_from(snippet.start).unwrap_or(u64::MAX);
     let mut marked = String::new();
-    if snippet.start > 0 {
+    if start > 0 {
         marked.push('…');
     }
     let mut at = 0;
@@ -218,11 +267,10 @@ fn hit_text(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
         at = range.end;
     }
     marked.push_str(snippet.text.get(at..).unwrap_or_default());
-    let start = u64::try_from(snippet.start).unwrap_or(u64::MAX);
     if end(start, snippet.text.len()) < hit.len {
         marked.push('…');
     }
-    block(out, "    ", &marked)
+    marked
 }
 
 fn hit_json(hit: &Hit) -> Value {
@@ -262,21 +310,13 @@ impl Entries<'_> {
 
     pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
         let shown = self.shown;
-        let path = String::from_utf8_lossy(shown.stream.path.as_os_str().as_bytes());
-        writeln!(
-            out,
-            "{}  generation {}  identity {}",
-            escape(&path, false),
-            shown.generation,
-            hex::encode(shown.stream.identity.0)
-        )?;
+        for entry in &shown.entries {
+            self.entry_text(out, entry)?;
+        }
         let context = MAX_CONTEXT.to_string();
         if let (true, Some(first)) = (shown.more_before, shown.entries.first()) {
             let command = self.show(first, &["-B".to_owned(), context.clone()]);
             writeln!(out, "-- earlier: {command}")?;
-        }
-        for entry in &shown.entries {
-            self.entry_text(out, entry)?;
         }
         if let (true, Some(last)) = (shown.more_after, shown.entries.last()) {
             let command = self.show(last, &["-A".to_owned(), context]);
@@ -287,31 +327,18 @@ impl Entries<'_> {
 
     fn entry_text(&self, out: &mut impl Write, entry: &ShownEntry) -> io::Result<()> {
         let marker = if entry.named { '>' } else { ' ' };
-        let mut header = format!(
-            "{marker} {}  seq {}  {}",
-            escape(&entry.reference.0, false),
-            entry.seq,
-            escape(&entry.harness.0, false)
-        );
-        if entry.stub {
-            header.push_str("  stub");
-        }
-        if entry.redacted {
-            header.push_str("  redacted");
-        }
-        let left = (entry.doc_count as usize).saturating_sub(entry.docs.len());
-        if left > 0 {
-            let _ = write!(header, "  {left} more docs");
-        }
-        writeln!(out, "{header}")?;
+        writeln!(out, "{marker} {}", escape(&entry.reference.0, false))?;
         for doc in &entry.docs {
-            doc_text(out, doc)?;
+            let header = Header {
+                cut: entry.stub,
+                redacted: entry.redacted,
+                ..Header::from(doc)
+            };
+            header.write(out, &excerpt(doc.start, &doc.text, doc.len))?;
         }
         if let Some(more) = entry.more {
             let from = ["--from".to_owned(), Position(more).to_string()];
             writeln!(out, "    -- continues: {}", self.show(entry, &from))?;
-        } else if !entry.named && is_cut(entry) {
-            writeln!(out, "    -- cut short: {}", self.show(entry, &[]))?;
         }
         Ok(())
     }
@@ -338,28 +365,6 @@ impl Entries<'_> {
         });
         writeln!(out, "{value}")
     }
-}
-
-fn is_cut(entry: &ShownEntry) -> bool {
-    entry.docs.len() < entry.doc_count as usize
-        || entry
-            .docs
-            .iter()
-            .any(|doc| doc.start > 0 || end(doc.start, doc.text.len()) < doc.len)
-}
-
-fn doc_text(out: &mut impl Write, doc: &ShownDoc) -> io::Result<()> {
-    writeln!(out, "    [{}] {}", doc.n, Source::from(doc))?;
-    let mut text = String::new();
-    if doc.start > 0 {
-        text.push('…');
-    }
-    text.push_str(&doc.text);
-    let end = end(doc.start, doc.text.len());
-    if end < doc.len {
-        let _ = write!(text, "… ({} more bytes)", doc.len - end);
-    }
-    block(out, "        ", &text)
 }
 
 fn doc_json(doc: &ShownDoc) -> Value {
@@ -423,10 +428,48 @@ mod tests {
         }
     }
 
+    /// A hit whose snippet is its doc's whole text, with no time, session,
+    /// tool or subagent.
+    fn bare(lsn: u64, text: &str) -> Hit {
+        Hit {
+            entry: entry(lsn),
+            reference: Printed(reference(lsn)),
+            len: text.len() as u64,
+            ts: None,
+            session: None,
+            kind: Kind::Prompt,
+            tool: None,
+            score: None,
+            snippet: Snippet {
+                text: text.to_owned(),
+                start: 0,
+                matches: Vec::new(),
+            },
+            ..hit(text)
+        }
+    }
+
     fn rendered(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
         let mut out = Vec::new();
         write(&mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    fn text(hits: Vec<Hit>, paged: Paged, next_command: Option<&str>) -> String {
+        let page = Page {
+            hits,
+            at: Lsn(9),
+            next: None,
+        };
+        rendered(|out| {
+            Results {
+                page: &page,
+                paged,
+                next: next_command.map(|_| "TOKEN".to_owned()),
+                next_command: next_command.map(str::to_owned),
+            }
+            .text(out)
+        })
     }
 
     #[test]
@@ -453,33 +496,99 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_says_what_produced_it_and_marks_its_matches() {
-        let page = Page {
-            hits: vec![hit("the error\x1b[31m here\nnext")],
-            at: Lsn(9),
-            next: None,
-        };
-        let text = rendered(|out| {
-            Results {
-                page: &page,
-                next: Some("TOKEN".to_owned()),
-                next_command: Some("taipe search error --cursor TOKEN".to_owned()),
-            }
-            .text(out)
-        });
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(
-            lines[0].starts_with(&format!(
-                "{}  tool_output Bash  2025-11-09T12:00:00Z  session 0d54d8fc  score 0.50",
-                reference(4)
-            )),
+    fn search_numbers_its_hits_names_each_by_its_reference_and_says_what_made_it() {
+        let text = text(
+            vec![hit("the error\x1b[31m here\nnext"), bare(5, "whole")],
+            Paged::Search,
+            Some("taipe search error --cursor TOKEN"),
+        );
+        assert_eq!(
+            text,
+            format!(
+                "1. {}\n\
+                 \x20   tool_output Bash · 0d54d8fc · 2025-11-09 12:00Z\n\
+                 \x20       …the [[error]]\\u{{1b}}[31m here\n\
+                 \x20       next…\n\
+                 2. {}\n\
+                 \x20   prompt\n\
+                 \x20       whole\n\
+                 -- next: taipe search error --cursor TOKEN\n",
+                reference(4),
+                reference(5)
+            )
+        );
+    }
+
+    #[test]
+    fn a_page_without_hits_or_a_next_one_prints_nothing() {
+        assert_eq!(text(Vec::new(), Paged::Search, None), "");
+    }
+
+    #[test]
+    fn a_stub_and_a_subagent_are_said_in_the_header() {
+        let text = text(
+            vec![Hit {
+                truncated: true,
+                subagent: Some(Printed("e9adc223".to_owned())),
+                ..hit("the error")
+            }],
+            Paged::Search,
+            None,
+        );
+        assert_eq!(
+            text.lines().nth(1),
+            Some("    tool_output Bash · 0d54d8fc · 2025-11-09 12:00Z · agent e9adc223 (cut)"),
             "{text}"
         );
-        assert_eq!(lines[1], "    …the [[error]]\\u{1b}[31m here");
-        assert_eq!(lines[2], "    next…");
-        assert_eq!(lines[3], "-- 1 hit, index at 9");
-        assert_eq!(lines[4], "-- next page: taipe search error --cursor TOKEN");
-        assert_eq!(lines.len(), 5, "{text}");
+    }
+
+    #[test]
+    fn the_session_command_names_each_doc_by_its_reference_alone_and_no_session() {
+        let text = text(
+            vec![Hit {
+                subagent: Some(Printed("e9adc223".to_owned())),
+                ..hit("the error")
+            }],
+            Paged::Session,
+            None,
+        );
+        assert_eq!(
+            text,
+            format!(
+                "{}\n\
+                 \x20   tool_output Bash · 2025-11-09 12:00Z · agent e9adc223\n\
+                 \x20       …the [[error]]…\n",
+                reference(4)
+            )
+        );
+    }
+
+    #[test]
+    fn sessions_names_each_by_its_handle_or_a_lone_doc_by_its_reference() {
+        let text = text(
+            vec![
+                Hit {
+                    subagent: Some(Printed("e9adc223".to_owned())),
+                    truncated: true,
+                    ..hit("the error")
+                },
+                bare(5, "alone"),
+            ],
+            Paged::Sessions,
+            None,
+        );
+        assert_eq!(
+            text,
+            format!(
+                "0d54d8fc\n\
+                 \x20   tool_output · 2025-11-09 12:00Z\n\
+                 \x20       …the [[error]]…\n\
+                 {}\n\
+                 \x20   prompt\n\
+                 \x20       alone\n",
+                reference(5)
+            )
+        );
     }
 
     #[test]
@@ -492,6 +601,7 @@ mod tests {
         let text = rendered(|out| {
             Results {
                 page: &page,
+                paged: Paged::Search,
                 next: None,
                 next_command: None,
             }
@@ -500,6 +610,7 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["hits"][0]["ref"], reference(4));
         assert_eq!(value["hits"][0]["kind"], "tool_output");
+        assert_eq!(value["hits"][0]["time"], "2025-11-09T12:00:00Z");
         assert_eq!(value["next_cursor"], Value::Null);
         assert_eq!(
             value["hits"][0]["digest"],
@@ -539,95 +650,102 @@ mod tests {
         }
     }
 
+    fn shown_text(shown: &Shown) -> String {
+        rendered(|out| {
+            Entries {
+                shown,
+                invocation: &Invocation {
+                    program: "taipe".to_owned(),
+                    config: Some("/etc/taipe/q.toml".to_owned()),
+                },
+            }
+            .text(out)
+        })
+    }
+
     #[test]
-    fn shown_entries_mark_the_named_one_and_say_how_to_read_on() {
+    fn show_names_each_entry_once_marks_the_named_one_and_says_how_to_read_on() {
         let shown = Shown {
             stream: StreamId::new(IdentityId([1; 16]), "/logs/a\u{202e}.jsonl"),
             generation: 0,
             entries: vec![
-                shown_entry(3, vec![doc(0, "before", 0, 6)], None),
+                ShownEntry {
+                    stub: true,
+                    redacted: true,
+                    ..shown_entry(
+                        3,
+                        vec![
+                            ShownDoc {
+                                ts: Some(Timestamp(1_762_689_600_000)),
+                                session: Some(Printed("0d54d8fc".to_owned())),
+                                ..doc(0, "before", 0, 6)
+                            },
+                            ShownDoc {
+                                kind: Kind::ToolCall,
+                                tool: Some("Bash".to_owned()),
+                                ..doc(1, "ls", 0, 2)
+                            },
+                        ],
+                        None,
+                    )
+                },
                 ShownEntry {
                     named: true,
                     ..shown_entry(
                         4,
-                        vec![doc(0, "named", 0, 9000)],
-                        Some(TextPosition { doc: 0, offset: 5 }),
+                        vec![doc(0, "named", 3, 9000)],
+                        Some(TextPosition { doc: 0, offset: 8 }),
                     )
-                },
-                shown_entry(5, vec![doc(0, "after", 0, 9000)], None),
-            ],
-            more_before: true,
-            more_after: false,
-        };
-        let text = rendered(|out| {
-            Entries {
-                shown: &shown,
-                invocation: &Invocation {
-                    program: "taipe".to_owned(),
-                    config: Some("/etc/taipe/q.toml".to_owned()),
-                },
-            }
-            .text(out)
-        });
-        assert!(
-            text.starts_with("/logs/a\\u{202e}.jsonl  generation 0"),
-            "{text}"
-        );
-        assert!(text.contains(&format!(
-            "-- earlier: taipe --config /etc/taipe/q.toml show {} -B 10",
-            reference(3)
-        )));
-        assert!(text.contains(&format!("> {}  seq 4", reference(4))));
-        assert!(text.contains(&format!("  {}  seq 3", reference(3))));
-        assert!(text.contains("named… (8995 more bytes)"));
-        assert!(text.contains(&format!(
-            "-- continues: taipe --config /etc/taipe/q.toml show {} --from 0:5",
-            reference(4)
-        )));
-        assert!(text.contains(&format!(
-            "-- cut short: taipe --config /etc/taipe/q.toml show {}",
-            reference(5)
-        )));
-        assert!(!text.contains("-- later"));
-    }
-
-    #[test]
-    fn shown_entries_with_more_after_say_how_to_read_later() {
-        let shown = Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
-            generation: 0,
-            entries: vec![
-                ShownEntry {
-                    named: true,
-                    ..shown_entry(4, vec![doc(0, "named", 0, 5)], None)
                 },
                 shown_entry(5, vec![doc(0, "after", 0, 5)], None),
             ],
-            more_before: false,
+            more_before: true,
             more_after: true,
         };
-        let text = rendered(|out| {
-            Entries {
-                shown: &shown,
-                invocation: &Invocation {
-                    program: "taipe".to_owned(),
-                    config: Some("/etc/taipe/q.toml".to_owned()),
-                },
-            }
-            .text(out)
-        });
-        assert!(
-            text.contains(&format!(
-                "-- later: taipe --config /etc/taipe/q.toml show {} -A 10",
-                reference(5)
-            )),
-            "{text}"
+        assert_eq!(
+            shown_text(&shown),
+            format!(
+                "  {r3}\n\
+                 \x20   prompt · 0d54d8fc · 2025-11-09 12:00Z (cut) (redacted)\n\
+                 \x20       before\n\
+                 \x20   tool_call Bash (cut) (redacted)\n\
+                 \x20       ls\n\
+                 > {r4}\n\
+                 \x20   prompt\n\
+                 \x20       …named…\n\
+                 \x20   -- continues: taipe --config /etc/taipe/q.toml show {r4} --from 0:8\n\
+                 \x20 {r5}\n\
+                 \x20   prompt\n\
+                 \x20       after\n\
+                 -- earlier: taipe --config /etc/taipe/q.toml show {r3} -B 10\n\
+                 -- later: taipe --config /etc/taipe/q.toml show {r5} -A 10\n",
+                r3 = reference(3),
+                r4 = reference(4),
+                r5 = reference(5),
+            )
         );
-        assert!(!text.contains("-- earlier"), "{text}");
     }
 
     #[test]
-    fn a_subagents_hit_and_doc_print_both_handles() {
+    fn show_says_nothing_earlier_or_later_when_there_is_none() {
+        let shown = Shown {
+            stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
+            generation: 0,
+            entries: vec![ShownEntry {
+                named: true,
+                ..shown_entry(4, vec![doc(0, "named", 0, 5)], None)
+            }],
+            more_before: false,
+            more_after: false,
+        };
+        assert_eq!(
+            shown_text(&shown),
+            format!("> {}\n    prompt\n        named\n", reference(4))
+        );
+    }
+
+    #[test]
+    fn a_subagents_hit_and_doc_carry_both_handles_in_json() {
         let subagent = Some(Printed("e9adc223".to_owned()));
         let page = Page {
             hits: vec![Hit {
@@ -637,30 +755,16 @@ mod tests {
             at: Lsn(9),
             next: None,
         };
-        let results = |json| {
-            rendered(|out| {
-                let results = Results {
-                    page: &page,
-                    next: None,
-                    next_command: None,
-                };
-                if json {
-                    results.json(out)
-                } else {
-                    results.text(out)
-                }
-            })
-        };
-        assert!(
-            results(false)
-                .lines()
-                .next()
-                .unwrap()
-                .contains("session 0d54d8fc  agent e9adc223"),
-            "{}",
-            results(false)
-        );
-        let json: Value = serde_json::from_str(&results(true)).unwrap();
+        let json: Value = serde_json::from_str(&rendered(|out| {
+            Results {
+                page: &page,
+                paged: Paged::Search,
+                next: None,
+                next_command: None,
+            }
+            .json(out)
+        }))
+        .unwrap();
         assert_eq!(json["hits"][0]["session"], "0d54d8fc");
         assert_eq!(json["hits"][0]["agent"], "e9adc223");
 
@@ -679,28 +783,17 @@ mod tests {
             more_before: false,
             more_after: false,
         };
-        let entries = |json| {
-            rendered(|out| {
-                let entries = Entries {
-                    shown: &shown,
-                    invocation: &Invocation {
-                        program: "taipe".to_owned(),
-                        config: None,
-                    },
-                };
-                if json {
-                    entries.json(out)
-                } else {
-                    entries.text(out)
-                }
-            })
-        };
-        assert!(
-            entries(false).contains("session 0d54d8fc  agent e9adc223"),
-            "{}",
-            entries(false)
-        );
-        let json: Value = serde_json::from_str(&entries(true)).unwrap();
+        let json: Value = serde_json::from_str(&rendered(|out| {
+            Entries {
+                shown: &shown,
+                invocation: &Invocation {
+                    program: "taipe".to_owned(),
+                    config: None,
+                },
+            }
+            .json(out)
+        }))
+        .unwrap();
         let doc = &json["entries"][0]["docs"][0];
         assert_eq!(doc["session"], "0d54d8fc");
         assert_eq!(doc["agent"], "e9adc223");

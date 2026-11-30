@@ -713,13 +713,14 @@ async fn an_unarchiving_begun_before_the_archived_log_was_removed_replaces_it() 
 }
 
 /// Searches the topic for `text` until a hit shows it, and returns the
-/// first hit's line.
+/// first hit's reference.
 fn found(dial: &mut Polling, text: &str) -> String {
     let deadline = Instant::now() + WITHIN;
     loop {
         let (ok, out, err) = query_cli(dial, &["search", text]);
         if ok && out.contains(text) {
-            return out.lines().next().unwrap().to_owned();
+            let first = out.lines().next().unwrap();
+            return first.strip_prefix("1. ").unwrap_or(first).to_owned();
         }
         assert!(Instant::now() < deadline, "{text} never found: {out}{err}");
         std::thread::sleep(Duration::from_millis(100));
@@ -768,9 +769,8 @@ async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
         let file = dir.path().join(format!("topic-{round}.archive"));
         archived(dir.path(), &file);
         succeeded(&unarchive(dir.path(), &file));
-        let hit = found(&mut dial, "connection refused");
-        let named = hit.split(' ').next().unwrap();
-        let (ok, shown, err) = query_cli(&mut dial, &["show", named, "-C", "1"]);
+        let named = found(&mut dial, "connection refused");
+        let (ok, shown, err) = query_cli(&mut dial, &["show", &named, "-C", "1"]);
         assert!(ok, "{err}");
         assert!(shown.contains("set up the build"), "{shown}");
         assert!(shown.contains("try the other port"), "{shown}");
