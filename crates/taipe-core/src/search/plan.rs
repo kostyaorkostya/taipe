@@ -93,8 +93,8 @@ impl<'q> Plan<'q> {
     /// each marked if the cursor pages on with it in the prefix's place when
     /// that prefix is the search's one failure; if its cursor does not open
     /// under the search, or its LSN is no longer held with its 8 bytes of
-    /// the topic chain; if `index` fails or has no
-    /// header; or if `interrupt` has stopped the search.
+    /// the topic chain; if `index` fails or has no header; or if `interrupt`
+    /// has stopped the search.
     pub fn new(
         index: &'q dyn IndexRead,
         query: &'q Query,
@@ -262,8 +262,8 @@ impl<'q> Plan<'q> {
     }
 
     /// Returns the page of `chosen`, reading each doc and its entry's
-    /// printed reference with `read`, printing its
-    /// handles among those of the plan's index, and sealing its cursor.
+    /// printed reference with `read`, printing its handles among those of
+    /// the plan's index, and sealing its cursor.
     ///
     /// # Errors
     ///

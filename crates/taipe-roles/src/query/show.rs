@@ -35,10 +35,10 @@ impl Cost {
     }
 }
 
-/// Builds what `show` shows of `around`, the entries of a stream
-/// read around the named one, which is at `named`, in stream order,
-/// reading the texts it shows from `index`. `ends` says whether the read
-/// reached the generation's start and its end.
+/// Builds what `show` shows of `around`, the entries of a stream read
+/// around the named one, which is at `named`, in stream order, reading the
+/// texts it shows from `index`. `ends` says whether the read reached the
+/// generation's start and its end.
 ///
 /// The named entry comes first, then the entries around it nearest first,
 /// alternating before and after, until either side has as many as asked,
