@@ -375,10 +375,7 @@ impl Entries<'_> {
     fn show(&self, entry: &ShownEntry, rest: &[String], json: bool) -> String {
         let mut words = vec!["show".to_owned(), entry.reference.0.clone()];
         words.extend_from_slice(rest);
-        if json {
-            words.push("--json".to_owned());
-        }
-        self.invocation.command(&words)
+        self.invocation.command_as(&words, json)
     }
 
     /// Returns the commands that show more before the first entry and after

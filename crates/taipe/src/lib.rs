@@ -97,8 +97,8 @@ impl Invocation {
 
     /// Returns the command line that runs the CLI with `words`, and with
     /// `--json` if `json`.
-    pub fn output(&self, words: &[&str], json: bool) -> String {
-        let mut words = words.to_vec();
+    pub fn command_as<S: AsRef<str>>(&self, words: &[S], json: bool) -> String {
+        let mut words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
         if json {
             words.push("--json");
         }
@@ -623,7 +623,7 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
                 "no session starts with `{}`; an index being rebuilt may not hold it yet. List \
                  sessions with: {}",
                 render::escape(&session, false),
-                invocation.output(&["sessions"], request.listing().is_some_and(Listing::json))
+                invocation.command_as(&["sessions"], request.listing().is_some_and(Listing::json))
             )
         }
         Failure::Ambiguous { .. } => unreachable!("`Failed::of` words an ambiguous refusal"),

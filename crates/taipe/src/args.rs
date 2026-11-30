@@ -504,7 +504,7 @@ fn prefixes(
     invocation: &Invocation,
     json: bool,
 ) -> Result<Vec<HandlePrefix>, Usage> {
-    let sessions = invocation.output(&["sessions"], json);
+    let sessions = invocation.command_as(&["sessions"], json);
     values
         .iter()
         .map(|value| {
@@ -516,7 +516,7 @@ fn prefixes(
                     }
                     PrefixError::NotHex if value.parse::<RefPrefix>().is_ok() => format!(
                         "`{shown}` is not a session handle; to show it as an entry reference: {}",
-                        invocation.output(&["show", value], json)
+                        invocation.command_as(&["show", value], json)
                     ),
                     PrefixError::NotHex => {
                         format!("`{shown}` is not a session handle; list sessions with: {sessions}")
@@ -579,7 +579,7 @@ impl Show {
             return Err(Usage(format!(
                 "`{}` is not an entry reference; to list it as a session: {}",
                 self.entry,
-                invocation.output(&["session", &self.entry], self.json)
+                invocation.command_as(&["session", &self.entry], self.json)
             )));
         }
         self.entry.parse().map_err(Usage)
