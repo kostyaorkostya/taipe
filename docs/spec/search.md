@@ -431,8 +431,9 @@ What it promises beyond the help text:
 - A first page that ran past its search budget is told to narrow it with
   flags its command takes, such as more or longer terms, `--since`,
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
-  `--since` under `sessions`. A page past the first is told to run the same command
-  again, whose cursor still works, or its first page narrowed so.
+  `--since` under `sessions`. A page past the first is told to run the
+  same command again, or to start again from the first page with those
+  flags.
 - A topic not indexed yet is told to try again shortly.
 - A session start refused as stale is named, with that an index being
   rebuilt may not hold it yet, and the message ends with the command that
@@ -442,19 +443,17 @@ What it promises beyond the help text:
 - A cursor refused as stale is told to start again from the first page,
   and the message ends with that page's command, the command without
   `--cursor`. The command is followed, after ` # ` so that it still runs
-  as printed, by a note that page 1's `--since` and `--until`, if it had
-  any, are not carried: a cursor may come from a page of another command
+  as printed, by a note that the first page's `--since` and `--until`, if
+  it had any, are not carried: a cursor may come from a page of another command
   that had them.
 - A session start or entry reference refused as ambiguous is named, and
   each session or entry offered follows on standard error as the agent's
   command with the refused value replaced by it, on a line of its own,
   then the header and the text of its doc, indented and escaped as a
-  hit's are: for a session, its
-  newest doc's kind and time, as `sessions` prints it; for an entry, its
-  first doc's kind, tool, printed session handle and time. The text is
-  the beginning of the doc's text the server sent, ending with `…` if the
-  doc's text is longer.
-  If more sessions or entries start with the value than are offered, a
+  hit's are: for a session, its newest doc's kind and time, as `sessions`
+  prints it; for an entry, its first doc's kind, tool, printed session
+  handle and time. The text is the beginning of the doc's text the server
+  sent, ending with `…` if the doc's text is longer. If more sessions or entries start with the value than are offered, a
   last line says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
   the commands it prints and with `--since` and `--until` naming the
@@ -465,7 +464,8 @@ What it promises beyond the help text:
   marks as one the cursor pages on with ([Sessions](#sessions)) keeps
   `--cursor`, and gives the next page. Every other drops
   it, and gives a first page, followed, after ` # `, by the note that
-  page 1's `--since` and `--until`, if it had any, are not carried.
+  the first page's `--since` and `--until`, if it had any, are not
+  carried.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
