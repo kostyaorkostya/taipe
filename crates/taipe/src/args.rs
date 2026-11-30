@@ -372,6 +372,15 @@ fn each<T: ToString>(words: &mut Vec<String>, flag: &str, values: impl IntoItera
     }
 }
 
+/// Returns `words`, followed by `--json` if `json`.
+fn output<'a>(words: &[&'a str], json: bool) -> Vec<&'a str> {
+    let mut words = words.to_vec();
+    if json {
+        words.push("--json");
+    }
+    words
+}
+
 /// Appends the words every listing command ends with.
 fn paging(words: &mut Vec<String>, limit: u16, json: bool) {
     each(words, "--limit", [limit]);
@@ -480,8 +489,8 @@ impl Search {
             filter: Filter {
                 time,
                 kinds,
-                sessions: prefixes(&self.session, invocation)?,
-                exclude_sessions: prefixes(&self.not_session, invocation)?,
+                sessions: prefixes(&self.session, invocation, self.json)?,
+                exclude_sessions: prefixes(&self.not_session, invocation, self.json)?,
                 tools: self.tool,
             },
             order: self.order,
@@ -498,9 +507,13 @@ impl Search {
 }
 
 /// Reads each of `values` as the start of a session handle, or says what a
-/// session is given as.
-fn prefixes(values: &[String], invocation: &Invocation) -> Result<Vec<HandlePrefix>, Usage> {
-    let sessions = invocation.command(&["sessions"]);
+/// session is given as, with commands that print JSON if `json`.
+fn prefixes(
+    values: &[String],
+    invocation: &Invocation,
+    json: bool,
+) -> Result<Vec<HandlePrefix>, Usage> {
+    let sessions = invocation.command(&output(&["sessions"], json));
     values
         .iter()
         .map(|value| {
@@ -512,7 +525,7 @@ fn prefixes(values: &[String], invocation: &Invocation) -> Result<Vec<HandlePref
                     }
                     PrefixError::NotHex if value.parse::<RefPrefix>().is_ok() => format!(
                         "`{shown}` is not a session handle; to show it as an entry reference: {}",
-                        invocation.command(&["show", value])
+                        invocation.command(&output(&["show", value], json))
                     ),
                     PrefixError::NotHex => {
                         format!("`{shown}` is not a session handle; list sessions with: {sessions}")
@@ -575,7 +588,7 @@ impl Show {
             return Err(Usage(format!(
                 "`{}` is not an entry reference; to list it as a session: {}",
                 self.entry,
-                invocation.command(&["session", &self.entry])
+                invocation.command(&output(&["session", &self.entry], self.json))
             )));
         }
         self.entry.parse().map_err(Usage)

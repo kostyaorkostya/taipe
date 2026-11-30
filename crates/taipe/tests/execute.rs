@@ -1501,5 +1501,28 @@ fn under_json_a_command_line_refused_stays_text_on_standard_error() {
     let ran = run(&mut fake, &["show", "0d54d8fc", "--json"]);
     assert_eq!(ran.code, ExitCode::from(2));
     assert_eq!(ran.out, "");
-    assert!(ran.err.contains("is not an entry reference"), "{}", ran.err);
+    assert_eq!(
+        ran.err,
+        "`0d54d8fc` is not an entry reference; to list it as a session: taipe session 0d54d8fc \
+         --json"
+    );
+    for (value, said) in [
+        (
+            "zyxw",
+            "`zyxw` is not a session handle; to show it as an entry reference: taipe show zyxw \
+             --json",
+        ),
+        (
+            "5f0e1c2a-8b3d",
+            "`5f0e1c2a-8b3d` is not a session handle; list sessions with: taipe sessions --json",
+        ),
+        (
+            "",
+            "a session prefix cannot be empty; list sessions with: taipe sessions --json",
+        ),
+    ] {
+        let ran = run(&mut fake, &["search", "x", "--session", value, "--json"]);
+        assert_eq!(ran.code, ExitCode::from(2));
+        assert_eq!((ran.out.as_str(), ran.err.as_str()), ("", said));
+    }
 }

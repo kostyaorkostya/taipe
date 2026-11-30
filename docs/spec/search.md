@@ -347,7 +347,7 @@ What it promises beyond the help text:
   given to `show`, saying that it is not an entry reference and ending
   with the command that lists it as a session.
 - These refusals print their commands as every command the CLI prints is
-  printed (below).
+  printed (below), with `--json` when the command line has it.
 - The printed cursor is the server's bytes, which the CLI passes back
   unchanged and does not read. A `--cursor` that is not canonical
   unpadded base64url of 1 to 128 bytes is a command line it refuses. A
