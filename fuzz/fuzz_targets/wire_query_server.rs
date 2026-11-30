@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{IdentityId, Lsn, StreamId, TopicId};
+use taipe_core::log::{IdentityId, Lsn, TopicId};
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
@@ -87,8 +87,6 @@ impl Reply {
                 next: None,
             }),
             _ => Answer::Show(Shown {
-                stream: StreamId::new(IdentityId([1; 16]), "/a"),
-                generation: 0,
                 entries: Vec::new(),
                 more_before: false,
                 more_after: false,

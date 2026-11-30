@@ -1,12 +1,8 @@
 //! The query protocol's messages to and from the core's types.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
-
 use bytes::Bytes;
 use taipe_core::index::{DocId, HandlePrefix, Kind, Printed, Timestamp};
-use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
+use taipe_core::log::{Digest, Lsn};
 use taipe_core::search::{
     Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query, SealedCursor,
     Shown, ShownDoc, ShownEntry, Snippet, TextPosition,
@@ -275,9 +271,6 @@ impl Wire for Shown {
 
     fn into_wire(self) -> v1::ShowResponse {
         v1::ShowResponse {
-            identity: Bytes::copy_from_slice(&self.stream.identity.0),
-            path: self.stream.path.into_os_string().into_vec().into(),
-            generation: self.generation,
             entries: self.entries.into_iter().map(Wire::into_wire).collect(),
             more_before: self.more_before,
             more_after: self.more_after,
@@ -285,12 +278,7 @@ impl Wire for Shown {
     }
 
     fn from_wire(shown: v1::ShowResponse) -> Result<Self, Violation> {
-        let identity =
-            <[u8; 16]>::try_from(&shown.identity[..]).map_err(|_| Violation::IdentityLength)?;
-        let path: PathBuf = OsString::from_vec(shown.path.to_vec()).into();
         Ok(Self {
-            stream: StreamId::new(IdentityId(identity), path),
-            generation: shown.generation,
             entries: shown
                 .entries
                 .into_iter()
@@ -307,14 +295,10 @@ impl Wire for ShownEntry {
 
     fn into_wire(self) -> v1::ShownEntry {
         v1::ShownEntry {
-            entry: Some(self.entry.into_wire()),
             reference: self.reference.0,
             named: self.named,
-            seq: self.seq,
-            harness: self.harness.0,
             stub: self.stub,
             redacted: self.redacted,
-            doc_count: self.doc_count,
             docs: self.docs.into_iter().map(Wire::into_wire).collect(),
             more: self.more.map(Wire::into_wire),
         }
@@ -322,14 +306,10 @@ impl Wire for ShownEntry {
 
     fn from_wire(entry: v1::ShownEntry) -> Result<Self, Violation> {
         Ok(Self {
-            entry: EntryRef::from_wire(entry.entry.ok_or(Violation::Missing("ShownEntry.entry"))?)?,
             reference: Printed(entry.reference),
             named: entry.named,
-            seq: entry.seq,
-            harness: Harness(entry.harness),
             stub: entry.stub,
             redacted: entry.redacted,
-            doc_count: entry.doc_count,
             docs: entry
                 .docs
                 .into_iter()
@@ -345,14 +325,11 @@ impl Wire for ShownDoc {
 
     fn into_wire(self) -> v1::Doc {
         v1::Doc {
-            n: self.n,
             kind: self.kind.into_wire(),
-            digest: self.digest.into_wire(),
             ts_ms: self.ts.map(|ts| ts.0),
             session: self.session.map(|session| session.0),
             subagent: self.subagent.map(|subagent| subagent.0),
             tool: self.tool,
-            call: self.call,
             text: self.text,
             start: self.start,
             len: self.len,
@@ -361,14 +338,11 @@ impl Wire for ShownDoc {
 
     fn from_wire(doc: v1::Doc) -> Result<Self, Violation> {
         Ok(Self {
-            n: doc.n,
             kind: Kind::from_wire(doc.kind).unwrap_or(Kind::Other),
-            digest: Digest::from_wire(doc.digest)?,
             ts: doc.ts_ms.map(Timestamp),
             session: doc.session.map(Printed),
             subagent: doc.subagent.map(Printed),
             tool: doc.tool,
-            call: doc.call,
             text: doc.text,
             start: doc.start,
             len: doc.len,

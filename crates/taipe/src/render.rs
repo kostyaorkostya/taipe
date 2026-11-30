@@ -482,7 +482,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
     use taipe_core::index::{DocId, Kind};
-    use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
+    use taipe_core::log::{Digest, Lsn};
     use taipe_core::search::{EntryRef, Snippet, TextPosition};
 
     use super::*;
@@ -702,16 +702,13 @@ mod tests {
         );
     }
 
-    fn doc(n: u32, text: &str, start: u64, len: u64) -> ShownDoc {
+    fn doc(text: &str, start: u64, len: u64) -> ShownDoc {
         ShownDoc {
-            n,
             kind: Kind::Prompt,
-            digest: Digest::of(text.as_bytes()),
             ts: None,
             session: None,
             subagent: None,
             tool: None,
-            call: None,
             text: text.to_owned(),
             start,
             len,
@@ -720,14 +717,10 @@ mod tests {
 
     fn shown_entry(lsn: u64, docs: Vec<ShownDoc>, more: Option<TextPosition>) -> ShownEntry {
         ShownEntry {
-            entry: entry(lsn),
             reference: Printed(reference(lsn)),
             named: false,
-            seq: lsn,
-            harness: Harness::from("claude-code"),
             stub: false,
             redacted: false,
-            doc_count: u32::try_from(docs.len()).unwrap(),
             docs,
             more,
         }
@@ -749,8 +742,6 @@ mod tests {
     #[test]
     fn show_names_each_entry_once_marks_the_named_one_and_says_how_to_read_on() {
         let shown = Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "/logs/a\u{202e}.jsonl"),
-            generation: 0,
             entries: vec![
                 ShownEntry {
                     stub: true,
@@ -761,12 +752,12 @@ mod tests {
                             ShownDoc {
                                 ts: Some(Timestamp(1_762_689_600_000)),
                                 session: Some(Printed("0d54d8fc".to_owned())),
-                                ..doc(0, "before", 0, 6)
+                                ..doc("before", 0, 6)
                             },
                             ShownDoc {
                                 kind: Kind::ToolCall,
                                 tool: Some("Bash".to_owned()),
-                                ..doc(1, "ls", 0, 2)
+                                ..doc("ls", 0, 2)
                             },
                         ],
                         None,
@@ -776,11 +767,11 @@ mod tests {
                     named: true,
                     ..shown_entry(
                         4,
-                        vec![doc(0, "named", 3, 9000)],
+                        vec![doc("named", 3, 9000)],
                         Some(TextPosition { doc: 0, offset: 8 }),
                     )
                 },
-                shown_entry(5, vec![doc(0, "after", 0, 5)], None),
+                shown_entry(5, vec![doc("after", 0, 5)], None),
             ],
             more_before: true,
             more_after: true,
@@ -836,8 +827,6 @@ mod tests {
             "zy\\u{1b}x\n    prompt\n        x\n"
         );
         let shown = Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "a.jsonl"),
-            generation: 0,
             entries: vec![ShownEntry {
                 reference: Printed("zy\x1bx".to_owned()),
                 named: true,
@@ -847,7 +836,7 @@ mod tests {
                         tool: Some("Ba\x1bsh".to_owned()),
                         session: hidden("0d"),
                         subagent: hidden("e9"),
-                        ..doc(0, "x", 0, 1)
+                        ..doc("x", 0, 1)
                     }],
                     None,
                 )
@@ -864,11 +853,9 @@ mod tests {
     #[test]
     fn show_says_nothing_earlier_or_later_when_there_is_none() {
         let shown = Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
-            generation: 0,
             entries: vec![ShownEntry {
                 named: true,
-                ..shown_entry(4, vec![doc(0, "named", 0, 5)], None)
+                ..shown_entry(4, vec![doc("named", 0, 5)], None)
             }],
             more_before: false,
             more_after: false,
@@ -1031,8 +1018,6 @@ mod tests {
     #[test]
     fn json_show_prints_a_record_per_doc_and_the_commands_to_read_on_with_json() {
         let shown = Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
-            generation: 0,
             entries: vec![
                 ShownEntry {
                     stub: true,
@@ -1044,12 +1029,12 @@ mod tests {
                                 ts: Some(Timestamp(1_762_689_600_000)),
                                 session: Some(Printed("0d54d8fc".to_owned())),
                                 subagent: Some(Printed("e9adc223".to_owned())),
-                                ..doc(0, "before", 0, 6)
+                                ..doc("before", 0, 6)
                             },
                             ShownDoc {
                                 kind: Kind::ToolCall,
                                 tool: Some("Bash".to_owned()),
-                                ..doc(1, "ls", 0, 2)
+                                ..doc("ls", 0, 2)
                             },
                         ],
                         None,
@@ -1059,7 +1044,7 @@ mod tests {
                     named: true,
                     ..shown_entry(
                         4,
-                        vec![doc(0, "first", 0, 5), doc(1, "named", 3, 9000)],
+                        vec![doc("first", 0, 5), doc("named", 3, 9000)],
                         Some(TextPosition { doc: 1, offset: 8 }),
                     )
                 },
@@ -1111,11 +1096,9 @@ mod tests {
     #[test]
     fn json_show_ends_with_only_the_side_that_has_more_or_with_no_footer() {
         let shown = |more_before, more_after| Shown {
-            stream: StreamId::new(IdentityId([1; 16]), "a.jsonl"),
-            generation: 0,
             entries: vec![ShownEntry {
                 named: true,
-                ..shown_entry(4, vec![doc(0, "named", 0, 5)], None)
+                ..shown_entry(4, vec![doc("named", 0, 5)], None)
             }],
             more_before,
             more_after,

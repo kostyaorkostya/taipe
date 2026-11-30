@@ -1,8 +1,7 @@
 use taipe_core::index::{Checkpoint, DocMeta, EntryDocs, IndexRead};
-use taipe_core::log::{Digest, EntryMeta, StreamId};
+use taipe_core::log::EntryMeta;
 use taipe_core::search::{
-    CONTEXT_BYTES, ENTRY_BYTES, EntryRef, MAX_CONTEXT, SHOW_BYTES, Shown, ShownDoc, ShownEntry,
-    TextPosition,
+    CONTEXT_BYTES, ENTRY_BYTES, MAX_CONTEXT, SHOW_BYTES, Shown, ShownDoc, ShownEntry, TextPosition,
 };
 
 use taipe_wire::query::ShowArgs;
@@ -31,13 +30,12 @@ impl Cost {
             doc.session.as_ref().map(|session| session.0.as_str()),
             doc.subagent.as_ref().map(|subagent| subagent.0.as_str()),
             doc.tool.as_deref(),
-            doc.call.as_deref(),
         ];
         Self::DOC + names.into_iter().flatten().map(str::len).sum::<usize>()
     }
 }
 
-/// Builds what `show` shows of `around`, the entries of `stream`
+/// Builds what `show` shows of `around`, the entries of a stream
 /// read around the named one, which is at `named`, in stream order,
 /// reading the texts it shows from `index`. `ends` says whether the read
 /// reached the generation's start and its end.
@@ -54,7 +52,6 @@ impl Cost {
 /// where it has none, and [`ShowError::Read`] if `index` fails.
 pub(super) fn shown(
     show: &ShowArgs,
-    stream: StreamId,
     around: &[Around],
     named: usize,
     ends: (bool, bool),
@@ -69,8 +66,7 @@ pub(super) fn shown(
     let shown = &around[named];
     let held = shown.docs.as_ref().ok_or(ShowError::Stale)?;
     let from = Around::start(&held.docs, show.from)?;
-    let path = stream.path.as_os_str().len();
-    let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE + path);
+    let budget = SHOW_BYTES.saturating_sub(Cost::RESPONSE);
     let (named_entry, mut used) = shown
         .fill(held, from, ENTRY_BYTES.min(budget), true, index)?
         .expect("the named entry is always shown");
@@ -106,8 +102,6 @@ pub(super) fn shown(
     earlier.push(named_entry);
     earlier.append(&mut later);
     Ok(Shown {
-        stream,
-        generation: shown.entry.generation,
         entries: earlier,
         more_before: before.more,
         more_after: after.more,
@@ -263,7 +257,7 @@ impl Around {
     ) -> Result<Option<(ShownEntry, usize)>, ShowError> {
         let entry = &self.entry;
         let docs = &held.docs[..];
-        let base = Cost::ENTRY + entry.harness.0.len() + held.reference.0.len();
+        let base = Cost::ENTRY + held.reference.0.len();
         let (picked, mut more) = Self::pick(docs, (first, offset), base, limit, force);
         let texts = match (picked.first(), picked.last()) {
             (Some(&(first, ..)), Some(&(last, ..))) => {
@@ -302,18 +296,14 @@ impl Around {
                 }
             };
             cost += Cost::doc(doc) + (end - start);
-            let digest = Digest::of(text.as_bytes());
             text.truncate(end);
             text.drain(..start);
             shown.push(ShownDoc {
-                n: doc.id.n,
                 kind: doc.kind,
-                digest,
                 ts: doc.ts,
                 session: doc.session.clone(),
                 subagent: doc.subagent.clone(),
                 tool: doc.tool.clone(),
-                call: doc.call.clone(),
                 text,
                 start: start as u64,
                 len: len as u64,
@@ -328,17 +318,10 @@ impl Around {
         }
         Ok(Some((
             ShownEntry {
-                entry: EntryRef {
-                    lsn: entry.lsn,
-                    topic_chain: entry.topic_chain,
-                },
                 reference: held.reference.clone(),
                 named: force,
-                seq: entry.seq,
-                harness: entry.harness.clone(),
                 stub: entry.stub,
                 redacted: entry.redacted,
-                doc_count: u32::try_from(docs.len()).unwrap_or(u32::MAX),
                 docs: shown,
                 more,
             },

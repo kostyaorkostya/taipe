@@ -1,6 +1,4 @@
-use super::EntryRef;
 use crate::index::{Kind, Printed, Timestamp};
-use crate::log::{Digest, Harness, StreamId};
 
 /// Most entries with docs that showing an entry can ask for on either side.
 pub const MAX_CONTEXT: u32 = 10;
@@ -25,8 +23,6 @@ pub const CONTEXT_BYTES: usize = 4 << 10;
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Shown {
-    pub stream: StreamId,
-    pub generation: u32,
     /// In stream order.
     pub entries: Vec<ShownEntry>,
     /// Whether the generation may hold entries with docs, or entries the
@@ -38,18 +34,14 @@ pub struct Shown {
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShownEntry {
-    pub entry: EntryRef,
     /// The entry's reference, as printed.
     pub reference: Printed,
     /// Whether it is the entry the request named.
     pub named: bool,
-    pub seq: u64,
-    pub harness: Harness,
     pub stub: bool,
     pub redacted: bool,
-    /// Docs the index holds for the entry, of which `docs` holds those that
-    /// fit, in order.
-    pub doc_count: u32,
+    /// The docs the index holds for the entry that fit, in order, from the
+    /// one its text starts in.
     pub docs: Vec<ShownDoc>,
     /// Where the entry's text continues, if it was cut; never at the end of
     /// a doc's text.
@@ -59,15 +51,11 @@ pub struct ShownEntry {
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShownDoc {
-    pub n: u32,
     pub kind: Kind,
-    /// Of the doc's whole text.
-    pub digest: Digest,
     pub ts: Option<Timestamp>,
     pub session: Option<Printed>,
     pub subagent: Option<Printed>,
     pub tool: Option<String>,
-    pub call: Option<String>,
     /// The part of the doc's text from byte `start`.
     pub text: String,
     pub start: u64,

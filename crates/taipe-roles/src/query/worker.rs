@@ -302,7 +302,7 @@ impl Worker<'_> {
             .zip(docs)
             .map(|(entry, docs)| Around { entry, docs })
             .collect();
-        show::shown(request, named.stream, &around, at, ends, index)
+        show::shown(request, &around, at, ends, index)
     }
 }
 

@@ -758,6 +758,9 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, STREAMS);
     let full = reference(&log, 6);
+    let around: Vec<String> = (5..=7)
+        .map(|lsn| reference(&log, lsn)[..8].to_owned())
+        .collect();
     let mut readers = indexed(log);
     let mut worker = Worker::new(&mut readers, &PlainSeal);
     let printed = hit(&mut worker, "alpha5");
@@ -777,9 +780,10 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
             .map(|entry| entry.reference.0.as_str())
             .collect();
         assert_eq!(named, [printed.as_str()], "{given}");
-        for entry in &shown.entries {
-            assert_eq!(entry.reference.0, letters(&entry.entry.topic_chain)[..8]);
-        }
+        let references: Vec<&str> = (shown.entries.iter())
+            .map(|entry| entry.reference.0.as_str())
+            .collect();
+        assert_eq!(references, around, "{given}");
     }
 }
 
@@ -1010,7 +1014,6 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
         ["alpha3", "alpha4", "alpha5", "alpha6", "alpha7", "alpha8"]
     );
     assert!(shown.more_before && shown.more_after);
-    assert_eq!(shown.stream, stream(1, "a"));
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 5, 0)).unwrap();
     assert_eq!(texts(&shown), ["alpha0", "alpha1"]);
@@ -1611,10 +1614,7 @@ fn context_entries_are_cut_to_their_share() {
     for entry in [&shown.entries[0], &shown.entries[2]] {
         let doc = &entry.docs[0];
         assert_eq!(
-            counted_for_entry_and_doc
-                + entry.harness.0.len()
-                + entry.reference.0.len()
-                + doc.text.len(),
+            counted_for_entry_and_doc + entry.reference.0.len() + doc.text.len(),
             CONTEXT_BYTES
         );
         assert_eq!(doc.len, x.len() as u64);

@@ -217,11 +217,6 @@ message TextPosition {
 // gets at least one character of text, or a whole doc with none, so paging
 // through it with `more` makes progress.
 message ShowResponse {
-  // The identity that wrote the stream, 16 bytes.
-  bytes identity = 1;
-  // Path of the stream's source file, as raw bytes.
-  bytes path = 2;
-  uint32 generation = 3;
   // In stream order, the named entry among them.
   repeated ShownEntry entries = 4;
   // The generation may hold entries with docs before the first shown, or
@@ -231,15 +226,10 @@ message ShowResponse {
 }
 
 message ShownEntry {
-  EntryRef entry = 1;
-  uint64 seq = 2;
-  string harness = 3;
   // Only the line's ends were kept; its docs lack the middle.
   bool stub = 4;
   // Secrets were replaced in what was kept.
   bool redacted = 5;
-  // Docs the entry makes, of which `docs` holds those that fit, in order.
-  uint32 doc_count = 6;
   // The entry's docs that fit, in order, from the one its text starts in.
   repeated Doc docs = 7;
   // Where the entry's text continues, unset if none of it was cut; never at
@@ -253,11 +243,7 @@ message ShownEntry {
 }
 
 message Doc {
-  // Its place among the entry's docs, from 0.
-  uint32 n = 1;
   Kind kind = 2;
-  // Digest of the doc's whole text, 32 bytes, as `Hit.text` gives it.
-  bytes digest = 3;
   optional int64 ts_ms = 4;
   // The session's handle as the server prints it, 8 to 32 lowercase hex
   // digits.
@@ -266,8 +252,6 @@ message Doc {
   // session is its parent's.
   optional string subagent = 6;
   optional string tool = 7;
-  // The tool invocation it makes or answers.
-  optional string call = 8;
   // Part of the doc's text, from `start`.
   string text = 9;
   uint64 start = 10;

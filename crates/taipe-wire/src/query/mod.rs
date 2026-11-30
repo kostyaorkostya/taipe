@@ -151,8 +151,6 @@ pub enum Violation {
     IdNotIncreasing { id: u64, last: u64 },
     #[error("a digest is not 32 bytes")]
     DigestLength,
-    #[error("an identity is not 16 bytes")]
-    IdentityLength,
     #[error("a required field is missing: {0}")]
     Missing(&'static str),
     #[error("kind {0} is not one this build knows")]

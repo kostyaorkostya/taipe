@@ -1,10 +1,8 @@
-use std::path::PathBuf;
-
 use bytes::Bytes;
 use taipe_core::index::{
     DocId, HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
 };
-use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId, TopicId};
+use taipe_core::log::{Digest, IdentityId, Lsn, TopicId};
 use taipe_core::search::{
     Ambiguous, Candidate, Collapse, EntryRef, Filter, Hit, Input, MAX_CANDIDATES, MAX_LIMIT,
     MAX_LISTED, MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc,
@@ -207,17 +205,11 @@ fn page(hits: Vec<Hit>) -> Page {
 
 fn shown(docs: Vec<ShownDoc>) -> Shown {
     Shown {
-        stream: StreamId::new(IdentityId([5; 16]), PathBuf::from("/logs/a.jsonl")),
-        generation: 2,
         entries: vec![ShownEntry {
-            entry: entry(9),
             reference: Printed("zyxwvutsr".to_owned()),
             named: true,
-            seq: 4,
-            harness: Harness::from("claude-code"),
             stub: true,
             redacted: true,
-            doc_count: 3,
             docs,
             more: Some(TextPosition { doc: 1, offset: 6 }),
         }],
@@ -226,16 +218,13 @@ fn shown(docs: Vec<ShownDoc>) -> Shown {
     }
 }
 
-fn shown_doc(n: u32, text: &str) -> ShownDoc {
+fn shown_doc(text: &str) -> ShownDoc {
     ShownDoc {
-        n,
         kind: Kind::ToolOutput,
-        digest: Digest::of(text.as_bytes()),
         ts: Some(Timestamp(7)),
         session: Some(Printed("0d54d8fc".to_owned())),
         subagent: None,
         tool: Some("Bash".to_owned()),
-        call: Some("toolu_01".to_owned()),
         text: text.to_owned(),
         start: 3,
         len: 99,
@@ -331,7 +320,7 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
     let request = requests.pop().unwrap();
     assert_eq!(show_of(&request), args);
 
-    let sent = shown(vec![shown_doc(0, "ls -la"), shown_doc(1, "file")]);
+    let sent = shown(vec![shown_doc("ls -la"), shown_doc("file")]);
     answering(request).give(&mut server, Answer::Show(sent.clone()));
     let (_, events) = pump(&mut client, &mut server);
     assert_eq!(
@@ -1126,7 +1115,7 @@ fn a_forged_answer_without_its_mac_is_never_acted_on() {
         assert!(matches!(client.eof(), Err(Error::Truncated)), "{forged:?}");
     }
     let (mut client, requests) = search_and_show_in_flight();
-    let shown = shown(vec![shown_doc(0, "ls")]);
+    let shown = shown(vec![shown_doc("ls")]);
     let first = requests[0].authenticated(Answer::Stale(None)).unwrap();
     let show = requests[1].authenticated(Answer::Show(shown)).unwrap();
     let (events, _) = events_of(&mut client, &written(&first, true));

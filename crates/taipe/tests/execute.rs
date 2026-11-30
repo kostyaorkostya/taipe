@@ -15,7 +15,7 @@ use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{DocId, Kind, Printed, Timestamp};
-use taipe_core::log::{Digest, Harness, IdentityId, Lsn, StreamId};
+use taipe_core::log::{Digest, Lsn};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
     Candidate, EntryRef, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
@@ -795,33 +795,24 @@ fn a_command_line_past_the_caps_is_refused_before_connecting() {
 #[test]
 fn show_prints_the_named_entry_among_its_neighbours() {
     let doc = |text: &str| ShownDoc {
-        n: 0,
         kind: Kind::Prompt,
-        digest: Digest::of(text.as_bytes()),
         ts: None,
         session: Some(Printed("0d54d8fc".to_owned())),
         subagent: None,
         tool: None,
-        call: None,
         text: text.to_owned(),
         start: 0,
         len: text.len() as u64,
     };
     let shown_entry = |lsn: u64, text: &str| ShownEntry {
-        entry: entry(lsn),
         reference: Printed(reference(lsn)),
         named: lsn == 4,
-        seq: lsn,
-        harness: Harness::from("claude-code"),
         stub: false,
         redacted: false,
-        doc_count: 1,
         docs: vec![doc(text)],
         more: None,
     };
     let shown = Shown {
-        stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
-        generation: 0,
         entries: vec![shown_entry(3, "before"), shown_entry(4, "named")],
         more_before: false,
         more_after: false,
@@ -843,8 +834,6 @@ fn show_prints_the_named_entry_among_its_neighbours() {
     drop(read);
 
     let shown = Shown {
-        stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
-        generation: 0,
         entries: vec![shown_entry(4, "named")],
         more_before: false,
         more_after: false,
