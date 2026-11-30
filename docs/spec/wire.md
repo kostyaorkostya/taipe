@@ -475,9 +475,10 @@ little-endian (`Cursor` in `crates/taipe-core/src/search/cursor.rs`):
 
 The associated data is the 32 bytes of BLAKE3 key derivation with the
 context `taipe cursor v1` over these fields of the search, in this order.
-Counts and lengths are little-endian u32. The terms are sorted by their
-bytes with repeats kept; every other list is sorted by its items' bytes,
-and an item given twice is taken once.
+Counts and lengths are little-endian u32. Each list is sorted by the
+bytes that follow each item's length (a term's UTF-8, a handle's 16
+bytes, a kind's name); the terms keep their repeats, and in every other
+list an item given twice is taken once.
 
 | Field | Encoding |
 |---|---|
