@@ -713,6 +713,58 @@ mod tests {
     }
 
     #[test]
+    fn every_handle_reference_and_tool_a_record_prints_is_escaped() {
+        let hidden = |text: &str| Some(Printed(format!("{text}\x1b")));
+        let hit = Hit {
+            reference: Printed("zy\x1bx".to_owned()),
+            tool: Some("Ba\x1bsh".to_owned()),
+            session: hidden("0d"),
+            subagent: hidden("e9"),
+            ..bare(4, "x")
+        };
+        assert_eq!(
+            text(vec![hit.clone()], &["search", "error"], None),
+            "1. zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b} · agent e9\\u{1b}\n        x\n"
+        );
+        assert_eq!(
+            text(vec![hit.clone()], &["sessions"], None),
+            "0d\\u{1b}\n    prompt\n        x\n"
+        );
+        let lone = Hit {
+            session: None,
+            ..hit
+        };
+        assert_eq!(
+            text(vec![lone], &["sessions"], None),
+            "zy\\u{1b}x\n    prompt\n        x\n"
+        );
+        let shown = Shown {
+            stream: StreamId::new(IdentityId([1; 16]), "a.jsonl"),
+            generation: 0,
+            entries: vec![ShownEntry {
+                reference: Printed("zy\x1bx".to_owned()),
+                named: true,
+                ..shown_entry(
+                    4,
+                    vec![ShownDoc {
+                        tool: Some("Ba\x1bsh".to_owned()),
+                        session: hidden("0d"),
+                        subagent: hidden("e9"),
+                        ..doc(0, "x", 0, 1)
+                    }],
+                    None,
+                )
+            }],
+            more_before: false,
+            more_after: false,
+        };
+        assert_eq!(
+            shown_text(&shown),
+            "> zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b} · agent e9\\u{1b}\n        x\n"
+        );
+    }
+
+    #[test]
     fn show_says_nothing_earlier_or_later_when_there_is_none() {
         let shown = Shown {
             stream: StreamId::new(IdentityId([1; 16]), "/logs/a.jsonl"),
