@@ -89,12 +89,12 @@ impl<'q> Plan<'q> {
     /// or one holding a NUL byte, has terms all too short to search for, or
     /// has both a cursor and a time range; if a session prefix names no
     /// session or more than one, the first in the order of the sessions,
-    /// then the excluded sessions, offering for a prefix that names more
-    /// each session with which the cursor would page on if it is the one
-    /// prefix that fails; if its cursor does not open under the search, is
-    /// from another order or names a checkpoint `index` no longer holds; if
-    /// `index` fails or has no header; or if `interrupt` has stopped the
-    /// search.
+    /// then the excluded sessions, offering the first of those sessions,
+    /// each marked if the cursor pages on with it in the prefix's place when
+    /// that prefix is the search's one failure; if its cursor does not open
+    /// under the search, is from another order, or its LSN is no longer held
+    /// with its 8 bytes of the topic chain; if `index` fails or has no
+    /// header; or if `interrupt` has stopped the search.
     pub fn new(
         index: &'q dyn IndexRead,
         query: &'q Query,
