@@ -409,12 +409,12 @@ What it promises beyond the help text:
   one JSON object on a line of its own. A record, in this output alone, is
   the object of a hit, of a doc `show` shows or of a session `sessions`
   lists. Each text, tool, handle and reference it carries is as it is,
-  with no escaping beyond JSON's, no match markers and no `…`; a
-  `message` is escaped as on standard error, and a command is quoted as
-  every printed command is. A key whose value is absent or false is left
-  out. Every command it prints, in a
-  record, a footer or a refusal, carries `--json`, so that it answers in
-  JSON too, and is otherwise the command human-readable output prints.
+  with no escaping beyond JSON's, no match markers and no `…`; a `message`
+  is escaped as on standard error, and a command is quoted as every
+  printed command is. A key whose value is absent or false is left out.
+  Every command it prints, in a record, a footer or a refusal, carries
+  `--json`, so that it answers in JSON too, and is otherwise the command
+  human-readable output prints.
 - Under `search` and `session` each hit is a record, and under `show` each
   doc of each entry, in the order human-readable output prints them. Its
   keys:
@@ -434,8 +434,8 @@ What it promises beyond the help text:
   its printed handle, or for a doc without a session `ref`, its printed
   reference; and `kind`, `time`, `text` and `excerpt` as above.
 - The footers of JSON output: a page of `search`, `session` or `sessions`
-  that has a next one ends with `{"next": …, "cursor": …}`, its command and
-  its printed cursor. `show` ends with an object holding `earlier` and
+  that has a next one ends with `{"next": …, "cursor": …}`, its command
+  and its printed cursor. `show` ends with an object holding `earlier` and
   `later`, the commands human-readable output prints, each when it prints
   it, and with no line when it prints neither. No record has a `next`,
   `cursor`, `earlier` or `later` key, so `select(.next | not)` keeps the
@@ -452,13 +452,13 @@ What it promises beyond the help text:
   all; one refused as unavailable once, after a second. Every other
   failure, which it does not send again, is reported by a message saying
   what happened and what to do next, on standard error, or under `--json`
-  as a refusal on standard output (below). Where that is to
-  run a command the CLI can build, other than the same one again, the
-  message ends with it, printed as above; an ambiguous value instead ends
-  with the commands it offers, each with its doc beneath, and a last line
-  if there are more. The message is
-  the CLI's own for the failure's reason, with text from the server only
-  from a failure whose `Mac` verified ([wire.md](wire.md)).
+  as a refusal on standard output (below). Where that is to run a command
+  the CLI can build, other than the same one again, the message ends with
+  it, printed as above; an ambiguous value instead ends with the commands
+  it offers, each with its doc beneath, and a last line if there are more.
+  The message is the CLI's own for the failure's reason, with text from
+  the server only from a failure whose `Mac` verified
+  ([wire.md](wire.md)).
 - A request refused as denied, unsupported, invalid or for a reason the
   CLI does not know, and a connection that fails or that the server ends
   without an answer, other than as busy, name no command. A connection
@@ -483,16 +483,15 @@ What it promises beyond the help text:
   `--cursor`. The command is followed, after ` # ` so that it still runs
   as printed, by a note that the first page's `--since` and `--until`, if
   it had any, are not carried.
-- A session start or entry reference refused as ambiguous is named, and
-  in human-readable output each session or entry offered follows as a
-  command offered (below), on a line of its own,
-  then the header and the text of its doc, indented and escaped as a
-  hit's are: for a session, its newest doc's kind and time, as `sessions`
-  prints it; for an entry, its first doc's kind, tool, printed session
-  handle and time. The text is the beginning of the doc's text the server
-  sent, ending with `…` if the doc's text is longer. If more sessions or
-  entries start with the value than are offered, a last line says so, and
-  to give a longer one.
+- A session start or entry reference refused as ambiguous is named, and in
+  human-readable output each session or entry offered follows as a command
+  offered (below), on a line of its own, then the header and the text of
+  its doc, indented and escaped as a hit's are: for a session, its newest
+  doc's kind and time, as `sessions` prints it; for an entry, its first
+  doc's kind, tool, printed session handle and time. The text is the
+  beginning of the doc's text the server sent, ending with `…` if the
+  doc's text is longer. If more sessions or entries start with the value
+  than are offered, a last line says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
   the commands it prints and with `--since` and `--until` naming the
   times the agent gave, with the refused value replaced by the offered
@@ -505,10 +504,10 @@ What it promises beyond the help text:
   `--since` and `--until`, if it had any, are not carried.
 - Under `--json`, a command line it refuses once it has read `--json`, a
   request the server refuses, and a request whose connection could not be
-  made, failed, or ended or ran out of time without an answer each print, in place of the
-  message on standard error, one JSON object on a line of standard
-  output, with the same exit status. Each key is left out when its value
-  is absent or false:
+  made, failed, or ended or ran out of time without an answer each print,
+  in place of the message on standard error, one JSON object on a line of
+  standard output, with the same exit status. Each key is left out when
+  its value is absent or false:
   - `refused`, the reason: the name of the proto's `Failure.Reason` in
     lower case without its prefix, such as `not_indexed` or `ambiguous`;
     `invalid` for a command line it refuses, as the server would;
