@@ -454,11 +454,11 @@ An `End` with `FENCED` answers no request, and its tag is over:
 ### Cursors
 
 The query worker seals each cursor it returns with XChaCha20-Poly1305
-under its cursor key ([processes](processes.md#the-cursor-key)), with a
-nonce of 24 bytes it draws at random for each cursor
+under its cursor key and a fresh nonce, both drawn as
+[processes](processes.md#the-cursor-key) states
 ([ADR 0038](../decisions/0038-cursors-are-sealed-by-the-query-worker.md)).
-A sealed cursor is the nonce, then the ciphertext of the plaintext below,
-then the tag of 16 bytes: 94 bytes, whatever its search
+A sealed cursor is the nonce, 24 bytes, then the ciphertext of the
+plaintext below, then the tag of 16 bytes: 94 bytes, whatever its search
 (`CursorKey` in `crates/taipe-wire/src/query/cursor.rs`).
 
 The plaintext is 54 bytes, each field at a fixed offset, its integers
@@ -496,9 +496,9 @@ The limit and the time range are not part of it. A cursor opens only if
 it is 94 bytes, its tag verifies under the worker's key and the
 associated data of the request it comes with, and its plaintext holds an
 order and a time flag of the table, zero bytes where the table has them,
-and a rank that fits the server's `usize`. A cursor that does not open is
-refused as `REASON_STALE`, naming `FIELD_AFTER`
-([search](search.md#pages-and-cursors)).
+and a rank that fits the server's `usize`.
+[search](search.md#pages-and-cursors) states how a search refuses one
+that does not.
 
 ### Admin
 

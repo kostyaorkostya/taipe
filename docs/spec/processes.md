@@ -601,8 +601,8 @@ for it. Its lanes share it. It draws a fresh nonce from the same source
 for each cursor it seals ([wire.md](wire.md#cursors)), and answers a
 search whose next cursor it cannot draw a nonce for as unavailable. A
 worker that cannot draw its key exits. A restart of the query group,
-whichever of its processes exits, gives the worker a new key, so every
-cursor sealed before it is stale.
+whichever of its processes exits, gives the worker a new key, under which
+no cursor sealed before it opens.
 
 ### Denials
 
