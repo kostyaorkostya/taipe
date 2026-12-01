@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 bytes = "1.12.1"
-jiff = "0.2.38"
+jiff = "1.0.3"
 libfuzzer-sys = "0.4"
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }

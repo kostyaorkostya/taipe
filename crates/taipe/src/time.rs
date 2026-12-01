@@ -32,7 +32,7 @@ impl When {
         let at = match self {
             Self::At(at) => *at,
             Self::Ago(ago) => now
-                .to_zoned(TimeZone::UTC)
+                .to_zoned_datetime(TimeZone::UTC)
                 .checked_sub(*ago)
                 .map_or(Timestamp::MIN, |at| at.timestamp()),
         };
@@ -52,7 +52,7 @@ impl FromStr for When {
         }
         if let Ok(at) = text
             .parse::<civil::DateTime>()
-            .and_then(|at| at.to_zoned(TimeZone::UTC))
+            .and_then(|at| at.to_zoned_datetime(TimeZone::UTC))
         {
             return Ok(Self::At(at.timestamp()));
         }
