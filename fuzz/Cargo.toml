@@ -9,10 +9,10 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 jiff = "1.0.3"
-libfuzzer-sys = "0.4"
-prost = "0.14.4"
+libfuzzer-sys = "0.4.13"
+prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }
 snow = { version = "0.10.3", default-features = false, features = ["std", "hfs", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
 taipe-backup = { path = "../crates/taipe-backup" }
@@ -22,7 +22,7 @@ taipe-parsers = { path = "../crates/taipe-parsers" }
 taipe-proto = { path = "../crates/taipe-proto" }
 taipe-roles = { path = "../crates/taipe-roles" }
 taipe-wire = { path = "../crates/taipe-wire" }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 [[bin]]
 name = "parse_claude_code"
