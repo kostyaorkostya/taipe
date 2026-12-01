@@ -7,7 +7,7 @@
 //! was denied, or that a connection was fenced.
 
 use bytes::Bytes;
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use prost::Message;
 use taipe_core::log::{IdentityId, TopicId};
@@ -133,7 +133,11 @@ impl Ticket {
         };
         let tag = key
             .cipher()
-            .encrypt_in_place_detached(&nonce.into(), &ticket.associated_data(), &mut sealed)
+            .encrypt_inout_detached(
+                &nonce.into(),
+                &ticket.associated_data(),
+                sealed.as_mut_slice().into(),
+            )
             .expect("a ticket is far below XChaCha20-Poly1305's message limit");
         sealed.extend_from_slice(&tag);
         ticket.sealed = sealed;
@@ -161,10 +165,10 @@ impl Ticket {
         let mut plaintext: [u8; Self::PLAINTEXT_LEN] =
             ciphertext.try_into().map_err(|_| Unopened)?;
         key.cipher()
-            .decrypt_in_place_detached(
+            .decrypt_inout_detached(
                 &self.nonce.into(),
                 &self.associated_data(),
-                &mut plaintext,
+                plaintext.as_mut_slice().into(),
                 tag.into(),
             )
             .map_err(|_| Unopened)?;

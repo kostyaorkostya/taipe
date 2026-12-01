@@ -16,7 +16,7 @@ base64 = "0.23.1"
 blake3 = "1.8.7"
 bumpalo = { version = "3.20.3", features = ["collections"] }
 bytes = "1.12.1"
-chacha20poly1305 = { version = "0.10.1", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false }
 compio = { version = "0.19.2", features = ["macros", "polling"] }
 curve25519-dalek = "5.1.0"
 dhat = "0.3.3"

@@ -1,4 +1,4 @@
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use zeroize::Zeroizing;
 
@@ -35,7 +35,7 @@ impl CipherState {
         self.unexhausted()?;
         let tag = self
             .cipher()
-            .encrypt_in_place_detached(&Self::nonce(self.n).into(), &[], plaintext)
+            .encrypt_inout_detached(&Self::nonce(self.n).into(), &[], plaintext.into())
             .expect("a frame is far below ChaCha20-Poly1305's message limit");
         self.n += 1;
         Ok(tag.into())
@@ -56,7 +56,12 @@ impl CipherState {
     ) -> Result<(), TransportError> {
         self.unexhausted()?;
         self.cipher()
-            .decrypt_in_place_detached(&Self::nonce(self.n).into(), &[], ciphertext, tag.into())
+            .decrypt_inout_detached(
+                &Self::nonce(self.n).into(),
+                &[],
+                ciphertext.into(),
+                tag.into(),
+            )
             .map_err(|_| TransportError::Decrypt)?;
         self.n += 1;
         Ok(())
@@ -67,7 +72,11 @@ impl CipherState {
         let cipher = self.cipher();
         **self.key = [0; Self::KEY_LEN];
         cipher
-            .encrypt_in_place_detached(&Self::nonce(Self::MAX_NONCE).into(), &[], &mut **self.key)
+            .encrypt_inout_detached(
+                &Self::nonce(Self::MAX_NONCE).into(),
+                &[],
+                self.key.as_mut_slice().into(),
+            )
             .expect("32 bytes are below ChaCha20-Poly1305's message limit");
     }
 

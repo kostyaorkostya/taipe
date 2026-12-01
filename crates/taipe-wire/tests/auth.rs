@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use proptest::prelude::*;
 use taipe_core::log::{Head, IdentityId, TopicId};
@@ -83,7 +83,7 @@ fn a_ticket_is_xchacha20_poly1305_over_its_fields_as_the_layout_lays_them_out() 
     sealed.extend_from_slice(&[2; 32]);
     sealed.extend_from_slice(&[3; 32]);
     let tag = XChaCha20Poly1305::new(&[9; 32].into())
-        .encrypt_in_place_detached(&[4; 24].into(), &ad, &mut sealed)
+        .encrypt_inout_detached(&[4; 24].into(), &ad, sealed.as_mut_slice().into())
         .unwrap();
     sealed.extend_from_slice(&tag);
     assert_eq!(ticket().sealed, sealed);

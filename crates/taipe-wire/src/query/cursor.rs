@@ -2,7 +2,7 @@
 //! `docs/spec/wire.md` "Cursors" lays them out.
 
 use bytes::Bytes;
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use taipe_core::search::{Cursor, CursorAd, MAX_CURSOR, SealedCursor};
 use zeroize::Zeroizing;
@@ -41,7 +41,7 @@ impl CursorKey {
         let mut plaintext = cursor.encode();
         let tag = self
             .cipher()
-            .encrypt_in_place_detached(&nonce.into(), &ad.0, &mut plaintext)
+            .encrypt_inout_detached(&nonce.into(), &ad.0, plaintext.as_mut_slice().into())
             .expect("a cursor is far below XChaCha20-Poly1305's message limit");
         let sealed = [&nonce[..], &plaintext, &tag].concat();
         SealedCursor::new(sealed.into()).expect("a sealed cursor fits its cap")
@@ -59,7 +59,12 @@ impl CursorKey {
         let mut tag = [0; Self::TAG_LEN];
         tag.copy_from_slice(&bytes[tag_at..]);
         self.cipher()
-            .decrypt_in_place_detached(&nonce.into(), &ad.0, &mut plaintext, (&tag).into())
+            .decrypt_inout_detached(
+                &nonce.into(),
+                &ad.0,
+                plaintext.as_mut_slice().into(),
+                (&tag).into(),
+            )
             .ok()?;
         Cursor::decode(&plaintext)
     }
