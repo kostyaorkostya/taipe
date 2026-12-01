@@ -1,6 +1,3 @@
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-
 use bytes::Bytes;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -36,7 +33,7 @@ fn head() -> impl Strategy<Value = Head> {
 proptest! {
     #[test]
     fn streams_keep_paths_that_are_not_utf8(identity: [u8; 16], path in vec(any::<u8>(), 0..64)) {
-        let stream = StreamId::new(IdentityId(identity), OsString::from_vec(path));
+        let stream = StreamId::new(IdentityId(identity), path);
         prop_assert_eq!(round_trip(&stream), stream);
     }
 
@@ -136,7 +133,7 @@ fn entries_survive_a_round_trip() {
     ] {
         let entry = Entry {
             lsn: Lsn(1),
-            stream: StreamId::new(IdentityId([2; 16]), OsString::from_vec(b"a-\xff".to_vec())),
+            stream: StreamId::new(IdentityId([2; 16]), Bytes::from_static(b"a-\xff")),
             harness: Harness::from("claude-code"),
             generation: 3,
             seq: 4,

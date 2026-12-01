@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use compio::BufResult;
@@ -238,12 +237,12 @@ impl Upload for Server {
         self.last_start
     }
 
-    fn head(&mut self, stream: &Path) -> Result<(), UploadError> {
+    fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
         self.live()?.client.head(stream)?;
         Ok(())
     }
 
-    fn append(&mut self, stream: &Path, append: &Append) -> Result<(), UploadError> {
+    fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
         self.live()?.client.append(stream, append)?;
         Ok(())
     }
@@ -603,8 +602,8 @@ mod tests {
             }
         }));
         let mut server = connect(address).await;
-        server.head(Path::new("/none")).unwrap();
-        server.head(Path::new("/huge")).unwrap();
+        server.head(b"/none").unwrap();
+        server.head(b"/huge").unwrap();
         assert_eq!(
             server.answer().await.unwrap(),
             Answer::Busy {
@@ -630,7 +629,7 @@ mod tests {
             server.close(Reason::Busy { retry_after_ms });
         }));
         let mut server = connect(address).await;
-        server.head(Path::new("/head")).unwrap();
+        server.head(b"/head").unwrap();
         let error = server.answer().await.err().unwrap();
         let wait = server.dialer.wait();
         drop(server);
@@ -665,7 +664,7 @@ mod tests {
             server.close(Reason::Expired);
         }));
         let mut server = connect(address).await;
-        server.head(Path::new("/head")).unwrap();
+        server.head(b"/head").unwrap();
         let error = server.answer().await.err().unwrap();
         assert!(matches!(error, UploadError::Ended(_)), "{error}");
         assert_eq!(server.dialer.busy, None);
@@ -773,7 +772,7 @@ mod tests {
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
         let mut server = connect(address).await;
         server.answer_wait = Duration::from_millis(100);
-        server.head(Path::new("/head")).unwrap();
+        server.head(b"/head").unwrap();
         let error = server.answer().await.err().unwrap();
         assert!(error.to_string().contains("no answer in time"), "{error}");
         drop(server);
@@ -812,9 +811,9 @@ mod tests {
             "claude-code".into(),
             vec![Line::Whole("{}\n".into())],
         );
-        server.head(Path::new("/head")).unwrap();
-        server.append(Path::new("/corrupt"), &append).unwrap();
-        server.append(Path::new("/denied"), &append).unwrap();
+        server.head(b"/head").unwrap();
+        server.append(b"/corrupt", &append).unwrap();
+        server.append(b"/denied", &append).unwrap();
         assert_eq!(
             server.answer().await.unwrap(),
             Answer::Busy {
@@ -920,7 +919,7 @@ mod tests {
             }
         }));
         let mut server = connect(address).await;
-        server.head(Path::new("/head")).unwrap();
+        server.head(b"/head").unwrap();
         let answered = server.answer().await;
         drop(server);
         serving.await.unwrap();
@@ -1043,7 +1042,7 @@ mod tests {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(fencing(listener));
         let mut server = connect(address).await;
-        server.head(Path::new("/head")).unwrap();
+        server.head(b"/head").unwrap();
         assert_fenced(server.answer().await.unwrap_err());
         drop(server);
         serving.await.unwrap();

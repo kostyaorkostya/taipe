@@ -1,9 +1,5 @@
 //! Conversions between the records of a file and the core types they hold.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-use bytes::Bytes;
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{Harness, IdentityId, Kept, StreamId};
 use taipe_core::registry::Audited;
@@ -41,7 +37,7 @@ impl Convert for section::Entry {
         };
         backup::Entry {
             identity: self.stream.identity.0.into_wire(),
-            path: Bytes::copy_from_slice(self.stream.path.as_os_str().as_bytes()),
+            path: self.stream.path,
             harness: self.harness.0,
             generation: self.generation,
             len: self.len,
@@ -65,10 +61,7 @@ impl Convert for section::Entry {
             },
         };
         Ok(Self {
-            stream: StreamId::new(
-                IdentityId(Wire::from_wire(entry.identity)?),
-                OsString::from_vec(entry.path.to_vec()),
-            ),
+            stream: StreamId::new(IdentityId(Wire::from_wire(entry.identity)?), entry.path),
             harness: Harness(entry.harness),
             generation: entry.generation,
             len: entry.len,

@@ -52,6 +52,9 @@ has the reasoning.
 
 - A stream is identified by (identity, path). Different identities never
   share a stream.
+- A path is bytes, not necessarily UTF-8. The server stores, hashes and
+  compares it as the collector sent it, and never reads it as a path on
+  its own host.
 - A stream is a sequence of generations, numbered from 0. When a file is
   truncated or rewritten, its offsets restart at 0 in the next generation,
   and earlier generations stay in the log untouched.

@@ -6,6 +6,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use bytes::Bytes;
+
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, openat, openat2, statat,
 };
@@ -193,9 +195,10 @@ impl Root {
     /// root's name, then the path under it, or `None` past the protocol's
     /// longest path.
     #[must_use]
-    pub fn stream_path(&self, relative: &Path) -> Option<PathBuf> {
+    pub fn stream_path(&self, relative: &Path) -> Option<Bytes> {
         let path = Path::new(self.name.as_str()).join(relative);
-        (path.as_os_str().len() <= MAX_PATH).then_some(path)
+        let bytes = path.as_os_str().as_bytes();
+        (bytes.len() <= MAX_PATH).then(|| Bytes::copy_from_slice(bytes))
     }
 
     /// Finds every file the harness collects under the directory at
@@ -391,7 +394,7 @@ mod tests {
         let root = root(tree.path());
         assert_eq!(
             root.stream_path(Path::new("p/s.jsonl")),
-            Some(PathBuf::from("claude/p/s.jsonl"))
+            Some(Bytes::from_static(b"claude/p/s.jsonl"))
         );
         assert_eq!(root.stream_path(&PathBuf::from("x".repeat(MAX_PATH))), None);
     }

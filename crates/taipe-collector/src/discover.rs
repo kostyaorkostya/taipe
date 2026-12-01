@@ -3,8 +3,9 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
 use std::pin::Pin;
+
+use bytes::Bytes;
 
 use crate::{FileId, FileKind, Harness};
 
@@ -19,7 +20,7 @@ pub trait Discover {
 
 #[derive(Debug)]
 pub struct Changed {
-    pub stream: PathBuf,
+    pub stream: Bytes,
     pub harness: Harness,
     pub kind: FileKind,
     pub file: File,

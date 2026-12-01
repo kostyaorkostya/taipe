@@ -1586,7 +1586,7 @@ fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_
         max_in_flight: 1,
     };
     let mut client = IngestClient::new(limits, root.keys(connection));
-    client.head(std::path::Path::new("a.jsonl")).unwrap();
+    client.head(b"a.jsonl").unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let mut front = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));

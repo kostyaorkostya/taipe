@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::read::LogDb;
 use crate::sample::Sample;
 use crate::schema;
-use crate::sql::{RowExt, path_bytes};
+use crate::sql::RowExt;
 
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
@@ -342,7 +342,7 @@ impl LogLookups for Connection {
             .query_row(
                 named_params! {
                     ":identity": stream.identity.0,
-                    ":path": path_bytes(stream),
+                    ":path": &stream.path[..],
                 },
                 |row| row.get("id"),
             )
@@ -506,7 +506,7 @@ impl<'c> Writer<'c> {
             .prepare_cached("INSERT INTO streams (identity, path) VALUES (:identity, :path)")?
             .insert(named_params! {
                 ":identity": stream.identity.0,
-                ":path": path_bytes(stream),
+                ":path": &stream.path[..],
             })
     }
 

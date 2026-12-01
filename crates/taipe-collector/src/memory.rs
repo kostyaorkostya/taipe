@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::path::Path;
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 use taipe_core::log::{
     Append, AppendError, Appended, Head, IdentityId, LogWrite, MemoryLog, StreamId, TopicId,
@@ -107,14 +108,14 @@ impl MemoryUpload {
         &self.log
     }
 
-    pub fn stored_head(&self, stream: &Path) -> Option<Head> {
+    pub fn stored_head(&self, stream: &[u8]) -> Option<Head> {
         self.log.head(&Self::stream(stream)).ok().flatten()
     }
 
-    fn stream(path: &Path) -> StreamId {
+    fn stream(path: &[u8]) -> StreamId {
         StreamId {
             identity: Self::IDENTITY,
-            path: path.to_owned(),
+            path: Bytes::copy_from_slice(path),
         }
     }
 
@@ -168,7 +169,7 @@ impl Upload for MemoryUpload {
         }
     }
 
-    fn head(&mut self, stream: &Path) -> Result<(), UploadError> {
+    fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
         let stream = Self::stream(stream);
         self.request(|log| {
             Ok(Answer::Head(
@@ -177,7 +178,7 @@ impl Upload for MemoryUpload {
         })
     }
 
-    fn append(&mut self, stream: &Path, append: &Append) -> Result<(), UploadError> {
+    fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
         let stream = Self::stream(stream);
         let append = append.clone();
         self.request(|log| match log.append(&stream, append, &Unredacted) {
@@ -248,7 +249,7 @@ mod tests {
     async fn a_memory_upload_counts_the_requests_made_past_the_last_start() {
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_after(1);
-        let stream = Path::new("claude/p/s.jsonl");
+        let stream = b"claude/p/s.jsonl";
         upload.head(stream).unwrap();
         assert_eq!(upload.past_last_start, 0);
         upload.head(stream).unwrap();
@@ -261,7 +262,7 @@ mod tests {
     #[compio::test]
     async fn a_memory_upload_refuses_or_drops_as_told() {
         let mut upload = MemoryUpload::new(limits());
-        let stream = Path::new("claude/p/s.jsonl");
+        let stream = b"claude/p/s.jsonl";
         upload.fault(Fault::Busy(Duration::from_secs(5)));
         upload.fault(Fault::Drop);
         upload.head(stream).unwrap();

@@ -1,7 +1,5 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net;
 use std::sync::LazyLock;
 use std::thread;
@@ -81,7 +79,7 @@ fn memory(topics: &[TopicId]) -> MemoryLogs {
 }
 
 fn stream(path: &str) -> StreamId {
-    StreamId::new(IdentityId([1; 16]), path)
+    StreamId::new(IdentityId([1; 16]), path.to_owned())
 }
 
 fn after(head: log::Head, text: &[&str]) -> log::Append {
@@ -931,7 +929,7 @@ async fn heads_and_appends_of_a_path_that_is_not_utf8_get_their_own_responses() 
         .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let path = OsString::from_vec(b"session-\xff.jsonl".to_vec());
+    let path = Bytes::from_static(b"session-\xff.jsonl");
     let stream = StreamId::new(IdentityId([1; 16]), path);
     let hash = |head: &Head| head.forwarded.voucher.authorized.hash;
     let (unknown, stored) = (head(OTHER, &stream), head(TOPIC, &stream));

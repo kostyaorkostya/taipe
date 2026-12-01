@@ -45,7 +45,7 @@ fn stored(dir: &Path) -> Vec<(String, u32, String)> {
                 panic!("a stub")
             };
             (
-                entry.stream.path.display().to_string(),
+                String::from_utf8(entry.stream.path.to_vec()).unwrap(),
                 entry.generation,
                 String::from_utf8(bytes.to_vec()).unwrap(),
             )
@@ -217,7 +217,7 @@ async fn a_second_connection_of_an_identity_fences_the_first() {
     };
     let mut first = connect(&server, credential).await;
     let _second = connect(&server, again).await;
-    first.head(Path::new("claude/p/s.jsonl")).unwrap();
+    first.head(b"claude/p/s.jsonl").unwrap();
     assert!(matches!(
         first.answer().await,
         Err(UploadError::Fenced { .. })

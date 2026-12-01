@@ -818,13 +818,13 @@ fn sent_head_and_append() -> (Sent, Sent) {
         max_in_flight: 2,
     };
     let mut client = IngestClient::new(ingest_limits, root().keys(CONNECTION));
-    client.head(std::path::Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     let append = taipe_core::log::Append::continuing(
         Head::empty(0),
         "claude-code".into(),
         vec![taipe_core::log::Line::Whole(Bytes::from_static(b"{}\n"))],
     );
-    client.append(std::path::Path::new("/a"), &append).unwrap();
+    client.append(b"/a", &append).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let budget = ingest::Budget::new(u64::MAX, std::time::Duration::from_secs(1));

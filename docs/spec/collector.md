@@ -21,6 +21,9 @@ that runs a collector are in [operations.md](../operations.md).
 - A stream's path is its root's name followed by the file's path under the
   root, such as `claude/<project>/<session>.jsonl`, so a root that moves on
   disk keeps its streams.
+- The collector turns a stream's path into bytes the same way every time,
+  and two files never into the same bytes; on Unix, the bytes are the
+  path's own.
 - A file whose stream path would pass the protocol's cap on paths is
   skipped.
 - Every append names its root's harness, which is stored with each entry.

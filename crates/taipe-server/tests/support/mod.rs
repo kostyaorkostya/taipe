@@ -405,7 +405,7 @@ impl Collector {
             Harness::from("claude-code"),
             vec![log::Line::Whole(line.to_owned().into())],
         );
-        let id = self.client.append(Path::new("/s.jsonl"), &append).unwrap();
+        let id = self.client.append(b"/s.jsonl", &append).unwrap();
         match self.event().await {
             Some(Event::Append {
                 id: answered,

@@ -2,7 +2,6 @@ use std::future::poll_fn;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::task::Poll;
 use std::thread;
@@ -352,7 +351,7 @@ async fn connect_stalled(arrivals: &Arrivals, identity: IdentityId) -> Collector
     )
     .await;
     for n in 0..FILLING {
-        collector.client.head(Path::new(&format!("/{n}"))).unwrap();
+        collector.client.head(format!("/{n}").as_bytes()).unwrap();
     }
     collector
 }
@@ -479,7 +478,7 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let (front, _, running) = front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let path = Path::new("/logs/a.jsonl");
+    let path = b"/logs/a.jsonl";
 
     let id = collector.client.head(path).unwrap();
     collector.flush().await;
@@ -521,7 +520,10 @@ async fn pipelined_appends_reach_the_log_in_the_order_sent() {
     let stored = entries(&logs);
     assert_eq!(stored.len(), CONFIG.max_in_flight.get() as usize);
     for (n, entry) in stored.iter().enumerate() {
-        assert_eq!(entry.stream, StreamId::new(WRITER, path));
+        assert_eq!(
+            entry.stream,
+            StreamId::new(WRITER, Bytes::from_static(path))
+        );
         assert_eq!(entry.seq, n as u64);
     }
 }
@@ -664,7 +666,7 @@ async fn trainings(failing: usize, wanted: usize) -> (Vec<Training>, u64) {
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
 
-    let path = Path::new("/logs/a.jsonl");
+    let path = b"/logs/a.jsonl";
     let mut head = log::Head::empty(0);
     let mut sent = 0;
     let mut trainings = Vec::new();
@@ -814,7 +816,7 @@ async fn a_topic_due_while_another_trains_is_trained_after_it() {
         collectors.push(collector);
     }
 
-    let path = Path::new("/logs/a.jsonl");
+    let path = b"/logs/a.jsonl";
     let lines = records(0, 800)
         .into_iter()
         .map(|record| Line::Whole(Bytes::from(record)))
@@ -891,7 +893,7 @@ async fn an_append_in_flight_at_the_end_of_its_connections_lifetime_is_answered_
     let (front, release, running) = gated_front_lasting(BRIEF_TTL).await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let path = Path::new("/logs/a.jsonl");
+    let path = b"/logs/a.jsonl";
     let append = after(log::Head::empty(0), "line\n");
     collector.client.append(path, &append).unwrap();
     collector.flush().await;
@@ -916,7 +918,7 @@ async fn requests_of_a_connection_gone_are_not_sent_to_the_worker() {
     let (front, release, running) = gated_front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let path = Path::new("/logs/a.jsonl");
+    let path = b"/logs/a.jsonl";
     let mut head = log::Head::empty(0);
     for n in 0..CONFIG.max_in_flight.get() {
         let append = after(head, &format!("line {n}\n"));
@@ -946,7 +948,7 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     let (front, release, running) = gated_front().await;
     let (arrivals, stop, listening) = listen_until(&front);
     let mut backfill = connect(&arrivals, WRITER).await;
-    let old = Path::new("/logs/old.jsonl");
+    let old = b"/logs/old.jsonl";
     let mut head = log::Head::empty(0);
     let mut sent = Vec::new();
     for n in 0..CONFIG.max_in_flight.get() {
@@ -958,7 +960,7 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     compio::time::sleep(Duration::from_millis(200)).await;
 
     let mut live = connect(&arrivals, OTHER_WRITER).await;
-    let new = Path::new("/logs/new.jsonl");
+    let new = b"/logs/new.jsonl";
     let id = live
         .client
         .append(new, &after(log::Head::empty(0), "live line\n"))
@@ -988,7 +990,7 @@ async fn a_live_line_is_stored_ahead_of_another_collectors_backfill() {
     let stored = entries(&running.logs().await.logs);
     let at = stored
         .iter()
-        .position(|entry| entry.stream.path == new)
+        .position(|entry| entry.stream.path == new[..])
         .unwrap();
     assert_eq!(
         at, 2,
@@ -1027,7 +1029,7 @@ async fn a_revocation_reaches_an_open_connection() {
     let (front, mut registry, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let first = collector.client.head(Path::new("/a")).unwrap();
+    let first = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -1038,7 +1040,7 @@ async fn a_revocation_reaches_an_open_connection() {
     );
 
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    let second = collector.client.head(Path::new("/a")).unwrap();
+    let second = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -1061,7 +1063,7 @@ async fn a_topic_being_archived_is_answered_unavailable_until_the_archiving_ends
             topic: TOPIC,
         })
         .unwrap();
-    let path = Path::new("/a");
+    let path = b"/a";
 
     let refused = collector.client.head(path).unwrap();
     collector.flush().await;
@@ -1097,7 +1099,7 @@ async fn a_newer_connection_fences_the_older() {
     assert_eq!(older.event().await, None);
     serving(&front, 1).await;
 
-    let id = newer.client.head(Path::new("/a")).unwrap();
+    let id = newer.client.head(b"/a").unwrap();
     newer.flush().await;
     assert_eq!(
         newer.event().await,
@@ -1147,7 +1149,7 @@ async fn an_end_behind_a_full_window_is_answered() {
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     let ids: Vec<u64> = (0..CONFIG.max_in_flight.get())
-        .map(|n| collector.client.head(Path::new(&format!("/{n}"))).unwrap())
+        .map(|n| collector.client.head(format!("/{n}").as_bytes()).unwrap())
         .collect();
     collector.client.finish();
     collector.flush().await;
@@ -1181,7 +1183,7 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
     assert!((2500..7500).contains(&retry_after_ms));
     assert_eq!(second.event().await, None);
 
-    let id = first.client.head(Path::new("/a")).unwrap();
+    let id = first.client.head(b"/a").unwrap();
     first.flush().await;
     assert_eq!(
         first.event().await,
@@ -1275,7 +1277,7 @@ async fn a_collector_appends_through_the_accept_loop() {
     let (front, _, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
-    let path = Path::new("/a");
+    let path = b"/a";
     let append = after(log::Head::empty(0), "accepted\n");
     let id = collector.client.append(path, &append).unwrap();
     collector.flush().await;
@@ -1467,7 +1469,7 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     let front = stalled_front(config).await;
     let (arrivals, stop, running) = listen_until(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
-    collector.client.head(Path::new("/never")).unwrap();
+    collector.client.head(b"/never").unwrap();
     collector.flush().await;
     settle().await;
     let stopped = Instant::now();
@@ -1490,7 +1492,7 @@ async fn an_append_to_a_stopped_log_is_answered_unavailable_on_an_open_connectio
     let (front, _running) = front_over(stream, served).await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let path = Path::new("/a");
+    let path = b"/a";
 
     let id = collector
         .client
@@ -2057,7 +2059,7 @@ async fn a_hello_whose_client_left_while_its_ticket_was_admitted_fences_and_is_c
         held.answered(),
     )
     .await;
-    let id = collector.client.head(Path::new("/a")).unwrap();
+    let id = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     held.answered().await;
     assert_eq!(
@@ -2105,7 +2107,7 @@ async fn an_older_hello_after_a_newer_connection_is_told_to_come_back() {
         older.event().await,
         Some(Event::End(Reason::Busy { .. }))
     ));
-    let id = newer.client.head(Path::new("/a")).unwrap();
+    let id = newer.client.head(b"/a").unwrap();
     newer.flush().await;
     assert_eq!(
         newer.event().await,
@@ -2132,11 +2134,11 @@ async fn past_as_many_fenced_connections_draining_as_it_serves_a_fenced_one_is_c
     let (front, _running) = front_of(config, stream, served).await;
     let arrivals = listen(&front);
     let mut draining = connect(&arrivals, WRITER).await;
-    let held = draining.client.head(Path::new("/a")).unwrap();
+    let held = draining.client.head(b"/a").unwrap();
     draining.flush().await;
     compio::time::sleep(Duration::from_millis(100)).await;
     let mut cut = connect(&arrivals, WRITER).await;
-    cut.client.head(Path::new("/b")).unwrap();
+    cut.client.head(b"/b").unwrap();
     cut.flush().await;
     compio::time::sleep(Duration::from_millis(100)).await;
     let fencing = Instant::now();
@@ -2185,7 +2187,7 @@ async fn a_request_read_after_the_admit_fencing_its_connection_goes_unanswered_a
     let mut newer = arrivals.arrive(1);
     write(&mut newer, &hello).await;
     assert!(matches!(held.asked().await, acl::Request::Admit(_)));
-    let id = older.client.head(Path::new("/a")).unwrap();
+    let id = older.client.head(b"/a").unwrap();
     older.flush().await;
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
@@ -2209,7 +2211,7 @@ async fn a_request_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
             response: auth::ResponseKey::new(Zeroizing::new([0; auth::ResponseKey::LEN])),
         },
     );
-    collector.client.head(Path::new("/a")).unwrap();
+    collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
 }
@@ -2225,7 +2227,7 @@ async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connectio
     });
     held.answered().await;
     forgotten.await.unwrap();
-    collector.client.head(Path::new("/a")).unwrap();
+    collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert!(matches!(
         held.answered().await,
@@ -2239,7 +2241,7 @@ async fn a_head_of_a_topic_the_worker_has_no_log_of_is_denied_and_ends_the_conne
     let (front, _registry, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, OTHER_TOPIC_WRITER).await;
-    let id = collector.client.head(Path::new("/a")).unwrap();
+    let id = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -2265,7 +2267,7 @@ async fn an_append_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_br
     );
     collector
         .client
-        .append(Path::new("/a"), &after(log::Head::empty(0), "one\n"))
+        .append(b"/a", &after(log::Head::empty(0), "one\n"))
         .unwrap();
     collector.flush().await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
@@ -2278,7 +2280,7 @@ async fn a_request_the_acl_server_leaves_unanswered_is_unavailable_and_ends_the_
     let arrivals = listen(&front);
     let (mut collector, _) = join(connect(&arrivals, WRITER), held.answered()).await;
     drop(held.go);
-    let id = collector.client.head(Path::new("/a")).unwrap();
+    let id = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -2349,7 +2351,7 @@ async fn a_request_whose_voucher_expired_is_unavailable_and_the_connection_stays
     .await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
-    let id = collector.client.head(Path::new("/a")).unwrap();
+    let id = collector.client.head(b"/a").unwrap();
     collector.client.finish();
     collector.flush().await;
     assert_eq!(
@@ -2369,7 +2371,7 @@ async fn an_append_that_does_not_chain_to_its_after_is_answered_corrupt() {
     let mut collector = connect(&arrivals, WRITER).await;
     let mut corrupt = after(log::Head::empty(0), "one\n");
     corrupt.after = log::Digest::of(b"another chain");
-    let id = collector.client.append(Path::new("/a"), &corrupt).unwrap();
+    let id = collector.client.append(b"/a", &corrupt).unwrap();
     collector.flush().await;
     let Some(Event::Append {
         id: answered,
@@ -2397,9 +2399,9 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_ends_the_conn
         let mut collector = connect(&arrivals, WRITER).await;
         let id = if append {
             let one = after(log::Head::empty(0), "one\n");
-            collector.client.append(Path::new("/a"), &one).unwrap()
+            collector.client.append(b"/a", &one).unwrap()
         } else {
-            collector.client.head(Path::new("/a")).unwrap()
+            collector.client.head(b"/a").unwrap()
         };
         collector.flush().await;
         let answered = collector.event().await;
@@ -2494,8 +2496,8 @@ async fn an_append_its_worker_cannot_store_is_unavailable_and_the_connection_sta
     let mut collector = connect(&arrivals, WRITER).await;
     let one = after(log::Head::empty(0), "one\n");
     let ids = [
-        collector.client.append(Path::new("/a"), &one).unwrap(),
-        collector.client.append(Path::new("/a"), &one).unwrap(),
+        collector.client.append(b"/a", &one).unwrap(),
+        collector.client.append(b"/a", &one).unwrap(),
     ];
     collector.client.finish();
     collector.flush().await;
@@ -2581,14 +2583,14 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
     );
     let arrivals = listen(&front);
     let mut refused = connect(&arrivals, WRITER).await;
-    refused.client.head(Path::new("/a")).unwrap();
-    refused.client.head(Path::new("/a")).unwrap();
+    refused.client.head(b"/a").unwrap();
+    refused.client.head(b"/a").unwrap();
     refused.flush().await;
     assert_eq!(refused.event().await, Some(Event::End(Reason::Protocol)));
 
     let mut collector = connect(&arrivals, WRITER).await;
     let one = after(log::Head::empty(0), "one\n");
-    let id = collector.client.append(Path::new("/a"), &one).unwrap();
+    let id = collector.client.append(b"/a", &one).unwrap();
     collector.flush().await;
     assert!(matches!(
         collector.event().await,
@@ -2608,8 +2610,8 @@ async fn requests_read_after_one_its_acl_server_denies_go_unanswered_and_the_con
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    let denied = collector.client.head(Path::new("/a")).unwrap();
-    collector.client.head(Path::new("/b")).unwrap();
+    let denied = collector.client.head(b"/a").unwrap();
+    collector.client.head(b"/b").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -2627,8 +2629,8 @@ async fn requests_read_after_one_its_worker_denies_go_unanswered_and_the_connect
     let (front, _registry, _running) = front().await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, OTHER_TOPIC_WRITER).await;
-    let denied = collector.client.head(Path::new("/a")).unwrap();
-    collector.client.head(Path::new("/b")).unwrap();
+    let denied = collector.client.head(b"/a").unwrap();
+    collector.client.head(b"/b").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -2731,7 +2733,7 @@ async fn a_denied_request_its_worker_rejects_goes_unanswered_and_ends_the_connec
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    collector.client.head(Path::new("/a")).unwrap();
+    collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
 }
@@ -2743,7 +2745,7 @@ async fn a_denied_request_its_worker_does_not_answer_is_unavailable_and_the_fron
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
-    let id = collector.client.head(Path::new("/a")).unwrap();
+    let id = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
         collector.event().await,
@@ -2794,7 +2796,7 @@ async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_it
 /// Starts a worker that answers a head of `/denied` `DENIED`, as for a
 /// topic it has no log of, and every other head with no head, and sends the
 /// test the path of each head it is asked.
-fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<PathBuf>) {
+fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<Bytes>) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let (asked, asks) = std::sync::mpsc::channel();
     let served = thread::spawn(move || {
@@ -2809,7 +2811,7 @@ fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<PathBuf>) 
                     panic!("{request:?} is not asked");
                 };
                 let path = wire::open_head(&keys, &head.forwarded, 0).unwrap();
-                let denied = path == Path::new("/denied");
+                let denied = path == b"/denied"[..];
                 let _ = asked.send(path);
                 reply.answer(head, |head| {
                     if !denied {
@@ -2907,17 +2909,17 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
     );
     let arrivals = listen(&front);
     let mut collector = connect_stalled(&arrivals, WRITER).await;
-    collector.client.head(Path::new("/denied")).unwrap();
-    collector.client.head(Path::new("/later")).unwrap();
+    collector.client.head(b"/denied").unwrap();
+    collector.client.head(b"/later").unwrap();
     collector.flush().await;
 
     received(&held).await;
-    while received(&asks).await != Path::new("/denied") {}
+    while received(&asks).await != b"/denied"[..] {}
     compio::time::sleep(Duration::from_millis(200)).await;
     release.send(()).unwrap();
     compio::time::sleep(Duration::from_millis(200)).await;
-    let later: Vec<PathBuf> = asks.try_iter().collect();
-    assert_eq!(later, Vec::<PathBuf>::new());
+    let later: Vec<Bytes> = asks.try_iter().collect();
+    assert_eq!(later, Vec::<Bytes>::new());
 
     for id in 0..FILLING {
         assert_eq!(

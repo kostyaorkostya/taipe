@@ -2,11 +2,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::slice;
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 use compio::time::{timeout, timeout_at};
 use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
@@ -22,9 +23,9 @@ use crate::{
 pub struct Ingestion<'a> {
     upload: &'a mut dyn Upload,
     limits: Limits,
-    streams: HashMap<PathBuf, Stream>,
-    turns: VecDeque<PathBuf>,
-    in_flight: VecDeque<PathBuf>,
+    streams: HashMap<Bytes, Stream>,
+    turns: VecDeque<Bytes>,
+    in_flight: VecDeque<Bytes>,
     busy_until: Option<Instant>,
     nul_wait: Duration,
     stop_wait: Duration,
@@ -122,7 +123,7 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    fn enqueue(&mut self, path: PathBuf) {
+    fn enqueue(&mut self, path: Bytes) {
         if let Some(stream) = self.streams.get_mut(&path)
             && !stream.queued
         {
@@ -132,7 +133,7 @@ impl<'a> Ingestion<'a> {
     }
 
     fn wake(&mut self) {
-        let ready: Vec<PathBuf> = self
+        let ready: Vec<Bytes> = self
             .streams
             .iter()
             .filter(|(_, stream)| stream.stale || matches!(stream.state, State::Unknown))
@@ -278,7 +279,9 @@ impl<'a> Ingestion<'a> {
                         stream.rest();
                     }
                 }
-                Err(Failed::Read(error)) => warn!(stream = %path.display(), %error, "cannot read"),
+                Err(Failed::Read(error)) => {
+                    warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read")
+                }
                 Err(Failed::Upload(error)) => {
                     self.enqueue(path);
                     return Err(error);
@@ -288,7 +291,7 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    fn turn(&mut self, path: &PathBuf) -> Result<bool, Failed> {
+    fn turn(&mut self, path: &Bytes) -> Result<bool, Failed> {
         let Some(stream) = self.streams.get_mut(path) else {
             return Ok(false);
         };
@@ -377,7 +380,7 @@ impl<'a> Ingestion<'a> {
                 Ok(())
             }
             (Answer::Corrupt, state) => {
-                error!(stream = %path.display(), "the server found an append corrupt; leaving the stream");
+                error!(stream = %String::from_utf8_lossy(&path), "the server found an append corrupt; leaving the stream");
                 *state = State::Corrupt;
                 Ok(())
             }
@@ -404,7 +407,7 @@ impl<'a> Ingestion<'a> {
             }
         };
         if let Err(error) = resolved {
-            warn!(stream = %path.display(), %error, "cannot read");
+            warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
         }
         self.enqueue(path);
     }
@@ -414,7 +417,7 @@ impl<'a> Ingestion<'a> {
             return Err(error);
         }
         warn!(%error, "lost the server; reconnecting");
-        let unknown: Vec<PathBuf> = self.in_flight.drain(..).collect();
+        let unknown: Vec<Bytes> = self.in_flight.drain(..).collect();
         for path in unknown {
             if let Some(stream) = self.streams.get_mut(&path) {
                 stream.sent = None;
@@ -527,7 +530,7 @@ impl State {
 
 #[derive(Default)]
 struct Offers {
-    changed: RefCell<HashMap<PathBuf, Changed>>,
+    changed: RefCell<HashMap<Bytes, Changed>>,
     ready: Event,
 }
 
@@ -604,7 +607,7 @@ mod tests {
         let file = File::open(dir.join(relative)).unwrap();
         let id = FileId::of(&file).unwrap();
         Changed {
-            stream: Path::new("claude").join(relative),
+            stream: Bytes::from(format!("claude/{relative}")),
             harness: Harness::ClaudeCode,
             kind,
             file,
@@ -809,7 +812,7 @@ mod tests {
             .unwrap();
         assert_eq!(texts(&upload), ["a\n", "b\n"]);
         assert!(
-            upload.head(Path::new("claude/a.jsonl")).is_err(),
+            upload.head(b"claude/a.jsonl").is_err(),
             "a stop ends the connection"
         );
     }

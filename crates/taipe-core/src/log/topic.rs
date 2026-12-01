@@ -1,5 +1,3 @@
-use std::os::unix::ffi::OsStrExt;
-
 use super::{Digest, Entry, Harness, StreamId};
 
 const CONTEXT: &str = "taipe topic chain leaf v1";
@@ -48,7 +46,7 @@ impl Leaf<'_> {
     /// is fixed by known-answer tests; changing it changes every stored chain.
     #[must_use]
     pub fn digest(&self) -> Digest {
-        let path = self.stream.path.as_os_str().as_bytes();
+        let path = &self.stream.path;
         let harness = self.harness.0.as_bytes();
         let mut hasher = blake3::Hasher::new_derive_key(CONTEXT);
         hasher.update(&self.stream.identity.0);

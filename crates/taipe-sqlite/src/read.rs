@@ -16,7 +16,7 @@ use crate::codec::{Decoder, DictionaryId};
 use crate::error::Result;
 use crate::sample::Sample;
 use crate::schema;
-use crate::sql::{RowExt, bound, path_bytes};
+use crate::sql::{RowExt, bound};
 
 // The columns `entry` reads.
 macro_rules! entry_columns {
@@ -222,7 +222,7 @@ impl LogDb {
         let rows = stmt.query_map(
             named_params! {
                 ":identity": stream.identity.0,
-                ":path": path_bytes(stream),
+                ":path": &stream.path[..],
                 ":generation": generation,
                 ":start": bound(seqs.start),
                 ":end": bound(seqs.end),

@@ -506,7 +506,7 @@ pub fn line_keys_are_per_stream(index: &mut dyn IndexWrite) {
     reset(index);
     let line = |lsn, path: &str, text: &str| Parsed {
         key: DocKey::Line {
-            stream: StreamId::new(IdentityId([1; 16]), path),
+            stream: StreamId::new(IdentityId([1; 16]), path.to_owned()),
             digest: Digest::of(b"same line"),
         },
         ..doc(lsn, 0, "", text)

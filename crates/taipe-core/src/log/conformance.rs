@@ -206,7 +206,7 @@ const B: &[&str] = &["four\n", "five\n"];
 /// byte `identity`.
 #[must_use]
 pub fn stream(identity: u8, path: &str) -> StreamId {
-    StreamId::new(IdentityId([identity; 16]), path)
+    StreamId::new(IdentityId([identity; 16]), path.to_owned())
 }
 
 fn harness(name: &str) -> Harness {

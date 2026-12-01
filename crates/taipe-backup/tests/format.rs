@@ -437,10 +437,7 @@ proptest! {
 #[test]
 fn records_convert_to_the_core_types_and_back() {
     let mut odd = entry(4, 40);
-    odd.stream = StreamId::new(
-        IdentityId([7; 16]),
-        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, b'/', 0x80]),
-    );
+    odd.stream = StreamId::new(IdentityId([7; 16]), vec![0xff, b'/', 0x80]);
     assert!(matches!(&odd.kept, Kept::Stub { chaining_values, .. } if chaining_values.len() == 64));
     for entry in [entry(0, 10), odd] {
         assert_eq!(

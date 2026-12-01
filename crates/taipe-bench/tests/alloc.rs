@@ -75,7 +75,7 @@ fn streams(corpus: &Corpus) -> Vec<(StreamId, Vec<Append>)> {
                     append
                 })
                 .collect();
-            (StreamId::new(IdentityId([1; 16]), path), appends)
+            (StreamId::new(IdentityId([1; 16]), path.clone()), appends)
         })
         .collect()
 }

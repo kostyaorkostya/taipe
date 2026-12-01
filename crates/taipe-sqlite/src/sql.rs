@@ -1,6 +1,3 @@
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
 use rusqlite::Row;
 use taipe_core::log::{Digest, Head, IdentityId, StreamId};
 
@@ -10,11 +7,6 @@ use crate::codec::Codec;
 /// values never exceed `i64::MAX`.
 pub fn bound(n: impl TryInto<i64>) -> i64 {
     n.try_into().unwrap_or(i64::MAX)
-}
-
-/// The bytes a stream's path is stored as.
-pub fn path_bytes(stream: &StreamId) -> &[u8] {
-    stream.path.as_os_str().as_bytes()
 }
 
 /// Reads log values out of a row by column name.
@@ -39,7 +31,7 @@ impl RowExt for Row<'_> {
     fn stream(&self) -> rusqlite::Result<StreamId> {
         Ok(StreamId::new(
             IdentityId(self.get("identity")?),
-            OsString::from_vec(self.get("path")?),
+            self.get::<_, Vec<u8>>("path")?,
         ))
     }
 

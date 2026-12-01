@@ -1,6 +1,5 @@
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use taipe_core::log::{Append, Appended, Head};
@@ -14,9 +13,9 @@ pub trait Upload {
     /// connection.
     fn last_start(&self) -> Instant;
 
-    fn head(&mut self, stream: &Path) -> Result<(), UploadError>;
+    fn head(&mut self, stream: &[u8]) -> Result<(), UploadError>;
 
-    fn append(&mut self, stream: &Path, append: &Append) -> Result<(), UploadError>;
+    fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError>;
 
     /// Waits for the answer to the oldest request unanswered. Only to be
     /// awaited with a request in flight, and not to be dropped before it is

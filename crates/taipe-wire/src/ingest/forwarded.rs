@@ -3,10 +3,9 @@
 //! bytes the voucher and the client's MAC cover, and MACs its answers for
 //! the client.
 
-use std::path::PathBuf;
 use std::vec;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use taipe_core::log::{self, Appended, Corrupt, Digest};
 use taipe_proto::ingest::v1::{
@@ -96,11 +95,7 @@ pub fn fenced(key: &ResponseKey, hello: u64) -> Authenticated {
 /// Returns [`CheckError::Expired`] past the voucher's expiry, and
 /// [`CheckError::Rejected`] if a check fails or the request breaks the
 /// protocol.
-pub fn open_head(
-    keys: &WorkerKeys,
-    forwarded: &Forwarded,
-    now: u64,
-) -> Result<PathBuf, CheckError> {
+pub fn open_head(keys: &WorkerKeys, forwarded: &Forwarded, now: u64) -> Result<Bytes, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
     Ok(head(messages, authorized.method, authorized.id)?)
@@ -120,7 +115,7 @@ pub fn open_append(
     forwarded: &Forwarded,
     now: u64,
     ceiling: u64,
-) -> Result<(PathBuf, log::Append), CheckError> {
+) -> Result<(Bytes, log::Append), CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let most = |first: &IngestClientMessage| most(first, ceiling);
     let messages = keys.open(forwarded, now, &most)?;
@@ -153,7 +148,7 @@ pub fn open_denied(
 
 /// Returns the path that `messages` name, if they are the head request of
 /// `method` and `id`.
-fn head(messages: Vec<IngestClientMessage>, method: Method, id: u64) -> Result<PathBuf, Rejection> {
+fn head(messages: Vec<IngestClientMessage>, method: Method, id: u64) -> Result<Bytes, Rejection> {
     let mut messages = messages.into_iter();
     let Some(ingest_request::Body::Head(head)) = request(&mut messages, Method::Head, method, id)
     else {
@@ -169,7 +164,7 @@ fn append(
     method: Method,
     id: u64,
     ceiling: u64,
-) -> Result<(PathBuf, log::Append), Rejection> {
+) -> Result<(Bytes, log::Append), Rejection> {
     let mut messages = messages.into_iter();
     let Some(ingest_request::Body::Append(append)) =
         request(&mut messages, Method::Append, method, id)
@@ -228,7 +223,7 @@ fn append_of(
     append: v1::AppendRequest,
     data: &mut vec::IntoIter<IngestClientMessage>,
     ceiling: u64,
-) -> Result<(PathBuf, log::Append), Violation> {
+) -> Result<(Bytes, log::Append), Violation> {
     let path = path(&append.path)?;
     let harness = harness(append.harness)?;
     let shapes = append

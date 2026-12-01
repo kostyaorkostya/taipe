@@ -568,7 +568,7 @@ mod tests {
             lines,
         );
         let path = "p".repeat(MAX_PATH);
-        client.append(Path::new(&path), &append).unwrap();
+        client.append(path.as_bytes(), &append).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));

@@ -1,6 +1,3 @@
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -76,7 +73,7 @@ fn forwarded(sent: &Sent) -> Forwarded {
 
 /// Returns the path and the append the append `request` carries, as its
 /// worker reads them.
-fn append_of(request: &Request) -> (PathBuf, log::Append) {
+fn append_of(request: &Request) -> (Bytes, log::Append) {
     let keys = WorkerKeys::new(voucher_key(), root());
     wire::open_append(&keys, &forwarded(request.sent()), 0, LIMITS.line_ceiling).unwrap()
 }
@@ -303,7 +300,7 @@ fn ended_with_protocol(server: &mut IngestServer) {
 #[test]
 fn an_append_arrives_as_sent_with_its_path_bytes() {
     let (mut client, mut server) = connected();
-    let path = Path::new(OsStr::from_bytes(b"/logs/\xff.jsonl"));
+    let path = &b"/logs/\xff.jsonl"[..];
     let sent = append(vec![
         whole(b"{}\n"),
         stub(2 << 20, 3, 2),
@@ -314,11 +311,11 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
     let (mut requests, events) = pump(&mut client, &mut server);
     assert_eq!(events, []);
     let request = requests.pop().unwrap();
-    assert_eq!(append_of(&request), (path.to_owned(), sent));
+    assert_eq!(append_of(&request), (Bytes::from_static(path), sent));
     let Request::Append { path: got, .. } = &request else {
         panic!("no append");
     };
-    assert_eq!(got, path.as_os_str().as_bytes());
+    assert_eq!(got, path);
 
     answering(request).give(&mut server, Answer::Appended(Appended::Committed(head(4))));
     let (_, events) = pump(&mut client, &mut server);
@@ -334,11 +331,9 @@ fn an_append_arrives_as_sent_with_its_path_bytes() {
 #[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
-    let first = client.head(Path::new("/a")).unwrap();
-    let second = client
-        .append(Path::new("/b"), &append(vec![whole(b"x\n")]))
-        .unwrap();
-    let third = client.head(Path::new("/c")).unwrap();
+    let first = client.head(b"/a").unwrap();
+    let second = client.append(b"/b", &append(vec![whole(b"x\n")])).unwrap();
+    let third = client.head(b"/c").unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
         r1 @ Request::Head { .. },
@@ -387,7 +382,7 @@ fn an_append_spanning_messages_is_read_back_into_one_buffer() {
         stub(2 << 20, 1, 0),
         whole(&vec![b'b'; MAX_DATA]),
     ]);
-    client.append(Path::new("/a"), &sent).unwrap();
+    client.append(b"/a", &sent).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let (_, append) = append_of(&requests.pop().unwrap());
     let slices: Vec<&Bytes> = append
@@ -407,12 +402,9 @@ fn an_append_spanning_messages_is_read_back_into_one_buffer() {
 fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     let (mut client, mut server) = connected();
     for _ in 0..LIMITS.max_in_flight {
-        client.head(Path::new("/a")).unwrap();
+        client.head(b"/a").unwrap();
     }
-    assert!(matches!(
-        client.head(Path::new("/a")),
-        Err(SendError::NotReady)
-    ));
+    assert!(matches!(client.head(b"/a"), Err(SendError::NotReady)));
 
     let extra = signed(&[head_request(100), mac()]);
     let mut bytes = Vec::new();
@@ -438,7 +430,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
 #[test]
 fn a_finished_client_gets_its_answers_then_the_end() {
     let (mut client, mut server) = connected();
-    let id = client.head(Path::new("/a")).unwrap();
+    let id = client.head(b"/a").unwrap();
     client.finish();
     let (requests, _) = pump(&mut client, &mut server);
     assert!(!server.is_finished());
@@ -773,7 +765,7 @@ fn a_path_or_harness_past_its_cap_is_refused() {
 #[test]
 fn the_client_refuses_a_path_or_harness_past_its_cap() {
     let (mut client, _server) = connected();
-    let long = PathBuf::from("p".repeat(MAX_PATH + 1));
+    let long = vec![b'p'; MAX_PATH + 1];
     assert!(matches!(client.head(&long), Err(SendError::PathTooLong)));
     assert!(matches!(
         client.append(&long, &append(vec![whole(b"{}\n")])),
@@ -782,7 +774,7 @@ fn the_client_refuses_a_path_or_harness_past_its_cap() {
     let mut long_harness = append(vec![whole(b"{}\n")]);
     long_harness.harness = Harness("h".repeat(MAX_HARNESS + 1));
     assert!(matches!(
-        client.append(Path::new("/a"), &long_harness),
+        client.append(b"/a", &long_harness),
         Err(SendError::HarnessTooLong)
     ));
     let mut out = Vec::new();
@@ -800,7 +792,7 @@ fn a_message_without_a_body_is_refused() {
 #[test]
 fn a_stream_without_an_end_is_truncated() {
     let (mut client, mut server) = connected();
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     pump(&mut client, &mut server);
     assert!(matches!(server.eof(), Err(Error::Truncated)));
     assert!(matches!(client.eof(), Err(Error::Truncated)));
@@ -834,14 +826,11 @@ fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
         },
         connection_keys(),
     );
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     assert!(!client.can_send());
+    assert!(matches!(client.head(b"/a"), Err(SendError::NotReady)));
     assert!(matches!(
-        client.head(Path::new("/a")),
-        Err(SendError::NotReady)
-    ));
-    assert!(matches!(
-        client.append(Path::new("/a"), &append(vec![])),
+        client.append(b"/a", &append(vec![])),
         Err(SendError::NotReady)
     ));
 }
@@ -852,7 +841,7 @@ fn the_client_refuses_an_append_over_the_ceiling() {
     let len = usize::try_from(LIMITS.line_ceiling).unwrap() + 1;
     let too_long = append(vec![whole(&vec![0; len])]);
     assert!(matches!(
-        client.append(Path::new("/a"), &too_long),
+        client.append(b"/a", &too_long),
         Err(SendError::Shape(ShapeError::LineTooLong { .. }))
     ));
     let mut out = Vec::new();
@@ -874,14 +863,12 @@ fn in_flight(make: impl FnOnce(&mut IngestClient)) -> (IngestClient, Vec<Sent>) 
 }
 
 fn two_heads(client: &mut IngestClient) {
-    client.head(Path::new("/a")).unwrap();
-    client.head(Path::new("/b")).unwrap();
+    client.head(b"/a").unwrap();
+    client.head(b"/b").unwrap();
 }
 
 fn an_append(client: &mut IngestClient) {
-    client
-        .append(Path::new("/a"), &append(vec![whole(b"x\n")]))
-        .unwrap();
+    client.append(b"/a", &append(vec![whole(b"x\n")])).unwrap();
 }
 
 fn response(id: u64, body: v1::ingest_response::Body) -> v1::IngestServerMessage {
@@ -1199,7 +1186,7 @@ fn a_verified_fenced_end_gives_the_time_of_the_hello_that_fenced_the_connection(
 #[test]
 fn a_verified_denial_reaches_the_collector() {
     let (mut client, mut server) = connected();
-    let id = client.head(Path::new("/a")).unwrap();
+    let id = client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     answering(requests.pop().unwrap()).give(&mut server, Answer::Denied);
     assert_eq!(
@@ -1214,9 +1201,9 @@ fn a_verified_denial_reaches_the_collector() {
 #[test]
 fn a_denial_answers_its_request_drops_those_read_after_it_and_ends_done() {
     let (mut client, mut server) = connected();
-    let first = client.head(Path::new("/a")).unwrap();
-    let second = client.head(Path::new("/b")).unwrap();
-    client.head(Path::new("/c")).unwrap();
+    let first = client.head(b"/a").unwrap();
+    let second = client.head(b"/b").unwrap();
+    client.head(b"/c").unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [r1, r2, r3] = <[Request; 3]>::try_from(requests).unwrap().map(answering);
     let denied = r2.authenticated(Answer::Denied);
@@ -1254,7 +1241,7 @@ fn a_fenced_connection_sends_its_answers_then_its_end_and_its_mac_once_both_are_
     let hello = jiff::Timestamp::from_second(1_800_000_000).unwrap();
     for end_first in [true, false] {
         let (mut client, mut server) = connected();
-        let id = client.head(Path::new("/a")).unwrap();
+        let id = client.head(b"/a").unwrap();
         let (mut requests, _) = pump(&mut client, &mut server);
         server.fence();
         assert!(!server.wants_input());
@@ -1294,7 +1281,7 @@ fn a_fenced_connection_sends_its_answers_then_its_end_and_its_mac_once_both_are_
 #[test]
 fn a_fenced_connection_without_its_end_ends_at_once_without_one() {
     let (mut client, mut server) = connected();
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     server.fence();
     server.fenced(None);
@@ -1307,7 +1294,7 @@ fn a_fenced_connection_without_its_end_ends_at_once_without_one() {
 #[test]
 fn a_connection_closed_before_it_is_fenced_ends_with_the_first_reason() {
     let (mut client, mut server) = connected();
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     server.close(Reason::Shutdown);
     server.fence();
@@ -1322,7 +1309,7 @@ fn a_connection_closed_before_it_is_fenced_ends_with_the_first_reason() {
 #[test]
 fn unavailable_is_sent_without_a_mac() {
     let (mut client, mut server) = connected();
-    let id = client.head(Path::new("/a")).unwrap();
+    let id = client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     server.unavailable(answering(requests.pop().unwrap()).reply);
     let messages = sent(&mut server);
@@ -1346,7 +1333,7 @@ fn failure_response_of(id: u64, reason: v1::failure::Reason) -> v1::IngestServer
 #[test]
 fn an_answer_is_sent_as_its_worker_made_it_then_its_mac() {
     let (mut client, mut server) = connected();
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let answering = answering(requests.pop().unwrap());
     let answer = answering.authenticated(Answer::Head(Some(head(2))));
@@ -1385,7 +1372,7 @@ proptest! {
         let mut sent = Vec::new();
         for (i, lines) in appends.into_iter().enumerate() {
             let append = append(lines);
-            let path = PathBuf::from(format!("/{i}"));
+            let path = Bytes::from(format!("/{i}"));
             client.append(&path, &append).unwrap();
             sent.push((path, append));
         }
@@ -1404,7 +1391,7 @@ proptest! {
                 let Request::Append { path: read, .. } = request else {
                     panic!("not an append");
                 };
-                prop_assert_eq!(&read, path.as_os_str().as_bytes());
+                prop_assert_eq!(&read, &path);
                 received.push((path, append));
             }
         }
@@ -1416,10 +1403,10 @@ proptest! {
 fn each_line_counts_what_holding_it_costs_against_the_ceiling() {
     let (mut client, _server) = connected();
     let fits = append(vec![whole(b"\n"); 4080]);
-    client.append(Path::new("/a"), &fits).unwrap();
+    client.append(b"/a", &fits).unwrap();
     let past = append(vec![whole(b"\n"); 4081]);
     assert!(matches!(
-        client.append(Path::new("/a"), &past),
+        client.append(b"/a", &past),
         Err(SendError::Shape(ShapeError::AppendTooLarge))
     ));
 }
@@ -1654,7 +1641,7 @@ fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
     assert!(held.is_some());
     let mut client = IngestClient::new(LIMITS, connection_keys());
     let mut server = sharing(&budget);
-    let id = client.head(Path::new("/a")).unwrap();
+    let id = client.head(b"/a").unwrap();
     let (_, mut events) = pump(&mut client, &mut server);
     server.close(Reason::Busy {
         retry_after_ms: 4321,
@@ -1890,8 +1877,7 @@ fn a_head_whose_id_or_method_is_not_the_one_mac_d_and_vouched_for_is_rejected() 
 fn a_head_opens_to_the_path_its_client_named_and_is_handed_out_with_it() {
     for named in [&b"/logs/\xff.jsonl"[..], b""] {
         let (mut client, mut server) = connected();
-        let path = Path::new(OsStr::from_bytes(named));
-        client.head(path).unwrap();
+        client.head(named).unwrap();
         let (requests, _) = pump(&mut client, &mut server);
         let Request::Head { path: read, .. } = &requests[0] else {
             panic!("no head");
@@ -1900,7 +1886,7 @@ fn a_head_opens_to_the_path_its_client_named_and_is_handed_out_with_it() {
         let forwarded = forwarded(requests[0].sent());
         assert_eq!(
             wire::open_head(&worker_keys(), &forwarded, 0).unwrap(),
-            path
+            named
         );
     }
 }
@@ -2020,11 +2006,9 @@ fn a_worker_rejects_a_head_whose_path_is_too_long_or_that_is_no_request_it_knows
 fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswered_with_those_after()
 {
     let (mut client, mut server) = connected();
-    let first = client.head(Path::new("/a")).unwrap();
-    client
-        .append(Path::new("/b"), &append(vec![whole(b"x\n")]))
-        .unwrap();
-    client.head(Path::new("/c")).unwrap();
+    let first = client.head(b"/a").unwrap();
+    client.append(b"/b", &append(vec![whole(b"x\n")])).unwrap();
+    client.head(b"/c").unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
         r1 @ Request::Head { .. },
@@ -2053,7 +2037,7 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
 #[test]
 fn a_request_left_unanswered_keeps_the_reason_the_connection_was_closed_with() {
     let (mut client, mut server) = connected();
-    client.head(Path::new("/a")).unwrap();
+    client.head(b"/a").unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(Request::Head { reply, .. }) = requests.pop() else {
         panic!("no head");

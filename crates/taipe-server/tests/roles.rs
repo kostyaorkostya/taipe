@@ -218,7 +218,7 @@ fn ingest_request(
 /// its front forwards it for `topic`.
 fn head_of(topic: TopicId) -> (Head, IngestAsked) {
     let (forwarded, asked) = ingest_request(IdentityId([1; 16]), topic, |client| {
-        client.head(Path::new("a.jsonl")).unwrap();
+        client.head(b"a.jsonl").unwrap();
     });
     (Head { forwarded }, asked)
 }
@@ -303,7 +303,7 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         vec![log::Line::Whole("one\n".into())],
     );
     let (forwarded, asked) = ingest_request(IdentityId([1; 16]), TOPIC, |client| {
-        client.append(Path::new("a.jsonl"), &append).unwrap();
+        client.append(b"a.jsonl", &append).unwrap();
     });
     let stored = client.call(Append { forwarded }).await.unwrap().unwrap();
     assert!(matches!(
@@ -1808,7 +1808,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             log::Line::Whole("{\"second\":2}\n".into()),
         ],
     );
-    let path = Path::new("/logs/session.jsonl");
+    let path = b"/logs/session.jsonl";
     let id = client.append(path, &append).unwrap();
     assert!(matches!(
         event(&mut client, &mut transport, &mut stream).await,
@@ -1841,7 +1841,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         ]
     );
     assert!(stored.iter().all(|entry| entry.stream.identity == writer
-        && entry.stream.path == path
+        && entry.stream.path == path[..]
         && entry.harness == Harness::from("claude-code")));
 }
 

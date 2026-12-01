@@ -6,10 +6,6 @@ mod client;
 mod forwarded;
 mod server;
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
-
 use bytes::Bytes;
 use taipe_core::log::stub::{Cuts, ProofError, Stub};
 use taipe_core::log::{self, Corrupt, Digest, Harness, Line};
@@ -408,9 +404,9 @@ impl From<Reason> for v1::End {
     }
 }
 
-fn path(bytes: &Bytes) -> Result<PathBuf, Violation> {
+fn path(bytes: &Bytes) -> Result<Bytes, Violation> {
     check_path(bytes)?;
-    Ok(OsString::from_vec(bytes.to_vec()).into())
+    Ok(bytes.clone())
 }
 
 fn check_path(bytes: &Bytes) -> Result<(), Violation> {
@@ -425,10 +421,6 @@ fn harness(name: String) -> Result<Harness, Violation> {
         return Err(Violation::HarnessTooLong(name.len()));
     }
     Ok(Harness(name))
-}
-
-fn path_bytes(path: &Path) -> Bytes {
-    Bytes::copy_from_slice(path.as_os_str().as_bytes())
 }
 
 #[cfg(test)]

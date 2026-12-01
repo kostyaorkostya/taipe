@@ -1,7 +1,6 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
-use std::path::Path;
 use taipe_core::registry::PublicKey;
 
 use bytes::Bytes;
@@ -819,7 +818,7 @@ fn a_finished_client_verifies_what_is_macd_under_the_key_holders_response_key() 
     handshake.push(&reply);
     let (_, limits, keys, _) = handshake.finish().unwrap().unwrap();
     let mut client = IngestClient::new(limits, keys);
-    let id = client.head(Path::new("/a")).unwrap();
+    let id = client.head(b"/a").unwrap();
     let mut sent = Vec::new();
     client.drain_output(&mut sent);
     let mut reader = MessageReader::new();

@@ -1,6 +1,5 @@
 //! `taipe-server print` over files the backup writer made.
 
-use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -38,10 +37,7 @@ fn backup() -> Vec<u8> {
         redacted: false,
     };
     let stub = section::Entry {
-        stream: StreamId::new(
-            IdentityId([3; 16]),
-            std::ffi::OsString::from_vec(vec![0xff]),
-        ),
+        stream: StreamId::new(IdentityId([3; 16]), vec![0xff]),
         harness: Harness::from("claude-code"),
         generation: 1,
         len: 100,

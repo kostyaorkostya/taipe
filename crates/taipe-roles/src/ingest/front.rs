@@ -878,8 +878,6 @@ impl Unvouched {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use taipe_wire::auth::ConnectionKeyRoot;
     use taipe_wire::ingest::{Event, IngestClient};
     use zeroize::Zeroizing;
@@ -896,7 +894,7 @@ mod tests {
     fn after_a_refused_head(lifetime_end: Instant, now: Instant) -> Option<Event> {
         let root = ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]));
         let mut client = IngestClient::new(LIMITS, root.keys(ConnectionId([1; 16])));
-        client.head(Path::new("/a.jsonl")).unwrap();
+        client.head(b"/a.jsonl").unwrap();
         let mut sent = Vec::new();
         client.drain_output(&mut sent);
         let mut server = IngestServer::new(LIMITS, Budget::new(1 << 20, Duration::from_secs(1)));

@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::path::Path;
 
 use bytes::Bytes;
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
@@ -11,7 +10,7 @@ use taipe_proto::ingest::v1::{
 
 use super::{
     AppendFailure, Error, Failure, Limits, MAX_DATA, MAX_HARNESS, MAX_PATH, Reason, Shape,
-    ShapeError, Violation, Wire, path_bytes,
+    ShapeError, Violation, Wire,
 };
 use crate::auth::{ConnectionKeys, MAC_LEN, Method};
 use crate::message::{self, Framed, MAX_MESSAGE, MessageReader, write_message};
@@ -154,7 +153,7 @@ impl IngestClient {
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::PathTooLong`] past [`MAX_PATH`].
-    pub fn head(&mut self, path: &Path) -> Result<u64, SendError> {
+    pub fn head(&mut self, path: &[u8]) -> Result<u64, SendError> {
         if !self.can_send() {
             return Err(SendError::NotReady);
         }
@@ -178,7 +177,7 @@ impl IngestClient {
     /// not fit the server's line ceiling, and [`SendError::TooLarge`] if the
     /// request without its data does not fit one message. Nothing is sent
     /// then.
-    pub fn append(&mut self, path: &Path, append: &log::Append) -> Result<u64, SendError> {
+    pub fn append(&mut self, path: &[u8], append: &log::Append) -> Result<u64, SendError> {
         if !self.can_send() {
             return Err(SendError::NotReady);
         }
@@ -507,12 +506,11 @@ impl IngestClient {
     }
 }
 
-fn checked_path(path: &Path) -> Result<bytes::Bytes, SendError> {
-    let bytes = path_bytes(path);
-    if bytes.len() > MAX_PATH {
+fn checked_path(path: &[u8]) -> Result<Bytes, SendError> {
+    if path.len() > MAX_PATH {
         return Err(SendError::PathTooLong);
     }
-    Ok(bytes)
+    Ok(Bytes::copy_from_slice(path))
 }
 
 #[cfg(test)]

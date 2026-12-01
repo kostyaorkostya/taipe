@@ -192,10 +192,7 @@ async fn an_archiving_removes_the_log_and_index_and_denies_every_access() {
         log::Harness::from("claude-code"),
         vec![log::Line::Whole("{}\n".into())],
     );
-    collector
-        .client
-        .append(Path::new("/s.jsonl"), &append)
-        .unwrap();
+    collector.client.append(b"/s.jsonl", &append).unwrap();
     assert!(matches!(
         collector.event().await,
         Some(taipe_wire::ingest::Event::Append {
@@ -511,10 +508,7 @@ async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_back
         log::Harness::from("claude-code"),
         vec![log::Line::Whole("{}\n".into())],
     );
-    collector
-        .client
-        .append(Path::new("/s.jsonl"), &append)
-        .unwrap();
+    collector.client.append(b"/s.jsonl", &append).unwrap();
     assert!(matches!(
         collector.event().await,
         Some(taipe_wire::ingest::Event::Append {
@@ -818,7 +812,7 @@ fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>) {
     let at = log_path(&dir.join("data"), TOPIC);
     fs::create_dir_all(at.parent().unwrap()).unwrap();
     let mut log = SqliteLog::create(at, TOPIC).unwrap();
-    let stream = log::StreamId::new(support::WRITER, path);
+    let stream = log::StreamId::new(support::WRITER, path.to_owned());
     let mut head = log::Head::empty(0);
     let mut lines = lines.into_iter().peekable();
     while lines.peek().is_some() {

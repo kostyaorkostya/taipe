@@ -282,7 +282,12 @@ mod tests {
         let mut offered: Vec<(String, FileKind)> = changed
             .unwrap()
             .into_iter()
-            .map(|changed| (changed.stream.display().to_string(), changed.kind))
+            .map(|changed| {
+                (
+                    String::from_utf8(changed.stream.to_vec()).unwrap(),
+                    changed.kind,
+                )
+            })
             .collect();
         offered.sort_by(|a, b| a.0.cmp(&b.0));
         offered

@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::ops::Range;
-use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +20,7 @@ use taipe_core::search::{CursorSeal, Interrupt, Page, Query, Search, SearchError
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
 use crate::error::Result;
 use crate::schema::Schema;
-use crate::sql::{RowExt, bound, path_bytes};
+use crate::sql::{RowExt, bound};
 use crate::wal::retry_recovery;
 
 // Also spelled out in `docs_calls` and the query that uses it: SQLite uses a
@@ -1249,7 +1247,7 @@ impl<'k> From<&'k KeyRef<'k>> for StoredKey<'k> {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(&stream.identity.0);
                 bytes.extend_from_slice(digest.as_bytes());
-                bytes.extend_from_slice(path_bytes(stream));
+                bytes.extend_from_slice(&stream.path[..]);
                 Self {
                     kind: 1,
                     bytes: Cow::Owned(bytes),
@@ -1277,10 +1275,7 @@ impl TryFrom<StoredKey<'_>> for DocKey {
                 .and_then(|(identity, rest)| {
                     let (digest, path) = rest.split_first_chunk::<32>()?;
                     Some(DocKey::Line {
-                        stream: StreamId::new(
-                            IdentityId(*identity),
-                            OsString::from_vec(path.to_vec()),
-                        ),
+                        stream: StreamId::new(IdentityId(*identity), path.to_vec()),
                         digest: Digest::from_bytes(*digest),
                     })
                 }),

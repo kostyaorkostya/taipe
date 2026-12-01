@@ -1,5 +1,3 @@
-use std::path::{Path, PathBuf};
-
 use bytes::Bytes;
 use taipe_core::log::{Append, Appended, Harness, Head, Line};
 
@@ -14,8 +12,8 @@ pub async fn run(upload: &mut dyn Upload) {
     finishing_carries_out_what_was_sent_and_takes_no_more(upload).await;
 }
 
-fn stream(check: &str) -> PathBuf {
-    Path::new("conformance").join(check)
+fn stream(check: &str) -> Vec<u8> {
+    format!("conformance/{check}").into_bytes()
 }
 
 pub(crate) fn append(head: Head, text: &'static str) -> Append {
@@ -30,7 +28,7 @@ async fn answer(upload: &mut dyn Upload) -> Answer {
     upload.answer().await.expect("an answer")
 }
 
-async fn committed(upload: &mut dyn Upload, stream: &Path, append: &Append) -> Head {
+async fn committed(upload: &mut dyn Upload, stream: &[u8], append: &Append) -> Head {
     upload.append(stream, append).unwrap();
     match answer(upload).await {
         Answer::Appended(Appended::Committed(head)) => head,

@@ -12,7 +12,6 @@ mod training;
 
 use std::error::Error;
 use std::ops::Range;
-use std::path::PathBuf;
 
 use bytes::Bytes;
 
@@ -392,38 +391,16 @@ pub struct IdentityId(pub [u8; 16]);
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StreamId {
     pub identity: IdentityId,
-    #[cfg_attr(feature = "serde", serde(with = "path_bytes"))]
-    pub path: PathBuf,
+    pub path: Bytes,
 }
 
 impl StreamId {
     #[must_use]
-    pub fn new(identity: IdentityId, path: impl Into<PathBuf>) -> Self {
+    pub fn new(identity: IdentityId, path: impl Into<Bytes>) -> Self {
         Self {
             identity,
             path: path.into(),
         }
-    }
-}
-
-/// Encodes a path as its raw bytes: serde's own `Path` impl refuses names
-/// that are not UTF-8, which a collector's host may hold.
-#[cfg(feature = "serde")]
-mod path_bytes {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Path, PathBuf};
-
-    use bytes::Bytes;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(path.as_os_str().as_bytes())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
-        let bytes = Bytes::deserialize(deserializer)?;
-        Ok(OsString::from_vec(bytes.into()).into())
     }
 }
 

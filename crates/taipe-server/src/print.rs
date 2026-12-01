@@ -105,11 +105,7 @@ impl PrintArgs {
         } = entry;
         let mut json = Map::new();
         json.insert("identity".into(), hex::encode(identity.0).into());
-        Self::insert_bytes(
-            &mut json,
-            "path",
-            std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()),
-        );
+        Self::insert_bytes(&mut json, "path", &path);
         json.insert("harness".into(), harness.0.into());
         json.insert("generation".into(), generation.into());
         json.insert("len".into(), len.into());
