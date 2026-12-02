@@ -280,7 +280,7 @@ impl<'a> Ingestion<'a> {
                     }
                 }
                 Err(Failed::Read(error)) => {
-                    warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read")
+                    warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
                 }
                 Err(Failed::Upload(error)) => {
                     self.enqueue(path);
