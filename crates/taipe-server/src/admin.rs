@@ -14,6 +14,7 @@ use taipe_core::registry::RegistryWrite;
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 
+use taipe_core::clock::Clock;
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::Random;
 use taipe_wire::admin::{AdminServer, Reason};
@@ -44,6 +45,7 @@ pub fn admin(
     stop: impl AsFd,
     mode: Mode,
     random: &dyn Random,
+    clock: &dyn Clock,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
@@ -56,6 +58,7 @@ pub fn admin(
             stop: stop.as_fd(),
             timeout: TIMEOUT,
             random,
+            clock,
         };
         if let Err(error) = serving.serve(stream, &mut registry) {
             debug!(%error, "admin connection failed");
@@ -118,6 +121,7 @@ struct Serving<'a> {
     stop: BorrowedFd<'a>,
     timeout: Duration,
     random: &'a dyn Random,
+    clock: &'a dyn Clock,
 }
 
 impl Serving<'_> {
@@ -137,15 +141,15 @@ impl Serving<'_> {
             out: Vec::new(),
         };
         let mut chunk = vec![0; READ_CHUNK];
-        let mut answered = Instant::now();
+        let mut answered = self.clock.now();
         loop {
             match connection.server.next_request() {
                 Ok(Some((request, reply))) => {
-                    let at = Timestamp(jiff::Timestamp::now().as_millisecond());
+                    let at = Timestamp(self.clock.wall().as_millisecond());
                     let answer = admin.answer(request, Stamp { uid, at });
                     connection.server.answer(reply, answer);
                     connection.send()?;
-                    answered = Instant::now();
+                    answered = self.clock.now();
                     continue;
                 }
                 Ok(None) => connection.send()?,
@@ -158,7 +162,13 @@ impl Serving<'_> {
                 return Ok(());
             }
             let deadline = (!admin.holds_operation()).then(|| answered + self.timeout);
-            match Wait::on(&connection.stream, self.stop, Some(self.listener), deadline)? {
+            match Wait::on(
+                &connection.stream,
+                self.stop,
+                Some(self.listener),
+                deadline,
+                self.clock,
+            )? {
                 Wait::Readable => {}
                 Wait::Arrived => {
                     self.end_as_busy();
@@ -237,11 +247,12 @@ impl Wait {
         stop: BorrowedFd<'_>,
         listener: Option<&UnixListener>,
         deadline: Option<Instant>,
+        clock: &dyn Clock,
     ) -> io::Result<Self> {
         loop {
             let left = match deadline {
                 Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    let left = deadline.saturating_duration_since(clock.now());
                     if left.is_zero() {
                         return Ok(Self::Late);
                     }
@@ -325,6 +336,7 @@ mod tests {
                 stop: stop.as_fd(),
                 timeout,
                 random: &OsRandom,
+                clock: &taipe_core::clock::SystemClock,
             };
             let _ = done.send(serving.serve(server, &mut registry));
         });
@@ -447,6 +459,7 @@ mod tests {
                 &stop,
                 Mode::Serving,
                 &taipe_wire::OsRandom,
+                &taipe_core::clock::SystemClock,
             ));
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
@@ -550,6 +563,7 @@ mod tests {
             &stop,
             Mode::Serving,
             &taipe_wire::OsRandom,
+            &taipe_core::clock::SystemClock,
         )
         .unwrap();
         assert_eq!(operation(data.path()), None);

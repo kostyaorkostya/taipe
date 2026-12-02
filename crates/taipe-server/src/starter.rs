@@ -25,6 +25,7 @@ use rustix::process::{
 use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
 use strum::{IntoStaticStr, VariantArray};
+use taipe_core::clock::Clock;
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
@@ -125,12 +126,14 @@ pub enum StartError {
 
 /// Runs the server configured by the file at `path`, with the sockets
 /// socket activation handed it, in `mode`, drawing ids, keys and seeds from
-/// `random`, until it is told to stop, and returns how it ended.
+/// `random` and telling the time by `clock`, until it is told to stop, and
+/// returns how it ended.
 pub fn run(
     path: &Path,
     activated: Result<Inherited, InheritError>,
     mode: Mode,
     random: Box<dyn Random>,
+    clock: Box<dyn Clock>,
 ) -> ExitCode {
     if let Err(error) = forbid_core_dumps() {
         report_failure(Role::Starter.name(), "cannot forbid core dumps", &error);
@@ -145,7 +148,7 @@ pub fn run(
     };
     match activated
         .map_err(StartError::from)
-        .and_then(|activated| Starter::new(path, signals, activated, mode, random))
+        .and_then(|activated| Starter::new(path, signals, activated, mode, random, clock))
     {
         Ok(starter) => starter.run(),
         Err(error) => {
@@ -297,6 +300,7 @@ struct Starter {
     lasting: Vec<Lasting>,
     pressed_at: Option<Instant>,
     random: Box<dyn Random>,
+    clock: Box<dyn Clock>,
 }
 
 struct Lasting {
@@ -316,6 +320,7 @@ impl Starter {
         mut activated: Inherited,
         mode: Mode,
         random: Box<dyn Random>,
+        clock: Box<dyn Clock>,
     ) -> Result<Self, StartError> {
         let restore = mode == Mode::Restore;
         let read = |path: &Path| {
@@ -364,7 +369,7 @@ impl Starter {
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
-        let chaos = Self::chaos(&config, cgroups.as_ref(), &*random)?;
+        let chaos = Self::chaos(&config, cgroups.as_ref(), &*random, clock.now())?;
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let incarnation = IncarnationId(Self::draw(&*random)?);
         let temp = TempDirs::create(config.temp(), incarnation)?;
@@ -393,7 +398,7 @@ impl Starter {
                 Kind::Query => has_query,
                 Kind::Ingest | Kind::Indexer => true,
             };
-            Group::new(kind, runs.then(Instant::now))
+            Group::new(kind, runs.then(|| clock.now()), clock.now())
         });
         Ok(Self {
             shared,
@@ -401,7 +406,7 @@ impl Starter {
             groups,
             stopping: false,
             stop_deadline: None,
-            watchdog: Supervisor::new()?,
+            watchdog: Supervisor::new(clock.now())?,
             progress: {
                 let fd = Page::create()?;
                 let page = Page::map(&fd)?;
@@ -416,6 +421,7 @@ impl Starter {
             lasting: Vec::new(),
             pressed_at: None,
             random,
+            clock,
         })
     }
 
@@ -448,6 +454,7 @@ impl Starter {
         config: &ServerConfig,
         cgroups: Option<&Cgroups>,
         random: &dyn Random,
+        now: Instant,
     ) -> io::Result<Option<Chaos>> {
         let chaos = &config.chaos;
         if chaos.mode == ChaosMode::Off {
@@ -475,7 +482,7 @@ impl Starter {
         };
         let mode: &'static str = chaos.mode.into();
         info!(mode, seed, interval = ?chaos.interval, settle = ?chaos.settle, "chaos");
-        Ok(Chaos::new(chaos, seed, Instant::now(), possible))
+        Ok(Chaos::new(chaos, seed, now, possible))
     }
 
     fn own_oom_score_adj() -> i32 {
@@ -597,7 +604,7 @@ impl Starter {
             }
         }
         if killed {
-            self.pressed_at = Some(Instant::now());
+            self.pressed_at = Some(self.clock.now());
         }
     }
 
@@ -642,7 +649,7 @@ impl Starter {
     /// Waits for a signal, a process's exit or the next deadline, and
     /// handles what happened.
     fn wait(&mut self) -> io::Result<()> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let heartbeat = self.heartbeat_deadline(now);
         let deadline = self
             .groups
@@ -693,14 +700,14 @@ impl Starter {
         }
         if self
             .stop_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| self.clock.now() >= deadline)
         {
             warn!("killing the processes still running past the stop timeout");
             self.kill_all();
         }
         if self
-            .heartbeat_deadline(Instant::now())
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .heartbeat_deadline(self.clock.now())
+            .is_some_and(|deadline| self.clock.now() >= deadline)
         {
             let parsing = self.watchdog.parsing();
             warn!(
@@ -710,8 +717,9 @@ impl Starter {
             );
             self.group_of(Process::Indexer).kill_rest();
         }
-        self.end_faults(|lasting| lasting.until <= Instant::now());
-        self.inject_due(Instant::now());
+        let now = self.clock.now();
+        self.end_faults(|lasting| lasting.until <= now);
+        self.inject_due(self.clock.now());
         Ok(())
     }
 
@@ -839,7 +847,7 @@ impl Starter {
                 self.lasting.push(Lasting {
                     fault,
                     process,
-                    until: Instant::now() + Lasting::RETRY,
+                    until: self.clock.now() + Lasting::RETRY,
                 });
                 continue;
             }
@@ -941,14 +949,14 @@ impl Starter {
         let group = &mut self.groups[g];
         group.kill_rest();
         if group.is_down() {
-            group.schedule_restart(Instant::now());
+            group.schedule_restart(self.clock.now());
         }
         Ok(())
     }
 
     /// Starts each group whose restart is due.
     fn restart_due(&mut self) {
-        let now = Instant::now();
+        let now = self.clock.now();
         for g in 0..self.groups.len() {
             let due = self.groups[g].restart_at.is_some_and(|at| at <= now);
             if !due || self.stopping {
@@ -1275,7 +1283,7 @@ impl Starter {
             .drain_timeout
             .max(self.shared.config.query.front.accepting.drain_timeout);
         self.stopping = true;
-        self.stop_deadline = Some(Instant::now() + drain + STOP_MARGIN);
+        self.stop_deadline = Some(self.clock.now() + drain + STOP_MARGIN);
         info!("stopping");
         self.end_faults(|_| true);
         for group in &mut self.groups {
@@ -1332,11 +1340,11 @@ impl Group {
     /// How long a group runs before a failure counts as its first again.
     const STABLE: Duration = Duration::from_secs(60);
 
-    fn new(kind: Kind, restart_at: Option<Instant>) -> Self {
+    fn new(kind: Kind, restart_at: Option<Instant>, now: Instant) -> Self {
         Self {
             kind,
             members: Vec::new(),
-            started: Instant::now(),
+            started: now,
             backoff: Self::RESTART_FIRST,
             restart_at,
             injected: false,
@@ -1655,7 +1663,7 @@ mod tests {
 
     #[test]
     fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
-        let mut group = Group::new(Kind::Indexer, None);
+        let mut group = Group::new(Kind::Indexer, None, Instant::now());
         let mut waits = Vec::new();
         for _ in 0..7 {
             let failed = group.started + Duration::from_secs(1);
@@ -1716,15 +1724,21 @@ mod tests {
     #[test]
     fn chaos_runs_as_configured_with_a_seed_drawn_when_none_is_given() {
         assert!(
-            Starter::chaos(&ServerConfig::for_test(""), None, &taipe_wire::OsRandom)
-                .unwrap()
-                .is_none()
+            Starter::chaos(
+                &ServerConfig::for_test(""),
+                None,
+                &taipe_wire::OsRandom,
+                Instant::now()
+            )
+            .unwrap()
+            .is_none()
         );
         let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
         let chaos = Starter::chaos(
             &ServerConfig::for_test(leashed),
             None,
             &taipe_wire::OsRandom,
+            Instant::now(),
         )
         .unwrap()
         .unwrap();
@@ -1752,7 +1766,9 @@ mod tests {
     fn chaos_with_no_seed_given_does_not_run_without_randomness() {
         let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
         let config = ServerConfig::for_test(leashed);
-        assert!(Starter::chaos(&config, None, &FailingAfter(Cell::new(0))).is_err());
+        assert!(
+            Starter::chaos(&config, None, &FailingAfter(Cell::new(0)), Instant::now()).is_err()
+        );
     }
 
     #[test]
@@ -1845,9 +1861,14 @@ mod tests {
     fn without_cgroups_chaos_neither_slows_nor_squeezes() {
         let text =
             "[chaos]\nmode = \"on\"\n[chaos.slow]\nindexer = 1\n[chaos.squeeze]\nadmin = 1\n";
-        let mut chaos = Starter::chaos(&ServerConfig::for_test(text), None, &taipe_wire::OsRandom)
-            .unwrap()
-            .unwrap();
+        let mut chaos = Starter::chaos(
+            &ServerConfig::for_test(text),
+            None,
+            &taipe_wire::OsRandom,
+            Instant::now(),
+        )
+        .unwrap()
+        .unwrap();
         let due = chaos.deadline().unwrap();
         assert_eq!(chaos.due(due, |_| true), None);
     }

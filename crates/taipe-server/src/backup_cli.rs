@@ -6,10 +6,11 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::json;
 use taipe_backup::{Convert, Event as FileEvent, Kind, ReadError, Reader, Writer};
+use taipe_core::clock::Clock;
 use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, Lsn, TopicId};
 use taipe_core::registry::{Audited, OperationId, Topic};
@@ -123,20 +124,22 @@ pub(crate) fn backup(
 }
 
 /// Archives the topic named `name` to `file`, removing its log once the
-/// file is written, read back and confirmed, or if `yes`.
+/// file is written, read back and confirmed, or if `yes`, telling the time
+/// by `clock`.
 pub(crate) fn archive(
     mut admin: Connection,
     backup_socket: &Path,
     name: &str,
     file: &Path,
     yes: bool,
+    clock: &dyn Clock,
 ) -> Result<(), CliError> {
     let begun: Begun = admin.ask(AdminRequest::BeginArchiving {
         name: name.to_owned(),
     })?;
     let topic = begun.topic.ok_or(CliError::OtherKind)?;
     let mut backup = BackupConnection::open(backup_socket)?;
-    let end = backup.pending_end(begun.operation, topic)?;
+    let end = backup.pending_end(begun.operation, topic, clock)?;
     let section = Section { topic, end };
     {
         let mut sink = create(file)?;
@@ -494,12 +497,17 @@ impl BackupConnection {
 
     /// Asks where `topic`'s log ends until it has stopped for the archiving,
     /// at most for [`PENDING_END`](Self::PENDING_END).
-    fn pending_end(&mut self, operation: OperationId, topic: TopicId) -> Result<End, CliError> {
-        let deadline = Instant::now() + Self::PENDING_END;
+    fn pending_end(
+        &mut self,
+        operation: OperationId,
+        topic: TopicId,
+        clock: &dyn Clock,
+    ) -> Result<End, CliError> {
+        let deadline = clock.now() + Self::PENDING_END;
         loop {
             match self.end(operation, topic)? {
                 Ok(end) => return Ok(end),
-                Err(Failure::EndPending) if Instant::now() < deadline => {
+                Err(Failure::EndPending) if clock.now() < deadline => {
                     thread::sleep(Self::PENDING_POLL);
                 }
                 Err(failure) => return Err(failure.into()),

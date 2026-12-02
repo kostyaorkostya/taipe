@@ -254,6 +254,7 @@ impl Child {
                     &self.control,
                     self.mode,
                     &OsRandom,
+                    &SystemClock,
                 )?;
                 Ok(())
             }

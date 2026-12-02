@@ -13,6 +13,7 @@ use argh::FromArgs;
 use hex::FromHex;
 use serde_json::{Value, json};
 use taipe_backup::{ReadError, WriteError};
+use taipe_core::clock::Clock;
 use taipe_core::log::section::RestoreError;
 use taipe_core::log::{End, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
@@ -283,8 +284,8 @@ pub(crate) enum CliError {
 
 impl AdminArgs {
     /// Carries out the command and prints its outcome.
-    pub fn run(self) -> ExitCode {
-        match self.carry_out() {
+    pub fn run(self, clock: &dyn Clock) -> ExitCode {
+        match self.carry_out(clock) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("taipe-server admin: {error}");
@@ -293,7 +294,7 @@ impl AdminArgs {
         }
     }
 
-    fn carry_out(self) -> Result<(), CliError> {
+    fn carry_out(self, clock: &dyn Clock) -> Result<(), CliError> {
         let mut admin = Connection::open(&self.socket)?;
         let printed = match self.command {
             AdminCommand::Backup(backup) => {
@@ -303,15 +304,9 @@ impl AdminArgs {
                 return backup_cli::restore(admin, &self.backup_socket, &Input::of(restore.file));
             }
             AdminCommand::Topic(TopicArgs {
-                command: TopicCommand::Archive(archive),
+                command: TopicCommand::Archive(TopicArchive { name, file, yes }),
             }) => {
-                return backup_cli::archive(
-                    admin,
-                    &self.backup_socket,
-                    &archive.name,
-                    &archive.file,
-                    archive.yes,
-                );
+                return backup_cli::archive(admin, &self.backup_socket, &name, &file, yes, clock);
             }
             AdminCommand::Topic(TopicArgs {
                 command: TopicCommand::Unarchive(unarchive),

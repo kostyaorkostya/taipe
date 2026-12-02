@@ -199,13 +199,13 @@ impl Supervisor {
     /// # Errors
     ///
     /// Returns the error of creating or mapping the page.
-    pub fn new() -> io::Result<Self> {
+    pub fn new(now: Instant) -> io::Result<Self> {
         let fd = Page::create()?;
         let page = Page::map(&fd)?;
         Ok(Self {
             fd,
             page,
-            seen: (0, Instant::now()),
+            seen: (0, now),
             failures: Failures::default(),
             injected: false,
         })
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn an_entry_an_indexer_fails_on_twice_is_skipped_by_the_next() {
-        let mut supervisor = Supervisor::new().unwrap();
+        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
         let entry = (A, Lsn(5));
         for failure in 0..2 {
             let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_failure_the_starter_injected_is_no_entrys() {
-        let mut supervisor = Supervisor::new().unwrap();
+        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
         let entry = (A, Lsn(5));
         for _ in 0..3 {
             let failed = fail_parsing(&mut supervisor, entry, true);
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_failure_the_starter_injected_leaves_the_failures_in_a_row() {
-        let mut supervisor = Supervisor::new().unwrap();
+        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
         let entry = (A, Lsn(5));
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
         assert_eq!(fail_parsing(&mut supervisor, entry, true).skipped, None);
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn an_injected_fault_marks_only_the_indexer_it_was_injected_into() {
-        let mut supervisor = Supervisor::new().unwrap();
+        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
         let entry = (B, Lsn(2));
         fail_parsing(&mut supervisor, entry, true);
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn an_indexer_is_hung_once_silent_for_the_timeout_of_what_it_does() {
-        let mut supervisor = Supervisor::new().unwrap();
+        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         let (parsing, otherwise) = (Duration::from_secs(30), Duration::from_secs(600));
         let start = Instant::now();

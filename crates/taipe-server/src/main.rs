@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
+use taipe_core::clock::SystemClock;
 use taipe_roles::Mode;
 use taipe_server::{AdminArgs, PrintArgs, Process, child, starter};
 use taipe_sys::Inherited;
@@ -72,9 +73,15 @@ fn main() -> ExitCode {
             } else {
                 Mode::Serving
             };
-            starter::run(&run.config, activated, mode, Box::new(OsRandom))
+            starter::run(
+                &run.config,
+                activated,
+                mode,
+                Box::new(OsRandom),
+                Box::new(SystemClock),
+            )
         }
-        Command::Admin(admin) => admin.run(),
+        Command::Admin(admin) => admin.run(&SystemClock),
         Command::PublicKey(public) => starter::print_public_key(&public.key),
         Command::Print(print) => print.run(),
         Command::Process(process) => {
