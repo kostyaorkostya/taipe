@@ -1,30 +1,17 @@
 use taipe_core::search::{Cursor, CursorAd, CursorSeal, SealError, SealedCursor};
+use taipe_wire::Random;
 use taipe_wire::query::CursorKey;
-
-/// A source of random bytes.
-pub trait Random: Send + Sync {
-    /// Fills `bytes` with random bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RandomError`] if the source cannot.
-    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError>;
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("cannot draw random bytes: {0}")]
-pub struct RandomError(pub String);
 
 /// Seals cursors under the query worker's key, each under a nonce drawn
 /// from its random source.
 pub struct WorkerSeal {
     key: CursorKey,
-    random: Box<dyn Random>,
+    random: Box<dyn Random + Sync>,
 }
 
 impl WorkerSeal {
     #[must_use]
-    pub fn new(key: CursorKey, random: Box<dyn Random>) -> Self {
+    pub fn new(key: CursorKey, random: Box<dyn Random + Sync>) -> Self {
         Self { key, random }
     }
 }
@@ -47,6 +34,7 @@ impl CursorSeal for WorkerSeal {
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    use taipe_wire::RandomError;
     use zeroize::Zeroizing;
 
     use super::*;

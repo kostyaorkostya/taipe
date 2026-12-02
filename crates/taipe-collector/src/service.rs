@@ -6,6 +6,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
@@ -13,6 +14,7 @@ use rustix::process::Signal;
 use taipe_client::{Credential, CredentialError};
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
+use taipe_wire::OsRandom;
 use tracing::{info, warn};
 
 use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
@@ -165,7 +167,11 @@ impl Service {
             let mut stop: Waiting<'static, ()> = Box::pin(signalled(PollFd::new(signals)?));
             let roots =
                 Roots::open(&self.config.roots, self.config.rescan).map_err(RunError::Roots)?;
-            let connecting = pin!(Server::connect(self.addresses, self.credential));
+            let connecting = pin!(Server::connect(
+                self.addresses,
+                self.credential,
+                Arc::new(OsRandom)
+            ));
             let mut server = match select(connecting, stop.as_mut()).await {
                 Either::Left((server, _)) => server,
                 Either::Right(((), _)) => return Ok(()),

@@ -1,8 +1,11 @@
+use std::rc::Rc;
+
 use blake3::{Hasher, OutputReader};
 use zeroize::Zeroizing;
 
 use super::cipher::CipherState;
 use super::{HASH_LEN, MAX_NOISE_MESSAGE, Padding, TAG_LEN};
+use crate::{Random, RandomError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -11,7 +14,7 @@ pub enum TransportError {
     #[error("every nonce of a direction is used")]
     NonceExhausted,
     #[error("cannot draw random padding: {0}")]
-    Random(getrandom::Error),
+    Random(RandomError),
     #[error("a frame is malformed")]
     Malformed,
     #[error("the stream ends inside a frame")]
@@ -64,6 +67,7 @@ pub struct Transport {
     /// The unmasked length of the frame at `start`, once read.
     frame: Option<usize>,
     poisoned: bool,
+    random: Rc<dyn Random>,
 }
 
 impl Transport {
@@ -77,12 +81,13 @@ impl Transport {
 
     /// Starts one end's transport from its finished handshake's `keys` and
     /// `handshake_hash`, and the reply's mask `seed`; the client's end is the
-    /// `initiator`.
+    /// `initiator`. It draws its padding from `random`.
     pub(super) fn new(
         keys: &Split,
         handshake_hash: &[u8; HASH_LEN],
         seed: &[u8; Transport::MASK_SEED_LEN],
         initiator: bool,
+        random: Rc<dyn Random>,
     ) -> Self {
         let client = Masks::new("taipe frame length v1 client", seed, handshake_hash);
         let server = Masks::new("taipe frame length v1 server", seed, handshake_hash);
@@ -100,6 +105,7 @@ impl Transport {
             start: 0,
             frame: None,
             poisoned: false,
+            random,
         }
     }
 
@@ -185,7 +191,9 @@ impl Transport {
     /// Appends one frame of `chunk` to `out`, its plaintext sealed in place:
     /// data, padding, then the data's length.
     fn seal_frame(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), TransportError> {
-        let padding = Padding::FRAME.draw().map_err(TransportError::Random)?;
+        let padding = Padding::FRAME
+            .draw(&*self.random)
+            .map_err(TransportError::Random)?;
         let plaintext_len = chunk.len() + padding + Self::LEN_FIELD;
         let frame_len = plaintext_len + TAG_LEN;
         let at = out.len();
@@ -265,6 +273,7 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OsRandom;
 
     fn key(byte: u8) -> Zeroizing<[u8; CipherState::KEY_LEN]> {
         Zeroizing::new([byte; CipherState::KEY_LEN])
@@ -282,8 +291,8 @@ mod tests {
             receive: key(1),
         };
         (
-            Transport::new(&client, &hash, &seed, true),
-            Transport::new(&server, &hash, &seed, false),
+            Transport::new(&client, &hash, &seed, true, Rc::new(OsRandom)),
+            Transport::new(&server, &hash, &seed, false, Rc::new(OsRandom)),
         )
     }
 

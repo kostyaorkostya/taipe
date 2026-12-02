@@ -17,6 +17,7 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId, Trainable};
 use taipe_ipc::{Client, Method};
+use taipe_wire::Random;
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
 };
@@ -228,6 +229,7 @@ impl Front {
         key_holder: Client<KeyHolder>,
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
+        random: Rc<dyn Random>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let work = Rc::new(Work {
@@ -245,10 +247,11 @@ impl Front {
                 config.accepting,
                 config.max_connections.get(),
                 connection_ttl,
+                Rc::clone(&random),
             ),
             limits: config.limits(),
             work,
-            budget: Budget::new(config.memory_budget, config.retry_after),
+            budget: Budget::new(config.memory_budget, config.retry_after, random),
             max_connections: config.max_connections.get(),
             connections: RefCell::default(),
             draining: Cell::new(0),
@@ -897,7 +900,14 @@ mod tests {
         client.head(b"/a.jsonl").unwrap();
         let mut sent = Vec::new();
         client.drain_output(&mut sent);
-        let mut server = IngestServer::new(LIMITS, Budget::new(1 << 20, Duration::from_secs(1)));
+        let mut server = IngestServer::new(
+            LIMITS,
+            Budget::new(
+                1 << 20,
+                Duration::from_secs(1),
+                std::rc::Rc::new(taipe_wire::OsRandom),
+            ),
+        );
         server.push(&sent);
         let Ok(Some(Request::Head { reply, .. })) = server.next_request(Instant::now()) else {
             panic!("the head is read");

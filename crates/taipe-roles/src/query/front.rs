@@ -16,10 +16,10 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_ipc::{Client, Method, Unanswered};
-use taipe_wire::RetryAfter;
 use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
+use taipe_wire::{Random, RetryAfter};
 use tracing::{debug, error, warn};
 
 use super::schedule::{self, Next, Scheduler};
@@ -251,6 +251,7 @@ pub struct Front {
 struct Work {
     workers: Vec<Client<Queries>>,
     retry_after: RetryAfter,
+    random: Rc<dyn Random>,
     scheduler: RefCell<Scheduler<Job>>,
     /// Notified when a request is queued or done.
     changed: Event,
@@ -348,6 +349,7 @@ impl Front {
         key_holder: Client<KeyHolder>,
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
+        random: Rc<dyn Random>,
     ) -> Result<Self, ConfigError> {
         if workers.is_empty() {
             return Err(ConfigError::NoWorker);
@@ -357,6 +359,7 @@ impl Front {
         let work = Rc::new(Work {
             workers,
             retry_after: RetryAfter::new(config.retry_after),
+            random: Rc::clone(&random),
             scheduler: RefCell::new(scheduler),
             changed: Event::new(),
         });
@@ -369,6 +372,7 @@ impl Front {
                 config.accepting,
                 config.max_connections.get(),
                 connection_ttl,
+                random,
             ),
             config,
             work,
@@ -585,7 +589,7 @@ impl Front {
             Err(job) => {
                 debug!(?topic, ?identity, "request refused as busy");
                 job.fail(Unauthenticated::Busy {
-                    retry_after_ms: self.work.retry_after.draw_ms(),
+                    retry_after_ms: self.work.retry_after_ms(),
                 });
             }
         }
@@ -653,7 +657,7 @@ impl shared::Front for Front {
         debug!("connection turned away");
         let connection = Connection::new(QueryServer::new(self.config.limits()), transport, reply);
         connection.close(Reason::Busy {
-            retry_after_ms: self.work.retry_after.draw_ms(),
+            retry_after_ms: self.work.retry_after_ms(),
         });
         connection.write(writer, self.gate.write_timeout()).await
     }
@@ -664,6 +668,10 @@ impl shared::Front for Front {
 }
 
 impl Work {
+    fn retry_after_ms(&self) -> u32 {
+        self.retry_after.draw_ms(&*self.random)
+    }
+
     /// Runs what the scheduler picks on its lane until the front goes away:
     /// one call at a time on each channel, so that the scheduler, not the
     /// worker's queue, decides what runs next.
@@ -691,7 +699,7 @@ impl Work {
                     .detach();
                 }
                 Next::Late(job) => job.fail(Unauthenticated::Busy {
-                    retry_after_ms: self.retry_after.draw_ms(),
+                    retry_after_ms: self.retry_after_ms(),
                 }),
                 Next::Wait { until: None } => changed.await,
                 Next::Wait { until: Some(until) } => {

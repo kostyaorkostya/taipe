@@ -8,6 +8,8 @@ pub mod ingest;
 pub mod message;
 pub mod noise;
 pub mod query;
+mod random;
 mod retry;
 
+pub use random::{OsRandom, Random, RandomError};
 pub use retry::RetryAfter;

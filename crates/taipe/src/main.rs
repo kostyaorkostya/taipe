@@ -3,12 +3,14 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use taipe::args;
 use taipe::config::Config;
 use taipe::{Invocation, TcpDial, execute};
 use taipe_client::Credential;
 use taipe_sys::{Enforced, Sandbox};
+use taipe_wire::OsRandom;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -98,5 +100,6 @@ fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
         server: config.server,
         addresses,
         credential,
+        random: Arc::new(OsRandom),
     })
 }

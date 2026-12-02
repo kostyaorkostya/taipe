@@ -12,6 +12,8 @@ pub use handshake::{
 };
 pub use transport::{Transport, TransportError};
 
+use crate::{Random, RandomError};
+
 /// Length of an X25519 key.
 pub const KEY_LEN: usize = 32;
 /// Length of a handshake hash, BLAKE2s's output.
@@ -38,13 +40,18 @@ impl Padding {
         self.0 as usize - 1
     }
 
-    fn draw(&self) -> Result<usize, getrandom::Error> {
-        Ok(usize::try_from(getrandom::u32()? % self.0).expect("a u32 fits usize"))
+    fn draw(&self, random: &dyn Random) -> Result<usize, RandomError> {
+        let mut bytes = [0; 4];
+        random.fill(&mut bytes)?;
+        Ok(usize::try_from(u32::from_le_bytes(bytes) % self.0).expect("a u32 fits usize"))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
     use blake3::{Hasher, OutputReader};
     use curve25519_dalek::MontgomeryPoint;
     use snow::resolvers::CryptoResolver;
@@ -54,14 +61,21 @@ mod tests {
     use super::handshake::split;
     use super::resolver::HiddenResolver;
     use super::{ServerKeys, TAG_LEN, Transport};
+    use crate::OsRandom;
 
     const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
     const PROLOGUE: &[u8] = b"taipe/test/1";
 
+    fn hidden() -> HiddenResolver {
+        HiddenResolver {
+            random: Arc::new(OsRandom),
+        }
+    }
+
     fn builder(hidden: bool) -> Builder<'static> {
         let params = PARAMS.parse().unwrap();
         if hidden {
-            Builder::with_resolver(params, Box::new(HiddenResolver))
+            Builder::with_resolver(params, Box::new(self::hidden()))
         } else {
             Builder::new(params)
         }
@@ -159,7 +173,8 @@ mod tests {
         };
         let seed = [7; Transport::MASK_SEED_LEN];
         let (keys, hash) = split(&mut ours);
-        let mut transport = Transport::new(&keys, &hash, &seed, transport_initiates);
+        let mut transport =
+            Transport::new(&keys, &hash, &seed, transport_initiates, Rc::new(OsRandom));
         let their_hash = theirs.get_handshake_hash().to_vec();
         assert_eq!(hash[..], their_hash[..]);
         let mut snow = theirs.into_transport_mode().unwrap();
@@ -252,9 +267,9 @@ mod tests {
     /// Returns the public points of `count` keys the hidden resolver
     /// generates.
     fn generated(count: usize) -> Vec<[u8; 32]> {
-        let mut rng = HiddenResolver.resolve_rng().unwrap();
+        let mut rng = hidden().resolve_rng().unwrap();
         Vec::from_fn(count, |_| {
-            let mut dh = HiddenResolver
+            let mut dh = hidden()
                 .resolve_dh(&snow::params::DHChoice::Curve25519)
                 .unwrap();
             dh.generate(&mut *rng).unwrap();
@@ -300,10 +315,10 @@ mod tests {
     fn the_kem_agrees_on_a_secret_and_refuses_a_malformed_key() {
         use snow::params::KemChoice;
 
-        let mut rng = HiddenResolver.resolve_rng().unwrap();
-        let mut ours = HiddenResolver.resolve_kem(&KemChoice::Kyber1024).unwrap();
+        let mut rng = hidden().resolve_rng().unwrap();
+        let mut ours = hidden().resolve_kem(&KemChoice::Kyber1024).unwrap();
         ours.generate(&mut *rng);
-        let theirs = HiddenResolver.resolve_kem(&KemChoice::Kyber1024).unwrap();
+        let theirs = hidden().resolve_kem(&KemChoice::Kyber1024).unwrap();
         let (mut sent, mut received) = ([0; 32], [0; 32]);
         let mut ciphertext = vec![0; theirs.ciphertext_len()];
         theirs
@@ -322,7 +337,7 @@ mod tests {
 
     #[test]
     fn an_exchange_with_a_small_order_key_fails() {
-        let resolver = HiddenResolver;
+        let resolver = hidden();
         let mut dh = snow::resolvers::CryptoResolver::resolve_dh(
             &resolver,
             &snow::params::DHChoice::Curve25519,
@@ -340,7 +355,7 @@ mod tests {
 
     #[test]
     fn a_failing_random_source_fails_generation() {
-        let resolver = HiddenResolver;
+        let resolver = hidden();
         let mut dh = snow::resolvers::CryptoResolver::resolve_dh(
             &resolver,
             &snow::params::DHChoice::Curve25519,

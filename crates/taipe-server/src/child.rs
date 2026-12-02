@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -22,19 +23,18 @@ use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_roles::ingest::{self, backup::Backup};
 use taipe_roles::key_holder;
-use taipe_roles::query::{Random, RandomError, WorkerSeal};
+use taipe_roles::query::WorkerSeal;
 use taipe_sys::{InheritError, Inherited, SandboxError, SharedTable};
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey, WorkerKeys};
 use taipe_wire::noise::{KEY_LEN, ServerKey, ServerKeys};
 use taipe_wire::query::CursorKey;
+use taipe_wire::{OsRandom, Random, RandomError};
 use zeroize::Zeroizing;
 
 use crate::control::Control;
 use crate::temp::TempDirs;
 use crate::watchdog::{Page, Watched};
-use crate::{
-    FrontError, IngestFrontChannels, OsRandom, Process, QueryFrontChannels, RunError, ServerConfig,
-};
+use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
 
 /// Names the starter's pid, which a process checks is its parent's.
 pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
@@ -247,6 +247,7 @@ impl Child {
                     server_key,
                     &self.control,
                     self.mode,
+                    &OsRandom,
                 )?;
                 Ok(())
             }
@@ -349,6 +350,7 @@ impl Child {
                 root,
                 config.limits,
                 config.connection_ttl,
+                Arc::new(OsRandom),
             );
             server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         } else {
@@ -359,6 +361,7 @@ impl Child {
                 root,
                 config.limits,
                 config.connection_ttl,
+                Arc::new(OsRandom),
             );
             server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
         }
@@ -405,6 +408,7 @@ impl Child {
                     self.incarnation,
                     frame,
                     stopped,
+                    Rc::new(OsRandom),
                 )
                 .await?;
                 Ok(())
@@ -436,6 +440,7 @@ impl Child {
                     self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
                     stopped,
+                    Rc::new(OsRandom),
                 )
                 .await?;
                 Ok(())

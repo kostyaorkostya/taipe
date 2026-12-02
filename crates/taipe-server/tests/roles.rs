@@ -201,7 +201,14 @@ fn ingest_request(
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
-    let mut server = IngestServer::new(limits, wire::Budget::new(u64::MAX, Duration::from_secs(1)));
+    let mut server = IngestServer::new(
+        limits,
+        wire::Budget::new(
+            u64::MAX,
+            Duration::from_secs(1),
+            std::rc::Rc::new(taipe_wire::OsRandom),
+        ),
+    );
     server.push(&bytes);
     let request = server.next_request(Instant::now()).unwrap().unwrap();
     let forwarded = vouched(request.sent(), identity, topic);
@@ -1615,11 +1622,15 @@ fn key_holder<L: Limits + Send + 'static>(
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let served = thread::spawn(move || {
         let ttl = Duration::from_nanos(LIFETIME);
-        key_holder::Server::new(server_key().into(), ticket_key(), root(), limits, ttl).serve(
-            &mut theirs,
-            INCARNATION,
-            MAX_FRAME,
+        key_holder::Server::new(
+            server_key().into(),
+            ticket_key(),
+            root(),
+            limits,
+            ttl,
+            std::sync::Arc::new(taipe_wire::OsRandom),
         )
+        .serve(&mut theirs, INCARNATION, MAX_FRAME)
     });
     (ours, served)
 }
@@ -1771,6 +1782,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         async {
             let _ = stopped.await;
         },
+        std::rc::Rc::new(taipe_wire::OsRandom),
     ));
 
     arrivals.listening().await;
@@ -1779,6 +1791,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         &client_private,
         &server_public,
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
@@ -1960,6 +1973,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         async {
             let _ = stopped.await;
         },
+        std::rc::Rc::new(taipe_wire::OsRandom),
     ));
 
     arrivals.listening().await;
@@ -1968,6 +1982,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         &client_private,
         &server_public,
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
@@ -2098,6 +2113,7 @@ async fn front_beside(
             INCARNATION,
             MAX_FRAME,
             stop,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .await;
         joined(worker).await.unwrap();
@@ -2139,6 +2155,7 @@ async fn front_beside(
             INCARNATION,
             MAX_FRAME,
             stop,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .await;
         joined(worker).await.unwrap();

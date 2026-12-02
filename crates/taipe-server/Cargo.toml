@@ -12,7 +12,6 @@ base64.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 fastrand.workspace = true
 futures-channel.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true

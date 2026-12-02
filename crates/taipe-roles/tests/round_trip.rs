@@ -86,7 +86,7 @@ fn all<T: Clone>(
 /// Returns a backup of `registry` and `logs`, as the admin CLI makes one.
 fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     let mut reader = registry.reader();
-    let mut admin = Admin::new(registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(registry, SERVER_KEY, Mode::Serving, &taipe_wire::OsRandom);
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginBackup, stamp(9)).unwrap()
     else {
@@ -179,7 +179,12 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         sync: Duration::from_secs(1),
         backup_share: BackupShare::default(),
     };
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     let AdminAnswer::Begun(Begun { operation, .. }) =
         admin.answer(AdminRequest::BeginRestore, stamp(20)).unwrap()
     else {
@@ -271,7 +276,12 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
 fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
     let mut registry = MemoryRegistry::new();
     let mut logs = MemoryLogs::default();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     let mut ids = Vec::new();
     for (at, name) in ["work", "notes", "gone"].into_iter().enumerate() {
         let AdminAnswer::Topic(topic) = admin
@@ -348,7 +358,7 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
 /// Archives the topic `name` at `end` and unarchives it, as the admin CLI
 /// does once its log is in place.
 fn archive_and_unarchive(registry: &mut MemoryRegistry, name: &str, end: End) {
-    let mut admin = Admin::new(registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(registry, SERVER_KEY, Mode::Serving, &taipe_wire::OsRandom);
     for request in [
         AdminRequest::BeginArchiving { name: name.into() },
         AdminRequest::CompleteArchiving { end },

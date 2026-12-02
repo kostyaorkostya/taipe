@@ -1,3 +1,7 @@
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
 use proptest::collection::vec;
 use proptest::prelude::*;
 use snow::Builder;
@@ -12,7 +16,7 @@ use taipe_wire::noise::{
     Answered, ClientHandshake, HandshakeError, HelloReader, KEY_LEN, Limits, Reached, ServerKey,
     ServerKeys, Transport, TransportError,
 };
-use taipe_wire::{ingest, query};
+use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -69,6 +73,10 @@ fn serving_both(primary: &Keys, previous: &Keys) -> ServerKeys {
     ])
 }
 
+fn random() -> Arc<dyn Random + Send + Sync> {
+    Arc::new(OsRandom)
+}
+
 fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_second(1_800_000_000).unwrap()
 }
@@ -92,6 +100,7 @@ fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered
             limits,
             &connection_keys(),
             LIFETIME,
+            &random(),
         )
         .unwrap()
 }
@@ -99,7 +108,7 @@ fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered
 /// Starts a client of `L`'s service that pins `pinned`, and returns it with
 /// its hello.
 fn hello_to<L: Limits>(client: &Keys, pinned: &[u8; KEY_LEN]) -> (ClientHandshake<L>, Vec<u8>) {
-    ClientHandshake::start(&client.private, pinned, now()).unwrap()
+    ClientHandshake::start(&client.private, pinned, now(), Arc::new(OsRandom)).unwrap()
 }
 
 /// Returns both ends of an established session, the server's first frame of
@@ -111,7 +120,7 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     assert_eq!(answered.hello.key, PublicKey(client_keys.public));
     assert_eq!(answered.hello.timestamp, now());
     assert_eq!(answered.hello.server, server_keys.public);
-    let (mut server, mut reply) = answered.answer.into_parts();
+    let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
     let (mut client, limits, keys, _) = client.finish().unwrap().expect("the reply arrived whole");
@@ -175,7 +184,8 @@ fn a_hello_to_another_servers_key_is_never_answered() {
                         &reached.candidates,
                         &LIMITS,
                         &connection_keys(),
-                        LIFETIME
+                        LIFETIME,
+                        &random()
                     )
                     .unwrap()
                     .is_none()
@@ -214,10 +224,15 @@ fn hellos_vary_in_length() {
     let (client_keys, server_keys) = (keys(), keys());
     let lengths: std::collections::BTreeSet<usize> = (0..16)
         .map(|_| {
-            Client::start(&client_keys.private, &server_keys.public, now())
-                .unwrap()
-                .1
-                .len()
+            Client::start(
+                &client_keys.private,
+                &server_keys.public,
+                now(),
+                Arc::new(OsRandom),
+            )
+            .unwrap()
+            .1
+            .len()
         })
         .collect();
     assert!(lengths.len() > 1, "{lengths:?}");
@@ -227,13 +242,138 @@ fn hellos_vary_in_length() {
 fn hellos_fill_their_representatives_high_bits() {
     let (client_keys, server_keys) = (keys(), keys());
     let high = Vec::from_fn(128, |_| {
-        let (_, hello) = Client::start(&client_keys.private, &server_keys.public, now()).unwrap();
+        let (_, hello) = Client::start(
+            &client_keys.private,
+            &server_keys.public,
+            now(),
+            Arc::new(OsRandom),
+        )
+        .unwrap();
         hello[31] >> 6
     });
     for bit in [0, 1] {
         let set = high.iter().filter(|high| *high >> bit & 1 == 1).count();
         assert!(set > 0 && set < high.len(), "bit {bit} set in {set} of 128");
     }
+}
+
+/// A random source that always fails.
+struct Failing;
+
+impl Random for Failing {
+    fn fill(&self, _: &mut [u8]) -> Result<(), RandomError> {
+        Err(RandomError("no entropy".to_owned()))
+    }
+}
+
+#[test]
+fn a_client_without_randomness_sends_no_hello() {
+    let (client, server) = (keys(), keys());
+    assert!(matches!(
+        ClientHandshake::<ingest::Limits>::start(
+            &client.private,
+            &server.public,
+            now(),
+            Arc::new(Failing)
+        ),
+        Err(HandshakeError::Random(_))
+    ));
+}
+
+#[test]
+fn a_server_without_randomness_sends_no_reply() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let reached = reached(&server_keys, &hello);
+    let failing: Arc<dyn Random + Send + Sync> = Arc::new(Failing);
+    assert!(matches!(
+        serving(&server_keys).answer(
+            &reached.hello,
+            &reached.candidates,
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &failing,
+        ),
+        Err(HandshakeError::Random(_))
+    ));
+}
+
+/// A random source that gives `n` draws, the same each run, then fails.
+struct FailingAfter {
+    left: AtomicUsize,
+    drawn: AtomicU64,
+}
+
+impl FailingAfter {
+    fn new(draws: usize) -> Self {
+        Self {
+            left: AtomicUsize::new(draws),
+            drawn: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Random for FailingAfter {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        self.left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .map_err(|_| RandomError("no entropy left".to_owned()))?;
+        let draw = self.drawn.fetch_add(1, Ordering::Relaxed);
+        blake3::Hasher::new()
+            .update(&draw.to_le_bytes())
+            .finalize_xof()
+            .fill(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_reply_whose_randomness_fails_at_any_draw_fails_with_it() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let reached = reached(&server_keys, &hello);
+    let (mut ours, mut snows) = (0, 0);
+    for draws in 0.. {
+        let random: Arc<dyn Random + Send + Sync> = Arc::new(FailingAfter::new(draws));
+        match serving(&server_keys).answer(
+            &reached.hello,
+            &reached.candidates,
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random,
+        ) {
+            Ok(answered) => {
+                assert!(answered.is_some());
+                break;
+            }
+            Err(HandshakeError::Random(_)) => ours += 1,
+            Err(HandshakeError::Noise(snow::Error::Rng | snow::Error::Kem)) => snows += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(ours == 3 && snows >= 2, "{ours} {snows}");
+}
+
+#[test]
+fn a_transport_without_randomness_seals_nothing_and_fails() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let answered = answer(&server_keys, &hello, &LIMITS).expect("the hello decrypts");
+    let (mut server, reply) = answered.answer.into_parts(Rc::new(Failing));
+    let mut out = reply.clone();
+    assert!(matches!(
+        server.seal(b"data", &mut out),
+        Err(TransportError::Random(_))
+    ));
+    assert_eq!(out, reply);
+    assert!(matches!(
+        server.seal(b"data", &mut out),
+        Err(TransportError::Poisoned)
+    ));
 }
 
 #[test]
@@ -329,10 +469,15 @@ fn a_hello_longer_than_any_is_discarded_from_its_header() {
     let server_keys = keys();
     let longest = (0..64)
         .map(|_| {
-            Client::start(&keys().private, &server_keys.public, now())
-                .unwrap()
-                .1
-                .len()
+            Client::start(
+                &keys().private,
+                &server_keys.public,
+                now(),
+                Arc::new(OsRandom),
+            )
+            .unwrap()
+            .1
+            .len()
         })
         .max()
         .unwrap();
@@ -524,7 +669,13 @@ fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
 #[test]
 fn a_hello_arriving_a_byte_at_a_time_is_passed_on_with_its_last_byte() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) = Client::start(&client_keys.private, &server_keys.public, now()).unwrap();
+    let (_, hello) = Client::start(
+        &client_keys.private,
+        &server_keys.public,
+        now(),
+        Arc::new(OsRandom),
+    )
+    .unwrap();
     let mut reader = HelloReader::new(&[server_keys.public]);
     let (last, before) = hello.split_last().unwrap();
     for (i, byte) in before.iter().enumerate() {
@@ -539,7 +690,13 @@ fn a_hello_arriving_a_byte_at_a_time_is_passed_on_with_its_last_byte() {
 #[test]
 fn a_reader_passes_a_hello_on_as_snow_reads_it_with_its_keys_index() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) = Client::start(&client_keys.private, &server_keys.public, now()).unwrap();
+    let (_, hello) = Client::start(
+        &client_keys.private,
+        &server_keys.public,
+        now(),
+        Arc::new(OsRandom),
+    )
+    .unwrap();
     let reached = reached(&server_keys, &hello);
     assert_eq!(reached.candidates, [0]);
     assert_eq!(reached.hello.len(), hello.len() - 2);
@@ -616,12 +773,13 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                &random(),
             )
             .unwrap()
             .unwrap();
         assert_eq!(answered.hello.key, PublicKey(client_keys.public));
         assert_eq!(answered.hello.server, pinned.public);
-        let (mut server, mut reply) = answered.answer.into_parts();
+        let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
         server.seal(b"first", &mut reply).unwrap();
         client.push(&reply);
         let (mut client, ..) = client.finish().unwrap().expect("the reply arrived whole");
@@ -645,19 +803,34 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                &random(),
             )
             .unwrap();
         assert_eq!(answered.unwrap().hello.server, previous.public);
     }
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
-            .unwrap()
-            .is_none()
+        both.answer(
+            &reached.hello,
+            &[0],
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random()
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(
-        both.answer(&reached.hello, &[], &LIMITS, &connection_keys(), LIFETIME)
-            .unwrap()
-            .is_none()
+        both.answer(
+            &reached.hello,
+            &[],
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random()
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -668,9 +841,16 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &primary.public);
     let reached = reached(&primary, &hello);
     assert!(
-        both.answer(&reached.hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
-            .unwrap()
-            .is_some()
+        both.answer(
+            &reached.hello,
+            &[0],
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random()
+        )
+        .unwrap()
+        .is_some()
     );
     for candidates in [&[0, 2][..], &[2, 0], &[u32::MAX, 0], &[0, 0], &[1, 0, 1]] {
         assert!(
@@ -679,7 +859,8 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
                 candidates,
                 &LIMITS,
                 &connection_keys(),
-                LIFETIME
+                LIFETIME,
+                &random()
             )
             .unwrap()
             .is_none(),
@@ -701,15 +882,29 @@ fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
     reached.hello.resize(KEY_LEN + 2295, 0);
     let keys = serving(&server_keys);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
-            .unwrap()
-            .is_none()
+        keys.answer(
+            &reached.hello,
+            &[0],
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random()
+        )
+        .unwrap()
+        .is_none()
     );
     reached.hello.push(0);
     assert!(
-        keys.answer(&reached.hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
-            .unwrap()
-            .is_none()
+        keys.answer(
+            &reached.hello,
+            &[0],
+            &LIMITS,
+            &connection_keys(),
+            LIFETIME,
+            &random()
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -733,7 +928,8 @@ fn a_hello_to_neither_key_is_discarded() {
                     &reached.candidates,
                     &LIMITS,
                     &connection_keys(),
-                    LIFETIME
+                    LIFETIME,
+                    &random()
                 )
                 .unwrap()
                 .is_none()
@@ -798,6 +994,7 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            &random(),
         )
         .unwrap()
         .unwrap()

@@ -19,7 +19,7 @@ const STAMP: Stamp = Stamp {
 };
 
 fn answer(registry: &mut MemoryRegistry, request: AdminRequest) -> Result<AdminAnswer, Failure> {
-    Admin::new(registry, SERVER_KEY, Mode::Serving).answer(request, STAMP)
+    Admin::new(registry, SERVER_KEY, Mode::Serving, &taipe_wire::OsRandom).answer(request, STAMP)
 }
 
 fn create(registry: &mut MemoryRegistry, name: &str) -> TopicId {
@@ -269,18 +269,23 @@ fn lists_come_a_page_at_a_time_in_id_order() {
 fn the_audit_log_records_who_made_each_change_and_when() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    Admin::new(&mut registry, SERVER_KEY, Mode::Serving)
-        .answer(
-            AdminRequest::RenameTopic {
-                name: "work".into(),
-                new_name: "jobs".into(),
-            },
-            Stamp {
-                uid: None,
-                at: Timestamp(5),
-            },
-        )
-        .unwrap();
+    Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    )
+    .answer(
+        AdminRequest::RenameTopic {
+            name: "work".into(),
+            new_name: "jobs".into(),
+        },
+        Stamp {
+            uid: None,
+            at: Timestamp(5),
+        },
+    )
+    .unwrap();
     let audit = answer(&mut registry, AdminRequest::ReadAudit { after: 0 });
     let Ok(AdminAnswer::Audit(listed)) = audit else {
         panic!("{audit:?}");
@@ -342,7 +347,12 @@ const END: End = End {
 fn a_backup_is_begun_once_per_connection_and_ends_with_it() {
     let mut registry = MemoryRegistry::new();
     let watched = registry.reader();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     assert!(!admin.holds_operation());
     let begun = begun(admin.answer(AdminRequest::BeginBackup, STAMP));
     assert!(admin.holds_operation());
@@ -374,7 +384,12 @@ fn a_backup_is_begun_once_per_connection_and_ends_with_it() {
 fn an_archiving_begins_for_a_live_topic_and_completes_with_its_end() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(
             AdminRequest::BeginArchiving {
@@ -422,7 +437,12 @@ fn an_archiving_begins_for_a_live_topic_and_completes_with_its_end() {
 fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_with_no_outcome() {
     let mut registry = MemoryRegistry::new();
     let id = create(&mut registry, "work");
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(
             AdminRequest::BeginUnarchiving {
@@ -482,7 +502,12 @@ fn an_unarchiving_begins_for_an_archived_topic_with_its_end_and_completes_with_n
 #[test]
 fn a_restore_and_replays_are_taken_only_in_restore_mode() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused_as(OperationRefusal::NotRestoreMode)
@@ -509,7 +534,12 @@ fn a_restore_and_replays_are_taken_only_in_restore_mode() {
             },
         })
         .collect();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     for refused_in_restore_mode in [
         AdminRequest::BeginBackup,
         AdminRequest::BeginArchiving { name: "t1".into() },
@@ -561,7 +591,12 @@ fn a_restore_and_replays_are_taken_only_in_restore_mode() {
     drop(admin);
     assert_eq!(registry.audit(0, 10).unwrap(), records);
 
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused(Refusal::RestoreBegun)
@@ -587,7 +622,12 @@ fn created(seq: u8) -> Audited {
 #[test]
 fn a_second_restore_is_refused_after_one_that_replayed_nothing_and_ended() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     begun(admin.answer(AdminRequest::BeginRestore, STAMP));
     assert_eq!(
         admin.answer(AdminRequest::EndReplay, STAMP),
@@ -597,7 +637,12 @@ fn a_second_restore_is_refused_after_one_that_replayed_nothing_and_ended() {
     let before = registry.registry().unwrap();
     assert_eq!(before.operation(), None);
 
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused(Refusal::RestoreBegun)
@@ -615,10 +660,20 @@ fn a_second_restore_is_refused_after_one_that_replayed_nothing_and_ended() {
 #[test]
 fn a_restore_cut_short_before_its_replay_ended_still_refuses_another() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     begun(admin.answer(AdminRequest::BeginRestore, STAMP));
     drop(admin);
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::BeginRestore, STAMP),
         refused(Refusal::RestoreBegun)
@@ -628,7 +683,12 @@ fn a_restore_cut_short_before_its_replay_ended_still_refuses_another() {
 #[test]
 fn no_replay_is_taken_once_the_replay_ended() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::EndReplay, STAMP),
         refused_as(OperationRefusal::NoOperation)
@@ -662,7 +722,12 @@ fn no_replay_is_taken_once_the_replay_ended() {
 #[test]
 fn the_replay_is_not_ended_outside_a_restore() {
     let mut registry = MemoryRegistry::new();
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
     assert_eq!(
         admin.answer(AdminRequest::EndReplay, STAMP),
         refused_as(OperationRefusal::NoOperation)
@@ -717,11 +782,73 @@ impl RegistryWrite for Unendable {
 #[test]
 fn a_replay_whose_end_cannot_be_recorded_is_answered_unavailable() {
     let mut registry = Unendable(MemoryRegistry::new());
-    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Restore);
+    let mut admin = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Restore,
+        &taipe_wire::OsRandom,
+    );
     begun(admin.answer(AdminRequest::BeginRestore, STAMP));
     assert_eq!(
         admin.answer(AdminRequest::EndReplay, STAMP),
         Err(Failure::Unavailable)
     );
     assert!(admin.holds_operation());
+}
+
+/// A random source that always fails.
+struct Failing;
+
+impl taipe_wire::Random for Failing {
+    fn fill(&self, _: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+        Err(taipe_wire::RandomError("no entropy".to_owned()))
+    }
+}
+
+#[test]
+fn a_request_that_draws_an_id_or_a_key_is_answered_unavailable_without_randomness() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, "work");
+    create(&mut registry, "old");
+    let mut archiving = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    );
+    begun(archiving.answer(AdminRequest::BeginArchiving { name: "old".into() }, STAMP));
+    archiving
+        .answer(AdminRequest::CompleteArchiving { end: END }, STAMP)
+        .unwrap();
+    drop(archiving);
+    let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &Failing);
+    for drawing in [
+        AdminRequest::CreateTopic { name: "new".into() },
+        AdminRequest::IssueIdentity {
+            name: "laptop".into(),
+            capabilities: Capabilities::WRITE,
+            topic: "work".into(),
+        },
+        AdminRequest::GrantIdentity {
+            name: "agent".into(),
+            key: PublicKey([7; 32]),
+            capabilities: Capabilities::READ,
+            topic: "work".into(),
+        },
+        AdminRequest::BeginBackup,
+        AdminRequest::BeginArchiving {
+            name: "work".into(),
+        },
+        AdminRequest::BeginUnarchiving { name: "old".into() },
+    ] {
+        assert_eq!(admin.answer(drawing, STAMP), Err(Failure::Unavailable));
+        assert!(!admin.holds_operation());
+    }
+    drop(admin);
+    let mut restoring = MemoryRegistry::new();
+    assert_eq!(
+        Admin::new(&mut restoring, SERVER_KEY, Mode::Restore, &Failing)
+            .answer(AdminRequest::BeginRestore, STAMP),
+        Err(Failure::Unavailable)
+    );
 }

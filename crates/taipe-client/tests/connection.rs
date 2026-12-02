@@ -78,7 +78,12 @@ fn shake(
     server_key: [u8; 32],
     deadline: Instant,
 ) -> Result<Connection<UnixStream>, ConnectError> {
-    Connection::handshake(stream, &credential(server_key), deadline)
+    Connection::handshake(
+        stream,
+        &credential(server_key),
+        deadline,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+    )
 }
 
 fn connected(serve: impl FnOnce(UnixStream) + Send + 'static) -> Connection<UnixStream> {
@@ -172,6 +177,7 @@ fn connects_over_tcp() {
         &[listen(answering)],
         &credential(PublicKey::of(&SERVER).0),
         deadline,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     connection.client().search(&search("page")).unwrap();
@@ -187,6 +193,7 @@ fn no_address_is_a_failure_to_connect() {
         &[],
         &credential(PublicKey::of(&SERVER).0),
         Instant::now() + ANSWERED,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .err()
     .unwrap();
@@ -331,6 +338,7 @@ fn an_end_sent_before_the_request_explains_the_close_over_tcp() {
         &[address],
         &credential(PublicKey::of(&SERVER).0),
         Instant::now() + ANSWERED,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     refused(connection, &go, &closed);
@@ -342,7 +350,7 @@ fn a_response_without_its_mac_fails_the_connection() {
         let Some(handshake) = testing::hello(&mut stream, &key()) else {
             return;
         };
-        let (mut transport, reply) = handshake.into_parts();
+        let (mut transport, reply) = handshake.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
         stream.write_all(&reply).unwrap();
         let stale = query::Answer::Stale(None)
             .authenticate(&ResponseKey::new([0; ResponseKey::LEN].into()), 0, &[0; 32])

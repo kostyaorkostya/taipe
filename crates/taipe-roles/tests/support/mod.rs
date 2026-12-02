@@ -71,9 +71,16 @@ pub async fn key_holder<L: Limits + Send + 'static>(
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     thread::spawn(move || {
         let keys = ServerKeys::from(ServerKey::new(Zeroizing::new([private; 32])));
-        key_holder::Server::new(keys, ticket_key(), connection_key_root(), limits, ttl)
-            .serve(&mut theirs, incarnation, max_frame)
-            .unwrap();
+        key_holder::Server::new(
+            keys,
+            ticket_key(),
+            connection_key_root(),
+            limits,
+            ttl,
+            std::sync::Arc::new(taipe_wire::OsRandom),
+        )
+        .serve(&mut theirs, incarnation, max_frame)
+        .unwrap();
     });
     let stream = UnixStream::from_std(ours).unwrap();
     let (client, driver) = Client::<KeyHolder>::connect(stream, incarnation, max_frame)

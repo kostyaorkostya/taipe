@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::RetryAfter;
+use crate::{Random, RetryAfter};
 
 /// Memory the server may hold for requests in flight, shared by every
 /// connection of a front, and the wait it suggests to a collector it turns
@@ -12,18 +12,20 @@ pub struct Budget {
     used: Cell<u64>,
     holders: Cell<u64>,
     retry_after: RetryAfter,
+    random: Rc<dyn Random>,
 }
 
 impl Budget {
     /// Returns a budget of `limit` bytes that turns collectors away for about
-    /// `retry_after`.
+    /// `retry_after`, drawn from `random`.
     #[must_use]
-    pub fn new(limit: u64, retry_after: Duration) -> Rc<Self> {
+    pub fn new(limit: u64, retry_after: Duration, random: Rc<dyn Random>) -> Rc<Self> {
         Rc::new(Self {
             limit,
             used: Cell::new(0),
             holders: Cell::new(0),
             retry_after: RetryAfter::new(retry_after),
+            random,
         })
     }
 
@@ -42,7 +44,7 @@ impl Budget {
     /// [`RetryAfter::draw_ms`] draws it.
     #[must_use]
     pub fn retry_after_ms(&self) -> u32 {
-        self.retry_after.draw_ms()
+        self.retry_after.draw_ms(&*self.random)
     }
 }
 

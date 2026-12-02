@@ -1470,6 +1470,7 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         server: address.to_string(),
         addresses: vec![address],
         credential: taipe_client::Credential::load(&credential).unwrap(),
+        random: std::sync::Arc::new(taipe_wire::OsRandom),
     });
     let deadline = Instant::now() + WITHIN;
     loop {
@@ -2041,6 +2042,7 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
         server: address.to_string(),
         addresses: vec![address],
         credential: taipe_client::Credential::load(&credential).unwrap(),
+        random: std::sync::Arc::new(taipe_wire::OsRandom),
     });
     let deadline = Instant::now() + WITHIN;
     while !query_cli(&mut dial, &["search", "three"])

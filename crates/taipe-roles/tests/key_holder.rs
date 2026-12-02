@@ -39,14 +39,20 @@ fn key_holder() -> Server<ingest::Limits> {
         connection_key_root(),
         LIMITS,
         TTL,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
 }
 
 /// Starts a client of `L`'s service pinning `server`, and returns it with the
 /// request a front makes of its hello, naming both keys of [`key_holder`].
 fn hello<L: taipe_wire::noise::Limits>(server: &ServerKey) -> (ClientHandshake<L>, Handshake) {
-    let (client, hello) =
-        ClientHandshake::<L>::start(&CLIENT, server.public(), jiff::Timestamp::now()).unwrap();
+    let (client, hello) = ClientHandshake::<L>::start(
+        &CLIENT,
+        server.public(),
+        jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
     let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
     let request = Handshake {
         hello: reached.hello,
@@ -64,7 +70,9 @@ fn complete<L: taipe_wire::noise::Limits>(
     handshaken: Handshaken,
 ) -> (L, Lifetime) {
     let connection = handshaken.ticket.connection;
-    let (mut server, mut wire) = handshaken.answer.into_parts();
+    let (mut server, mut wire) = handshaken
+        .answer
+        .into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
     let (mut client, limits, key, lifetime) = client.finish().unwrap().unwrap();
@@ -118,6 +126,7 @@ fn a_query_key_holder_mints_tickets_for_the_query_listener() {
         connection_key_root(),
         limits,
         TTL,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     );
     let (client, mut request) = hello::<query::Limits>(&server_key(42));
     request.candidates = vec![0];

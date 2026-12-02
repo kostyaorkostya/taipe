@@ -31,6 +31,7 @@ use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey};
 use taipe_wire::noise::ServerKey;
 use tracing::{debug, error, info, warn};
@@ -123,9 +124,14 @@ pub enum StartError {
 }
 
 /// Runs the server configured by the file at `path`, with the sockets
-/// socket activation handed it, in `mode`, until it is
-/// told to stop, and returns how it ended.
-pub fn run(path: &Path, activated: Result<Inherited, InheritError>, mode: Mode) -> ExitCode {
+/// socket activation handed it, in `mode`, drawing ids, keys and seeds from
+/// `random`, until it is told to stop, and returns how it ended.
+pub fn run(
+    path: &Path,
+    activated: Result<Inherited, InheritError>,
+    mode: Mode,
+    random: Box<dyn Random>,
+) -> ExitCode {
     if let Err(error) = forbid_core_dumps() {
         report_failure(Role::Starter.name(), "cannot forbid core dumps", &error);
         return ExitCode::FAILURE;
@@ -139,7 +145,7 @@ pub fn run(path: &Path, activated: Result<Inherited, InheritError>, mode: Mode) 
     };
     match activated
         .map_err(StartError::from)
-        .and_then(|activated| Starter::new(path, signals, activated, mode))
+        .and_then(|activated| Starter::new(path, signals, activated, mode, random))
     {
         Ok(starter) => starter.run(),
         Err(error) => {
@@ -290,6 +296,7 @@ struct Starter {
     chaos: Option<Chaos>,
     lasting: Vec<Lasting>,
     pressed_at: Option<Instant>,
+    random: Box<dyn Random>,
 }
 
 struct Lasting {
@@ -308,6 +315,7 @@ impl Starter {
         signals: SignalFd,
         mut activated: Inherited,
         mode: Mode,
+        random: Box<dyn Random>,
     ) -> Result<Self, StartError> {
         let restore = mode == Mode::Restore;
         let read = |path: &Path| {
@@ -356,11 +364,9 @@ impl Starter {
         for name in activated.names() {
             warn!(name, "handed a socket the server has no use for");
         }
-        let chaos = Self::chaos(&config, cgroups.as_ref())?;
+        let chaos = Self::chaos(&config, cgroups.as_ref(), &*random)?;
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
-        let mut incarnation = [0; 32];
-        getrandom::fill(&mut incarnation).map_err(io::Error::other)?;
-        let incarnation = IncarnationId(incarnation);
+        let incarnation = IncarnationId(Self::draw(&*random)?);
         let temp = TempDirs::create(config.temp(), incarnation)?;
         let shared = Shared {
             config,
@@ -409,6 +415,7 @@ impl Starter {
             chaos,
             lasting: Vec::new(),
             pressed_at: None,
+            random,
         })
     }
 
@@ -430,7 +437,18 @@ impl Starter {
         Ok(())
     }
 
-    fn chaos(config: &ServerConfig, cgroups: Option<&Cgroups>) -> io::Result<Option<Chaos>> {
+    /// Draws `N` bytes from `random`.
+    fn draw<const N: usize>(random: &dyn Random) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        random.fill(&mut bytes).map_err(io::Error::other)?;
+        Ok(bytes)
+    }
+
+    fn chaos(
+        config: &ServerConfig,
+        cgroups: Option<&Cgroups>,
+        random: &dyn Random,
+    ) -> io::Result<Option<Chaos>> {
         let chaos = &config.chaos;
         if chaos.mode == ChaosMode::Off {
             return Ok(None);
@@ -453,7 +471,7 @@ impl Starter {
         }
         let seed = match chaos.seed {
             Some(seed) => seed,
-            None => getrandom::u64().map_err(io::Error::other)?,
+            None => u64::from_le_bytes(Self::draw(random)?),
         };
         let mode: &'static str = chaos.mode.into();
         info!(mode, seed, interval = ?chaos.interval, settle = ?chaos.settle, "chaos");
@@ -1032,7 +1050,7 @@ impl Starter {
             members.push(self.spawn(Process::IngestWorker, &worker_fds)?);
             return start_backup(members);
         };
-        let keys = GroupKeys::draw()?;
+        let keys = GroupKeys::draw(&*self.random)?;
         let (front_worker, worker) = UnixStream::pair()?;
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
@@ -1097,7 +1115,7 @@ impl Starter {
             lane_names(fds::WORKER),
             lane_names(fds::CANCELS),
         );
-        let keys = GroupKeys::draw()?;
+        let keys = GroupKeys::draw(&*self.random)?;
         let mut worker_fds: Vec<(&str, BorrowedFd<'_>)> = vec![
             (fds::VOUCHER_KEY, keys.voucher.as_fd()),
             (fds::CONNECTION_KEY_ROOT, keys.root.as_fd()),
@@ -1573,18 +1591,19 @@ struct GroupKeys {
 }
 
 impl GroupKeys {
-    fn draw() -> io::Result<Self> {
+    fn draw(random: &dyn Random) -> io::Result<Self> {
         Ok(Self {
-            ticket: Self::key::<{ TicketKey::LEN }>("taipe-ticket-key")?,
-            voucher: Self::key::<{ VoucherKey::LEN }>("taipe-voucher-key")?,
-            root: Self::key::<{ ConnectionKeyRoot::LEN }>("taipe-connection-key-root")?,
+            ticket: Self::key::<{ TicketKey::LEN }>("taipe-ticket-key", random)?,
+            voucher: Self::key::<{ VoucherKey::LEN }>("taipe-voucher-key", random)?,
+            root: Self::key::<{ ConnectionKeyRoot::LEN }>("taipe-connection-key-root", random)?,
         })
     }
 
-    /// Draws a key of `LEN` bytes and returns it in a memfd named `name`.
-    fn key<const LEN: usize>(name: &str) -> io::Result<OwnedFd> {
+    /// Draws a key of `LEN` bytes from `random` and returns it in a memfd
+    /// named `name`.
+    fn key<const LEN: usize>(name: &str, random: &dyn Random) -> io::Result<OwnedFd> {
         let mut key = Zeroizing::new([0; LEN]);
-        getrandom::fill(&mut *key).map_err(io::Error::other)?;
+        random.fill(&mut *key).map_err(io::Error::other)?;
         sealed_copy(name, &*key)
     }
 }
@@ -1620,6 +1639,8 @@ fn sealed_copy(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     #[test]
@@ -1695,16 +1716,51 @@ mod tests {
     #[test]
     fn chaos_runs_as_configured_with_a_seed_drawn_when_none_is_given() {
         assert!(
-            Starter::chaos(&ServerConfig::for_test(""), None)
+            Starter::chaos(&ServerConfig::for_test(""), None, &taipe_wire::OsRandom)
                 .unwrap()
                 .is_none()
         );
         let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
-        let chaos = Starter::chaos(&ServerConfig::for_test(leashed), None)
-            .unwrap()
-            .unwrap();
+        let chaos = Starter::chaos(
+            &ServerConfig::for_test(leashed),
+            None,
+            &taipe_wire::OsRandom,
+        )
+        .unwrap()
+        .unwrap();
         assert!(chaos.leashed());
         assert!(chaos.deadline().is_some());
+    }
+
+    /// A random source that gives `n` draws, then fails.
+    struct FailingAfter(Cell<usize>);
+
+    impl Random for FailingAfter {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+            let left = self
+                .0
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| taipe_wire::RandomError("no entropy left".to_owned()))?;
+            self.0.set(left);
+            bytes.fill(7);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn chaos_with_no_seed_given_does_not_run_without_randomness() {
+        let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
+        let config = ServerConfig::for_test(leashed);
+        assert!(Starter::chaos(&config, None, &FailingAfter(Cell::new(0))).is_err());
+    }
+
+    #[test]
+    fn a_groups_keys_are_not_drawn_without_randomness() {
+        for draws in 0..3 {
+            assert!(GroupKeys::draw(&FailingAfter(Cell::new(draws))).is_err());
+        }
+        assert!(GroupKeys::draw(&FailingAfter(Cell::new(3))).is_ok());
     }
 
     #[test]
@@ -1789,7 +1845,7 @@ mod tests {
     fn without_cgroups_chaos_neither_slows_nor_squeezes() {
         let text =
             "[chaos]\nmode = \"on\"\n[chaos.slow]\nindexer = 1\n[chaos.squeeze]\nadmin = 1\n";
-        let mut chaos = Starter::chaos(&ServerConfig::for_test(text), None)
+        let mut chaos = Starter::chaos(&ServerConfig::for_test(text), None, &taipe_wire::OsRandom)
             .unwrap()
             .unwrap();
         let due = chaos.deadline().unwrap();

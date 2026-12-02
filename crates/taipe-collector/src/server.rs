@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compio::BufResult;
@@ -7,6 +8,7 @@ use compio::net::TcpStream;
 use compio::time::timeout;
 use taipe_client::Credential;
 use taipe_core::log::Append;
+use taipe_wire::Random;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
 use tracing::{info, warn};
@@ -30,6 +32,7 @@ struct Dialer {
     /// The wait a busy server named, slept instead of the backoff before the
     /// next dial.
     busy: Option<Duration>,
+    random: Arc<dyn Random + Send + Sync>,
 }
 
 struct Live {
@@ -44,12 +47,17 @@ impl Server {
     const ANSWER: Duration = Duration::from_secs(120);
     const UNAVAILABLE: Duration = Duration::from_secs(5);
 
-    pub async fn connect(addresses: Vec<SocketAddr>, credential: Credential) -> Self {
+    pub async fn connect(
+        addresses: Vec<SocketAddr>,
+        credential: Credential,
+        random: Arc<dyn Random + Send + Sync>,
+    ) -> Self {
         let mut dialer = Dialer {
             addresses,
             credential,
             backoff: Duration::ZERO,
             busy: None,
+            random,
         };
         let (live, limits, last_start) = dialer.dial().await;
         Self {
@@ -131,6 +139,7 @@ impl Dialer {
             &self.credential.private_key,
             &self.credential.server_key,
             jiff::Timestamp::now(),
+            Arc::clone(&self.random),
         )?;
         let shaken = async {
             let BufResult(written, _) = stream.write_all(hello).await;
@@ -175,7 +184,7 @@ impl Dialer {
     fn wait(&mut self) -> Duration {
         self.busy
             .take()
-            .unwrap_or_else(|| Self::jittered(self.backoff))
+            .unwrap_or_else(|| self.jittered(self.backoff))
     }
 
     fn named_wait(retry_after_ms: u32) -> Duration {
@@ -184,9 +193,9 @@ impl Dialer {
 
     /// Returns the next backoff, about `wait` and jittered by half either
     /// way, so that collectors refused together do not return together.
-    fn jittered(wait: Duration) -> Duration {
+    fn jittered(&self, wait: Duration) -> Duration {
         let mut byte = [0];
-        let _ = getrandom::fill(&mut byte);
+        let _ = self.random.fill(&mut byte);
         wait.mul_f64(0.5 + f64::from(byte[0]) / 255.0)
     }
 }
@@ -357,6 +366,7 @@ impl From<ingest::Error> for UploadError {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::Instant;
 
     use compio::net::TcpListener;
@@ -364,6 +374,7 @@ mod tests {
     use taipe_proto::ingest::v1::{
         self, IngestServerMessage, ingest_response, ingest_server_message,
     };
+    use taipe_wire::OsRandom;
     use taipe_wire::auth::Sent;
     use taipe_wire::auth::{Authenticated, ConnectionKeys, RequestKey, ResponseKey};
     use taipe_wire::ingest::{Budget, IngestServer, Reply, Request};
@@ -394,6 +405,7 @@ mod tests {
             },
             backoff: Duration::ZERO,
             busy: None,
+            random: Arc::new(OsRandom),
         }
     }
 
@@ -433,6 +445,7 @@ mod tests {
                             response: response_key(),
                         },
                         lifetime,
+                        &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
                     )
                     .unwrap()
                     .expect("the collector's hello decrypts");
@@ -471,8 +484,11 @@ mod tests {
         mut step: impl FnMut(&mut IngestServer, &mut Vec<u8>),
     ) {
         let (mut stream, answered) = hello(&listener, &limits).await;
-        let (mut transport, mut out) = answered.into_parts();
-        let mut server = IngestServer::new(limits, Budget::new(1 << 30, Duration::from_secs(1)));
+        let (mut transport, mut out) = answered.into_parts(Rc::new(OsRandom));
+        let mut server = IngestServer::new(
+            limits,
+            Budget::new(1 << 30, Duration::from_secs(1), Rc::new(OsRandom)),
+        );
         loop {
             let mut plain = Vec::new();
             step(&mut server, &mut plain);
@@ -497,7 +513,11 @@ mod tests {
     /// as long to answer.
     async fn connect(address: SocketAddr) -> Server {
         let wait = Duration::from_secs(10);
-        let connecting = Server::connect(vec![address], dialer(address).credential);
+        let connecting = Server::connect(
+            vec![address],
+            dialer(address).credential,
+            Arc::new(OsRandom),
+        );
         let mut server = timeout(wait, connecting)
             .await
             .expect("the collector connects");

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use curve25519_dalek::MontgomeryPoint;
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768KeyPair, MlKem768PublicKey};
 use rand_core::{TryCryptoRng, TryRng};
@@ -10,12 +12,15 @@ use zeroize::{Zeroize, Zeroizing};
 use super::KEY_LEN;
 
 /// Resolves X25519 to keys whose generated public point has a representative,
-/// and everything else as snow's default resolver does.
-pub(crate) struct HiddenResolver;
+/// randomness to `random`, and everything else as snow's default resolver
+/// does.
+pub(crate) struct HiddenResolver {
+    pub(crate) random: Arc<dyn crate::Random + Send + Sync>,
+}
 
 impl CryptoResolver for HiddenResolver {
     fn resolve_rng(&self) -> Option<Box<dyn Random>> {
-        DefaultResolver.resolve_rng()
+        Some(Box::new(SnowRandom(Arc::clone(&self.random))))
     }
 
     fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
@@ -35,16 +40,19 @@ impl CryptoResolver for HiddenResolver {
 
     fn resolve_kem(&self, choice: &KemChoice) -> Option<Box<dyn Kem>> {
         match choice {
-            KemChoice::Kyber1024 => Some(Box::new(MlKem::default())),
+            KemChoice::Kyber1024 => Some(Box::new(MlKem {
+                keys: None,
+                random: Arc::clone(&self.random),
+            })),
         }
     }
 }
 
 /// ML-KEM-768 (FIPS 203), offered where snow names Kyber1024, the one KEM it
 /// knows; snow sizes the KEM's messages by what it reports.
-#[derive(Default)]
 pub(super) struct MlKem {
     keys: Option<MlKem768KeyPair>,
+    random: Arc<dyn crate::Random + Send + Sync>,
 }
 
 impl MlKem {
@@ -76,7 +84,7 @@ impl Kem for MlKem {
     fn generate(&mut self, rng: &mut dyn Random) {
         let mut seed = Zeroizing::new([0; Self::SEED_LEN]);
         rng.try_fill_bytes(&mut *seed)
-            .expect("the system's random source works");
+            .expect("the random source works");
         self.keys = Some(mlkem768::generate_key_pair(*seed));
     }
 
@@ -99,7 +107,7 @@ impl Kem for MlKem {
             .filter(mlkem768::validate_public_key)
             .ok_or(Error::Kem)?;
         let mut randomness = Zeroizing::new([0; Self::SHARED_SECRET_LEN]);
-        getrandom::fill(&mut *randomness).map_err(|_| Error::Rng)?;
+        self.random.fill(&mut *randomness).map_err(|_| Error::Rng)?;
         let (ciphertext, shared) = mlkem768::encapsulate(&pubkey, *randomness);
         let shared = Zeroizing::new(shared);
         shared_secret_out
@@ -197,6 +205,15 @@ impl Dh for HiddenDh {
             .ok_or(Error::Dh)?
             .copy_from_slice(&shared);
         Ok(())
+    }
+}
+
+/// A random source as snow takes one.
+struct SnowRandom(Arc<dyn crate::Random + Send + Sync>);
+
+impl Random for SnowRandom {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
+        self.0.fill(dest).map_err(|_| Error::Rng)
     }
 }
 

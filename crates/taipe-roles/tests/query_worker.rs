@@ -31,8 +31,7 @@ use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
 use taipe_roles::query::{
-    Answered, Deny, Queries, Random, RandomError, Search, Service, Serving, Show, Worker,
-    WorkerSeal,
+    Answered, Deny, Queries, Search, Service, Serving, Show, Worker, WorkerSeal,
 };
 use taipe_wire::auth::Method;
 use taipe_wire::auth::{Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
@@ -41,6 +40,7 @@ use taipe_wire::query::{
     self as wire, CursorKey, Event, Failure, QueryClient, QueryServer, Reply, SealedCursor,
     SearchArgs, ShowArgs, Unauthenticated,
 };
+use taipe_wire::{Random, RandomError};
 use zeroize::Zeroizing;
 
 pub mod keys;

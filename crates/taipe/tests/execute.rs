@@ -107,6 +107,7 @@ impl Dial for Fake {
                 server_key: PublicKey::of(&SERVER).0,
             },
             deadline,
+            std::sync::Arc::new(taipe_wire::OsRandom),
         )
     }
 
@@ -162,7 +163,7 @@ fn raw(mut stream: UnixStream, messages: &[u8]) {
     let Some(answered) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
         return;
     };
-    let (mut transport, reply) = answered.into_parts();
+    let (mut transport, reply) = answered.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     stream.write_all(&reply).unwrap();
     let mut queries = QueryServer::new(testing::LIMITS);
     let mut chunk = vec![0; 1 << 16];
@@ -184,7 +185,7 @@ fn unknown(mut stream: UnixStream) {
     let Some(answered) = testing::hello(&mut stream, &ServerKey::new(SERVER.into())) else {
         return;
     };
-    let (mut transport, reply) = answered.into_parts();
+    let (mut transport, reply) = answered.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     stream.write_all(&reply).unwrap();
     let mut queries = QueryServer::new(testing::LIMITS);
     let mut chunk = vec![0; 1 << 16];
@@ -253,7 +254,7 @@ fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Ve
     else {
         return;
     };
-    let (mut transport, reply) = answered.into_parts();
+    let (mut transport, reply) = answered.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     stream.write_all(&reply).unwrap();
     let mut queries = QueryServer::new(limits);
     let mut chunk = vec![0; 1 << 16];

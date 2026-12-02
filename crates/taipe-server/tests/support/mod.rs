@@ -290,7 +290,7 @@ pub fn register(data: &Path) {
 /// `head -c32 /dev/urandom > server.key`, readable by its owner alone.
 pub fn write_key(path: &Path) {
     let mut key = [0; 32];
-    getrandom::fill(&mut key).unwrap();
+    taipe_wire::Random::fill(&taipe_wire::OsRandom, &mut key).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -353,8 +353,13 @@ impl Collector {
 
     pub async fn handshake(server: &Server, key: &[u8; 32], pinned: &[u8; 32]) -> Option<Self> {
         let mut stream = TcpStream::connect(server.address("ingest")).await.ok()?;
-        let (mut handshake, hello) =
-            ClientHandshake::<ingest::Limits>::start(key, pinned, jiff::Timestamp::now()).unwrap();
+        let (mut handshake, hello) = ClientHandshake::<ingest::Limits>::start(
+            key,
+            pinned,
+            jiff::Timestamp::now(),
+            std::sync::Arc::new(taipe_wire::OsRandom),
+        )
+        .unwrap();
         let BufResult(written, _) = stream.write_all(hello).await;
         written.ok()?;
         let (transport, limits, key, _) = loop {

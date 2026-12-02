@@ -421,8 +421,18 @@ async fn front_lasting(
     ttl: Duration,
 ) -> Listening {
     let key_holder = key_holder(config.limits(), ttl).await;
-    let front =
-        Rc::new(Front::new(config, ttl, vec![public(SERVER)], key_holder, acl, workers).unwrap());
+    let front = Rc::new(
+        Front::new(
+            config,
+            ttl,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            workers,
+            std::rc::Rc::new(taipe_wire::OsRandom),
+        )
+        .unwrap(),
+    );
     let arrivals = Arrivals::default();
     let listener = arrivals.clone();
     let running = Rc::clone(&front);
@@ -494,6 +504,7 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
         &[identity.0[0]; 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
@@ -1166,7 +1177,8 @@ async fn budgets_too_short_to_run_are_refused() {
             vec![public(SERVER)],
             key_holder,
             acl,
-            workers(1, &Searched::default()).await
+            workers(1, &Searched::default()).await,
+            std::rc::Rc::new(taipe_wire::OsRandom)
         )
         .is_err()
     );

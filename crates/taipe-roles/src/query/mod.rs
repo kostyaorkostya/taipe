@@ -15,7 +15,7 @@ use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
 
-pub use seal::{Random, RandomError, WorkerSeal};
+pub use seal::WorkerSeal;
 pub use worker::{Serving, Worker};
 
 /// The channel between the query front and the query worker.

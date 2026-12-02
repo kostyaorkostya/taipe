@@ -26,6 +26,7 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_ipc::{Client, Monotonic, Unanswered};
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
@@ -219,12 +220,15 @@ impl Accepting {
     /// Draws the time a connection is given for its handshake, once per
     /// server, so that how long a bad hello is held tells nothing about the
     /// hello and does not vary between connections for a prober to sample.
-    fn handshake_timeout(&self) -> Duration {
+    fn handshake_timeout(&self, random: &dyn Random) -> Duration {
         let spread = self
             .handshake_timeout_max
             .saturating_sub(self.handshake_timeout_min);
         let spread_ms = u64::try_from(spread.as_millis()).unwrap_or(u64::MAX);
-        let drawn = getrandom::u64().map_or(0, |random| random % spread_ms.saturating_add(1));
+        let mut bytes = [0; size_of::<u64>()];
+        let drawn = random.fill(&mut bytes).map_or(0, |()| {
+            u64::from_le_bytes(bytes) % spread_ms.saturating_add(1)
+        });
         self.handshake_timeout_min + Duration::from_millis(drawn)
     }
 }
@@ -246,6 +250,7 @@ pub(crate) struct Gate {
     /// Connections the accept loop serves, until each task ends.
     tasks: Cell<usize>,
     task_ended: Event,
+    random: Rc<dyn Random>,
 }
 
 impl Gate {
@@ -253,7 +258,8 @@ impl Gate {
     /// primary key first, and answers those `key_holder` answers once `acl`
     /// admits their tickets. Hellos from sources admitted recently, at most
     /// `max_recent` of them, go to the key holder first; an admission counts
-    /// as recent for an hour, or for `connection_ttl` if that is longer.
+    /// as recent for an hour, or for `connection_ttl` if that is longer. It
+    /// draws the handshake timeout and the transports' padding from `random`.
     pub fn new(
         keys: Vec<[u8; KEY_LEN]>,
         key_holder: Client<KeyHolder>,
@@ -261,6 +267,7 @@ impl Gate {
         accepting: Accepting,
         max_recent: usize,
         connection_ttl: Duration,
+        random: Rc<dyn Random>,
     ) -> Self {
         let recent = Recent::new(max_recent, connection_ttl);
         Self {
@@ -274,11 +281,12 @@ impl Gate {
                 taken: Event::new(),
             }),
             accepting,
-            handshake_timeout: accepting.handshake_timeout(),
+            handshake_timeout: accepting.handshake_timeout(&*random),
             stopping: CancelToken::new(),
             aborting: CancelToken::new(),
             tasks: Cell::new(0),
             task_ended: Event::new(),
+            random,
         }
     }
 
@@ -555,7 +563,7 @@ impl Gate {
                 Outcome::Discard
             }
             Ok(Ok(admission)) => {
-                let (transport, reply) = answer.into_parts();
+                let (transport, reply) = answer.into_parts(Rc::clone(&self.random));
                 Outcome::Established(Box::new((admission, transport, reply)))
             }
             Ok(Err(Refused)) => {
@@ -1686,7 +1694,14 @@ mod tests {
     };
 
     fn session() -> IngestServer {
-        IngestServer::new(LIMITS, Budget::new(1 << 20, Duration::from_secs(1)))
+        IngestServer::new(
+            LIMITS,
+            Budget::new(
+                1 << 20,
+                Duration::from_secs(1),
+                std::rc::Rc::new(taipe_wire::OsRandom),
+            ),
+        )
     }
 
     /// Returns a handshake its key holder answered with `limits`, as its
@@ -1695,13 +1710,25 @@ mod tests {
         let key = ServerKey::new(Zeroizing::new([42; 32]));
         let server = *key.public();
         let ticket_key = TicketKey::new(Zeroizing::new([5; TicketKey::LEN]));
-        let key_holder = key_holder::Server::new(key.into(), ticket_key, root(), limits, TTL);
-        let (client, hello) =
-            ClientHandshake::<L>::start(&[7; 32], &server, jiff::Timestamp::now()).unwrap();
+        let key_holder = key_holder::Server::new(
+            key.into(),
+            ticket_key,
+            root(),
+            limits,
+            TTL,
+            std::sync::Arc::new(taipe_wire::OsRandom),
+        );
+        let (client, hello) = ClientHandshake::<L>::start(
+            &[7; 32],
+            &server,
+            jiff::Timestamp::now(),
+            std::sync::Arc::new(taipe_wire::OsRandom),
+        )
+        .unwrap();
         let Reached { hello, candidates } = HelloReader::new(&[server]).push(&hello).unwrap();
         let handshake = Handshake { hello, candidates };
         let Handshaken { answer, .. } = key_holder.handshake(&handshake, Monotonic::now()).unwrap();
-        let (transport, reply) = answer.into_parts();
+        let (transport, reply) = answer.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
         (client, transport, reply)
     }
 
@@ -1785,6 +1812,7 @@ mod tests {
             answering_nothing().await,
             fences().await.0.acl.clone(),
             answering_nothing().await,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -1807,6 +1835,7 @@ mod tests {
             answering_nothing().await,
             fences().await.0.acl.clone(),
             vec![answering_nothing().await],
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -2785,11 +2814,15 @@ mod tests {
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
         thread::spawn(move || {
             let ticket_key = TicketKey::new(Zeroizing::new([5; TicketKey::LEN]));
-            key_holder::Server::new(key.into(), ticket_key, root(), LIMITS, TTL).serve(
-                &mut theirs,
-                INCARNATION,
-                MAX_FRAME,
+            key_holder::Server::new(
+                key.into(),
+                ticket_key,
+                root(),
+                LIMITS,
+                TTL,
+                std::sync::Arc::new(taipe_wire::OsRandom),
             )
+            .serve(&mut theirs, INCARNATION, MAX_FRAME)
         });
         let stream = compio::net::UnixStream::from_std(ours).unwrap();
         let (key_holder, driver) = Client::<KeyHolder>::connect(stream, INCARNATION, MAX_FRAME)
@@ -2797,10 +2830,22 @@ mod tests {
             .unwrap();
         compio::runtime::spawn(driver).detach();
         let (acl, closed) = acl(Some(admitted)).await;
-        let gate = Gate::new(vec![server], key_holder, acl, Accepting::default(), 1, TTL);
-        let (_, hello) =
-            ClientHandshake::<ingest::Limits>::start(&[7; 32], &server, jiff::Timestamp::now())
-                .unwrap();
+        let gate = Gate::new(
+            vec![server],
+            key_holder,
+            acl,
+            Accepting::default(),
+            1,
+            TTL,
+            std::rc::Rc::new(taipe_wire::OsRandom),
+        );
+        let (_, hello) = ClientHandshake::<ingest::Limits>::start(
+            &[7; 32],
+            &server,
+            jiff::Timestamp::now(),
+            std::sync::Arc::new(taipe_wire::OsRandom),
+        )
+        .unwrap();
         let reached = HelloReader::new(&[server]).push(&hello).unwrap();
         let answer = gate.answer(reached, later(), SOURCE, &|| false);
         let outcome = compio::time::timeout(Duration::from_secs(10), answer)

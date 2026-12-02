@@ -1,6 +1,8 @@
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::RangeInclusive;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use blake3::Hasher;
@@ -12,13 +14,14 @@ use super::resolver::{HiddenResolver, MlKem};
 use super::transport::{Split, Transport};
 use super::{HASH_LEN, KEY_LEN, Padding, TAG_LEN};
 use crate::auth::{ConnectionKeys, Listener, RequestKey, ResponseKey};
+use crate::{Random, RandomError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
     #[error(transparent)]
     Noise(#[from] snow::Error),
     #[error("cannot draw randomness: {0}")]
-    Random(getrandom::Error),
+    Random(RandomError),
     #[error("the clock is outside what a handshake can carry")]
     Clock,
     #[error("the server's reply is malformed")]
@@ -131,9 +134,11 @@ impl<L: Limits> Protocol<L> {
         (seed, keys, lifetime, limits)
     }
 
-    fn builder(&self) -> Result<Builder<'_>, snow::Error> {
-        Builder::with_resolver(Self::PARAMS.parse()?, Box::new(HiddenResolver))
-            .prologue(&self.prologue)
+    fn builder(&self, random: &Arc<dyn Random + Send + Sync>) -> Result<Builder<'_>, snow::Error> {
+        let resolver = HiddenResolver {
+            random: Arc::clone(random),
+        };
+        Builder::with_resolver(Self::PARAMS.parse()?, Box::new(resolver)).prologue(&self.prologue)
     }
 }
 
@@ -156,8 +161,8 @@ impl HelloFraming {
     const HELLO_REST: usize =
         MlKem::PUBLIC_KEY_LEN + TAG_LEN + KEY_LEN + TAG_LEN + Self::TIMESTAMP_LEN + TAG_LEN;
 
-    fn padding() -> Result<usize, HandshakeError> {
-        Padding::HELLO.draw().map_err(HandshakeError::Random)
+    fn padding(random: &dyn Random) -> Result<usize, HandshakeError> {
+        Padding::HELLO.draw(random).map_err(HandshakeError::Random)
     }
 
     fn mask(&self, representative: &[u8; KEY_LEN]) -> [u8; Self::LEN_FIELD] {
@@ -181,6 +186,7 @@ impl HelloFraming {
         noise: &mut HandshakeState,
         payload: &[u8],
         longest_rest: usize,
+        random: &dyn Random,
     ) -> Result<Vec<u8>, HandshakeError> {
         let mut wire = vec![0; Self::HEADER + longest_rest];
         let len = noise.write_message(payload, &mut wire[Self::LEN_FIELD..])?;
@@ -189,7 +195,7 @@ impl HelloFraming {
             .try_into()
             .map_err(|_| HandshakeError::Malformed)?;
         let mut tweak = [0; 1];
-        getrandom::fill(&mut tweak).map_err(HandshakeError::Random)?;
+        random.fill(&mut tweak).map_err(HandshakeError::Random)?;
         let representative = elligator2::to_representative(&point, tweak[0])
             .ok_or(HandshakeError::Unrepresentable)?;
         let rest = u16::try_from(len - KEY_LEN).map_err(|_| HandshakeError::Malformed)?;
@@ -248,12 +254,14 @@ pub struct ClientHandshake<L> {
     framing: HelloFraming,
     inbound: Vec<u8>,
     limits: PhantomData<L>,
+    random: Arc<dyn Random + Send + Sync>,
 }
 
 impl<L: Limits> ClientHandshake<L> {
     /// Starts a handshake with the server whose static public key is
     /// `server`, as the client whose static private key is `private`, at
-    /// `now` by the client's clock. Returns it with message 1, to send.
+    /// `now` by the client's clock, drawing what it and its transport need
+    /// from `random`. Returns it with message 1, to send.
     ///
     /// # Errors
     ///
@@ -263,22 +271,24 @@ impl<L: Limits> ClientHandshake<L> {
         private: &[u8; KEY_LEN],
         server: &[u8; KEY_LEN],
         now: jiff::Timestamp,
+        random: Arc<dyn Random + Send + Sync>,
     ) -> Result<(Self, Vec<u8>), HandshakeError> {
         let protocol = Protocol::<L>::new();
         let mut noise = protocol
-            .builder()?
+            .builder(&random)?
             .local_private_key(private)?
             .remote_public_key(server)?
             .build_initiator()?;
         let timestamp = u64::try_from(now.as_nanosecond()).map_err(|_| HandshakeError::Clock)?;
         let mut payload = [0; HelloFraming::TIMESTAMP_LEN + HelloFraming::MAX_PADDING];
         payload[..HelloFraming::TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
-        let payload = &payload[..HelloFraming::TIMESTAMP_LEN + HelloFraming::padding()?];
+        let payload = &payload[..HelloFraming::TIMESTAMP_LEN + HelloFraming::padding(&*random)?];
         let framing = HelloFraming { server: *server };
         let hello = framing.write(
             &mut noise,
             payload,
             HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING,
+            &*random,
         )?;
         Ok((
             Self {
@@ -286,6 +296,7 @@ impl<L: Limits> ClientHandshake<L> {
                 framing,
                 inbound: Vec::new(),
                 limits: PhantomData,
+                random,
             },
             hello,
         ))
@@ -333,7 +344,8 @@ impl<L: Limits> ClientHandshake<L> {
         let (seed, keys, lifetime, limits) = Protocol::<L>::reply_fields(&payload[..len]);
         let limits = L::read(limits).ok_or(HandshakeError::Malformed)?;
         let (split, hash) = split(&mut noise);
-        let mut transport = Transport::new(&split, &hash, seed, true);
+        let random: Rc<dyn Random> = Rc::new(Arc::clone(&self.random));
+        let mut transport = Transport::new(&split, &hash, seed, true, random);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
         Ok(Some((transport, limits, keys, lifetime)))
@@ -457,13 +469,14 @@ struct Secrets {
 }
 
 impl Answer {
-    /// Starts the server's end of the connection's transport, and returns
-    /// it with the reply. Taking the answer whole means one answer starts
-    /// one transport, as a key must not seal twice under one nonce.
+    /// Starts the server's end of the connection's transport, drawing its
+    /// padding from `random`, and returns it with the reply. Taking the
+    /// answer whole means one answer starts one transport, as a key must not
+    /// seal twice under one nonce.
     #[must_use]
-    pub fn into_parts(self) -> (Transport, Vec<u8>) {
+    pub fn into_parts(self, random: Rc<dyn Random>) -> (Transport, Vec<u8>) {
         let secrets = &*self.secrets;
-        let transport = Transport::new(&secrets.keys, &secrets.hash, &secrets.seed, false);
+        let transport = Transport::new(&secrets.keys, &secrets.hash, &secrets.seed, false, random);
         (transport, self.reply)
     }
 }
@@ -472,7 +485,8 @@ impl ServerKeys {
     /// Answers `hello`, a hello as [`HelloReader`] passes it on, with a reply
     /// announcing `limits`, the connection's `keys` and its `lifetime`, in
     /// nanoseconds, if it decrypts under one of the keys whose indices are
-    /// `candidates`, tried in turn.
+    /// `candidates`, tried in turn. It draws what the reply needs from
+    /// `random`.
     /// Returns `None` if it decrypts under none, if it is longer than any
     /// hello, or if a candidate names no key or the same key as another.
     ///
@@ -487,6 +501,7 @@ impl ServerKeys {
         limits: &L,
         connection_keys: &ConnectionKeys,
         lifetime: u64,
+        random: &Arc<dyn Random + Send + Sync>,
     ) -> Result<Option<Answered>, HandshakeError> {
         if hello.len() > KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING {
             return Ok(None);
@@ -503,8 +518,9 @@ impl ServerKeys {
         }
         let protocol = Protocol::<L>::new();
         for at in keys {
-            if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello) {
-                return Self::reply(noise, hello, limits, connection_keys, lifetime).map(Some);
+            if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello, random) {
+                return Self::reply(noise, hello, limits, connection_keys, lifetime, &**random)
+                    .map(Some);
             }
         }
         Ok(None)
@@ -514,9 +530,10 @@ impl ServerKeys {
         protocol: &Protocol<L>,
         key: &ServerKey,
         hello: &[u8],
+        random: &Arc<dyn Random + Send + Sync>,
     ) -> Option<(HandshakeState, Hello)> {
         let mut noise = protocol
-            .builder()
+            .builder(random)
             .ok()?
             .local_private_key(&*key.private)
             .ok()?
@@ -547,12 +564,13 @@ impl ServerKeys {
         limits: &L,
         connection_keys: &ConnectionKeys,
         lifetime: u64,
+        random: &dyn Random,
     ) -> Result<Answered, HandshakeError> {
         let framing = HelloFraming {
             server: hello.server,
         };
         let mut seed = Zeroizing::new([0; Transport::MASK_SEED_LEN]);
-        getrandom::fill(&mut *seed).map_err(HandshakeError::Random)?;
+        random.fill(&mut *seed).map_err(HandshakeError::Random)?;
         let mut payload = Zeroizing::new(vec![
             0;
             Protocol::<L>::REPLY_PAYLOAD
@@ -567,11 +585,12 @@ impl ServerKeys {
         let (lifetime_field, rest) = rest.split_at_mut(Lifetime::LEN);
         lifetime_field.copy_from_slice(&Lifetime::announced(lifetime).to_be_bytes());
         limits.write(&mut rest[..L::LEN]);
-        let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding()?];
+        let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding(random)?];
         let reply = framing.write(
             &mut noise,
             payload,
             Protocol::<L>::REPLY_REST + HelloFraming::MAX_PADDING,
+            random,
         )?;
         let (keys, hash) = split(&mut noise);
         Ok(Answered {
@@ -710,7 +729,11 @@ impl HelloReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ingest, query};
+    use crate::{OsRandom, ingest, query};
+
+    fn random() -> Arc<dyn Random + Send + Sync> {
+        Arc::new(OsRandom)
+    }
 
     fn connection_keys() -> ConnectionKeys {
         ConnectionKeys {
@@ -723,9 +746,13 @@ mod tests {
     /// returns the reply's payload as the client's snow state reads it.
     fn payload_of<L: Limits>(limits: &L) -> Vec<u8> {
         let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let (mut client, hello) =
-            ClientHandshake::<L>::start(&[7; KEY_LEN], server.public(), jiff::Timestamp::now())
-                .unwrap();
+        let (mut client, hello) = ClientHandshake::<L>::start(
+            &[7; KEY_LEN],
+            server.public(),
+            jiff::Timestamp::now(),
+            Arc::new(OsRandom),
+        )
+        .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
         let mut reply = ServerKeys::from(server)
             .answer(
@@ -734,6 +761,7 @@ mod tests {
                 limits,
                 &connection_keys(),
                 LIFETIME,
+                &random(),
             )
             .unwrap()
             .unwrap()
@@ -762,7 +790,7 @@ mod tests {
     /// is `server`, as a front passes it on to the key holder.
     fn hello_with(server: &[u8; KEY_LEN], payload: &[u8]) -> Vec<u8> {
         let mut noise = Protocol::<ingest::Limits>::new()
-            .builder()
+            .builder(&random())
             .unwrap()
             .local_private_key(&[7; KEY_LEN])
             .unwrap()
@@ -772,7 +800,7 @@ mod tests {
             .unwrap();
         let longest = HelloFraming::HELLO_REST + payload.len();
         let mut hello = HelloFraming { server: *server }
-            .write(&mut noise, payload, longest)
+            .write(&mut noise, payload, longest, &OsRandom)
             .unwrap();
         HelloFraming::restore(&mut hello);
         hello.split_off(HelloFraming::LEN_FIELD)
@@ -786,7 +814,14 @@ mod tests {
         for payload in [7, 8] {
             let hello = hello_with(&public, &vec![0; payload]);
             let answered = keys
-                .answer(&hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
+                .answer(
+                    &hello,
+                    &[0],
+                    &LIMITS,
+                    &connection_keys(),
+                    LIFETIME,
+                    &random(),
+                )
                 .unwrap();
             assert_eq!(answered.is_some(), payload == 8, "{payload}");
         }
@@ -803,7 +838,14 @@ mod tests {
             let hello = hello_with(&public, &vec![0; HelloFraming::TIMESTAMP_LEN + padding]);
             assert_eq!(hello.len(), len);
             let answer = keys
-                .answer(&hello, &[0], &LIMITS, &connection_keys(), LIFETIME)
+                .answer(
+                    &hello,
+                    &[0],
+                    &LIMITS,
+                    &connection_keys(),
+                    LIFETIME,
+                    &random(),
+                )
                 .unwrap();
             assert_eq!(answer.is_some(), answered, "{len}");
         }
@@ -816,6 +858,7 @@ mod tests {
             &[7; KEY_LEN],
             server.public(),
             jiff::Timestamp::now(),
+            Arc::new(OsRandom),
         )
         .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
@@ -826,6 +869,7 @@ mod tests {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                &random(),
             )
             .unwrap()
             .unwrap()
@@ -885,6 +929,7 @@ mod tests {
             &[7; KEY_LEN],
             server.public(),
             jiff::Timestamp::now(),
+            Arc::new(OsRandom),
         )
         .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
@@ -896,6 +941,7 @@ mod tests {
                 &limits,
                 &connection_keys(),
                 LIFETIME,
+                &random(),
             )
             .unwrap()
             .unwrap()

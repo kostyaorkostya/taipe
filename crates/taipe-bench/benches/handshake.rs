@@ -8,6 +8,7 @@
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::os::unix::net;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ use taipe_roles::key_holder::{self, Handshake, KeyHolder};
 use taipe_wire::auth::{
     ConnectionId, ConnectionKeyRoot, Listener, Method, Ticket, TicketKey, VoucherKey,
 };
-use taipe_wire::ingest;
 use taipe_wire::noise::{ClientHandshake, Hello, HelloReader, ServerKey, ServerKeys};
+use taipe_wire::{OsRandom, ingest};
 use zeroize::Zeroizing;
 
 const LIMITS: ingest::Limits = ingest::Limits {
@@ -58,9 +59,13 @@ fn root() -> ConnectionKeyRoot {
 fn hello(count: u8) -> (key_holder::Server<ingest::Limits>, Handshake) {
     let keys: Vec<_> = (1..=count).map(server_key).collect();
     let pinned = *keys.last().expect("a key").public();
-    let (_, hello) =
-        ClientHandshake::<ingest::Limits>::start(&CLIENT, &pinned, jiff::Timestamp::now())
-            .expect("a hello");
+    let (_, hello) = ClientHandshake::<ingest::Limits>::start(
+        &CLIENT,
+        &pinned,
+        jiff::Timestamp::now(),
+        Arc::new(OsRandom),
+    )
+    .expect("a hello");
     let reached = HelloReader::new(&[pinned])
         .push(&hello)
         .expect("a whole hello");
@@ -69,7 +74,14 @@ fn hello(count: u8) -> (key_holder::Server<ingest::Limits>, Handshake) {
         candidates: (0..u32::from(count)).collect(),
     };
     let ttl = Duration::from_mins(30);
-    let server = key_holder::Server::new(ServerKeys::new(keys), ticket_key(), root(), LIMITS, ttl);
+    let server = key_holder::Server::new(
+        ServerKeys::new(keys),
+        ticket_key(),
+        root(),
+        LIMITS,
+        ttl,
+        Arc::new(OsRandom),
+    );
     (server, request)
 }
 

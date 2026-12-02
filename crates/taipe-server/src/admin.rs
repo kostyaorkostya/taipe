@@ -15,6 +15,7 @@ use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 
 use taipe_sqlite::SqliteRegistry;
+use taipe_wire::Random;
 use taipe_wire::admin::{AdminServer, Reason};
 use tracing::{debug, info_span};
 
@@ -25,9 +26,9 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK: usize = 16 << 10;
 
 /// Serves `listener` with the control database under `data`, issuing
-/// credentials that pin `server_key`, until `stop` turns readable, as the
-/// starter's control channel does when it says to stop or goes away. The
-/// server runs in `mode`. An operation recorded when
+/// credentials that pin `server_key` and drawing ids and keys from
+/// `random`, until `stop` turns readable, as the starter's control channel
+/// does when it says to stop or goes away. The server runs in `mode`. An operation recorded when
 /// it starts is ended, since no connection holds it.
 ///
 /// # Errors
@@ -42,6 +43,7 @@ pub fn admin(
     server_key: [u8; 32],
     stop: impl AsFd,
     mode: Mode,
+    random: &dyn Random,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
@@ -53,6 +55,7 @@ pub fn admin(
             listener,
             stop: stop.as_fd(),
             timeout: TIMEOUT,
+            random,
         };
         if let Err(error) = serving.serve(stream, &mut registry) {
             debug!(%error, "admin connection failed");
@@ -114,6 +117,7 @@ struct Serving<'a> {
     listener: &'a UnixListener,
     stop: BorrowedFd<'a>,
     timeout: Duration,
+    random: &'a dyn Random,
 }
 
 impl Serving<'_> {
@@ -126,7 +130,7 @@ impl Serving<'_> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
         let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
-        let mut admin = Admin::new(registry, self.server_key, self.mode);
+        let mut admin = Admin::new(registry, self.server_key, self.mode, self.random);
         let mut connection = Connection {
             stream,
             server: AdminServer::new(),
@@ -278,6 +282,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use taipe_wire::OsRandom;
     use taipe_wire::admin::{AdminClient, AdminRequest, Event};
 
     use super::*;
@@ -319,6 +324,7 @@ mod tests {
                 listener: &listener,
                 stop: stop.as_fd(),
                 timeout,
+                random: &OsRandom,
             };
             let _ = done.send(serving.serve(server, &mut registry));
         });
@@ -434,7 +440,14 @@ mod tests {
         let (_stopper, stop) = UnixStream::pair().unwrap();
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(admin(data.path(), &listener, [9; 32], &stop, Mode::Serving));
+            let _ = done.send(admin(
+                data.path(),
+                &listener,
+                [9; 32],
+                &stop,
+                Mode::Serving,
+                &taipe_wire::OsRandom,
+            ));
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
     }
@@ -530,7 +543,15 @@ mod tests {
         let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
         let (mut stopper, stop) = UnixStream::pair().unwrap();
         stopper.write_all(&[0]).unwrap();
-        admin(data.path(), &listener, [9; 32], &stop, Mode::Serving).unwrap();
+        admin(
+            data.path(),
+            &listener,
+            [9; 32],
+            &stop,
+            Mode::Serving,
+            &taipe_wire::OsRandom,
+        )
+        .unwrap();
         assert_eq!(operation(data.path()), None);
     }
 }

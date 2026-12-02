@@ -4,10 +4,12 @@
 //! ticket for each hello it answers, for the ACL server to admit.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use taipe_ipc::{IncarnationId, Method, Monotonic, Protocol, serve};
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys};
 use tracing::error;
@@ -62,19 +64,21 @@ pub struct Server<L> {
     limits: L,
     /// The connection TTL, in nanoseconds.
     ttl: u64,
+    random: Arc<dyn Random + Send + Sync>,
 }
 
 impl<L: Limits> Server<L> {
     /// Answers hellos to `keys` with replies announcing `limits`, each
     /// connection's request and response keys, derived from `root`, and its
     /// lifetime, drawn between half of `ttl` and `ttl`, and seals their
-    /// tickets under `ticket_key`.
+    /// tickets under `ticket_key`. It draws what it needs from `random`.
     pub fn new(
         keys: ServerKeys,
         ticket_key: TicketKey,
         root: ConnectionKeyRoot,
         limits: L,
         ttl: Duration,
+        random: Arc<dyn Random + Send + Sync>,
     ) -> Self {
         Self {
             keys,
@@ -82,6 +86,7 @@ impl<L: Limits> Server<L> {
             root,
             limits,
             ttl: u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
+            random,
         }
     }
 
@@ -114,11 +119,14 @@ impl<L: Limits> Server<L> {
     pub fn handshake(&self, request: &Handshake, now: Monotonic) -> Option<Handshaken> {
         let mut connection = [0; ConnectionId::LEN];
         let mut nonce = [0; Ticket::NONCE_LEN];
-        let drawn = getrandom::fill(&mut connection)
-            .and_then(|()| getrandom::fill(&mut nonce))
-            .and_then(|()| getrandom::u64());
+        let mut lifetime = [0; size_of::<u64>()];
+        let drawn = self
+            .random
+            .fill(&mut connection)
+            .and_then(|()| self.random.fill(&mut nonce))
+            .and_then(|()| self.random.fill(&mut lifetime));
         let lifetime = match drawn {
-            Ok(random) => self.lifetime(random),
+            Ok(()) => self.lifetime(u64::from_le_bytes(lifetime)),
             Err(error) => {
                 error!(%error, "cannot draw a ticket's connection id, lifetime and nonce");
                 return None;
@@ -132,6 +140,7 @@ impl<L: Limits> Server<L> {
             &self.limits,
             &connection_keys,
             lifetime,
+            &self.random,
         ) {
             Ok(answered) => answered?,
             Err(error) => {
@@ -165,6 +174,7 @@ impl<L: Limits> Server<L> {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use taipe_wire::OsRandom;
     use taipe_wire::noise::ServerKey;
     use taipe_wire::query;
     use zeroize::Zeroizing;
@@ -182,6 +192,7 @@ mod tests {
             ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
             query::Limits { max_in_flight: 1 },
             ttl,
+            Arc::new(OsRandom),
         )
     }
 

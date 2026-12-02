@@ -7,6 +7,7 @@ use taipe_core::registry::{
     Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
     PublicKey, Refusal, Registry, RegistryWrite, Topic, TopicState,
 };
+use taipe_wire::Random;
 use taipe_wire::admin::{
     AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
 };
@@ -16,13 +17,14 @@ use zeroize::Zeroizing;
 use crate::Mode;
 
 /// Carries out one admin connection's requests on `registry`, issuing
-/// credentials that pin `server_key`, the server's static public key. It
-/// holds the connection's operation, if one is begun, and ends it when
-/// dropped.
+/// credentials that pin `server_key`, the server's static public key, and
+/// drawing ids and keys from `random`. It holds the connection's operation,
+/// if one is begun, and ends it when dropped.
 pub struct Admin<'a> {
     registry: &'a mut dyn RegistryWrite,
     server_key: [u8; 32],
     mode: Mode,
+    random: &'a dyn Random,
     operation: Option<Operation>,
 }
 
@@ -36,13 +38,29 @@ pub struct Stamp {
 
 impl<'a> Admin<'a> {
     /// Serves a connection, of a server running in `mode`.
-    pub fn new(registry: &'a mut dyn RegistryWrite, server_key: [u8; 32], mode: Mode) -> Self {
+    pub fn new(
+        registry: &'a mut dyn RegistryWrite,
+        server_key: [u8; 32],
+        mode: Mode,
+        random: &'a dyn Random,
+    ) -> Self {
         Self {
             registry,
             server_key,
             mode,
+            random,
             operation: None,
         }
+    }
+
+    /// Returns random bytes, for an id or a key.
+    fn random<const N: usize>(&self) -> Result<[u8; N], Failure> {
+        let mut bytes = [0; N];
+        self.random.fill(&mut bytes).map_err(|error| {
+            error!(%error, "the random source failed");
+            Failure::Unavailable
+        })?;
+        Ok(bytes)
     }
 
     /// Returns whether the connection holds an operation.
@@ -138,14 +156,14 @@ impl<'a> Admin<'a> {
 
     fn begin_backup(&mut self) -> Result<AdminAnswer, Failure> {
         self.check_begin(false)?;
-        let id = OperationId(random()?);
+        let id = OperationId(self.random()?);
         self.begin(Operation::Backup { id }, None, None)
     }
 
     fn begin_archiving(&mut self, name: &str) -> Result<AdminAnswer, Failure> {
         self.check_begin(false)?;
         let topic = self.topic(name)?;
-        let id = OperationId(random()?);
+        let id = OperationId(self.random()?);
         self.begin(Operation::Archiving { id, topic }, Some(topic), None)
     }
 
@@ -155,7 +173,7 @@ impl<'a> Admin<'a> {
         let TopicState::Archived(end) = topic.state else {
             return Err(Failure::Refused(Some(Refusal::TopicNotArchived)));
         };
-        let id = OperationId(random()?);
+        let id = OperationId(self.random()?);
         let unarchiving = Operation::Unarchiving {
             id,
             topic: topic.id,
@@ -166,7 +184,7 @@ impl<'a> Admin<'a> {
 
     fn begin_restore(&mut self) -> Result<AdminAnswer, Failure> {
         self.check_begin(true)?;
-        let id = OperationId(random()?);
+        let id = OperationId(self.random()?);
         self.begin(Operation::Restore { id }, None, None)
     }
 
@@ -257,7 +275,7 @@ impl<'a> Admin<'a> {
     }
 
     fn create_topic(&mut self, name: String, stamp: Stamp) -> Result<AdminAnswer, Failure> {
-        let id = TopicId(random()?);
+        let id = TopicId(self.random()?);
         let created = Change::CreateTopic {
             id,
             name: name.clone(),
@@ -297,7 +315,7 @@ impl<'a> Admin<'a> {
         topic: &str,
         stamp: Stamp,
     ) -> Result<AdminAnswer, Failure> {
-        let private_key = Zeroizing::new(random()?);
+        let private_key = Zeroizing::new(self.random()?);
         let key = PublicKey::of(&private_key);
         let identity = self.add(name, key, capabilities, topic, stamp)?;
         info!(name = identity.name, "issued an identity");
@@ -319,7 +337,7 @@ impl<'a> Admin<'a> {
         stamp: Stamp,
     ) -> Result<Identity, Failure> {
         let topic = self.topic(topic)?;
-        let id = IdentityId(random()?);
+        let id = IdentityId(self.random()?);
         let added = Change::AddIdentity {
             id,
             name: name.clone(),
@@ -394,14 +412,4 @@ impl Drop for Admin<'_> {
             }
         }
     }
-}
-
-/// Returns random bytes from the operating system, for an id or a key.
-fn random<const N: usize>() -> Result<[u8; N], Failure> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|error| {
-        error!(%error, "the operating system's random source failed");
-        Failure::Unavailable
-    })?;
-    Ok(bytes)
 }

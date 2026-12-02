@@ -40,6 +40,7 @@ use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::Queries;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_sqlite::{SqliteIndexes, SqliteLogs, SqliteReaders, SqliteRegistryReader};
+use taipe_wire::Random;
 use taipe_wire::auth::{self, TicketKey, VoucherKey, WorkerKeys};
 use taipe_wire::noise::KEY_LEN;
 use tracing::{info, info_span, warn};
@@ -258,15 +259,6 @@ pub fn ingest_restoring(
     Ok(())
 }
 
-/// The operating system's random source.
-pub(crate) struct OsRandom;
-
-impl query::Random for OsRandom {
-    fn fill(&self, bytes: &mut [u8]) -> Result<(), query::RandomError> {
-        getrandom::fill(bytes).map_err(|error| query::RandomError(error.to_string()))
-    }
-}
-
 struct RestoringMarker {
     data: PathBuf,
 }
@@ -410,6 +402,10 @@ pub enum FrontError {
 /// # Errors
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the front"
+)]
 pub async fn ingest_front(
     config: FrontConfig<front::Config>,
     keys: Vec<[u8; KEY_LEN]>,
@@ -418,6 +414,7 @@ pub async fn ingest_front(
     incarnation: IncarnationId,
     max_frame: usize,
     stop: impl Future<Output = ()>,
+    random: Rc<dyn Random>,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
         Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
@@ -434,6 +431,7 @@ pub async fn ingest_front(
         key_holder,
         acl,
         worker,
+        random,
     )?);
     front.run(listener, stop).await;
     drop(front);
@@ -453,6 +451,10 @@ pub async fn ingest_front(
 /// # Errors
 ///
 /// Returns [`FrontError`] if the configuration is refused or a channel fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the front"
+)]
 pub async fn query_front(
     config: FrontConfig<query::front::Config>,
     keys: Vec<[u8; KEY_LEN]>,
@@ -461,6 +463,7 @@ pub async fn query_front(
     incarnation: IncarnationId,
     max_frame: usize,
     stop: impl Future<Output = ()>,
+    random: Rc<dyn Random>,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();
     let mut drivers = Vec::new();
@@ -482,6 +485,7 @@ pub async fn query_front(
         key_holder,
         acl,
         workers,
+        random,
     )?);
     front.run(listener, stop).await;
     drop(front);

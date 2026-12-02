@@ -571,7 +571,14 @@ mod tests {
         client.append(path.as_bytes(), &append).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
-        let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+        let mut server = IngestServer::new(
+            limits,
+            Budget::new(
+                u64::MAX,
+                Duration::from_secs(1),
+                std::rc::Rc::new(taipe_wire::OsRandom),
+            ),
+        );
         server.push(&bytes);
         let request = server.next_request(Instant::now()).unwrap().unwrap();
         let sent = request.sent();

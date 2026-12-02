@@ -245,7 +245,14 @@ fn sent(send: impl FnOnce(&mut IngestClient)) -> Sent {
     send(&mut client);
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
-    let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+    let mut server = IngestServer::new(
+        limits,
+        Budget::new(
+            u64::MAX,
+            Duration::from_secs(1),
+            std::rc::Rc::new(taipe_wire::OsRandom),
+        ),
+    );
     server.push(&bytes);
     let (request, reply) = match server.next_request(Instant::now()).unwrap().unwrap() {
         Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. } => (sent, reply),
@@ -2069,7 +2076,14 @@ fn a_fence_voucher_gets_its_connections_end_fenced_carrying_the_fencing_hello() 
         line_ceiling: CEILING,
         max_in_flight: 1,
     };
-    let mut server = IngestServer::new(limits, Budget::new(u64::MAX, Duration::from_secs(1)));
+    let mut server = IngestServer::new(
+        limits,
+        Budget::new(
+            u64::MAX,
+            Duration::from_secs(1),
+            std::rc::Rc::new(taipe_wire::OsRandom),
+        ),
+    );
     server.fence();
     server.fenced(Some(end.clone()));
     let mut out = Vec::new();

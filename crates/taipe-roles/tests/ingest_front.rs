@@ -257,7 +257,16 @@ async fn front_lasting<L>(
     let driver = compio::runtime::spawn(driver);
     let key_holder = key_holder_lasting(config.limits(), ttl).await;
     let acl = acl_server_with(&registry(), caps(&config)).await;
-    let front = Front::new(config, ttl, vec![public(SERVER)], key_holder, acl, client).unwrap();
+    let front = Front::new(
+        config,
+        ttl,
+        vec![public(SERVER)],
+        key_holder,
+        acl,
+        client,
+        std::rc::Rc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -294,6 +303,7 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         key_holder,
         acl,
         client,
+        std::rc::Rc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     (Rc::new(front), registry, Running { served, driver })
@@ -368,6 +378,7 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
         &[private_of(identity); 32],
         &public(SERVER),
         timestamp,
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
@@ -1006,6 +1017,7 @@ async fn a_revoked_identity_gets_no_reply() {
         &[private_of(REVOKED); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
@@ -1237,7 +1249,8 @@ fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
                 vec![public(SERVER)],
                 key_holder,
                 acl,
-                client
+                client,
+                std::rc::Rc::new(taipe_wire::OsRandom)
             ),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
@@ -1452,6 +1465,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
             key_holder,
             acl,
             client,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap(),
     )
@@ -1544,6 +1558,7 @@ impl Held {
                 keys::connection_key_root(),
                 CONFIG.limits(),
                 support::TTL,
+                std::sync::Arc::new(taipe_wire::OsRandom),
             );
             let _ = taipe_ipc::serve::<KeyHolder>(
                 &mut theirs,
@@ -1588,7 +1603,16 @@ async fn front_holding(
         .await
         .unwrap();
     let driver = compio::runtime::spawn(driver);
-    let front = Front::new(config, support::TTL, keys, key_holder, acl, client).unwrap();
+    let front = Front::new(
+        config,
+        support::TTL,
+        keys,
+        key_holder,
+        acl,
+        client,
+        std::rc::Rc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
     (Rc::new(front), Running { served, driver })
 }
 
@@ -1752,6 +1776,7 @@ async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted
         &[private_of(WRITER); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     let mut stream = arrivals.arrive(1);
@@ -1827,6 +1852,7 @@ async fn a_hello_its_key_holder_fails_to_answer_gets_no_reply() {
         &[private_of(WRITER); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     write(&mut stream, &hello).await;
@@ -1860,6 +1886,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
             key_holder,
             acl,
             worker,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap(),
     );
@@ -1868,6 +1895,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
         &[private_of(WRITER); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     write(&mut stream, &hello).await;
@@ -1902,6 +1930,7 @@ async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
             &[private_of(WRITER); 32],
             &public(SERVER),
             jiff::Timestamp::now(),
+            std::sync::Arc::new(taipe_wire::OsRandom),
         )
         .unwrap();
         let BufResult(written, _) = stream.write_all(hello).await;
@@ -1924,6 +1953,7 @@ fn writer_hello() -> (ClientHandshake<wire::Limits>, Vec<u8>) {
         &[private_of(WRITER); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
     )
     .unwrap()
 }
@@ -2033,9 +2063,13 @@ async fn a_hello_whose_client_left_while_its_ticket_was_admitted_fences_and_is_c
     let arrivals = listen(&front);
     let (mut older, older_admitted) = join(connect(&arrivals, WRITER), held.answered()).await;
     let at = jiff::Timestamp::now();
-    let (_, hello) =
-        ClientHandshake::<wire::Limits>::start(&[private_of(WRITER); 32], &public(SERVER), at)
-            .unwrap();
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        at,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
     let mut left = arrivals.arrive(1);
     write(&mut left, &hello).await;
     let left_admitted = held.asked().await;
@@ -2181,9 +2215,13 @@ async fn a_request_read_after_the_admit_fencing_its_connection_goes_unanswered_a
     let arrivals = listen(&front);
     let (mut older, _) = join(connect(&arrivals, WRITER), held.answered()).await;
     let at = jiff::Timestamp::now();
-    let (_, hello) =
-        ClientHandshake::<wire::Limits>::start(&[private_of(WRITER); 32], &public(SERVER), at)
-            .unwrap();
+    let (_, hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(WRITER); 32],
+        &public(SERVER),
+        at,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
     let mut newer = arrivals.arrive(1);
     write(&mut newer, &hello).await;
     assert!(matches!(held.asked().await, acl::Request::Admit(_)));
@@ -2578,6 +2616,7 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
             key_holder,
             acl,
             client,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap(),
     );
@@ -2701,6 +2740,7 @@ async fn unhelpful_front(unhelpful: Unhelpful, registry: &MemoryRegistry) -> (Rc
         key_holder,
         acl,
         client,
+        std::rc::Rc::new(taipe_wire::OsRandom),
     )
     .unwrap();
     (Rc::new(front), running)
@@ -2904,6 +2944,7 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
             key_holder,
             acl,
             client,
+            std::rc::Rc::new(taipe_wire::OsRandom),
         )
         .unwrap(),
     );

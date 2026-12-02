@@ -5,6 +5,7 @@ use argh::FromArgs;
 use taipe_roles::Mode;
 use taipe_server::{AdminArgs, PrintArgs, Process, child, starter};
 use taipe_sys::Inherited;
+use taipe_wire::OsRandom;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -71,7 +72,7 @@ fn main() -> ExitCode {
             } else {
                 Mode::Serving
             };
-            starter::run(&run.config, activated, mode)
+            starter::run(&run.config, activated, mode, Box::new(OsRandom))
         }
         Command::Admin(admin) => admin.run(),
         Command::PublicKey(public) => starter::print_public_key(&public.key),

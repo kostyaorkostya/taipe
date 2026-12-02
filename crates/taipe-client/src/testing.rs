@@ -2,6 +2,8 @@
 //! clients without a server.
 
 use std::io::{self, Read, Write};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::search::{Ambiguous, Page, Shown};
@@ -10,6 +12,7 @@ use taipe_wire::auth::{
 };
 use taipe_wire::noise::{Answer, HASH_LEN, HelloReader, ServerKey, ServerKeys, Transport};
 use taipe_wire::query::{self, Failure, QueryServer, SearchArgs, ShowArgs, Unauthenticated};
+use taipe_wire::{OsRandom, Random};
 use zeroize::Zeroizing;
 
 /// The limits [`hello`]'s reply announces: 4 requests in flight.
@@ -199,6 +202,7 @@ pub fn hello_announcing(
                     limits,
                     &connection_keys,
                     LIFETIME,
+                    &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
                 )
                 .expect("a reply");
             if let Some(answered) = answered {
@@ -219,7 +223,7 @@ impl<S: Read + Write> Server<S> {
     /// Sends the reply of `answer`, as [`hello`] returns it, and serves the
     /// connection.
     pub fn accept(mut stream: S, answer: Answer) -> Self {
-        let (transport, reply) = answer.into_parts();
+        let (transport, reply) = answer.into_parts(Rc::new(OsRandom));
         let _ = stream.write_all(&reply);
         Self {
             stream,

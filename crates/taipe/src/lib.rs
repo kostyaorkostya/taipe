@@ -10,11 +10,13 @@ pub mod token;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
 use taipe_core::search::{Candidate, Input, Page, Shown};
+use taipe_wire::Random;
 use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
 
 use crate::args::{Listing, Request, Show};
@@ -59,18 +61,25 @@ pub trait Dial {
     fn server(&self) -> &str;
 }
 
-/// Connects over TCP to the first of the server's addresses that accepts.
+/// Connects over TCP to the first of the server's addresses that accepts,
+/// drawing what each session needs from `random`.
 pub struct TcpDial {
     pub server: String,
     pub addresses: Vec<SocketAddr>,
     pub credential: Credential,
+    pub random: Arc<dyn Random + Send + Sync>,
 }
 
 impl Dial for TcpDial {
     type Stream = std::net::TcpStream;
 
     fn dial(&mut self, deadline: Instant) -> Result<Connection<std::net::TcpStream>, ConnectError> {
-        Connection::connect(&self.addresses, &self.credential, deadline)
+        Connection::connect(
+            &self.addresses,
+            &self.credential,
+            deadline,
+            Arc::clone(&self.random),
+        )
     }
 
     fn server(&self) -> &str {

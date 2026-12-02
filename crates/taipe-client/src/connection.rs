@@ -1,8 +1,10 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use taipe_wire::Random;
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
 use taipe_wire::query::{self, Event, QueryClient};
 
@@ -112,7 +114,8 @@ pub struct Connection<S> {
 
 impl Connection<TcpStream> {
     /// Connects to the first of `addresses` that accepts, and completes the
-    /// handshake with its query listener as `credential`, by `deadline`.
+    /// handshake with its query listener as `credential`, by `deadline`,
+    /// drawing what the session needs from `random`.
     ///
     /// # Errors
     ///
@@ -122,9 +125,10 @@ impl Connection<TcpStream> {
         addresses: &[SocketAddr],
         credential: &Credential,
         deadline: Instant,
+        random: Arc<dyn Random + Send + Sync>,
     ) -> Result<Self, ConnectError> {
         let stream = connect_any(addresses, deadline).map_err(ConnectError::Connect)?;
-        Self::handshake(stream, credential, deadline)
+        Self::handshake(stream, credential, deadline, random)
     }
 }
 
@@ -139,11 +143,13 @@ impl<S: Stream> Connection<S> {
         mut stream: S,
         credential: &Credential,
         deadline: Instant,
+        random: Arc<dyn Random + Send + Sync>,
     ) -> Result<Self, ConnectError> {
         let (mut handshake, hello) = ClientHandshake::<query::Limits>::start(
             &credential.private_key,
             &credential.server_key,
             jiff::Timestamp::now(),
+            random,
         )?;
         write_by(&mut stream, &hello, deadline)?;
         let mut chunk = vec![0; READ_CHUNK];

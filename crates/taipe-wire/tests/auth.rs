@@ -827,7 +827,11 @@ fn sent_head_and_append() -> (Sent, Sent) {
     client.append(b"/a", &append).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
-    let budget = ingest::Budget::new(u64::MAX, std::time::Duration::from_secs(1));
+    let budget = ingest::Budget::new(
+        u64::MAX,
+        std::time::Duration::from_secs(1),
+        std::rc::Rc::new(taipe_wire::OsRandom),
+    );
     let mut server = IngestServer::new(ingest_limits, budget);
     server.push(&bytes);
     let now = std::time::Instant::now();

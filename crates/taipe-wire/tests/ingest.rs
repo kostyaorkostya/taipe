@@ -122,7 +122,11 @@ fn signed(messages: &[IngestClientMessage]) -> Vec<u8> {
 }
 
 fn unlimited() -> std::rc::Rc<Budget> {
-    Budget::new(u64::MAX, Duration::from_secs(1))
+    Budget::new(
+        u64::MAX,
+        Duration::from_secs(1),
+        std::rc::Rc::new(taipe_wire::OsRandom),
+    )
 }
 
 fn head(n: u64) -> log::Head {
@@ -1434,7 +1438,11 @@ fn the_client_is_done_after_a_message_it_cannot_decode() {
 }
 
 fn budget(bytes: u64) -> std::rc::Rc<Budget> {
-    Budget::new(bytes, Duration::from_secs(1))
+    Budget::new(
+        bytes,
+        Duration::from_secs(1),
+        std::rc::Rc::new(taipe_wire::OsRandom),
+    )
 }
 
 fn sharing(budget: &std::rc::Rc<Budget>) -> IngestServer {
