@@ -691,10 +691,10 @@ async fn an_identity_past_its_connections_is_told_to_come_back() {
     .await;
     let _first = connect(&front, READER).await;
     let mut second = shake(open(&front), READER).await;
-    assert!(matches!(
-        second.event().await,
-        Some(Event::End(Reason::Busy { .. }))
-    ));
+    let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
+        panic!("the second connection is not told to come back");
+    };
+    assert!(drawn_from(config().retry_after).contains(&retry_after_ms));
     let mut other = connect(&front, OTHER).await;
     assert!(other.page("alpha").await.is_ok());
 }
@@ -728,6 +728,7 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
         max_queued_per_identity: NonZeroUsize::new(1).unwrap(),
         ..config()
     };
+    let retry_after = config.retry_after;
     let front = front_with(config, 1).await;
     let mut cli = connect(&front, READER).await;
     let page = cli.page("beta").await.unwrap();
@@ -757,14 +758,22 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
         cli.event().await,
         Some(Event::Search { answer: Ok(_), .. })
     ));
-    assert!(matches!(
-        cli.event().await,
-        Some(Event::Show {
-            answer: Err(Failure::Busy { .. }),
-            ..
-        })
-    ));
+    let Some(Event::Show {
+        answer: Err(Failure::Busy { retry_after_ms }),
+        ..
+    }) = cli.event().await
+    else {
+        panic!("the show is not refused as busy");
+    };
+    assert!(drawn_from(retry_after).contains(&retry_after_ms));
     assert!(cli.page("gamma").await.is_ok());
+}
+
+/// Returns the waits a front draws from a configured `retry_after`: from
+/// half of it up to one and a half.
+fn drawn_from(retry_after: Duration) -> std::ops::Range<u32> {
+    let ms = u32::try_from(retry_after.as_millis()).unwrap();
+    ms / 2..ms / 2 * 3
 }
 
 #[compio::test]
