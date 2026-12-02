@@ -83,6 +83,7 @@ fn shake(
         &credential(server_key),
         deadline,
         std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
 }
 
@@ -178,6 +179,7 @@ fn connects_over_tcp() {
         &credential(PublicKey::of(&SERVER).0),
         deadline,
         std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     connection.client().search(&search("page")).unwrap();
@@ -194,6 +196,7 @@ fn no_address_is_a_failure_to_connect() {
         &credential(PublicKey::of(&SERVER).0),
         Instant::now() + ANSWERED,
         std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .err()
     .unwrap();
@@ -339,6 +342,7 @@ fn an_end_sent_before_the_request_explains_the_close_over_tcp() {
         &credential(PublicKey::of(&SERVER).0),
         Instant::now() + ANSWERED,
         std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     refused(connection, &go, &closed);

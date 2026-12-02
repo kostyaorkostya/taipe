@@ -12,6 +12,7 @@ use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
 use taipe_client::{Credential, CredentialError};
+use taipe_core::clock::SystemClock;
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
 use taipe_wire::OsRandom;
@@ -165,18 +166,23 @@ impl Service {
         info!(landlock = landlock.name(), "sandboxed");
         compio::runtime::Runtime::new()?.block_on(async {
             let mut stop: Waiting<'static, ()> = Box::pin(signalled(PollFd::new(signals)?));
-            let roots =
-                Roots::open(&self.config.roots, self.config.rescan).map_err(RunError::Roots)?;
+            let roots = Roots::open(
+                &self.config.roots,
+                self.config.rescan,
+                Box::new(SystemClock),
+            )
+            .map_err(RunError::Roots)?;
             let connecting = pin!(Server::connect(
                 self.addresses,
                 self.credential,
-                Arc::new(OsRandom)
+                Arc::new(OsRandom),
+                Box::new(SystemClock),
             ));
             let mut server = match select(connecting, stop.as_mut()).await {
                 Either::Left((server, _)) => server,
                 Either::Right(((), _)) => return Ok(()),
             };
-            Ingestion::new(&mut server)
+            Ingestion::new(&mut server, &SystemClock)
                 .run(Box::new(roots), stop)
                 .await?;
             Ok(())

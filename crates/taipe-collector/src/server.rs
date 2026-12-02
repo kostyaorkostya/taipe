@@ -7,6 +7,7 @@ use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpStream;
 use compio::time::timeout;
 use taipe_client::Credential;
+use taipe_core::clock::Clock;
 use taipe_core::log::Append;
 use taipe_wire::Random;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
@@ -33,6 +34,7 @@ struct Dialer {
     /// next dial.
     busy: Option<Duration>,
     random: Arc<dyn Random + Send + Sync>,
+    clock: Box<dyn Clock>,
 }
 
 struct Live {
@@ -51,6 +53,7 @@ impl Server {
         addresses: Vec<SocketAddr>,
         credential: Credential,
         random: Arc<dyn Random + Send + Sync>,
+        clock: Box<dyn Clock>,
     ) -> Self {
         let mut dialer = Dialer {
             addresses,
@@ -58,6 +61,7 @@ impl Server {
             backoff: Duration::ZERO,
             busy: None,
             random,
+            clock,
         };
         let (live, limits, last_start) = dialer.dial().await;
         Self {
@@ -138,7 +142,7 @@ impl Dialer {
         let (mut handshake, hello) = ClientHandshake::<ingest::Limits>::start(
             &self.credential.private_key,
             &self.credential.server_key,
-            jiff::Timestamp::now(),
+            self.clock.wall(),
             Arc::clone(&self.random),
         )?;
         let shaken = async {
@@ -166,7 +170,7 @@ impl Dialer {
                         .into(),
                 )
             })??;
-        let last_start = lifetime.last_start(Instant::now());
+        let last_start = lifetime.last_start(self.clock.now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
         let limits = Limits::new(announced.line_ceiling, in_flight)
             .expect("a reply is read only with a ceiling of at least the floor and a cap");
@@ -370,6 +374,7 @@ mod tests {
     use std::time::Instant;
 
     use compio::net::TcpListener;
+    use taipe_core::clock::SystemClock;
     use taipe_core::log::{Corrupt, Digest, Head, Line};
     use taipe_proto::ingest::v1::{
         self, IngestServerMessage, ingest_response, ingest_server_message,
@@ -406,6 +411,7 @@ mod tests {
             backoff: Duration::ZERO,
             busy: None,
             random: Arc::new(OsRandom),
+            clock: Box::new(SystemClock),
         }
     }
 
@@ -517,6 +523,7 @@ mod tests {
             vec![address],
             dialer(address).credential,
             Arc::new(OsRandom),
+            Box::new(taipe_core::clock::SystemClock),
         );
         let mut server = timeout(wait, connecting)
             .await

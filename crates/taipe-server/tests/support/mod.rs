@@ -438,7 +438,8 @@ impl taipe::Dial for Polling {
         &mut self,
         deadline: Instant,
     ) -> Result<taipe_client::Connection<std::net::TcpStream>, taipe_client::ConnectError> {
-        self.0.dial(deadline.min(Instant::now() + HANDSHAKE_WAIT))
+        self.0
+            .dial(deadline.min(self.0.clock().now() + HANDSHAKE_WAIT))
     }
 
     fn wait(&mut self, wait: std::time::Duration) {
@@ -447,6 +448,10 @@ impl taipe::Dial for Polling {
 
     fn server(&self) -> &str {
         self.0.server()
+    }
+
+    fn clock(&self) -> &dyn taipe_core::clock::Clock {
+        self.0.clock()
     }
 }
 

@@ -35,6 +35,7 @@ async fn connect(server: &Server, credential: Credential) -> Upload {
         vec![server.address("ingest")],
         credential,
         std::sync::Arc::new(taipe_wire::OsRandom),
+        Box::new(taipe_core::clock::SystemClock),
     )
     .await
 }
@@ -67,9 +68,10 @@ async fn collect(server: &Server, credential: Credential, tree: &Path, long: Dur
             harness: Harness::ClaudeCode,
         }],
         Duration::from_secs(3600),
+        Box::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
-    let mut ingestion = Ingestion::new(&mut upload);
+    let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
     ingestion
         .run(Box::new(roots), Box::pin(compio::time::sleep(long)))
         .await

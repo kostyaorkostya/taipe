@@ -1,9 +1,11 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use taipe_core::clock::Clock;
 use taipe_wire::Random;
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
 use taipe_wire::query::{self, Event, QueryClient};
@@ -110,12 +112,14 @@ pub struct Connection<S> {
     last_start: Instant,
     plain: Vec<u8>,
     chunk: Vec<u8>,
+    clock: Rc<dyn Clock>,
 }
 
 impl Connection<TcpStream> {
     /// Connects to the first of `addresses` that accepts, and completes the
     /// handshake with its query listener as `credential`, by `deadline`,
-    /// drawing what the session needs from `random`.
+    /// drawing what the session needs from `random` and telling the time by
+    /// `clock`.
     ///
     /// # Errors
     ///
@@ -126,9 +130,10 @@ impl Connection<TcpStream> {
         credential: &Credential,
         deadline: Instant,
         random: Arc<dyn Random + Send + Sync>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConnectError> {
-        let stream = connect_any(addresses, deadline).map_err(ConnectError::Connect)?;
-        Self::handshake(stream, credential, deadline, random)
+        let stream = connect_any(addresses, deadline, &*clock).map_err(ConnectError::Connect)?;
+        Self::handshake(stream, credential, deadline, random, clock)
     }
 }
 
@@ -144,17 +149,18 @@ impl<S: Stream> Connection<S> {
         credential: &Credential,
         deadline: Instant,
         random: Arc<dyn Random + Send + Sync>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConnectError> {
         let (mut handshake, hello) = ClientHandshake::<query::Limits>::start(
             &credential.private_key,
             &credential.server_key,
-            jiff::Timestamp::now(),
+            clock.wall(),
             random,
         )?;
-        write_by(&mut stream, &hello, deadline)?;
+        write_by(&mut stream, &hello, deadline, &*clock)?;
         let mut chunk = vec![0; READ_CHUNK];
         let (transport, limits, keys, lifetime) = loop {
-            let read = read_by(&mut stream, &mut chunk, deadline)?;
+            let read = read_by(&mut stream, &mut chunk, deadline, &*clock)?;
             if read == 0 {
                 return Err(ConnectError::Closed);
             }
@@ -167,9 +173,10 @@ impl<S: Stream> Connection<S> {
             stream,
             transport,
             client: QueryClient::new(limits, keys),
-            last_start: lifetime.last_start(Instant::now()),
+            last_start: lifetime.last_start(clock.now()),
             plain: Vec::new(),
             chunk,
+            clock,
         })
     }
 
@@ -200,7 +207,7 @@ impl<S: Stream> Connection<S> {
         }
         let mut sealed = Vec::new();
         self.transport.seal(&self.plain, &mut sealed)?;
-        write_by(&mut self.stream, &sealed, deadline)?;
+        write_by(&mut self.stream, &sealed, deadline, &*self.clock)?;
         Ok(())
     }
 
@@ -230,7 +237,7 @@ impl<S: Stream> Connection<S> {
             {
                 unsent = Some(error);
             }
-            let read = match read_by(&mut self.stream, &mut self.chunk, deadline) {
+            let read = match read_by(&mut self.stream, &mut self.chunk, deadline, &*self.clock) {
                 Ok(read) => read,
                 Err(wait) => return Err(unsent.unwrap_or_else(|| wait.into())),
             };
@@ -254,18 +261,22 @@ enum Wait {
     Io(io::Error),
 }
 
-/// Returns the time left until `deadline`, `None` once it has passed: a
-/// socket timeout of zero would mean none at all.
-fn left(deadline: Instant) -> Option<Duration> {
+/// Returns the time left until `deadline` by `clock`, `None` once it has
+/// passed: a socket timeout of zero would mean none at all.
+fn left(deadline: Instant, clock: &dyn Clock) -> Option<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(clock.now())
         .filter(|left| !left.is_zero())
 }
 
-fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+fn connect_any(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
     for address in addresses {
-        let Some(left) = left(deadline) else {
+        let Some(left) = left(deadline, clock) else {
             return Err(io::ErrorKind::TimedOut.into());
         };
         match TcpStream::connect_timeout(address, left) {
@@ -276,9 +287,14 @@ fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStr
     Err(last)
 }
 
-fn read_by(stream: &mut impl Stream, buf: &mut [u8], deadline: Instant) -> Result<usize, Wait> {
+fn read_by(
+    stream: &mut impl Stream,
+    buf: &mut [u8],
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> Result<usize, Wait> {
     loop {
-        let left = left(deadline).ok_or(Wait::Expired)?;
+        let left = left(deadline, clock).ok_or(Wait::Expired)?;
         stream.set_read_timeout(Some(left)).map_err(Wait::Io)?;
         match stream.read(buf) {
             Ok(read) => return Ok(read),
@@ -288,9 +304,14 @@ fn read_by(stream: &mut impl Stream, buf: &mut [u8], deadline: Instant) -> Resul
     }
 }
 
-fn write_by(stream: &mut impl Stream, mut bytes: &[u8], deadline: Instant) -> Result<(), Wait> {
+fn write_by(
+    stream: &mut impl Stream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> Result<(), Wait> {
     while !bytes.is_empty() {
-        let left = left(deadline).ok_or(Wait::Expired)?;
+        let left = left(deadline, clock).ok_or(Wait::Expired)?;
         stream.set_write_timeout(Some(left)).map_err(Wait::Io)?;
         match stream.write(bytes) {
             Ok(0) => return Err(Wait::Io(io::ErrorKind::WriteZero.into())),

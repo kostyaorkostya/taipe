@@ -108,6 +108,7 @@ impl Dial for Fake {
             },
             deadline,
             std::sync::Arc::new(taipe_wire::OsRandom),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
     }
 
@@ -117,6 +118,10 @@ impl Dial for Fake {
 
     fn server(&self) -> &'static str {
         "archive:4434"
+    }
+
+    fn clock(&self) -> &dyn taipe_core::clock::Clock {
+        &taipe_core::clock::SystemClock
     }
 }
 

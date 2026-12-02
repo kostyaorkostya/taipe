@@ -10,11 +10,13 @@ pub mod token;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
+use taipe_core::clock::Clock;
 use taipe_core::search::{Candidate, Input, Page, Shown};
 use taipe_wire::Random;
 use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
@@ -57,17 +59,22 @@ pub trait Dial {
         thread::sleep(wait);
     }
 
+    /// Returns the clock the CLI tells its deadlines by.
+    fn clock(&self) -> &dyn Clock;
+
     /// Names the server in messages.
     fn server(&self) -> &str;
 }
 
 /// Connects over TCP to the first of the server's addresses that accepts,
-/// drawing what each session needs from `random`.
+/// drawing what each session needs from `random` and telling the time by
+/// `clock`.
 pub struct TcpDial {
     pub server: String,
     pub addresses: Vec<SocketAddr>,
     pub credential: Credential,
     pub random: Arc<dyn Random + Send + Sync>,
+    pub clock: Rc<dyn Clock>,
 }
 
 impl Dial for TcpDial {
@@ -79,11 +86,16 @@ impl Dial for TcpDial {
             &self.credential,
             deadline,
             Arc::clone(&self.random),
+            Rc::clone(&self.clock),
         )
     }
 
     fn server(&self) -> &str {
         &self.server
+    }
+
+    fn clock(&self) -> &dyn Clock {
+        &*self.clock
     }
 }
 
@@ -535,9 +547,9 @@ fn ask<A: Ask>(
 fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>, Failed> {
     let server = dial.server().to_owned();
     let mut connection = dial
-        .dial(Instant::now() + CONNECT_WAIT)
+        .dial(dial.clock().now() + CONNECT_WAIT)
         .map_err(|error| Failed::connection(connect_message(&server, &error)))?;
-    let deadline = Instant::now() + ANSWER_WAIT;
+    let deadline = dial.clock().now() + ANSWER_WAIT;
     let lost = |error: taipe_client::Error| match error {
         taipe_client::Error::Expired => Failed::connection(format!(
             "{server} did not answer within {} s; try again",
@@ -560,7 +572,7 @@ fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>,
     let answer =
         A::take(event).expect("the client reads only an answer of the kind of its one request");
     connection.client().finish();
-    let _ = connection.next_event(Instant::now() + END_WAIT);
+    let _ = connection.next_event(dial.clock().now() + END_WAIT);
     Ok(match answer {
         Ok(answer) => Outcome::Answered(answer),
         Err(failure) => Outcome::Refused(failure),

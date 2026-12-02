@@ -12,6 +12,7 @@ use bytes::Bytes;
 use compio::time::{timeout, timeout_at};
 use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
 use local_event::Event;
+use taipe_core::clock::Clock;
 use taipe_core::log::{self, Append, Appended, Head};
 use tracing::{error, warn};
 
@@ -29,6 +30,7 @@ pub struct Ingestion<'a> {
     busy_until: Option<Instant>,
     nul_wait: Duration,
     stop_wait: Duration,
+    clock: &'a dyn Clock,
 }
 
 struct Stream {
@@ -72,8 +74,9 @@ impl Nul {
 impl<'a> Ingestion<'a> {
     const STOP_WAIT: Duration = Duration::from_secs(10);
 
+    /// Ingests through `upload`, telling the time by `clock`.
     #[must_use]
-    pub fn new(upload: &'a mut dyn Upload) -> Self {
+    pub fn new(upload: &'a mut dyn Upload, clock: &'a dyn Clock) -> Self {
         Self {
             limits: upload.limits(),
             upload,
@@ -83,6 +86,7 @@ impl<'a> Ingestion<'a> {
             busy_until: None,
             nul_wait: Nul::WAIT,
             stop_wait: Self::STOP_WAIT,
+            clock,
         }
     }
 
@@ -241,7 +245,7 @@ impl<'a> Ingestion<'a> {
     }
 
     fn is_due_for_replacement(&self) -> bool {
-        self.in_flight.is_empty() && Instant::now() >= self.upload.last_start()
+        self.in_flight.is_empty() && self.clock.now() >= self.upload.last_start()
     }
 
     /// Finishes the connection, which has nothing in flight, and connects
@@ -258,12 +262,15 @@ impl<'a> Ingestion<'a> {
     }
 
     fn pump(&mut self) -> Result<(), UploadError> {
-        if self.busy_until.is_some_and(|until| Instant::now() < until) {
+        if self
+            .busy_until
+            .is_some_and(|until| self.clock.now() < until)
+        {
             return Ok(());
         }
         self.busy_until = None;
         while self.in_flight.len() < self.limits.in_flight.get()
-            && Instant::now() < self.upload.last_start()
+            && self.clock.now() < self.upload.last_start()
         {
             let Some(path) = self.turns.pop_front() else {
                 break;
@@ -308,7 +315,12 @@ impl<'a> Ingestion<'a> {
                 Sent::Head
             }
             State::Lines { head, reader } => {
-                if !stream.stale || stream.nul.until.is_some_and(|until| Instant::now() < until) {
+                if !stream.stale
+                    || stream
+                        .nul
+                        .until
+                        .is_some_and(|until| self.clock.now() < until)
+                {
                     return Ok(false);
                 }
                 let admit = stream.nul.tries >= Nul::TRIES;
@@ -321,7 +333,7 @@ impl<'a> Ingestion<'a> {
                     Stop::End => stream.stale = false,
                     Stop::Nul if batch.lines.is_empty() => {
                         stream.nul.tries += 1;
-                        stream.nul.until = Some(Instant::now() + self.nul_wait);
+                        stream.nul.until = Some(self.clock.now() + self.nul_wait);
                         return Ok(false);
                     }
                     Stop::Full | Stop::Nul => {}
@@ -371,7 +383,7 @@ impl<'a> Ingestion<'a> {
         let sent = stream.sent.take();
         let resolved = match (answer, &mut stream.state) {
             (Answer::Busy { retry_after }, state) => {
-                let until = Instant::now() + retry_after;
+                let until = self.clock.now() + retry_after;
                 self.busy_until = Some(self.busy_until.map_or(until, |busy| busy.max(until)));
                 if let State::Lines { head, reader } = state {
                     *reader = LineReader::new(self.limits.line, head.end);
@@ -646,7 +658,7 @@ mod tests {
     }
 
     async fn ingest(upload: &mut MemoryUpload, changes: Vec<Changed>) {
-        let mut ingestion = Ingestion::new(upload);
+        let mut ingestion = Ingestion::new(upload, &taipe_core::clock::SystemClock);
         ingestion.nul_wait = Duration::from_millis(5);
         ingestion.offer(changes);
         ingestion.settle().await.unwrap();
@@ -705,7 +717,7 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         fs::write(&path, "a\nb\n").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         std::thread::sleep(Duration::from_millis(10));
@@ -805,7 +817,7 @@ mod tests {
         changes.push(lines(dir.path(), "a.jsonl"));
         changes.push(lines(dir.path(), "b.jsonl"));
         let mut upload = MemoryUpload::new(limits());
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(300)))
             .await
@@ -825,7 +837,7 @@ mod tests {
         changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Vanish);
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         let ran = compio::time::timeout(
             Duration::from_secs(2),
             ingestion.run(Box::new(changes), stop_after(Duration::from_millis(100))),
@@ -842,7 +854,7 @@ mod tests {
         changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Hang);
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion.stop_wait = Duration::from_millis(100);
         let ran = compio::time::timeout(
             Duration::from_secs(2),
@@ -863,7 +875,7 @@ mod tests {
             upload.fault(fault);
         }
         upload.reconnect_with(Limits::new(MIN_LINE_CEILING, 4).unwrap());
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.settle().await.unwrap();
         ingestion.offer(lines(dir.path(), "t.jsonl"));
@@ -893,7 +905,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
         fs::write(dir.path().join("s/tool-results/t.txt"), "out").unwrap();
         let mut upload = MemoryUpload::new(limits());
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion.offer(vec![
             changed(dir.path(), "s.jsonl", FileKind::Lines),
             changed(dir.path(), "s/tool-results/t.txt", FileKind::WriteOnce),
@@ -925,14 +937,18 @@ mod tests {
         let path = dir.path().join("p/s.jsonl");
         fs::create_dir(dir.path().join("p")).unwrap();
         fs::write(&path, "a\n").unwrap();
-        let roots =
-            crate::Roots::open(&[claude_root(dir.path())], Duration::from_secs(3600)).unwrap();
+        let roots = crate::Roots::open(
+            &[claude_root(dir.path())],
+            Duration::from_secs(3600),
+            Box::new(taipe_core::clock::SystemClock),
+        )
+        .unwrap();
         let writer = compio::runtime::spawn(async move {
             compio::time::sleep(Duration::from_millis(200)).await;
             append(&path, "b\n");
         });
         let mut upload = MemoryUpload::new(limits());
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(roots), stop_after(Duration::from_secs(1)))
             .await
@@ -992,7 +1008,7 @@ mod tests {
         changes.push(found);
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_after(2);
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(300)))
             .await
@@ -1011,7 +1027,7 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_after(1);
         upload.fenced = true;
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         let settled = ingestion.settle().await;
         assert!(
@@ -1025,7 +1041,7 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_after(1);
         upload.fenced = true;
-        let ran = Ingestion::new(&mut upload)
+        let ran = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock)
             .run(Box::new(changes), stop_after(Duration::from_secs(10)))
             .await;
         assert!(matches!(ran, Err(UploadError::Fenced { .. })), "{ran:?}");
@@ -1041,7 +1057,7 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_after(1);
         upload.vanish_on_finish = true;
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         let ran = compio::time::timeout(
             Duration::from_secs(2),
             ingestion.run(Box::new(changes), stop_after(Duration::from_millis(100))),
@@ -1059,7 +1075,7 @@ mod tests {
         changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Busy(Duration::from_millis(50)));
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(500)))
             .await
@@ -1075,7 +1091,7 @@ mod tests {
         changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
         upload.last_start_at(Instant::now() + Duration::from_millis(100));
-        let mut ingestion = Ingestion::new(&mut upload);
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(300)))
             .await

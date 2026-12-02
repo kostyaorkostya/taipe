@@ -742,6 +742,7 @@ async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
         addresses: vec![address],
         credential: taipe_client::Credential::load(&credential).unwrap(),
         random: std::sync::Arc::new(taipe_wire::OsRandom),
+        clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
     });
 
     let mut collector = Collector::connect_as(&server, &support::WRITER_KEY).await;

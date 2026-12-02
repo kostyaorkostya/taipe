@@ -12,6 +12,8 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
 use tracing::warn;
 
+use taipe_core::clock::Clock;
+
 use crate::{Changed, Discover, FileId, FileKind, Root, RootConfig, Waiting};
 
 pub struct Roots {
@@ -27,6 +29,7 @@ pub struct Roots {
     settling: HashMap<(usize, PathBuf), (FileId, Instant)>,
     touched: HashSet<(usize, PathBuf)>,
     to_walk: Vec<(usize, PathBuf)>,
+    clock: Box<dyn Clock>,
 }
 
 impl Roots {
@@ -45,7 +48,11 @@ impl Roots {
         .union(WatchFlags::ONLYDIR)
         .union(WatchFlags::EXCL_UNLINK);
 
-    pub fn open(configs: &[RootConfig], rescan: Duration) -> io::Result<Self> {
+    pub fn open(
+        configs: &[RootConfig],
+        rescan: Duration,
+        clock: Box<dyn Clock>,
+    ) -> io::Result<Self> {
         let roots = configs
             .iter()
             .map(Root::open)
@@ -59,11 +66,12 @@ impl Roots {
             buffer: vec![MaybeUninit::uninit(); Self::EVENT_BUFFER],
             watches: HashMap::new(),
             rescan,
-            next_rescan: Instant::now() + rescan,
+            next_rescan: clock.now() + rescan,
             settle: Self::SETTLE,
             offered: HashMap::new(),
             settling: HashMap::new(),
             touched: HashSet::new(),
+            clock,
         })
     }
 
@@ -209,7 +217,7 @@ impl Discover for Roots {
         Box::pin(async move {
             loop {
                 self.read_events()?;
-                let now = Instant::now();
+                let now = self.clock.now();
                 if now >= self.next_rescan {
                     self.to_walk = Self::every_root(self.opened.len());
                     let every = if self.polling.iter().any(|&polling| polling) {
@@ -270,7 +278,12 @@ mod tests {
     const WITHIN: Duration = Duration::from_secs(2);
 
     fn roots(dir: &Path, rescan: Duration) -> Roots {
-        let mut roots = Roots::open(&[claude_root(dir)], rescan).unwrap();
+        let mut roots = Roots::open(
+            &[claude_root(dir)],
+            rescan,
+            Box::new(taipe_core::clock::SystemClock),
+        )
+        .unwrap();
         roots.settle = Duration::from_millis(50);
         roots
     }

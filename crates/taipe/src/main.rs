@@ -3,12 +3,14 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use taipe::args;
 use taipe::config::Config;
 use taipe::{Invocation, TcpDial, execute};
 use taipe_client::Credential;
+use taipe_core::clock::{Clock, SystemClock};
 use taipe_sys::{Enforced, Sandbox};
 use taipe_wire::OsRandom;
 
@@ -47,7 +49,7 @@ fn main() -> ExitCode {
             .as_ref()
             .map(|config| config.display().to_string()),
     };
-    let request = match parsed.command.request(jiff::Timestamp::now(), &invocation) {
+    let request = match parsed.command.request(SystemClock.wall(), &invocation) {
         Ok(request) => request,
         Err(usage) => {
             eprintln!("{usage}");
@@ -101,5 +103,6 @@ fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
         addresses,
         credential,
         random: Arc::new(OsRandom),
+        clock: Rc::new(SystemClock),
     })
 }
