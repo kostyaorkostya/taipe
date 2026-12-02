@@ -217,9 +217,12 @@ impl Child {
             Process::Indexer => {
                 let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
                 let stopped = self.watch_stop(|| {})?;
-                crate::indexer(&self.config.into_indexer(), &Watched::new(page), &|| {
-                    stopped.load(Ordering::Relaxed)
-                })?;
+                crate::indexer(
+                    &self.config.into_indexer(),
+                    &Watched::new(page),
+                    &|| stopped.load(Ordering::Relaxed),
+                    Box::new(SystemClock),
+                )?;
                 Ok(())
             }
             Process::Verifier => {
@@ -232,6 +235,7 @@ impl Child {
                     &Watched::new(page),
                     crashed,
                     &|| stopped.load(Ordering::Relaxed),
+                    &SystemClock,
                 );
                 Ok(())
             }
@@ -333,6 +337,7 @@ impl Child {
             &mut front,
             self.incarnation,
             ServerConfig::CHANNEL_FRAME,
+            &SystemClock,
         )?;
         Ok(())
     }
@@ -353,7 +358,12 @@ impl Child {
                 config.connection_ttl,
                 Arc::new(OsRandom),
             );
-            server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
+            server.serve(
+                &mut front,
+                incarnation,
+                ServerConfig::CHANNEL_FRAME,
+                &SystemClock,
+            )?;
         } else {
             let config = self.config.into_query_key_holder();
             let server = key_holder::Server::new(
@@ -364,7 +374,12 @@ impl Child {
                 config.connection_ttl,
                 Arc::new(OsRandom),
             );
-            server.serve(&mut front, incarnation, ServerConfig::CHANNEL_FRAME)?;
+            server.serve(
+                &mut front,
+                incarnation,
+                ServerConfig::CHANNEL_FRAME,
+                &SystemClock,
+            )?;
         }
         Ok(())
     }
@@ -410,6 +425,7 @@ impl Child {
                     frame,
                     stopped,
                     Rc::new(OsRandom),
+                    Rc::new(SystemClock),
                 )
                 .await?;
                 Ok(())
@@ -442,6 +458,7 @@ impl Child {
                     ServerConfig::CHANNEL_FRAME,
                     stopped,
                     Rc::new(OsRandom),
+                    Rc::new(SystemClock),
                 )
                 .await?;
                 Ok(())

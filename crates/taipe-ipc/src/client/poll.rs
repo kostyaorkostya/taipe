@@ -307,9 +307,14 @@ mod tests {
     fn a_secret_answer_leaves_no_byte_in_the_read_chunk() {
         let (stream, mut theirs) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
-            crate::serve::<Secret>(&mut theirs, None, INCARNATION, MAX, |Say(bytes), reply| {
-                reply.answer(Say(bytes), |Say(bytes)| bytes)
-            })
+            crate::serve::<Secret>(
+                &mut theirs,
+                None,
+                INCARNATION,
+                MAX,
+                &crate::SystemClock,
+                |Say(bytes), reply| reply.answer(Say(bytes), |Say(bytes)| bytes),
+            )
         });
         let mut client = PollClient::<Secret>::new(stream, None, INCARNATION, MAX).unwrap();
         let mut pending = client.call(Say(vec![7; 100])).unwrap();

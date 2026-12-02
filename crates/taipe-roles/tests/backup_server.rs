@@ -1176,7 +1176,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         let mut worker = Worker::new(&mut logs, &mut reader, worker_config())
             .unwrap()
             .restoring();
-        let mut service = worker.serving_restore(&mut marker);
+        let mut service = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
         let mut channel = direct::Direct::new(&mut service);
         assert_eq!(
             restore_section(&mut channel, records, section, now),
@@ -1187,7 +1187,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
     let mut restarted = Worker::new(&mut logs, &mut reader, worker_config())
         .unwrap()
         .restoring();
-    let mut service = restarted.serving_restore(&mut marker);
+    let mut service = restarted.serving_restore(&mut marker, &taipe_ipc::SystemClock);
     let mut channel = direct::Direct::new(&mut service);
     let finished = finish_restore(&mut channel, now);
     assert!(

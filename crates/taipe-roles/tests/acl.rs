@@ -98,7 +98,15 @@ fn server(registry: &mut dyn RegistryRead, config: Config) -> Server<'_> {
 }
 
 fn capped(registry: &mut dyn RegistryRead, config: Config, caps: Caps) -> Server<'_> {
-    Server::new(registry, config, tickets(), vouchers(), caps, started())
+    Server::new(
+        registry,
+        config,
+        tickets(),
+        vouchers(),
+        caps,
+        started(),
+        &taipe_ipc::SystemClock,
+    )
 }
 
 const SEARCH_VOUCHER: Duration = Duration::from_secs(5);
@@ -736,7 +744,15 @@ fn query_server(reader: &mut dyn RegistryRead) -> Server<'_> {
         listener: Listener::Query,
         ..tickets()
     };
-    Server::new(reader, config, tickets, vouchers(), roomy(), started())
+    Server::new(
+        reader,
+        config,
+        tickets,
+        vouchers(),
+        roomy(),
+        started(),
+        &taipe_ipc::SystemClock,
+    )
 }
 
 #[test]
@@ -1179,6 +1195,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
         vouchers(),
         roomy(),
         now - SignedDuration::from_secs(60),
+        &taipe_ipc::SystemClock,
     );
     let minted = Admit {
         ticket: Ticket::seal(
@@ -1361,7 +1378,15 @@ fn query_connections_are_never_fenced() {
         listener: Listener::Query,
         ..tickets()
     };
-    let mut server = Server::new(&mut reader, config, tickets, vouchers(), roomy(), started());
+    let mut server = Server::new(
+        &mut reader,
+        config,
+        tickets,
+        vouchers(),
+        roomy(),
+        started(),
+        &taipe_ipc::SystemClock,
+    );
     let now = after_start(60);
     for second in [10, 20] {
         let hello = hello(READER_KEY, after_start(second));
@@ -1539,12 +1564,19 @@ fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let answered = answer.clone();
         let server = std::thread::spawn(move || {
-            taipe_ipc::serve::<Acl>(&mut theirs, None, INCARNATION, frame, |request, reply| {
-                let Request::Admit(admit) = request else {
-                    panic!("only admits are sent");
-                };
-                reply.answer(admit, |_| Ok(answered.clone()))
-            })
+            taipe_ipc::serve::<Acl>(
+                &mut theirs,
+                None,
+                INCARNATION,
+                frame,
+                &taipe_ipc::SystemClock,
+                |request, reply| {
+                    let Request::Admit(admit) = request else {
+                        panic!("only admits are sent");
+                    };
+                    reply.answer(admit, |_| Ok(answered.clone()))
+                },
+            )
         });
         let ticket = Ticket {
             sealed: Vec::new(),

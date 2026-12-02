@@ -175,7 +175,9 @@ fn a_key_holder_answers_nothing_for_a_hello_no_candidate_decrypts() {
 
 /// Starts a key holder serving `stream` on a thread of its own.
 fn serve(mut stream: net::UnixStream) -> thread::JoinHandle<Result<(), Error>> {
-    thread::spawn(move || key_holder().serve(&mut stream, INCARNATION, MAX_FRAME))
+    thread::spawn(move || {
+        key_holder().serve(&mut stream, INCARNATION, MAX_FRAME, &taipe_ipc::SystemClock)
+    })
 }
 
 #[compio::test]

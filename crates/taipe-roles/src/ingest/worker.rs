@@ -9,9 +9,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
 };
-use taipe_ipc::{
-    Clock, Handler, IncarnationId, Monotonic, Reply, Sent, Server, Share, Stream, Tick,
-};
+use taipe_ipc::{Clock, Handler, IncarnationId, Reply, Sent, Server, Share, Stream, Tick};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -297,7 +295,7 @@ impl<'a> Worker<'a> {
             }
         };
         server
-            .serve(&mut self.serving(keys, line_ceiling))
+            .serve(&mut self.serving(keys, line_ceiling, clock))
             .map(|ended| peer(ended.channel))
             .map_err(|failed| ServeError::new(failed.channel.map(peer), *failed.error))
     }
@@ -305,26 +303,36 @@ impl<'a> Worker<'a> {
     /// Returns the worker as it serves its front, and the backup server's
     /// calls outside restore mode: it runs a request the front forwards only
     /// once it checked it with `keys`, as a request its client sent and its
-    /// ACL server vouched for, and its lines against `line_ceiling`.
-    pub fn serving<'w>(&'w mut self, keys: &'w WorkerKeys, line_ceiling: u64) -> Serving<'w, 'a> {
+    /// ACL server vouched for, and its lines against `line_ceiling`, telling
+    /// the time by `clock`.
+    pub fn serving<'w>(
+        &'w mut self,
+        keys: &'w WorkerKeys,
+        line_ceiling: u64,
+        clock: &'w dyn Clock,
+    ) -> Serving<'w, 'a> {
         Serving {
             worker: self,
             keys,
             line_ceiling,
+            clock,
         }
     }
 
     /// Returns the worker as it serves the backup server in restore mode,
     /// into which it puts the worker as [`restoring`](Self::restoring)
-    /// does, and where it finishes a restore by removing `marker`.
+    /// does, and where it finishes a restore by removing `marker`, telling
+    /// the time by `clock`.
     pub fn serving_restore<'w>(
         &'w mut self,
         marker: &'w mut dyn RestoreMarker,
+        clock: &'w dyn Clock,
     ) -> Restoring<'w, 'a> {
         self.topics.restoring = true;
         Restoring {
             worker: self,
             marker,
+            clock,
         }
     }
 
@@ -628,6 +636,7 @@ pub struct Serving<'w, 'a> {
     worker: &'w mut Worker<'a>,
     keys: &'w WorkerKeys,
     line_ceiling: u64,
+    clock: &'w dyn Clock,
 }
 
 impl Handler<Ingest> for Serving<'_, '_> {
@@ -662,7 +671,7 @@ impl backup::Service for Serving<'_, '_> {
     }
 
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
-        self.worker.train_stored(request)
+        self.worker.train_stored(request, self.clock)
     }
 }
 
@@ -682,6 +691,7 @@ impl Tick for Serving<'_, '_> {
 pub struct Restoring<'w, 'a> {
     worker: &'w mut Worker<'a>,
     marker: &'w mut dyn RestoreMarker,
+    clock: &'w dyn Clock,
 }
 
 impl Handler<Backup> for Restoring<'_, '_> {
@@ -704,7 +714,7 @@ impl backup::Service for Restoring<'_, '_> {
     }
 
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
-        self.worker.train_stored(request)
+        self.worker.train_stored(request, self.clock)
     }
 }
 
@@ -738,7 +748,7 @@ impl Serving<'_, '_> {
 
 impl Service for Serving<'_, '_> {
     fn head(&mut self, Head { forwarded }: Head) -> Result<Answered, Unchecked> {
-        let path = wire::open_head(self.keys, &forwarded, Monotonic::now().0)
+        let path = wire::open_head(self.keys, &forwarded, self.clock.monotonic().0)
             .map_err(|error| Unchecked::of(&error, Method::Head))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
@@ -747,9 +757,13 @@ impl Service for Serving<'_, '_> {
     }
 
     fn append(&mut self, Append { forwarded }: Append) -> Result<Stored, Unchecked> {
-        let (path, append) =
-            wire::open_append(self.keys, &forwarded, Monotonic::now().0, self.line_ceiling)
-                .map_err(|error| Unchecked::of(&error, Method::Append))?;
+        let (path, append) = wire::open_append(
+            self.keys,
+            &forwarded,
+            self.clock.monotonic().0,
+            self.line_ceiling,
+        )
+        .map_err(|error| Unchecked::of(&error, Method::Append))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
         let (answer, trainable) = match self.worker.append(authorized.topic, &stream, append) {
@@ -764,7 +778,7 @@ impl Service for Serving<'_, '_> {
     }
 
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
-        self.worker.train(request)
+        self.worker.train(request, self.clock)
     }
 
     fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
@@ -840,9 +854,9 @@ impl Worker<'_> {
         stored
     }
 
-    fn train(&mut self, train: Train) -> Result<Option<Trained>, TrainError> {
+    fn train(&mut self, train: Train, clock: &dyn Clock) -> Result<Option<Trained>, TrainError> {
         let log = self.topics.log(train.topic);
-        Self::train_log(&mut self.failed_trainings, log, train)
+        Self::train_log(&mut self.failed_trainings, log, train, clock)
     }
 
     /// Trains `log`, the log of `train`'s topic, as [`Train`] asks.
@@ -854,6 +868,7 @@ impl Worker<'_> {
             trained,
             sample,
         }: Train,
+        clock: &dyn Clock,
     ) -> Result<Option<Trained>, TrainError> {
         let found = log.and_then(|log| Ok((log.trainable()?, log)));
         let (trainable, log) = match found {
@@ -867,7 +882,7 @@ impl Worker<'_> {
             debug!(?topic, ?trainable, "training asked before the log is due");
             return Err(TrainError::NotDue);
         }
-        let started = Instant::now();
+        let started = clock.now();
         let outcome = log.train(trained, sample.min(Self::MAX_SAMPLE));
         match &outcome {
             Ok(Some(dictionary)) => info!(
@@ -876,7 +891,7 @@ impl Worker<'_> {
                 entries = dictionary.entries,
                 sample = dictionary.sample,
                 size = dictionary.size,
-                took = ?started.elapsed(),
+                took = ?clock.now().saturating_duration_since(started),
                 "trained a dictionary"
             ),
             Ok(None) => debug!(?topic, trained, "training asked on stale numbers"),
@@ -1128,9 +1143,13 @@ impl Worker<'_> {
 
     /// Trains a log for the backup server, as [`Topics::log_to_train`]
     /// picks it.
-    fn train_stored(&mut self, train: Train) -> Result<Option<Trained>, TrainError> {
+    fn train_stored(
+        &mut self,
+        train: Train,
+        clock: &dyn Clock,
+    ) -> Result<Option<Trained>, TrainError> {
         let log = self.topics.log_to_train(train.topic, self.open, self.moved);
-        Self::train_log(&mut self.failed_trainings, log, train)
+        Self::train_log(&mut self.failed_trainings, log, train, clock)
     }
 }
 

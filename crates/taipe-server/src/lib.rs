@@ -249,7 +249,7 @@ pub fn ingest_restoring(
         .channel::<Backup>(backup, incarnation, Share::WHOLE, None, max_frame)
         .map_err(on_backup)?;
     server
-        .serve(&mut worker.serving_restore(&mut marker))
+        .serve(&mut worker.serving_restore(&mut marker, clock))
         .map_err(|failed| {
             ingest::ServeError::new(failed.channel.map(|_| ingest::Peer::Backup), *failed.error)
         })?;
@@ -332,6 +332,10 @@ pub fn query(
 /// # Errors
 ///
 /// Returns the channel's error.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the ACL server"
+)]
 pub fn acl(
     config: AclConfig,
     ticket_key: TicketKey,
@@ -340,6 +344,7 @@ pub fn acl(
     stream: &mut (impl Read + Write),
     incarnation: IncarnationId,
     max_frame: usize,
+    clock: &dyn Clock,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -361,7 +366,8 @@ pub fn acl(
         tickets,
         vouchers,
         config.caps,
-        jiff::Timestamp::now(),
+        clock.wall(),
+        clock,
     )
     .serve(stream, incarnation, max_frame)
 }
@@ -418,6 +424,7 @@ pub async fn ingest_front(
     max_frame: usize,
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
+    clock: Rc<dyn Clock>,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
         Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
@@ -435,6 +442,7 @@ pub async fn ingest_front(
         acl,
         worker,
         random,
+        clock,
     )?);
     front.run(listener, stop).await;
     drop(front);
@@ -467,6 +475,7 @@ pub async fn query_front(
     max_frame: usize,
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
+    clock: Rc<dyn Clock>,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();
     let mut drivers = Vec::new();
@@ -489,6 +498,7 @@ pub async fn query_front(
         acl,
         workers,
         random,
+        clock,
     )?);
     front.run(listener, stop).await;
     drop(front);
@@ -501,7 +511,8 @@ pub async fn query_front(
 }
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the
-/// agents' parsers and a checkpointer beside it, until `stop` returns true.
+/// agents' parsers and a checkpointer beside it, telling the time by
+/// `clock`, until `stop` returns true.
 ///
 /// # Errors
 ///
@@ -510,6 +521,7 @@ pub fn indexer(
     config: &IndexerConfig,
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
+    clock: Box<dyn Clock>,
 ) -> io::Result<()> {
     let _span = info_span!("indexer").entered();
     let mut topics = SqliteIndexes::new(&config.data);
@@ -524,6 +536,7 @@ pub fn indexer(
         taipe_parsers::parsers(),
         watchdog,
         stop,
+        clock,
     );
     Ok(())
 }
@@ -533,6 +546,7 @@ pub fn verifier(
     progress: &dyn Watchdog,
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
+    clock: &dyn Clock,
 ) {
     let _span = info_span!("verifier").entered();
     let mut topics = SqliteReaders::new(&config.data);
@@ -544,5 +558,6 @@ pub fn verifier(
         progress,
         crashed,
         stop,
+        clock,
     );
 }

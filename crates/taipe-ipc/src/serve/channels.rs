@@ -8,19 +8,35 @@ use super::share::{ChannelId, Share, Shares};
 use super::{Handler, Reply, unanswered};
 use crate::frame::{FrameReader, read_message};
 use crate::stop::{Cancels, Stop};
-use crate::{Call, Error, Hello, IncarnationId, Protocol};
+use crate::{Call, Error, Hello, IncarnationId, Monotonic, Protocol};
 
 /// Tells the time.
 pub trait Clock {
+    /// Returns the time on this process's monotonic clock.
     fn now(&self) -> Instant;
+
+    /// Returns the time on the monotonic clock the server's processes share.
+    fn monotonic(&self) -> Monotonic;
+
+    /// Returns the time of day, for what is compared across hosts or
+    /// reboots.
+    fn wall(&self) -> jiff::Timestamp;
 }
 
-/// The clock of [`Instant::now`].
+/// The system's clocks.
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn monotonic(&self) -> Monotonic {
+        Monotonic::now()
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
     }
 }
 
@@ -218,7 +234,7 @@ impl<H> Channels<H> {
         self.out.clear();
         let started = clock.now();
         bound
-            .run(handler, &mut self.out)
+            .run(handler, &mut self.out, clock)
             .map_err(|error| (next, error))?;
         self.shares
             .charge(next, clock.now().saturating_duration_since(started));
@@ -248,7 +264,7 @@ trait Bound<H> {
     fn waiting(&self) -> bool;
     fn holds_request(&self) -> bool;
     fn secret(&self) -> bool;
-    fn run(&mut self, handler: &mut H, out: &mut Vec<u8>) -> Result<(), Error>;
+    fn run(&mut self, handler: &mut H, out: &mut Vec<u8>, clock: &dyn Clock) -> Result<(), Error>;
 }
 
 struct BoundTo<P> {
@@ -301,7 +317,7 @@ impl<P: Protocol, H: Handler<P>> Bound<H> for BoundTo<P> {
         P::SECRET_RESPONSES
     }
 
-    fn run(&mut self, handler: &mut H, out: &mut Vec<u8>) -> Result<(), Error> {
+    fn run(&mut self, handler: &mut H, out: &mut Vec<u8>, clock: &dyn Clock) -> Result<(), Error> {
         let payload = self
             .frames
             .next_frame()?
@@ -309,7 +325,7 @@ impl<P: Protocol, H: Handler<P>> Bound<H> for BoundTo<P> {
         let request: Call<P::Request> = read_message(payload)?;
         let _span = debug_span!("request", protocol = P::NAME, id = request.id).entered();
         let stop = Stop::new(request.id, request.deadline, self.cancels.clone());
-        if let Some(reason) = stop.reason() {
+        if let Some(reason) = stop.reason(clock.now()) {
             debug!(%reason, "request not run");
             return unanswered(out, self.max_frame, request.id, reason);
         }
@@ -322,7 +338,7 @@ impl<P: Protocol, H: Handler<P>> Bound<H> for BoundTo<P> {
             brand: PhantomData,
         };
         handler.handle(request.body, reply)?;
-        if let Some(reason) = stop.reason() {
+        if let Some(reason) = stop.reason(clock.now()) {
             debug!(%reason, "request stopped");
             out.clear();
             unanswered(out, self.max_frame, request.id, reason)?;
@@ -831,12 +847,8 @@ mod tests {
             .bind::<Store>(INCARNATION, Share::WHOLE, Some(cancels.clone()), MAX)
             .unwrap();
         feed(&mut channels, A, &hello("store")).unwrap();
-        feed(
-            &mut channels,
-            A,
-            &call(0, Some(Instant::now()), Put::Put(1)),
-        )
-        .unwrap();
+        feed(&mut channels, A, &call(0, Some(clock.now()), Put::Put(1))).unwrap();
+        clock.advance(Duration::from_millis(1));
         cancels.cancel(1);
         feed(&mut channels, A, &put(1, 2)).unwrap();
         let later = 1 + CANCEL_SLOTS as u64;

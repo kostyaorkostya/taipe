@@ -64,6 +64,7 @@ fn start(
             cancels.as_ref(),
             INCARNATION,
             MAX,
+            &taipe_ipc::SystemClock,
             |Say(bytes), reply| {
                 let said = answer(bytes, reply.stop());
                 reply.answer(Say(said), |Say(said)| said)
@@ -337,12 +338,14 @@ fn a_call_by_expires_while_the_server_runs_it_and_the_next_is_answered() {
         move |bytes, stop| {
             if bytes.first() == Some(&0) {
                 let started = Instant::now();
-                while stop.reason().is_none() {
+                while stop.reason(Instant::now()).is_none() {
                     assert!(started.elapsed() < PATIENCE, "never stopped");
                     thread::sleep(Duration::from_millis(1));
                 }
             }
-            seen.lock().unwrap().push((bytes.clone(), stop.reason()));
+            seen.lock()
+                .unwrap()
+                .push((bytes.clone(), stop.reason(Instant::now())));
             bytes
         }
     });

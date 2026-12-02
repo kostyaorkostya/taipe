@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::index::{
     Heartbeat, IndexError, Indexer, Indexes, Indexing, Parsers, Skips, Step, Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
+use taipe_ipc::Clock;
 use tracing::{debug, info, warn};
 
 use crate::fair::{Fair, nanos};
@@ -95,6 +96,7 @@ pub fn run(
     parsers: Parsers,
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
+    clock: Box<dyn Clock>,
 ) {
     let indexer = Indexer::new(
         parsers,
@@ -103,7 +105,7 @@ pub fn run(
             bytes: config.batch_bytes,
         },
     );
-    let mut scheduler = Scheduler::new(indexer);
+    let mut scheduler = Scheduler::new(indexer, clock);
     while !stop() {
         scheduler.discover(topics).report();
         let round = scheduler.round(topics, watchdog);
@@ -124,7 +126,7 @@ pub struct Scheduler {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
     fair: Fair<TopicId, ()>,
-    clock: Box<dyn Fn() -> Instant>,
+    clock: Box<dyn Clock>,
 }
 
 #[derive(Default)]
@@ -163,11 +165,7 @@ impl Round {
 impl Scheduler {
     const LAG: Duration = Duration::from_millis(250);
 
-    pub fn new(indexer: Indexer) -> Self {
-        Self::with_clock(indexer, Box::new(Instant::now))
-    }
-
-    pub fn with_clock(indexer: Indexer, clock: Box<dyn Fn() -> Instant>) -> Self {
+    pub fn new(indexer: Indexer, clock: Box<dyn Clock>) -> Self {
         Self {
             indexer,
             states: BTreeMap::new(),
@@ -234,9 +232,9 @@ impl Scheduler {
                 }
             }
         }
-        let began = (self.clock)();
+        let began = self.clock.now();
         for _ in 0..self.fair.ready() {
-            if (self.clock)().saturating_duration_since(began) >= Self::LAG {
+            if self.clock.now().saturating_duration_since(began) >= Self::LAG {
                 break;
             }
             let Some(topic) = self.fair.first() else {
@@ -247,9 +245,9 @@ impl Scheduler {
                 continue;
             };
             self.fair.start(topic, 0);
-            let started = (self.clock)();
+            let started = self.clock.now();
             let turned = turn(&self.indexer, topic, state, topics, watchdog);
-            let cost = (self.clock)().saturating_duration_since(started);
+            let cost = self.clock.now().saturating_duration_since(started);
             self.fair.settle(topic, 0, nanos(cost));
             match turned {
                 Ok(true) => {

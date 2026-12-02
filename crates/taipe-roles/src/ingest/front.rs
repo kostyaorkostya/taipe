@@ -16,7 +16,7 @@ use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId, Trainable};
-use taipe_ipc::{Client, Method};
+use taipe_ipc::{Client, Clock, Method};
 use taipe_wire::Random;
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
@@ -222,6 +222,10 @@ impl Front {
     /// # Errors
     ///
     /// Returns what [`Config::validate`] returns.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part its process hands the front"
+    )]
     pub fn new(
         config: Config,
         connection_ttl: Duration,
@@ -230,6 +234,7 @@ impl Front {
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
         random: Rc<dyn Random>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let work = Rc::new(Work {
@@ -248,6 +253,7 @@ impl Front {
                 config.max_connections.get(),
                 connection_ttl,
                 Rc::clone(&random),
+                clock,
             ),
             limits: config.limits(),
             work,
@@ -338,7 +344,7 @@ impl Front {
     ) {
         let mut server = connection.server.borrow_mut();
         loop {
-            match server.next_request(Instant::now()) {
+            match server.next_request(self.gate.clock().now()) {
                 Ok(Some(request)) => {
                     let sent = request.sent();
                     let call = self.gate.authorize(Authorize {
@@ -347,9 +353,10 @@ impl Front {
                         id: sent.id,
                         hash: sent.hash,
                     });
+                    let clock = Rc::clone(self.gate.clock());
                     let acl = Box::pin(async move {
                         let answered = call.await;
-                        Unvouched::of(answered, identity, lifetime_end, Instant::now())
+                        Unvouched::of(answered, identity, lifetime_end, clock.now())
                     });
                     let _ = authorizing.unbounded_send(Authorizing { acl, request });
                 }
@@ -649,7 +656,7 @@ impl shared::Front for Front {
         );
         let mut ended = IngestServer::new(self.limits, Rc::clone(&self.budget));
         ended.fence();
-        let by = Instant::now() + IngestConnection::CUT_WRITE;
+        let by = self.gate.clock().now() + IngestConnection::CUT_WRITE;
         ended.fenced(self.work.fence(cut, Some(by)).await);
         connection.cut(ended, writer).await
     }

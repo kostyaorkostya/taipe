@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use taipe_ipc::{IncarnationId, Method, Monotonic, Protocol, serve};
+use taipe_ipc::{Clock, IncarnationId, Method, Monotonic, Protocol, serve};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys};
@@ -101,15 +101,17 @@ impl<L: Limits> Server<L> {
         stream: &mut (impl Read + Write),
         incarnation: IncarnationId,
         max_frame: usize,
+        clock: &dyn Clock,
     ) -> Result<(), taipe_ipc::Error> {
         serve::<KeyHolder>(
             stream,
             None,
             incarnation,
             max_frame,
+            clock,
             |request, reply| match request {
                 Request::Handshake(handshake) => reply.answer(handshake, |handshake| {
-                    self.handshake(&handshake, Monotonic::now())
+                    self.handshake(&handshake, clock.monotonic())
                 }),
             },
         )

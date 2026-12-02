@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::{Clock, SystemClock};
+
 /// A time on `CLOCK_MONOTONIC`, in nanoseconds, which the server's processes
 /// share.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -23,25 +25,26 @@ impl Monotonic {
         Self::of(Self::clock())
     }
 
-    /// Returns `instant` on the shared clock.
+    /// Returns `instant` on the shared clock, as `clock` tells the two
+    /// apart.
     #[must_use]
-    pub(crate) fn from_instant(instant: Instant) -> Self {
-        let (now, clock) = (Instant::now(), Self::clock());
+    pub fn from_instant(instant: Instant, clock: &dyn Clock) -> Self {
+        let (now, shared) = (clock.now(), Duration::from_nanos(clock.monotonic().0));
         Self::of(match instant.checked_duration_since(now) {
-            Some(ahead) => clock.saturating_add(ahead),
-            None => clock.saturating_sub(now.duration_since(instant)),
+            Some(ahead) => shared.saturating_add(ahead),
+            None => shared.saturating_sub(now.duration_since(instant)),
         })
     }
 
-    /// Returns this time as an [`Instant`]; `None` if it is too far ahead to
-    /// be one.
+    /// Returns this time as an [`Instant`], as `clock` tells the two apart;
+    /// `None` if it is too far ahead to be one.
     #[must_use]
-    pub fn to_instant(self) -> Option<Instant> {
-        let (now, clock) = (Instant::now(), Self::clock());
+    pub fn to_instant(self, clock: &dyn Clock) -> Option<Instant> {
+        let (now, shared) = (clock.now(), Duration::from_nanos(clock.monotonic().0));
         let at = Duration::from_nanos(self.0);
-        match at.checked_sub(clock) {
+        match at.checked_sub(shared) {
             Some(ahead) => now.checked_add(ahead),
-            None => Some(now.checked_sub(clock.saturating_sub(at)).unwrap_or(now)),
+            None => Some(now.checked_sub(shared.saturating_sub(at)).unwrap_or(now)),
         }
     }
 
@@ -61,19 +64,51 @@ pub(crate) fn serialize<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     deadline
-        .map(|deadline| Monotonic::from_instant(deadline).0)
+        .map(|deadline| Monotonic::from_instant(deadline, &SystemClock).0)
         .serialize(serializer)
 }
 
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Instant>, D::Error> {
-    Ok(Option::<u64>::deserialize(deserializer)?.and_then(|at| Monotonic(at).to_instant()))
+    Ok(Option::<u64>::deserialize(deserializer)?
+        .and_then(|at| Monotonic(at).to_instant(&SystemClock)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clock that stands still at second 1000 of the shared clock.
+    struct Fixed(Instant);
+
+    impl Clock for Fixed {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn monotonic(&self) -> Monotonic {
+            Monotonic(1_000_000_000_000)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    #[test]
+    fn an_instant_and_its_time_on_the_shared_clock_are_as_far_from_now() {
+        let clock = Fixed(Instant::now());
+        let second = Duration::from_secs(1);
+        for (instant, shared) in [
+            (clock.0, 1_000_000_000_000),
+            (clock.0 + second, 1_001_000_000_000),
+            (clock.0.checked_sub(second).unwrap(), 999_000_000_000),
+        ] {
+            assert_eq!(Monotonic::from_instant(instant, &clock), Monotonic(shared));
+            assert_eq!(Monotonic(shared).to_instant(&clock), Some(instant));
+        }
+    }
 
     #[test]
     fn an_instant_crosses_the_wire_off_by_at_most_the_time_the_crossing_took() {
@@ -84,7 +119,9 @@ mod tests {
                 .unwrap(),
         ] {
             let started = Instant::now();
-            let back = Monotonic::from_instant(deadline).to_instant().unwrap();
+            let back = Monotonic::from_instant(deadline, &SystemClock)
+                .to_instant(&SystemClock)
+                .unwrap();
             let took = started.elapsed();
             let skew = back
                 .checked_duration_since(deadline)
@@ -95,9 +132,9 @@ mod tests {
 
     #[test]
     fn now_is_the_instant_now_on_the_shared_clock() {
-        let before = Monotonic::from_instant(Instant::now());
+        let before = Monotonic::from_instant(Instant::now(), &SystemClock);
         let now = Monotonic::now();
-        let after = Monotonic::from_instant(Instant::now());
+        let after = Monotonic::from_instant(Instant::now(), &SystemClock);
         assert!(
             before <= now && now <= after,
             "{before:?} {now:?} {after:?}"
@@ -116,12 +153,13 @@ mod tests {
 
     #[test]
     fn a_time_before_the_clock_began_has_passed() {
-        assert!(Monotonic(0).to_instant().unwrap() <= Instant::now());
+        let clock = Fixed(Instant::now());
+        assert!(Monotonic(0).to_instant(&clock).unwrap() <= clock.0);
     }
 
     #[test]
     fn the_furthest_time_stays_ahead() {
-        let far = Monotonic(u64::MAX).to_instant();
+        let far = Monotonic(u64::MAX).to_instant(&SystemClock);
         assert!(far.is_none_or(|far| far > Instant::now() + Duration::from_secs(1 << 30)));
     }
 }

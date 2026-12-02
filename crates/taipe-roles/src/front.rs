@@ -25,7 +25,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_ipc::{Client, Monotonic, Unanswered};
+use taipe_ipc::{Client, Clock, Monotonic, Unanswered};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
@@ -251,6 +251,7 @@ pub(crate) struct Gate {
     tasks: Cell<usize>,
     task_ended: Event,
     random: Rc<dyn Random>,
+    clock: Rc<dyn Clock>,
 }
 
 impl Gate {
@@ -259,7 +260,12 @@ impl Gate {
     /// admits their tickets. Hellos from sources admitted recently, at most
     /// `max_recent` of them, go to the key holder first; an admission counts
     /// as recent for an hour, or for `connection_ttl` if that is longer. It
-    /// draws the handshake timeout and the transports' padding from `random`.
+    /// draws the handshake timeout and the transports' padding from `random`,
+    /// and tells the time by `clock`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part its front hands the gate"
+    )]
     pub fn new(
         keys: Vec<[u8; KEY_LEN]>,
         key_holder: Client<KeyHolder>,
@@ -268,11 +274,17 @@ impl Gate {
         max_recent: usize,
         connection_ttl: Duration,
         random: Rc<dyn Random>,
+        clock: Rc<dyn Clock>,
     ) -> Self {
         let recent = Recent::new(max_recent, connection_ttl);
         Self {
             keys,
-            key_holder: KeyHolderCalls::new(key_holder, recent, accepting.max_handshakes.get()),
+            key_holder: KeyHolderCalls::new(
+                key_holder,
+                recent,
+                accepting.max_handshakes.get(),
+                Rc::clone(&clock),
+            ),
             fences: Rc::new(Fences {
                 acl,
                 connections: RefCell::default(),
@@ -287,6 +299,7 @@ impl Gate {
             tasks: Cell::new(0),
             task_ended: Event::new(),
             random,
+            clock,
         }
     }
 
@@ -297,6 +310,11 @@ impl Gate {
         request: Authorize,
     ) -> impl Future<Output = Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>> + use<> {
         self.fences.authorize(request)
+    }
+
+    /// Returns the clock the front tells the time by.
+    pub fn clock(&self) -> &Rc<dyn Clock> {
+        &self.clock
     }
 
     /// Returns how long one write to a client may take.
@@ -386,7 +404,7 @@ pub(crate) trait Front: 'static {
                 debug!(%source, "too many handshakes from one source");
                 continue;
             };
-            let deadline = Instant::now() + gate.handshake_timeout;
+            let deadline = gate.clock.now() + gate.handshake_timeout;
             let task = TaskGuard::new(self);
             compio::runtime::spawn(async move {
                 if let Err(error) = task.0.serve(stream, deadline, slot).await {
@@ -587,7 +605,7 @@ impl Gate {
     ) -> impl Future<Output = Result<Result<Admission, Refused>, taipe_ipc::Error>> + use<> {
         let connection = ticket.connection;
         let lifetime_end = Monotonic(ticket.lifetime_end())
-            .to_instant()
+            .to_instant(&*self.clock)
             .expect("an Instant holds any u64 of nanoseconds of CLOCK_MONOTONIC");
         let fence = self.fences.listed(connection);
         let number = self.fences.number();
@@ -807,18 +825,25 @@ struct KeyHolderCalls {
     in_flight: Cell<bool>,
     /// Notified when a call leaves the queue or its answer arrives.
     changed: Event,
+    clock: Rc<dyn Clock>,
 }
 
 impl KeyHolderCalls {
     /// Returns calls on `client` that serve first the hellos of the sources
     /// `recent` holds, and keep the debts of at most `max_idle` idle sources,
-    /// and as many idle prefixes in each group.
-    fn new(client: Client<KeyHolder>, recent: Recent, max_idle: usize) -> Rc<Self> {
+    /// and as many idle prefixes in each group, queueing them by `clock`.
+    fn new(
+        client: Client<KeyHolder>,
+        recent: Recent,
+        max_idle: usize,
+        clock: Rc<dyn Clock>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             client,
             hellos: RefCell::new(HelloQueue::new(recent, max_idle)),
             in_flight: Cell::new(false),
             changed: Event::new(),
+            clock,
         })
     }
 
@@ -832,7 +857,7 @@ impl KeyHolderCalls {
         let turn = self
             .hellos
             .borrow_mut()
-            .push(source, charge, Instant::now());
+            .push(source, charge, self.clock.now());
         let waiting = Waiting { calls: self, turn };
         until(&self.changed, || {
             !self.in_flight.get() && self.hellos.borrow().first() == Some(turn)
@@ -861,7 +886,7 @@ impl KeyHolderCalls {
         self.hellos
             .borrow_mut()
             .recent
-            .admitted(source, Instant::now());
+            .admitted(source, self.clock.now());
     }
 }
 
@@ -1440,6 +1465,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX_FRAME,
+                &taipe_ipc::SystemClock,
                 |request, reply| match request {
                     Request::Admit(admit) => {
                         let admitted = admitted.clone().expect("asked to admit");
@@ -1597,6 +1623,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX_FRAME,
+                &taipe_ipc::SystemClock,
                 |request, reply| {
                     let Request::Authorize(authorize) = request else {
                         panic!("{request:?} is not asked");
@@ -1813,6 +1840,7 @@ mod tests {
             fences().await.0.acl.clone(),
             answering_nothing().await,
             std::rc::Rc::new(taipe_wire::OsRandom),
+            std::rc::Rc::new(taipe_ipc::SystemClock),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -1836,6 +1864,7 @@ mod tests {
             fences().await.0.acl.clone(),
             vec![answering_nothing().await],
             std::rc::Rc::new(taipe_wire::OsRandom),
+            std::rc::Rc::new(taipe_ipc::SystemClock),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -2669,6 +2698,7 @@ mod tests {
                     None,
                     INCARNATION,
                     MAX_FRAME,
+                    &taipe_ipc::SystemClock,
                     |request, reply| {
                         let key_holder::Request::Handshake(handshake) = request;
                         seen_tx.send(handshake.hello.clone()).unwrap();
@@ -2743,7 +2773,12 @@ mod tests {
     async fn hellos_of_one_source_waiting_for_the_key_holder_are_passed_on_in_the_order_they_arrived()
      {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
+        let calls = KeyHolderCalls::new(
+            held.client.clone(),
+            Recent::new(1, TTL),
+            MAX_IDLE,
+            std::rc::Rc::new(taipe_ipc::SystemClock),
+        );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let first = call(&calls, 1, vec![0], later());
@@ -2767,7 +2802,12 @@ mod tests {
     #[compio::test]
     async fn a_waiting_hello_whose_deadline_passes_is_never_passed_on() {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
+        let calls = KeyHolderCalls::new(
+            held.client.clone(),
+            Recent::new(1, TTL),
+            MAX_IDLE,
+            std::rc::Rc::new(taipe_ipc::SystemClock),
+        );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let expiring = call(
@@ -2793,7 +2833,12 @@ mod tests {
     #[compio::test]
     async fn a_hello_is_charged_one_trial_decryption_per_candidate() {
         let held = Held::start().await;
-        let calls = KeyHolderCalls::new(held.client.clone(), Recent::new(1, TTL), MAX_IDLE);
+        let calls = KeyHolderCalls::new(
+            held.client.clone(),
+            Recent::new(1, TTL),
+            MAX_IDLE,
+            std::rc::Rc::new(taipe_ipc::SystemClock),
+        );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
         let waiting_call = call(&calls, 1, vec![0, 2, 5], later());
@@ -2822,7 +2867,7 @@ mod tests {
                 TTL,
                 std::sync::Arc::new(taipe_wire::OsRandom),
             )
-            .serve(&mut theirs, INCARNATION, MAX_FRAME)
+            .serve(&mut theirs, INCARNATION, MAX_FRAME, &taipe_ipc::SystemClock)
         });
         let stream = compio::net::UnixStream::from_std(ours).unwrap();
         let (key_holder, driver) = Client::<KeyHolder>::connect(stream, INCARNATION, MAX_FRAME)
@@ -2838,6 +2883,7 @@ mod tests {
             1,
             TTL,
             std::rc::Rc::new(taipe_wire::OsRandom),
+            std::rc::Rc::new(taipe_ipc::SystemClock),
         );
         let (_, hello) = ClientHandshake::<ingest::Limits>::start(
             &[7; 32],

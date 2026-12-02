@@ -2496,6 +2496,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "hex",
+ "jiff",
  "local-event",
  "postcard",
  "proptest",

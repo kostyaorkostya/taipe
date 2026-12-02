@@ -588,9 +588,14 @@ mod tests {
         ours.shutdown(Shutdown::Write).unwrap();
         let served = bounded(move || {
             let mut flaky = Flaky::new(theirs, false);
-            crate::serve::<Echo>(&mut flaky, None, INCARNATION, MAX, |request, reply| {
-                reply.answer(request, |Say::Say(bytes)| bytes)
-            })
+            crate::serve::<Echo>(
+                &mut flaky,
+                None,
+                INCARNATION,
+                MAX,
+                &crate::SystemClock,
+                |request, reply| reply.answer(request, |Say::Say(bytes)| bytes),
+            )
             .map_err(|error| error.to_string())
         });
         assert_eq!(served, Ok(()));
@@ -603,9 +608,14 @@ mod tests {
         let (ours, theirs) = client();
         let served = bounded(move || {
             let mut flaky = Flaky::new(theirs, true);
-            crate::serve::<Echo>(&mut flaky, None, INCARNATION, MAX, |request, reply| {
-                reply.answer(request, |Say::Say(bytes)| bytes)
-            })
+            crate::serve::<Echo>(
+                &mut flaky,
+                None,
+                INCARNATION,
+                MAX,
+                &crate::SystemClock,
+                |request, reply| reply.answer(request, |Say::Say(bytes)| bytes),
+            )
             .map_err(|error| match error {
                 Error::Io(error) => (error.kind(), error.to_string()),
                 error => panic!("{error:?}"),

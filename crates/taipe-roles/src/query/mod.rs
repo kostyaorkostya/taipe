@@ -8,7 +8,6 @@ mod show;
 mod worker;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
@@ -135,20 +134,14 @@ pub fn dispatch<'a>(
 
 fn interrupt(stop: &Stop, clock: &Arc<dyn Clock + Send + Sync>) -> Interrupt {
     let interrupt = match stop.deadline() {
-        Some(deadline) => Interrupt::NEVER.or_when(passed(deadline, clock)),
+        Some(deadline) => {
+            let clock = Arc::clone(clock);
+            Interrupt::NEVER.or_when(move || clock.now() >= deadline)
+        }
         None => Interrupt::NEVER,
     };
     let stop = stop.clone();
     interrupt.or_when(move || stop.cancelled())
-}
-
-/// Returns whether `deadline` has passed by `clock`.
-fn passed(
-    deadline: Instant,
-    clock: &Arc<dyn Clock + Send + Sync>,
-) -> impl Fn() -> bool + Send + Sync + 'static {
-    let clock = Arc::clone(clock);
-    move || clock.now() >= deadline
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]

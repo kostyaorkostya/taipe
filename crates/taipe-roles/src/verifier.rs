@@ -2,13 +2,14 @@
 //! its log and scrubs the log, writing nothing.
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::index::{
     Finding, Heartbeat, IndexRead, Parsers, ScrubbedLog, Verifiable, Verifier,
 };
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
+use taipe_ipc::Clock;
 use tracing::{debug, error, info, warn};
 
 use crate::indexer::{TopicBeat, Watchdog};
@@ -49,6 +50,10 @@ const STOP_POLL: Duration = Duration::from_millis(250);
 
 /// `crashed` names the entry a verifier before this one was parsing when it
 /// failed, which this one reports and passes over once.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the verifier"
+)]
 pub fn run(
     config: &Config,
     batch: ReadLimit,
@@ -57,6 +62,7 @@ pub fn run(
     progress: &dyn Watchdog,
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
+    clock: &dyn Clock,
 ) {
     if let Some((topic, lsn)) = crashed {
         error!(
@@ -71,10 +77,11 @@ pub fn run(
         stop,
     };
     while !stop() {
-        let started = Instant::now();
+        let started = clock.now();
         pass.over(topics, progress);
-        while !stop() && started.elapsed() < config.every {
-            thread::sleep(STOP_POLL.min(config.every.saturating_sub(started.elapsed())));
+        let elapsed = || clock.now().saturating_duration_since(started);
+        while !stop() && elapsed() < config.every {
+            thread::sleep(STOP_POLL.min(config.every.saturating_sub(elapsed())));
         }
     }
 }
@@ -750,6 +757,7 @@ mod tests {
                 &progress,
                 Some((TOPIC, Lsn(9))),
                 &stop,
+                &taipe_ipc::SystemClock,
             );
         });
         assert!(progress.parsed().contains(&Lsn(5)));

@@ -99,14 +99,11 @@ impl Stop {
             .is_some_and(|cancels| cancels.cancelled(self.id))
     }
 
-    /// Returns why the request should stop, if it should.
-    pub fn reason(&self) -> Option<Unanswered> {
+    /// Returns why the request should stop at `now`, if it should.
+    pub fn reason(&self, now: Instant) -> Option<Unanswered> {
         if self.cancelled() {
             Some(Unanswered::Cancelled)
-        } else if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        } else if self.deadline.is_some_and(|deadline| now >= deadline) {
             Some(Unanswered::Expired)
         } else {
             None
@@ -126,6 +123,8 @@ impl std::fmt::Debug for Stop {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const SLOTS: u64 = CANCEL_SLOTS as u64;
@@ -170,11 +169,14 @@ mod tests {
     #[test]
     fn a_passed_deadline_expires_and_a_cancel_wins_over_it() {
         let cancels = Cancels::local();
-        let past = Some(Instant::now());
-        let stop = Stop::new(1, past, Some(cancels.clone()));
-        assert_eq!(stop.reason(), Some(Unanswered::Expired));
+        let now = Instant::now();
+        let stop = Stop::new(1, Some(now), Some(cancels.clone()));
+        let before = now.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(stop.reason(before), None);
+        assert_eq!(stop.reason(now), Some(Unanswered::Expired));
         cancels.cancel(1);
-        assert_eq!(stop.reason(), Some(Unanswered::Cancelled));
-        assert_eq!(Stop::new(2, None, None).reason(), None);
+        assert_eq!(stop.reason(before), Some(Unanswered::Cancelled));
+        assert_eq!(stop.reason(now), Some(Unanswered::Cancelled));
+        assert_eq!(Stop::new(2, None, None).reason(now), None);
     }
 }

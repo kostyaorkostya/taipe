@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
-use taipe_ipc::{IncarnationId, Monotonic, serve};
+use taipe_ipc::{Clock, IncarnationId, Monotonic, serve};
 use taipe_wire::auth::{
     Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
 };
@@ -124,6 +124,7 @@ pub struct Server<'a> {
     tickets: Tickets,
     vouchers: Vouchers,
     started: jiff::Timestamp,
+    clock: &'a dyn Clock,
     accepted: HashMap<IdentityId, Accepted>,
     /// Identities reported as reaching the server through a previous key.
     on_previous: HashSet<IdentityId>,
@@ -327,7 +328,7 @@ impl<'a> Server<'a> {
     /// Starts a server that admits only tickets that open with `tickets` and
     /// hellos newer than `started`, recording connections up to `caps` until
     /// the end of each one's lifetime at the latest, and issues vouchers with
-    /// `vouchers`.
+    /// `vouchers`, telling the time by `clock`.
     pub fn new(
         registry: &'a mut dyn RegistryRead,
         config: Config,
@@ -335,6 +336,7 @@ impl<'a> Server<'a> {
         vouchers: Vouchers,
         caps: Caps,
         started: jiff::Timestamp,
+        clock: &'a dyn Clock,
     ) -> Self {
         Self {
             registry,
@@ -346,6 +348,7 @@ impl<'a> Server<'a> {
             tickets,
             vouchers,
             started,
+            clock,
             accepted: HashMap::new(),
             on_previous: HashSet::new(),
         }
@@ -362,9 +365,15 @@ impl<'a> Server<'a> {
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<Acl>(stream, None, incarnation, max_frame, |request, reply| {
-            dispatch(self, request, reply)
-        })
+        let clock = self.clock;
+        serve::<Acl>(
+            stream,
+            None,
+            incarnation,
+            max_frame,
+            clock,
+            |request, reply| dispatch(self, request, reply),
+        )
     }
 
     /// Answers `admit` as [`Service::admit`] does, with `now` as the server's
@@ -570,7 +579,7 @@ impl<'a> Server<'a> {
 
 impl Service for Server<'_> {
     fn admit(&mut self, request: Admit) -> Result<Admitted, Refused> {
-        self.admit_at(&request, jiff::Timestamp::now(), Monotonic::now())
+        self.admit_at(&request, self.clock.wall(), self.clock.monotonic())
     }
 
     fn closed(&mut self, Closed { connection }: Closed) {
@@ -578,7 +587,7 @@ impl Service for Server<'_> {
     }
 
     fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized> {
-        self.authorize_at(&request, Monotonic::now())
+        self.authorize_at(&request, self.clock.monotonic())
     }
 }
 

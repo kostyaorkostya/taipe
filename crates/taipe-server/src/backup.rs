@@ -744,7 +744,7 @@ mod tests {
                 .unwrap();
             let mut marker = Marker;
             let mut gated = Gated {
-                restoring: worker.serving_restore(&mut marker),
+                restoring: worker.serving_restore(&mut marker, &SystemClock),
                 gate,
             };
             let _ = server.serve(&mut gated);
@@ -1240,6 +1240,14 @@ mod tests {
     struct Counted(std::sync::atomic::AtomicUsize);
 
     impl Clock for Counted {
+        fn monotonic(&self) -> taipe_ipc::Monotonic {
+            taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+        }
+
         fn now(&self) -> Instant {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Instant::now()
@@ -1365,6 +1373,14 @@ mod tests {
     }
 
     impl Clock for Ahead {
+        fn monotonic(&self) -> taipe_ipc::Monotonic {
+            taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+        }
+
         fn now(&self) -> Instant {
             Instant::now() + Duration::from_nanos(self.0.load(std::sync::atomic::Ordering::Relaxed))
         }

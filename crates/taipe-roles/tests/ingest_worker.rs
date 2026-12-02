@@ -104,7 +104,7 @@ trait Checked<'a> {
 
 impl<'a> Checked<'a> for Worker<'a> {
     fn checked(&mut self) -> Serving<'_, 'a> {
-        self.serving(&KEYS, CEILING)
+        self.serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
     }
 }
 
@@ -1219,7 +1219,10 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     assert_eq!(worker.next_tick(later(400)), Duration::from_millis(600));
     assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
     assert_eq!(
-        taipe_ipc::Tick::next_tick(&worker.serving(&KEYS, 1), later(400)),
+        taipe_ipc::Tick::next_tick(
+            &worker.serving(&KEYS, 1, &taipe_ipc::SystemClock),
+            later(400)
+        ),
         Some(Duration::from_millis(600))
     );
 }
@@ -1963,7 +1966,9 @@ fn the_worker_refuses_an_append_past_its_own_line_ceiling() {
         &after(log::Head::empty(0), &["one\n"]),
     );
     let log = Log::start();
-    let appended = worker.serving(&KEYS, 259).append(request);
+    let appended = worker
+        .serving(&KEYS, 259, &taipe_ipc::SystemClock)
+        .append(request);
     let logged = log.take();
     assert_eq!(appended.said, Said::Unchecked(Unchecked::Rejected));
     assert!(logged.contains("ERROR"), "{logged}");

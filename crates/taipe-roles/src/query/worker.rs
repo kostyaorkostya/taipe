@@ -57,9 +57,14 @@ impl<'a> Worker<'a> {
     ) -> Result<(), taipe_ipc::Error> {
         let clock = Arc::clone(&self.clock);
         let mut serving = self.serving(keys);
-        serve::<Queries>(stream, cancels, incarnation, max_frame, |request, reply| {
-            dispatch(&mut serving, request, reply, &clock)
-        })
+        serve::<Queries>(
+            stream,
+            cancels,
+            incarnation,
+            max_frame,
+            &*clock,
+            |request, reply| dispatch(&mut serving, request, reply, &clock),
+        )
     }
 
     /// Returns the worker as it serves its front: it runs a request the
@@ -118,18 +123,17 @@ impl Service for Serving<'_, '_> {
         Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Answered, Unchecked> {
-        let search = wire::open_search(self.keys, &forwarded, Monotonic::now().0)
+        let search = wire::open_search(self.keys, &forwarded, self.worker.clock.monotonic().0)
             .map_err(|error| Unchecked::of(&error, Method::Search))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;
         let page = match search {
             Ok(search) => {
-                let until = Monotonic(authorized.expiry)
-                    .to_instant()
-                    .expect("an `Instant` holds any `u64` of nanoseconds past now");
+                let expiry = Monotonic(authorized.expiry);
+                let clock = Arc::clone(&self.worker.clock);
                 let interrupt = interrupt
                     .clone()
-                    .or_when(super::passed(until, &self.worker.clock));
+                    .or_when(move || clock.monotonic() >= expiry);
                 self.worker.search_topic(topic, &search.query, &interrupt)
             }
             Err(detail) => {
@@ -151,7 +155,7 @@ impl Service for Serving<'_, '_> {
     }
 
     fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
-        let show = wire::open_show(self.keys, &forwarded, Monotonic::now().0)
+        let show = wire::open_show(self.keys, &forwarded, self.worker.clock.monotonic().0)
             .map_err(|error| Unchecked::of(&error, Method::Show))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;

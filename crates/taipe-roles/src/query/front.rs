@@ -15,7 +15,7 @@ use futures_util::future::{Either, select, try_join};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_ipc::{Client, Method, Unanswered};
+use taipe_ipc::{Client, Clock, Method, Unanswered};
 use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
@@ -252,6 +252,7 @@ struct Work {
     workers: Vec<Client<Queries>>,
     retry_after: RetryAfter,
     random: Rc<dyn Random>,
+    clock: Rc<dyn Clock>,
     scheduler: RefCell<Scheduler<Job>>,
     /// Notified when a request is queued or done.
     changed: Event,
@@ -342,6 +343,10 @@ impl Front {
     ///
     /// Returns [`ConfigError::NoWorker`] without workers, and what
     /// [`Config::validate`] returns.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part its process hands the front"
+    )]
     pub fn new(
         config: Config,
         connection_ttl: Duration,
@@ -350,6 +355,7 @@ impl Front {
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
         random: Rc<dyn Random>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         if workers.is_empty() {
             return Err(ConfigError::NoWorker);
@@ -360,6 +366,7 @@ impl Front {
             workers,
             retry_after: RetryAfter::new(config.retry_after),
             random: Rc::clone(&random),
+            clock: Rc::clone(&clock),
             scheduler: RefCell::new(scheduler),
             changed: Event::new(),
         });
@@ -373,6 +380,7 @@ impl Front {
                 config.max_connections.get(),
                 connection_ttl,
                 random,
+                clock,
             ),
             config,
             work,
@@ -415,7 +423,7 @@ impl Front {
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
         let (requests, received) = mpsc::unbounded();
-        let active = &Cell::new(Instant::now());
+        let active = &Cell::new(self.gate.clock().now());
         let expired = &CancelToken::new();
         connection.writable.notify_all();
         let (id, lifetime_end) = (recorded.connection(), recorded.lifetime_end());
@@ -425,7 +433,7 @@ impl Front {
                 loop {
                     match server.next_request() {
                         Ok(Some(request)) => {
-                            active.set(Instant::now());
+                            active.set(self.gate.clock().now());
                             let acl = Self::authorize(
                                 &self.gate,
                                 identity,
@@ -433,7 +441,8 @@ impl Front {
                                 lifetime_end,
                                 request.sent(),
                             );
-                            let _ = requests.unbounded_send((request, Instant::now(), acl));
+                            let _ =
+                                requests.unbounded_send((request, self.gate.clock().now(), acl));
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -448,7 +457,7 @@ impl Front {
                     .for_each_concurrent(None, |(request, read, acl)| async move {
                         self.answer(identity, connection, request, read, acl, expired)
                             .await;
-                        active.set(Instant::now());
+                        active.set(self.gate.clock().now());
                     })
                     .await;
                 Ok(())
@@ -570,9 +579,10 @@ impl Front {
             id: sent.id,
             hash: sent.hash,
         });
+        let clock = Rc::clone(gate.clock());
         Box::pin(async move {
             let answered = call.await;
-            Unvouched::of(answered, identity, lifetime_end, Instant::now())
+            Unvouched::of(answered, identity, lifetime_end, clock.now())
         })
     }
 
@@ -607,12 +617,12 @@ impl Front {
                 return;
             }
             let idle = connection.server.borrow().in_flight() == 0;
-            if idle && Instant::now() >= active.get() + self.config.idle_timeout {
+            if idle && self.gate.clock().now() >= active.get() + self.config.idle_timeout {
                 connection.close(Reason::Idle);
                 return;
             }
             if !idle {
-                active.set(Instant::now());
+                active.set(self.gate.clock().now());
             }
         }
     }
@@ -678,7 +688,7 @@ impl Work {
     async fn dispatch(self: Rc<Self>) {
         loop {
             let changed = self.changed.listen();
-            let next = self.scheduler.borrow_mut().next(Instant::now());
+            let next = self.scheduler.borrow_mut().next(self.clock.now());
             match next {
                 Next::Run { turn, item, .. } if item.is_abandoned() => {
                     self.scheduler.borrow_mut().skipped(turn);
@@ -691,9 +701,11 @@ impl Work {
                 } => {
                     let work = Rc::clone(&self);
                     compio::runtime::spawn(async move {
-                        let started = Instant::now();
+                        let started = work.clock.now();
                         item.run(&work.workers[lane], deadline).await;
-                        work.scheduler.borrow_mut().done(turn, started.elapsed());
+                        work.scheduler
+                            .borrow_mut()
+                            .done(turn, work.clock.now().saturating_duration_since(started));
                         work.changed.notify_all();
                     })
                     .detach();

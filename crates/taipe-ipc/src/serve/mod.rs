@@ -19,7 +19,8 @@ pub use share::{ChannelId, Share};
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Answers `P`'s requests on `stream` one at a time, in the order they
-/// arrive, until the client closes its end. Blocks the calling thread.
+/// arrive, telling their deadlines by `clock`, until the client closes its
+/// end. Blocks the calling thread.
 ///
 /// `handle` answers each request through the [`Reply`] it is given; the
 /// [`Sent`] it must return can only come from that same reply. A request
@@ -41,6 +42,7 @@ pub fn serve<P: Protocol>(
     cancels: Option<&Cancels>,
     incarnation: IncarnationId,
     max_frame: usize,
+    clock: &dyn Clock,
     handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
 ) -> Result<(), Error> {
     let mut handler = Closure(handle);
@@ -49,7 +51,7 @@ pub fn serve<P: Protocol>(
     stream.write_all(channels.hello(channel))?;
     loop {
         if let Some(ran) = channels
-            .run(&mut handler, &SystemClock)
+            .run(&mut handler, clock)
             .map_err(|(_, error)| error)?
         {
             stream.write_all(ran.answer())?;

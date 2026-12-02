@@ -99,8 +99,16 @@ fn start<P: Protocol<Request = Request>>(
     handle: impl FnMut(Vec<u8>) -> Vec<u8> + Send + 'static,
 ) -> (UnixStream, Server) {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || serve::<P>(&mut theirs, None, incarnation, max, dispatch(handle)));
+    let server = thread::spawn(move || {
+        serve::<P>(
+            &mut theirs,
+            None,
+            incarnation,
+            max,
+            &taipe_ipc::SystemClock,
+            dispatch(handle),
+        )
+    });
     (UnixStream::from_std(ours).unwrap(), server)
 }
 
@@ -344,7 +352,14 @@ async fn a_channel_runs_over_any_splittable_stream() {
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            serve::<Echo>(&mut stream, None, INCARNATION, MAX, dispatch(echo))
+            serve::<Echo>(
+                &mut stream,
+                None,
+                INCARNATION,
+                MAX,
+                &taipe_ipc::SystemClock,
+                dispatch(echo),
+            )
         });
         let stream = compio::net::TcpStream::connect(address).await.unwrap();
         let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
@@ -444,8 +459,16 @@ async fn a_server_that_stops_fails_every_call() {
 #[test]
 fn a_client_that_stops_inside_a_frame_is_truncated() {
     let (mut ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let server =
-        thread::spawn(move || serve::<Echo>(&mut theirs, None, INCARNATION, MAX, dispatch(echo)));
+    let server = thread::spawn(move || {
+        serve::<Echo>(
+            &mut theirs,
+            None,
+            INCARNATION,
+            MAX,
+            &taipe_ipc::SystemClock,
+            dispatch(echo),
+        )
+    });
 
     let mut out = hello_frame();
     out.extend_from_slice(&[10, 0, 0, 0, 1, 2]);
@@ -574,7 +597,14 @@ async fn hanging_up_ends_the_driver_while_the_server_end_stays_open() {
         let held = theirs.try_clone().unwrap();
         let server = thread::spawn(move || {
             let mut theirs = theirs;
-            serve::<Echo>(&mut theirs, None, INCARNATION, MAX, dispatch(echo))
+            serve::<Echo>(
+                &mut theirs,
+                None,
+                INCARNATION,
+                MAX,
+                &taipe_ipc::SystemClock,
+                dispatch(echo),
+            )
         });
         let stream = UnixStream::from_std(ours).unwrap();
         let (client, driver) = Client::<Echo>::connect(stream, INCARNATION, MAX)
@@ -671,6 +701,7 @@ fn a_hello_shorter_than_an_incarnation_id_is_refused() {
             None,
             IncarnationId([0; 32]),
             MAX,
+            &taipe_ipc::SystemClock,
             dispatch(echo),
         )
     });
@@ -729,6 +760,7 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
                 Some(&theirs_cancels),
                 INCARNATION,
                 MAX,
+                &taipe_ipc::SystemClock,
                 |request, reply| {
                     let Request::Say(Say(bytes)) = request else {
                         unreachable!()
@@ -736,14 +768,14 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
                     if bytes.first() == Some(&0) {
                         waiting.store(true, Ordering::Relaxed);
                         let started = Instant::now();
-                        while reply.stop().reason().is_none() {
+                        while reply.stop().reason(Instant::now()).is_none() {
                             assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
                             thread::sleep(Duration::from_millis(1));
                         }
                     }
                     seen.lock()
                         .unwrap()
-                        .push((bytes.clone(), reply.stop().reason()));
+                        .push((bytes.clone(), reply.stop().reason(Instant::now())));
                     reply.answer(Say(bytes), |Say(bytes)| bytes)
                 },
             )
