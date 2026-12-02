@@ -1,9 +1,9 @@
 use std::marker::PhantomData;
 use std::mem;
-use std::ops::RangeInclusive;
+use std::ops::{Add, RangeInclusive};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blake3::Hasher;
 use snow::{Builder, HandshakeState};
@@ -75,9 +75,9 @@ impl Lifetime {
     }
 
     /// Returns when the client of a connection whose reply arrived at
-    /// `replied` starts no more requests on it.
+    /// `replied`, by its clock, starts no more requests on it.
     #[must_use]
-    pub fn last_start(self, replied: Instant) -> Instant {
+    pub fn last_start<T: Add<Duration, Output = T>>(self, replied: T) -> T {
         replied + self.0.saturating_sub(Self::MARGIN)
     }
 }
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_or_the_reply() {
-        let replied = Instant::now();
+        let replied = Duration::from_secs(1000);
         for (lifetime, last_start) in [
             (Duration::from_secs(60), Duration::from_secs(50)),
             (Lifetime::MARGIN, Duration::ZERO),

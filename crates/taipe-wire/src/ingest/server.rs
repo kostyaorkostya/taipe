@@ -46,8 +46,6 @@ pub struct IngestServer {
     /// While refusing requests, the wait suggested to the collector and when
     /// it ends.
     busy: Option<(u32, Instant)>,
-    /// When the requests being read arrived, as the caller last said.
-    now: Instant,
     reader: MessageReader,
     out: Vec<u8>,
     last_id: Option<u64>,
@@ -169,7 +167,6 @@ impl IngestServer {
             limits,
             share: Share::new(budget),
             busy: None,
-            now: Instant::now(),
             reader: MessageReader::new(),
             out: Vec::new(),
             last_id: None,
@@ -219,14 +216,13 @@ impl IngestServer {
     /// Returns [`Error::Message`] or [`Error::Violation`] if the collector
     /// broke the protocol; the server has then queued its `End`.
     pub fn next_request(&mut self, now: Instant) -> Result<Option<Request>, Error> {
-        self.now = now;
         while !self.ended && !self.client_ended && (self.receiving.is_some() || self.has_room()) {
             let framed = match self.reader.next_framed::<IngestClientMessage>() {
                 Ok(Some(framed)) => framed,
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(self.violated(error.into())),
             };
-            match self.receive(framed) {
+            match self.receive(framed, now) {
                 Ok(Some(request)) => return Ok(Some(request)),
                 Ok(None) => {}
                 Err(violation) => return Err(self.violated(violation.into())),
@@ -353,6 +349,7 @@ impl IngestServer {
     fn receive(
         &mut self,
         framed: Framed<IngestClientMessage>,
+        now: Instant,
     ) -> Result<Option<Request>, Violation> {
         let minimal = framed.is_minimal();
         let Framed { message, bytes, .. } = framed;
@@ -376,7 +373,7 @@ impl IngestServer {
                 Ok(None)
             }
             (ingest_client_message::Body::Request(request), None) => {
-                self.request(request, &bytes, minimal)
+                self.request(request, &bytes, minimal, now)
             }
         }
     }
@@ -386,13 +383,14 @@ impl IngestServer {
         request: v1::IngestRequest,
         bytes: &Bytes,
         minimal: bool,
+        now: Instant,
     ) -> Result<Option<Request>, Violation> {
         let id = request.id;
         if let Some(last) = self.last_id.filter(|&last| id <= last) {
             return Err(Violation::IdNotIncreasing { id, last });
         }
         self.last_id = Some(id);
-        if self.busy.is_some_and(|(_, until)| self.now >= until) {
+        if self.busy.is_some_and(|(_, until)| now >= until) {
             self.busy = None;
         }
         let (kind, path, cost, total) = match request.body {
@@ -441,7 +439,7 @@ impl IngestServer {
         if !minimal {
             return Err(Violation::Unminimal);
         }
-        let held = self.admit(id, cost).map(|lease| {
+        let held = self.admit(id, cost, now).map(|lease| {
             self.pending.push_back(Slot { id, answer: None });
             let mut held =
                 BytesMut::with_capacity(bytes.len() + IngestClient::data_messages_len(total));
@@ -523,15 +521,15 @@ impl IngestServer {
         }))
     }
 
-    /// Takes `cost` from the budget for request `id`, or, while refusing or
-    /// once it does not fit, queues its answer as busy and returns `None`.
-    fn admit(&mut self, id: u64, cost: u64) -> Option<Lease> {
+    /// Takes `cost` from the budget for request `id`, read at `now`, or,
+    /// while refusing or once it does not fit, queues its answer as busy and
+    /// returns `None`.
+    fn admit(&mut self, id: u64, cost: u64, now: Instant) -> Option<Lease> {
         let lease = match self.busy {
             Some(_) => None,
             None => self.share.take(cost),
         };
         if lease.is_none() {
-            let now = self.now;
             let (retry_after_ms, _) = *self.busy.get_or_insert_with(|| {
                 let retry_after_ms = self.share.budget().retry_after_ms();
                 (
